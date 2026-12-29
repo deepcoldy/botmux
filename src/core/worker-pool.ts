@@ -186,7 +186,7 @@ import {
 import { privateReplyEnabled } from './private-reply.js';
 import { scheduledResultDeliveryForTurn } from './schedule-result-delivery.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
-import { codexPlanStart, currentTurnStartedAtMs, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
+import { codexPlanStart, currentTurnNativeInputObserved, currentTurnStartedAtMs, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { codexProgressSummary } from '../im/lark/task-progress-elements.js';
 import { taskProgressDigest } from '../services/session-task-progress.js';
@@ -637,6 +637,7 @@ import {
   resolveMcpHostDeliveryLinkRefsFromWorker,
 } from './link-ref-ipc.js';
 import { cleanupSessionTempDirAfterExit, sessionTempRootForSession } from './session-temp.js';
+import { readUniqueClosedSessionRow } from './closed-session-ownership.js';
 import { removeSessionMcpGatewayDir } from './plugins/mcp/socket-dir.js';
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from '../services/feedback-policy-resolver.js';
 import { materializeFeedbackPolicyForDelivery } from '../services/feedback-reviewer-delivery.js';
@@ -1651,6 +1652,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     planSinceMs: codexPlanStart(ds, resolvedCli),
     turnStartedAtMs: currentTurnStartedAtMs(ds),
     turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
+    turnNativeInputObserved: currentTurnNativeInputObserved(ds),
   });
   return {
     ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), snapshot, effectiveCliId)),
@@ -3022,7 +3024,7 @@ function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type
   const policyTurnId = finalOutputPolicyTurnId(msg);
   if (isDutyTurn(policyTurnId)) return { kind: 'http', mode: 'wait' };
   const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-  const origin = journal.sink(ds.session.sessionId, msg.turnId);
+  const origin = journal.sink(ds.session.sessionId, policyTurnId);
   if (origin && origin.kind !== 'im') return origin;
   if (ds.session.vcMeetingReceiver || isMeetingDrivenTurn(ds, policyTurnId, msg.dispatchAttempt)) return { kind: 'managed' };
   const native = ds.session.codexAppDispatchLedger?.find(entry => entry.dispatchId === msg.codexAppSettlement?.dispatchId);
@@ -4102,6 +4104,25 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
   return scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
 
+/** Whether the current live-card label is the Antigravity one-shot timer-wait
+ *  header. Callers must capture this BEFORE teardown clears
+ *  `activeOneShotTimerCount`: streamCardLabel applies every higher-priority
+ *  state (working/background/waiting/recovery/failed), so this is true only when
+ *  the header the user actually saw was the timer-wait one. */
+function oneShotTimerWaitHeaderActive(ds: DaemonSession): boolean {
+  const label = streamCardLabel(ds);
+  return !!label && typeof label === 'object' && 'scheduledTimers' in label;
+}
+
+/** Final card repaint after worker/CLI teardown removed the timer count. The
+ *  Lark PATCH only needs the card id, so it still works once `ds.worker` is
+ *  nulled and `workerReady` is false. The explicit `idle` status is the same
+ *  fallback the card handlers use for a cold-resumed session; the label is
+ *  recomputed after the count is cleared, so the timer header disappears. */
+function patchCardAfterOneShotTimerLoss(ds: DaemonSession): void {
+  scheduleCardPatch(ds, buildStreamingCardJson(ds, 'idle'), undefined, { visibleStatus: 'idle' });
+}
+
 function flushPendingActiveRuntimePatch(ds: DaemonSession): void {
   if (!ds.pendingActiveRuntimeCardRefresh) return;
   ds.pendingActiveRuntimeCardRefresh = undefined;
@@ -4222,6 +4243,14 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     };
   }
   if (execLabel) return execLabel;
+  if (idle !== 'failed' && ds.lastScreenStatus === 'idle' && (ds.activeOneShotTimerCount ?? 0) > 0) {
+    return {
+      scheduledTimers: ds.activeOneShotTimerCount!,
+      ...(deliveries ? { deliveries } : {}),
+      ...(todos ? { todos } : {}),
+      ...(idle ? { idleLabel: idle } : {}),
+    };
+  }
   if (deliveries) return { deliveries };
   return todos ? { ...(idle ? { idleLabel: idle } : {}), todos } : idle;
 }
@@ -13986,6 +14015,8 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   // event fails the current-worker check and cannot perform this cleanup.
   const wasSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true
     || isActiveTurnSilentSchedule(ds, effectiveActiveSilentScheduleStatus(ds));
+  const hadOneShotTimerHeader = ds.oneShotTimerLossPaintPending === true
+    || ((ds.activeOneShotTimerCount ?? 0) > 0 && oneShotTimerWaitHeaderActive(ds));
   const hadBackgroundTasks = settleBackgroundStateOnCliLoss(ds);
   ds.lastScreenTurnId = undefined;
   ds.lastScreenTurnGeneration = undefined;
@@ -14015,6 +14046,12 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
       },
     });
   }
+  // The retiring worker/CLI takes its one-shot timers with it; remove the
+  // timer-wait header from the live card instead of leaving it stale.
+  if (hadOneShotTimerHeader) {
+    ds.oneShotTimerLossPaintPending = false;
+    patchCardAfterOneShotTimerLoss(ds);
+  }
 }
 
 function clearTransferWorkerState(
@@ -14033,6 +14070,7 @@ function clearTransferWorkerState(
   // readiness with its own prompt_ready.
   ds.cliReady = false;
   ds.localProcessAttestation = undefined;
+  ds.activeOneShotTimerCount = undefined;
   // The accepted-input queue belongs to the CLI generation being retired.
   clearAcceptedInputTurns(ds);
   ds.protectedLoopbackProxyAttestation = undefined;
@@ -19928,6 +19966,7 @@ function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
   ds.backgroundTaskCount = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
+  ds.activeOneShotTimerCount = undefined;
   const held = ds.cotHeldForBackground;
   if (held) {
     ds.cotHeldForBackground = undefined;
@@ -20071,6 +20110,8 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
     catch { return false; }
   }
 
+  const hadOneShotTimerHeader = ds.oneShotTimerLossPaintPending === true
+    || ((ds.activeOneShotTimerCount ?? 0) > 0 && oneShotTimerWaitHeaderActive(ds));
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
   const suspendedCapacity = ds.session.executionCapacity
@@ -20146,6 +20187,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   ds.backgroundTaskCount = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
+  ds.activeOneShotTimerCount = undefined;
   releaseHeldCotMessage(ds);
   failRequiredReplyCotHolds(ds);
   ds.awaySummaryPending = undefined;
@@ -20201,6 +20243,13 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
         },
       },
     });
+  }
+  // Suspending destroys the CLI and its one-shot timers. The worker is already
+  // nulled, so the runtime-patch scheduler (which requires worker readiness)
+  // cannot run; PATCH the card directly to drop the stale timer-wait header.
+  if (hadOneShotTimerHeader) {
+    ds.oneShotTimerLossPaintPending = false;
+    patchCardAfterOneShotTimerLoss(ds);
   }
   // Goal state reached. Whoever queued a suspend for this generation got what
   // they asked for — including the paths that never touch the deferred
@@ -22001,18 +22050,23 @@ async function closeSessionBody(
   }
   const closedSnapshot = sessionStore.getOwnedSession(sessionId) ?? ds?.session ?? stored;
   if (known) {
+    const mayCleanupClosedOwner = () => {
+      // A close ACK precedes exit. Resume can install a replacement owner
+      // before this callback runs; even a workerless active row owns scratch.
+      // Cross-store uniqueness is required too: these paths predate app scoping.
+      if (findActiveBySessionId(sessionId)) return false;
+      if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
+      return readUniqueClosedSessionRow(sessionId, config.session.dataDir) !== undefined;
+    };
     cleanupSessionTempDirAfterExit(config.session.dataDir, sessionId, closingWorker, (error) => {
       logger.warn(
         `[${sessionId.slice(0, 8)}] failed to clean session scratch / Gateway dir: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
-    }, () => {
-      // A close ACK precedes exit. Resume can install a replacement owner
-      // before this callback runs; even a workerless active row owns scratch.
-      if (findActiveBySessionId(sessionId)) return false;
-      if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
-      return sessionStore.getOwnedSession(sessionId)?.status === 'closed';
-    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir), closedSnapshot?.sessionTmpRoot);
+    }, mayCleanupClosedOwner,
+    // Revalidate under the Gateway lifecycle lock too: a replacement may
+    // commit after the outer callback but before this retirement wins it.
+    () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir, mayCleanupClosedOwner), closedSnapshot?.sessionTmpRoot);
   }
   const settleClosedCapacity = (workerExitProven: boolean): void => {
     if (!closedSnapshot) return;
@@ -27192,6 +27246,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedActivationTurnId'
   | 'queuedActivationDispatchAttempt'
   | 'queuedActivationResume'
+  | 'queuedActivationLocalRejection'
   | 'queuedPrompt'
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
@@ -27210,6 +27265,9 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     queuedActivationTurnId: session.queuedActivationTurnId,
     queuedActivationDispatchAttempt: session.queuedActivationDispatchAttempt,
     queuedActivationResume: session.queuedActivationResume,
+    queuedActivationLocalRejection: session.queuedActivationLocalRejection
+      ? { ...session.queuedActivationLocalRejection }
+      : undefined,
     queuedPrompt: session.queuedPrompt,
     queuedCodexAppText: session.queuedCodexAppText,
     queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
@@ -27240,6 +27298,7 @@ function clearQueuedActivationJournal(session: Session): void {
   session.queuedActivationTurnId = undefined;
   session.queuedActivationDispatchAttempt = undefined;
   session.queuedActivationResume = undefined;
+  session.queuedActivationLocalRejection = undefined;
   session.queuedPrompt = undefined;
   session.queuedCodexAppText = undefined;
   session.queuedCodexAppMessageContext = undefined;
@@ -27287,6 +27346,7 @@ function rollbackWorkerForkPreInit(
     // marker/token are rolled back with the fenced child.
     ds.session.queuedActivationPending = undefined;
     ds.session.queuedActivationToken = undefined;
+    ds.session.queuedActivationLocalRejection = undefined;
     ds.session.queuedActivationInput = exactActivationInput;
     ds.session.queuedActivationTurnId = exactActivationTurnId;
     ds.session.queuedActivationDispatchAttempt = exactActivationDispatchAttempt;
@@ -27503,9 +27563,15 @@ export async function prepareFailedTurnRecoveryIdentity(ds: DaemonSession, turnI
 /** Send one normal (non-raw) worker turn while applying the per-bot Codex App
  * clean-input gate at message acceptance time. This freezes the sidecar onto
  * the IPC item, so later config flips do not mutate an already queued turn. */
-function prepareInputTitle(ds: DaemonSession, input: string | CliTurnPayload, cliId: CliId, fresh = false): AutomaticSessionTitlePlan | undefined {
+function prepareInputTitle(
+  ds: DaemonSession,
+  input: string | CliTurnPayload,
+  cliId: CliId,
+  fresh = false,
+  botOverride?: ReturnType<typeof getBot>,
+): AutomaticSessionTitlePlan | undefined {
   if (ds.adoptedFrom || isSharedAdoptSession(ds)) return undefined;
-  const bot = getBot(ds.larkAppId);
+  const bot = botOverride ?? getBot(ds.larkAppId);
   const payload = typeof input === 'string' ? { content: input } : input;
   return prepareAutomaticSessionTitle(ds.session, payload.codexAppInput?.text ?? payload.content, {
     native: supportsBotmuxLarkNativeSessionTitle(cliId), fresh,
@@ -29600,7 +29666,17 @@ export function promoteQueuedActivationTail(
     pruneCancelledQueuedActivationTail(ds);
     return false;
   }
-  if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  try {
+    if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  } catch (err) {
+    // Admission config reads are still before every journal mutation and IPC.
+    // Let the ACK release's established false-result retry re-run the preflight.
+    logger.warn(
+      `[${tag(ds)}] Failed activation tail admission preflight; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({
@@ -29625,7 +29701,22 @@ export function promoteQueuedActivationTail(
   // a true→false toggle between N+1 admission and N's ACK would otherwise
   // discard N+1's exact sidecar/hidden context. Only fill the deterministic id
   // for legacy entries persisted before admission began stamping it.
-  const promotionBotConfig = getBot(ds.larkAppId).config;
+  const promotionBot = (() => {
+    try {
+      return getBot(ds.larkAppId);
+    } catch (err) {
+      // This read precedes every journal mutation and worker IPC. Returning the
+      // established false result is therefore safe for the ACK release retry;
+      // errors after either boundary must keep their separate recovery paths.
+      logger.warn(
+        `[${tag(ds)}] Failed to read config before activation tail promotion; `
+        + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  })();
+  if (!promotionBot) return false;
+  const promotionBotConfig = promotionBot.config;
   const promotionCliId = sessionCliId(ds, promotionBotConfig);
   const promotionDshRuntime = promotionCliId === 'dsh'
     ? ds.worker && !ds.worker.killed && ds.initConfig?.cliId === 'dsh'
@@ -29672,19 +29763,37 @@ export function promoteQueuedActivationTail(
   // admitted. This prevents stale, never-delivered group URLs entering the
   // companion/ledger while keeping rollout changes from mutating queued work.
   commitGroupContextDispatch(ds, exactInput, head.turnId);
-  const admittedLinkRefs = exactInput.linkRefs
-    ? prepareAdmittedLinkRefPayload({
-        ds,
-        payload: exactInput,
-        turnId: head.turnId,
-        dispatchAttempt: head.dispatchAttempt,
-        frozenMode: exactInput.linkRefs.mode,
-      })
-    : { payload: exactInput, mode: 'disabled' as const };
+  let admittedLinkRefs: ReturnType<typeof prepareAdmittedLinkRefPayload>;
+  try {
+    admittedLinkRefs = exactInput.linkRefs
+      ? prepareAdmittedLinkRefPayload({
+          ds,
+          payload: exactInput,
+          turnId: head.turnId,
+          dispatchAttempt: head.dispatchAttempt,
+          frozenMode: exactInput.linkRefs.mode,
+        })
+      : { payload: exactInput, mode: 'disabled' as const };
+  } catch (err) {
+    // Legacy source-bearing entries may still need live bot/global LinkRef
+    // configuration here. This is before journal mutation and worker IPC, so the
+    // established false-result retry can safely re-run the exact promotion.
+    logger.warn(
+      `[${tag(ds)}] Failed to prepare activation tail LinkRefs; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
   exactInput = freezeAdmittedPayloadInPlace(exactInput, admittedLinkRefs.payload);
   codexAppInput = cloneFrozenCodexAppInput(exactInput.codexAppInput, head.turnId);
 
-  const promotedTitlePlan = prepareInputTitle(ds, exactInput, sessionCliId(ds, getBot(ds.larkAppId).config));
+  const promotedTitlePlan = prepareInputTitle(
+    ds,
+    exactInput,
+    sessionCliId(ds, promotionBotConfig),
+    false,
+    promotionBot,
+  );
   let promotedTitleUpdate: ReturnType<typeof applyPreparedInputTitle>;
   ds.session.queued = false;
   ds.session.queuedActivationPending = true;
@@ -30071,6 +30180,48 @@ export function publishQueuedActivationStatePatch(ds: DaemonSession): void {
   } catch { /* best-effort dashboard telemetry */ }
 }
 
+/** Persist a worker-observed local rejection before its activation ACK. This is
+ * deliberately a separate write: a crash before the ACK must leave enough
+ * durable evidence for recovery to reconcile without replaying the input. */
+export function handleQueuedActivationLocalRejection(deps: {
+  ds: DaemonSession;
+  msg: Extract<WorkerToDaemon, { type: 'queued_activation_local_rejection' }>;
+  tag: string;
+  ownsLifecycleMutation: () => boolean;
+  updateSession: (session: Session) => void;
+}): boolean {
+  const { ds, msg, tag: t, ownsLifecycleMutation, updateSession } = deps;
+  if (!ownsLifecycleMutation() || msg.sessionId !== ds.session.sessionId) return false;
+  if (!ds.session.queuedActivationPending
+    || !ds.session.queuedActivationToken
+    || ds.session.queuedActivationToken !== msg.activationToken
+    || !msg.command
+    || !msg.rejectionKey) {
+    logger.warn(`[${t}] Ignored stale or malformed queued activation rejection ${msg.activationToken.substring(0, 8)}`);
+    return false;
+  }
+  const previous = ds.session.queuedActivationLocalRejection;
+  if (previous?.activationToken === msg.activationToken) {
+    return previous.command === msg.command && previous.rejectionKey === msg.rejectionKey;
+  }
+  ds.session.queuedActivationLocalRejection = {
+    activationToken: msg.activationToken,
+    command: msg.command,
+    rejectionKey: msg.rejectionKey,
+  };
+  try {
+    updateSession(ds.session);
+    return true;
+  } catch (err) {
+    ds.session.queuedActivationLocalRejection = previous;
+    logger.error(
+      `[${t}] Failed to persist queued activation local rejection; retained journal: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+}
+
 export interface HandleQueuedActivationAckDeps {
   ds: DaemonSession;
   msg: { sessionId: string; activationToken: string };
@@ -30278,6 +30429,7 @@ export function settleOfflineReconciledQueuedActivation(
     const contract = readPersistedExecutionContract(ds, effective.turnId, effective.dispatchAttempt);
     const decision = classifyOfflineColdRestoreSettlement({
       queuedActivationPending: ds.session.queuedActivationPending === true,
+      queuedActivationToken: ds.session.queuedActivationToken,
       isCodexApp: opts.isCodexApp,
       isRemoteBackend: opts.isRemoteBackend,
       isDurableArgvCli: opts.isDurableArgvCli,
@@ -30288,6 +30440,8 @@ export function settleOfflineReconciledQueuedActivation(
       hasContract: contract.hasContract,
       turnId: effective.turnId,
       contractPhase: contract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (decision !== 'settle_offline') {
       return settledAny ? 'promoted_replay' : 'not_applicable';
@@ -33099,6 +33253,8 @@ function forkWorkerPrepared(
       dispatchAttempt: effectiveActivation.dispatchAttempt,
       hasContract: activationContract.hasContract,
       contractPhase: activationContract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (activationPlan.action === 'reconcile_already_submitted' || activationPlan.action === 'probe_submission') {
       const submittedText = effectiveActivation.isRawInput
@@ -36751,6 +36907,10 @@ function setupWorkerHandlers(
         if (shouldDropMismatchedFinalOutput(ds, msg, t)) { answerPersisted(false); return undefined; }
         if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) { answerPersisted(true); return undefined; }
         const policyTurnId = finalOutputPolicyTurnId(msg);
+        if (msg.dshFollowUp && outputControl && outputControl.record.sink.kind !== 'im') {
+          answerPersisted(true);
+          return { status: 'suppressed' };
+        }
         const triggerFailureNotice = msg.turnFailed === true
           && isTriggerFinalSuppressed(ds, policyTurnId)
           ? msg.turnFailureNotice?.trim()
@@ -36801,6 +36961,10 @@ function setupWorkerHandlers(
           const directSink = (!msg.sessionId || msg.sessionId === ds.session.sessionId)
             ? directJournal.sink(ds.session.sessionId, policyTurnId) ?? freezeOutputSink(ds, directFinalOutput)
             : undefined;
+          if (msg.dshFollowUp && directSink?.kind !== 'im') {
+            answerPersisted(true);
+            return { status: 'suppressed' };
+          }
           if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, directFinalOutput)) {
             // Direct/V1 delivery has no coordinator callback of its own. Leave
             // the same exact-attempt durable rejection that V2 terminals and
@@ -36906,6 +37070,7 @@ function setupWorkerHandlers(
           control = guardRecoveredImOutput(ds, control);
         }
         const sink = record.sink;
+        if (record.output.dshFollowUp && sink.kind !== 'im') return { status: 'suppressed' };
         if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink);
         if (sink.kind === 'http') {
           if (sink.mode === 'wait' && !isHistoryInput(finalOutputPolicyTurnId(record.output))
@@ -37460,6 +37625,20 @@ function setupWorkerHandlers(
         // drops these pins with it. Stale generations are rejected by the
         // enclosing `ds.worker !== worker` guard.
         ds.backgroundTaskPinnedTurnIds = normalizeBackgroundTaskPins(msg.turnIds);
+        break;
+      }
+      case 'antigravity_oneshot_timers_sync': {
+        // Display-only count of live Antigravity one-shot schedule(DurationSeconds)
+        // timers. Never alters execution capacity, idle suspend, or close-busy
+        // gating. Stale generations are rejected by the enclosing
+        // `ds.worker !== worker` guard.
+        const nextCount = typeof msg.count === 'number' && Number.isSafeInteger(msg.count) && msg.count > 0
+          ? Math.min(msg.count, 999)
+          : undefined;
+        if (ds.activeOneShotTimerCount === nextCount) break;
+        ds.activeOneShotTimerCount = nextCount;
+        ds.oneShotTimerLossPaintPending = nextCount !== undefined;
+        if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
         break;
       }
       case 'persistent_backend_target': {
@@ -38548,6 +38727,16 @@ function setupWorkerHandlers(
           clearQoderLiveMetadata(ds);
         }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
+        break;
+      }
+      case 'queued_activation_local_rejection': {
+        handleQueuedActivationLocalRejection({
+          ds,
+          msg,
+          tag: t,
+          ownsLifecycleMutation,
+          updateSession: session => sessionStore.updateSession(session),
+        });
         break;
       }
       case 'queued_activation_submitted': {
@@ -41196,6 +41385,7 @@ function setupWorkerHandlers(
             planSinceMs: codexPlanStart(ds, effectiveCliId),
             turnStartedAtMs: currentTurnStartedAtMs(ds),
             turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
+            turnNativeInputObserved: currentTurnNativeInputObserved(ds),
           }) ?? null;
           const digest = taskProgressDigest(nextProg);
           if ((ds as any).lastTaskProgressDigest !== digest) {
@@ -42968,6 +43158,7 @@ function setupWorkerHandlers(
           // A clean exit after an already idle/completed turn is not a failed
           // task. It still must not inherit a stale working projection.
           const exitStatus = msg.code === 0 && idleAtExit ? 'idle' : 'interrupted';
+          const hadOneShotTimers = (ds.activeOneShotTimerCount ?? 0) > 0;
           const hadBackgroundTaskCount = settleBackgroundStateOnCliLoss(ds);
           const wasSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true;
           ds.lastScreenStatus = exitStatus;
@@ -42977,6 +43168,9 @@ function setupWorkerHandlers(
           ds.lastPublishedActiveTurnSilentSchedule = false;
           bumpStreamCardStatusRevision(ds);
           clearUsageRefreshTimer(ds);
+          if (hadOneShotTimers && exitStatus === 'idle' && typeof scheduleActiveRuntimePatch === 'function') {
+            scheduleActiveRuntimePatch(ds);
+          }
           dashboardEventBus.publish({ type: 'session.update', body: {
             sessionId: ds.session.sessionId,
             patch: {
@@ -48023,11 +48217,12 @@ function setupWorkerHandlers(
       }
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
         || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
+        || msg.type === 'queued_activation_local_rejection'
         || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack'
         || msg.type === 'antigravity_eligibility_recovery' || msg.type === 'antigravity_eligibility_recovery_cancel') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
-          : msg.type === 'queued_activation_submitted'
+          : (msg.type === 'queued_activation_submitted' || msg.type === 'queued_activation_local_rejection')
             ? `token=${msg.activationToken.slice(0, 8)}`
             : msg.type === 'session_ready_ack'
               ? `request=${msg.requestId.slice(0, 8)}`
@@ -48681,6 +48876,11 @@ function setupWorkerHandlers(
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;
+    // Capture before the exit path mutates status/clears the count. A worker
+    // that dies post-ready leaves no card fallback from onWorkerExit; the
+    // final repaint below must know the timer header was live.
+    const hadOneShotTimerHeaderAtExit = currentWorker
+      && ds.oneShotTimerLossPaintPending === true;
     if (currentWorker && ds.session.substitutePersonalBridge) {
       personalSubstituteReminders.endSession(ds.session.sessionId);
       personalSubstituteReactions.endSession(ds.session.sessionId);
@@ -48969,6 +49169,7 @@ function setupWorkerHandlers(
       ds.backgroundTaskCount = undefined;
       ds.backgroundOnly = undefined;
       ds.turnReactionsDeferredForBackground = undefined;
+      ds.activeOneShotTimerCount = undefined;
       if (exitedPreviewTarget !== undefined) publishSessionPreviewCleared(ds.session.sessionId);
       dashboardEventBus.publish({
         type: 'session.update',
@@ -48982,6 +49183,22 @@ function setupWorkerHandlers(
           },
         },
       });
+      // Post-ready unexpected worker death: daemonic onWorkerExit may restart
+      // but never repaints the live card, and the old-generation claude_exit
+      // patch can be fence-rejected when this generation is bumped above.
+      // Paint interrupted on the new generation so the timer-wait header is
+      // removed. Pre-ready exits are owned by notifyStartupFailure's patch;
+      // transfer/lifecycle retirements are owned by the successor generation.
+      // Gate on the current worker and the exit classes that own their own
+      // card: transfer/lifecycle retirement hand off to a successor, and a
+      // pre-ready exit is painted by notifyStartupFailure. A generation already
+      // advanced by an in-flight CLI restart still reaches this block; the
+      // fence below captures the freshly bumped generation, so the paint is
+      // not rejected as stale.
+      if (hadOneShotTimerHeaderAtExit && !transferRetirement && !lifecycleRetirement && !preReadyExit) {
+        ds.oneShotTimerLossPaintPending = false;
+        scheduleCardPatch(ds, buildStreamingCardJson(ds, 'interrupted'), undefined, { visibleStatus: 'interrupted' });
+      }
       if (preReadyExit && unexpectedWorkerExit && !retiredRuntimeExit) {
         const onPreReadyExit = startupState.onPreReadyExit;
         startupState.onPreReadyExit = undefined;

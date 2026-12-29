@@ -11,7 +11,7 @@ import {
   isFeishuLaneProject,
   reportCases,
   selectFeishuLaneFiles,
-  testRunDump,
+  loadTestRunDump,
 } from './midscene-report-evidence.mjs';
 
 function parseArguments(argv) {
@@ -126,7 +126,7 @@ async function loadProjectReport({ reportRoot, projectMatches, output, slug }) {
   for (const report of await findReportFiles(reportRoot)) {
     try {
       const html = await readFile(report.file, 'utf8');
-      const run = testRunDump(html);
+      const run = await loadTestRunDump(html, report.file);
       const projectNames = (run?.projects ?? [])
         .map((project) => project.name)
         .filter(projectMatches);

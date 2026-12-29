@@ -201,6 +201,17 @@ describe.each([
   });
 });
 
+it('renders Markdown by default through the real eligible final-reply path', async () => {
+  const { input, post } = sendInput(message(false));
+  await sendSubstituteOwnerFinal({ ...input, text: '# 结论\n\n**正文**' });
+  const body = post.mock.calls[0]![1] as { msg_type: string; content: string };
+  expect(body.msg_type).toBe('post');
+  expect(JSON.parse(body.content).zh_cn.content).toEqual([
+    [{ tag: 'md', text: '**结论**\n\n**正文**' }],
+    [{ tag: 'md', text: `> ${DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE}` }],
+  ]);
+});
+
 it('projects only authenticated leading self placeholders without changing the admitted event', async () => {
   const handler = vi.fn();
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, ownsSession: () => true,

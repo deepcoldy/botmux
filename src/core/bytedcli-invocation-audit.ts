@@ -171,7 +171,7 @@ export function appendBytedcliInvocation(root: string, record: BytedcliInvocatio
     finally { closeSync(fd); }
     const directory = openSync(records, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { io.fsyncSync(directory); } finally { closeSync(directory); }
-  }, lockOptions), lockOptions);
+  }, lockOptions), { ...lockOptions, requireExistingRoot: requireExistingCommitRoot });
 }
 
 function readRecords(root: string): unknown[] {

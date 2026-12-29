@@ -16,9 +16,11 @@ import { join } from 'node:path';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from './daemon-heartbeat.js';
 import { parseLarkConnectionHealth, type LarkConnectionHealth } from '../im/lark/transport/connection-health.js';
+import { parseLarkMonthlyQuotaHealth, type LarkMonthlyQuotaHealth } from '../im/lark/monthly-quota-health.js';
 
 export interface OnlineDaemonInfo {
   larkConnection?: LarkConnectionHealth | null;
+  larkMonthlyQuota?: LarkMonthlyQuotaHealth;
   larkAppId: string;
   ipcPort: number;
   /** Random per-process audience for authenticated Workflow v3 mutations. */
@@ -109,8 +111,10 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
       if (typeof d.ipcPort !== 'number' || typeof d.larkAppId !== 'string') continue;
       if (now - (d.lastHeartbeat ?? 0) > DAEMON_HEARTBEAT_STALE_MS) continue;
       const larkConnection = parseLarkConnectionHealth(d.larkConnection);
+      const larkMonthlyQuota = parseLarkMonthlyQuotaHealth(d.larkMonthlyQuota);
       out.push({
         ...(larkConnection !== undefined ? { larkConnection } : {}),
+        ...(larkMonthlyQuota !== undefined ? { larkMonthlyQuota } : {}),
         larkAppId: d.larkAppId,
         ipcPort: d.ipcPort,
         ...(typeof d.bootInstanceId === 'string' && d.bootInstanceId

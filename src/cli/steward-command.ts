@@ -9,7 +9,7 @@ export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner
       [--chat-id <oc_...>] [--thread]
       [--mention <on_union_id:name|user_id:name|ou_open_id:name|bot:机器人名> ...]
       (--text <正文> | --content-file <path|-> | stdin)
-      [--client-request-id <幂等键>] [--wait-ack] [--wait-ack-timeout <ms>] [--json]
+      [--client-request-id <幂等键>] [--plain] [--wait-ack] [--wait-ack-timeout <ms>] [--json]
   botmux steward sessions [--all-machines | --machine <id>]
       [--bot <appId>] [--status <status[,status...]> ...] [--query <关键词>] [--json]
   botmux steward session-messages --session-id <目标会话>
@@ -24,7 +24,9 @@ im:message.send_as_user 短效授权发送；仅 @Bot 时额外按需申请 im:c
 绝不把管家应用的 ou_ 直接交给平台应用 token。@群内任意同租户应用机器人（不限于
 botmux 机器人）用 --mention "bot:<机器人显示名>"，按完整名称精确匹配，找不到或重名
 都会拒绝发送。Bot 提及仅支持 --chat-id 顶层发消息，不能与 --reply-to 同用。
-重试结果不确定的发送时必须沿用同一个 --client-request-id，且不能修改正文或目标。
+正文默认按 Markdown 富文本 post 发送；--plain 严格退回原有纯文本编码（配置签名时仍沿用
+原有 tag:text 正文 + 独立签名段）。裸 <at> 文本不会获得提及权限；授权的 --mention 仍正常生效。
+重试结果不确定的发送时必须沿用同一个 --client-request-id，且不能修改正文、格式或目标。
 --wait-ack 在飞书发送成功后轮询同机同 owner 目标 Bot daemon 的内存消费回执
 （consumed/buffered/ignored/rejected/no_local_daemon/unconfirmed_timeout），
 --wait-ack-timeout 取值 500..30000 毫秒（默认 10000）。回执只是附加观测：
@@ -64,14 +66,14 @@ const VALUE_FLAGS = new Set([
   '--wait-ack-timeout',
   '--expect-binding-app', '--expect-binding-dir',
 ]);
-const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json', '--wait-ack']);
+const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json', '--wait-ack', '--plain']);
 const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: Set<string> }> = {
   'send-as-owner': {
     value: new Set([
       '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
       '--wait-ack-timeout', '--expect-binding-app', '--expect-binding-dir',
     ]),
-    bool: new Set(['--thread', '--json', '--wait-ack']),
+    bool: new Set(['--thread', '--json', '--wait-ack', '--plain']),
   },
   sessions: {
     value: new Set(['--machine', '--bot', '--status', '--query']), bool: new Set(['--all-machines', '--json']),
@@ -209,6 +211,7 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
         expectedBinding: { larkAppId: expectedBindingApp, workingDir: expectedBindingDir },
       } : {}),
       clientRequestId: one(parsed, '--client-request-id') ?? deps.newClientRequestId?.() ?? `steward:${randomUUID()}`,
+      ...(parsed.flags.has('--plain') ? { plain: true } : {}),
       ...(waitAck ? { waitAck: true } : {}),
       ...(waitAckTimeoutMs !== undefined ? { waitAckTimeoutMs } : {}),
     };

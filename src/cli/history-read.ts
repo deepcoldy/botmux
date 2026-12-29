@@ -3,6 +3,7 @@ import {
   parseApiMessage, extractResources, createImgNumberer, cardContentHasUpgradeFallback, formatACardMayOmitLinks,
   type MessageResource,
 } from '../im/lark/message-parser.js';
+import { buildHistoryMentionNames } from '../im/lark/history-mention-names.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from './quoted-render.js';
 import type { GuidanceTurn } from '../services/private-guidance.js';
 
@@ -151,10 +152,15 @@ export async function readHistoryMessages(
   });
   const detailFailures: string[] = [];
   const detailsDeferred: string[] = [];
+  const mentionNames = buildHistoryMentionNames(appId, candidates);
   const messages = (await mapHistoryReads(candidates, async rawMessage => {
     const numberer = createImgNumberer();
     let resources = extractResources(rawMessage.msg_type ?? 'text', rawMessage.body?.content ?? '', numberer);
-    const parsed = parseApiMessage(rawMessage, numberer);
+    const parsed = parseApiMessage(rawMessage, numberer, {
+      resolveMentions: true,
+      larkAppId: appId,
+      mentionNames,
+    });
     let cardJson: unknown;
     let deferred = options.view === 'index' && ['interactive', 'merge_forward'].includes(parsed.msgType);
     if (options.view === 'full') {
