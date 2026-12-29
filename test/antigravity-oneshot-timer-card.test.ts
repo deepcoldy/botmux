@@ -476,4 +476,50 @@ describe('Daemon streaming card timer-wait lifecycle (worker-pool)', () => {
     expect(card.title).not.toContain('定时等待中');
     expect(card.template).toBe(STREAM_STATUS_TEMPLATE_MAP.idle);
   });
+
+  it('repaints the card as interrupted when a ready worker exits unexpectedly', async () => {
+    await emitWorkerMsg({ type: 'ready' });
+    await showTimerWaitCard();
+
+    const exitListeners = worker.listeners('exit');
+    expect(exitListeners.length).toBeGreaterThan(0);
+    exitListeners[0](1, null);
+    expect(ds.activeOneShotTimerCount).toBeUndefined();
+    await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+
+    const card = lastPatchedCard();
+    expect(card.title).not.toContain('定时等待中');
+    expect(card.template).toBe(STREAM_STATUS_TEMPLATE_MAP.interrupted);
+  });
+
+  it('exit repaint wins when the clean claude_exit patch is queued behind an in-flight PATCH and generation changes', async () => {
+    await emitWorkerMsg({ type: 'ready' });
+    await showTimerWaitCard();
+
+    // Occupy the card patch queue with a PATCH that stays in flight.
+    let resolveInFlight: (value: unknown) => void = () => {};
+    const inFlight = new Promise(resolve => { resolveInFlight = resolve; });
+    mocks.patch.mockImplementationOnce(() => inFlight.then(() => ({ code: 0 })));
+    worker.listeners('message')[0]({ type: 'screen_update', content: 'busy', status: 'working', turnId: 'om_turn3' });
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(true));
+    const patchesBeforeExit = mocks.patch.mock.calls.length;
+
+    // Clean CLI exit schedules its old-generation runtime patch while the
+    // HTTP PATCH is still in flight (latest-wins queue, no flush yet).
+    await worker.listeners('message')[0]({ type: 'claude_exit', code: 0, signal: null });
+    expect(ds.cardPatchInFlight).toBe(true);
+
+    // Worker process exits and bumps the generation before that queued patch
+    // flushes; the exit cleanup must enqueue its own new-generation paint.
+    worker.listeners('exit')[0](1, null);
+    expect(ds.activeOneShotTimerCount).toBeUndefined();
+
+    resolveInFlight({ code: 0 });
+    await vi.waitFor(() => expect(mocks.patch.mock.calls.length).toBeGreaterThan(patchesBeforeExit));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+
+    const card = lastPatchedCard();
+    expect(card.title).not.toContain('定时等待中');
+    expect(card.template).toBe(STREAM_STATUS_TEMPLATE_MAP.interrupted);
+  });
 });

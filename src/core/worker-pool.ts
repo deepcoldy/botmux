@@ -13992,7 +13992,8 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   // event fails the current-worker check and cannot perform this cleanup.
   const wasSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true
     || isActiveTurnSilentSchedule(ds, effectiveActiveSilentScheduleStatus(ds));
-  const hadOneShotTimerHeader = oneShotTimerWaitHeaderActive(ds);
+  const hadOneShotTimerHeader = ds.oneShotTimerLossPaintPending === true
+    || ((ds.activeOneShotTimerCount ?? 0) > 0 && oneShotTimerWaitHeaderActive(ds));
   const hadBackgroundTasks = settleBackgroundStateOnCliLoss(ds);
   ds.lastScreenTurnId = undefined;
   ds.lastScreenTurnGeneration = undefined;
@@ -14024,7 +14025,10 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   }
   // The retiring worker/CLI takes its one-shot timers with it; remove the
   // timer-wait header from the live card instead of leaving it stale.
-  if (hadOneShotTimerHeader) patchCardAfterOneShotTimerLoss(ds);
+  if (hadOneShotTimerHeader) {
+    ds.oneShotTimerLossPaintPending = false;
+    patchCardAfterOneShotTimerLoss(ds);
+  }
 }
 
 function clearTransferWorkerState(
@@ -20083,7 +20087,8 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
     catch { return false; }
   }
 
-  const hadOneShotTimerHeader = oneShotTimerWaitHeaderActive(ds);
+  const hadOneShotTimerHeader = ds.oneShotTimerLossPaintPending === true
+    || ((ds.activeOneShotTimerCount ?? 0) > 0 && oneShotTimerWaitHeaderActive(ds));
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
   const suspendedCapacity = ds.session.executionCapacity
@@ -20219,7 +20224,10 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // Suspending destroys the CLI and its one-shot timers. The worker is already
   // nulled, so the runtime-patch scheduler (which requires worker readiness)
   // cannot run; PATCH the card directly to drop the stale timer-wait header.
-  if (hadOneShotTimerHeader) patchCardAfterOneShotTimerLoss(ds);
+  if (hadOneShotTimerHeader) {
+    ds.oneShotTimerLossPaintPending = false;
+    patchCardAfterOneShotTimerLoss(ds);
+  }
   // Goal state reached. Whoever queued a suspend for this generation got what
   // they asked for — including the paths that never touch the deferred
   // checkpoint (`/cd`, read-isolation switch, sweepIdleWorkers).
@@ -37490,6 +37498,7 @@ function setupWorkerHandlers(
           : undefined;
         if (ds.activeOneShotTimerCount === nextCount) break;
         ds.activeOneShotTimerCount = nextCount;
+        ds.oneShotTimerLossPaintPending = nextCount !== undefined;
         if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
         break;
       }
@@ -48716,6 +48725,11 @@ function setupWorkerHandlers(
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;
+    // Capture before the exit path mutates status/clears the count. A worker
+    // that dies post-ready leaves no card fallback from onWorkerExit; the
+    // final repaint below must know the timer header was live.
+    const hadOneShotTimerHeaderAtExit = currentWorker
+      && ds.oneShotTimerLossPaintPending === true;
     if (currentWorker && ds.session.substitutePersonalBridge) {
       personalSubstituteReminders.endSession(ds.session.sessionId);
       personalSubstituteReactions.endSession(ds.session.sessionId);
@@ -49018,6 +49032,22 @@ function setupWorkerHandlers(
           },
         },
       });
+      // Post-ready unexpected worker death: daemonic onWorkerExit may restart
+      // but never repaints the live card, and the old-generation claude_exit
+      // patch can be fence-rejected when this generation is bumped above.
+      // Paint interrupted on the new generation so the timer-wait header is
+      // removed. Pre-ready exits are owned by notifyStartupFailure's patch;
+      // transfer/lifecycle retirements are owned by the successor generation.
+      // Gate on the current worker and the exit classes that own their own
+      // card: transfer/lifecycle retirement hand off to a successor, and a
+      // pre-ready exit is painted by notifyStartupFailure. A generation already
+      // advanced by an in-flight CLI restart still reaches this block; the
+      // fence below captures the freshly bumped generation, so the paint is
+      // not rejected as stale.
+      if (hadOneShotTimerHeaderAtExit && !transferRetirement && !lifecycleRetirement && !preReadyExit) {
+        ds.oneShotTimerLossPaintPending = false;
+        scheduleCardPatch(ds, buildStreamingCardJson(ds, 'interrupted'), undefined, { visibleStatus: 'interrupted' });
+      }
       if (preReadyExit && unexpectedWorkerExit && !retiredRuntimeExit) {
         const onPreReadyExit = startupState.onPreReadyExit;
         startupState.onPreReadyExit = undefined;
