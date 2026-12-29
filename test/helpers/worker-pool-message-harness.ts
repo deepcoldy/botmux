@@ -109,6 +109,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // paths executable. The real flush is covered by the PR's lifecycle/integration
   // tests against the full handler.
   if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
+  // The crash-parked input clause resets the startup-notice latch through this
+  // module-level WeakMap; sliced message clauses cannot see it. An empty map
+  // keeps the optional reset a no-op (the real reset is covered by the full
+  // worker-pool integration test).
+  if (!('parkedWorkerStartupNoticeReset' in scope)) scope.parkedWorkerStartupNoticeReset = new WeakMap();
   // The native_input_consumed clause checks sessionWaiting(ds) to decide
   // whether to run publishWaitingStateChange (when a live working-host
   // previous_turn wait just cleared) or the Dashboard-only publishWaitingPatch.

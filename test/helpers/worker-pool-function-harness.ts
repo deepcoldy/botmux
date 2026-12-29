@@ -138,6 +138,11 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // scope, so each fixture gets a fresh empty set (no worker is retiring).
   lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
   latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
+  // Startup-failure notice reset map (sandbox guidance PR): requestSessionRestart
+  // writes through it inside the sliced restart closure; fixtures do not model
+  // setupWorkerHandlers registration, so a fresh empty map makes the optional
+  // reset a no-op instead of a ReferenceError.
+  parkedWorkerStartupNoticeReset: () => new WeakMap<object, any>(),
 };
 
 export function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
