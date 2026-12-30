@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  reconcileNativeThreadReceipt,
   sendSubstituteOwnerFinal,
 } from '../src/core/substitute-owner-reply.js';
 import {
@@ -14,7 +15,9 @@ import {
 import { beginReplyTargetTurn, resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
 import { hasNativeP2pSettlement } from '../src/services/session-store.js';
+import * as sessionStore from '../src/services/session-store.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { registerBot } from '../src/bot-registry.js';
 import {
   PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
@@ -175,7 +178,7 @@ describe('native private-Bot P2P final delivery', () => {
       .rejects.toThrow('reply_target_mismatch');
     for (let i = 0; i < 2; i++) {
       const result = sendSubstituteOwnerFinal({ ...input, clientRequestId: 'request-' + i });
-      if (confirmed) await expect(result).resolves.toEqual({ messageId: 'om_answer' });
+      if (confirmed) await expect(result).resolves.toMatchObject({ messageId: 'om_answer' });
       else await expect(result).rejects.toMatchObject({ uncertain: true });
     }
     expect(post).toHaveBeenCalledOnce();
@@ -187,6 +190,66 @@ describe('native private-Bot P2P final delivery', () => {
       chatId: 'oc_direct', rootMessageId: 'om_trigger', threadId: 'omt_reply',
     } }]);
     else expect(tracked).toEqual([]);
+  });
+
+  it('reconciles a committed private thread receipt after local failure without another POST', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory);
+    store.ensureOwner(APP, OWNER.openId, 0, Date.now());
+    const target = { mode: 'thread', rootMessageId: 'om_trigger' } as const;
+    const source = { ...platformOwnerPolicy.personalBridge!.source!, senderOpenId: OWNER.openId,
+      ownerSelfChat: true as const, replyTarget: target,
+      p2pPeer: { chatId: 'oc_direct', peerOpenId: OWNER.openId, isOwnerSelfChat: true, isExternal: false } };
+    const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: {
+      message_id: 'om_answer', thread_id: 'omt_reply',
+    } } }));
+    const input = {
+      bot, global: { ...globalConfig, personalSubstitute: {
+        ...globalConfig.personalSubstitute, dmReplyMode: 'thread' as const,
+      } },
+      sessionId: 'sess_native', chatId: 'oc_direct', target, text: 'answer',
+      ownerPolicy: { ...ownerPolicy, personalBridge: { ...ownerPolicy.personalBridge, source } },
+      privateBot: privateBotDeps(post), clientRequestId: 'native-thread-effect',
+    };
+    const journal = outputDeliveryJournal(directory, APP);
+    const record = journal.accept(outputSnapshot(APP, {
+      type: 'final_output', sessionId: 'sess_native', turnId: 'om_trigger', lastUuid: 'native-thread-effect', content: 'answer',
+    }), { kind: 'im', context: {} as any, chatId: 'oc_direct', chatType: 'p2p' });
+    expect(journal.claim(record.id, 'fixture-owner')).toBe(true);
+
+    // Fail both the best-effort write inside send and the strict write after the
+    // effect commits. The next effect call must adopt its saved receipt.
+    const original = PersonalSubstituteNativeP2pStore.prototype.trackThread;
+    let failures = 2;
+    vi.spyOn(PersonalSubstituteNativeP2pStore.prototype, 'trackThread').mockImplementation(function (...args) {
+      if (failures-- > 0) throw new Error('injected_transient_track_failure');
+      return original.apply(this, args);
+    });
+    const run = async (current = input) => {
+      const delivered = await journal.effect(record.id, 'fixture-owner', 'substitute-owner-final',
+        hooks => sendSubstituteOwnerFinal({ ...current, effectHooks: hooks }), () => {},
+        { idempotentProvider: 'lark-send-as-user' });
+      reconcileNativeThreadReceipt(current, delivered);
+      return delivered;
+    };
+    await expect(run()).rejects.toThrow('injected_transient_track_failure');
+    expect(post).toHaveBeenCalledOnce();
+    expect(store.trackedThreads(APP, OWNER.openId)).toEqual([]);
+
+    await expect(run()).resolves.toMatchObject({ messageId: 'om_answer', nativeP2pEpoch: 0 });
+    expect(post).toHaveBeenCalledOnce();
+    expect(store.trackedThreads(APP, OWNER.openId)).toMatchObject([{ thread: {
+      chatId: 'oc_direct', rootMessageId: 'om_trigger',
+    } }]);
+
+    // Rebuild the input from a newer global config as worker recovery does. The
+    // saved receipt must retain epoch 0 and refuse resurrection into epoch 1.
+    store.ensureOwner(APP, OWNER.openId, 1, Date.now());
+    const newer = { ...input, global: { ...input.global, personalSubstitute: {
+      ...input.global.personalSubstitute, nativeP2pEpoch: 1,
+    } } };
+    await expect(run(newer)).resolves.toMatchObject({ messageId: 'om_answer', nativeP2pEpoch: 0 });
+    expect(post).toHaveBeenCalledOnce();
+    expect(store.trackedThreads(APP, OWNER.openId)).toEqual([]);
   });
 
   it('sends a signed Markdown post reply as the owner and suppresses its exact echo', async () => {
@@ -432,6 +495,60 @@ describe('native P2P intake with platform owner delivery', () => {
       expect.stringContaining('/om_trigger/reactions/reaction_platform_native'),
       expect.objectContaining({ headers: { authorization: 'Bearer fixture-read-react-token' } }),
     );
+  });
+
+  it('recovers a failed open-alias settlement from the delivered native platform receipt', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory);
+    store.ensureOwner(APP, OWNER.openId, 0, Date.now());
+    const target = { mode: 'thread', rootMessageId: 'om_trigger' } as const;
+    const source = { ...platformOwnerPolicy.personalBridge!.source!, senderOpenId: OWNER.openId,
+      ownerSelfChat: true as const, replyTarget: target, nativeP2pEpoch: 0,
+      p2pPeer: { chatId: 'oc_direct', peerOpenId: OWNER.openId, isOwnerSelfChat: true, isExternal: false } };
+    const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: {
+      message_id: 'om_platform_answer', open_message_id: 'om_open_answer', thread_id: 'omt_alias',
+    } } }));
+    const requestGrant = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        tool: 'lark-cli' as const, unionId: OWNER.unionId,
+        variables: { LARKSUITE_CLI_APP_ID: 'cli_central_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'fixture' },
+        expiresAt: Date.now() + 60_000, grantedScopes: ['im:message.send_as_user'],
+      },
+    }));
+    const input = {
+      bot, global: { ...globalConfig, personalSubstitute: {
+        ...globalConfig.personalSubstitute, transport: 'platform' as const,
+        nativeP2pEnabled: false, dmReplyMode: 'thread' as const, nativeP2pEpoch: 0,
+      } },
+      sessionId: 'sess_native_alias', chatId: 'oc_direct', target, text: 'answer',
+      ownerPolicy: { ...platformOwnerPolicy, personalBridge: { ...platformOwnerPolicy.personalBridge, source } },
+      clientRequestId: 'native-platform-alias', platform: { requestGrant, post },
+    };
+    const original = sessionStore.recordNativeP2pSettlement;
+    let aliasFailures = 2;
+    vi.spyOn(sessionStore, 'recordNativeP2pSettlement').mockImplementation((appId, chatId, messageId, dataDir) => {
+      if (messageId === 'om_open_answer' && aliasFailures-- > 0) throw new Error('injected_alias_settlement_failure');
+      return original(appId, chatId, messageId, dataDir);
+    });
+
+    const receipt = await sendSubstituteOwnerFinal(input);
+    expect(receipt).toMatchObject({
+      messageId: 'om_platform_answer', openMessageId: 'om_open_answer', threadId: 'omt_alias', nativeP2pEpoch: 0,
+    });
+    expect(() => reconcileNativeThreadReceipt(input, receipt)).toThrow('injected_alias_settlement_failure');
+    expect(post).toHaveBeenCalledOnce();
+    expect(hasNativeP2pSettlement(APP, 'oc_direct', 'om_platform_answer', directory)).toBe(true);
+    expect(hasNativeP2pSettlement(APP, 'oc_direct', 'om_open_answer', directory)).toBe(false);
+
+    const recovered = await sendSubstituteOwnerFinal(input);
+    expect(recovered).toMatchObject({
+      messageId: 'om_platform_answer', openMessageId: 'om_open_answer', nativeP2pEpoch: 0,
+    });
+    reconcileNativeThreadReceipt(input, recovered);
+    expect(post).toHaveBeenCalledOnce();
+    expect(hasNativeP2pSettlement(APP, 'oc_direct', 'om_platform_answer', directory)).toBe(true);
+    expect(hasNativeP2pSettlement(APP, 'oc_direct', 'om_open_answer', directory)).toBe(true);
+    expect(store.trackedThreads(APP, OWNER.openId)).toMatchObject([{ thread: { rootMessageId: 'om_trigger' } }]);
   });
 
   it('routes a native progress reminder through the frozen platform post channel', async () => {

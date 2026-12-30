@@ -2382,6 +2382,32 @@ describe('native DM thread discovery', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { status: 200, code: 403 }, { status: 200, code: 230027 },
+    { status: 403, code: 230027 }, { status: 403, code: 99991677 },
+  ])('stops the whole reader for a thread credential failure with HTTP $status and code $code', async ({ status, code }) => {
+    const store = setup(1);
+    const get = vi.fn(async (path: string) => {
+      const url = new URL(path);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      return url.searchParams.get('container_id_type') === 'thread'
+        ? { status, json: { code } } : ok([]);
+    });
+    const resolveToken = vi.fn(async () => ({
+      accessToken: 'fixture-user-token', scopes: [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES],
+    }));
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, vi.fn(), { resolveToken }));
+    poller.start();
+    try {
+      await eventually(() => expect(get.mock.calls.some(call =>
+        new URL(call[0]).searchParams.get('container_id_type') === 'thread')).toBe(true));
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(get.mock.calls.filter(call => new URL(call[0]).pathname.endsWith('/chats'))).toHaveLength(1);
+      expect(resolveToken).toHaveBeenCalledOnce();
+      expect(store.trackedThreads(...ids)).toHaveLength(1);
+    } finally { await poller.stop(); }
+  });
+
   it('learns a topic on a settled root without re-admitting that root or replaying a bot reply', async () => {
     const store = setup();
     const deliver = vi.fn();
@@ -2432,6 +2458,10 @@ describe('native DM thread discovery', () => {
   it.each([
     ['provider error', { status: 503, json: { code: 1 } }, true],
     ['provider error with denial code', { status: 503, json: { code: 230027 } }, true],
+    ['credential code in HTTP 200', { status: 200, json: { code: 230027 } }, true],
+    ['numeric 403 credential code in HTTP 200', { status: 200, json: { code: 403 } }, true],
+    ['credential code in HTTP 403', { status: 403, json: { code: 230027 } }, true],
+    ['resource-local HTTP 403', { status: 403, json: { code: 1 } }, false],
     ['request timeout', { status: 408, json: { code: 1 } }, true],
     ['incomplete response', { ...ok([]), status: 202 }, true],
     ['authorization stopped', { status: 401, json: { code: 99991677 } }, true],

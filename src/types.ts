@@ -310,6 +310,10 @@ export interface SubstituteOwnerTurnPolicy {
       chatMode?: 'group' | 'topic' | 'direct';
       parentMessageId?: string;
       threadId?: string;
+      /** Internal native-poller proof for a first-seen topic root. */
+      nativeTopicRoot?: true;
+      /** Polling generation frozen for this turn; recovery never reads a newer global epoch. */
+      nativeP2pEpoch?: number;
       senderOpenId?: string;
       p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
       replyTarget?: FrozenSessionReplyTarget;
@@ -2343,6 +2347,8 @@ export interface PersonalSubstituteTurnEvidence {
     chatId?: string;
     /** Daemon-polled user-token P2P, not a third-party bridge event. */
     nativeP2p?: true;
+    /** Internal native-poller proof that messageId itself is the topic root. */
+    nativeTopicRoot?: true;
     /** Daemon-polled user-token ordinary/topic group, with no Bot membership. */
     nativeGroup?: true;
   };

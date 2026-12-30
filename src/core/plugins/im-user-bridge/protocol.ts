@@ -584,6 +584,9 @@ export interface ImUserBridgeInboundMessage {
   rootMessageId?: string;
   parentMessageId?: string;
   threadId?: string;
+  /** Internal native-poller proof that this message is the verified topic root.
+   * Generic bridge wire and Bot WS events never supply this marker. */
+  nativeTopicRoot?: true;
   sender: ImUserBridgeInboundSender;
   mentions: ImUserBridgeInboundMention[];
   text: string;

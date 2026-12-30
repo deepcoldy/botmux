@@ -503,19 +503,19 @@ export class PersonalSubstituteNativeP2pPoller {
     if (signal.aborted) throw new Error('native_p2p_iteration_aborted');
     const body = record(response.json);
     const providerCode = typeof body?.code === 'number' ? body.code : Number(body?.code);
-    if (response.status === 429 || RATE_LIMIT_ERROR_CODES.has(providerCode)) {
-      throw new NativeP2pRetryable('rate_limited');
-    }
-    // Only a definitive denial can retire a pending root lookup.
-    if (detail && response.status >= 500) throw new NativeP2pRetryable('provider');
-    // A resource denial must not revoke the entire chat reader. Explicit
-    // credential errors still stop the reader, even on a thread request.
-    if (isolated && response.status !== 401 && (providerCode === 403 || providerCode === 230027
-        || (response.status === 403 && !AUTH_ERROR_CODES.has(providerCode)))) throw new NativeP2pChatFailure();
-    if (response.status === 401 || response.status === 403 || AUTH_ERROR_CODES.has(providerCode)) {
+    // Explicit credential failures outrank every resource-local classification,
+    // including when Feishu wraps them in an HTTP 200/403/5xx response. An
+    // isolated HTTP 403 with a non-credential code remains resource-local.
+    if (response.status === 401 || AUTH_ERROR_CODES.has(providerCode)
+        || (response.status === 403 && !isolated)) {
       this.blockedCredentialKey = auth.credentialKey;
       throw new NativeP2pAuthStopped();
     }
+    if (response.status === 429 || RATE_LIMIT_ERROR_CODES.has(providerCode)) {
+      throw new NativeP2pRetryable('rate_limited');
+    }
+    if (isolated && response.status === 403) throw new NativeP2pChatFailure();
+    if (detail && response.status >= 500) throw new NativeP2pRetryable('provider');
     if (response.status >= 500) {
       if (path.endsWith('/messages')) throw new NativeP2pChatFailure();
       throw new NativeP2pRetryable('provider');
@@ -654,6 +654,11 @@ export class PersonalSubstituteNativeP2pPoller {
         },
       },
     );
+    // A provider-verified topic root is anchored to itself even when its old
+    // timeline quote fields point elsewhere. Children keep their exact evidence.
+    const topicRoot = isThreadRoot(raw, chat.chatId);
+    const rootMessageId = topicRoot ? messageId : nonEmptyString(raw.root_id);
+    const parentMessageId = topicRoot ? undefined : nonEmptyString(raw.parent_id);
     return {
       messageId,
       createdAtMs,
@@ -673,8 +678,9 @@ export class PersonalSubstituteNativeP2pPoller {
           p2pPeer: { chatId: chat.chatId, peerOpenId, isOwnerSelfChat, isExternal: chat.isExternal },
           ...(isOwnerSelfChat ? { ownerSelfChat: { chatId: chat.chatId, peerOpenId } } : {}),
         } : {}),
-        ...(nonEmptyString(raw.root_id) ? { rootMessageId: nonEmptyString(raw.root_id) } : {}),
-        ...(nonEmptyString(raw.parent_id) ? { parentMessageId: nonEmptyString(raw.parent_id) } : {}),
+        ...(rootMessageId ? { rootMessageId } : {}),
+        ...(parentMessageId ? { parentMessageId } : {}),
+        ...(topicRoot ? { nativeTopicRoot: true as const } : {}),
         ...(nonEmptyString(raw.thread_id) ? { threadId: nonEmptyString(raw.thread_id) } : {}),
         ...(nonEmptyString(raw.upper_message_id) ? { forwarded: true } : {}),
         sender: { ...sender, isSelf: self },
@@ -714,11 +720,12 @@ export class PersonalSubstituteNativeP2pPoller {
         if (!this.store.updateThread(appId, owner.openId, active.epoch, thread, 'claim')) throw new NativeP2pChatFailure();
       } else this.store.claimMessage(appId, owner.openId, chatId, messageId);
       try {
-        // Chat-list topic roots are discovery evidence only. Settle them so
-        // a restart cannot keep a pre-existing claim or page pinned forever.
-        const route = thread
-          ? !converted.ownerOutboundEcho && !isPersonalSubstituteOwnerMessage(appId, chatId, messageId)
-          : !converted.message.threadId;
+        // readChat has already rejected every non-root with a thread id. A
+        // first-seen root without a durable outcome still needs its opening
+        // admission; discovery-only settlement is reserved for known outcomes.
+        // Thread echoes and known owner receipts remain observation-only.
+        const route = !thread
+          || (!converted.ownerOutboundEcho && !isPersonalSubstituteOwnerMessage(appId, chatId, messageId));
         if (route) {
           await this.options.deliver(converted.message, {
             nativeP2p: true,

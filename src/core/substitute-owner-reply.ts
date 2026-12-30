@@ -276,29 +276,87 @@ export function personalOwnerDeliveryRequestId(
   return createHash('sha256').update(JSON.stringify([appId, ownerUnionId, chatId, sourceMessageId, phase])).digest('hex');
 }
 
+export interface SubstituteOwnerFinalReceipt {
+  messageId: string;
+  pluginId?: string;
+  /** Native platform alias retained for post-commit settlement recovery. */
+  openMessageId?: string;
+  /** Provider topic evidence; absence is repaired by the bounded root lookup. */
+  threadId?: string;
+  /** Frozen at the original turn. A saved effect never adopts a newer global epoch. */
+  nativeP2pEpoch?: number;
+}
+
+function nativeThreadReceiptFields(
+  input: SubstituteOwnerFinalInput, openMessageId: string | undefined, threadId: string | undefined,
+  allowCurrentEpoch: boolean,
+) {
+  const source = input.ownerPolicy?.personalBridge?.source;
+  if (!source?.nativeP2p || input.target.mode !== 'thread') return {};
+  const epoch = source.nativeP2pEpoch !== undefined
+    ? source.nativeP2pEpoch
+    : allowCurrentEpoch ? input.global.personalSubstitute?.nativeP2pEpoch ?? 0 : undefined;
+  return {
+    ...(openMessageId ? { openMessageId } : {}),
+    ...(source.threadId ?? threadId ? { threadId: source.threadId ?? threadId } : {}),
+    ...(epoch !== undefined ? { nativeP2pEpoch: epoch } : {}),
+  };
+}
+
 // The outbox can commit before either local write. Repeat both on recovery
 // without repeating the POST, even if the topic id still needs a root lookup.
-function recordNativeThreadReceipt(
-  input: SubstituteOwnerFinalInput, messageId: string, openMessageId?: string, threadId?: string,
+function writeNativeThreadReceipt(
+  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+  onError: (stage: 'settlement' | 'registration', error: unknown) => void,
 ): void {
   const source = input.ownerPolicy?.personalBridge?.source;
   const ownerId = input.ownerPolicy?.personalOwner?.openId;
   if (!source?.nativeP2p || input.target.mode !== 'thread' || !ownerId) return;
-  try {
-    for (const id of new Set([messageId, openMessageId])) {
-      if (id) recordNativeP2pSettlement(input.bot.larkAppId, input.chatId, id, config.session.dataDir);
-    }
-  } catch { logger.warn('[personal-substitute] failed to persist native thread echo settlement'); }
+  for (const id of new Set([receipt.messageId, receipt.openMessageId])) {
+    if (!id) continue;
+    try { recordNativeP2pSettlement(input.bot.larkAppId, input.chatId, id, config.session.dataDir); }
+    catch (error) { onError('settlement', error); }
+  }
+  const epoch = receipt.nativeP2pEpoch;
+  if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) {
+    // Legacy receipts without a frozen epoch may settle their ids, but must not
+    // re-enter a new polling generation. The chat-list discovery fallback remains.
+    logger.warn('[personal-substitute] native thread receipt lacks a frozen epoch');
+    return;
+  }
   try {
     const now = Date.now();
-    new PersonalSubstituteNativeP2pStore(config.session.dataDir).trackThread(
-      input.bot.larkAppId, ownerId, input.global.personalSubstitute?.nativeP2pEpoch ?? 0,
+    const registered = new PersonalSubstituteNativeP2pStore(config.session.dataDir).trackThread(
+      input.bot.larkAppId, ownerId, epoch,
       { chatId: input.chatId, rootMessageId: input.target.rootMessageId,
-        threadId: source.threadId ?? threadId, lastActivityMs: now }, now);
-  } catch { logger.warn('[personal-substitute] failed to register native thread receipt'); }
+        threadId: source.threadId ?? receipt.threadId, lastActivityMs: now }, now);
+    // A false result is an epoch/capacity/binding decision, not a transient I/O
+    // failure. Never rebind an old reply into a newer polling epoch.
+    if (!registered) logger.warn('[personal-substitute] native thread receipt was not registered');
+  } catch (error) { onError('registration', error); }
 }
 
-export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId?: string }> {
+function recordNativeThreadReceipt(
+  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+): void {
+  writeNativeThreadReceipt(input, receipt, (stage, _error) => {
+    logger.warn(stage === 'settlement'
+      ? '[personal-substitute] failed to persist native thread echo settlement'
+      : '[personal-substitute] failed to register native thread receipt');
+  });
+}
+
+/** Run only after the provider receipt is durable. Both production callers invoke
+ * this after sendSubstituteOwnerFinal: the guest draft stays recoverable, while a
+ * delivered output effect replays this local write without dispatching another
+ * POST. Raw local errors deliberately retain that recovery path. */
+export function reconcileNativeThreadReceipt(
+  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+): void {
+  writeNativeThreadReceipt(input, receipt, (_stage, error) => { throw error; });
+}
+
+export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<SubstituteOwnerFinalReceipt> {
   const source = input.ownerPolicy?.personalBridge?.source;
   const personal = applyGuestToolPolicyToPersonalSubstitute(input.global.personalSubstitute, input.bot);
   const phase = input.phase ?? 'final';
@@ -342,8 +400,12 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
       if (prior.target !== target) throw new SubstituteOwnerSendError('reply_target_mismatch');
       input.assertCurrent?.();
       assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
-      recordNativeThreadReceipt(input, prior.messageId, prior.openMessageId);
-      return { messageId: prior.messageId };
+      const receipt = {
+        messageId: prior.messageId,
+        ...nativeThreadReceiptFields(input, prior.openMessageId, undefined, false),
+      };
+      recordNativeThreadReceipt(input, receipt);
+      return receipt;
     }
   }
   let attempted = false;
@@ -548,9 +610,13 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
       logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${delivered.messageId}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  recordNativeThreadReceipt(input, delivered.messageId, openMessageId, threadId);
+  const receipt = {
+    ...delivered,
+    ...nativeThreadReceiptFields(input, openMessageId, threadId, true),
+  };
+  recordNativeThreadReceipt(input, receipt);
   if (receiptFailed) throw ambiguous('receipt_persist_failed');
-  return delivered;
+  return receipt;
 }
 
 export const personalSubstituteReminders = new PersonalSubstituteReminders(sendSubstituteOwnerFinal);

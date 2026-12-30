@@ -314,7 +314,7 @@ import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, pru
 import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { personalFinalFormat } from './personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
-import { personalSubstituteReminders, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
+import { personalSubstituteReminders, reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
@@ -52316,33 +52316,36 @@ function deliverFinalOutput(
       }
       assertFinalStillNeeded();
       const ownerReplyFile = sendReplyFile ? imageFallback.replyFile : undefined;
+      const ownerFinalInput: SubstituteOwnerFinalInput | undefined = substituteOwnerTurn ? {
+        bot: getBot(ds.larkAppId).config,
+        global: readGlobalConfig({ fresh: true }),
+        sessionId: ds.session.sessionId,
+        chatId: ds.chatId,
+        target: substituteOwnerTarget,
+        ownerPolicy,
+        text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
+          localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
+        ...(ownerReplyFile ? { attachments: [{
+          kind: 'file' as const,
+          name: 'reply.md',
+          mimeType: 'text/markdown',
+          dataBase64: ownerReplyFile.bytes.toString('base64'),
+          size: ownerReplyFile.bytes.length,
+        }] } : {}),
+        clientRequestId: deliveryReplyOptions.uuid,
+        readLiveGlobal: () => readGlobalConfig({ fresh: true }),
+        assertCurrent: () => {
+          if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
+          const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
+          if (policy?.personal === true && isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId)) {
+            throw new SubstituteOwnerSendError('chat_paused');
+          }
+        },
+      } : undefined;
       const sendOwner = (effectHooks?: import('../services/output-delivery-journal.js').OutputProviderEffectHooks) =>
         sendSubstituteOwnerFinal({
-          bot: getBot(ds.larkAppId).config,
-          global: readGlobalConfig({ fresh: true }),
-          sessionId: ds.session.sessionId,
-          chatId: ds.chatId,
-          target: substituteOwnerTarget,
-          ownerPolicy,
-          text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
-            localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
-          ...(ownerReplyFile ? { attachments: [{
-            kind: 'file' as const,
-            name: 'reply.md',
-            mimeType: 'text/markdown',
-            dataBase64: ownerReplyFile.bytes.toString('base64'),
-            size: ownerReplyFile.bytes.length,
-          }] } : {}),
-          clientRequestId: deliveryReplyOptions.uuid,
-          readLiveGlobal: () => readGlobalConfig({ fresh: true }),
+          ...ownerFinalInput!,
           ...(effectHooks ? { effectHooks } : {}),
-          assertCurrent: () => {
-            if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
-            const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
-            if (policy?.personal === true && isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId)) {
-              throw new SubstituteOwnerSendError('chat_paused');
-            }
-          },
         });
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
@@ -52353,6 +52356,12 @@ function deliverFinalOutput(
               : undefined)
           : await sendOwner()
         : undefined;
+      if (substituteOwnerDelivery?.messageId && ownerFinalInput) {
+        // The selected provider journal has committed before this line. If local
+        // topic bookkeeping fails, output recovery returns the saved effect and
+        // reaches this line again without invoking sendOwner or another POST.
+        reconcileNativeThreadReceipt(ownerFinalInput, substituteOwnerDelivery);
+      }
       if (ds.session.substitutePersonalBridge && substituteOwnerDelivery?.messageId
           && !msg.turnFailed && !msg.codexAppCancelled && !msg.emptyCompletedNotice) {
         personalSubstituteReactions.delivered(ds.larkAppId, ds.chatId, ownerPolicy);

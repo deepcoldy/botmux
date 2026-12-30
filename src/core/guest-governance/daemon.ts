@@ -13,7 +13,7 @@ import { composeEffectiveSubstituteMode, resolveEffectiveSubstituteMode } from '
 import { tieredForScene } from '../personal-substitute-config.js';
 import { matchesPersonalPeer, planPersonalReply } from '../personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from '../personal-substitute-reactions.js';
-import { personalOwnerDeliveryRequestId, personalSubstituteReminders, sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../substitute-owner-reply.js';
+import { personalOwnerDeliveryRequestId, personalSubstituteReminders, reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from '../substitute-owner-reply.js';
 import { outputDeliveryJournal } from '../../services/output-delivery-journal.js';
 import { scopedGuestTools } from '../plugins/mcp/guest-tools.js';
 import { boundOwner } from './identity.js';
@@ -131,12 +131,16 @@ function createService(appId: string, bindings: GuestBindings) {
         return;
       }
       let receipt;
+      const deliveryInput: SubstituteOwnerFinalInput = {
+        bot: bot(), global: readGlobalConfig(), readLiveGlobal: () => readGlobalConfig({ fresh: true, strict: true }),
+        sessionId: key, chatId: origin.chatId, ...origin.delivery!, clientRequestId: key, text,
+        phase: final ? 'final' : 'draft', assertCurrent: () => assertCurrent(origin),
+      };
       try {
-        receipt = await sendSubstituteOwnerFinal({
-          bot: bot(), global: readGlobalConfig(), readLiveGlobal: () => readGlobalConfig({ fresh: true, strict: true }),
-          sessionId: key, chatId: origin.chatId, ...origin.delivery!, clientRequestId: key, text,
-          phase: final ? 'final' : 'draft', assertCurrent: () => assertCurrent(origin),
-        });
+        receipt = await sendSubstituteOwnerFinal(deliveryInput);
+        // The provider journal is already durable. A local failure keeps the
+        // guest draft recoverable and never re-enters execution or the POST.
+        if (receipt?.messageId) reconcileNativeThreadReceipt(deliveryInput, receipt);
       } catch (error) {
         if (error instanceof SubstituteOwnerSendError && error.uncertain) ledger.deliveryUncertain(key);
         throw error;

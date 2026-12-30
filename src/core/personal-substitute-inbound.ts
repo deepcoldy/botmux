@@ -1001,6 +1001,7 @@ export function createPersonalSubstituteInboundDelivery(
             ...(parentMessageId ? { parentMessageId } : {}),
             ...(message.threadId ? { threadId: message.threadId } : {}),
             ...(rootMessageId ? { rootMessageId } : {}),
+            ...(message.nativeTopicRoot ? { nativeTopicRoot: true as const } : {}),
             ...(openMessageId ? { openMessageId } : {}),
             providerChatId,
             ...(openChatId ? { openChatId } : {}),

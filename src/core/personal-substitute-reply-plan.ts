@@ -11,6 +11,8 @@ export interface PersonalReplyPosition {
   rootMessageId?: string;
   parentMessageId?: string;
   threadId?: string;
+  /** Internal-only provider root proof, never inferred from id equality alone. */
+  nativeTopicRoot?: true;
   ownerSelfChat?: boolean;
 }
 
@@ -101,8 +103,12 @@ export function planPersonalReplyForAdmission(
   const { chatId, messageId, rootMessageId, parentMessageId, threadId } = source;
   if (source.chatType !== 'p2p' || source.chatMode !== 'direct') return;
   if (threadId !== undefined) {
+    // The chat reader marks a verified root and normalizes it to itself. Id
+    // equality without that internal proof remains malformed, never a plain DM.
+    const verifiedRoot = source.nativeTopicRoot === true;
     if (!isNativeTopicId(threadId) || !rootMessageId || !/^om_[\w-]+$/.test(rootMessageId)
-        || rootMessageId === messageId || (parentMessageId !== undefined && parentMessageId !== rootMessageId)) return;
+        || verifiedRoot !== (rootMessageId === messageId)
+        || (parentMessageId !== undefined && parentMessageId !== rootMessageId)) return;
     return { scope: 'thread', anchor: rootMessageId, target: { mode: 'thread', rootMessageId } };
   }
   const mode = config.dmReplyMode ?? (config.replyMode === 'thread' ? 'plain' : 'quote');

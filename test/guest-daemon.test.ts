@@ -49,6 +49,7 @@ vi.mock('../src/core/substitute-owner-reply.js', async () => ({
   ),
   SubstituteOwnerSendError: class extends Error { uncertain = true; },
   sendSubstituteOwnerFinal: (input: any) => { input.assertCurrent(); return state.answer(input); },
+  reconcileNativeThreadReceipt: () => {},
 }));
 vi.mock('../src/im/lark/client.js', () => {
   const text = (id: string, root = 'om_topic') => ({ message_id: id, root_id: root, chat_id: 'oc_test',

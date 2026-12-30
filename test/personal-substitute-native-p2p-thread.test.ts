@@ -184,6 +184,25 @@ it('opens a self DM thread, rediscovers only its children and continues the same
   expect(fixture.agent).not.toHaveBeenCalled();
 });
 
+it('admits a prefixed first-seen topic root exactly once across restarts', async () => {
+  chats = [{ ...message('om_root', 'ask investigate'), thread_id: 'omt_topic', thread_message_position: '-1' }];
+  await tick();
+  expect(turns.map(t => t.messageId)).toEqual(['om_root']);
+  expect(turns[0]).toMatchObject({ scope: 'thread', anchor: 'om_root' });
+  expect(turns[0].substituteTrigger?.ownerPolicy?.personalBridge?.source).toMatchObject({
+    nativeTopicRoot: true, nativeP2pEpoch: 0,
+  });
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(fixture.post.mock.calls[0][0]).toContain('/messages/om_root/reply');
+  expect(fixture.post.mock.calls[0][1]).toMatchObject({ reply_in_thread: true });
+  expect(hasNativeP2pSettlement(app, chat, 'om_root', directory)).toBe(true);
+
+  // The visible root and a fresh reader must not create a second turn or POST.
+  await tick();
+  expect(turns.map(t => t.messageId)).toEqual(['om_root']);
+  expect(fixture.post).toHaveBeenCalledOnce();
+});
+
 it('finds a manually opened thread independently of the chat watermark and rejects mismatched rows', async () => {
   fixture.settings.dmReplyMode = 'quote';
   chats = [{ ...message('om_root', 'ordinary'), thread_id: 'omt_topic', thread_message_position: '-1' }];
@@ -228,6 +247,52 @@ it('binds native peer proof to the guest approval and retains the root on the ne
   for (const [url, body] of fixture.post.mock.calls) {
     expect(url).toContain('/messages/om_root/reply');
     expect(body.reply_in_thread).toBe(true);
+  }
+});
+
+it('recovers a committed guest thread receipt without rerunning the approved tool or POST', async () => {
+  peer = 'ou_guest';
+  chats = [message('om_root')];
+  await tick();
+  const card = JSON.parse(fixture.ask.mock.calls[0][2]);
+  const decision = cardDecision(app, { operator: { open_id: owner.openId },
+    context: { open_chat_id: 'oc_approval', open_message_id: 'om_card' }, action: { value: card.elements[1].actions[0].value } })!;
+
+  // Restart with only the interval clock controlled. The approved execution and
+  // all storage/provider components remain real.
+  close();
+  await Promise.resolve();
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  close = startGuestGovernance(app);
+  const ledger = new GuestLedger(join(directory, 'guest-governance', readdirSync(join(directory, 'guest-governance'))[0]));
+  const original = PersonalSubstituteNativeP2pStore.prototype.trackThread;
+  let failures = 2;
+  vi.spyOn(PersonalSubstituteNativeP2pStore.prototype, 'trackThread').mockImplementation(function (...args) {
+    if (failures-- > 0) throw new Error('injected_transient_track_failure');
+    return original.apply(this, args);
+  });
+  try {
+    expect(await decideGuestTask(decision.id, decision.input)).toBe(true);
+    await vi.waitFor(() => {
+      expect(fixture.post).toHaveBeenCalledOnce();
+      expect(failures).toBe(0);
+    });
+    expect(fixture.execute).toHaveBeenCalledOnce();
+
+    // Recovery may already have run while waitFor advances the fake interval.
+    // Assert only stable outcomes, never race an intermediate ledger snapshot.
+    await vi.advanceTimersByTimeAsync(30_001);
+    await vi.waitFor(() => expect(ledger.read(decision.id)?.state).toBe('completed'));
+    expect(fixture.execute).toHaveBeenCalledOnce();
+    expect(fixture.post).toHaveBeenCalledOnce();
+    expect(new PersonalSubstituteNativeP2pStore(directory).trackedThreads(app, owner.openId)).toMatchObject([
+      { thread: { rootMessageId: 'om_root' } },
+    ]);
+  } finally {
+    ledger.close();
+    close();
+    close = () => {};
+    vi.useRealTimers();
   }
 });
 
@@ -386,7 +451,7 @@ it('repairs a committed delivery after restart without another POST or a visible
   expect(store.cursor(app, owner.openId, chat)?.watermarkMs).toBe(now + 5000);
   expect(store.trackedThreads(app, owner.openId)).toEqual([]);
   for (let i = 0; i < 2; i++) {
-    await expect(sendSubstituteOwnerFinal(replay)).resolves.toEqual({ messageId: 'om_sent' });
+    await expect(sendSubstituteOwnerFinal(replay)).resolves.toMatchObject({ messageId: 'om_sent' });
   }
   expect(fixture.post).not.toHaveBeenCalled();
   expect(store.trackedThreads(app, owner.openId)).toMatchObject([{ thread: { rootMessageId: 'om_root' } }]);
