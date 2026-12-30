@@ -9398,13 +9398,48 @@ function persistPendingCompactStatus(ds: DaemonSession, pending: Session['pendin
 }
 
 /**
+ * Arm the tracker entry from a persisted row without deciding its terminal
+ * phase. Returns the entry (including an existing in-memory one).
+ */
+function armPendingCompactStatus(ds: DaemonSession): CompactStatusEntry | undefined {
+  if (typeof compactStatusTracker === 'undefined') return undefined;
+  const pending = ds.session.pendingCompactStatus;
+  if (!pending) return undefined;
+  const existing = compactStatusTracker.peek(ds.session.sessionId);
+  if (existing) return existing;
+  const entry: CompactStatusEntry = {
+    sessionId: ds.session.sessionId,
+    anchor: pending.anchor,
+    larkAppId: pending.larkAppId,
+    ...(pending.turnId ? { turnId: pending.turnId } : {}),
+    startedAtMs: pending.startedAtMs,
+    deadlineMs: pending.deadlineMs,
+    phase: 'compacting',
+    ...(pending.messageId ? { messageId: pending.messageId } : {}),
+  };
+  compactStatusTracker.arm(entry);
+  return entry;
+}
+
+/**
  * Move a pending compaction status to a terminal phase and patch its card.
  * The phase is written onto the entry in place, so a card that is still being
  * posted when the outcome arrives shows the right phase once its id lands.
  */
 function settleCompactStatus(sessionId: string, phase: CompactStatusPhase): void {
   if (typeof compactStatusTracker === 'undefined') return;
-  const entry = compactStatusTracker.settle(sessionId, phase);
+  let entry = compactStatusTracker.settle(sessionId, phase);
+  if (!entry) {
+    // A completion signal can arrive during the restart window before the
+    // worker-ready adoption runs (the IPC server listens before restore).
+    // Lazily adopt the persisted row so the authoritative signal still closes
+    // the card instead of being dropped.
+    const ds = findActiveBySessionId(sessionId);
+    if (ds?.session.pendingCompactStatus) {
+      const adopted = armPendingCompactStatus(ds);
+      if (adopted) entry = compactStatusTracker.settle(sessionId, phase);
+    }
+  }
   if (!entry) return;
   patchCompactStatusCard(entry, phase);
   const ds = findActiveBySessionId(sessionId);
@@ -9458,12 +9493,17 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
     ).then(messageId => {
       if (!messageId) return;
       entry.messageId = messageId;
-      compactStatusTracker.attachMessage(entry.sessionId, messageId);
-      // Persist the message id too: a daemon that restarts before the status
-      // settles must still know which card to close.
-      const pending = ds.session.pendingCompactStatus;
-      if (pending && pending.startedAtMs === now) {
-        persistPendingCompactStatus(ds, { ...pending, messageId });
+      // A second arm may have superseded this entry while the post was in
+      // flight. Only attach the id when the tracker still owns THIS entry,
+      // otherwise the old card's id would patch the new compaction's card.
+      if (compactStatusTracker.peek(entry.sessionId) === entry) {
+        compactStatusTracker.attachMessage(entry.sessionId, messageId);
+        // Persist the message id too: a daemon that restarts before the status
+        // settles must still know which card to close.
+        const pending = ds.session.pendingCompactStatus;
+        if (pending && pending.startedAtMs === now) {
+          persistPendingCompactStatus(ds, { ...pending, messageId });
+        }
       }
       // The completion signal can land while the card is still being posted.
       if (entry.phase !== 'compacting') patchCompactStatusCard(entry, entry.phase);
@@ -9480,31 +9520,39 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
 /**
  * Re-arm a compaction status that outlived its daemon.
  *
- * The CLI a compaction runs in dies with the daemon, so a compaction that was
- * still "compacting" across a restart can no longer report back: it is closed
- * as interrupted. The persisted message id is what makes that possible.
+ * With tmux/hc persistent backends the CLI can survive a daemon restart and a
+ * late SessionStart(compact) may still arrive; before the deadline it stays
+ * armed so that signal closes the card. Past the deadline the compaction can no
+ * longer be correlated, so the card is closed as interrupted. The persisted
+ * message id is what makes that patch possible.
  */
 function adoptPendingCompactStatus(ds: DaemonSession): void {
-  if (typeof compactStatusTracker === 'undefined') return;
+  const entry = armPendingCompactStatus(ds);
+  if (!entry) return;
   const pending = ds.session.pendingCompactStatus;
   if (!pending) return;
-  if (compactStatusTracker.peek(ds.session.sessionId)) return;
-  const entry: CompactStatusEntry = {
-    sessionId: ds.session.sessionId,
-    anchor: pending.anchor,
-    larkAppId: pending.larkAppId,
-    ...(pending.turnId ? { turnId: pending.turnId } : {}),
-    startedAtMs: pending.startedAtMs,
-    deadlineMs: pending.deadlineMs,
-    phase: 'compacting',
-    ...(pending.messageId ? { messageId: pending.messageId } : {}),
-  };
-  compactStatusTracker.arm(entry);
   if (pending.deadlineMs <= Date.now()) {
     settleCompactStatus(ds.session.sessionId, 'interrupted');
     return;
   }
   logger.warn(`[compact-status] re-adopted the pending compaction status of session ${ds.session.sessionId.substring(0, 12)} after a restart`);
+}
+
+/**
+ * Re-adopt every persisted status after session restore, independent of a
+ * worker becoming ready (a worker that never spawns must not leave the row
+ * and its card unmanaged until the 60s sweep, which only sees memory entries).
+ */
+function adoptAllPendingCompactStatuses(larkAppId: string): void {
+  if (typeof compactStatusTracker === 'undefined') return;
+  for (const ds of activeSessions.values()) {
+    if (ds.larkAppId !== larkAppId) continue;
+    try {
+      adoptPendingCompactStatus(ds);
+    } catch (error) {
+      logger.warn(`[compact-status] startup adoption failed for ${ds.session.sessionId.substring(0, 12)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 }
 
 /** Settle every compaction status that never got its completion signal. */
@@ -48971,6 +49019,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // Run only after restore populated activeSessions: running this before the
   // awaited restore would mark every pending record dispatch_failed.
   scheduleCompletionProposalStartupRecovery(cfg.larkAppId);
+
+  // Re-arm compaction status cards persisted by a previous daemon generation
+  // before any worker-ready edge (the IPC server already accepts compact hooks).
+  try {
+    adoptAllPendingCompactStatuses(cfg.larkAppId);
+  } catch (error) {
+    logger.warn(`[compact-status] startup adoption sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   // Recover target-owned launch operations only after the canonical session
   // registry exists. Start is checkpointed, so re-entry resumes pre-launch

@@ -4,7 +4,9 @@ import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import {
   CompactPassthroughTurnTracker,
   isCompactPassthroughTurnEligible,
+  isCompactPassthroughSupported,
 } from '../src/core/compact-passthrough-turn.js';
+import { isHumanInboundTurnId } from '../src/core/reply-target.js';
 import { isCompactCommandContent } from '../src/core/passthrough-commands.js';
 import { classifyRawDispatchFailure } from '../src/core/raw-dispatch-failure.js';
 import { claudeSwitchKindForCommand } from '../src/utils/claude-switch-confirm.js';
@@ -136,6 +138,8 @@ function createCompactWorkerHarness(opts: {
     turnExecutionClock,
     compactPassthroughTurnTracker,
     isCompactPassthroughTurnEligible,
+    isCompactPassthroughSupported,
+    isHumanInboundTurnId,
     isCompactCommandContent,
     COMPACT_PASSTHROUGH_TIMEOUT_MS: 5 * 60_000,
     lateStartupSessionStartFollowsFallbackWrite,
@@ -319,7 +323,7 @@ describe('isCompactPassthroughTurnEligible', () => {
 describe('CompactPassthroughTurnTracker state invariants', () => {
   it('settles a pending compaction turn exactly once', () => {
     const tracker = new CompactPassthroughTurnTracker();
-    tracker.arm({ turnId: 'om_compact_1', cliSpawnGeneration: 1, armedAtMs: 1_000 });
+    tracker.arm({ turnId: 'om_compact_1', cliSpawnGeneration: 1, armedAtMs: 1_000, human: true });
 
     const completed = tracker.takeCompleted({
       cliSpawnGeneration: 1,
@@ -333,8 +337,8 @@ describe('CompactPassthroughTurnTracker state invariants', () => {
     // Claude compacts one request at a time and the CLI input queue is FIFO, so
     // one SessionStart(compact) closes the oldest round only.
     const tracker = new CompactPassthroughTurnTracker();
-    tracker.arm({ turnId: 'om_old', cliSpawnGeneration: 1, armedAtMs: 1_000 });
-    tracker.arm({ turnId: 'om_new', cliSpawnGeneration: 1, armedAtMs: 2_000 });
+    tracker.arm({ turnId: 'om_old', cliSpawnGeneration: 1, armedAtMs: 1_000, human: true });
+    tracker.arm({ turnId: 'om_new', cliSpawnGeneration: 1, armedAtMs: 2_000, human: true });
 
     const first = tracker.takeCompleted({
       cliSpawnGeneration: 1,
@@ -353,10 +357,10 @@ describe('CompactPassthroughTurnTracker state invariants', () => {
 
   it('never settles a turn of an older CLI generation and skips already-settled turns', () => {
     const tracker = new CompactPassthroughTurnTracker();
-    tracker.arm({ turnId: 'om_gen1', cliSpawnGeneration: 1, armedAtMs: 1_000 });
+    tracker.arm({ turnId: 'om_gen1', cliSpawnGeneration: 1, armedAtMs: 1_000, human: true });
     expect(tracker.takeCompleted({ cliSpawnGeneration: 2, alreadySettled: () => false })).toEqual([]);
 
-    tracker.arm({ turnId: 'om_gen2', cliSpawnGeneration: 2, armedAtMs: 2_000 });
+    tracker.arm({ turnId: 'om_gen2', cliSpawnGeneration: 2, armedAtMs: 2_000, human: true });
     expect(tracker.takeCompleted({
       cliSpawnGeneration: 2,
       alreadySettled: turnId => turnId === 'om_gen2',
@@ -365,8 +369,8 @@ describe('CompactPassthroughTurnTracker state invariants', () => {
 
   it('expires only the turns that waited past the bound', () => {
     const tracker = new CompactPassthroughTurnTracker();
-    tracker.arm({ turnId: 'om_old', cliSpawnGeneration: 1, armedAtMs: 1_000 });
-    tracker.arm({ turnId: 'om_new', cliSpawnGeneration: 1, armedAtMs: 50_000 });
+    tracker.arm({ turnId: 'om_old', cliSpawnGeneration: 1, armedAtMs: 1_000, human: true });
+    tracker.arm({ turnId: 'om_new', cliSpawnGeneration: 1, armedAtMs: 50_000, human: true });
 
     const expired = tracker.takeExpired(301_000, 5 * 60_000);
     expect(expired.map(entry => entry.turnId)).toEqual(['om_old']);
@@ -375,7 +379,7 @@ describe('CompactPassthroughTurnTracker state invariants', () => {
 
   it('drops a turn another path already settled', () => {
     const tracker = new CompactPassthroughTurnTracker();
-    tracker.arm({ turnId: 'om_compact_1', cliSpawnGeneration: 1, armedAtMs: 1_000 });
+    tracker.arm({ turnId: 'om_compact_1', cliSpawnGeneration: 1, armedAtMs: 1_000, human: true });
     tracker.drop('om_compact_1');
     expect(tracker.peek()).toEqual([]);
   });
@@ -490,15 +494,52 @@ describe('worker /compact passthrough turn lifecycle', () => {
     expect(h.terminals()).toEqual([]);
   });
 
-  it('does not arm a compaction turn for the daemon own maintenance round', async () => {
+  it('keeps a daemon maintenance round as a silent FIFO marker and emits no terminal', async () => {
     // The daemon announces its own maintenance rounds itself (status card /
-    // idle notice); a second terminal here would only add noise.
+    // idle notice); the worker must not add a terminal, but the marker keeps
+    // FIFO order so a maintenance compact ahead of a human one consumes the
+    // first completion signal.
     const h = createCompactWorkerHarness({ cliId: 'claude-code' });
     await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'auto-compact:abc' });
 
-    expect(h.tracker.peek()).toEqual([]);
+    expect(h.tracker.peek().map(e => ({ turnId: e.turnId, human: e.human }))).toEqual([
+      { turnId: 'auto-compact:abc', human: false },
+    ]);
 
     h.scope.settleCompletedCompactPassthroughTurns();
     expect(h.terminals()).toEqual([]);
+    expect(h.tracker.peek()).toEqual([]);
+  });
+
+  it('does not fail a silent maintenance marker on timeout', async () => {
+    const h = createCompactWorkerHarness({ cliId: 'claude-code' });
+    await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'auto-compact:abc' });
+
+    vi.advanceTimersByTime(5 * 60_000);
+
+    expect(h.terminals()).toEqual([]);
+    expect(h.tracker.peek()).toEqual([]);
+  });
+
+  it('attributes the first completion signal to the maintenance compact ahead of the human one', async () => {
+    const h = createCompactWorkerHarness({ cliId: 'claude-code' });
+    // Threshold auto-compact is written first and keeps running; the human's
+    // `/compact` is queued behind it in the same CLI input queue.
+    await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'auto-compact:xyz' });
+    await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'om_human_compact' });
+
+    // Signal #1 closes the maintenance round: no worker terminal, human stays.
+    h.scope.settleCompletedCompactPassthroughTurns();
+    expect(h.terminals()).toEqual([]);
+    expect(h.tracker.peek().map(e => e.turnId)).toEqual(['om_human_compact']);
+
+    // Signal #2 closes the human round and emits exactly one terminal.
+    h.scope.settleCompletedCompactPassthroughTurns();
+    expect(h.terminals().map(m => m.turnId)).toEqual(['om_human_compact']);
+    expect(h.terminals()[0]).toEqual(expect.objectContaining({
+      status: 'completed',
+      outputDisposition: 'nothing_to_send',
+    }));
+    expect(h.tracker.peek()).toEqual([]);
   });
 });

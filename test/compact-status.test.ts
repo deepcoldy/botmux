@@ -45,6 +45,12 @@ function daemonScope(overrides: Record<string, unknown> = {}) {
   scope.settleCompactStatus = loadDaemonFunction<
     (sessionId: string, phase: CompactStatusPhase) => void
   >('settleCompactStatus', scope);
+  scope.armPendingCompactStatus = loadDaemonFunction<(ds: unknown) => unknown>(
+    'armPendingCompactStatus', scope,
+  );
+  scope.adoptAllPendingCompactStatuses = loadDaemonFunction<(larkAppId: string) => void>(
+    'adoptAllPendingCompactStatuses', scope,
+  );
   scope.startCompactStatus = loadDaemonFunction<
     (ds: unknown, turnId?: string) => void
   >('startCompactStatus', scope);
@@ -303,6 +309,90 @@ describe('daemon compaction status survives a daemon restart', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(updateMessage).toHaveBeenCalledTimes(1);
     expect(cardBody(updateMessage.mock.calls[0]![2] as string)).toBe(t('compact_status.card.completed'));
+  });
+
+  it('closes a persisted row when the signal arrives before worker-ready adoption', () => {
+    // The IPC server accepts hooks during the restart window before the
+    // onSessionWorkerReady adoption runs; the signal must not be dropped.
+    const ds = liveDaemonSession();
+    (ds.session as { pendingCompactStatus?: unknown }).pendingCompactStatus = {
+      anchor: 'om_root',
+      larkAppId: 'app-compact-status',
+      startedAtMs: Date.now(),
+      deadlineMs: Date.now() + COMPACT_STATUS_TIMEOUT_MS,
+      messageId: 'om_card',
+    };
+    const { scope, updateMessage } = daemonScope({ findActiveBySessionId: () => ds });
+
+    scope.settleCompactStatus('sess-compact-status', 'completed');
+
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(updateMessage.mock.calls[0]![1]).toBe('om_card');
+    expect(cardBody(updateMessage.mock.calls[0]![2] as string)).toBe(t('compact_status.card.completed'));
+    expect((ds.session as { pendingCompactStatus?: unknown }).pendingCompactStatus).toBeUndefined();
+  });
+
+  it('startup scan adopts rows without waiting for a worker to become ready', () => {
+    const expired = liveDaemonSession('sess-old');
+    (expired.session as { pendingCompactStatus?: unknown }).pendingCompactStatus = {
+      anchor: 'om_root', larkAppId: 'app-compact-status',
+      startedAtMs: 0, deadlineMs: 1, messageId: 'om_old',
+    };
+    const future = liveDaemonSession('sess-new');
+    (future.session as { pendingCompactStatus?: unknown }).pendingCompactStatus = {
+      anchor: 'om_root', larkAppId: 'app-compact-status',
+      startedAtMs: Date.now(), deadlineMs: Date.now() + COMPACT_STATUS_TIMEOUT_MS, messageId: 'om_new',
+    };
+    const activeSessions = new Map<string, unknown>([
+      ['sess-old', expired],
+      ['sess-new', future],
+    ]);
+    const { scope, updateMessage } = daemonScope({
+      activeSessions,
+      findActiveBySessionId: (id: string) => activeSessions.get(id),
+    });
+
+    scope.adoptAllPendingCompactStatuses('app-compact-status');
+
+    // The expired row is closed and cleared even though no worker became ready.
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(updateMessage.mock.calls[0]![1]).toBe('om_old');
+    expect((expired.session as { pendingCompactStatus?: unknown }).pendingCompactStatus).toBeUndefined();
+    // The live row stays armed and settles on its completion signal.
+    scope.settleCompactStatus('sess-new', 'completed');
+    expect(updateMessage).toHaveBeenCalledTimes(2);
+    expect(updateMessage.mock.calls[1]![1]).toBe('om_new');
+  });
+
+  it('does not attach a superseded post id to the newer entry', async () => {
+    let resolveOld!: (id: string) => void;
+    let resolveNew!: (id: string) => void;
+    const oldPost = new Promise<string>(resolve => { resolveOld = resolve; });
+    const newPost = new Promise<string>(resolve => { resolveNew = resolve; });
+    const sessionReply = vi.fn()
+      .mockReturnValueOnce(oldPost)
+      .mockReturnValueOnce(newPost);
+    const { scope, updateMessage, compactStatusTracker } = daemonScope({ sessionReply });
+    const ds = liveDaemonSession();
+
+    scope.startCompactStatus(ds, 'auto-compact:old');
+    scope.startCompactStatus(ds, 'auto-compact:new');
+
+    // The newer card resolves first; its id must land on the current entry.
+    resolveNew('om_card2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(compactStatusTracker.peek('sess-compact-status')?.messageId).toBe('om_card2');
+
+    // The older card resolves late: it patches its own card, not the new one.
+    resolveOld('om_card1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(updateMessage.mock.calls[0]![1]).toBe('om_card1');
+
+    scope.settleCompactStatus('sess-compact-status', 'completed');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updateMessage).toHaveBeenCalledTimes(2);
+    expect(updateMessage.mock.calls[1]![1]).toBe('om_card2');
   });
 });
 

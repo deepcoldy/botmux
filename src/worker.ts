@@ -234,7 +234,8 @@ import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmissi
 import { isRemoteBackendType, killOwnedPersistentBackendTarget as retireOwnedPersistentBackendTarget, killPersistentBackendTarget as retirePersistentBackendTarget, killPersistentSession as retirePersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
-import { CompactPassthroughTurnTracker, isCompactPassthroughTurnEligible } from './core/compact-passthrough-turn.js';
+import { CompactPassthroughTurnTracker, isCompactPassthroughSupported } from './core/compact-passthrough-turn.js';
+import { isHumanInboundTurnId } from './core/reply-target.js';
 import { isCompactCommandContent, isLocalCliCommand } from './core/passthrough-commands.js';
 import {
   decodeTerminalWriteFrameSource,
@@ -10956,7 +10957,7 @@ function armCompactPassthroughTurn(
   if (typeof backend !== 'undefined' && backend !== targetBackend) return;
   const isRemote = typeof effectiveBackendType === 'string' && isRemoteBackendType(effectiveBackendType);
   const runnerFramed = typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true;
-  if (!isCompactPassthroughTurnEligible({
+  if (!isCompactPassthroughSupported({
     content: msg.content,
     turnId: msg.turnId,
     cliId: lastInitConfig?.cliId,
@@ -10965,12 +10966,18 @@ function armCompactPassthroughTurn(
   })) {
     return;
   }
+  // Maintenance rounds (auto-compact:…) never get a worker terminal, but they
+  // must occupy their FIFO position so the completion signal is attributed to
+  // the oldest actual compaction, not the oldest human one.
+  const human = typeof msg.turnId === 'string' && isHumanInboundTurnId(msg.turnId);
   const evicted = compactPassthroughTurnTracker.arm({
     turnId: msg.turnId!,
     cliSpawnGeneration: writeGeneration,
     armedAtMs: Date.now(),
+    human,
   });
   for (const entry of evicted) {
+    if (!entry.human) continue;
     // The bytes may have reached the CLI. Never guess success merely because
     // the defensive in-memory bound displaced the turn.
     emitTurnTerminal(entry.turnId, 'ambiguous', 'compact_passthrough_tracking_overflow', entry.dispatchAttempt);
@@ -10994,6 +11001,10 @@ function settleCompletedCompactPassthroughTurns(): void {
   });
   if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
   for (const entry of completed) {
+    if (!entry.human) {
+      log(`Compaction signal consumed by a daemon maintenance round ${entry.turnId.slice(0, 12)}; no worker terminal`);
+      continue;
+    }
     log(`Compaction finished; settling the /compact turn ${entry.turnId.slice(0, 12)}`);
     emitTurnTerminal(entry.turnId, 'completed', undefined, entry.dispatchAttempt, 'nothing_to_send');
   }
@@ -11011,6 +11022,7 @@ function failExpiredCompactPassthroughTurns(): void {
   }
   if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
   for (const entry of expired) {
+    if (!entry.human) continue; // daemon maintenance rounds are closed by the daemon status card
     log(`Compaction did not report back within ${COMPACT_PASSTHROUGH_TIMEOUT_MS}ms; failing the /compact turn ${entry.turnId.slice(0, 12)}`);
     emitTurnTerminal(entry.turnId, 'failed', 'compact_passthrough_timeout', entry.dispatchAttempt);
   }

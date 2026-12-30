@@ -25,6 +25,13 @@ export interface PendingCompactPassthroughTurn {
   /** The CLI generation the `/compact` was written into. */
   readonly cliSpawnGeneration: number;
   readonly armedAtMs: number;
+  /**
+   * True for a human inbound round (owns a reply card and gets a terminal).
+   * False for the daemon's own maintenance rounds (`auto-compact:…`), which are
+   * kept in the FIFO order only: their completion is announced by the daemon's
+   * status/notice card, so consuming one must not emit a worker terminal.
+   */
+  readonly human: boolean;
 }
 
 export interface CompactPassthroughEligibility {
@@ -40,22 +47,36 @@ export interface CompactPassthroughEligibility {
 }
 
 /**
- * Whether this raw input is a `/compact` whose turn the worker may settle on
- * the compaction-complete signal.
+ * Whether a raw `/compact` write reaches a CLI that reports the compaction
+ * lifecycle hooks. Turn identity / human-vs-maintenance is intentionally NOT
+ * a gate here: maintenance rounds must occupy their FIFO position so the
+ * completion signal is correlated with the right round.
+ */
+export function isCompactPassthroughSupported(input: CompactPassthroughEligibility): boolean {
+  if (!input.turnId) return false;
+  if (!isClaudeFamilyCliId(input.cliId)) return false;
+  if (input.isRemoteBackend || input.runnerFramedInput) return false;
+  return isCompactCommandContent(input.content);
+}
+
+/**
+ * Whether this raw input is a HUMAN `/compact` whose reply card the worker may
+ * settle on the compaction-complete signal.
  *
- * Only the `/compact` command itself qualifies. A passthrough that answers
- * with content (`/review`, `/code-review`, `/security-review`, `/btw`, custom
+ * Only the `/compact` command itself qualifies. A passthrough that answers with
+ * content (`/review`, `/code-review`, `/security-review`, `/btw`, custom
  * commands) must never be mistaken for "the compaction finished" — it has its
  * own reply and its own terminal.
  *
  * The round must additionally belong to a HUMAN inbound turn:
- *  - a user's own `/compact` (typed in the topic, or sent from the compact
- *    card) carries a real Lark message id, and that round's card is the one
- *    that hangs in "working" today;
+ *  - a user's own `/compact` (typed in the topic) carries a real Lark message
+ *    id, and that round's card is the one that hangs in "working" today;
  *  - the daemon's own maintenance rounds (`auto-compact:…`,
  *    `auto-compact:idle:…`) are synthetic ids. They are announced by the
  *    daemon's own status/notice messages and must not gain a second terminal
- *    of their own.
+ *    of their own — but they are still armed as silent FIFO markers (see
+ *    {@link isCompactPassthroughSupported}) so a maintenance compact queued
+ *    ahead of a human one consumes the first completion signal.
  *
  * And the CLI must be Claude-family: only those CLIs report the compact
  * lifecycle hooks (PreCompact + SessionStart `source=compact`). A Codex
@@ -63,11 +84,7 @@ export interface CompactPassthroughEligibility {
  * timeout failure.
  */
 export function isCompactPassthroughTurnEligible(input: CompactPassthroughEligibility): boolean {
-  if (!input.turnId) return false;
-  if (!isHumanInboundTurnId(input.turnId)) return false;
-  if (!isClaudeFamilyCliId(input.cliId)) return false;
-  if (input.isRemoteBackend || input.runnerFramedInput) return false;
-  return isCompactCommandContent(input.content);
+  return isCompactPassthroughSupported(input) && isHumanInboundTurnId(input.turnId);
 }
 
 const MAX_PENDING_COMPACT_PASSTHROUGHS = 8;
