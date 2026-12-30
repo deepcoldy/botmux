@@ -39959,9 +39959,42 @@ async function confirmCodexAppSubmittedOrigin(head: { turnId: string; dispatchAt
 // A signed submission is a runner dequeue, not proof of native acceptance.
 // The dispatch head owns the attempt. Only a separate queue entry may take
 // over here, never an input folded into a running turn by turn/steer.
-async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string): Promise<boolean> {
+async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string, seq?: number): Promise<boolean> {
   const head = codexAppTurnDispatchQueue.head();
   if (!head || head.turnId !== replyTurnId) return false;
+  // The runner survives a worker restart with its own FIFO, even if the PID
+  // marker did not survive. A signed dequeue after a committed final can
+  // restore attribution only. Never write the input or replay the final here.
+  if (head.recovered && seq !== undefined && !queuedTypeAheadTurns.length && !activeTurnAuthority.snapshot()) {
+    const commit = codexAppGenerationCommits.find(c => c.generation === generation);
+    const entry = codexAppRecoveredDispatches.find(e => e.state === 'prepared');
+    const appId = lastInitConfig?.larkAppId;
+    const stillLive = () => codexAppControlStateValue?.status === 'active'
+      && codexAppControlStateValue.identities.length === 1
+      && codexAppControlStateValue.identities[0].generation === generation
+      && markerQueuedTurnStillLive(head)
+      && !workerSessionEventScope?.isExecutionSettled(head.turnId, head.dispatchAttempt);
+    if (!commit || commit.committedThrough <= 0 || !Number.isSafeInteger(seq) || seq <= commit.committedThrough
+        || !codexAppControlProven || !stillLive()
+        || !appId || lastInitConfig?.substituteReadOnly || !entry || !entry.dispatchId
+        || entry.dispatchId !== head.dispatchId || entry.turnId !== head.turnId
+        || entry.dispatchAttempt !== head.dispatchAttempt || entry.deliverySink !== 'lark'
+        || !entry.turnId.startsWith('om_') || (entry.replyTurnId && entry.replyTurnId !== entry.turnId)
+        || entry.crossChatOrigin || entry.vcMeetingImTurnOrigin || entry.codexAppSubstituteKey
+        || !entry.requesterOpenId?.startsWith('ou_') || typeof entry.requesterIsBot !== 'boolean'
+        || (entry.replyTargetSenderOpenId !== undefined && entry.replyTargetSenderOpenId !== entry.requesterOpenId)
+        || (entry.replyTargetSenderIsBot !== undefined && entry.replyTargetSenderIsBot !== entry.requesterIsBot)
+        || codexAppRecoveredDispatches.some(other => other !== entry && other.turnId === entry.turnId)) return false;
+    adoptInitialActiveTurn({
+      turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt, linkRefMode: entry.linkRefMode,
+      trustedCaller: { requestLarkAppId: appId, requestUserOpenId: entry.requesterOpenId,
+        senderType: entry.requesterIsBot ? 'bot' : 'user' },
+    });
+    if (!publishSandboxRelayCapability()) return false;
+    // A cancellation or generation replacement can race the origin ACK.
+    // A socket reconnect alone does not invalidate the signed generation.
+    return await confirmCodexAppSubmittedOrigin(head) && stillLive();
+  }
   if (currentBotmuxTurnId !== head.turnId || currentBotmuxDispatchAttempt !== head.dispatchAttempt) {
     const next = queuedTypeAheadTurns[0];
     if (next?.turnId !== head.turnId || next.dispatchAttempt !== head.dispatchAttempt) return false;
@@ -41081,7 +41114,7 @@ async function handleTrustedCodexAppMarker(
       }
       // Older runners omit the reply id. Never infer a handoff from liveness alone.
       if (activity.phase === 'submitted' && payload.replyTurnId !== undefined
-          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation)) {
+          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation, control?.seq)) {
         failCodexAppControlGeneration('Codex App submission could not acquire the dispatch head identity');
         return false;
       }

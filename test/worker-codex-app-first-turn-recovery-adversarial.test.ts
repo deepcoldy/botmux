@@ -133,3 +133,73 @@ describe('warm first-turn attestation adversarial lifecycle probes', () => {
     }
   });
 });
+
+describe('signed submission after the previous warm final committed without a PID queue', () => {
+  function successor() {
+    const h = fixture({ requesterIsBot: true, codexAppSteerable: undefined, deliverySink: 'lark',
+      replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: true });
+    const { scope } = h;
+    Object.assign(scope, {
+      currentBotmuxTurnId: 'om_finished', queuedTypeAheadTurns: [],
+      codexAppGenerationCommits: [{ generation: 'g1', committedThrough: 41 }],
+      markerQueuedTurnStillLive: () => true, workerSessionEventScope: { isExecutionSettled: () => false },
+      publishSandboxRelayCapability: vi.fn(() => {
+        scope.sandboxRelayCapability = { turnId: scope.currentBotmuxTurnId,
+          dispatchAttempt: scope.currentBotmuxDispatchAttempt, applied: Promise.resolve(true) };
+        return true;
+      }),
+    });
+    scope.lastInitConfig.managedOriginAckGeneration = 5;
+    for (const name of ['activeAuthorityMatchesMarker', 'confirmCodexAppSubmittedOrigin', 'takeCodexAppSubmittedTurn']) {
+      scope[name] = loadWorkerFunction(name, scope);
+    }
+    return { ...h, submit: (seq = 42) => scope.takeCodexAppSubmittedTurn('om_original', 'g1', seq) };
+  }
+
+  it('adopts the peer bot once, retaining the same dispatch until its own final', async () => {
+    const { submit, queue, authority, scope } = successor();
+    const original = queue.head();
+    await expect(submit()).resolves.toBe(true);
+    await expect(submit()).resolves.toBe(true);
+    expect(authority.snapshot()).toMatchObject({ turnId: 'om_original', dispatchAttempt: 3,
+      caller: { senderType: 'bot', requestUserOpenId: 'ou_original' } });
+    expect(scope.publishSandboxRelayCapability).toHaveBeenCalledTimes(1);
+    expect(queue.head()).toBe(original);
+    expect(queue.commitExactHead(original!.handle)).toBe(true);
+    await expect(submit()).resolves.toBe(false);
+  });
+
+  it.each(['seq', 'generation', 'attempt', 'dispatch', 'other chat', 'unknown', 'cancelled', 'settled', 'queued', 'active'])(
+    'cannot replace a conflicting or unproven successor (%s)', async reason => {
+      const { submit, entry, scope, authority } = successor();
+      if (reason === 'generation') scope.codexAppControlStateValue.identities[0].generation = 'new';
+      if (reason === 'attempt') entry.dispatchAttempt++;
+      if (reason === 'dispatch') entry.dispatchId = 'different';
+      if (reason === 'other chat') Object.assign(entry, { crossChatOrigin: {} });
+      if (reason === 'unknown') Object.assign(entry, { requesterIsBot: undefined, replyTargetSenderIsBot: undefined });
+      if (reason === 'cancelled') scope.markerQueuedTurnStillLive = () => false;
+      if (reason === 'settled') scope.workerSessionEventScope.isExecutionSettled = () => true;
+      if (reason === 'queued') scope.queuedTypeAheadTurns.push({ turnId: 'om_other' });
+      if (reason === 'active') authority.reserve({ turnId: 'om_other' });
+      await expect(submit(reason === 'seq' ? 41 : 42)).resolves.toBe(false);
+      expect(scope.publishSandboxRelayCapability).not.toHaveBeenCalled();
+    });
+
+  it.each(['cancel', 'settle', 'replace', 'reconnect'])('rechecks the successor after a delayed ACK (%s)', async reason => {
+    vi.useFakeTimers();
+    const { scope, submit } = successor();
+    scope.publishSandboxRelayCapability = () => {
+      scope.sandboxRelayCapability = { turnId: scope.currentBotmuxTurnId, dispatchAttempt: 3,
+        applied: new Promise(resolve => setTimeout(() => resolve(true), 100)) };
+      return true;
+    };
+    const result = submit();
+    await vi.advanceTimersByTimeAsync(30);
+    if (reason === 'cancel') scope.markerQueuedTurnStillLive = () => false;
+    if (reason === 'settle') scope.workerSessionEventScope.isExecutionSettled = () => true;
+    if (reason === 'replace') scope.codexAppControlStateValue.identities[0].generation = 'new';
+    if (reason === 'reconnect') scope.codexAppControlProven = false;
+    await vi.advanceTimersByTimeAsync(80);
+    expect(await result).toBe(reason === 'reconnect');
+  });
+});
