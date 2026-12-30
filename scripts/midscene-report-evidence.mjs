@@ -142,7 +142,8 @@ function scriptAttributes(source) {
   return attributes;
 }
 
-async function reportData(html, reportFile) {
+/** Load group executions without reading screenshot bytes or the separate runner summary. */
+export async function loadReportDumps(html, reportFile) {
   const dumps = [];
   for (const match of html.matchAll(
     /<script\s+([^>]*\btype=["']midscene_web_dump["'][^>]*)>\s*(\{[\s\S]*?)<\/script>/g,
@@ -160,7 +161,7 @@ async function reportData(html, reportFile) {
   // Directory mode stores the same dump objects in report.json's group files
   // instead of inline script tags. Preserve each group's reportId so step deep
   // links resolve to the same execution evidence as inline reports.
-  if (dumps.length === 0) {
+  if (dumps.length === 0 && reportFile) {
     const external = await externalReportManifest(reportFile);
     for (const group of external?.manifest?.groups ?? []) {
       const reportId = group?.attributes?.['data-report-id']
@@ -173,6 +174,11 @@ async function reportData(html, reportFile) {
     }
   }
 
+  return dumps;
+}
+
+async function reportData(html, reportFile) {
+  const dumps = await loadReportDumps(html, reportFile);
   const images = new Map();
   for (const match of html.matchAll(
     /<script\s+type=["']midscene-image["']\s+data-id=["']([^"']+)["'][^>]*>\s*data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)\s*<\/script>/g,
