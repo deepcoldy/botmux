@@ -33,6 +33,7 @@ interface Ticket {
   origin: SecretaryOrigin;
   state: 'waiting' | 'working' | 'draft' | 'sending' | 'sent' | 'cancelled' | 'unknown' | 'failed';
   draft?: { text: string; nonce: string };
+  draftCreatedAt?: number;
   reviewId?: string;
   sentAt?: number;
   cardId?: string;
@@ -615,6 +616,7 @@ export class SecretaryRequests {
         current.state = 'draft';
         current.audience = audience;
         current.draft = { text, nonce: randomBytes(16).toString('hex') };
+        current.draftCreatedAt = Date.now();
       } else {
         current.state = 'sending';
         current.publicDigest = sha256Hex(text);
@@ -724,6 +726,7 @@ export class SecretaryRequests {
     checkLive();
     const origin = this.publicTarget(requestId, text, selectors);
     if (!origin) throw new Error('secretary_public_review_required');
+    if (Date.now() - origin.createdAt > DRAFT_TTL_MS) throw new Error('secretary_confirmation_expired');
     const mentions = selectors.length ? await resolveDeliveryMentions(selectors, this.binding, origin.chatId, deps) : [];
     checkLive();
     const ticket = this.change(requestId, current => {
@@ -781,6 +784,7 @@ export class SecretaryRequests {
       current.publicMentions = mentions;
       delete current.reviewId;
       current.draft = { text, nonce: randomBytes(16).toString('hex') };
+      current.draftCreatedAt = Date.now();
     });
     return this.describe(ticket);
   }
@@ -879,17 +883,22 @@ export class SecretaryRequests {
       if (reviewId && current.reviewId !== reviewId) throw new Error('secretary_review_denied');
       const canCancel = !publish && current.state === 'sending' && !current.writeStarted;
       if ((current.state !== 'draft' && !canCancel) || !current.draft || token(current) !== proof) throw new Error('secretary_draft_invalid');
-      if (publish && Date.now() - current.origin.createdAt > DRAFT_TTL_MS) {
+      const draftAge = Date.now() - (current.draftCreatedAt ?? current.origin.createdAt);
+      if (publish && draftAge > DRAFT_TTL_MS) {
         expired = true;
         current.state = 'cancelled';
         delete current.draft;
+        delete current.draftCreatedAt;
         return;
       }
       current.state = publish ? 'sending' : 'cancelled';
       if (publish) current.claimedAt = Date.now();
       if (!publish) delete current.draft;
     });
-    if (expired) throw new Error('secretary_confirmation_expired');
+    if (expired) {
+      await this.refresh(ticket, deps).catch(() => undefined);
+      throw new Error('secretary_confirmation_expired');
+    }
     if (publish) return this.sendClaimed(ticket, ticket.draft!.text, deps, () => undefined);
     await this.refresh(ticket, deps).catch(() => undefined);
     return 'cancelled';

@@ -688,6 +688,7 @@ describe('request-bound delivery', () => {
     const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
     const ticket = JSON.parse(readFileSync(path, 'utf8'));
     ticket.origin.createdAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    ticket.draftCreatedAt = ticket.origin.createdAt;
     writeFileSync(path, JSON.stringify(ticket));
     const card = requests.reviewCard(origin.requestId);
     card.bind('om_old_review');
@@ -696,6 +697,35 @@ describe('request-bound delivery', () => {
     await expect(requests.decide(decision.requestId, decision.proof, true, deps, 'om_old_review'))
       .rejects.toThrow('secretary_confirmation_expired');
     expect(deps.reply).not.toHaveBeenCalled();
+    expect(deps.update).toHaveBeenCalled();
+  });
+
+  it('blocks direct publish from an expired source request', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const ticket = JSON.parse(readFileSync(path, 'utf8'));
+    ticket.origin.createdAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    writeFileSync(path, JSON.stringify(ticket));
+    const deps = delivery();
+    await expect(requests.publish(origin.requestId, '进度', deps, () => true)).rejects.toThrow('secretary_confirmation_expired');
+    expect(deps.reply).not.toHaveBeenCalled();
+  });
+
+  it('allows a fresh draft created from an older source request', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const old = JSON.parse(readFileSync(path, 'utf8'));
+    old.origin.createdAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    writeFileSync(path, JSON.stringify(old));
+    requests.preview(origin.requestId, '新草稿');
+    const card = requests.reviewCard(origin.requestId);
+    card.bind('om_fresh_review');
+    const decision = requests.quotedDecision('om_fresh_review', true)!;
+    const deps = delivery();
+    await expect(requests.decide(decision.requestId, decision.proof, true, deps, 'om_fresh_review')).resolves.toContain('om_text');
+    expect(deps.reply).toHaveBeenCalledOnce();
   });
 
   it('recovers a legacy draft without audience and records the current audience', async () => {
