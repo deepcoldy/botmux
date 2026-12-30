@@ -317,13 +317,20 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     }
   };
   for (const candidate of candidates) addExcluded(candidate.panel, nestedPanels);
+  const firstLocalTag = tagNodes.find((node) => titlePanel.contains(node)
+    && (composer.compareDocumentPosition(node) & PRECEDING)) || null;
   // A titled descendant owns its replies even when its composer is hidden or
-  // unmounted. Find the nearest titled surface that also contains /status.
+  // unmounted. Find the nearest titled surface that owns command or Session.
   for (const titleEl of titles) {
-    if (titleEl === active.titleEl) continue;
     let surface = titleEl;
     while (surface && surface !== titlePanel) {
-      if (surface.innerText && surface.innerText.indexOf('/status') !== -1) {
+      const text = surface.innerText || '';
+      if (text.indexOf('/status') !== -1 || SESSION_RE.test(text)) {
+        if (titleEl === active.titleEl && (surface === titlePanel
+          || (firstLocalTag && surface.contains(firstLocalTag)))) {
+          surface = null;
+          break;
+        }
         addExcluded(surface, nestedPanels);
         break;
       }
@@ -346,24 +353,30 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     return container || titlePanel;
   };
   const elements = [titlePanel, ...titlePanel.querySelectorAll('*')];
-  const commandMatches = elements.filter((el) => (el.innerText || '').indexOf('/status') !== -1);
+  const commandMatches = elements.filter((el) => (el.innerText || '').indexOf('/status') !== -1
+    && visibleMain(renderedContainer(el)));
   const sessionMatches = elements.filter((el) => SESSION_RE.test(el.innerText || ''));
   const deepest = (matches) => matches.filter((el) =>
     !matches.some((other) => other !== el && el.contains(other)));
   const commands = deepest(commandMatches);
-  const sessions = deepest(sessionMatches);
-  if (commands.length === 0 || sessions.length === 0) return '';
-  const latest = [
-    [commands[commands.length - 1], /status/i],
-    [sessions[sessions.length - 1], /session:/i],
-  ];
+  if (commands.length === 0) return '';
+  const latestCommand = commands[commands.length - 1];
+  const sessionsAfter = deepest(sessionMatches.filter((el) =>
+    latestCommand.compareDocumentPosition(el) & FOLLOWING));
+  const latest = [[latestCommand, /status/i]];
+  // Validate the same first Session after the command that replyAfterCommand
+  // will parse. A command with no later Session remains a cutoff, not an answer.
+  if (sessionsAfter.length > 0) latest.push([sessionsAfter[0], /session:/i]);
   for (const [el, needle] of latest) {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     let sourceNode = null;
+    let fallbackNode = null;
     let textNode;
     while ((textNode = walker.nextNode())) {
+      fallbackNode = textNode;
       if (textNode.nodeValue && needle.test(textNode.nodeValue)) sourceNode = textNode;
     }
+    if (!sourceNode) sourceNode = fallbackNode;
     if (!sourceNode) return '';
     const container = renderedContainer(sourceNode.parentElement);
     if (!visibleMain(container) || inNestedSurface(sourceNode)) return '';
