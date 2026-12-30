@@ -3001,6 +3001,14 @@ export interface FrozenSessionReplyContext {
   deliverySink?: CodexAppDeliverySink;
   /** Dispatch attempt that wrote `deliverySink`; absent means turn-level evidence. */
   deliverySinkAttempt?: number;
+  /** Durable sink history keyed by dispatch attempt. Numeric keys are attempts;
+   * `legacy` is an attempt-less Codex ledger entry and `turn` is turn-level
+   * evidence. Kept alongside the latest-summary fields above so an older attempt
+   * never inherits a newer attempt's sink after the active ledger is cleaned. */
+  deliverySinkByAttempt?: Record<string, CodexAppDeliverySink>;
+  /** Acceptance order for `deliverySinkByAttempt` keys. Unlike attempt numbers,
+   * this also distinguishes an attempt-less accept that follows a numeric one. */
+  deliverySinkOrder?: string[];
   /** When this turn arrived from a cross-chat followed thread in another group. */
   crossChatOrigin?: {
     sourceChatId: string;

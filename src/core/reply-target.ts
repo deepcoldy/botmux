@@ -877,6 +877,7 @@ export function beginReplyTargetTurn(
     quoteOnly: opts?.quoteOnly,
   });
   const exactContexts = { ...(ds.session.turnReplyContexts ?? {}) };
+  const priorReplyContext = exactContexts[turnId];
   // Re-insertion keeps the newest turn at the end for deterministic bounding.
   delete exactContexts[turnId];
   const normalizedSenderOpenId = typeof opts?.senderOpenId === 'string' && opts.senderOpenId.trim()
@@ -924,6 +925,16 @@ export function beginReplyTargetTurn(
   exactContexts[turnId] = {
     target: exactTarget,
     deliverySink,
+    ...(priorReplyContext?.deliverySink === deliverySink
+      && priorReplyContext.deliverySinkAttempt !== undefined
+      ? { deliverySinkAttempt: priorReplyContext.deliverySinkAttempt }
+      : {}),
+    ...(priorReplyContext?.deliverySinkByAttempt
+      ? { deliverySinkByAttempt: structuredClone(priorReplyContext.deliverySinkByAttempt) }
+      : {}),
+    ...(priorReplyContext?.deliverySinkOrder
+      ? { deliverySinkOrder: [...priorReplyContext.deliverySinkOrder] }
+      : {}),
     ...(freezeRequesterIdentity
       ? {
           ...(normalizedSenderOpenId ? { requesterOpenId: normalizedSenderOpenId } : {}),
@@ -1181,6 +1192,12 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
                 ? { deliverySinkAttempt: context.deliverySinkAttempt }
                 : {}),
             }
+          : {}),
+        ...(context.deliverySinkByAttempt
+          ? { deliverySinkByAttempt: structuredClone(context.deliverySinkByAttempt) }
+          : {}),
+        ...(context.deliverySinkOrder
+          ? { deliverySinkOrder: [...context.deliverySinkOrder] }
           : {}),
         ...(context.replyTargetSenderOpenId
           ? { replyTargetSenderOpenId: context.replyTargetSenderOpenId }

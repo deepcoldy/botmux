@@ -124,13 +124,14 @@ function isPlainRootPromotedToThread(
   plainTarget: FrozenSessionReplyTarget | undefined,
   threadTarget: FrozenSessionReplyTarget | undefined,
   dispatchAttempt?: number,
+  plainDispatchAttempt?: number,
 ): boolean {
   if (!plainTarget || !threadTarget) return false;
   if (plainTarget.mode !== 'plain' || threadTarget.mode !== 'thread') return false;
   // Promotion is a public-Lark relation. Unknown durable sink evidence fails
   // closed after restart; program-only sinks (HTTP/async/suppressed/doc comments)
   // cannot cover a public IM turn.
-  if (resolveTurnDeliverySink(ds, plainTurnId) !== 'lark') return false;
+  if (resolveTurnDeliverySink(ds, plainTurnId, plainDispatchAttempt) !== 'lark') return false;
   if (resolveTurnDeliverySink(ds, coveringTurnId, dispatchAttempt) !== 'lark') return false;
   // `mode: 'plain'` also covers native-topic seeds whose opening message carries
   // thread_id but no root_id. Only an explicit top-level record (`inThread === false`)
@@ -671,6 +672,7 @@ export function codexAppSupersededHeadMatchesSuccessor(
     headTarget,
     nextTarget,
     nextSuccessor.dispatchAttempt,
+    settledHead.dispatchAttempt,
   )) return false;
   if (privateReplyEnabled(ds.session)) {
     const headSender = resolveEntrySenderOpenId(ds, settledHead);

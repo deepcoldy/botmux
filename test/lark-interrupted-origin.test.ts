@@ -5122,7 +5122,7 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     }
     ds.session.codexAppDispatchLedger = [];
 
-    syncTurnDeliverySinkFromLedger(ds, 'om_rollback_turn');
+    syncTurnDeliverySinkFromLedger(ds, 'om_rollback_turn', { dispatchAttempt: 1 });
 
     expect(context?.deliverySink).toBeUndefined();
     expect(context?.deliverySinkAttempt).toBeUndefined();
