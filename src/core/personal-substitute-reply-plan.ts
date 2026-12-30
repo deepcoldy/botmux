@@ -1,3 +1,4 @@
+import { isNativeTopicId } from './native-topic-id.js';
 import { larkThreadReply } from '../im/lark/thread-placement.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
@@ -10,6 +11,8 @@ export interface PersonalReplyPosition {
   rootMessageId?: string;
   parentMessageId?: string;
   threadId?: string;
+  /** Internal-only provider root proof, never inferred from id equality alone. */
+  nativeTopicRoot?: true;
   ownerSelfChat?: boolean;
 }
 
@@ -58,13 +61,15 @@ export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' 
 export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
   const { chatId, messageId, chatType, chatMode, rootMessageId, parentMessageId, threadId } = source;
   const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
-  const topicOpening = chatMode === 'topic' && typeof threadId === 'string' && !!threadId.trim()
+  const topicOpening = (chatMode === 'topic' || (chatMode === 'group' && source.nativeTopicRoot === true))
+    && typeof threadId === 'string' && !!threadId.trim()
+    && (chatMode === 'topic' || isNativeTopicId(threadId))
     && rootMessageId === undefined && parentMessageId === undefined && /^om_[\w-]+$/.test(messageId);
   if (threadId !== undefined && !topicOpening && (!native || !threadId.trim() || native.rootMessageId === messageId
       || parentMessageId === messageId || (config.transport === 'platform' && !/^om_[\w-]+$/.test(native.rootMessageId)))) return;
   // Older topic-group readers may only supply a parent. Keep that anchor
   // local to topic groups so a timeline quote never becomes a thread.
-  const root = native?.rootMessageId ?? (chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
+  const root = native?.rootMessageId ?? (topicOpening ? messageId : chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
   const dm = chatType === 'p2p';
   // Legacy self DMs were plain. Other DMs quoted unless the group preference
   // was thread; an explicit dmReplyMode still takes precedence below.
@@ -80,15 +85,21 @@ export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source
 }
 
 /** Reused at admission, in a persisted approval, at reaction selection and at
- * the grant/POST boundary. An owner-authored message to a colleague is never inbound. */
+ * the grant/POST boundary. An owner-authored message to a colleague is rejected
+ * unless the caller explicitly opts in for an internal colleague DM self-trigger. */
 export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: string,
   sender: string | undefined, owner: string | undefined, self: boolean,
-  audience: { external: boolean; allowExternal?: boolean } = { external: false },
+  audience: { external: boolean; allowExternal?: boolean; allowOwnerInColleagueChat?: boolean } = { external: false },
 ): boolean {
-  return !!peer && peer.chatId === chatId && peer.isExternal === audience.external
-    && (!audience.external || audience.allowExternal === true) && !!owner
-    && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId === sender
-    && peer.isOwnerSelfChat === self && self === (owner === sender);
+  if (!peer || peer.chatId !== chatId || peer.isExternal !== audience.external
+      || (audience.external && audience.allowExternal !== true) || !owner
+      || !/^ou_[\w-]{1,125}$/.test(peer.peerOpenId) || peer.isOwnerSelfChat !== self) {
+    return false;
+  }
+  if (audience.allowOwnerInColleagueChat === true && !self && !audience.external && sender === owner) {
+    return peer.peerOpenId !== owner;
+  }
+  return peer.peerOpenId === sender && self === (owner === sender);
 }
 
 /** Single planner for initial admission and daemon revalidation. Generic bridge

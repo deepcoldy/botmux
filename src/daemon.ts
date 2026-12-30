@@ -149,7 +149,7 @@ import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicit
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
-import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
+import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn, syncNativeGroupThreadContext } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
@@ -1681,6 +1681,7 @@ import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } f
 import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import {
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerSender,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
@@ -5856,7 +5857,11 @@ async function prepareSubstituteModeAdmission(
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
         if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
             || !nativeOwner?.openId
-            || nativeOwner.openId !== trigger.target.openId) return 'personal_native_p2p_changed';
+            || nativeOwner.openId !== trigger.target.openId
+            || personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender)
+            || (evidence.sender.isSelf && !source?.ownerSelfChat && source?.prefixedRequest !== true)) {
+          return 'personal_native_p2p_changed';
+        }
       }
       if (nativeGroup) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
@@ -5901,6 +5906,7 @@ async function prepareSubstituteModeAdmission(
         sender: evidence.sender,
         text: evidence.gateText,
         targetMentioned: evidence.targetMentioned,
+        ...(evidence.targetMentionNames?.length ? { targetMentionNames: evidence.targetMentionNames } : {}),
         keywordText: evidence.keywordText,
         knownOwnerEcho: evidenceMessageIds.some(messageId => evidenceChatIds.some(evidenceChatId =>
           isPersonalSubstituteOwnerMessage(larkAppId, evidenceChatId, messageId))),
@@ -5912,12 +5918,22 @@ async function prepareSubstituteModeAdmission(
         stewardSignature: bot.steward?.ownerSendSignature,
         hasAttachments: evidence.hasAttachments,
       });
-      if (!decision.ok) return `personal_gate_${decision.reason}`;
+      if (!decision.ok) {
+        if (nativeGroup && ownerMatchesTarget
+            && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
+            && !decision.explicitPrefix && decision.reason === 'sender_ignored'
+            && mode.personalSubstitute.groupRequirePrefix === false) {
+          return 'personal_policy_changed';
+        }
+        return `personal_gate_${decision.reason}`;
+      }
       if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
-      // The native-group owner exemption above trusts the ingress-verified
-      // prefix evidence; require the live gate to still see that prefix.
-      if (nativeGroup && ownerMatchesTarget
-          && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
+      // The native-group and colleague-DM owner exemptions above trust the
+      // ingress-verified prefix evidence; require the live gate to still see it.
+      if (((nativeGroup && ownerMatchesTarget
+            && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true))
+          || (nativeP2p && ownerMatchesTarget && !source?.ownerSelfChat
+            && source?.prefixedRequest === true))
           && !decision.explicitPrefix) {
         return 'personal_policy_changed';
       }
@@ -5995,8 +6011,14 @@ async function prepareSubstituteModeAdmission(
           source: {
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
-            ...(trigger.personalEvidence.bridge.nativeP2p === true ? { nativeP2p: true as const } : {}),
-            ...(trigger.personalEvidence.bridge.nativeGroup === true ? { nativeGroup: true as const } : {}),
+            ...(trigger.personalEvidence.bridge.nativeP2p === true ? {
+              nativeP2p: true as const,
+              nativeP2pEpoch: mode?.personalSubstitute?.nativeP2pEpoch ?? 0,
+            } : {}),
+            ...(trigger.personalEvidence.bridge.nativeGroup === true ? {
+              nativeGroup: true as const,
+              nativeGroupEpoch: mode?.personalSubstitute?.nativeGroupEpoch ?? 0,
+            } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.externalPrefixedRequest
               ? { externalPrefixedRequest: true as const } : {}),
@@ -6009,6 +6031,7 @@ async function prepareSubstituteModeAdmission(
               senderOpenId: trigger.personalEvidence.sender.openId,
               parentMessageId: trigger.personalEvidence.bridge.parentMessageId,
               threadId: trigger.personalEvidence.bridge.threadId,
+              ...(trigger.personalEvidence.bridge.nativeTopicRoot ? { nativeTopicRoot: true as const } : {}),
               replyTarget: { ...trigger.personalEvidence.bridge.replyPlan.target },
               ...(trigger.personalEvidence.bridge.p2pPeer ? { p2pPeer: { ...trigger.personalEvidence.bridge.p2pPeer } } : {}),
             } : {}),
@@ -6022,10 +6045,18 @@ async function prepareSubstituteModeAdmission(
   } : undefined;
   if (mode?.personalSubstitute) {
     const ownerSender = !!trigger.personalEvidence
-      && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
+      && (trigger.personalEvidence.bridge?.nativeP2p === true
+        ? isPersonalSubstituteNativeOwnerSender(mode, trigger.personalEvidence.sender)
+        : isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender));
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
-    const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
+    // Replies in a Bot-less native group or internal colleague DM are visible
+    // to colleagues; never enter the unrestricted/owner worker lane.
+    const sharedAudienceOwnerTrigger = ownerSender && (
+      trigger.personalEvidence?.bridge?.nativeGroup === true
+      || (trigger.personalEvidence?.chatType === 'p2p' && !trigger.personalEvidence?.bridge?.ownerSelfChat)
+    );
+    const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true || sharedAudienceOwnerTrigger;
     const sessionLane = personalSubstituteSessionLaneForReadOnly(
       readOnly,
       legacyPersonalSubstituteOwnerOnlyForScene(
@@ -39829,7 +39860,10 @@ async function handleThreadReplyAdmittedInner(
         }
       }
       sessionStore.updateSession(dsPre.session);
-      if (nativeTopicChanged) publishNativeTopicLinkPatch(dsPre);
+      if (nativeTopicChanged) {
+        publishNativeTopicLinkPatch(dsPre);
+        if (dsPre.session.nativeGroupSubstitute) syncNativeGroupThreadContext(dsPre, dsPre.session.larkThreadId);
+      }
       observeAdmittedSubstituteTurn(dsPre, parsed.messageId);
       markIngressAdmitted(ctx, dsPre);
       logger.info(
@@ -39850,6 +39884,7 @@ async function handleThreadReplyAdmittedInner(
   if (dsPre && !ctx.crossChatThreadFollowUp && fillNativeTopicId(dsPre.session, scope, parsed.threadId)) {
     sessionStore.updateSession(dsPre.session);
     publishNativeTopicLinkPatch(dsPre);
+    if (dsPre.session.nativeGroupSubstitute) syncNativeGroupThreadContext(dsPre, dsPre.session.larkThreadId);
   }
 
   // If another bot already owns this anchor, ignore unmentioned replies here as a

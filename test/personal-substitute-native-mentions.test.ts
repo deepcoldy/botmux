@@ -350,4 +350,60 @@ describe('nativeRoutingText', () => {
     const text = nativeRoutingText('post', 'null', { content: 'null', mentions: [] }, []);
     expect(text).toBe('');
   });
+
+  it('extracts post body.title, tag="a" link text, tag="md", and tag="code_block" without breaking leading @mention routing (A3.5)', () => {
+    const content = JSON.stringify({
+      zh_cn: {
+        title: '故障排查单',
+        content: [
+          [
+            { tag: 'at', user_id: OWNER.openId, user_name: 'Owner' },
+            { tag: 'text', text: ' ask 请看 ' },
+            { tag: 'a', text: '监控链接', href: 'https://example.invalid/dash' },
+          ],
+          [
+            { tag: 'md', text: '**根因分析** 与详情' },
+            { tag: 'code_block', language: 'JSON', text: ' {"err":"ECONNRESET"}' },
+          ],
+        ],
+      },
+    });
+    const mentions = parseNativeInboundMentions([], content, 'post');
+    const text = nativeRoutingText('post', content, { content, mentions: [] }, mentions);
+    // Body opens with @Owner so leading @mention stays at offset 0 while title & code_block are preserved.
+    expect(text).toBe('@Owner ask 请看 监控链接\n**根因分析** 与详情 {"err":"ECONNRESET"}\n故障排查单');
+
+    // Non-mention body keeps title first (e.g. prefix placed in title).
+    const prefixInTitle = JSON.stringify({
+      zh_cn: {
+        title: 'ask 排查告警',
+        content: [[{ tag: 'a', text: '详情页', href: 'https://example.invalid/d' }]],
+      },
+    });
+    expect(nativeRoutingText('post', prefixInTitle, { content: prefixInTitle, mentions: [] }, []))
+      .toBe('ask 排查告警\n详情页');
+
+    // Title-only post with empty content array must still preserve title.
+    const titleOnly = JSON.stringify({ zh_cn: { title: 'ask 仅标题提问', content: [] } });
+    expect(nativeRoutingText('post', titleOnly, { content: titleOnly, mentions: [] }, [])).toBe('ask 仅标题提问');
+  });
+
+  it('drops whitespace-only leading paragraphs in titled posts so @Owner stays at offset 0 (P2-4)', () => {
+    const content = JSON.stringify({
+      zh_cn: {
+        title: '线上工单',
+        content: [
+          [{ tag: 'text', text: '   \t  ' }],
+          [
+            { tag: 'at', user_id: OWNER.openId, user_name: 'Owner' },
+            { tag: 'text', text: ' ask 看下日志' },
+          ],
+          [{ tag: 'text', text: '   ' }],
+        ],
+      },
+    });
+    const mentions = parseNativeInboundMentions([], content, 'post');
+    const text = nativeRoutingText('post', content, { content, mentions: [] }, mentions);
+    expect(text).toBe('@Owner ask 看下日志\n线上工单');
+  });
 });

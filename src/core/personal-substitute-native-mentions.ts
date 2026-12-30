@@ -430,11 +430,15 @@ export function nativeRoutingText(
           if (mention.userId) nameByTarget.set(mention.userId, mention.name);
           if (mention.unionId) nameByTarget.set(mention.unionId, mention.name);
         }
+        const title = nonEmptyString(body.title);
         const lines = body.content.map(paragraph => {
           const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
           return nodes.map(node => {
             const part = record(node);
-            if (part?.tag === 'text' && typeof part.text === 'string') return part.text;
+            if ((part?.tag === 'text' || part?.tag === 'a' || part?.tag === 'md' || part?.tag === 'code_block')
+                && typeof part.text === 'string') {
+              return part.text;
+            }
             if (part?.tag === 'at') {
               const name = nonEmptyString(part.user_name)
                 ?? (typeof part.user_id === 'string' ? nameByTarget.get(part.user_id) : undefined);
@@ -442,8 +446,16 @@ export function nativeRoutingText(
             }
             return '';
           }).join('');
-        }).filter(Boolean);
-        if (lines.length > 0) return lines.join('\n');
+        }).filter(line => line.trim().length > 0);
+        // When the body opens with an @mention and the title does not, keep the
+        // body first so leading-mention & prefix routing still match at offset 0
+        // without dropping the title text.
+        const combined = !title
+          ? lines
+          : lines.length > 0 && lines[0]!.trimStart().startsWith('@') && !title.startsWith('@')
+            ? [...lines, title]
+            : [title, ...lines];
+        if (combined.length > 0) return combined.join('\n');
       }
     }
   }

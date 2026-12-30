@@ -418,6 +418,9 @@ describe('personal bridge admission without a Bot in chat', () => {
     const sender = { senderType: 'user' as const, isSelf: true, openId: 'ou_owner', userId: 'owner-user' };
     const dm = message({
       eventId: 'native-owner-legacy', providerMessageId: 'native-owner-legacy', openMessageId: 'om_native_owner_legacy',
+      chatId: 'oc_group', providerChatId: 'oc_group', openChatId: 'oc_group',
+      ownerSelfChat: { chatId: 'oc_group', peerOpenId: 'ou_owner' },
+      p2pPeer: { chatId: 'oc_group', peerOpenId: 'ou_owner', isOwnerSelfChat: true, isExternal: false },
       sender, chatMode: 'direct', chatType: 'p2p', text: '/botmux owner request', mentions: [],
     });
     await inbound(dm, { nativeP2p: true, self: { openId: 'ou_owner' } });
@@ -493,6 +496,8 @@ describe('personal bridge admission without a Bot in chat', () => {
       eventId: `self-dm-explicit-${ownerPresencePauseMinutes}`,
       providerMessageId: `90${ownerPresencePauseMinutes}`,
       text: '/botmux explicit instruction',
+      ownerSelfChat: { chatId: '70002', peerOpenId: 'ou_owner' },
+      p2pPeer: { chatId: '70002', peerOpenId: 'ou_owner', isOwnerSelfChat: true, isExternal: false },
     }, { ownerPresencePauseMinutes }, { nativeP2p: true })).toMatchObject({ ok: true, promptText: 'explicit instruction' });
   });
 
@@ -639,17 +644,31 @@ describe('personal bridge admission without a Bot in chat', () => {
     }
   });
 
-  it('treats non-echo self speech as presence and still permits an explicit owner trigger', () => {
+  it('treats non-echo self speech as presence and skips presence write for an admitted explicit owner trigger', () => {
     const noteOwnerSpoke = vi.fn();
+    const plain = admit(message({
+      eventId: 'owner-plain-speech',
+      providerMessageId: '80011',
+      openMessageId: 'om_owner_plain_speech',
+      sender: { senderType: 'user', isSelf: true, name: '本人' },
+      mentions: [],
+      text: '大家辛苦了，我来处理',
+    }), {}, { noteOwnerSpoke });
+    expect(plain.ok).toBe(false);
+    expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_group', '70001'], NOW);
+
+    noteOwnerSpoke.mockClear();
     const result = admit(message({
       sender: { senderType: 'user', isSelf: true, name: '本人' }, text: '@本人 /botmux owner request',
     }), {}, { noteOwnerSpoke });
     expect(result).toMatchObject({ ok: true, promptText: 'owner request' });
-    expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_group', '70001'], NOW);
+    // Admitted explicit-prefix owner triggers must not self-write owner presence
+    // before daemon revalidation (prevents ownerPresencePauseMinutes self-lock).
+    expect(noteOwnerSpoke).not.toHaveBeenCalled();
   });
   it('releases the claim when admission state evaluation throws before returning', async () => {
     const ledger = new PersonalSubstituteMessageDedupLedger();
-    let noteCalls = 0;
+    let stateCalls = 0;
     let handlerCalls = 0;
     const delivery = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_target', resolveMode: () => mode(), ownsSession: () => false,
@@ -660,10 +679,11 @@ describe('personal bridge admission without a Bot in chat', () => {
       },
       admissionDeps: {
         dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false,
-        isPaused: () => false, ownerSpokeAt: () => undefined,
-        noteOwnerSpoke: () => {
-          noteCalls += 1;
-          if (noteCalls === 1) throw new Error('state unavailable');
+        isPaused: () => false,
+        ownerSpokeAt: () => {
+          stateCalls += 1;
+          if (stateCalls === 1) throw new Error('state unavailable');
+          return undefined;
         },
       },
     });
@@ -672,7 +692,7 @@ describe('personal bridge admission without a Bot in chat', () => {
     });
     await expect(delivery(ownerMessage)).rejects.toThrow('state unavailable');
     await expect(delivery(ownerMessage)).resolves.toBeUndefined();
-    expect(noteCalls).toBe(2);
+    expect(stateCalls).toBe(2);
     expect(handlerCalls).toBe(1);
   });
 

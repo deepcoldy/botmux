@@ -330,6 +330,12 @@ async function request(input: {
   return data;
 }
 
+function isUnavailablePublicGroupMessage(raw: Record<string, unknown>): boolean {
+  return raw.deleted === true || raw.recalled === true
+    || raw.is_private === true || raw.is_ephemeral === true
+    || nonEmptyString(raw.visible_to_user_id) !== undefined;
+}
+
 function assertMessageContainer(
   raw: Record<string, unknown>,
   context: ExecutePersonalSubstituteNativeGroupReadInput['context'],
@@ -461,7 +467,7 @@ async function history(input: ExecutePersonalSubstituteNativeGroupReadInput, dep
   const types = filters.types ?? [];
   const query = filters.query?.trim();
   const view = filters.view ?? 'full';
-  const window = rawMessages.slice(0, limit).reverse().filter(raw => raw.deleted !== true);
+  const window = rawMessages.slice(0, limit).reverse().filter(raw => !isUnavailablePublicGroupMessage(raw));
   const candidates = window.filter(raw => {
     const time = Number(raw.create_time);
     const msgType = nonEmptyString(raw.msg_type) ?? 'text';
@@ -572,6 +578,13 @@ async function quotedMessage(
   });
   if (items[0]!.message_id !== messageId) {
     throw new NativeGroupReadError('native_group_boundary_violation', 'The exact-message response anchor differs from the requested message id; all content was withheld.', { messageId, botFallback: false });
+  }
+  if (isUnavailablePublicGroupMessage(items[0]!)) {
+    throw new NativeGroupReadError(
+      'native_group_message_unavailable',
+      'The quoted message is deleted, recalled, or private and cannot be released. No Bot API fallback was attempted.',
+      { messageId, botFallback: false },
+    );
   }
   const value = parseNativeMessage(items[0]!);
   const result: Record<string, unknown> = {

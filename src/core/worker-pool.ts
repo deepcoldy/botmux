@@ -319,7 +319,7 @@ import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, pru
 import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { personalFinalFormat } from './personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
-import { personalSubstituteReminders, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
+import { personalSubstituteReminders, reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
@@ -680,6 +680,7 @@ import { createTurnResultRuntime, getTurnResultRuntime, setTurnResultRuntime } f
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
 import { turnResultEnabled, turnResultBinding, scheduledTurnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
+import { fillNativeTopicId, isNativeTopicId } from './native-topic-id.js';
 
 type BotRoundBucketDrainHandler = (input: {
   appId: string;
@@ -32223,6 +32224,51 @@ export function nativeGroupReadContext(ds: DaemonSession): { ownerOpenId: string
   };
 }
 
+/** Sync a newly committed native-group `omt_*` topic id onto the session row
+ * and push the updated read context to any live worker so follow-up turns can
+ * immediately use `executePersonalSubstituteNativeGroupRead` on that thread. */
+export function syncNativeGroupThreadContext(
+  ds: DaemonSession,
+  threadId: string | undefined,
+  persist: (session: Session) => void = session => sessionStore.updateSession(session),
+): boolean {
+  if (!ds.session.nativeGroupSubstitute || !isNativeTopicId(threadId)) return false;
+  const changed = fillNativeTopicId(ds.session, ds.scope ?? ds.session.scope, threadId);
+  if (changed) {
+    try {
+      persist(ds.session);
+    } catch (error) {
+      delete ds.session.larkThreadId;
+      throw error;
+    }
+  }
+  const nextContext = nativeGroupReadContext(ds);
+  if (ds.worker?.connected && nextContext.threadId) {
+    try {
+      ds.worker.send({ type: 'native_group_context', nativeGroupSubstitute: nextContext });
+    } catch { /* worker exiting; respawn will read ds.session.larkThreadId */ }
+  }
+  return changed;
+}
+
+/** Ownership and pause guard for substitute owner delivery. Always enforces
+ * session/output-control ownership; only bypasses `chat_paused` when adopting
+ * an already-committed Feishu receipt during recovery reconciliation. */
+export function assertSubstituteOwnerDeliveryCurrent(input: {
+  ownsOpenSession: boolean;
+  ownsOutputControl: boolean;
+  personal: boolean;
+  chatPaused: boolean;
+  allowPausedDeliveredAdoption?: boolean;
+}): void {
+  if (!input.ownsOpenSession || !input.ownsOutputControl) {
+    throw new Error('substitute owner session is no longer current');
+  }
+  if (!input.allowPausedDeliveredAdoption && input.personal && input.chatPaused) {
+    throw new SubstituteOwnerSendError('chat_paused');
+  }
+}
+
 export function internalTaskWorkerInitFlags(ds: Pick<DaemonSession, 'session' | 'larkAppId'>): { internalTaskExecution?: true } {
   return Object.hasOwn(ds.session, 'internalTask')
     || hasInternalTaskWorkerSession(config.session.dataDir, ds.larkAppId, ds.session.sessionId)
@@ -52454,33 +52500,39 @@ function deliverFinalOutput(
       }
       assertFinalStillNeeded();
       const ownerReplyFile = sendReplyFile ? imageFallback.replyFile : undefined;
+      const ownerFinalInput: SubstituteOwnerFinalInput | undefined = substituteOwnerTurn ? {
+        bot: getBot(ds.larkAppId).config,
+        global: readGlobalConfig({ fresh: true }),
+        sessionId: ds.session.sessionId,
+        chatId: ds.chatId,
+        target: substituteOwnerTarget,
+        ownerPolicy,
+        text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
+          localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
+        ...(ownerReplyFile ? { attachments: [{
+          kind: 'file' as const,
+          name: 'reply.md',
+          mimeType: 'text/markdown',
+          dataBase64: ownerReplyFile.bytes.toString('base64'),
+          size: ownerReplyFile.bytes.length,
+        }] } : {}),
+        clientRequestId: deliveryReplyOptions.uuid,
+        readLiveGlobal: () => readGlobalConfig({ fresh: true }),
+        assertCurrent: (options) => {
+          const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
+          assertSubstituteOwnerDeliveryCurrent({
+            ownsOpenSession: ownsOpenSession(),
+            ownsOutputControl: !outputControl || outputControl.owns(),
+            personal: policy?.personal === true,
+            chatPaused: isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId),
+            allowPausedDeliveredAdoption: options?.allowPausedDeliveredAdoption,
+          });
+        },
+      } : undefined;
       const sendOwner = (effectHooks?: import('../services/output-delivery-journal.js').OutputProviderEffectHooks) =>
         sendSubstituteOwnerFinal({
-          bot: getBot(ds.larkAppId).config,
-          global: readGlobalConfig({ fresh: true }),
-          sessionId: ds.session.sessionId,
-          chatId: ds.chatId,
-          target: substituteOwnerTarget,
-          ownerPolicy,
-          text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
-            localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
-          ...(ownerReplyFile ? { attachments: [{
-            kind: 'file' as const,
-            name: 'reply.md',
-            mimeType: 'text/markdown',
-            dataBase64: ownerReplyFile.bytes.toString('base64'),
-            size: ownerReplyFile.bytes.length,
-          }] } : {}),
-          clientRequestId: deliveryReplyOptions.uuid,
-          readLiveGlobal: () => readGlobalConfig({ fresh: true }),
+          ...ownerFinalInput!,
           ...(effectHooks ? { effectHooks } : {}),
-          assertCurrent: () => {
-            if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
-            const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
-            if (policy?.personal === true && isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId)) {
-              throw new SubstituteOwnerSendError('chat_paused');
-            }
-          },
         });
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
@@ -52491,6 +52543,15 @@ function deliverFinalOutput(
               : undefined)
           : await sendOwner()
         : undefined;
+      if (substituteOwnerDelivery?.messageId && ownerFinalInput) {
+        // The selected provider journal has committed before this line. If local
+        // topic bookkeeping fails, output recovery returns the saved effect and
+        // reaches this line again without invoking sendOwner or another POST.
+        const syncedNativeThreadId = reconcileNativeThreadReceipt(ownerFinalInput, substituteOwnerDelivery);
+        if (syncedNativeThreadId && ds.session.nativeGroupSubstitute) {
+          syncNativeGroupThreadContext(ds, syncedNativeThreadId);
+        }
+      }
       if (ds.session.substitutePersonalBridge && substituteOwnerDelivery?.messageId
           && !msg.turnFailed && !msg.codexAppCancelled && !msg.emptyCompletedNotice) {
         personalSubstituteReactions.delivered(ds.larkAppId, ds.chatId, ownerPolicy);

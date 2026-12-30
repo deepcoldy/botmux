@@ -3362,8 +3362,22 @@ function observePersonalSubstituteOwnerMessage(larkAppId: string, data: any): vo
   let stewardSignature: string | undefined;
   try { stewardSignature = getBot(larkAppId).config.steward?.ownerSendSignature; } catch { /* ignored */ }
   if (!isCardEnvelope(message) && isSignedPersonalSubstituteMessage(mode, identity, signatureText, stewardSignature)) return;
-  // The command itself is not prior speech. Keep any earlier presence for both gate passes.
-  if (message.chat_type === 'group' && matchOwnerBang(mode, message.chat_id, identity, personalGateText(message))) return;
+  // An explicit owner self-trigger command is not prior speech. Keep any
+  // earlier presence for both gate passes so Bot WS observation never
+  // self-locks when explicitPrefixBypassesPresencePause is false.
+  if (message.chat_type === 'group') {
+    const gateText = personalGateText(message);
+    if (matchOwnerBang(mode, message.chat_id, identity, gateText)
+        || matchUnifiedOwnerGroupQuestion(mode, message.chat_id, identity, gateText)) return;
+    const prefixes = effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, 'group');
+    const prefix = prefixes.length > 0 ? matchPersonalSubstitutePrefix(gateText, prefixes) : undefined;
+    if (prefix?.text) {
+      const mentions = substituteMentionIdentities(message);
+      const selfMentioned = mentions.some(mention =>
+        mode.targets.some(target => !target.appId && substituteTargetMatchesMention(target, mention)));
+      if (selfMentioned || mode.personalSubstitute.requireMention === false) return;
+    }
+  }
   notePersonalSubstituteOwnerSpoke(larkAppId, message.chat_id, Number(message.create_time), Date.now());
 }
 
@@ -3465,6 +3479,9 @@ export function resolveSubstituteTrigger(
   };
   let stewardSignature: string | undefined;
   try { stewardSignature = getBot(larkAppId).config.steward?.ownerSendSignature; } catch { /* config lookup already gated */ }
+  const targetMentionNames = mention?.observedMention?.name?.trim()
+    ? [mention.observedMention.name.trim()]
+    : undefined;
   const decision = evaluatePersonalSubstituteGate({
     mode: cfg as import('../../core/personal-substitute-runtime.js').EffectivePersonalSubstituteMode,
     chatType,
@@ -3473,6 +3490,7 @@ export function resolveSubstituteTrigger(
     text,
     signatureText,
     targetMentioned: !!mention,
+    ...(targetMentionNames ? { targetMentionNames } : {}),
     keywordMatched: matchesSubstituteKeywords(cfg.personalSubstitute.keywords, message),
     manualPaused: isPersonalSubstituteChatPaused(larkAppId, message.chat_id)
       || (chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, message.chat_id)),
@@ -3496,6 +3514,7 @@ export function resolveSubstituteTrigger(
       sender: senderIdentity,
       gateText: text,
       keywordText: substituteKeywordText(message),
+      ...(targetMentionNames ? { targetMentionNames } : {}),
       ...(/["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(String(message.content ?? '')) ? { hasAttachments: true } : {}),
     },
     ownerPolicy: {

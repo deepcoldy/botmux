@@ -32,12 +32,18 @@ function target(appId: string, chatId: string, policy?: SubstituteOwnerTurnPolic
   const bridge = policy?.personalBridge;
   const source = bridge?.source;
   const audience = source ? personalBridgeAudience(source, true) : undefined;
+  const allowOwnerInColleagueChat = source?.nativeP2p === true
+    && source.prefixedRequest === true
+    && !source.ownerSelfChat
+    && audience === 'internal'
+    && !!policy?.personalOwner?.openId
+    && source.senderOpenId === policy.personalOwner.openId;
   if (!policy?.personal || policy.transport !== 'platform' || !bridge || !source || !audience || !source.reactionPluginId
     || (source.chatType !== 'group' && !source.ownerSelfChat && !source.p2pPeer)
     || (source.p2pPeer && (source.chatType !== 'p2p' || source.chatId !== chatId || bridge.providerChatId !== chatId
       || !matchesPersonalPeer(source.p2pPeer, chatId,
       source.senderOpenId, policy.personalOwner?.openId, !!source.ownerSelfChat, {
-        external: audience === 'external', allowExternal: true,
+        external: audience === 'external', allowExternal: true, allowOwnerInColleagueChat,
       })))
     || (bridge.openChatId ?? bridge.providerChatId) !== chatId) return;
   return { appId, chatId, messageId: source.messageId, bridgePluginId: source.reactionPluginId };
