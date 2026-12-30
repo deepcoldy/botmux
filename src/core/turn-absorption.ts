@@ -82,11 +82,22 @@ export function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): bo
   // or private guidance record, never posted to the bound public Lark chat. Duty
   // turns are identified by stable id even after their waiter timed out or the
   // daemon restarted (only durable late-guidance records remain).
-  return isDutyTurn(turnId)
-    || isDutyOwnerTurn(turnId)
-    || !!ds.pendingWaitPromises?.has(turnId)
-    || !!ds.asyncTriggerResults?.has(turnId)
-    || !!ds.settledHttpTerminalTurns?.has(turnId);
+  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
+  if (
+    ds.pendingWaitPromises?.has(turnId)
+    || ds.asyncTriggerResults?.has(turnId)
+    || ds.settledHttpTerminalTurns?.has(turnId)
+  ) {
+    return true;
+  }
+  // In-memory HTTP maps are gone after restart; the durable Codex App ledger
+  // still records the sink frozen at admission. Any explicit non-Lark sink is
+  // program/private delivery and must not be treated as a public IM turn.
+  return ds.session.codexAppDispatchLedger?.some(entry =>
+    entry.turnId === turnId
+    && entry.deliverySink !== undefined
+    && entry.deliverySink !== 'lark'
+  ) === true;
 }
 
 /** Positive admission/settlement evidence for the current worker generation.

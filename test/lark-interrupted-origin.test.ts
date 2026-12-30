@@ -4881,6 +4881,45 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     expect(postedReplies.filter(r => r.turnId === 'om_public_plain' && r.msgType === 'interactive')).toHaveLength(1);
   });
 
+  it('historical replay uses durable non-Lark ledger sinks after HTTP memory maps are gone', () => {
+    for (const sink of ['http_wait', 'http_async'] as const) {
+      const ds = createSharedChatSession({
+        larkAppId: APP_AGY_LEGACY,
+        cliId: 'antigravity',
+        scope: 'chat',
+        chatId: `oc_ledger_sink_${sink}`,
+      });
+      const plainTurnId = `om_ledger_plain_${sink}`;
+      const threadTurnId = `om_ledger_thread_${sink}`;
+      beginReplyTargetTurn(ds, undefined, plainTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: false,
+        sourceMessageId: plainTurnId,
+      });
+      beginReplyTargetTurn(ds, plainTurnId, threadTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: true,
+        sourceMessageId: threadTurnId,
+      });
+      ds.session.codexAppDispatchLedger = [{
+        dispatchId: `d_${sink}`,
+        turnId: threadTurnId,
+        state: 'accepted',
+        content: 'HTTP-only successor',
+        deliverySink: sink,
+      }] as any;
+      sessionStore.updateSession(ds.session);
+
+      expect(ds.pendingWaitPromises?.size ?? 0).toBe(0);
+      expect(ds.asyncTriggerResults?.size ?? 0).toBe(0);
+      expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(false);
+      expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, plainTurnId, {
+        successorTurnId: threadTurnId,
+        historical: true,
+      })).toBe(false);
+    }
+  });
+
   it('top-level predecessor final is not marked as externalFinal for a promoted thread successor', async () => {
     const ds = createSharedChatSession({
       larkAppId: APP_UNIFIED,
