@@ -483,8 +483,12 @@ function invalidNpmPack() {
   return new PluginMarketError(502, '下载的软件包格式无效');
 }
 
+function isPackMapRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isPackRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+  return isPackMapRecord(value)
     && !['__proto__', 'constructor', 'prototype'].some(key => Object.hasOwn(value, key));
 }
 
@@ -500,7 +504,14 @@ export function parseNpmPackFilename(
   let entry: unknown;
   if (Array.isArray(result) && result.length === 1) {
     entry = result[0];
-  } else if (isPackRecord(result) && Object.keys(result).length === 1 && Object.hasOwn(result, plan.packageName)) {
+  } else if (
+    isPackMapRecord(result)
+    && Object.keys(result).length === 1
+    && Object.hasOwn(result, plan.packageName)
+    // `constructor` and `prototype` are valid npm package names; only `__proto__`
+    // is rejected by the package-name schema and has special prototype semantics.
+    && plan.packageName !== '__proto__'
+  ) {
     entry = result[plan.packageName];
   } else {
     throw invalidNpmPack();
@@ -511,7 +522,7 @@ export function parseNpmPackFilename(
     || (Object.hasOwn(entry, 'version') && entry.version !== plan.version)
     || (Object.hasOwn(entry, 'integrity') && entry.integrity !== plan.integrity)
     || !Object.hasOwn(entry, 'filename') || typeof entry.filename !== 'string'
-    || !/^[A-Za-z0-9._@+-]+\.tgz$/.test(entry.filename) || entry.filename.includes('..')) {
+    || !/^[A-Za-z0-9._@+-]+\.tgz$/.test(entry.filename)) {
     throw invalidNpmPack();
   }
   return entry.filename;

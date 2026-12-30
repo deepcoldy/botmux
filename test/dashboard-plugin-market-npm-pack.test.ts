@@ -58,9 +58,22 @@ describe('parseNpmPackFilename', () => {
     expect(() => parseNpmPackFilename(stdout, plan)).toThrow(PluginMarketError);
   });
 
-  it.each(['__proto__', 'constructor', 'prototype'])('rejects the reserved key %s even if requested', key => {
-    const stdout = JSON.stringify({ [key]: { filename } });
-    expect(() => parseNpmPackFilename(stdout, { ...plan, packageName: key })).toThrow(PluginMarketError);
+  it('rejects the invalid __proto__ map key even if requested', () => {
+    const stdout = JSON.stringify({ __proto__: { filename } });
+    expect(() => parseNpmPackFilename(stdout, { ...plan, packageName: '__proto__' })).toThrow(PluginMarketError);
+  });
+
+  it.each(['constructor', 'prototype'])('accepts the valid npm package key %s in either format', key => {
+    for (const pack of [npm11, npm12]) {
+      const stdout = pack({ ...entry, name: key });
+      expect(parseNpmPackFilename(stdout, { ...plan, packageName: key })).toBe(filename);
+    }
+  });
+
+  it.each(['foo..bar-1.2.3.tgz', 'a..b.tgz'])('accepts consecutive dots in filename %s', tarball => {
+    for (const result of [[{ filename: tarball }], { [scoped]: { filename: tarball } }]) {
+      expect(parseNpmPackFilename(JSON.stringify(result), plan)).toBe(tarball);
+    }
   });
 
   function rejectsEntry(value: unknown) {
@@ -80,7 +93,7 @@ describe('parseNpmPackFilename', () => {
   });
 
   it.each([
-    null, false, 1, '', ' ', '.tgz', 'file.tar', 'file.tgz\n', 'file\0.tgz', 'a..b.tgz',
+    null, false, 1, '', ' ', '.tgz', 'file.tar', 'file.tgz\n', 'file\0.tgz',
     '/file.tgz', '../file.tgz', '..\\file.tgz', 'dir/file.tgz', 'dir\\file.tgz', 'C:\\file.tgz', 'C:file.tgz',
   ])('rejects unsafe filename %j in either format', value => {
     rejectsEntry({ filename: value });
