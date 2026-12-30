@@ -1204,7 +1204,7 @@ import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnap
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE, isCompactCommandContent, narrowFramedPassthroughCommands } from './core/passthrough-commands.js';
-import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { AutoCompactCoordinator, autoCompactBlockers, autoCompactBlockingBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
@@ -1403,6 +1403,7 @@ import {
   crossPrincipalOwnerPrompt,
   crossPrincipalWaitOptions,
   crossPrincipalWaitPrompt,
+  embedCrossPrincipalAsToken,
   isCrossPrincipalChoiceOnlyText,
   parseCrossPrincipalChoiceText,
   parseCrossPrincipalControlNotice,
@@ -7428,11 +7429,12 @@ function dispatchProtocolApplicationContext(larkAppId: string, chatId: string,
 }
 
 async function secretaryV2ApplicationContext(larkAppId: string, chatId: string, scope: 'chat' | 'thread',
-  anchor: string, data: any, zeroInjection: boolean, isForeignBot: boolean, hostAutomation = false): Promise<string> {
+  anchor: string, data: any, zeroInjection: boolean, isForeignBot: boolean, hostAutomation = false,
+  source?: RoutingContext['secretaryOrigin']): Promise<string> {
   try {
     return await secretaryBoardContextForTurn(
       createSecretaryV2Deps(larkAppId, config.session.dataDir),
-      secretaryFactsForInbound({ data, chatId, scope, anchor, senderIsBot: isForeignBot }),
+      secretaryFactsForInbound({ data, chatId, scope, anchor, senderIsBot: isForeignBot, source }),
       { inject: !zeroInjection, groupBotSender: isForeignBot && data.message?.chat_type === 'group', hostAutomation },
     );
   } catch (error) {
@@ -9583,7 +9585,9 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
     eligible: () => autoCompactEligible(ds),
     // Structured projection drives the skip reason log and the bounded retry
     // for self-clearing blockers (delivery drain, queued turns, away recap…).
-    blockers: () => autoCompactBlockers(autoCompactSnapshot(ds)),
+    // The tolerated exclusions (background work) are already out of the way at
+    // this point, so the log names only the blockers that really held it back.
+    blockers: () => autoCompactBlockingBlockers(autoCompactSnapshot(ds)),
     onSkip: (event) => logger.info(
       `[${tag(ds)}] ${formatAutoCompactSkipLog(event)}`,
     ),
@@ -11846,6 +11850,23 @@ const cardDeps: CardHandlerDeps = {
   lastRepoScan,
   vcMeetingCardAction: (data, appId) => handleVcMeetingCardAction(data, appId),
   codexNotifierCardAction: (data, appId) => handleCodexNotifierCardAction(data, appId),
+  secretaryReviewAction: async (data, appId) => {
+    const binding = unifiedBinding(config.session.dataDir, appId);
+    const chatId = data.context?.open_chat_id;
+    const messageId = data.context?.open_message_id ?? data.open_message_id ?? data.message_id;
+    if (!binding || !messageId || chatId !== binding.dmChatId || data.operator?.open_id !== binding.ownerOpenId) {
+      return { toast: { type: 'error', content: '仅绑定主人可在原私聊操作。' } };
+    }
+    const requests = new SecretaryRequests(config.session.dataDir, binding);
+    const delivery = secretaryDelivery(appId);
+    void resolveCardOperatorUnionId(data, appId).then(identity => requests.reviewAction({
+      ...identity, chatId, messageId, value: data.action?.value,
+    }, delivery)).catch(() => {
+      logger.warn('[secretary] review rejected or delivery unconfirmed');
+      return sendMessage(appId, chatId, '未取得新的操作回执，草稿可能已处理或失效。请核对原卡状态，不要重复发送。', 'text').catch(() => undefined);
+    });
+    return { toast: { type: 'info', content: '正在核对，请以卡片最终状态为准。' } };
+  },
   scheduleIdentityClaimCardAction: (data, appId) =>
     scheduleIdentityClaims.handleCardAction(data, appId, hostedIngressTurnSourceRef()),
   // Late-bound: the instance is created further down this module.
@@ -13890,11 +13911,12 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   if (!claimProof && !lineageProof) {
     return jsonRes(res, 403, { ok: false, error: 'secretary_origin_unproven' });
   }
-  if (body.action === 'reply.public') {
+  if (body.action === 'reply.public' || body.action === 'reply.prepare') {
     const turnId = frozenOrigin.identityTurnId ?? frozenOrigin.turnId;
     const binding = unifiedBinding(config.session.dataDir, ds.larkAppId);
     if (!binding || ds.chatType !== 'p2p' || ds.chatId !== binding.dmChatId || typeof body.text !== 'string'
-      || typeof body.requestId !== 'string' || turnId !== `secretary_${body.requestId}`) {
+      || typeof body.requestId !== 'string' || turnId !== `secretary_${body.requestId}`
+      || (body.mentions !== undefined && (!Array.isArray(body.mentions) || (body.mentions.length && frozenOrigin.turnId !== turnId)))) {
       return jsonRes(res, 403, { ok: false, error: 'secretary_public_request_mismatch' });
     }
     const requests = new SecretaryRequests(config.session.dataDir, binding);
@@ -13904,7 +13926,12 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
         && isolatedDispatchOutputSinkAllowed(ds) && !!record && requests.matchesSource(turnId, record);
     };
     try {
-      const messageId = await requests.publish(body.requestId, body.text, secretaryDelivery(ds.larkAppId), isLive);
+      if (body.action === 'reply.prepare') {
+        const preview = await requests.preparePublic(body.requestId, body.text, secretaryDelivery(ds.larkAppId), isLive,
+          body.mentions, { reviewOnly: body.reviewOnly === true });
+        return jsonRes(res, 200, { ok: true, review: preview !== undefined, preview });
+      }
+      const messageId = await requests.publish(body.requestId, body.text, secretaryDelivery(ds.larkAppId), isLive, body.mentions);
       return jsonRes(res, 200, { ok: true, messageId });
     } catch {
       return jsonRes(res, 409, { ok: false, error: 'secretary_public_unconfirmed_check_request' });
@@ -13914,13 +13941,14 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   let action: ReturnType<typeof normalizeSecretaryV2Action>;
   try { action = normalizeSecretaryV2Action(Object.fromEntries(Object.entries(body).filter(([key]) => !hostFields.has(key)))); }
   catch (error) { return jsonRes(res, 400, { ok: false, error: error instanceof Error ? error.message : 'invalid_secretary_action' }); }
-  if (action.action === 'nudge' && !trustedHost && !isolatedDispatchOutputSinkAllowed(ds)) {
+  if ((action.action === 'nudge' && !trustedHost || action.action === 'deliver') && !isolatedDispatchOutputSinkAllowed(ds)) {
     return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
   }
   const liveDs = ds;
   const liveFacts = () => {
     const current = findActiveBySessionId(sessionId);
     if (current !== liveDs || current.larkAppId !== selfDaemonLarkAppId) return null;
+    if (action.action === 'deliver' && (current.chatType !== 'p2p' || !isolatedDispatchOutputSinkAllowed(current))) return null;
     // 绑定到证明时的那一次尝试：capability 每回合/每次尝试轮换，变了就是另一个回合。
     if (!sameTurnAsFrozen(current.managedTurnOrigin)) return null;
     const originId = frozenOrigin.identityTurnId ?? frozenOrigin.turnId;
@@ -13970,6 +13998,7 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
   try {
     const result = await executeSecretaryV2Action({
       deps: createSecretaryV2Deps(ds.larkAppId, config.session.dataDir),
+      ...(action.action === 'deliver' ? { delivery: secretaryDelivery(ds.larkAppId), directDeliveryTurnId: frozenOrigin.turnId } : {}),
       sessionChatId: ds.chatId,
       liveFacts,
     }, action);
@@ -38599,6 +38628,11 @@ function secretaryDelivery(appId: string): SecretaryDelivery {
   const deps = createSecretaryV2Deps(appId, config.session.dataDir);
   return {
     ...deps,
+    review: (chatId, card, uuid, beforeWrite) => sendMessage(appId, chatId, card, 'interactive', uuid, undefined, { singleAttempt: true, beforeWrite }),
+    internalGroup: async chatId => {
+      const facts = await getChatRoutingFacts(appId, chatId);
+      return facts.mode === 'group' && facts.external === false;
+    },
     canOperate: (openId, unionId) => !deps.assistantMode && deps.canOperate(openId, unionId),
     topicRoot: async messageId => {
       const detail = await getMessageDetail(appId, messageId, { userCardContent: false, timeoutMs: 5000 });
@@ -38606,8 +38640,13 @@ function secretaryDelivery(appId: string): SecretaryDelivery {
       if (!item || item.deleted !== false || !item.chat_id) return null;
       return { chatId: item.chat_id, threadId: item.thread_id || undefined, rootId: item.root_id || undefined };
     },
-    reply: (source, body, kind, uuid, beforeWrite) => replyMessage(appId, source.messageId, body, kind,
-      !!source.topicId, uuid, { chatId: source.chatId }, { singleAttempt: true, beforeWrite, requireExactText: kind === 'text' }),
+    reply: (source, body, kind, uuid, beforeWrite, options) => {
+      const outboundBody = options?.crossPrincipalAs && config.crossPrincipalInterruption
+        ? embedCrossPrincipalAsToken(body, options.crossPrincipalAs)
+        : body;
+      return replyMessage(appId, source.messageId, outboundBody, kind,
+        !!source.topicId, uuid, { chatId: source.chatId }, { singleAttempt: true, beforeWrite, requireExactText: kind === 'text' });
+    },
     update: (id, card, beforeWrite) => updateMessage(appId, id, card, { beforeWrite }),
   };
 }
@@ -38649,7 +38688,7 @@ async function handleSecretaryInput(data: any, ctx: RoutingContext): Promise<boo
   if (!input || isKnownPeerBot(dataDir, appId, binding.ownerOpenId)) return false;
   return dispatchSecretaryInput(dataDir, binding, input, {
     ...secretaryDelivery(appId), sessions: activeSessions, deliver: handleThreadReply,
-    notify: (chatId, result) => sendMessage(appId, chatId, result),
+    notify: (chatId, result) => sendMessage(appId, chatId, result, 'text', undefined, undefined, { requireExactText: true }),
     onCardError: requestId => logger.warn(`[secretary] card unavailable request=${requestId}`),
   });
 }
@@ -39411,7 +39450,7 @@ async function handleThreadReplyAdmittedInner(
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, boardData, zeroInjection, isForeignBot,
-      !!ctx.messageListener || !!workflowHandoff);
+      !!ctx.messageListener || !!workflowHandoff, source);
   const taskText = ctx.substituteTrigger?.promptText ?? stripCrossPrincipalAsToken(parsed.content).text;
   let workflowPrompt: string | undefined;
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation && !ctx.reactionEventTrigger) {

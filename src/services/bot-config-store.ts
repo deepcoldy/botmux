@@ -2070,9 +2070,18 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
           if ((parsed as { enabled?: unknown }).enabled !== true) return { ok: true, value: { enabled: false } };
           try {
             const policy = normalizeFeedbackPolicy(parsed);
-            // The full normalizer drops `left` (it is the default), but this value is stored as
-            // the bot layer: an explicit `left` must survive so it can override a team-level `right`.
-            return { ok: true, value: (parsed as { buttonAlign?: unknown }).buttonAlign === 'left' ? { ...policy, buttonAlign: 'left' } : policy };
+            // The full normalizer drops default values (`left` / `standalone`),
+            // but this value is stored as the bot layer: explicit defaults must
+            // survive so they can override a non-default team-level policy.
+            const raw = parsed as { buttonAlign?: unknown; buttonPlacement?: unknown };
+            return {
+              ok: true,
+              value: {
+                ...policy,
+                ...(raw.buttonAlign === 'left' ? { buttonAlign: 'left' as const } : {}),
+                ...(raw.buttonPlacement === 'standalone' ? { buttonPlacement: 'standalone' as const } : {}),
+              },
+            };
           }
           catch { return { ok: false, reason: 'invalid_json' }; }
         }

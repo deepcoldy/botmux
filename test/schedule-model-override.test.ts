@@ -76,6 +76,7 @@ describe('resolveScheduleModelOverride — CLI gate', () => {
     { cliId: 'claude-code', model: 'claude-opus-5' },
     { cliId: 'kimi', model: 'kimi-code/k3' },
     { cliId: 'zcode', model: 'provider-model' },
+    { cliId: 'antigravity', model: 'gemini-3-pro' },
   ] as const)('preserves the existing $cliId task override contract', ({ cliId, model }) => {
     expect(resolveScheduleModelOverride({ model, reasoningEffort: 'high' }, { cliId }))
       .toEqual({ model, reasoningEffort: 'high', warnings: [] });
@@ -134,5 +135,145 @@ describe('resolveScheduleModelOverride — CLI gate', () => {
     );
     expect(ultra.model).toBe('claude-opus-5');
     expect(ultra.reasoningEffort).toBeUndefined();
+  });
+
+  it('antigravity accepts per-task model overrides and enforces its effort rules', () => {
+    // Tier-encoded catalog slugs (e.g. gemini-helium-high) carry their tier in the
+    // model id itself: keep the model override and drop standalone effort with a warning.
+    const tiered = resolveScheduleModelOverride(
+      { model: 'gemini-helium-high', reasoningEffort: 'high' },
+      { cliId: 'antigravity', model: 'gemini-4-neon-high' },
+    );
+    expect(tiered.model).toBe('gemini-helium-high');
+    expect(tiered.reasoningEffort).toBeUndefined();
+    expect(tiered.warnings).toHaveLength(1);
+
+    // Model-only tier-encoded override passes cleanly without warnings.
+    expect(resolveScheduleModelOverride(
+      { model: 'gemini-helium-high' },
+      { cliId: 'antigravity', model: 'gemini-4-neon-high' },
+    )).toEqual({ model: 'gemini-helium-high', warnings: [] });
+
+    // Non-tiered models accept low/medium/high and drop unsupported ultra.
+    const unsupportedEffort = resolveScheduleModelOverride(
+      { model: 'gemini-3-pro', reasoningEffort: 'ultra' },
+      { cliId: 'antigravity' },
+    );
+    expect(unsupportedEffort.model).toBe('gemini-3-pro');
+    expect(unsupportedEffort.reasoningEffort).toBeUndefined();
+    expect(unsupportedEffort.warnings).toHaveLength(1);
+  });
+});
+
+describe('resolveScheduleModelOverride — group-default launch models', () => {
+  const thread = (chatId: string) => ({ chatId, scope: 'thread' as const, chatType: 'group' as const });
+  const bot = (model: string, groupDefaultModels: Record<string, { antigravity: string }>) => ({
+    cliId: 'antigravity' as const, model, groupDefaultModels,
+  });
+
+  it('drops an effort that the actual tier-encoded group default cannot accept', () => {
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-3-pro', { oc_a: { antigravity: 'gemini-helium-low' } }),
+      [thread('oc_a')],
+    );
+    expect(resolved.reasoningEffort).toBeUndefined();
+    expect(resolved.warnings).toHaveLength(1);
+    expect(resolved.warnings[0]).toContain('gemini-helium-low');
+  });
+
+  it('keeps an effort supported by the group base model even when the bot model encodes a tier', () => {
+    expect(resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-helium-low', { oc_a: { antigravity: 'gemini-3-pro' } }),
+      [thread('oc_a')],
+    )).toEqual({ reasoningEffort: 'high', warnings: [] });
+  });
+
+  it('ignores group defaults for chat-scope and p2p sessions', () => {
+    const config = bot('gemini-3-pro', { oc_a: { antigravity: 'gemini-helium-low' } });
+    for (const target of [
+      { chatId: 'oc_a', scope: 'chat' as const, chatType: 'group' as const },
+      { chatId: 'oc_a', scope: 'thread' as const, chatType: 'p2p' as const },
+    ]) {
+      expect(resolveScheduleModelOverride({ reasoningEffort: 'high' }, config, [target]))
+        .toEqual({ reasoningEffort: 'high', warnings: [] });
+    }
+  });
+
+  it('requires the effort to be valid for every multi-chat target', () => {
+    const targets = [thread('oc_a'), thread('oc_b')];
+    const rejected = resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-3-pro', {
+        oc_a: { antigravity: 'gemini-4-neon' },
+        oc_b: { antigravity: 'gemini-helium-low' },
+      }),
+      targets,
+    );
+    expect(rejected.reasoningEffort).toBeUndefined();
+    expect(rejected.warnings[0]).toContain('gemini-helium-low');
+
+    expect(resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-3-pro', {
+        oc_a: { antigravity: 'gemini-4-neon' },
+        oc_b: { antigravity: 'gemini-3-pro' },
+      }),
+      targets,
+    )).toEqual({ reasoningEffort: 'high', warnings: [] });
+  });
+
+  it('keeps an explicit task model ahead of the group default', () => {
+    expect(resolveScheduleModelOverride(
+      { model: 'gemini-3-pro', reasoningEffort: 'high' },
+      bot('gemini-helium-low', { oc_a: { antigravity: 'gemini-helium-low' } }),
+      [thread('oc_a')],
+    )).toEqual({ model: 'gemini-3-pro', reasoningEffort: 'high', warnings: [] });
+  });
+});
+
+describe('resolveScheduleModelOverride — caller-resolved launch model (routes)', () => {
+  const codexCfg = {
+    cliId: 'codex' as const,
+    model: 'gpt-6.2-sol',
+    groupDefaultModels: { oc_a: { codex: 'gpt-5.6-sol' } },
+  };
+  const target = (launchModel?: string) => ({
+    chatId: 'oc_a', scope: 'thread' as const, chatType: 'group' as const,
+    groupDefaultModelsSnapshot: { codex: 'gpt-5.6-sol' }, launchModel,
+  });
+
+  it('uses the routed backup model even when the group default supports the level', () => {
+    // The Codex defaultTasks route rewrites gpt-5.6-sol -> gpt-5.5 at launch, and
+    // gpt-5.5 has no ultra level.
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'ultra' },
+      codexCfg,
+      [target('gpt-5.5')],
+    );
+    expect(resolved.reasoningEffort).toBeUndefined();
+    expect(resolved.warnings).toHaveLength(1);
+    expect(resolved.warnings[0]).toContain('gpt-5.5');
+  });
+
+  it('keeps a level supported by the routed model despite the group default differing', () => {
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'ultra' },
+      codexCfg,
+      [target('gpt-5.6-sol')],
+    );
+    expect(resolved).toEqual({ reasoningEffort: 'ultra', warnings: [] });
+  });
+
+  it('honors an explicitly undefined resolved model as the CLI default', () => {
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      codexCfg,
+      [target(undefined)],
+    );
+    // codex's default table accepts the common levels without a model row.
+    expect(resolved.reasoningEffort).toBe('high');
+    expect(resolved.warnings).toHaveLength(0);
   });
 });

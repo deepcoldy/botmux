@@ -6,7 +6,8 @@ import { basename, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { findMissingAskEnv } from '../core/ask-args.js';
-import type { CodexBrowserFamily } from '../core/codex-browser-config.js';
+import { launchExtension, type ExtensionProcess } from './browser-extension.js';
+import type { BrowserExtensionConfig, CodexBrowserFamily } from '../core/codex-browser-config.js';
 import { CodexBrowserAuthenticatedFetch } from './codex-browser-authenticated-fetch.js';
 import { CodexBrowserNodeService } from './codex-browser-node-service.js';
 
@@ -245,6 +246,9 @@ export interface CodexBrowserBrokerOptions {
   codexBin?: string;
   family: CodexBrowserFamily;
   autoApproveOrigins?: boolean;
+  extensions?: BrowserExtensionConfig[];
+  /** Unit-test seam for trusted extension processes. */
+  launchExtension?: typeof launchExtension;
   pluginRoot?: string;
   /** Unit-test seam. Production always loads the installed Codex plugin. */
   modules?: BrowserPluginModules;
@@ -647,12 +651,108 @@ async function loadBrowserPluginModules(root: string): Promise<BrowserPluginModu
   };
 }
 
+// The runner exits as soon as close() settles. A failing sibling must not
+// cut short the provider's EOF handshake, even if close throws synchronously.
+async function settleBrowserCleanup(...tasks: Array<() => Promise<void> | undefined>): Promise<void> {
+  const results = await Promise.allSettled(tasks.map(async task => task()));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+}
+
+interface ActiveExtension {
+  tab: BrowserTab;
+  turn: string;
+  process?: ExtensionProcess;
+  stopping?: Promise<void>;
+}
+
 /**
  * Per-runner bridge from Codex app-server dynamic tool calls to the installed
  * Codex browser plugin. It deliberately exposes typed operations rather than a
  * JavaScript REPL or raw browser protocol.
  */
 export class CodexBrowserBroker {
+  private readonly explicitTabs = new WeakSet<BrowserTab>();
+  private readonly grants = new WeakMap<BrowserTab, Set<string>>();
+  private extension?: ActiveExtension;
+
+  get dynamicTool() {
+    const base = CODEX_BROWSER_DYNAMIC_TOOL;
+    const extensions = this.opts.extensions;
+    if (!extensions?.length) return base;
+    const { properties } = base.inputSchema;
+    return { ...base,
+      description: base.description + ' After claim_tab, use extension_start with tabId and extensionId. Call extension_stop when done.',
+      inputSchema: { ...base.inputSchema, properties: { ...properties,
+        operation: { type: 'string', enum: [...properties.operation.enum, 'extension_start', 'extension_stop'] },
+        extensionId: { type: 'string', enum: extensions.map(e => e.id),
+          description: extensions.map(e => e.id + ' (' + e.origin + ') ' + e.description).join('\n') },
+      } },
+    };
+  }
+
+  private async stopExtension(): Promise<void> {
+    const active = this.extension;
+    if (!active) return;
+    // Invalidate pending approvals immediately. Keep a failed cleanup latched:
+    // a second activation must not overlap an uncertain first change.
+    if (active.process) {
+      active.stopping ??= active.process.close();
+      await active.stopping;
+    }
+    if (this.extension === active) this.extension = undefined;
+  }
+
+  private async startExtension(input: Json, turn: string) {
+    const config = this.opts.extensions?.find(e => e.id === input.extensionId);
+    const tab = this.claimedTabs.get(input.tabId);
+    if (!config || !tab || tab.id !== input.tabId || !this.explicitTabs.has(tab)
+      || !/^[1-9][0-9]{0,9}$/.test(tab.id) || Number(tab.id) > 2147483647) {
+      throw new Error('Expected a registered extension and an explicitly claimed tab');
+    }
+    if (this.extension) throw new Error('Stop the current browser extension first');
+    const active: ActiveExtension = { tab, turn };
+    this.extension = active;
+    const current = () => this.extension === active && !active.stopping
+      && this.claimedTabs.get(tab.id) === tab && this.explicitTabs.has(tab);
+    // Check ownership in the same continuation that grants or launches.
+    const check = (url: string | undefined) => {
+      if (!current() || !url || !url.startsWith(config.origin + '/')) {
+        throw new Error('Browser extension tab, origin or turn changed');
+      }
+    };
+    const timer = setTimeout(() => {
+      if (this.extension === active) void this.stopExtension().catch(() => {});
+    }, TOOL_TIMEOUT_MS - 1000);
+    try {
+      check(await tab.url());
+      const grants = this.grants.get(tab) ?? new Set<string>();
+      if (!grants.has(config.id)) {
+        const approval = await this.requestBrowserApproval({
+          message: '允许本会话在标签页 ' + tab.id + ' 使用扩展 ' + config.id + '（' + config.description + '）吗？',
+          meta: { codex_approval_kind: 'mcp_tool_call', connector_id: 'browser-use', origin: config.origin,
+            tool_name: 'extension_start', risk_level: 'medium', tool_params: { tabId: tab.id, extensionId: config.id } },
+        });
+        if (approval.action !== 'accept') throw new Error('Browser extension declined');
+        check(await tab.url());
+        grants.add(config.id);
+        this.grants.set(tab, grants);
+      }
+      const child = (this.opts.launchExtension ?? launchExtension)(config, tab.id);
+      active.process = child;
+      void child.unexpectedExit.then(() => {
+        // A ready process that exits without close() has an unconfirmed cleanup.
+        // Enter the same latched stop path immediately; never report it active.
+        if (this.extension === active && !active.stopping) void this.stopExtension().catch(() => {});
+      });
+      await child.ready;
+      check(await tab.url());
+      return textResult({ active: true, extensionId: config.id, tabId: tab.id });
+    } catch (error) {
+      if (this.extension === active) await this.stopExtension();
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
+
   private browser?: BrowserBinding;
   private agent?: BrowserAgent;
   private init?: Promise<BrowserBinding>;
@@ -692,7 +792,9 @@ export class CodexBrowserBroker {
   private turnEndedTail: Promise<void> = Promise.resolve();
 
   async handleTurnEnded(turnId: string): Promise<void> {
-    const run = this.turnEndedTail.then(() => this.runTurnEnded(turnId));
+    const cleanup = this.extension?.turn === turnId ? this.stopExtension() : Promise.resolve();
+    const run = Promise.allSettled([cleanup, this.turnEndedTail.then(() => this.runTurnEnded(turnId))])
+      .then(results => { for (const result of results) if (result.status === 'rejected') throw result.reason; });
     this.turnEndedTail = run.catch(() => {});
     return run;
   }
@@ -726,10 +828,18 @@ export class CodexBrowserBroker {
     metadata: Pick<DynamicToolCallParams, 'threadId' | 'turnId'>,
   ): Promise<DynamicToolCallResponse> {
     const operation = requiredString(input.operation, 'operation', 64);
-    const browser = await this.getBrowser(metadata);
+    if (operation === 'extension_stop' && this.opts.extensions?.length) {
+      if (this.extension && this.extension.turn !== metadata.turnId) throw new Error('Different extension owner');
+      await this.stopExtension();
+      return textResult({ active: false });
+    }
+    // An extension may only target a live claim; never initialize or auto-claim here.
+    const browser = operation === 'extension_start' ? this.browser : await this.getBrowser(metadata);
+    if (!browser) throw new Error('Call claim_tab before starting an extension');
     const generation = this.browserGeneration;
     this.updateTurnMetadata(metadata.threadId, metadata.turnId);
     try {
+      if (operation === 'extension_start') return await this.startExtension(input, metadata.turnId);
       return await this.executeWithBrowser(input, operation, browser, generation);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -750,6 +860,7 @@ export class CodexBrowserBroker {
           this.init = undefined;
           this.claimedTabs.clear();
           this.requiresFreshTabClaim = true;
+          await this.stopExtension();
         }
         throw new Error(`${message}. Browser connection changed; call list_tabs and claim_tab again before using an existing tab. The failed operation was not replayed.`);
       }
@@ -767,7 +878,9 @@ export class CodexBrowserBroker {
     if (!init || this.init !== init) return;
     if (this.invalidation?.init === init) return this.invalidation.done;
     const modules = this.pluginModules;
-    const done = Promise.resolve().then(() => modules?.close?.()).finally(() => {
+    const done = Promise.resolve().then(async () => {
+      await settleBrowserCleanup(() => modules?.close?.(), () => this.stopExtension());
+    }).finally(() => {
       if (this.invalidation?.done === done) this.invalidation = undefined;
       // Judge takeover by the actual runtime identity, not by init: an
       // ordinary disconnect on the same generation clears this.init without
@@ -787,6 +900,23 @@ export class CodexBrowserBroker {
     return done;
   }
 
+  private async reconcileClosedExtension(
+    browser: BrowserBinding,
+    generation: number,
+    tabs: Array<{ id: string }>,
+  ): Promise<void> {
+    if (this.browser !== browser || this.browserGeneration !== generation) return;
+    const active = this.extension;
+    if (!active || tabs.some(tab => tab.id === active.tab.id)) return;
+    // openTabs is positive structural evidence that this tab is gone. Revoke the
+    // cached claim as well as stopping the process so its old object is unusable.
+    this.explicitTabs.delete(active.tab);
+    for (const [id, claimed] of this.claimedTabs) {
+      if (claimed === active.tab) this.claimedTabs.delete(id);
+    }
+    await this.stopExtension();
+  }
+
   private async executeWithBrowser(
     input: Json,
     operation: string,
@@ -794,14 +924,19 @@ export class CodexBrowserBroker {
     generation: number,
   ): Promise<DynamicToolCallResponse> {
     if (operation === 'list_tabs') {
-      return textResult({ browserFamily: this.opts.family, tabs: await browser.user.openTabs() });
+      const tabs = await browser.user.openTabs();
+      await this.reconcileClosedExtension(browser, generation, tabs);
+      return textResult({ browserFamily: this.opts.family, tabs });
     }
     if (operation === 'claim_tab') {
       const tabId = requiredString(input.tabId, 'tabId', 256);
-      const info = (await browser.user.openTabs()).find(tab => tab.id === tabId);
+      const tabs = await browser.user.openTabs();
+      await this.reconcileClosedExtension(browser, generation, tabs);
+      const info = tabs.find(tab => tab.id === tabId);
       if (!info) throw new Error(`user tab is no longer available: ${tabId}`);
       const tab = await browser.user.claimTab(info);
       this.rememberTab(browser, generation, tab, tabId);
+      this.explicitTabs.add(tab);
       return textResult(await this.describeTab(tab));
     }
     if (operation === 'new_tab') {
@@ -1081,6 +1216,8 @@ export class CodexBrowserBroker {
       case 'mark_handoff': await tab.markHandoff(); return textResult({ ok: true });
       case 'mark_deliverable': await tab.markDeliverable(); return textResult({ ok: true });
       case 'close_tab':
+        this.explicitTabs.delete(tab);
+        if (this.extension?.tab.id === tab.id) await this.stopExtension();
         await tab.close();
         if (this.browser === browser && this.browserGeneration === generation) {
           for (const [id, claimed] of this.claimedTabs) {
@@ -1498,11 +1635,16 @@ export class CodexBrowserBroker {
 
   /** Test/process cleanup; production runner teardown exits the process. */
   async close(): Promise<void> {
+    this.claimedTabs.clear();
     this.turnEndedHandlers.clear();
     if ((globalThis as Json).nodeRepl === this.runtimeShim) {
       if (this.previousNodeRepl === undefined) delete (globalThis as Json).nodeRepl;
       else (globalThis as Json).nodeRepl = this.previousNodeRepl;
     }
-    await Promise.all([this.pluginModules?.close?.(), this.authenticatedFetch?.close()]);
+    await settleBrowserCleanup(
+      () => this.stopExtension(),
+      () => this.pluginModules?.close?.(),
+      () => this.authenticatedFetch?.close(),
+    );
   }
 }

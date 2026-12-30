@@ -193,7 +193,7 @@ import {
 import { isRecordedOwnerSendProvenance } from '../../services/owner-send-provenance-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
-import { replyP2pDeniedOnce } from '../../services/p2p-denied-reply.js';
+import { replyP2pDeniedOnce } from '../../services/p2p-denied-reply-throttle.js';
 import { beginGrantRequestPreparation, finishGrantRequestPreparation, openPendingMultiIfCurrent, isThrottled, throttleReason, checkNonce, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
 import { resolveGrantApprover, resolveGrantRequestRoute, type GrantRequestRoute } from './grant-owner.js';
 import { localeForBot, t } from '../../i18n/index.js';

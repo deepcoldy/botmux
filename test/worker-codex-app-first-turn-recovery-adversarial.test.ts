@@ -2,16 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
+import { CodexAppControlRecordApplicationGate } from '../src/utils/codex-app-control.js';
 
 // Mutation runs replace only worker.ts in a scratch directory. Imports retain
 // the real queue/authority components; the existing AST harness reads cwd.
 if (process.env.BOTMUX_ATTESTATION_MUTATION_ROOT) process.chdir(process.env.BOTMUX_ATTESTATION_MUTATION_ROOT);
 
 function fixture(entryOverrides: Record<string, unknown> = {}) {
-  const entry = { state: 'prepared', dispatchId: 'dispatch-original', turnId: 'om_original', dispatchAttempt: 3,
+  const entry: Record<string, any> = { state: 'prepared', dispatchId: 'dispatch-original', turnId: 'om_original', dispatchAttempt: 3,
     codexAppSteerable: true as const, requesterOpenId: 'ou_original', requesterIsBot: false,
     ...entryOverrides,
   };
+  if (!Object.prototype.hasOwnProperty.call(entryOverrides, 'trustedCaller')) {
+    entry.trustedCaller = { requestLarkAppId: 'cli_original', requestUserOpenId: entry.requesterOpenId,
+      senderType: entry.requesterIsBot ? 'bot' : 'user' };
+  }
   const queue = new CodexAppTurnDispatchQueue(); queue.restore([entry]);
   const authority = new ActiveTurnAuthority();
   const scope: Record<string, any> = {
@@ -20,6 +25,7 @@ function fixture(entryOverrides: Record<string, unknown> = {}) {
     codexAppCompletionAwaitingFinal: false, codexAppControlProven: true,
     codexAppControlStateValue: { status: 'active', identities: [{ generation: 'g1' }] },
     codexAppGenerationCommits: [], codexAppRecoveredDispatches: [entry], codexAppTurnDispatchQueue: queue,
+    codexAppControlRecordApplicationGate: new CodexAppControlRecordApplicationGate(),
     lastInitConfig: { cliId: 'codex-app', larkAppId: 'cli_original' }, activeTurnAuthority: authority,
     markerIdentityTurnId: (id: string) => id,
     setCaptureIdentity: (turnId: string, attempt: number, caller: string) => {
@@ -43,6 +49,19 @@ describe('warm first-turn attestation adversarial lifecycle probes', () => {
     expect(authority.snapshot()).toMatchObject({ turnId: 'om_original', dispatchAttempt: 3, started: true,
       caller: { requestLarkAppId: 'cli_original', requestUserOpenId: 'ou_original', senderType: 'user' } });
     expect(scope.publishSandboxRelayCapability).toHaveBeenCalledTimes(1);
+  });
+  it('preserves listener provenance during the first-turn attested restore', () => {
+    const { restore, authority } = fixture({ trustedCaller: {
+      requestLarkAppId: 'cli_original', requestUserOpenId: 'ou_original', senderType: 'user', observedByListener: true,
+    } });
+    restore('om_original', { generation: 'g1', seq: 1 });
+    expect(authority.snapshot()?.caller).toMatchObject({ observedByListener: true, senderType: 'user' });
+  });
+  it('does not mint a direct caller from a requester-only legacy entry', () => {
+    const { restore, authority, scope } = fixture({ trustedCaller: undefined });
+    restore('om_original', { generation: 'g1', seq: 1 });
+    expect(authority.snapshot()).toBeUndefined();
+    expect(scope.publishSandboxRelayCapability).not.toHaveBeenCalled();
   });
   it('does not restore a cross-chat sender from a legacy steerable prepared entry', () => {
     const { restore, authority, scope } = fixture({
@@ -131,5 +150,90 @@ describe('warm first-turn attestation adversarial lifecycle probes', () => {
       restore('om_original', { generation: 'g1', seq: 1 });
       expect(authority.snapshot()).toBeUndefined(); expect(scope.publishSandboxRelayCapability).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('signed submission after the previous warm final committed without a PID queue', () => {
+  function successor() {
+    const h = fixture({ requesterIsBot: true, codexAppSteerable: undefined, deliverySink: 'lark',
+      replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: true });
+    const { scope } = h;
+    Object.assign(scope, {
+      currentBotmuxTurnId: 'om_finished', queuedTypeAheadTurns: [],
+      codexAppGenerationCommits: [{ generation: 'g1', committedThrough: 41 }],
+      markerQueuedTurnStillLive: () => true, workerSessionEventScope: { isExecutionSettled: () => false },
+      publishSandboxRelayCapability: vi.fn(() => {
+        scope.sandboxRelayCapability = { turnId: scope.currentBotmuxTurnId,
+          dispatchAttempt: scope.currentBotmuxDispatchAttempt, applied: Promise.resolve(true) };
+        return true;
+      }),
+    });
+    scope.lastInitConfig.managedOriginAckGeneration = 5;
+    for (const name of ['activeAuthorityMatchesMarker', 'confirmCodexAppSubmittedOrigin', 'takeCodexAppSubmittedTurn']) {
+      scope[name] = loadWorkerFunction(name, scope);
+    }
+    return { ...h, submit: (seq = 42) => scope.takeCodexAppSubmittedTurn('om_original', 'g1', seq) };
+  }
+
+  it('adopts the peer bot once, retaining the same dispatch until its own final', async () => {
+    const { submit, queue, authority, scope } = successor();
+    const original = queue.head();
+    await expect(submit()).resolves.toBe(true);
+    await expect(submit()).resolves.toBe(true);
+    expect(authority.snapshot()).toMatchObject({ turnId: 'om_original', dispatchAttempt: 3,
+      caller: { senderType: 'bot', requestUserOpenId: 'ou_original' } });
+    expect(scope.publishSandboxRelayCapability).toHaveBeenCalledTimes(1);
+    expect(queue.head()).toBe(original);
+    expect(queue.commitExactHead(original!.handle)).toBe(true);
+    await expect(submit()).resolves.toBe(false);
+  });
+
+  it.each([true, false])('recovers a quoted reply when target metadata differs (%s requester)', async requesterIsBot => {
+    const { submit, entry, scope, authority } = successor();
+    entry.requesterIsBot = requesterIsBot;
+    entry.trustedCaller.senderType = requesterIsBot ? 'bot' : 'user';
+    entry.replyTargetSenderOpenId = 'ou_quoted_author';
+    entry.replyTargetSenderIsBot = !requesterIsBot;
+    await expect(submit()).resolves.toBe(true);
+    expect(authority.snapshot()).toMatchObject({
+      turnId: 'om_original', dispatchAttempt: 3,
+      caller: { senderType: requesterIsBot ? 'bot' : 'user', requestUserOpenId: 'ou_original' },
+    });
+    expect(scope.publishSandboxRelayCapability).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['seq', 'generation', 'attempt', 'dispatch', 'other chat', 'unknown', 'unfrozen caller', 'cancelled', 'settled', 'queued', 'active'])(
+    'cannot replace a conflicting or unproven successor (%s)', async reason => {
+      const { submit, entry, scope, authority } = successor();
+      if (reason === 'generation') scope.codexAppControlStateValue.identities[0].generation = 'new';
+      if (reason === 'unfrozen caller') entry.trustedCaller = undefined;
+      if (reason === 'attempt') entry.dispatchAttempt++;
+      if (reason === 'dispatch') entry.dispatchId = 'different';
+      if (reason === 'other chat') Object.assign(entry, { crossChatOrigin: {} });
+      if (reason === 'unknown') Object.assign(entry, { requesterIsBot: undefined, replyTargetSenderIsBot: undefined });
+      if (reason === 'cancelled') scope.markerQueuedTurnStillLive = () => false;
+      if (reason === 'settled') scope.workerSessionEventScope.isExecutionSettled = () => true;
+      if (reason === 'queued') scope.queuedTypeAheadTurns.push({ turnId: 'om_other' });
+      if (reason === 'active') authority.reserve({ turnId: 'om_other' });
+      await expect(submit(reason === 'seq' ? 41 : 42)).resolves.toBe(false);
+      expect(scope.publishSandboxRelayCapability).not.toHaveBeenCalled();
+    });
+
+  it.each(['cancel', 'settle', 'replace', 'reconnect'])('rechecks the successor after a delayed ACK (%s)', async reason => {
+    vi.useFakeTimers();
+    const { scope, submit } = successor();
+    scope.publishSandboxRelayCapability = () => {
+      scope.sandboxRelayCapability = { turnId: scope.currentBotmuxTurnId, dispatchAttempt: 3,
+        applied: new Promise(resolve => setTimeout(() => resolve(true), 100)) };
+      return true;
+    };
+    const result = submit();
+    await vi.advanceTimersByTimeAsync(30);
+    if (reason === 'cancel') scope.markerQueuedTurnStillLive = () => false;
+    if (reason === 'settle') scope.workerSessionEventScope.isExecutionSettled = () => true;
+    if (reason === 'replace') scope.codexAppControlStateValue.identities[0].generation = 'new';
+    if (reason === 'reconnect') scope.codexAppControlProven = false;
+    await vi.advanceTimersByTimeAsync(80);
+    expect(await result).toBe(reason === 'reconnect');
   });
 });

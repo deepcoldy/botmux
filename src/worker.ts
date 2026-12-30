@@ -4581,6 +4581,15 @@ async function refreshSubstituteReadOnlyTrustForLaunch(
     () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
   );
   cfg.substituteReadOnly = resolved.marker;
+  // spawnCliBody normalizes the backend on a shallow CLONE of the init object,
+  // and restart/RPC callers can pass other clones. The dequeue trust gate
+  // (assertSubstituteReadOnlyExecutionTrust) and the MCP gateway host both read
+  // lastInitConfig, so mirror the resolved launch marker for the same session;
+  // otherwise a cold-start internal→unknown downgrade is compared against the
+  // stale internal snapshot and the first input is rejected before any CLI write.
+  if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
+    lastInitConfig.substituteReadOnly = resolved.marker;
+  }
   if (resolved.downgraded) log(`[substitute] cold launch downgraded internal snapshot to trust=${resolved.marker?.trust ?? 'unknown'}`);
 }
 
@@ -9929,6 +9938,7 @@ const freshnessInputQueue = new CodexRunnerFreshnessInputQueue<
 >(
   () => codexRunnerFreshness,
   state => { codexRunnerFreshness = state; },
+  () => initPromptMaterialized ? undefined : cliSpawnGeneration,
 );
 const pendingMessages = freshnessInputQueue.normal;
 /** Async init must materialize its opening input before follow-ups may flush
@@ -16063,6 +16073,14 @@ async function handleCodexAppControlLine(
     )}\n`);
     return;
   }
+  // A locally committed submitted ACK may have been lost before the runner
+  // received it. Retirement explicitly tombstones that exact replay; do not
+  // let the idempotent fast path resurrect native execution after cancellation.
+  if (codexAppControlReplayWindow.isReplayRejected(identity.generation, record.seq)) {
+    rejectCodexAppControlMarker('signed submission replay was retired');
+    connection.socket.destroy();
+    return;
+  }
   // ACK loss is expected around endpoint replacement. The runner re-signs its
   // unacknowledged record against the fresh challenge; acknowledge that retry
   // without applying completed/final side effects twice.
@@ -16146,6 +16164,14 @@ async function handleCodexAppControlLine(
     connection.socket.destroy();
     return;
   }
+  if (!codexAppControlRecordApplicationGate.validateCommitFence(identity.generation, record.seq, application)) {
+    codexAppControlRecordApplicationGate.release(identity.generation, record.seq, application);
+    rejectCodexAppControlMarker('signed submission changed before the final ACK');
+    connection.socket.destroy();
+    return;
+  }
+  // No await is permitted between this exact-head/ledger fence and the replay
+  // commit: durable retirement must never cross the final signed ACK boundary.
   codexAppControlReplayWindow.commit(identity.generation, record.seq);
   codexAppControlRecordApplicationGate.release(
     identity.generation,
@@ -39876,7 +39902,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
 // Codex App deliberately does not use terminal OSC (PR #597): its signed
 // Unix-socket channel is independent of terminal/backend rendering.
 function hasMinimaxFinalControl(cliId: string | undefined, adapter?: Pick<CliAdapter, 'runnerFramedInput'> | null): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops'
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || cliId === 'arkloop'
     || (cliId === 'doubao' && adapter?.runnerFramedInput === true);
 }
 
@@ -40032,6 +40058,15 @@ async function retireCodexAppDispatchForDurableReplay(
     return false;
   }
   const dispatchId = [...dispatchIds][0]!;
+  // Fence before the daemon await: cancellation may already have committed
+  // remotely while its ACK is pending or lost. A false result is ambiguous,
+  // so the marker intentionally remains until worker init reconciles the ledger.
+  if (reservation) {
+    if (!codexAppTurnDispatchQueue.markRetiring(reservation.handle)) return false;
+    if (reservation.submittedGeneration && reservation.submittedSeq !== undefined) {
+      codexAppControlReplayWindow.rejectReplay(reservation.submittedGeneration, reservation.submittedSeq);
+    }
+  }
   if (!await requestCodexAppDispatchTransition('cancel', [{
     dispatchId,
     turnId,
@@ -40074,19 +40109,19 @@ function restoreCodexAppAttestedTurn(
   if (prepared.length !== 1 || reservations.length !== 1) return;
   const entry = prepared[0];
   const sender = entry.requesterOpenId;
+  const caller = entry.trustedCaller;
   if (entry.turnId !== signedTurnId || entry.dispatchId !== reservations[0].dispatchId
       || entry.turnId !== reservations[0].turnId
       || entry.dispatchAttempt !== reservations[0].dispatchAttempt
       || entry.crossChatOrigin
       || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
-      || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId) return;
-  const caller: TrustedCaller = {
-    requestLarkAppId: lastInitConfig.larkAppId, requestUserOpenId: sender, senderType: 'user',
-  };
+      || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId
+      || !caller || caller.requestLarkAppId !== lastInitConfig.larkAppId
+      || caller.requestUserOpenId !== sender || caller.senderType !== 'user') return;
   adoptInitialActiveTurn({
     turnId: entry.turnId,
     dispatchAttempt: entry.dispatchAttempt, linkRefMode: entry.linkRefMode,
-    trustedCaller: caller, callerOpenId: sender,
+    trustedCaller: structuredClone(caller), callerOpenId: sender,
   });
   publishSandboxRelayCapability();
   log('Restored active Codex App human turn from the authenticated generation and exact durable dispatch');
@@ -40124,9 +40159,67 @@ async function confirmCodexAppSubmittedOrigin(head: { turnId: string; dispatchAt
 // A signed submission is a runner dequeue, not proof of native acceptance.
 // The dispatch head owns the attempt. Only a separate queue entry may take
 // over here, never an input folded into a running turn by turn/steer.
-async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string): Promise<boolean> {
+async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string, seq?: number): Promise<boolean> {
   const head = codexAppTurnDispatchQueue.head();
   if (!head || head.turnId !== replyTurnId) return false;
+  const recoveredEntry = head.recovered
+    ? codexAppRecoveredDispatches.find(entry => entry.state === 'prepared'
+      && entry.dispatchId === head.dispatchId && entry.turnId === head.turnId
+      && entry.dispatchAttempt === head.dispatchAttempt)
+    : undefined;
+  if (generation !== undefined && seq !== undefined && Number.isSafeInteger(seq)) {
+    if (!codexAppTurnDispatchQueue.noteSubmitted(head.handle, generation, seq)) return false;
+    // The origin ACK and the signed control ACK are separate boundaries. Keep
+    // one synchronous fence through the latter so durable retirement cannot
+    // remove this exact head/ledger after the last await but before turn/start.
+    codexAppControlRecordApplicationGate.setCommitFence(generation, seq, () => {
+      const liveGeneration = codexAppControlStateValue?.status === 'active'
+        && codexAppControlStateValue.identities.length === 1
+        && codexAppControlStateValue.identities[0].generation === generation;
+      return liveGeneration && !head.retiring && codexAppTurnDispatchQueue.head() === head
+        && currentBotmuxTurnId === head.turnId && currentBotmuxDispatchAttempt === head.dispatchAttempt
+        && activeAuthorityMatchesMarker(head) && markerQueuedTurnStillLive(head)
+        && !workerSessionEventScope?.isExecutionSettled(head.turnId, head.dispatchAttempt)
+        && (!head.recovered || !!recoveredEntry && codexAppRecoveredDispatches.includes(recoveredEntry));
+    });
+  }
+  // The runner survives a worker restart with its own FIFO, even if the PID
+  // marker did not survive. A signed dequeue after a committed final can
+  // restore attribution only. Never write the input or replay the final here.
+  if (head.recovered && seq !== undefined && !queuedTypeAheadTurns.length && !activeTurnAuthority.snapshot()) {
+    const commit = codexAppGenerationCommits.find(c => c.generation === generation);
+    const entry = recoveredEntry;
+    const trustedCaller = entry?.trustedCaller;
+    const appId = lastInitConfig?.larkAppId;
+    const stillLive = () => codexAppControlStateValue?.status === 'active'
+      && codexAppControlStateValue.identities.length === 1
+      && codexAppControlStateValue.identities[0].generation === generation
+      && !head.retiring
+      && markerQueuedTurnStillLive(head)
+      && !workerSessionEventScope?.isExecutionSettled(head.turnId, head.dispatchAttempt);
+    if (!commit || commit.committedThrough <= 0 || !Number.isSafeInteger(seq) || seq <= commit.committedThrough
+        || !codexAppControlProven || !stillLive()
+        || !appId || lastInitConfig?.substituteReadOnly || !entry || !entry.dispatchId
+        || entry.dispatchId !== head.dispatchId || entry.turnId !== head.turnId
+        || entry.dispatchAttempt !== head.dispatchAttempt || entry.deliverySink !== 'lark'
+        || !entry.turnId.startsWith('om_') || (entry.replyTurnId && entry.replyTurnId !== entry.turnId)
+        || entry.crossChatOrigin || entry.vcMeetingImTurnOrigin || entry.codexAppSubstituteKey
+        || !entry.requesterOpenId?.startsWith('ou_') || typeof entry.requesterIsBot !== 'boolean'
+        || !trustedCaller || trustedCaller.requestLarkAppId !== appId
+        || trustedCaller.requestUserOpenId !== entry.requesterOpenId
+        || trustedCaller.senderType !== (entry.requesterIsBot ? 'bot' : 'user')
+        // replyTargetSender* describes the quoted/root message author and may
+        // differ from the authoritative requester; it is not an identity gate.
+        || codexAppRecoveredDispatches.some(other => other !== entry && other.turnId === entry.turnId)) return false;
+    adoptInitialActiveTurn({
+      turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt, linkRefMode: entry.linkRefMode,
+      trustedCaller: structuredClone(trustedCaller),
+    });
+    if (!publishSandboxRelayCapability()) return false;
+    // A cancellation or generation replacement can race the origin ACK.
+    // A socket reconnect alone does not invalidate the signed generation.
+    return await confirmCodexAppSubmittedOrigin(head) && stillLive();
+  }
   if (currentBotmuxTurnId !== head.turnId || currentBotmuxDispatchAttempt !== head.dispatchAttempt) {
     const next = queuedTypeAheadTurns[0];
     if (next?.turnId !== head.turnId || next.dispatchAttempt !== head.dispatchAttempt) return false;
@@ -40243,7 +40336,7 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
-  if (kind === 'runtime' && lastInitConfig?.cliId === 'linbo' && cliAdapter?.runnerFramedInput) {
+  if (kind === 'runtime' && (lastInitConfig?.cliId === 'linbo' || lastInitConfig?.cliId === 'arkloop') && cliAdapter?.runnerFramedInput) {
     if ((payload.threadId !== undefined
       && (typeof payload.threadId !== 'string'
         || (lastInitConfig.cliSessionId && payload.threadId !== lastInitConfig.cliSessionId)))
@@ -41246,7 +41339,7 @@ async function handleTrustedCodexAppMarker(
       }
       // Older runners omit the reply id. Never infer a handoff from liveness alone.
       if (activity.phase === 'submitted' && payload.replyTurnId !== undefined
-          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation)) {
+          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation, control?.seq)) {
         failCodexAppControlGeneration('Codex App submission could not acquire the dispatch head identity');
         return false;
       }
@@ -52270,6 +52363,7 @@ function checkStaleProgramStatus(): void {
     transcriptEndedForMs,
     backgroundTasksRunning: backgroundTaskTracker.pending(now)
       + (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld() ? 1 : 0),
+    currentTurnBackgroundAgentsRunning: backgroundTaskTracker.pendingTurnAgents?.() ?? 0,
   };
   const verdict = staleProgramStatusVerdict(evidence);
   if (verdict === 'stop') {
@@ -52291,6 +52385,14 @@ function checkStaleProgramStatus(): void {
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
   // the worker does not keep suppressing idle behind a now-released hold.
   if (isTraexNative) traexNativeContinuation.notePromptReady();
+  if (evidence.backgroundTasksRunning > 0) {
+    // The hold belongs to background work the ended turn launched, not to a
+    // lost terminal report: the model is idle and the tasks keep running.
+    log(`[program-status] working held for ${evidence.backgroundTasksRunning} background task(s) while the `
+      + `transcript closed the turn ${Math.round(evidence.transcriptEndedForMs! / 1000)}s ago and the screen is at the prompt `
+      + '— the model is idle, releasing the hold');
+    return;
+  }
   log(`[program-status] working held ${Math.round(evidence.programStatusQuietMs / 1000)}s with no report while the `
     + `transcript closed the turn ${Math.round(evidence.transcriptEndedForMs! / 1000)}s ago and the screen is at the prompt `
     + '— treating the lost terminal report as idle');
@@ -68011,7 +68113,7 @@ function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
   // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
   // have no local PTY heartbeat here; applying the local quiet clock to either
   // would double-settle or falsely kill a healthy remote task.
-  const nativeTimeoutCli = ['dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
+  const nativeTimeoutCli = ['dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo', 'arkloop']
     .includes(lastInitConfig?.cliId ?? '');
   if (!timeoutMs || nativeTimeoutCli
     || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {
@@ -70576,6 +70678,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (isCodexAppCliId(msg.cliId)) {
         codexAppRecoveredDispatches = (msg.codexAppRecoveredDispatches ?? []).map(entry => ({
           ...entry,
+          trustedCaller: entry.trustedCaller ? structuredClone(entry.trustedCaller) : undefined,
           codexAppInput: entry.codexAppInput ? { ...entry.codexAppInput } : undefined,
         }));
         for (const entry of codexAppRecoveredDispatches) {
@@ -71489,6 +71592,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           observeUnconfirmedQueuedActivation(item);
         } else if (!initialTurnCancelled && postInitReconcileToken) {
           acknowledgeQueuedActivationToken(postInitReconcileToken, msg.sessionId);
+        }
+        // Re-check signed idle authority after init, never replay the input.
+        if (!closeRequested && freshnessInputQueue.takeDeferredPrompt(cliSpawnGeneration)) {
+          markPromptReady();
         }
       } catch (err: any) {
         if (err instanceof CliSpawnSupersededError) return;
