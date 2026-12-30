@@ -66,7 +66,7 @@ import {
   snapshotTurnStreamingCardPostSlot,
 } from '../../core/streaming-card-post-slot.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout } from './streaming-card-buttons.js';
-import { resolveStreamingCardTitle } from '../../core/cli-auto-title.js';
+import { resolveSharedTopicRootId, resolveStreamingCardTitle } from '../../core/cli-auto-title.js';
 import { writeSessionModelPin, recordTurnExplicitMention, updateOnlyLoopsEffort, updateOnlyLoopsRuntimeConfig } from '../../core/worker-pool.js';
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
@@ -327,6 +327,10 @@ export interface CardHandlerDeps {
       messageId: string;
       replyRootId?: string;
       turnId?: string;
+      /** The turn was started by the authenticated 「压缩」 card button; the
+       *  worker may settle its compact round even though the minted id is
+       *  `compact-<uuid>`, not a Lark message id. */
+      compactCardAction?: true;
       onDelivered?: () => void;
     },
   ) => boolean | void;
@@ -6588,7 +6592,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.session,
           ds.currentTurnTitle,
           getCliDisplayName(sessionCliId(ds)),
-          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+          {
+            autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true,
+            topicRootId: resolveSharedTopicRootId(ds.session, ds.currentTurnId),
+          },
         );
         cardJson = buildStreamingCard(
           streamingCardSession(ds),
@@ -7368,7 +7375,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.session,
           ds.currentTurnTitle,
           getCliDisplayName(effectiveCliId),
-          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+          {
+            autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true,
+            topicRootId: resolveSharedTopicRootId(ds.session, ds.currentTurnId),
+          },
         );
         // Only a frame whose capturing turn may be shown here (silent /
         // managed / substitute sources are filtered out).
@@ -7675,7 +7685,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.session,
           ds.currentTurnTitle,
           getCliDisplayName(effectiveCliId),
-          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+          {
+            autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true,
+            topicRootId: resolveSharedTopicRootId(ds.session, ds.currentTurnId),
+          },
         );
         // workerHasInitialized() also passes for a restored session that kept
         // its Web Terminal port, so the status cannot assume a running CLI.
@@ -7875,7 +7888,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.session,
           ds.currentTurnTitle,
           getCliDisplayName(effectiveCliId),
-          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+          {
+            autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true,
+            topicRootId: resolveSharedTopicRootId(ds.session, ds.currentTurnId),
+          },
         );
         const cardJson = buildStreamingCard(
           streamingCardSession(ds),
@@ -8003,6 +8019,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           messageId: cardMessageId ?? `compact-${Date.now()}`,
           // Every click is a distinct execution, even on the same stable card.
           turnId: `compact-${randomUUID()}`,
+          compactCardAction: true,
           // A chat-scope card's root_id is the chat id, not a message: passing it
           // on would freeze an unreplyable thread target for this turn.
           replyRootId: ds.scope === 'chat' ? undefined : rootId,
@@ -8473,7 +8490,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ds.session,
           ds.currentTurnTitle,
           getCliDisplayName(effectiveCliId),
-          { autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true },
+          {
+            autoTitle: getBot(ds.larkAppId).config.streamingCardAutoTitle === true,
+            topicRootId: resolveSharedTopicRootId(ds.session, ds.currentTurnId),
+          },
         );
         // workerHasInitialized() also passes for a restored session that kept
         // its Web Terminal port, so the status cannot assume a running CLI.

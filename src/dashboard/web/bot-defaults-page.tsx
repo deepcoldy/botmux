@@ -11056,6 +11056,7 @@ export function CardBehaviorSection(props: {
   const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
   const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
+  const [sharedTopicAiTitle, setSharedTopicAiTitle] = useState(bot.streamingCardSharedTopicAiTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
   const [pendingReactionEmojis, setPendingReactionEmojis] = useState<{
@@ -11116,6 +11117,7 @@ export function CardBehaviorSection(props: {
     setEffortApplyNow(bot.claudeEffortApplyNow === true);
     setAdvisorButton(bot.claudeAdvisorButton === true);
     setAutoTitle(bot.streamingCardAutoTitle === true);
+    setSharedTopicAiTitle(bot.streamingCardSharedTopicAiTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
     setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
@@ -11135,7 +11137,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.streamingCardSharedTopicAiTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   useEffect(() => {
     setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
@@ -11642,6 +11644,21 @@ export function CardBehaviorSection(props: {
               const previous = autoTitle;
               setAutoTitle(checked);
               void savePatch({ streamingCardAutoTitle: checked }, 'auto-title', () => setAutoTitle(previous));
+            }}
+          />
+          {/* Keep the row mounted (disabled) when the parent switch is off so
+              the ⌘K field deep link always lands on a reachable control. */}
+          <ToggleRow
+            checked={sharedTopicAiTitle}
+            disabled={busy !== null || !autoTitle}
+            supported={!props.supportedFields} dataAction="toggle-streaming-card-shared-topic-ai-title"
+            title={tr('botDefaults.streamingCardSharedTopicAiTitle')}
+            description={tr('botDefaults.streamingCardSharedTopicAiTitleDescription')}
+            help={tr('botDefaults.streamingCardSharedTopicAiTitleHelp')}
+            onChange={checked => {
+              const previous = sharedTopicAiTitle;
+              setSharedTopicAiTitle(checked);
+              void savePatch({ streamingCardSharedTopicAiTitle: checked }, 'shared-topic-ai-title', () => setSharedTopicAiTitle(previous));
             }}
           />
           <div className="bd-card-button-grid" data-card-button-grid>

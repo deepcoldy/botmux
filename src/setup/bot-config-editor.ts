@@ -258,6 +258,8 @@ export interface BotConfigEditInput {
   foldBackgroundUpdates?: string;
   /** 实时卡片标题优先展示手动重命名或 CLI 自动总结的会话标题（默认 OFF；仅 true 落盘）。 */
   streamingCardAutoTitle?: string;
+  /** 共享会话新话题异步 AI 总结标题（默认 OFF；仅 true 落盘）。 */
+  streamingCardSharedTopicAiTitle?: string;
   /** UI 语言：zh 或 en；'-' 或 null 清空。 */
   lang?: string | null;
 }
@@ -823,6 +825,7 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
   applyOptionalBoolean(out, 'foldBackgroundUpdates', input.foldBackgroundUpdates, true);
   // 实时卡片自动总结标题默认 OFF → 只把显式 true 落盘。
   applyOptionalBoolean(out, 'streamingCardAutoTitle', input.streamingCardAutoTitle, false);
+  applyOptionalBoolean(out, 'streamingCardSharedTopicAiTitle', input.streamingCardSharedTopicAiTitle, false);
 
   if (input.lang !== undefined) {
     if (input.lang === null || input.lang.trim() === '-') {
