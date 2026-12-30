@@ -11131,31 +11131,36 @@ describe('handleCommand', () => {
       expect(callArgs.workingDir).toBe('~/repo/oncall');
     });
 
-    it('静默 keyword: passes silent:true to addTask and echoes the silent note', async () => {
+    it.each([
+      ['检查服务，挂了才报警', '检查服务，挂了才报警'],
+      ['检查服务\r\n仅当连续两次失败时通知', '检查服务'],
+    ])('静默 keyword: saves the full prompt with a one-line name %s and echoes the silent note', async (prompt, name) => {
       vi.mocked(scheduler.parseNaturalSchedule).mockReturnValue({
         parsed: { kind: 'interval', minutes: 30, display: '每 30 分钟' },
-        prompt: '静默 检查服务，挂了才报警',
-        name: '静默 检查服务，挂了才报警',
+        prompt: `静默 ${prompt}`,
+        name: `静默 ${name}`,
       });
       vi.mocked(scheduler.extractScheduleModifiers).mockReturnValue({
         deliver: 'origin',
         silent: true,
-        prompt: '检查服务，挂了才报警',
+        prompt,
       });
-      vi.mocked(scheduler.addTask).mockReturnValue({ id: 'task-silent', prompt: '检查服务，挂了才报警' } as any);
+      vi.mocked(scheduler.addTask).mockReturnValue({ id: 'task-silent', prompt } as any);
       vi.mocked(scheduler.getNextRun).mockReturnValue(new Date('2026-03-27T10:30:00+08:00'));
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
-      await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule 每30分钟 静默 检查服务，挂了才报警'), deps, LARK_APP_ID);
+      const schedule = `每30分钟 静默 ${prompt}`;
+      await handleCommand('/schedule', ROOT_ID, makeLarkMessage(`/schedule ${schedule}`), deps, LARK_APP_ID);
 
       expect(scheduler.addTask).toHaveBeenCalledTimes(1);
       const callArgs = (scheduler.addTask as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(callArgs.silent).toBe(true);
-      expect(callArgs.prompt).toBe('检查服务，挂了才报警');
-      // stripped-modifier prompt becomes the task name (mirrors 新话题 behaviour)
-      expect(callArgs.name).toBe('检查服务，挂了才报警');
+      expect(callArgs.prompt).toBe(prompt);
+      expect(callArgs.schedule).toBe(schedule);
+      expect(callArgs.name).toBe(name);
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain(prompt);
       expect(replyContent).toContain('静默模式');
     });
 

@@ -5140,6 +5140,7 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.sbxPathsSave': 'Save policy',
   'botDefaults.sbxPathsTextMode': 'Text mode (copy / share)',
   'botDefaults.sbxPathsTreeMode': 'Back to tree',
+  'botDefaults.sbxInvalidLine': 'Invalid rule on line {line}. Enter rw, ro or deny followed by a space and a path, e.g. deny ~/my-data/secrets. Fix the rule to preview and save.',
   'botDefaults.sbxRw': 'read-write',
   'botDefaults.sbxRo': 'read-only',
   'botDefaults.sbxDeny': 'deny',

@@ -10350,8 +10350,11 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, patchBot } = props;
-  const [tiers, setTiers] = useState<SandboxTiers>(() => normTiers(bot.sandboxPaths));
-  const [text, setText] = useState<string>(() => tiersToText(normTiers(bot.sandboxPaths)));
+  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
+  const [tiers, setTiers] = useState(saved);
+  const [{ text, invalidLine }, setEditor] = useState<{ text: string; invalidLine?: number }>(() => ({ text: tiersToText(saved) }));
+  const errorId = useId();
+  const invalid = invalidLine !== undefined;
   const [textMode, setTextMode] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -10365,8 +10368,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   // nodes and effective-access labels are accurate.
   const [homeRoot, setHomeRoot] = useState<string>('~');
 
-  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
-  useEffect(() => { setTiers(normTiers(bot.sandboxPaths)); setText(tiersToText(normTiers(bot.sandboxPaths))); }, [bot.sandboxPaths]);
+  useEffect(() => { setTiers(saved); setEditor({ text: tiersToText(saved) }); }, [saved]);
   const dirty = !tiersEqual(tiers, saved);
 
   const loadDir = useCallback(async (path: string) => {
@@ -10405,18 +10407,24 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       const strip = (arr: string[]) => arr.filter(p => (p.replace(/\/+$/, '') || '/') !== n);
       const t: SandboxTiers = { readWrite: strip(prev.readWrite), readOnly: strip(prev.readOnly), deny: strip(prev.deny) };
       if (next) t[next].push(path);
-      setText(tiersToText(t));
+      setEditor({ text: tiersToText(t) });
       return t;
     });
   }, [explicitTier]);
 
   function syncFromText(next: string) {
-    setText(next);
-    setTiers(textToTiers(next));
     setStatus(null);
+    const parsed = textToTiers(next);
+    if ('invalidLine' in parsed) {
+      setEditor({ text: next, invalidLine: parsed.invalidLine });
+      return;
+    }
+    setEditor({ text: next });
+    setTiers(parsed);
   }
 
   async function save() {
+    if (busy || invalid) return;
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/sandbox-paths`, tiers),
       setStatus,
@@ -10453,6 +10461,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             type="button"
             className={`bd-sbx-state bd-sbx-state-${explicit ?? 'inherit'}`}
             data-action="cycle-sandbox-path"
+            disabled={busy}
             data-path={path}
             title={explicit ? undefined : `${tr('botDefaults.sbxInherit')}: ${tierBadge(eff.access)}`}
             onClick={() => cycleNode(path)}
@@ -10472,7 +10481,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     );
   }
 
-  const testResult = testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
+  const testResult = !invalid && testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
 
   return (
     <section className="bd-section">
@@ -10489,7 +10498,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         </p>
       ) : null}
       <div className="actions" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <button type="button" className="bd-btn" onClick={() => setTextMode(m => !m)}>
+        <button type="button" className="bd-btn" disabled={busy || invalid} onClick={() => setTextMode(m => !m)}>
           {textMode ? tr('botDefaults.sbxPathsTreeMode') : tr('botDefaults.sbxPathsTextMode')}
         </button>
       </div>
@@ -10500,6 +10509,9 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           data-field="sandbox-paths-text"
           rows={8}
           value={text}
+          disabled={busy}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
           spellCheck={false}
           placeholder={'rw  ~/my-data\nro  ~/reference-repos\ndeny ~/my-data/secrets'}
           onChange={e => syncFromText(e.target.value)}
@@ -10508,6 +10520,12 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         <div className="bd-sbx-tree" data-field="sandbox-paths-tree">
           {roots.map(r => <TreeNode key={r.path} name={r.name} path={r.path} depth={0} />)}
         </div>
+      )}
+
+      {invalid && (
+        <p id={errorId} role="alert" className="bd-section-note bd-warn">
+          {tr('botDefaults.sbxInvalidLine', { line: invalidLine })}
+        </p>
       )}
 
       <div className="bd-sbx-tester">
@@ -10526,7 +10544,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       </div>
 
       <div className="actions">
-        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || !dirty} onClick={() => void save()}>
+        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || invalid || !dirty} onClick={() => void save()}>
           {tr('botDefaults.sbxPathsSave')}
         </button>
         <StatusSpan status={status} attr={{ 'data-sandbox-paths-status': '' }} />

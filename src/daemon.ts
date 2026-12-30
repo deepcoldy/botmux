@@ -1281,6 +1281,7 @@ import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatc
 import { dispatchConsentCardAvailable, downloadMessageResource } from './im/lark/client.js';
 import { TakeoverIngress, type TakeoverIngressRouting } from './services/takeover-ingress.js';
 import { sendTakeoverNotice } from './services/takeover-lark-output.js';
+import { askAnswerForTurn } from './core/ask-answer-turn.js';
 import { authorityForDispatch, resolveDispatchSenderUnionId, directHumanForDispatchOnly, dispatchCallerFromReply, deliverDispatchWithUser, resolveDispatchUser, scheduleCreateCapabilities, DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_DELIVERY_MAX_BYTES, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, registerPendingDispatchUser, readPendingDispatchUser, bindPendingDispatchUser, dropPendingDispatchUser, handoffMessageMatches, readHandoffMessage } from './core/dispatch-user-delegation.js';
 import { resolveMessageSenderUnionId, resolveUnionIdFromOpenId } from './im/lark/client.js';
 import { personOf } from './services/person-directory.js';
@@ -1299,7 +1300,7 @@ import { computeInputHash } from './utils/canonical-input-hash.js';
 import { matchingScheduleBotGrant, botScheduleAuthority, assertScheduleBotGrantActive } from './core/schedule-bot-grant.js';
 import { isBotAuthoredTurnCaller, matchingScheduleBotTurnFollowUpGrant, scheduleBotTurnFollowUpGrantId, validateScheduleBotTurnFollowUp, type ScheduleBotTurnFollowUpDecision } from './core/schedule-bot-turn-follow-up.js';
 import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage } from './core/schedule-delegated-runtime.js';
-import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, originalTalkerGroupTurn, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
+import { askAnswerScheduleScopeAllowed, authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, originalTalkerGroupTurn, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
 import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
 import {
@@ -1906,6 +1907,7 @@ import {
   findPendingAskByCardForRootlessTopic,
   listPendingAsksByAnchor,
   askAnswerActorFor,
+  askCardClickFor,
   submitCustomReply,
   type AskAnswerActor,
 } from './core/ask-broker.js';
@@ -6037,8 +6039,12 @@ async function prepareSubstituteModeAdmission(
     } : {}),
   } : undefined;
   if (mode?.personalSubstitute) {
+    const evidenceSender = trigger.personalEvidence?.sender;
+    const nativeGroupOwnerSender = trigger.personalEvidence?.bridge?.nativeGroup === true
+      && !!evidenceSender
+      && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender);
     const ownerSender = !!trigger.personalEvidence
-      && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
+      && (isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender) || nativeGroupOwnerSender);
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
@@ -14618,7 +14624,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   }
   task.workingDir = realpathSync(task.workingDir);
   const reply = pickTurnReplyTarget(ds.session, ds.managedTurnOrigin.turnId);
-  const expectedRoot = reply?.rootMessageId
+  let expectedRoot = reply?.rootMessageId
     ?? ((ds.scope ?? ds.session.scope) === 'thread' ? ds.session.rootMessageId : undefined);
   if (remoteRunnerSessionTool) {
     const rawExpectedWorkingDir = ds.workingDir ?? ds.session.workingDir;
@@ -14664,7 +14670,28 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   if (remoteRunnerControllerOpenId && !providerActor) {
     return jsonRes(res, 403, { ok: false, error: 'schedule_session_tool_controller_forbidden' });
   }
-  const direct = directHuman || providerActor;
+  // The turn that hands a card answer back has no inbound message; the click
+  // that settled the card counts as that person's request to create a task.
+  const cardAnswer = caller ? undefined : askAnswerForTurn(turnId, ds.larkAppId, sessionId);
+  if (cardAnswer) {
+    // The place is the clicked card's own topic, not the one this turn was
+    // anchored to: another topic of a shared chat session may have spoken since.
+    expectedRoot = cardAnswer.rootMessageId;
+    if (!askAnswerScheduleScopeAllowed(task, { chatId: ds.chatId, rootMessageId: expectedRoot })) {
+      return jsonRes(res, 403, { ok: false, error: 'schedule_ask_answer_scope_invalid',
+        ...(expectedRoot ? { cardRootMessageId: expectedRoot } : {}) });
+    }
+    if (expectedRoot) {
+      // The root string alone does not prove the card lives in this session's
+      // chat: cross-chat followed threads can freeze a foreign-chat root into
+      // a chat-scope session. Resolve it live and fail closed on lookup error.
+      const rootChatId = await getMessageChatId(ds.larkAppId, expectedRoot);
+      if (rootChatId !== ds.chatId) {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_ask_answer_scope_invalid' });
+      }
+    }
+  }
+  const direct = directHuman || providerActor || !!cardAnswer;
   const scheduledParentTaskId = parseScheduledTurnId(turnId);
   const capability = ds.managedTurnOrigin.capability;
   // A host-registered follow-up grant for this very bot (core/schedule-bot-turn-
@@ -14688,9 +14715,9 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
           && scheduleCreateCapabilities(delegation.authority).some(item => item.action === 'schedule:create'
             && item.targetAppId === ds.larkAppId && item.targetChatId === ds.chatId);
       })();
-    if (directHuman) {
-      controlOpenId = caller!.requestUserOpenId;
-      controlUnionId = caller!.requestUserUnionId;
+    if (directHuman || cardAnswer) {
+      controlOpenId = cardAnswer?.openId ?? caller!.requestUserOpenId;
+      controlUnionId = caller?.requestUserUnionId;
       if (!controlUnionId && controlOpenId) {
         // The persisted reply registry may only carry an open_id. Recover
         // the sender of this exact human turn, never the topic root.
@@ -16312,11 +16339,13 @@ const explicitAskContinuation = createExplicitAskContinuation({
     return sessionsRestored && explicitAskSessionBound(receipt.input, ds)
       && (!receipt.result || !ds!.worker || ds!.lastScreenStatus === 'idle');
   },
-  dispatch: async (receipt, key) => {
+  cardClickFor: askCardClickFor,
+  dispatch: async (receipt, key, cardClick) => {
     const ds = findActiveBySessionId(receipt.input.sessionId);
     const result = await triggerSessionTurn(
       explicitAskRecoveryRequest(receipt, key, ds?.chatType),
       { larkAppId: receipt.input.larkAppId, activeSessions },
+      cardClick ? { cardClick } : undefined,
     );
     return result.ok && result.action !== 'ignored';
   },

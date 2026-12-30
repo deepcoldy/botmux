@@ -20,6 +20,7 @@ import {
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
+  personalSubstituteOwnerTargetMatch,
   personalSubstituteTargetMatchesSender,
   personalSubstituteTrustAdmission,
   type EffectivePersonalSubstituteMode,
@@ -176,6 +177,7 @@ function isVerifiedOwnerSender(
   mode: EffectivePersonalSubstituteMode,
   sender: ImUserBridgeInboundSender,
   nativeP2p = false,
+  nativeGroup = false,
 ): boolean {
   if (sender.senderType !== undefined && sender.senderType !== 'user') return false;
   const normalized = normalizeIdentity(sender);
@@ -185,11 +187,12 @@ function isVerifiedOwnerSender(
     senderType: sender.senderType,
     isSelf: sender.isSelf === true,
   };
+  const nativeTargetMatch = nativeP2p || nativeGroup
+    ? personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized)
+    : false;
   return nativeP2p
-    ? isPersonalSubstituteNativeOwnerSender(mode, sanitized)
-      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized)
-    : isPersonalSubstituteOwnerSender(mode, sanitized)
-      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized);
+    ? isPersonalSubstituteNativeOwnerSender(mode, sanitized) || nativeTargetMatch
+    : isPersonalSubstituteOwnerSender(mode, sanitized) || nativeTargetMatch;
 }
 
 function isVerifiedTargetMention(
@@ -594,10 +597,19 @@ export function admitPersonalSubstituteInboundMessage(input: {
   const knownOwnerEcho = deps.isKnownOwnerEcho
     ? deps.isKnownOwnerEcho(chatIds, messageIds)
     : defaultEcho(chatIds, messageIds, larkAppId);
-  const fingerprint = () => chatIds.some(chat_id => isPersonalSubstituteOwnerOutboundEcho(larkAppId, {
-    chat_id, create_time: String(message.createdAtMs), mentions: message.mentions,
-    message_type: message.postContent ? 'post' : 'text', content: message.postContent ?? JSON.stringify({ text: message.text }),
-  }, { sender_type: message.sender.senderType, sender_id: { open_id: message.sender.openId, union_id: message.sender.unionId } }));
+  const fingerprint = () => {
+    const matchedOwner = personalSubstituteOwnerTargetMatch(mode.targets, message.sender);
+    const projectedSenderId = {
+      ...(message.sender.openId ? { open_id: message.sender.openId } : {}),
+      ...(message.sender.unionId ? { union_id: message.sender.unionId } : {}),
+      ...(!message.sender.openId && matchedOwner?.openId ? { open_id: matchedOwner.openId } : {}),
+      ...(!message.sender.unionId && matchedOwner?.unionId ? { union_id: matchedOwner.unionId } : {}),
+    };
+    return chatIds.some(chat_id => isPersonalSubstituteOwnerOutboundEcho(larkAppId, {
+      chat_id, create_time: String(message.createdAtMs), mentions: message.mentions,
+      message_type: message.postContent ? 'post' : 'text', content: message.postContent ?? JSON.stringify({ text: message.text }),
+    }, { sender_type: message.sender.senderType, sender_id: projectedSenderId }));
+  };
   if (knownOwnerEcho || fingerprint()) return { ok: false, reason: 'outbound_echo' };
   const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
   const senderId = sanitizedSender.openId ?? sanitizedSender.userId ?? sanitizedSender.unionId
@@ -620,7 +632,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
   let handedOff = false;
 
   try {
-    const ownerSender = isVerifiedOwnerSender(mode, message.sender, input.nativeP2p === true);
+    const ownerSender = isVerifiedOwnerSender(mode, message.sender, input.nativeP2p === true, input.nativeGroup === true);
     const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
     // A simultaneous verified target remains an explicit hand-off even when the
     // Bot is named first. Without a direct Bot mention, retain the stricter
@@ -981,7 +993,7 @@ export function createPersonalSubstituteInboundDelivery(
     const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
     const nativeGroupCandidate = nativeGroup;
     const verifiedNativeGroupOwner = nativeGroupCandidate
-      && isVerifiedOwnerSender(mode, sanitizedSender, false);
+      && isVerifiedOwnerSender(mode, sanitizedSender, false, nativeGroup === true);
     if (nativeGroupCandidate
       && (message.sender.isSelf === true || verifiedNativeGroupOwner)
       && (!admission.gate.explicitPrefix || !verifiedNativeGroupOwner)) {

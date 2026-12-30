@@ -609,6 +609,60 @@ describe('native group owner self-trigger revalidation', () => {
     expect(bare.rejection).toBe('personal_native_group_changed');
   });
 
+  it('accepts a userId-only alias under multiple same-open_id targets with the native lane', async () => {
+    const sender = { senderType: 'user' as const, userId: 'owner-user', isSelf: false };
+    const result = await admit(
+      nativeGroupTrigger(sender, { prefixedRequest: true }),
+      mode(true, {
+        ...settings,
+        targets: [
+          { openId: 'ou_owner_a' },
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('unrestricted');
+  });
+
+  it('keeps generic plugin userId-only senders on the existing read-only lane', async () => {
+    const trigger = personalTrigger({
+      senderType: 'user' as const,
+      userId: 'owner-user',
+      isSelf: false,
+    });
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'group',
+      targetMentioned: true,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        external: false,
+        internal: true,
+        chatMode: 'group',
+        providerChatId: 'oc_chat',
+        chatId: 'oc_chat',
+        prefixedRequest: true,
+      },
+    };
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        inboundTransport: 'plugin',
+        targets: [
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('read-only');
+  });
+
   it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
     const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
     expect(result.rejection).toBeUndefined();
