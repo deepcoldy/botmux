@@ -114,6 +114,7 @@ describe('personal substitute settings projection', () => {
       chatScope: 'all',
       chats: [],
       alwaysOnChats: [],
+      ownerBangChats: [],
       excludedChats: [],
       allowExternal: false,
       targets: [],
@@ -214,6 +215,7 @@ describe('personal substitute settings projection', () => {
       chatScope: 'blocklist',
       chats: ['oc_allow'],
       alwaysOnChats: [],
+      ownerBangChats: [],
       excludedChats: ['oc_block'],
       allowExternal: true,
       targets: [{ openId: 'ou_owner', name: 'Owner' }],
@@ -2257,4 +2259,12 @@ it('shows loaded scopes, warns about a narrower reader, and retains advanced rep
   const reload = await mountEditor(value({ ...config, ...plainSave }));
   openAdvanced(reload.renderer);
   expect(reload.renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-reply-mode' }).props.value).toBe('plain');
+});
+
+it('keeps the owner-only group scope separate from the ordinary hours exemption', () => {
+  const draft = value({ transport: 'platform', ownerBangChats: ['all-internal'], alwaysOnChats: ['oc_one'] });
+  const { ownerBangChats, alwaysOnChats } = personalSubstituteConfigForSave(draft);
+  const stored = normalizePersonalSubstituteConfig({ ownerBangChats, alwaysOnChats }, { strict: true });
+  expect(stored?.ownerBangChats).toEqual(['all-internal']);
+  expect(stored?.alwaysOnChats).toEqual(['oc_one']);
 });

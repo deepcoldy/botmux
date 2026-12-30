@@ -603,3 +603,44 @@ it.each([{ excludedChats: ['oc_provider'] }, { chats: ['oc_other'] }, { perChatO
     }
   },
 );
+
+it('rechecks all-internal owner scope before sending', async () => {
+  const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }], ownerBangChats: ['all-internal'],
+    allowExternal: false, readOnlyTools: true };
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  const ownerPolicy = { ...POLICY, ownerBang: true as const, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } };
+  const deps = platformDeps();
+  await expect(sendSubstituteOwnerFinal({ ...BASE, global, platform: deps, ownerPolicy }))
+    .resolves.toMatchObject({ messageId: 'om_platform' });
+  let live = global;
+  deps.requestGrant.mockImplementation(async () => {
+    live = { ...global, personalSubstitute: { ...personal, allowExternal: true } };
+    return grant();
+  });
+  await expect(sendSubstituteOwnerFinal({ ...BASE, global, platform: deps, ownerPolicy, readLiveGlobal: () => live }))
+    .rejects.toMatchObject({ code: 'not_enabled' });
+  expect(deps.post).toHaveBeenCalledOnce();
+});
+
+it.each(['pause', 'owner-change'] as const)('blocks a pending owner command on %s during the grant', async change => {
+  const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+  const personal = { ...GLOBAL.personalSubstitute, targets: [owner], ownerBangChats: ['all-internal'],
+    allowExternal: false, readOnlyTools: true };
+  let live = { ...GLOBAL, personalSubstitute: personal };
+  const deps = platformDeps();
+  deps.requestGrant.mockImplementation(async () => {
+    if (change === 'pause') setPersonalSubstituteChatPaused(BOT.larkAppId, BASE.chatId, true);
+    else live = { ...live, personalSubstitute: { ...personal, targets: [{ ...owner, unionId: 'on_new' }] } };
+    return grant();
+  });
+  try {
+    await expect(sendSubstituteOwnerFinal({
+      ...BASE, global: live, platform: deps, readLiveGlobal: () => live,
+      ownerPolicy: { ...POLICY, personalOwner: owner, ownerBang: true },
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).toHaveBeenCalledOnce();
+    expect(deps.post).not.toHaveBeenCalled();
+  } finally {
+    setPersonalSubstituteChatPaused(BOT.larkAppId, BASE.chatId, false);
+  }
+});
