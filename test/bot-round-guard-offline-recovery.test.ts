@@ -1229,6 +1229,12 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
         senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
         chatId, rootId, messageId: `${prefix}_toA_1`,
       });
+      // The next admission relies on this handler having finished, including
+      // for the main timeline where the event has no thread root.
+      const state = await procA.rpc('get_state', {});
+      expect(state.processedDeliveries).toContainEqual(expect.objectContaining({
+        messageId: `${prefix}_toA_1`, rootId: rootId ?? chatId,
+      }));
       await procB1.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
         chatId, rootId, messageId: `${prefix}_toB_1`,

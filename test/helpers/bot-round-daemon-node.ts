@@ -609,15 +609,11 @@ async function main(): Promise<void> {
             // the chat-level ingress anchor.
             await new Promise<void>(resolve => setImmediate(resolve));
             await serializeByAnchor(rawMessageIngressAnchor(appId, eventPayload.message), async () => {}, 0);
-            // Bot @mention handling is enqueued fire-and-forget on the routing
-            // anchor (the thread root). It is enqueued before processMessageEvent
-            // settles, so wait for that queue too; otherwise the RPC can return
-            // before recordEffectiveReply runs and the next admission sees the
-            // prior turn still in flight.
-            const routingAnchor = larkThreadReply(eventPayload.message)?.rootMessageId;
-            if (routingAnchor) {
-              await serializeByAnchor(routingAnchor, async () => {}, 0);
-            }
+            // Bot @mentions enqueue the handler before processMessageEvent
+            // settles. Join the thread root, or the chat on the main timeline,
+            // so the next admission sees recordEffectiveReply.
+            const routingAnchor = larkThreadReply(eventPayload.message)?.rootMessageId ?? eventPayload.message.chat_id;
+            await serializeByAnchor(routingAnchor, async () => {}, 0);
           }
           reply({ ok: true, messageId: raw.messageId });
           break;
