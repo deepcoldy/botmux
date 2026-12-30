@@ -712,17 +712,20 @@ function nextPollDelayMs(elapsedMs: number, consecutiveErrors: number): number {
 }
 
 async function finishBackgroundNotSaved(
-  openId: string, tenant: MeegoTenant | undefined, ctx: Ctx, token: string, generation: number, startEpoch: number,
+  openId: string, tenant: MeegoTenant | undefined, ctx: Ctx, token: string, generation: number, poller: PollerHandle,
   knownStatus?: 'authorized' | 'missing' | 'unavailable',
 ): Promise<'authorized' | 'missing' | 'unavailable' | 'superseded'> {
   let remembered: NotSavedRecord | null;
   try { remembered = rememberNotSaved(ctx, token, generation); } catch { remembered = null; }
   if (!remembered && generation !== readRetryGeneration(ctx)) return 'superseded';
   const status = knownStatus ?? await loginStatus(ctx).catch(() => 'unavailable' as const);
-  if (meegoAuthEpoch(openId) !== startEpoch) {
+  if (meegoAuthEpoch(openId) !== poller.epoch) {
     try { rmSync(ctx.home, { recursive: true, force: true }); } catch { /* best effort */ }
     return 'superseded';
   }
+  // A single-bot logout can stop this poller without revoking the shared
+  // store. A retry on another daemon can also supersede our status call.
+  if (poller.stopped || generation !== readRetryGeneration(ctx)) return 'superseded';
   if (status === 'authorized') { forgetNotSaved(ctx); notifyListeners(completionListeners, openId, tenant); }
   else if (status === 'missing') reportNotSaved(openId, tenant);
   return status;
@@ -747,6 +750,7 @@ function ensureChallengePoller(
   existing?.stop();
 
   let consecutiveErrors = 0;
+  let missingSince: number | undefined;
   const handle: PollerHandle = {
     token: challenge.token,
     epoch: startEpoch,
@@ -807,17 +811,26 @@ function ensureChallengePoller(
           // durable token state before stopping this daemon's wait.
           const terminal = notSavedForToken(ctx, challenge.token) ?? interruptedEvidence(ctx, challenge.token);
           if (terminal) {
+            if ((terminal.generation ?? 0) !== (challenge.generation ?? 0)) return 'stop' as const;
             const status = await finishBackgroundNotSaved(
-              openId, tenant, ctx, challenge.token, terminal.generation ?? 0, startEpoch,
+              openId, tenant, ctx, challenge.token, terminal.generation ?? 0, handle,
             );
             return afterTerminalStatus(status);
+          }
+          // A sibling removes the challenge before its asynchronous status
+          // check can publish not_saved. Re-read only local evidence for this
+          // generation, bounded by the interrupted-poll window and link TTL.
+          if (!current && readRetryGeneration(ctx) === (challenge.generation ?? 0)) {
+            const now = Date.now();
+            missingSince ??= now;
+            if (now - missingSince < INTERRUPTED_POLL_MS) return 'continue' as const;
           }
           return 'stop' as const;
         }
         const held = notSavedInvalidates(ctx, current);
         if (held) {
           const status = await finishBackgroundNotSaved(
-            openId, tenant, ctx, held.token ?? current.token, held.generation ?? current.generation ?? 0, startEpoch,
+            openId, tenant, ctx, held.token ?? current.token, held.generation ?? current.generation ?? 0, handle,
           );
           return afterTerminalStatus(status);
         }
@@ -846,7 +859,7 @@ function ensureChallengePoller(
           logger.info(`[meego-auth] background login completed for ${openId}${tenant ? ` (tenant=${tenant})` : ''} (status=${status})`);
           if (status === 'missing' || status === 'unavailable') {
             const terminalStatus = await finishBackgroundNotSaved(
-              openId, tenant, ctx, current.token, current.generation ?? 0, startEpoch, status,
+              openId, tenant, ctx, current.token, current.generation ?? 0, handle, status,
             );
             return afterTerminalStatus(terminalStatus);
           }
@@ -860,7 +873,7 @@ function ensureChallengePoller(
           if (retired === 'expired' || retired === 'not_saved') notifyListeners(challengeGoneListeners, openId, tenant);
           if (retired === 'not_saved' || (retired === 'error' && notSavedForToken(ctx, challenge.token))) {
             const status = await finishBackgroundNotSaved(
-              openId, tenant, ctx, challenge.token, challenge.generation ?? 0, startEpoch,
+              openId, tenant, ctx, challenge.token, challenge.generation ?? 0, handle,
             );
             return afterTerminalStatus(status);
           }
@@ -869,7 +882,7 @@ function ensureChallengePoller(
         if (outcome === 'error') {
           if (notSavedForToken(ctx, current.token)) {
             const status = await finishBackgroundNotSaved(
-              openId, tenant, ctx, current.token, current.generation ?? 0, startEpoch,
+              openId, tenant, ctx, current.token, current.generation ?? 0, handle,
             );
             return afterTerminalStatus(status);
           }
@@ -877,7 +890,7 @@ function ensureChallengePoller(
           if (heldAfterPoll) {
             const status = await finishBackgroundNotSaved(
               openId, tenant, ctx, heldAfterPoll.token ?? current.token,
-              heldAfterPoll.generation ?? current.generation ?? 0, startEpoch,
+              heldAfterPoll.generation ?? current.generation ?? 0, handle,
             );
             return afterTerminalStatus(status);
           }
@@ -888,7 +901,7 @@ function ensureChallengePoller(
         if (heldAfterPending) {
           const status = await finishBackgroundNotSaved(
             openId, tenant, ctx, heldAfterPending.token ?? current.token,
-            heldAfterPending.generation ?? current.generation ?? 0, startEpoch,
+            heldAfterPending.generation ?? current.generation ?? 0, handle,
           );
           return afterTerminalStatus(status);
         }
