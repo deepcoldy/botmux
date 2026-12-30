@@ -579,6 +579,8 @@ import { validateWorkingDir } from './core/working-dir.js';
 import { bindSessionWorkingDir } from './core/session-working-dir.js';
 import { commandLeavesHandoffWaiting, createSessionRotation, findRotatedTopicSession, isUnopenedSession, renderSessionHandoff, SESSION_HANDOFF_MAX_BYTES } from './core/session-rotate.js';
 import { buildSessionRotateCard } from './im/lark/session-rotate-card.js';
+import { CompactStatusTracker, COMPACT_STATUS_TIMEOUT_MS, type CompactStatusEntry, type CompactStatusPhase } from './core/compact-status.js';
+import { buildCompactStatusCard } from './im/lark/compact-status-card.js';
 import { checkBotWorkingDir, describeBotWorkingDirRefusal, comparableSessionDir } from './core/working-dir-range.js';
 import type { DaemonToWorker, LarkAttachment, LarkMessage, WorkerToDaemon } from './types.js';
 import { mergeStagedSessionTurnInputs, projectLarkTurnInbound, stageSessionTurnInbound } from './services/session-turns.js';
@@ -1201,7 +1203,7 @@ import { sessionCliPathOverride } from './core/cli-selection-snapshot.js';
 import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnapshot, mentionOpeningBotConfig } from './im/lark/mention-entry-agent.js';
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
-import { SLASH_COMMAND_SHAPE, narrowFramedPassthroughCommands } from './core/passthrough-commands.js';
+import { SLASH_COMMAND_SHAPE, isCompactCommandContent, narrowFramedPassthroughCommands } from './core/passthrough-commands.js';
 import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
@@ -9344,6 +9346,162 @@ function autoCompactSnapshot(ds: DaemonSession): AutoCompactEligibilitySnapshot 
 // maintenance-arm gates (e.g. quota fallback switch protection).
 export const __testOnly_autoCompactSnapshot = autoCompactSnapshot;
 
+// ─── compaction status visibility (auto-compact) ────────────────────────────
+//
+// A threshold auto-compact writes `/compact` into the session and then goes
+// quiet: the completion evidence only arrives seconds later, as Claude's
+// SessionStart hook (source=compact). In between the user sees nothing at all
+// — the previous turn's card footer is a stale snapshot taken before the
+// compaction. This posts ONE status card per compaction and patches that same
+// card to a terminal phase when the outcome is known.
+//
+// Notification only. Nothing here gates a turn, arms a fence or holds a slot,
+// and a card that cannot be posted or patched never touches the compaction
+// itself (fail open, log a warning).
+
+const compactStatusTracker = new CompactStatusTracker();
+
+/** Patch an already-posted status card to `phase`. */
+function patchCompactStatusCard(entry: CompactStatusEntry, phase: CompactStatusPhase): void {
+  if (!entry.messageId) return;
+  try {
+    void updateMessage(
+      entry.larkAppId,
+      entry.messageId,
+      buildCompactStatusCard({ phase }, localeForBot(entry.larkAppId)),
+    ).catch(error => {
+      logger.warn(`[compact-status] status card update failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  } catch (error) {
+    logger.warn(`[compact-status] status card update threw: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Persist (or clear) the pending status on the session row.
+ *
+ * The card lives in the IM topic, so a daemon that restarts mid-compaction
+ * must still be able to close it: without the persisted record the card would
+ * stay on "compacting" forever. Persistence is best effort — a store failure
+ * must never fail the compaction.
+ */
+function persistPendingCompactStatus(ds: DaemonSession, pending: Session['pendingCompactStatus']): void {
+  try {
+    ds.session.pendingCompactStatus = pending;
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    logger.warn(`[compact-status] could not persist the pending status: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Move a pending compaction status to a terminal phase and patch its card.
+ * The phase is written onto the entry in place, so a card that is still being
+ * posted when the outcome arrives shows the right phase once its id lands.
+ */
+function settleCompactStatus(sessionId: string, phase: CompactStatusPhase): void {
+  const entry = compactStatusTracker.settle(sessionId, phase);
+  if (!entry) return;
+  patchCompactStatusCard(entry, phase);
+  const ds = findActiveBySessionId(sessionId);
+  if (ds?.session.pendingCompactStatus) persistPendingCompactStatus(ds, undefined);
+}
+
+/**
+ * Post the "compacting" card for a compaction this daemon just started and
+ * remember it until the completion signal (or the timeout) arrives.
+ */
+function startCompactStatus(ds: DaemonSession, turnId?: string): void {
+  try {
+    const now = Date.now();
+    const entry: CompactStatusEntry = {
+      sessionId: ds.session.sessionId,
+      anchor: sessionAnchorId(ds),
+      larkAppId: ds.larkAppId,
+      ...(turnId ? { turnId } : {}),
+      startedAtMs: now,
+      deadlineMs: now + COMPACT_STATUS_TIMEOUT_MS,
+      phase: 'compacting',
+    };
+    const replaced = compactStatusTracker.arm(entry);
+    if (replaced) {
+      // A second compaction superseded the first one: close the old card
+      // instead of leaving it on "compacting" forever.
+      patchCompactStatusCard(replaced, 'interrupted');
+    }
+    persistPendingCompactStatus(ds, {
+      anchor: entry.anchor,
+      larkAppId: entry.larkAppId,
+      ...(turnId ? { turnId } : {}),
+      startedAtMs: now,
+      deadlineMs: entry.deadlineMs,
+    });
+    void sessionReply(
+      entry.anchor,
+      buildCompactStatusCard({ phase: 'compacting' }, localeForBot(ds.larkAppId)),
+      'interactive',
+      ds.larkAppId,
+    ).then(messageId => {
+      if (!messageId) return;
+      entry.messageId = messageId;
+      compactStatusTracker.attachMessage(entry.sessionId, messageId);
+      // Persist the message id too: a daemon that restarts before the status
+      // settles must still know which card to close.
+      const pending = ds.session.pendingCompactStatus;
+      if (pending && pending.startedAtMs === now) {
+        persistPendingCompactStatus(ds, { ...pending, messageId });
+      }
+      // The completion signal can land while the card is still being posted.
+      if (entry.phase !== 'compacting') patchCompactStatusCard(entry, entry.phase);
+    }).catch(error => {
+      logger.warn(`[${tag(ds)}] compaction status card failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  } catch (error) {
+    // Fail open: a status card that cannot be posted must never affect the
+    // compaction itself.
+    logger.warn(`[${tag(ds)}] compaction status could not be announced: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Re-arm a compaction status that outlived its daemon.
+ *
+ * The CLI a compaction runs in dies with the daemon, so a compaction that was
+ * still "compacting" across a restart can no longer report back: it is closed
+ * as interrupted. The persisted message id is what makes that possible.
+ */
+function adoptPendingCompactStatus(ds: DaemonSession): void {
+  const pending = ds.session.pendingCompactStatus;
+  if (!pending) return;
+  if (compactStatusTracker.peek(ds.session.sessionId)) return;
+  const entry: CompactStatusEntry = {
+    sessionId: ds.session.sessionId,
+    anchor: pending.anchor,
+    larkAppId: pending.larkAppId,
+    ...(pending.turnId ? { turnId: pending.turnId } : {}),
+    startedAtMs: pending.startedAtMs,
+    deadlineMs: pending.deadlineMs,
+    phase: 'compacting',
+    ...(pending.messageId ? { messageId: pending.messageId } : {}),
+  };
+  compactStatusTracker.arm(entry);
+  if (pending.deadlineMs <= Date.now()) {
+    settleCompactStatus(ds.session.sessionId, 'interrupted');
+    return;
+  }
+  logger.warn(`[compact-status] re-adopted the pending compaction status of session ${ds.session.sessionId.substring(0, 12)} after a restart`);
+}
+
+/** Settle every compaction status that never got its completion signal. */
+function sweepCompactStatusTimeouts(): void {
+  for (const entry of compactStatusTracker.sweep(Date.now())) {
+    logger.warn(`[compact-status] compaction did not report back within ${COMPACT_STATUS_TIMEOUT_MS}ms; marking it interrupted`);
+    patchCompactStatusCard(entry, 'interrupted');
+    const ds = findActiveBySessionId(entry.sessionId);
+    if (ds?.session.pendingCompactStatus) persistPendingCompactStatus(ds, undefined);
+  }
+}
+
 function observeAutoCompact(ds: DaemonSession, status: string): void {
   reconcileAutoCompactAwaySummaryDeferral(ds, autoCompactCoordinator, ds.session.sessionId);
   autoCompactCoordinator.observe({
@@ -9371,7 +9529,7 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
       if (!autoCompactEligible(ds)) return false;
       const anchor = sessionAnchorId(ds);
       const turnId = `auto-compact:${Date.now().toString(36)}`;
-      deliverPassthroughToExistingSession(ds, '/compact', '/compact', anchor, ds.larkAppId, {
+      const delivered = deliverPassthroughToExistingSession(ds, '/compact', '/compact', anchor, ds.larkAppId, {
         // Bind any native acknowledgement to the real topic root rather than a
         // synthetic, non-existent Lark message id.
         messageId: anchor,
@@ -9391,6 +9549,10 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
           );
         },
       });
+      // Tell the topic that a compaction is running. The completion signal
+      // (SessionStart source=compact) turns this same card into its terminal
+      // phase; until then the user would otherwise see nothing at all.
+      if (delivered) startCompactStatus(ds, turnId);
       return true;
     },
   });
@@ -17363,6 +17525,12 @@ async function handleSessionLifecycleSignal(req: IncomingMessage, res: ServerRes
         error: verified.error,
       });
     }
+  }
+  // The SessionStart hook with source=compact is the completion evidence for a
+  // compaction this daemon started: close the status card that announced it.
+  // An unauthorized request never reaches this point (the 403 above).
+  if (!compaction && source === 'compact') {
+    settleCompactStatus(sessionId, 'completed');
   }
   if (ds?.worker) {
     const signal = compaction ? 'claude-compaction-start' : 'session-ready';
@@ -33883,6 +34051,13 @@ function deliverPassthroughToExistingSession(
       : 'thread';
     // Passthrough is a raw CLI command (no @-mentions) — window is the sender only.
     const localCliCommand = isLocalCliCommand(cmd);
+    // A `/compact` passthrough rewrites the CLI's transcript and produces NO
+    // assistant reply: Claude writes a `compact_boundary` + `isCompactSummary`
+    // pair, not a chat turn. It must not be marked answerRequired either —
+    // the worker's completed(nothing_to_send) terminal would be downgraded to
+    // "failed" and the round's card would report a failed task instead of the
+    // compaction that actually happened.
+    const compactPassthrough = isCompactCommandContent(cmd);
     const passthroughWindow = buildTurnParticipants(larkAppId, turn.senderOpenId, turn.senderIsBot, undefined);
     const passthroughTurnSender = resolveInboundReplySenderIdentity({
       senderType: turn.senderType,
@@ -33913,7 +34088,8 @@ function deliverPassthroughToExistingSession(
       // Local-only CLI commands (/clear, /model, /cost, …) never send a model
       // request or reply; never mark them answerRequired or durable IM replies
       // will downgrade their completed(nothing_to_send) terminal to failed.
-      ...(localCliCommand ? { noAnswerRequired: true as const } : {}),
+      // A `/compact` round produces no reply either (see `compactPassthrough`).
+      ...(localCliCommand || compactPassthrough ? { noAnswerRequired: true as const } : {}),
     });
     if (turn.senderOpenId && ds.session.lastCallerOpenId !== turn.senderOpenId) {
       ds.session.lastCallerOpenId = turn.senderOpenId;
@@ -46049,6 +46225,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     // A session the idleAutoCompact default covers shows it from its first
     // card on, not only after the next 60s sweep.
     onSessionWorkerReady: (ds) => {
+      // A compaction status that outlived its daemon is adopted here: the
+      // card lives in the topic and must not stay on "compacting" forever.
+      try {
+        adoptPendingCompactStatus(ds);
+      } catch (error) {
+        logger.warn(`[compact-status] adoption failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
       let globalLayer: IdleAutoCompactConfig | undefined;
       try { globalLayer = readGlobalConfig().idleAutoCompact; } catch { return; }
       syncIdleAutoCompactDefaultFor(ds, globalLayer);
@@ -46552,6 +46735,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     onWorkerExit(ds, context) {
       ds.messageListenerCompletedTurnId = undefined;
+      // The worker that would have delivered the compaction's completion signal
+      // is gone: close the status card as interrupted instead of leaving it on
+      // "compacting" until the timeout sweep runs.
+      settleCompactStatus(ds.session.sessionId, 'interrupted');
       // Tear down the dead generation's pending bounded recheck chain (covers
       // idle-TTL/manual suspend that kills the worker). The exiting worker's
       // generation token makes every takeover ordering safe without a
@@ -49348,6 +49535,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       runIdleAutoCompact();
     } catch (error) {
       logger.warn(`[idle-compact] sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // A compaction whose completion signal never arrived must not stay on
+    // "compacting" forever.
+    try {
+      sweepCompactStatusTimeouts();
+    } catch (error) {
+      logger.warn(`[compact-status] sweep failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }, 60_000);
   idleWorkerSweepTimer.unref?.();
