@@ -327,6 +327,10 @@ export interface CardHandlerDeps {
       messageId: string;
       replyRootId?: string;
       turnId?: string;
+      /** The turn was started by the authenticated 「压缩」 card button; the
+       *  worker may settle its compact round even though the minted id is
+       *  `compact-<uuid>`, not a Lark message id. */
+      compactCardAction?: true;
       onDelivered?: () => void;
     },
   ) => boolean | void;
@@ -7986,6 +7990,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           messageId: cardMessageId ?? `compact-${Date.now()}`,
           // Every click is a distinct execution, even on the same stable card.
           turnId: `compact-${randomUUID()}`,
+          compactCardAction: true,
           // A chat-scope card's root_id is the chat id, not a message: passing it
           // on would freeze an unreplyable thread target for this turn.
           replyRootId: ds.scope === 'chat' ? undefined : rootId,

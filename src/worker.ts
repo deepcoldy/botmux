@@ -10926,19 +10926,45 @@ const COMPACT_PASSTHROUGH_TIMEOUT_MS = 5 * 60_000;
 
 let compactPassthroughTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** Arm the bounded wait for the compaction-complete signal. */
+/** Arm the bounded wait for the compaction-complete signal. The timer follows
+ *  the EARLIEST pending deadline: arming a later round must not push an older
+ *  round's five-minute bound (takeExpired judges each entry by its own armedAt). */
 function armCompactPassthroughTimeout(): void {
   if (compactPassthroughTimeoutTimer) clearTimeout(compactPassthroughTimeoutTimer);
+  const now = Date.now();
+  let delayMs = COMPACT_PASSTHROUGH_TIMEOUT_MS;
+  for (const item of compactPassthroughTurnTracker.peek()) {
+    const remaining = item.armedAtMs + COMPACT_PASSTHROUGH_TIMEOUT_MS - now;
+    if (remaining < delayMs) delayMs = remaining;
+  }
+  if (delayMs < 0) delayMs = 0;
   compactPassthroughTimeoutTimer = setTimeout(() => {
     compactPassthroughTimeoutTimer = null;
     failExpiredCompactPassthroughTurns();
-  }, COMPACT_PASSTHROUGH_TIMEOUT_MS);
+  }, delayMs);
   compactPassthroughTimeoutTimer.unref?.();
 }
 
 function clearCompactPassthroughTimeout(): void {
   if (compactPassthroughTimeoutTimer) clearTimeout(compactPassthroughTimeoutTimer);
   compactPassthroughTimeoutTimer = null;
+}
+
+/**
+ * Drain human rounds before a CLI generation is torn down (in-process restart /
+ * kill): the replacement generation's signals can never settle these entries,
+ * so without a terminal the reply card stays "working" forever. Maintenance
+ * markers are silent and are owned by the daemon status card.
+ */
+function drainPendingCompactPassthroughTurnsOnTeardown(reason: string): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
+  const pending = compactPassthroughTurnTracker.peek();
+  for (const entry of pending) {
+    if (!entry.human) continue;
+    emitTurnTerminal(entry.turnId, 'ambiguous', reason, entry.dispatchAttempt);
+  }
+  compactPassthroughTurnTracker.clear();
+  clearCompactPassthroughTimeout();
 }
 
 /**
@@ -10968,8 +10994,11 @@ function armCompactPassthroughTurn(
   }
   // Maintenance rounds (auto-compact:…) never get a worker terminal, but they
   // must occupy their FIFO position so the completion signal is attributed to
-  // the oldest actual compaction, not the oldest human one.
-  const human = typeof msg.turnId === 'string' && isHumanInboundTurnId(msg.turnId);
+  // the oldest actual compaction, not the oldest human one. The card-button
+  // round mints a `compact-<uuid>` id (not a Lark message id) but is an
+  // authenticated human action and carries the explicit compactCardAction flag.
+  const human = (typeof msg.turnId === 'string' && isHumanInboundTurnId(msg.turnId))
+    || msg.compactCardAction === true;
   const evicted = compactPassthroughTurnTracker.arm({
     turnId: msg.turnId!,
     cliSpawnGeneration: writeGeneration,
@@ -11000,6 +11029,7 @@ function settleCompletedCompactPassthroughTurns(): void {
       typeof turnTerminalEmitted === 'function' && turnTerminalEmitted(turnId, dispatchAttempt),
   });
   if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
+  else armCompactPassthroughTimeout();
   for (const entry of completed) {
     if (!entry.human) {
       log(`Compaction signal consumed by a daemon maintenance round ${entry.turnId.slice(0, 12)}; no worker terminal`);
@@ -11021,6 +11051,7 @@ function failExpiredCompactPassthroughTurns(): void {
     return;
   }
   if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
+  else armCompactPassthroughTimeout();
   for (const entry of expired) {
     if (!entry.human) continue; // daemon maintenance rounds are closed by the daemon status card
     log(`Compaction did not report back within ${COMPACT_PASSTHROUGH_TIMEOUT_MS}ms; failing the /compact turn ${entry.turnId.slice(0, 12)}`);
@@ -63287,8 +63318,7 @@ async function spawnCliBody(
     if (typeof clearSubmittedClaudeTurnIf === 'function') clearSubmittedClaudeTurnIf(undefined);
     if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
     if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
-    if (typeof compactPassthroughTurnTracker !== 'undefined') compactPassthroughTurnTracker.clear();
-    if (typeof clearCompactPassthroughTimeout === 'function') clearCompactPassthroughTimeout();
+    drainPendingCompactPassthroughTurnsOnTeardown('compact_passthrough_cli_restart');
     bridgeQueue?.clearRecentUnobservedTurn?.();
     // Hybrid RPC mode: the `codex --remote` viewer just died — tear down the
     // paired app-server so it can't outlive the pane. A fresh spawn re-engages
@@ -64105,8 +64135,7 @@ function killCli(opts: {
   disarmBtwCapture();
   if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
   if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
-  if (typeof compactPassthroughTurnTracker !== 'undefined') compactPassthroughTurnTracker.clear();
-  if (typeof clearCompactPassthroughTimeout === 'function') clearCompactPassthroughTimeout();
+  drainPendingCompactPassthroughTurnsOnTeardown('compact_passthrough_cli_kill');
   appRunnerControlDecoder.reset();
 }
 

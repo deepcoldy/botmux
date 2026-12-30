@@ -229,6 +229,9 @@ function createCompactWorkerHarness(opts: {
   scope.armCompactPassthroughTimeout = loadWorkerFunction<() => void>('armCompactPassthroughTimeout', scope);
   scope.clearCompactPassthroughTimeout = loadWorkerFunction<() => void>('clearCompactPassthroughTimeout', scope);
   scope.failExpiredCompactPassthroughTurns = loadWorkerFunction<() => void>('failExpiredCompactPassthroughTurns', scope);
+  scope.drainPendingCompactPassthroughTurnsOnTeardown = loadWorkerFunction<(reason: string) => void>(
+    'drainPendingCompactPassthroughTurnsOnTeardown', scope,
+  );
   scope.settleCompletedCompactPassthroughTurns = loadWorkerFunction<() => void>(
     'settleCompletedCompactPassthroughTurns', scope,
   );
@@ -541,5 +544,54 @@ describe('worker /compact passthrough turn lifecycle', () => {
       outputDisposition: 'nothing_to_send',
     }));
     expect(h.tracker.peek()).toEqual([]);
+  });
+
+  it('does not push the oldest round deadline when a later round arms', async () => {
+    const h = createCompactWorkerHarness({ cliId: 'claude-code' });
+    await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'om_old' });
+
+    await vi.advanceTimersByTime(60_000);
+    await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'om_new' });
+
+    // A's five-minute bound is reached at t=5min even though B armed at t=1.
+    await vi.advanceTimersByTime(4 * 60_000);
+    expect(h.terminals().map(m => [m.turnId, m.status])).toEqual([
+      ['om_old', 'failed'],
+    ]);
+
+    // B keeps its own full bound from t=1 and fails at t=6min.
+    await vi.advanceTimersByTime(60_000);
+    expect(h.terminals().map(m => m.turnId)).toEqual(['om_old', 'om_new']);
+  });
+
+  it('drains human rounds as ambiguous on teardown without terminalising silent markers', async () => {
+    const h = createCompactWorkerHarness({ cliId: 'claude-code' });
+    await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'auto-compact:xyz' });
+    await h.deliverRawInput({ type: 'raw_input', content: '/compact', turnId: 'om_human' });
+
+    h.scope.drainPendingCompactPassthroughTurnsOnTeardown('compact_passthrough_cli_restart');
+
+    expect(h.terminals().map(m => ({ turnId: m.turnId, status: m.status, code: m.errorCode }))).toEqual([
+      { turnId: 'om_human', status: 'ambiguous', code: 'compact_passthrough_cli_restart' },
+    ]);
+    expect(h.tracker.peek()).toEqual([]);
+  });
+
+  it('treats the card-button compact- turn as human only with the explicit flag', async () => {
+    const withoutFlag = createCompactWorkerHarness({ cliId: 'claude-code' });
+    await withoutFlag.deliverRawInput({
+      type: 'raw_input', content: '/compact', turnId: 'compact-uuid-1',
+    });
+    expect(withoutFlag.tracker.peek()[0]?.human).toBe(false);
+    withoutFlag.scope.settleCompletedCompactPassthroughTurns();
+    expect(withoutFlag.terminals()).toEqual([]);
+
+    const withFlag = createCompactWorkerHarness({ cliId: 'claude-code' });
+    await withFlag.deliverRawInput({
+      type: 'raw_input', content: '/compact', turnId: 'compact-uuid-2', compactCardAction: true,
+    });
+    expect(withFlag.tracker.peek()[0]?.human).toBe(true);
+    withFlag.scope.settleCompletedCompactPassthroughTurns();
+    expect(withFlag.terminals().map(m => m.turnId)).toEqual(['compact-uuid-2']);
   });
 });

@@ -480,6 +480,36 @@ describe('daemon session-ready(compact) signal', () => {
     expect(cardBody(patchedCard as string)).toBe(t('compact_status.card.completed'));
   });
 
+  it('does not settle the card when runtime scope validation rejects the signal', async () => {
+    const jsonRes = vi.fn();
+    const { scope, updateMessage, compactStatusTracker } = daemonScope({
+      readJsonBody: async () => ({ sessionId: 'sess-compact-status', source: 'compact' }),
+      jsonRes,
+      isTrustedHostIpcRequest: () => true,
+      activeSessions: new Map([['sess-compact-status', liveDaemonSession()]]),
+      // A controller exists but cannot prove this runtime binding, matching the
+      // restart / unbound-signal case that yields runtime_scope_unproven.
+      controllerForSession: () => ({ nativeSignal: () => undefined }),
+      waitForSessionReadyAck: () => Promise.resolve(true),
+      cancelSessionReadyAck: vi.fn(),
+    });
+    const handleSessionLifecycleSignal = loadDaemonFunction<
+      (req: unknown, res: unknown, compaction?: boolean) => Promise<void>
+    >('handleSessionLifecycleSignal', scope);
+
+    scope.startCompactStatus(liveDaemonSession(), 'auto-compact:abc');
+    await vi.advanceTimersByTimeAsync(0);
+
+    await handleSessionLifecycleSignal({}, {});
+
+    expect(jsonRes).toHaveBeenCalledTimes(1);
+    expect(jsonRes.mock.calls[0]![2]).toMatchObject({
+      ignored: 'runtime_scope_unproven',
+    });
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(compactStatusTracker.peek('sess-compact-status')?.phase).toBe('compacting');
+  });
+
   it('leaves the pending status alone for any other SessionStart source', async () => {
     const { scope, updateMessage } = daemonScope({
       readJsonBody: async () => ({ sessionId: 'sess-compact-status', source: 'startup' }),
