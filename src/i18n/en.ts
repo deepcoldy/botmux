@@ -2538,6 +2538,7 @@ export const messages: Record<string, string> = {
   'worker.execution_capacity_rejected.queue_full': '⚠️ The execution queue is currently full, so this message could not be queued. Please wait for running tasks to finish and try again.',
   'worker.execution_capacity_rejected.disabled_by_limit': '⚠️ The execution concurrency limit is set to 0, so new tasks cannot start. Adjust the concurrency limit and try again.',
   'worker.execution_capacity_rejected.input_too_large': '⚠️ This message exceeds the execution capacity input size limit and could not be submitted. Please shorten it and try again.',
+  'worker.execution_capacity_rejected.principal_lane_terminal': '⚠️ This message was not submitted to the CLI and cannot be retried safely. Send /close to release this session, then start a new thread and send it again.',
   'worker.inflight_requeued': '{count} unfinished message(s) moved to the {cliName} recovery queue; submission still requires reconciliation.',
   'worker.restart_interrupted.notice_tasks': 'background tasks stopped: {count} ({tasks})',
   'worker.restart_interrupted.notice_separator': '; ',

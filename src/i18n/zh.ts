@@ -2536,6 +2536,7 @@ export const messages: Record<string, string> = {
   'worker.execution_capacity_rejected.queue_full': '⚠️ 当前执行等待队列已满，这条消息未能入队。请等待现有任务完成后再试。',
   'worker.execution_capacity_rejected.disabled_by_limit': '⚠️ 当前并发执行配额上限为 0，已禁止启动新任务。请调整并发配额后再试。',
   'worker.execution_capacity_rejected.input_too_large': '⚠️ 本条消息内容超过执行容量单条输入上限，未能提交。请精简内容后重试。',
+  'worker.execution_capacity_rejected.principal_lane_terminal': '⚠️ 这条消息未提交给 CLI，且当前会话状态不允许安全自动重试。请发送 /close 释放会话，再新开话题重新发送。',
   'worker.inflight_requeued': '中断时还没处理完的 {count} 条消息已移入 {cliName} 的恢复队列，仍需核对是否可提交。',
   'worker.restart_interrupted.notice_tasks': '{count} 个后台任务已停止（{tasks}）',
   'worker.restart_interrupted.notice_separator': '；',

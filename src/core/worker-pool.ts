@@ -19,6 +19,11 @@ import { preflightRequesterAuth } from './requester-auth-preflight.js';
 import { acquireFailureDispatcherMention, recordFailureDispatcherMention, releaseFailureDispatcherMention } from './failure-notice-dispatcher-mention.js';
 import { rememberCredentialRevision } from './credential-recovery.js';
 import { resolveExecutionConcurrencyPolicy } from './execution-capacity-policy.js';
+import {
+  classifyExecutionCapacityRejection,
+  executionCapacityRejectionNoticeKey,
+  type ExecutionCapacityRejectedCallback,
+} from './execution-capacity-rejection.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
@@ -28340,27 +28345,6 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
       });
 }
 
-function executionCapacityRejectionNoticeKey(reason: string):
-  | 'worker.execution_capacity_rejected.reconciliation_required'
-  | 'worker.execution_capacity_rejected.queue_full'
-  | 'worker.execution_capacity_rejected.disabled_by_limit'
-  | 'worker.execution_capacity_rejected.input_too_large'
-  | undefined {
-  switch (reason) {
-    case 'submission_requires_reconciliation':
-      return 'worker.execution_capacity_rejected.reconciliation_required';
-    case 'capacity_queue_full':
-    case 'session_input_queue_full':
-      return 'worker.execution_capacity_rejected.queue_full';
-    case 'execution_disabled_by_limit':
-      return 'worker.execution_capacity_rejected.disabled_by_limit';
-    case 'input_too_large':
-      return 'worker.execution_capacity_rejected.input_too_large';
-    default:
-      return undefined;
-  }
-}
-
 function notifyExecutionCapacityRejection(
   ds: DaemonSession,
   reason: string,
@@ -28368,6 +28352,7 @@ function notifyExecutionCapacityRejection(
     turnId?: string;
     hasUserContent?: boolean;
     notifyRejection?: false;
+    onExecutionCapacityRejected?: ExecutionCapacityRejectedCallback;
     replyContext?: CapacityRequest['replyContext'];
   },
 ): void {
@@ -28376,7 +28361,8 @@ function notifyExecutionCapacityRejection(
       logger.debug(`[${tag(ds)}] Failed to clear ack reaction after execution capacity rejection: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
-  if (opts.notifyRejection === false || (!opts.turnId && !opts.hasUserContent) || !callbacks) return;
+  const rejectionHandled = opts.onExecutionCapacityRejected?.(classifyExecutionCapacityRejection(reason)) === true;
+  if (rejectionHandled || opts.notifyRejection === false || (!opts.turnId && !opts.hasUserContent) || !callbacks) return;
   const noticeKey = executionCapacityRejectionNoticeKey(reason);
   if (!noticeKey) return;
   const replyOpts = opts.replyContext
@@ -28912,6 +28898,7 @@ export function sendWorkerInput(
         turnId,
         hasUserContent: request.payload.content.trim().length > 0,
         notifyRejection: opts.notifyRejection,
+        onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
       });
       return false;
@@ -28944,6 +28931,9 @@ function sendWorkerInputUnmetered(
     durablePrimaryInbox?: true;
     /** A command handler may own its single rejection reply. */
     notifyRejection?: false;
+    /** Observe only execution-capacity refusals. Returning true transfers their
+     * user notification to the caller without suppressing other admission errors. */
+    onExecutionCapacityRejected?: ExecutionCapacityRejectedCallback;
     /** Private card text only. Never include this in the worker payload. */
     deliveryPreview?: string;
     /** Explicit positive steer authorization (ordinary human input or a correlated human answer).
@@ -29050,6 +29040,7 @@ function sendWorkerInputUnmetered(
         turnId,
         hasUserContent: request.payload.content.trim().length > 0,
         notifyRejection: opts.notifyRejection,
+        onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
       });
       return false;
@@ -30789,6 +30780,9 @@ export type ForkWorkerOptions = {
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
   /** Suppress user-facing rejection reply when the caller owns its own error surface. */
   notifyRejection?: false;
+  /** Observe only execution-capacity refusals. Returning true transfers their
+   * user notification to the caller without suppressing other admission errors. */
+  onExecutionCapacityRejected?: ExecutionCapacityRejectedCallback;
   /** Report a final host-memory refusal for this exact input before worker startup. */
   onHostMemoryAdmissionRejected?: (turnId: string) => void;
   /** Report a deferred launch failure for this exact turn (e.g., marginal
@@ -31531,6 +31525,7 @@ function forkWorkerAdmitted(
         turnId: turn.turnId,
         hasUserContent: request.payload.content.trim().length > 0,
         notifyRejection: opts.notifyRejection,
+        onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
       });
       opts.onAdmission?.('rejected');
@@ -53332,6 +53327,7 @@ export interface AdoptWorkerOptions {
   atMostOnce?: boolean;
   trustedCaller?: TrustedCaller;
   notifyRejection?: false;
+  onExecutionCapacityRejected?: ExecutionCapacityRejectedCallback;
   onWorkerGenerationReserved?: (workerGeneration: number) => void;
   onIpcDispatchAttempted?: () => void;
 }
@@ -53351,6 +53347,7 @@ export function forkAdoptWorker(ds: DaemonSession, opts: AdoptWorkerOptions = {}
       turnId: opts.turnId,
       hasUserContent: request.payload.content.trim().length > 0,
       notifyRejection: opts.notifyRejection,
+      onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
       replyContext: request.replyContext,
     });
     return 'rejected';
