@@ -19,7 +19,11 @@ import { privateReplyEnabled } from './private-reply.js';
 import { parseHintTurnId } from './decision-board/hint-turn-id.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { chatSessionAnsweredRootAtTopLevel, replyTargetKey } from './reply-target.js';
-import { sameChatReplyDestination, samePrivateReplySender } from './turn-absorption.js';
+import {
+  isProgramOnlySinkTurn,
+  sameChatReplyDestination,
+  samePrivateReplySender,
+} from './turn-absorption.js';
 import { isHttpVirtualSession, type DaemonSession } from './types.js';
 
 const ROTATION_SUPERSEDED_ERROR_CODES: ReadonlySet<string> = new Set([
@@ -53,6 +57,16 @@ export function isNonImFailureCardTurnId(turnId: string | undefined): boolean {
 }
 
 type CrossChatOrigin = NonNullable<CodexAppDispatchLedgerEntry['crossChatOrigin']>;
+
+type ConversationSinkDs = Pick<
+  DaemonSession,
+  | 'scope'
+  | 'chatId'
+  | 'session'
+  | 'pendingWaitPromises'
+  | 'asyncTriggerResults'
+  | 'settledHttpTerminalTurns'
+>;
 
 function turnCrossChatOrigin(
   ds: Pick<DaemonSession, 'session'>,
@@ -103,7 +117,7 @@ function isChatScopedSession(
  *  directly to `om_A` and therefore cover `plain(om_A)`, whereas a later
  *  top-level `plain` message does NOT land inside an existing `thread(om_A)`. */
 function isPlainRootPromotedToThread(
-  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  ds: ConversationSinkDs,
   plainTurnId: string,
   plainTarget: FrozenSessionReplyTarget | undefined,
   threadTarget: FrozenSessionReplyTarget | undefined,
@@ -130,11 +144,16 @@ function isPlainRootPromotedToThread(
 }
 
 function chatReplyDestinationCoversTurn(
-  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  ds: ConversationSinkDs,
   coveredTurnId: string,
   coveringTurnId: string,
 ): boolean {
   if (sameChatReplyDestination(ds, coveredTurnId, coveringTurnId)) return true;
+  // Promotion is only a public-Lark conversation relation. A program-only HTTP,
+  // async, duty, or settled-terminal sink must not cover a public IM turn.
+  if (isProgramOnlySinkTurn(ds, coveredTurnId) !== isProgramOnlySinkTurn(ds, coveringTurnId)) {
+    return false;
+  }
   const coveredTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveredTurnId]?.target);
   const coveringTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveringTurnId]?.target);
   return isPlainRootPromotedToThread(ds, coveredTurnId, coveredTarget, coveringTarget);
@@ -147,7 +166,7 @@ function chatReplyDestinationCoversTurn(
  *  recipient when privateReply is enabled). Fails closed when required
  *  destination or recipient metadata is missing. */
 export function sameTurnConversation(
-  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  ds: ConversationSinkDs,
   turnA: string | undefined,
   turnB: string | undefined,
   options: { allowPlainRootPromotion?: boolean } = {},

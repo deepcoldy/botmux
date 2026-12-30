@@ -76,7 +76,7 @@ type TurnDestinationEvidence =
   | { kind: 'evicted' }
   | { kind: 'absent' };
 
-function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): boolean {
+export function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): boolean {
   // Mirrors the HTTP/wait/async/duty exclusions in the final-output path and
   // `isTurnOutcomeExcluded`: these turns' output is resolved to a program caller
   // or private guidance record, never posted to the bound public Lark chat. Duty

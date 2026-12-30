@@ -4621,7 +4621,23 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
         sourceMessageId: 'om_final_same_b',
         requesterOpenId: 'ou_user_a',
       },
+      om_http_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_plain_file' },
+        sourceMessageId: 'om_http_thread',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_async_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_plain_file' },
+        sourceMessageId: 'om_async_thread',
+        requesterOpenId: 'ou_user_a',
+      },
     };
+    ds.pendingWaitPromises = new Map([
+      ['om_http_thread', { resolve: () => undefined }],
+    ]);
+    ds.asyncTriggerResults = new Map([
+      ['om_async_thread', { status: 'pending' as const, createdAt: Date.now() }],
+    ]);
     // Turn E: plain message belonging to a different chatId (cross-chat mismatch).
     ds.session.turnReplyContexts = {
       ...ds.session.turnReplyContexts,
@@ -4647,6 +4663,10 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     // Native-topic seeds and legacy rows without explicit top-level evidence stay false.
     expect(sameTurnConversation(ds, 'om_native_seed', 'om_native_reply')).toBe(false);
     expect(sameTurnConversation(ds, 'om_legacy_plain', 'om_legacy_thread')).toBe(false);
+    // HTTP wait/async program sinks never cover a public Lark turn, even when
+    // their frozen destination is the promoted thread root.
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_http_thread')).toBe(false);
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_async_thread')).toBe(false);
     // Mismatched plain chatId MUST remain false.
     expect(sameTurnConversation(ds, 'om_foreign_plain', 'om_foreign_thread')).toBe(false);
 
@@ -4826,6 +4846,39 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     } as WorkerToDaemon);
     await drainAsync();
     expect(postedReplies.filter(r => r.turnId === 'om_native_seed' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('program-only HTTP successor cannot suppress the public turn interruption card', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_http_sink_promote',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_public_plain', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_public_plain',
+    });
+    const worker = bootSession(ds, 'om_public_plain', 'antigravity');
+    beginReplyTargetTurn(ds, 'om_public_plain', 'om_http_wait_thread', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_http_wait_thread',
+    });
+    ds.pendingWaitPromises = new Map([
+      ['om_http_wait_thread', { resolve: () => undefined }],
+    ]);
+    sessionStore.updateSession(ds.session);
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_public_plain',
+      successorTurnId: 'om_http_wait_thread',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_public_plain' && r.msgType === 'interactive')).toHaveLength(1);
   });
 
   it('top-level predecessor final is not marked as externalFinal for a promoted thread successor', async () => {
