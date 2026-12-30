@@ -10349,8 +10349,11 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, patchBot } = props;
-  const [tiers, setTiers] = useState<SandboxTiers>(() => normTiers(bot.sandboxPaths));
-  const [text, setText] = useState<string>(() => tiersToText(normTiers(bot.sandboxPaths)));
+  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
+  const [tiers, setTiers] = useState(saved);
+  const [{ text, invalidLine }, setEditor] = useState<{ text: string; invalidLine?: number }>(() => ({ text: tiersToText(saved) }));
+  const errorId = useId();
+  const invalid = invalidLine !== undefined;
   const [textMode, setTextMode] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -10364,8 +10367,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   // nodes and effective-access labels are accurate.
   const [homeRoot, setHomeRoot] = useState<string>('~');
 
-  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
-  useEffect(() => { setTiers(normTiers(bot.sandboxPaths)); setText(tiersToText(normTiers(bot.sandboxPaths))); }, [bot.sandboxPaths]);
+  useEffect(() => { setTiers(saved); setEditor({ text: tiersToText(saved) }); }, [saved]);
   const dirty = !tiersEqual(tiers, saved);
 
   const loadDir = useCallback(async (path: string) => {
@@ -10404,18 +10406,24 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       const strip = (arr: string[]) => arr.filter(p => (p.replace(/\/+$/, '') || '/') !== n);
       const t: SandboxTiers = { readWrite: strip(prev.readWrite), readOnly: strip(prev.readOnly), deny: strip(prev.deny) };
       if (next) t[next].push(path);
-      setText(tiersToText(t));
+      setEditor({ text: tiersToText(t) });
       return t;
     });
   }, [explicitTier]);
 
   function syncFromText(next: string) {
-    setText(next);
-    setTiers(textToTiers(next));
     setStatus(null);
+    const parsed = textToTiers(next);
+    if ('invalidLine' in parsed) {
+      setEditor({ text: next, invalidLine: parsed.invalidLine });
+      return;
+    }
+    setEditor({ text: next });
+    setTiers(parsed);
   }
 
   async function save() {
+    if (busy || invalid) return;
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/sandbox-paths`, tiers),
       setStatus,
@@ -10452,6 +10460,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             type="button"
             className={`bd-sbx-state bd-sbx-state-${explicit ?? 'inherit'}`}
             data-action="cycle-sandbox-path"
+            disabled={busy}
             data-path={path}
             title={explicit ? undefined : `${tr('botDefaults.sbxInherit')}: ${tierBadge(eff.access)}`}
             onClick={() => cycleNode(path)}
@@ -10471,7 +10480,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     );
   }
 
-  const testResult = testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
+  const testResult = !invalid && testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
 
   return (
     <section className="bd-section">
@@ -10488,7 +10497,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         </p>
       ) : null}
       <div className="actions" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <button type="button" className="bd-btn" onClick={() => setTextMode(m => !m)}>
+        <button type="button" className="bd-btn" disabled={busy || invalid} onClick={() => setTextMode(m => !m)}>
           {textMode ? tr('botDefaults.sbxPathsTreeMode') : tr('botDefaults.sbxPathsTextMode')}
         </button>
       </div>
@@ -10499,6 +10508,9 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           data-field="sandbox-paths-text"
           rows={8}
           value={text}
+          disabled={busy}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
           spellCheck={false}
           placeholder={'rw  ~/my-data\nro  ~/reference-repos\ndeny ~/my-data/secrets'}
           onChange={e => syncFromText(e.target.value)}
@@ -10507,6 +10519,12 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         <div className="bd-sbx-tree" data-field="sandbox-paths-tree">
           {roots.map(r => <TreeNode key={r.path} name={r.name} path={r.path} depth={0} />)}
         </div>
+      )}
+
+      {invalid && (
+        <p id={errorId} role="alert" className="bd-section-note bd-warn">
+          {tr('botDefaults.sbxInvalidLine', { line: invalidLine })}
+        </p>
       )}
 
       <div className="bd-sbx-tester">
@@ -10525,7 +10543,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       </div>
 
       <div className="actions">
-        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || !dirty} onClick={() => void save()}>
+        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || invalid || !dirty} onClick={() => void save()}>
           {tr('botDefaults.sbxPathsSave')}
         </button>
         <StatusSpan status={status} attr={{ 'data-sandbox-paths-status': '' }} />
@@ -11033,11 +11051,14 @@ export function CardBehaviorSection(props: {
   };
   const disableStreaming = props.saveCardVisibility ? visibilityValues.disableStreamingCard : localDisableStreaming;
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
+  const sandboxBlocked = botSandboxBlocksReplyCard(bot);
+  const showSandboxWarning = !props.supportedFields && sandboxBlocked;
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
   const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
   const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
+  const [sharedTopicAiTitle, setSharedTopicAiTitle] = useState(bot.streamingCardSharedTopicAiTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
   const [pendingReactionEmojis, setPendingReactionEmojis] = useState<{
@@ -11098,6 +11119,7 @@ export function CardBehaviorSection(props: {
     setEffortApplyNow(bot.claudeEffortApplyNow === true);
     setAdvisorButton(bot.claudeAdvisorButton === true);
     setAutoTitle(bot.streamingCardAutoTitle === true);
+    setSharedTopicAiTitle(bot.streamingCardSharedTopicAiTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
     setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
@@ -11117,7 +11139,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.streamingCardSharedTopicAiTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   useEffect(() => {
     setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
@@ -11253,7 +11275,7 @@ export function CardBehaviorSection(props: {
       <div className="bd-card-settings">
         {providerOf(bot) === 'lark' && !bot.apiOnly && <CardBehaviorExample
           cliId={bot.cliId ?? 'claude-code'}
-          unified={replyMode === 'unified' && !botSandboxBlocksReplyCard(bot)
+          unified={replyMode === 'unified' && !sandboxBlocked
             && supportsUnifiedReplyCardCli(bot.cliId ?? 'claude-code') && !['riff', 'mojo'].includes(bot.backendType ?? '')}
           separateStatus={!disableStreaming}
           reactions={!silentReactions} activity={cotEnabled} nativeCot={nativeCot} tools={showTools} pinStatus={pinStreamingCard}
@@ -11279,8 +11301,10 @@ export function CardBehaviorSection(props: {
                 }}
               />
             </div>
-            <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
-            {!props.supportedFields&&botSandboxBlocksReplyCard(bot) ? (
+            {(!showSandboxWarning || replyMode !== 'unified') && (
+              <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
+            )}
+            {showSandboxWarning ? (
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
@@ -11626,6 +11650,21 @@ export function CardBehaviorSection(props: {
               void savePatch({ streamingCardAutoTitle: checked }, 'auto-title', () => setAutoTitle(previous));
             }}
           />
+          {/* Keep the row mounted (disabled) when the parent switch is off so
+              the ⌘K field deep link always lands on a reachable control. */}
+          <ToggleRow
+            checked={sharedTopicAiTitle}
+            disabled={busy !== null || !autoTitle}
+            supported={!props.supportedFields} dataAction="toggle-streaming-card-shared-topic-ai-title"
+            title={tr('botDefaults.streamingCardSharedTopicAiTitle')}
+            description={tr('botDefaults.streamingCardSharedTopicAiTitleDescription')}
+            help={tr('botDefaults.streamingCardSharedTopicAiTitleHelp')}
+            onChange={checked => {
+              const previous = sharedTopicAiTitle;
+              setSharedTopicAiTitle(checked);
+              void savePatch({ streamingCardSharedTopicAiTitle: checked }, 'shared-topic-ai-title', () => setSharedTopicAiTitle(previous));
+            }}
+          />
           <div className="bd-card-button-grid" data-card-button-grid>
             {buttonOptions.map(option => {
               const visible = !hiddenButtons.includes(option.id);
@@ -11908,7 +11947,7 @@ export function CardBehaviorSection(props: {
         </section>
 
         {providerOf(bot) === 'lark' && !bot.apiOnly && supports('replyCardMermaid') &&
-          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={botSandboxBlocksReplyCard(bot)}
+          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={sandboxBlocked}
             disabled={busy !== null} putCardPref={putCardPref} />}
 
         {supports('privateCard')?<section className="bd-card-setting-group" data-card-manual-group>
@@ -12785,7 +12824,9 @@ function BotLoopBreakerControl(props: { bot: BotDefaultsRow; patchBot: PatchBot 
 function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
   const tr = useT();
   const initial = summaryRange(props.bot);
+  const limitRef = useRef<HTMLInputElement>(null);
   const [limit, setLimit] = useState(String(initial.limit));
+  const sinceHoursRef = useRef<HTMLInputElement>(null);
   const [sinceHours, setSinceHours] = useState(String(initial.sinceHours));
   const [memoryOn, setMemoryOn] = useState(props.bot.summaryMemory === true);
   const [memoryPath, setMemoryPath] = useState(summaryMemoryPath(props.bot));
@@ -12806,7 +12847,10 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     setStatus(null);
     const nextLimit = nonNegativeInteger(limit, 50);
     const nextSinceHours = nonNegativeInteger(sinceHours, 24);
-    if (nextLimit == null || nextSinceHours == null) {
+    // A malformed or overflowing number has value="" too. Check the live
+    // validity at save time: deleting the bad text may not fire onChange.
+    if (limitRef.current?.validity.badInput || sinceHoursRef.current?.validity.badInput
+      || nextLimit == null || nextSinceHours == null) {
       setStatus({ text: `✗ ${tr('botDefaults.summaryNumberInvalid')}` });
       return;
     }
@@ -12859,11 +12903,11 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       <div className="bd-row bd-summary-limits">
         <label>
           <span>{tr('botDefaults.summaryLimit')}</span>
-          <input type="number" min={0} step={1} data-input="summaryLimit" value={limit} disabled={busy} onChange={event => setLimit(event.currentTarget.value)} />
+          <input type="number" min={0} step={1} ref={limitRef} data-input="summaryLimit" value={limit} disabled={busy} onChange={event => setLimit(event.currentTarget.value)} />
         </label>
         <label>
           <span>{tr('botDefaults.summarySinceHours')}</span>
-          <input type="number" min={0} step={1} data-input="summarySinceHours" value={sinceHours} disabled={busy} onChange={event => setSinceHours(event.currentTarget.value)} />
+          <input type="number" min={0} step={1} ref={sinceHoursRef} data-input="summarySinceHours" value={sinceHours} disabled={busy} onChange={event => setSinceHours(event.currentTarget.value)} />
         </label>
       </div>
       <div className="actions">
@@ -15886,8 +15930,10 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const dormant = Number.isFinite(props.bot.dormantSessionCount) ? Number(props.bot.dormantSessionCount) : 0;
   const [cap, setCap] = useState<number | null>(initial);
   const effectiveCap = cap ?? 30;
+  const capRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState(initial == null ? '' : String(initial));
   const [ttl, setTtl] = useState<number | null>(initialTtl);
+  const ttlRef = useRef<HTMLInputElement>(null);
   const [ttlInput, setTtlInput] = useState(initialTtl == null ? '' : String(initialTtl));
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -15935,7 +15981,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   }
 
   function saveInput(): void {
-    const parsed = positiveIntegerOrNull(input);
+    const parsed = capRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(input);
     if (parsed === 'invalid') {
       setStatus({ text: `✗ ${tr('botDefaults.maxLiveWorkersInvalid')}` });
       return;
@@ -15944,7 +15990,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   }
 
   function saveTtlInput(): void {
-    const parsed = positiveIntegerOrNull(ttlInput);
+    const parsed = ttlRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(ttlInput);
     if (parsed === 'invalid') {
       setStatus({ text: `✗ ${tr('botDefaults.idleSuspendMinutesInvalid')}` });
       return;
@@ -15958,7 +16004,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
       <div className="bd-row bd-quota">
         <label>
           <FieldTitle help={tr('botDefaults.maxLiveWorkersHelp')}>{tr('botDefaults.maxLiveWorkers')}</FieldTitle>
-          <input type="number" min={1} step={1} data-input="maxLiveWorkers" placeholder={tr('botDefaults.maxLiveWorkersPlaceholder')} value={input} disabled={busy} onChange={event => setInput(event.currentTarget.value)} />
+          <input type="number" min={1} step={1} ref={capRef} data-input="maxLiveWorkers" placeholder={tr('botDefaults.maxLiveWorkersPlaceholder')} value={input} disabled={busy} onChange={event => setInput(event.currentTarget.value)} />
         </label>
         <small data-session-cap-state>{sessionCapStateLabel(cap, tr)}</small>
         <small className="bd-help bd-session-residency">{tr('botDefaults.maxLiveWorkersUsage', {
@@ -15971,7 +16017,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
       <div className="bd-row bd-quota">
         <label>
           <FieldTitle help={tr('botDefaults.idleSuspendMinutesHelp')}>{tr('botDefaults.idleSuspendMinutes')}</FieldTitle>
-          <input type="number" min={1} step={1} data-input="idleSuspendMinutes" placeholder={tr('botDefaults.idleSuspendMinutesPlaceholder')} value={ttlInput} disabled={busy} onChange={event => setTtlInput(event.currentTarget.value)} />
+          <input type="number" min={1} step={1} ref={ttlRef} data-input="idleSuspendMinutes" placeholder={tr('botDefaults.idleSuspendMinutesPlaceholder')} value={ttlInput} disabled={busy} onChange={event => setTtlInput(event.currentTarget.value)} />
         </label>
         <small data-idle-ttl-state>{ttl == null
           ? tr('botDefaults.idleSuspendMinutesStateDefault')
@@ -17256,6 +17302,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const [duration, setDuration] = useState(typeof props.bot.grantDefaultDurationMs === 'number' ? props.bot.grantDefaultDurationMs : null);
   const [durationInput, setDurationInput] = useState(String(props.bot.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS));
   const [quota, setQuota] = useState(typeof props.bot.messageQuotaDefaultLimit === 'number' ? props.bot.messageQuotaDefaultLimit : null);
+  const quotaRef = useRef<HTMLInputElement>(null);
   const [quotaInput, setQuotaInput] = useState(
     typeof props.bot.messageQuotaDefaultLimit === 'number' ? String(props.bot.messageQuotaDefaultLimit) : '',
   );
@@ -17408,7 +17455,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   }
 
   function saveQuota(): void {
-    const parsed = positiveIntegerOrNull(quotaInput);
+    const parsed = quotaRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(quotaInput);
     const quotaChanged = parsed !== quota;
     setStatus(null);
     if (!quotaChanged) {
@@ -17675,6 +17722,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
               min={1}
               max={MAX_GRANT_QUOTA}
               step={1}
+              ref={quotaRef}
               data-input="quotaLimit"
               placeholder={tr('botDefaults.quotaPlaceholder', { count: DEFAULT_GRANT_QUOTA })}
               value={quotaInput}

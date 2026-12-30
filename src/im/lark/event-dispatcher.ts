@@ -105,7 +105,7 @@ import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
 import { extractPostListenerText, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, extractMessageTextForRouting, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
-import { matchesSubstituteKeywords, substituteKeywordText } from '../../services/substitute-keywords.js';
+import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
 import { commitStagedCardRebind, rollbackStagedCardRebind, stagedCardRebindTakesOver } from '../../core/plugins/card-action-provenance.js';
 import { recordSubstituteRoute, type SubstituteRouteReason } from '../../services/substitute-route-audit.js';
@@ -161,8 +161,7 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { personalSubstituteInboundRoute, usesAllInternalGroups } from '../../core/personal-substitute-inbound-source.js';
-import { boundOwner } from '../../core/personal-substitute-config.js';
-import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
+import { boundOwner, personalSubstituteUniqueOwnerTarget } from '../../core/personal-substitute-config.js';
 import {
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteNativeOwnerSender,
@@ -190,9 +189,6 @@ import {
   type PersonalSubstituteMessageDedupClaim,
 } from '../../core/personal-substitute-inbound.js';
 import {
-  isPersonalSubstituteChatPaused,
-  notePersonalSubstituteOwnerSpoke,
-  personalSubstituteOwnerSpokeAt,
   isPersonalSubstituteOwnerMessage,
   isPersonalSubstituteOwnerOutboundEcho,
   personalCardEchoStatus,
@@ -288,7 +284,6 @@ import {
   effectivePersonalSubstituteSceneTriggerPrefixes,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
-  personalSubstituteScopeRejection,
   requiresPersonalSubstitutePrefix,
 } from '../../core/personal-substitute-config.js';
 import {
@@ -3451,29 +3446,6 @@ function isPersonalReplyEcho(larkAppId: string, message: any, sender: any): bool
   } catch { return false; }
 }
 
-function observePersonalSubstituteOwnerMessage(larkAppId: string, data: any): void {
-  const mode = resolveEffectiveSubstituteMode(larkAppId);
-  if (!mode?.personalSubstitute || (mode.personalSubstitute.ownerPresencePauseMinutes ?? 0) <= 0) return;
-  const { sender, message } = data;
-  const identity = {
-    openId: sender?.sender_id?.open_id,
-    userId: sender?.sender_id?.user_id,
-    unionId: sender?.sender_id?.union_id,
-    senderType: sender?.sender_type,
-  };
-  if (identity.senderType !== 'user' || !isPersonalSubstituteOwnerSender(mode, identity)) return;
-  if (isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id)) return;
-  const raw = extractMessageTextForRouting(message) ?? '';
-  const text = stripLeadingMentions(raw.trim(), message?.mentions ?? []).trim();
-  const signatureText = extractPostSignatureText(message) ?? text;
-  let stewardSignature: string | undefined;
-  try { stewardSignature = getBot(larkAppId).config.steward?.ownerSendSignature; } catch { /* ignored */ }
-  if (!isCardEnvelope(message) && isSignedPersonalSubstituteMessage(mode, identity, signatureText, stewardSignature)) return;
-  // The command itself is not prior speech. Keep any earlier presence for both gate passes.
-  if (message.chat_type === 'group' && matchOwnerBang(mode, message.chat_id, identity, personalGateText(message))) return;
-  notePersonalSubstituteOwnerSpoke(larkAppId, message.chat_id, Number(message.create_time), Date.now());
-}
-
 function shouldSilenceSubstituteMention(larkAppId: string, data: any): boolean {
   const bot = getBot(larkAppId);
   const cfg = resolveEffectiveSubstituteMode(larkAppId);
@@ -3544,7 +3516,12 @@ export function resolveSubstituteTrigger(
 
   // DM and explicitly mentionless prefix routes use the sole configured human
   // target as canonical policy. App targets never become a DM owner identity.
-  const target = cfg.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId));
+  const canonicalTarget = personalSubstituteUniqueOwnerTarget(cfg.targets);
+  const hasAppTarget = cfg.targets.some(target => target.appId?.trim());
+  const target = canonicalTarget
+    ?? (hasAppTarget
+      ? undefined
+      : cfg.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId)));
   if (!target) return undefined;
   const synthetic = (): import('../../types.js').SubstituteTrigger => ({
     target: {
@@ -3572,6 +3549,7 @@ export function resolveSubstituteTrigger(
   };
   let stewardSignature: string | undefined;
   try { stewardSignature = getBot(larkAppId).config.steward?.ownerSendSignature; } catch { /* config lookup already gated */ }
+  if (chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, message.chat_id)) return undefined;
   const decision = evaluatePersonalSubstituteGate({
     mode: cfg as import('../../core/personal-substitute-runtime.js').EffectivePersonalSubstituteMode,
     chatType,
@@ -3580,10 +3558,6 @@ export function resolveSubstituteTrigger(
     text,
     signatureText,
     targetMentioned: !!mention,
-    keywordMatched: matchesSubstituteKeywords(cfg.personalSubstitute.keywords, message),
-    manualPaused: isPersonalSubstituteChatPaused(larkAppId, message.chat_id)
-      || (chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, message.chat_id)),
-    ownerSpokeAt: personalSubstituteOwnerSpokeAt(larkAppId, message.chat_id),
     now: Date.now(),
     stewardSignature,
     knownOwnerEcho: isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id),
@@ -3602,7 +3576,6 @@ export function resolveSubstituteTrigger(
       messageId: message.message_id,
       sender: senderIdentity,
       gateText: text,
-      keywordText: substituteKeywordText(message),
       ...(/["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(String(message.content ?? '')) ? { hasAttachments: true } : {}),
     },
     ownerPolicy: {
@@ -3661,18 +3634,11 @@ function isSubstituteExcludedChat(cfg: { excludedChats?: string[] } | undefined,
 function isSubstituteAllowedChat(cfg: {
   chats?: string[];
   excludedChats?: string[];
-  personalSubstitute?: { chatScope?: string; chats?: string[] };
 } | undefined, chatId: string): boolean {
   // 黑名单先判且 deny-wins：命中即整段替身触发块短路（连带跳过其后的运行态
   // 开关 isSubstituteEnabledForChat），因此配置黑名单 = 硬关闭，/substitute on
   // 也翻不回来。对普通群与话题群一视同仁，与白名单同层。
   if (isSubstituteExcludedChat(cfg, chatId)) return false;
-  // Personal allowlist semantics come from the authoritative global block:
-  // an explicitly empty / omitted list admits no chat. Composition intentionally
-  // omits an empty effective list, which must not become legacy "all chats".
-  if (cfg?.personalSubstitute?.chatScope === 'allowlist') {
-    return cfg.personalSubstitute.chats?.includes(chatId) === true;
-  }
   if (!cfg?.chats?.length) return true;
   return cfg.chats.includes(chatId);
 }
@@ -10632,8 +10598,7 @@ export function createLarkEventDispatcherRuntime(
           const ownerQuestion = matchUnifiedOwnerGroupQuestion(mode, chatId, {
             senderType: sender.sender_type, openId: sender.sender_id?.open_id,
           }, extractMessageTextForRouting(message) ?? '');
-          const owner = (usesAllInternalGroups(personal) || (personal.chatScope === 'allowlist'
-            && personalSubstituteInboundRoute(personal, 'group') === 'plugin')) && mode && boundOwner(mode.targets);
+          const owner = usesAllInternalGroups(personal) && mode && boundOwner(mode.targets);
           const mentionedQuestion = owner && resolveSubstituteMention(mode, message)?.observedMention?.openId === owner
             && (!requiresPersonalSubstitutePrefix(personal, 'group')
               || matchPersonalSubstitutePrefix(personalGateText(message), effectivePersonalSubstituteSceneTriggerPrefixes(personal, 'group'))?.text);
@@ -12078,13 +12043,6 @@ export function createLarkEventDispatcherRuntime(
       const strippedDispatcherCmdText = rawDispatcherCmdText
         ? stripLeadingMentions(rawDispatcherCmdText.trim(), message?.mentions ?? []).trim()
         : '';
-      const personalSubCmdCfg = resolveEffectiveSubstituteMode(larkAppId)?.personalSubstitute;
-      const isCustomPersonalSubCmd = !!strippedDispatcherCmdText && (
-        (!!personalSubCmdCfg?.pauseCommand
-          && strippedDispatcherCmdText.toLowerCase() === personalSubCmdCfg.pauseCommand.toLowerCase())
-        || (!!personalSubCmdCfg?.resumeCommand
-          && strippedDispatcherCmdText.toLowerCase() === personalSubCmdCfg.resumeCommand.toLowerCase())
-      );
       const dispatcherSlashMatch = /^\/(introduce|reply-mode|tabs?|mention-mode|secretary|assistant|substitute|grant|revoke|invite)(?:\s|$)/i.exec(strippedDispatcherCmdText);
       const dispatcherSlashCmd = dispatcherSlashMatch?.[1]?.toLowerCase();
       const isAddressedDispatcherSlashCmd = Boolean(
@@ -12095,7 +12053,7 @@ export function createLarkEventDispatcherRuntime(
         && !(dispatcherSlashCmd === 'invite'
           && isCommandTargetOnly(message, getBotOpenId(larkAppId), /\/invite\b/i, larkAppId)),
       );
-      if (isAddressedDispatcherSlashCmd || isCustomPersonalSubCmd) {
+      if (isAddressedDispatcherSlashCmd) {
         if (await skipIfLateInboundMessageGone('dispatcher-command')) {
           return primary ? { kind: 'ignored', reason: 'late_message_recalled' } : undefined;
         }
@@ -12126,12 +12084,7 @@ export function createLarkEventDispatcherRuntime(
       const ownerObservationSnapshot = data;
       runOrDeferInboundObservation(() => {
         observeSecretaryV2OwnerMessage(larkAppId, ownerObservationSnapshot, config.session.dataDir);
-        observePersonalSubstituteOwnerMessage(larkAppId, ownerObservationSnapshot);
       });
-
-      if (await tryHandlePersonalSubstituteCommand(larkAppId, data, senderOpenId)) {
-        return commandConsumed();
-      }
 
       // 替身静默（互@/免触发）放在消警观察之后、秘书命令之前：被静默的主人回复
       // 仍完成秘书消警，但不进入会话路由与后续命令。/ 开头的斜杠命令已在静默谓词放行。
@@ -12244,7 +12197,6 @@ export function createLarkEventDispatcherRuntime(
       if (isAllowed && substituteCfg && nativeP2pConfig
           && chatType === 'p2p' && sender?.sender_type === 'user'
           && personalSubstituteNativeP2pActive(nativeP2pConfig)
-          && !personalSubstituteScopeRejection(nativeP2pConfig, 'p2p', chatId, [chatId])
           && personalSubstituteNativeP2pOwner({ targets: substituteCfg.targets })?.openId
           && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
         const nativeP2pText = stripLeadingMentions(
@@ -12271,14 +12223,13 @@ export function createLarkEventDispatcherRuntime(
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
           && substituteCfg?.personalSubstitute?.transport === 'platform'
           && substituteCfg.personalSubstitute.inboundTransport === undefined
-          && !personalSubstituteScopeRejection(substituteCfg.personalSubstitute, 'p2p', chatId, [chatId])
           && substituteCfg.personalSubstitute.enableDm !== false) {
         const platformP2pText = stripLeadingMentions(
           (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
         ).trim();
         const platformP2pSignatureText = extractPostSignatureText(message) ?? platformP2pText;
-        // Explicit intent is consumed independently of the admission gates: a
-        // paused/keyword-rejected personal request must never become a Bot turn.
+        // Explicit intent is consumed independently of the remaining admission
+        // gates: a policy-rejected personal request must never become a Bot turn.
         if (matchPersonalSubstitutePrefix(platformP2pText,
           effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'p2p'))) {
           const identity = {
@@ -12559,8 +12510,8 @@ export function createLarkEventDispatcherRuntime(
       // through to an owned/ambient session and produce a Bot reply. Direct
       // @this-Bot requests retain their ordinary route. The unprefixed
       // mentionless candidate is only silenced where the substitute lane is
-      // actually active (allowed chat, per-chat on, supported chat mode), so
-      // blocklisted/disabled chats keep their ordinary Bot routing. Note this
+      // actually active (per-chat on, supported chat mode), so scene-disabled
+      // chats keep their ordinary Bot routing. Note this
       // also fails OPEN when chat-mode resolution errors: substituteChatMode
       // stays undefined, whereas an explicit prefix candidate stays fail-closed
       // because the user typed a personal trigger token.

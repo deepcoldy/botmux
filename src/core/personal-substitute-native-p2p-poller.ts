@@ -201,7 +201,10 @@ function senderIdentity(raw: Record<string, unknown>): {
     unionId: nonEmptyString(nested?.union_id),
   };
   const restId = nonEmptyString(sender.id);
-  const restIdType = nonEmptyString(sender.id_type);
+  const restIdTypeSnake = nonEmptyString(sender.id_type);
+  const restIdTypeCamel = nonEmptyString(sender.idType);
+  if (restIdTypeSnake && restIdTypeCamel && restIdTypeSnake !== restIdTypeCamel) return undefined;
+  const restIdType = restIdTypeSnake ?? restIdTypeCamel;
   const restKey = restIdType === 'open_id' ? 'openId'
     : restIdType === 'user_id' ? 'userId'
       : restIdType === 'union_id' ? 'unionId' : undefined;
@@ -629,6 +632,7 @@ export class PersonalSubstituteNativeP2pPoller {
         sender: { ...sender, isSelf: self },
         mentions,
         text,
+        ...(messageType === 'post' ? { postContent: content } : {}),
         hasAttachments: (messageType !== 'text' && messageType !== 'post')
           || /["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(content),
         createdAtMs,

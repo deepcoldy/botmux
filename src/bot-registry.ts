@@ -2802,6 +2802,14 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    */
   streamingCardAutoTitle?: boolean;
   /**
+   * Opt-in (default off, requires streamingCardAutoTitle): in chat-scoped
+   * shared sessions (`regularGroupReplyMode: 'shared'`), asynchronously run
+   * a one-shot title summary for each new Feishu topic and cache it per topic
+   * root so unrelated topics get their own AI-summarized card title.
+   * Persisted only when true.
+   */
+  streamingCardSharedTopicAiTitle?: boolean;
+  /**
    * Pin the current public streaming card. Default false; best-effort only.
    */
   pinStreamingCard?: boolean;
@@ -6314,6 +6322,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       claudeAdvisorButton: entry.claudeAdvisorButton === true || undefined,
       claudeAdvisorButtonModel: normalizeClaudeAdvisorButtonModel(entry.claudeAdvisorButtonModel),
       streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
+      streamingCardSharedTopicAiTitle: entry.streamingCardSharedTopicAiTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       cotEnabled: resolveCotConfig(entry),

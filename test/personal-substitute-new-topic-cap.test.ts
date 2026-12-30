@@ -36,7 +36,7 @@ async function admittedEvent(text: string, eventId: string) {
     handleNewTopic: async (data, ctx) => { captured = { data, ctx }; ctx.ingressAdmission!.admitted = true; },
     admissionDeps: {
       dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW,
-      isKnownOwnerEcho: () => false, isPaused: () => false, ownerSpokeAt: () => undefined,
+      isKnownOwnerEcho: () => false,
     },
     log: { info: () => {} },
   });

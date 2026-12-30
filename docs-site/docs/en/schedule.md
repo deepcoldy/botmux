@@ -14,6 +14,16 @@ The fastest way is to send this in a group or topic:
 
 (`每日17:50` means "every day at 17:50"; the rest is the prompt.) The bot replies with the task ID, next run time and execution position. Use `/schedule list` to view tasks and `/schedule remove <id>` to delete one.
 
+You can split the prompt across lines in a single message. The bot names the task from the first line and keeps the remaining lines, including blank lines, for execution.
+
+```text
+/schedule 每30分钟 silent Check service health.
+Notify me only after two consecutive failures.
+  Include the most recent failure reason.
+```
+
+If a later line starts with `/`, the bot treats the message as ordinary text. If an older task is missing part of its prompt, edit it in the Dashboard to restore those lines.
+
 You can also just tell the agent "add a scheduled task to check deployment every day at 18:00". It uses the built-in `botmux-schedule` skill to create it.
 
 ## Four ways to create a task
@@ -31,7 +41,7 @@ When you run `botmux schedule add` inside a bot session, the chat is inferred. O
 
 ## Writing the schedule
 
-**The `/schedule` slash command only understands Chinese phrases** (schedule first, then the prompt):
+With `/schedule`, write the schedule first, followed by the prompt. Here are some common Chinese schedule phrases.
 
 | Phrase | Meaning |
 | --- | --- |

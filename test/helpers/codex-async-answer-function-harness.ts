@@ -43,6 +43,9 @@ function evaluate(text: string, scope: Record<string, any>): any {
       // answer overlap probes do not exercise compact ownership; resolve it to
       // "no compact block" instead of calling an undefined global.
       if (key === 'compactBlocksNativeTurn') return () => false;
+      // noteTurnReceived now reconciles background-reaction deferral at
+      // admission; these async-answer overlap probes do not exercise reactions.
+      if (key === 'reconcileDeferredBackgroundReactionsOnAdmission') return () => {};
       if (key === 'rememberBridgeTurnUsageSeq' || key === 'noteBridgeTurnCompleted') return () => {};
       return (globalThis as any)[key];
     },

@@ -58,6 +58,23 @@ describe('botmux hosted enroll', () => {
     }));
   });
 
+  it('forwards an explicit OpenAPI base URL to the enrollment service', async () => {
+    const apply = vi.fn(async (request: HostedBotEnrollmentRequest) => ({
+      ok: true as const, appId: request.appId, hostedBotId: request.hostedBotId,
+      transportMode: 'hosted' as const, restarted: false,
+    }));
+    const dependencies = deps({ apply });
+    const code = await runHostedCommand([
+      'enroll', '--app-id', 'cli_cli1', '--hosted-bot-id', 'hb_cli',
+      '--platform-url', 'https://platform.example.com', '--generation', '2', '--incarnation', '3',
+      '--open-api-base-url', 'https://open.feishu.cn', '--json',
+    ], dependencies);
+    expect(code).toBe(0);
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({
+      openApiBaseUrl: 'https://open.feishu.cn',
+    }));
+  });
+
   it('prints both override flags in help without starting enrollment', async () => {
     const apply = vi.fn();
     const dependencies = deps({ apply });

@@ -363,6 +363,17 @@ describe('buildBotFromAddFlags', () => {
     expect(SETUP_CLI_USAGE).toContain('--streaming-card-auto-title');
   });
 
+  it('parses --streaming-card-shared-topic-ai-title and keeps the default unstored', () => {
+    expect(parseSetupCommand(['add', '--app-id', 'cli_1', '--app-secret', 'sec', '--allowed-users', 'a@b.com', '--streaming-card-shared-topic-ai-title', 'true']))
+      .toMatchObject({ action: 'add', flags: { streamingCardSharedTopicAiTitle: 'true' } });
+    expect(parseSetupCommand(['edit', 'cli_1', '--streaming-card-shared-topic-ai-title', 'false']))
+      .toMatchObject({ action: 'edit', flags: { streamingCardSharedTopicAiTitle: 'false' } });
+    expect(buildBotFromAddFlags({ ...REQUIRED, streamingCardSharedTopicAiTitle: 'true' }).streamingCardSharedTopicAiTitle).toBe(true);
+    expect(buildBotFromAddFlags({ ...REQUIRED, streamingCardSharedTopicAiTitle: 'false' }).streamingCardSharedTopicAiTitle).toBeUndefined();
+    expect(editInputFromFlags({ streamingCardSharedTopicAiTitle: 'true' })).toEqual({ streamingCardSharedTopicAiTitle: 'true' });
+    expect(SETUP_CLI_USAGE).toContain('--streaming-card-shared-topic-ai-title');
+  });
+
   it('stores lang when specified', () => {
     expect(buildBotFromAddFlags({ ...REQUIRED, lang: 'en' }).lang).toBe('en');
     expect(buildBotFromAddFlags({ ...REQUIRED, lang: 'zh' }).lang).toBe('zh');

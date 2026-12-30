@@ -1619,8 +1619,8 @@ export function focusBudgets(first = TOPIC_REPLY_WAIT_MS, retry = TOPIC_REPLY_RE
   };
 }
 
-/** A focus for one topic send (see focusBudgets). */
-function topicReplyFocus(page: Page, agent: PlaywrightAgent): () => Promise<void> {
+/** A focus for one topic send, or for status polling to recover the same composer. */
+export function topicReplyFocus(page: Page, agent: PlaywrightAgent): () => Promise<void> {
   const budget = focusBudgets();
   return () => focusOrAsk(page, agent, 'topic', TOPIC_REPLY_BOX_PROMPT, budget());
 }

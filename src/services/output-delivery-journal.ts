@@ -5,7 +5,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.
 import { mergeOutputReplay, validateOutputSnapshot, isOutputJournalAppId, type OutputSnapshot } from './universal-output-handoff.js';
 import type { FrozenSessionReplyContext } from '../types.js';
 
-export type PersonalDeliveryPhase = 'draft' | 'final' | 'reminder';
+export type PersonalDeliveryPhase = 'draft' | 'final';
 
 export type OutputSink =
   | { kind: 'im'; context: FrozenSessionReplyContext; chatId: string; chatType: 'group' | 'p2p'; privateReply?: boolean; answerRequired?: true; recoverEmptyReply?: true; bridgeFinalExcludedTexts?: readonly string[] }
@@ -458,16 +458,11 @@ export class OutputDeliveryJournal {
   /** Shared by worker outputs and the independent guest approval outbox.
    * A process that lost a POST cannot recover by acquiring a new output lease.
    * No provider call is allowed after this insert, except by its winner. */
-  beginPersonalDelivery(requestId: string, chatId: string, phase: PersonalDeliveryPhase, target: string,
-    substantiveIds?: readonly [string, string]): boolean {
-    // The reminder can never overtake a draft/final claim from another process.
-    // The reverse is intentionally allowed, even while the reminder is in flight.
-    if (phase === 'reminder' && !substantiveIds) return false;
+  beginPersonalDelivery(requestId: string, chatId: string, phase: PersonalDeliveryPhase, target: string): boolean {
     return Number(this.db.prepare(`INSERT OR IGNORE INTO personal_deliveries
       (request_id,chat_id,phase,target,state,updated_at)
-      SELECT ?,?,?,?,'attempting',? WHERE NOT EXISTS
-      (SELECT 1 FROM personal_deliveries WHERE request_id IN (?,?))`)
-      .run(requestId, chatId, phase, target, Date.now(), substantiveIds?.[0] ?? null, substantiveIds?.[1] ?? null).changes) === 1;
+      VALUES(?,?,?,?,'attempting',?)`)
+      .run(requestId, chatId, phase, target, Date.now()).changes) === 1;
   }
 
   personalDelivery(requestId: string) {

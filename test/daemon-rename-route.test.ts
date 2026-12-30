@@ -6488,6 +6488,18 @@ describe('runtime passthrough cascade (PR-3)', () => {
     }
   });
 
+  // handleThreadReply hands off to a detached cascade. Even after the busy timeout,
+  // the notice and the body re-entry can both still be pending (#6941).
+  async function waitForBusyCascadeBody(ds: DaemonSession, turnId: string) {
+    return vi.waitFor(() => {
+      const bodies = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+        .filter((m: any) => m.type === 'message' && m.turnId === turnId);
+      expect(bodies, `cascade body for ${turnId}`).toHaveLength(1);
+      expect(ds.cascadeInFlight, `cascade still running for ${turnId}`).toBe(false);
+      return bodies[0];
+    }, { interval: 10, timeout: 3_000 });
+  }
+
   it('级联 busy-timeout 的原始正文项保留外部 bot 首过 @steer 事实', async () => {
     __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
     const { ds } = seedLiveThreadSession('om_root_casc_original_steer');
@@ -6496,11 +6508,7 @@ describe('runtime passthrough cascade (PR-3)', () => {
     event.sender = { sender_id: { open_id: OWNER }, sender_type: 'app' };
 
     await handleThreadReply(event, makeCtx('om_root_casc_original_steer', 'om_casc_original_steer'));
-    await tick(140);
-
-    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
-      .find((m: any) => m.type === 'message' && m.turnId === 'om_casc_original_steer');
-    expect(sent).toBeDefined();
+    const sent = await waitForBusyCascadeBody(ds, 'om_casc_original_steer');
     expect(sent.content).toContain('Use the new API');
     expect(sent.content).not.toContain('@steer');
     expect(sent).not.toHaveProperty('queueAfterActiveTurn');
@@ -6520,11 +6528,7 @@ describe('runtime passthrough cascade (PR-3)', () => {
           [{ tag: 'text', text: '@Claude Code @steer keep this literal' }],
         ] } }), create_time: String(Date.now()) },
     }, makeCtx('om_root_casc_body_names', id));
-    await tick(140);
-
-    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
-      .find((m: any) => m.type === 'message' && m.turnId === id);
-    expect(sent).toBeDefined();
+    const sent = await waitForBusyCascadeBody(ds, id);
     expect(sent.content).toContain('@Claude Code @steer keep this literal');
     expect(sent).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
   });

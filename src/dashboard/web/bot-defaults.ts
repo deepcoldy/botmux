@@ -396,6 +396,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.streamingCardFoldedLayout',
       'botDefaults.claudeEffortApplyNow', 'botDefaults.claudeAdvisorButton',
       'botDefaults.streamingCardAutoTitle',
+      'botDefaults.streamingCardSharedTopicAiTitle',
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
@@ -917,6 +918,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   claudeEffortApplyNow?: boolean;
   claudeAdvisorButton?: boolean;
   streamingCardAutoTitle?: boolean;
+  streamingCardSharedTopicAiTitle?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
   receivedReactionEmoji?: string | null;
@@ -1117,14 +1119,19 @@ export type LoadBotsResult = {
   error: string | null;
 };
 
-function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'readonly' | 'oncall' | 'scratch' {
+export function configuredSandboxMode(bot: Pick<BotDefaultsRow, 'sandbox' | 'sandboxMode'>) {
   return bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
 }
 
-export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
-  const hasLocalSandbox = bot.cliId !== 'riff' && bot.localSandboxApplies !== false;
-  const sandbox = !hasLocalSandbox ? 'off' : bot.effectiveSandboxMode ?? bot.sandboxEnvForce
+export function effectiveSandboxMode(bot: Pick<BotDefaultsRow,
+  'cliId' | 'localSandboxApplies' | 'effectiveSandboxMode' | 'sandboxEnvForce' | 'readIsolation' | 'sandbox' | 'sandboxMode'
+>) {
+  if (bot.cliId === 'riff' || bot.localSandboxApplies === false) return 'off';
+  return bot.effectiveSandboxMode ?? bot.sandboxEnvForce
     ?? (bot.readIsolation ? 'oncall' : configuredSandboxMode(bot));
+}
+
+export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
   const follow = bot.apiOnly ? undefined : bot.ownerGroupFollow;
   return {
     cli: displayCliId(bot, sessionCli),
@@ -1132,7 +1139,7 @@ export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
     autoModel: bot.traexAutoModel?.enabled === true && !bot.traexAutoModelBlockedReason,
     workingDirMode: bot.defaultOncall?.enabled ? 'oncall' as const
       : bot.defaultWorkingDir?.trim() ? 'default' as const : 'manual' as const,
-    sandbox,
+    sandbox: effectiveSandboxMode(bot),
     followEnabled: follow?.enabled === true,
     followRuleCount: (follow?.includeRules?.length ?? 0) + (follow?.excludeRules?.length ?? 0),
   };
@@ -1226,7 +1233,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.reactionEventTrigger || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.streamingCardSharedTopicAiTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.reactionEventTrigger || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')

@@ -300,6 +300,25 @@ describe('deliverSubstituteControlCard', () => {
     expect(ds.pendingCardJson).toBe('{"card":"for-normal-A"}');
   });
 
+  it('does not fan out a second static control card for a personal AI Twin turn', async () => {
+    botState.resolvedAllowedUsers = ['ou_owner1', 'ou_owner2'];
+    const ds = makeDs({
+      currentTurnId: 'om_personal',
+      session: makeSession({
+        replyTargets: {
+          om_personal: {
+            updatedAt: new Date().toISOString(),
+            substituteOwnerPolicy: { personal: true, personalOwner: { openId: 'ou_owner1' } },
+          },
+        },
+      }),
+    });
+
+    await expect(deliverSubstituteControlCard(ds)).resolves.toEqual({ sent: 0, total: 0 });
+    expect(sendUserMessageCalls).toHaveLength(0);
+    expect(ds.session.substituteControlCardSent).toBeUndefined();
+  });
+
   it('deduplicates owners', async () => {
     botState.resolvedAllowedUsers = ['ou_owner1', 'ou_owner1', 'ou_owner2'];
     const ds = makeDs();
