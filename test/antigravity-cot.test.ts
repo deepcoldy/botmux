@@ -2268,5 +2268,406 @@ describe('antigravity-cot', () => {
       await vi.advanceTimersByTimeAsync(800);
       expect(received.some(e => e.kind === 'text' && e.text.startsWith('⏳'))).toBe(true);
     });
+
+    function restartNotice(step = 2) {
+      return {
+        step_index: step, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+          '<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>',
+      };
+    }
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'retires pending launches from the pre-restart generation (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-restart-pending-launch-${mode}`;
+        const childCid = `child-restart-pending-launch-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        const childLog = createConvLog(tmpDir, childCid);
+        const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'old turn A' },
+          launchRecord('old pending role A', 1),
+          restartNotice(2),
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new turn B' },
+          launchRecord('new role B', 3), createdRecord(childCid, 'DONE', 4),
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }), mode);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        appendFileSync(childLog, jsonl([childToolStep('new generation progress', 5)]));
+        await vi.advanceTimersByTimeAsync(400);
+        const progress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('new generation progress')));
+        expect(progress?.turnInput).toBeUndefined();
+        expect(progress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[子代理]') });
+        expect(progress?.entries[0]).not.toMatchObject({ kind: 'text', text: expect.stringContaining('old pending role A') });
+      },
+    );
+
+    it('allows send_message success to reactivate a restart-stopped child', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restart-send-success';
+      const childCid = 'child-restart-send-success';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('restart survivor'), createdRecord(childCid), restartNotice(2),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { id: 'restart-send', name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+        ] },
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'accepted' },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('restart send progress', 5)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('restart send progress'))).toBe(true);
+    });
+
+    it('allows real child activity to reactivate after restart-stop send', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restart-send-activity';
+      const childCid = 'child-restart-send-activity';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('restart activity survivor'), createdRecord(childCid), restartNotice(2),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { id: 'restart-send-activity', name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+        ] },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('restart activity progress', 4)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('restart activity progress'))).toBe(true);
+    });
+
+    it('keeps a restart-stopped child stopped when follow-up send fails', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restart-send-failure';
+      const childCid = 'child-restart-send-failure';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('restart failure survivor'), createdRecord(childCid), restartNotice(2),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { id: 'restart-send-failure', name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+        ] },
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'FAILED', content: 'send failed' },
+      ]));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'))).toEqual([]);
+    });
+
+    it('does not reactivate a kill-stopped child with send_message', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-kill-stop-no-reactivate';
+      const childCid = 'child-kill-stop-no-reactivate';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('kill stopped child'), createdRecord(childCid),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+        ] },
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'killed' },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+        ] },
+        { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'accepted' },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('must stay stopped', 7)]));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'))).toEqual([]);
+    });
+
+    it('treats INVALID tool results as failures instead of confirming kill', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-invalid-kill-result';
+      const childCid = 'child-invalid-kill-result';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('invalid kill survivor'), createdRecord(childCid),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+        ] },
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'INVALID', content: 'invalid kill' },
+      ]));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(received.some(e => e.kind === 'text' && e.text.startsWith('⏳'))).toBe(true);
+      appendFileSync(childLog, jsonl([childToolStep('invalid kill still running', 5)]));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('invalid kill still running'))).toBe(true);
+    });
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'keeps report attribution unknown after ambiguous launch and duplicate Created (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const t0 = Date.parse('2026-12-30T02:00:00Z');
+        vi.setSystemTime(t0);
+        const mainCid = `main-unknown-report-attribution-${mode}`;
+        const childCid = `child-unknown-report-attribution-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        const childLog = createConvLog(tmpDir, childCid);
+        const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+        const initial = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'old turn A', created_at: new Date(t0).toISOString() },
+          { ...launchRecord('old role A'), created_at: new Date(t0).toISOString() },
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(initial));
+        else {
+          startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }), mode);
+          appendFileSync(mainLog, jsonl(initial));
+        }
+        await vi.advanceTimersByTimeAsync(31 * 60_000);
+        const later = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new turn B', created_at: new Date(t0 + 31 * 60_000).toISOString() },
+          { ...launchRecord('new role B', 2), created_at: new Date(t0 + 31 * 60_000).toISOString() },
+          { ...createdRecord(childCid, 'DONE', 3), created_at: new Date(t0 + 31 * 60_000).toISOString() },
+        ];
+        appendFileSync(mainLog, jsonl(later));
+        appendFileSync(childLog, jsonl([childToolStep('unknown child progress', 4)]));
+        if (mode === 'baseline-existing') {
+          startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }), mode);
+        }
+        await vi.advanceTimersByTimeAsync(400);
+        appendFileSync(mainLog, jsonl([
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'latest turn C' },
+          createdRecord(childCid, 'DONE', 5),
+          { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+            `<SYSTEM_MESSAGE>\n[Message] sender=${childCid} content=done\n</SYSTEM_MESSAGE>` },
+        ]));
+        await vi.advanceTimersByTimeAsync(200);
+        const report = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('已回报')));
+        expect(report?.turnInput).toBeUndefined();
+      },
+    );
+
+    it('does not let a FAILED planner consume a later tool result id', () => {
+      const pending: Array<{ id: string; name: string }> = [];
+      const failed = extractAntigravityCotEntriesFromRecord({
+        step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'FAILED',
+        tool_calls: [{ id: 'failed-call', name: 'run_command', args: {} }],
+      }, pending);
+      expect(failed).toEqual([]);
+      expect(pending).toEqual([]);
+
+      const success = extractAntigravityCotEntriesFromRecord({
+        step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
+        tool_calls: [{ id: 'successful-call', name: 'run_command', args: {} }],
+      }, pending);
+      const successId = (success[0] as { id: string }).id;
+      const result = extractAntigravityCotEntriesFromRecord({
+        step_index: 3, source: 'MODEL', type: 'GENERIC', content: 'done',
+      }, pending);
+      expect(result).toEqual([{ kind: 'tool_result', id: successId, result: 'done' }]);
+    });
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'settles old and new Created receipts by exact call id across restart (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-restart-exact-ids-${mode}`;
+        const oldChildCid = `child-restart-old-${mode}`;
+        const newChildCid = `child-restart-new-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        const oldChildLog = createConvLog(tmpDir, oldChildCid);
+        const newChildLog = createConvLog(tmpDir, newChildCid);
+        const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'old turn A' },
+          launchRecord('old role A', 1), restartNotice(2),
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new turn B' },
+          launchRecord('new role B', 3),
+          { ...createdRecord(oldChildCid, 'DONE', 4), tool_call_id: 'launch-1' },
+          { ...createdRecord(newChildCid, 'DONE', 5), tool_call_id: 'launch-3' },
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }), mode);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        appendFileSync(oldChildLog, jsonl([childToolStep('old exact progress', 6)]));
+        appendFileSync(newChildLog, jsonl([childToolStep('new exact progress', 7)]));
+        await vi.advanceTimersByTimeAsync(400);
+        const oldProgress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('old exact progress')));
+        const newProgress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('new exact progress')));
+        expect(oldProgress?.turnInput?.text).toBe('old turn A');
+        expect(oldProgress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[old role A]') });
+        expect(newProgress?.turnInput?.text).toBe('new turn B');
+        expect(newProgress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[new role B]') });
+      },
+    );
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'does not activate a new send on an old kill receipt after restart (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-restart-old-kill-new-send-${mode}`;
+        const childCid = `child-restart-old-kill-new-send-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        createConvLog(tmpDir, childCid);
+        const received: AntigravityCotEntry[] = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+          launchRecord('generation child'), createdRecord(childCid),
+          { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+            { id: 'old-kill', name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+          ] },
+          restartNotice(4),
+          { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+            { id: 'new-send', name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+          ] },
+          { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'old kill done' },
+          { step_index: 7, source: 'MODEL', type: 'GENERIC', status: 'FAILED', content: 'new send failed' },
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, entries => received.push(...entries), mode, 500);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        await vi.advanceTimersByTimeAsync(800);
+        expect(received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'))).toEqual([]);
+      },
+    );
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'does not revive a kill-stopped child with an older send success (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-kill-before-send-result-${mode}`;
+        const childCid = `child-kill-before-send-result-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        createConvLog(tmpDir, childCid);
+        const received: AntigravityCotEntry[] = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+          launchRecord('terminal child'), createdRecord(childCid),
+          { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+            { id: 'pending-send', name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+          ] },
+          { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+            { id: 'kill-first', name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+          ] },
+          { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_call_id: 'kill-first', content: 'killed' },
+          { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', tool_call_id: 'pending-send', content: 'accepted' },
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, entries => received.push(...entries), mode, 500);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        await vi.advanceTimersByTimeAsync(800);
+        expect(received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'))).toEqual([]);
+      },
+    );
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'does not revive a kill-stopped child with duplicate Created (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-kill-duplicate-created-${mode}`;
+        const childCid = `child-kill-duplicate-created-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        createConvLog(tmpDir, childCid);
+        const received: AntigravityCotEntry[] = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+          launchRecord('terminal duplicate child'), createdRecord(childCid),
+          { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+            { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+          ] },
+          { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'killed' },
+          createdRecord(childCid, 'DONE', 5),
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, entries => received.push(...entries), mode, 500);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        await vi.advanceTimersByTimeAsync(800);
+        expect(received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'))).toEqual([]);
+      },
+    );
+
+    it.each([29, 31])('scans restart activation before idle expiry after %s minutes', async minutes => {
+      vi.useFakeTimers();
+      const mainCid = `main-restart-activity-${minutes}`;
+      const childCid = `child-restart-activity-${minutes}`;
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('restart timed survivor'), createdRecord(childCid), restartNotice(2),
+      ]));
+      await vi.advanceTimersByTimeAsync(minutes * 60_000);
+      appendFileSync(mainLog, jsonl([
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { id: `send-${minutes}`, name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+        ] },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep(`restart activity ${minutes}`, 4)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes(`restart activity ${minutes}`))).toBe(true);
+    });
+
+    it('allows an explicit send success to revive restart-stop after 31 minutes', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restart-success-after-31';
+      const childCid = 'child-restart-success-after-31';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('restart success survivor'), createdRecord(childCid), restartNotice(2),
+      ]));
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      appendFileSync(mainLog, jsonl([
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { id: 'send-after-31', name: 'send_message', args: { Recipient: childCid, Message: 'continue' } },
+        ] },
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'accepted' },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('restart success after 31', 5)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('restart success after 31'))).toBe(true);
+    });
+
+    it('uses turn-input timestamps for replayed planners without created_at', async () => {
+      vi.useFakeTimers();
+      const t0 = Date.parse('2026-12-30T02:00:00Z');
+      const mainCid = 'main-replay-missing-planner-time';
+      const childCid = 'child-replay-missing-planner-time';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, childCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      writeFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'old turn A', created_at: new Date(t0).toISOString() },
+        launchRecord('old role A'),
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new turn B', created_at: new Date(t0 + 31 * 60_000).toISOString() },
+        launchRecord('new role B', 2), createdRecord(childCid, 'DONE', 3),
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'latest turn C', created_at: new Date(t0 + 32 * 60_000).toISOString() },
+        createdRecord(childCid, 'DONE', 5),
+      ]));
+      vi.setSystemTime(t0 + 32 * 60_000);
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }), 'baseline-existing');
+      appendFileSync(mainLog, jsonl([
+        { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+          `<SYSTEM_MESSAGE>\n[Message] sender=${childCid} content=done\n</SYSTEM_MESSAGE>` },
+      ]));
+      await vi.advanceTimersByTimeAsync(200);
+      const report = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('已回报')));
+      expect(report?.turnInput).toBeUndefined();
+    });
   });
 });

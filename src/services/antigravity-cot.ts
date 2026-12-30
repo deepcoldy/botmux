@@ -113,7 +113,10 @@ interface PendingLifecycleCall {
   action?: string;
   turnInput?: AntigravityCotTurnInput;
   createdAtMs: number;
+  stepIndex?: number;
   expired?: boolean;
+  retired?: boolean;
+  invalidated?: boolean;
   launch?: PendingChildLaunch;
   affectedChildIds?: string[];
   activationChildId?: string;
@@ -142,6 +145,8 @@ interface TrackedChildSession {
   activationCallIds?: Set<string>;
   /** Kill is pending confirmation: suppress output but keep scanning activity. */
   stopRequested?: boolean;
+  /** Restart-stop is reactivatable by a follow-up; kill/idle stops are final. */
+  stopCause?: 'restart' | 'kill' | 'idle';
   addedAtMs: number;
   lastActivityMs: number;
   nextEmitAtMs: number;
@@ -235,7 +240,7 @@ function toolCallArgs(tc: unknown): unknown {
 }
 
 function isFailureStatus(status: unknown): boolean {
-  return typeof status === 'string' && /^(error|failed|failure|cancelled|canceled)$/i.test(status.trim());
+  return typeof status === 'string' && /^(error|failed|failure|invalid|cancelled|canceled)$/i.test(status.trim());
 }
 
 function childTurnKey(turnInput?: AntigravityCotTurnInput): string {
@@ -274,6 +279,12 @@ function hasPendingActivation(child: TrackedChildSession): boolean {
   return (child.activationCallIds?.size ?? 0) > 0;
 }
 
+function invalidateChildActivations(tracking: ChildTrackingState, conversationId: string): void {
+  for (const call of tracking.lifecycleCalls) {
+    if (call.activationChildId === conversationId) call.invalidated = true;
+  }
+}
+
 function clearLifecycleActivation(tracking: ChildTrackingState, call: PendingLifecycleCall): void {
   if (!call.activationChildId) return;
   const child = tracking.children.get(call.activationChildId);
@@ -298,6 +309,19 @@ function queueLifecycleCall(tracking: ChildTrackingState, call: PendingLifecycle
   }
 }
 
+function retireChildLifecycleCalls(tracking: ChildTrackingState, restartStep: number): void {
+  const tools = new Set(['invoke_subagent', 'manage_subagents', 'send_message', 'swarm']);
+  for (const call of tracking.lifecycleCalls) {
+    const sameGeneration = call.stepIndex === undefined || call.stepIndex <= restartStep;
+    if (!tools.has(call.name) || !sameGeneration) continue;
+    // Keep bounded generation evidence: an exact old call id must settle the
+    // old call, while an id-less cross-generation result must stay ambiguous.
+    call.retired = true;
+    clearLifecycleActivation(tracking, call);
+    setLifecycleStopRequested(tracking, call, false);
+  }
+}
+
 function resultCallId(record: any): string | undefined {
   for (const key of ['tool_call_id', 'toolCallId', 'call_id'] as const) {
     const value = record?.[key];
@@ -316,12 +340,18 @@ function takeLaunchCall(
     .map((call, index) => ({ call, index }))
     .filter(({ call }) => call.launch?.kind === kind);
   const exact = id ? candidates.find(({ call }) => call.callId === id) : undefined;
-  if (!exact && candidates.some(({ call }) => call.expired) && candidates.some(({ call }) => !call.expired)) {
-    // An old late receipt and a new successful receipt are indistinguishable
+  // A supplied id that has no exact match is itself evidence against falling
+  // back to an active/new launch or an unrelated FIFO entry.
+  if (id && !exact) return undefined;
+  if (!exact && (
+    (candidates.some(({ call }) => call.expired) && candidates.some(({ call }) => !call.expired))
+    || (candidates.some(({ call }) => call.retired) && candidates.some(({ call }) => !call.retired))
+  )) {
+    // Expired/retired and current-generation candidates are indistinguishable
     // without a call id. Do not guess either turn or consume either launch.
     return undefined;
   }
-  const active = candidates.find(({ call }) => !call.expired);
+  const active = candidates.find(({ call }) => !call.expired && !call.retired);
   const selected = exact ?? active ?? candidates[0];
   if (!selected) return undefined;
   return tracking.lifecycleCalls.splice(selected.index, 1)[0];
@@ -331,7 +361,7 @@ function takeResultCall(tracking: ChildTrackingState, record: any): PendingLifec
   const id = resultCallId(record);
   if (id) {
     const index = tracking.lifecycleCalls.findIndex(call => call.callId === id);
-    if (index >= 0) return tracking.lifecycleCalls.splice(index, 1)[0];
+    return index >= 0 ? tracking.lifecycleCalls.splice(index, 1)[0] : undefined;
   }
   const toolName = typeof record?.tool_name === 'string'
     ? record.tool_name
@@ -340,7 +370,7 @@ function takeResultCall(tracking: ChildTrackingState, record: any): PendingLifec
     const action = typeof record?.action === 'string' ? record.action : undefined;
     const index = tracking.lifecycleCalls.findIndex(call => call.name === toolName
       && (!action || call.action === action));
-    if (index >= 0) return tracking.lifecycleCalls.splice(index, 1)[0];
+    return index >= 0 ? tracking.lifecycleCalls.splice(index, 1)[0] : undefined;
   }
   return tracking.lifecycleCalls.shift();
 }
@@ -350,7 +380,7 @@ function takeResultCall(tracking: ChildTrackingState, record: any): PendingLifec
 function pruneInactiveTurnState(tracking: ChildTrackingState): void {
   const activeKeys = new Set<string>();
   for (const call of tracking.lifecycleCalls) {
-    if (call.launch && !call.expired) activeKeys.add(childTurnKey(call.launch.turnInput));
+    if (call.launch && !call.expired && !call.retired) activeKeys.add(childTurnKey(call.launch.turnInput));
   }
   for (const child of tracking.children.values()) {
     if (child.status === 'running' || child.status === 'waiting' || hasPendingActivation(child)) {
@@ -491,6 +521,9 @@ export function extractAntigravityCotEntriesFromRecord(
   }
 
   if (d.type === 'PLANNER_RESPONSE') {
+    // Failed planners were not dispatched. Do not enqueue their tool calls for
+    // a later GENERIC result to consume, and do not display phantom calls.
+    if (isFailureStatus(d.status)) return entries;
     if (typeof d.thinking === 'string' && d.thinking.trim().length > 0) {
       entries.push({ kind: 'thinking', text: d.thinking });
     }
@@ -648,6 +681,8 @@ function registerTrackedChild(
     label: string;
     typeName?: string;
     turnInput?: AntigravityCotTurnInput | null;
+    /** Only a matched lifecycle launch may revive a terminal child. */
+    trustedLaunch?: boolean;
   },
   opts: { baselineToEof?: boolean } = {},
 ): void {
@@ -656,12 +691,20 @@ function registerTrackedChild(
   const tracking = state.childTracking;
   const now = Date.now();
   const existing = tracking.children.get(cid);
+  if (existing?.status === 'stopped' && existing.stopCause !== 'restart' && !child.trustedLaunch) {
+    // Duplicate/unknown Created is not a new launch and must not revive a
+    // terminal kill/idle stop. Only a matched new lifecycle launch can do so.
+    return;
+  }
   if (existing) {
     existing.label = child.label ? truncateForCot(collapseSubject(child.label), 36) : existing.label;
     if (child.kind === 'swarm' && child.label) existing.canonicalName = collapseSubject(child.label);
     if (child.typeName) existing.typeName = child.typeName;
     if (child.turnInput) existing.turnInput = { ...child.turnInput };
     else if (child.turnInput === undefined && !existing.turnInput && state.turnInput) existing.turnInput = { ...state.turnInput };
+    delete existing.stopCause;
+    delete existing.activationCallIds;
+    existing.stopRequested = false;
     existing.status = 'running';
     existing.lastActivityMs = now;
     existing.nextEmitAtMs = now + state.childInitialDelayMs;
@@ -771,6 +814,9 @@ function observeMainRecordForChildren(
   if (d.type === 'PLANNER_RESPONSE' && Array.isArray(d.tool_calls)) {
     pruneLifecycleCalls(tracking, now);
     const plannerFailed = isFailureStatus(d.status);
+    const lifecycleCreatedAtMs = !emitMilestones && !Number.isFinite(Date.parse(d.created_at)) && state.turnInput
+      ? state.turnInput.timestampMs
+      : recordTimestampMs(d);
     for (const [callIndex, tc] of d.tool_calls.entries()) {
       if (!tc || typeof tc !== 'object') continue;
       const name = toolCallName(tc);
@@ -787,7 +833,8 @@ function observeMainRecordForChildren(
         name,
         ...(action ? { action } : {}),
         ...(state.turnInput ? { turnInput: { ...state.turnInput } } : {}),
-        createdAtMs: now,
+        createdAtMs: lifecycleCreatedAtMs,
+        ...(typeof d.step_index === 'number' && Number.isFinite(d.step_index) ? { stepIndex: d.step_index } : {}),
       };
       if (!plannerFailed) {
         if (name === 'invoke_subagent') {
@@ -809,7 +856,7 @@ function observeMainRecordForChildren(
         } else if (name === 'send_message') {
           const recipient = nonEmptyString(args?.Recipient).toLowerCase();
           const child = recipient ? tracking.children.get(recipient) : undefined;
-          if (child && child.status !== 'stopped') {
+          if (child && (child.status !== 'stopped' || child.stopCause === 'restart')) {
             call.activationChildId = child.conversationId;
             child.activationCallIds ??= new Set();
             child.activationCallIds.add(call.callId);
@@ -860,6 +907,7 @@ function observeMainRecordForChildren(
           label: launch?.label ?? '子代理',
           typeName: launch?.typeName,
           turnInput: launch?.turnInput ?? null,
+          trustedLaunch: launchCall !== undefined,
         }, { baselineToEof: !emitMilestones });
       } else {
         for (const worker of addedWorkers) {
@@ -889,7 +937,8 @@ function observeMainRecordForChildren(
     if (call?.activationChildId) {
       const child = tracking.children.get(call.activationChildId);
       clearLifecycleActivation(tracking, call);
-      if (child) {
+      if (child && !call.invalidated && !call.retired) {
+        delete child.stopCause;
         child.status = 'running';
         child.lastActivityMs = now;
         child.nextEmitAtMs = now + state.childInitialDelayMs;
@@ -900,8 +949,10 @@ function observeMainRecordForChildren(
       for (const cid of call.affectedChildIds ?? []) {
         const child = tracking.children.get(cid);
         if (!child) continue;
+        invalidateChildActivations(tracking, cid);
         delete child.activationCallIds;
         child.stopRequested = false;
+        child.stopCause = 'kill';
         child.status = 'stopped';
       }
     }
@@ -912,7 +963,11 @@ function observeMainRecordForChildren(
         for (const child of tracking.children.values()) {
           // A result names exactly one worker. Prefix/descendant matching is
           // limited to an explicit planner kill request, never this receipt.
-          if (child.kind === 'swarm' && childMatchesSwarmName(child, killedName)) child.status = 'stopped';
+          if (child.kind === 'swarm' && childMatchesSwarmName(child, killedName)) {
+            invalidateChildActivations(tracking, child.conversationId);
+            child.stopCause = 'kill';
+            child.status = 'stopped';
+          }
         }
       } else if (Array.isArray(jsonBody.members)) {
         // Sync live worker state from `swarm(action: "status")`
@@ -924,9 +979,13 @@ function observeMainRecordForChildren(
           if (!mName || !mState) continue;
           for (const child of tracking.children.values()) {
             if (child.kind !== 'swarm' || !childMatchesSwarmName(child, mName)) continue;
-            if (mState === 'killed' || mState === 'stopped') child.status = 'stopped';
-            else if (mState === 'waiting') child.status = 'waiting';
+            if (mState === 'killed' || mState === 'stopped') {
+              invalidateChildActivations(tracking, child.conversationId);
+              child.stopCause = 'kill';
+              child.status = 'stopped';
+            } else if (mState === 'waiting') child.status = 'waiting';
             else if (mState === 'working') {
+              delete child.stopCause;
               child.status = 'running';
               child.lastActivityMs = now;
             }
@@ -943,8 +1002,19 @@ function observeMainRecordForChildren(
     const parsed = parseAntigravitySystemMessage(d.content);
     if (parsed.serverRestart) {
       const affectedChildren = Array.from(tracking.children.values())
-        .filter(c => c.status === 'running' || c.status === 'waiting');
-      for (const child of affectedChildren) child.status = 'stopped';
+        .filter(c => c.status === 'running' || c.status === 'waiting' || hasPendingActivation(c));
+      const restartStep = typeof d.step_index === 'number' && Number.isFinite(d.step_index)
+        ? d.step_index
+        : Number.POSITIVE_INFINITY;
+      // Pending launches and provisional operations from the stopped generation
+      // must not capture receipts from the restarted generation.
+      retireChildLifecycleCalls(tracking, restartStep);
+      for (const child of affectedChildren) {
+        delete child.activationCallIds;
+        child.stopRequested = false;
+        child.stopCause = 'restart';
+        child.status = 'stopped';
+      }
       if (!emitMilestones) return [];
       const observations: ChildMilestoneObservation[] = [];
       const text = '⚠️ 后台子代理已因服务重启中止';
@@ -962,7 +1032,9 @@ function observeMainRecordForChildren(
     if (parsed.sender) {
       const child = tracking.children.get(parsed.sender.toLowerCase());
       if (child && child.kind === 'subagent') {
-        milestoneTurnInput = child.turnInput ?? milestoneTurnInput;
+        // Unknown launch attribution is explicit: reports from that child must
+        // not fall back to whichever USER_INPUT happens to be current.
+        milestoneTurnInput = child.turnInput ? { ...child.turnInput } : undefined;
         child.status = 'reported';
         child.lastActivityMs = now;
         if (emitMilestones) {
@@ -1104,14 +1176,20 @@ function pollTrackedChildren(state: ReaderState): void {
   const runningChildren: TrackedChildSession[] = [];
 
   for (const child of tracking.children.values()) {
-    if (child.status === 'stopped') continue;
+    if (child.status === 'stopped' && !(child.stopCause === 'restart' && hasPendingActivation(child))) continue;
     if (child.status === 'reported' && !hasPendingActivation(child)) continue;
-    // Expire long-idle children so stale subagents cannot poll forever.
-    if (now - child.lastActivityMs > CHILD_IDLE_EXPIRE_MS) {
+    const scanRestartActivation = child.status === 'stopped'
+      && child.stopCause === 'restart' && hasPendingActivation(child);
+    let sawActivity = scanRestartActivation ? scanChildTranscript(state, child, now) : false;
+    // Expire long-idle children so stale subagents cannot poll forever. A
+    // restart-stopped child with pending activation gets one activity scan
+    // first; otherwise a late follow-up would be hidden before it can revive.
+    if (!sawActivity && now - child.lastActivityMs > CHILD_IDLE_EXPIRE_MS) {
+      child.stopCause = 'idle';
       child.status = 'stopped';
       continue;
     }
-    const sawActivity = scanChildTranscript(state, child, now);
+    if (!scanRestartActivation) sawActivity = scanChildTranscript(state, child, now);
     if (sawActivity && child.stopRequested) {
       // Real post-request activity disproves a provisional stop even when the
       // tool result was lost. The child becomes visible again immediately.
@@ -1119,6 +1197,7 @@ function pollTrackedChildren(state: ReaderState): void {
     }
     if (sawActivity && hasPendingActivation(child)) {
       delete child.activationCallIds;
+      delete child.stopCause;
       child.status = 'running';
       child.nextEmitAtMs = now;
     }
