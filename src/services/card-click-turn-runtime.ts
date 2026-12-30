@@ -23,6 +23,26 @@ export interface CardClickBoundSession {
   live: unknown;
 }
 
+export type CardClickTurnQuotaResult =
+  | { outcome: 'allowed' }
+  | { outcome: 'denied' }
+  | { outcome: 'handled' };
+
+/** Adapt the shared boolean quota gate without losing a completed hook handoff.
+ * Once handled is observed, even a later adapter failure must not make the card
+ * retryable: the external recipient may already own the message. */
+export async function resolveCardClickTurnQuota(
+  admit: (onHandled: () => void) => Promise<boolean>,
+): Promise<CardClickTurnQuotaResult> {
+  let handled = false;
+  try {
+    const allowed = await admit(() => { handled = true; });
+    return { outcome: allowed ? 'allowed' : handled ? 'handled' : 'denied' };
+  } catch {
+    return { outcome: handled ? 'handled' : 'denied' };
+  }
+}
+
 export interface CardClickTurnRuntimeDeps {
   now(): number;
   secret(): string;
@@ -64,6 +84,9 @@ export interface CardClickTurnRuntimeDeps {
    * (`beginCharge` returns `done`). The persisted grant counter is not refunded,
    * matching the ordinary message path. The mark is process-local like the
    * rest of quota dedupe.
+   * A denial releases the nonce for a retry. An explicit handled denial instead
+   * keeps the nonce consumed: the external recipient owns the turn now, so a
+   * second click must not forward it again.
    */
   enforceTalkQuota?(input: {
     larkAppId: string;
@@ -74,7 +97,7 @@ export interface CardClickTurnRuntimeDeps {
     chatType: 'p2p';
     messageId: string;
     prompt: string;
-  }): Promise<boolean>;
+  }): Promise<CardClickTurnQuotaResult>;
   startTurn(
     session: CardClickBoundSession,
     args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
@@ -103,6 +126,7 @@ export type CardClickTurnFailure =
   | 'app_mismatch'
   | 'chat_mismatch'
   | 'quota_denied'
+  | 'handled'
   | 'delivery_unknown'
   | 'principal_lane'
   | 'cross_principal'
@@ -233,10 +257,10 @@ export async function acceptCardClickTurn(
   // charge leaves the `done` dedupe mark in place across a later *definitive*
   // delivery failure, making the same token's retry idempotent (no extra unit).
   if (p2pNextStep) {
-    let quotaAllowed = false;
+    let quota: CardClickTurnQuotaResult = { outcome: 'denied' };
     if (deps.enforceTalkQuota) {
       try {
-        quotaAllowed = await deps.enforceTalkQuota({
+        quota = await deps.enforceTalkQuota({
           larkAppId: input.larkAppId,
           chatId,
           anchor: session?.anchorId ?? chatId,
@@ -247,10 +271,13 @@ export async function acceptCardClickTurn(
           prompt,
         });
       } catch {
-        quotaAllowed = false;
+        quota = { outcome: 'denied' };
       }
     }
-    if (!quotaAllowed) {
+    // A completed external handoff owns the message now. Keep the nonce spent
+    // so a second click is a replay, and do not misreport it as a quota denial.
+    if (quota.outcome === 'handled') return { ok: false, reason: 'handled' };
+    if (quota.outcome === 'denied') {
       try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
       return { ok: false, reason: 'quota_denied' };
     }

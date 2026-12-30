@@ -4,15 +4,19 @@
 
 ## 快速配置
 
-在 Dashboard「全局设置 → AI 分身」选择目标 Bot、发送通道和收件来源，再配置触发规则。默认由插件收发，需要一个已认证、就绪且同时支持 `send` 和 `inbound` 的 `imUserBridge`。未就绪时可以保存关闭态配置。
+在 Dashboard「全局设置 → AI 分身」选择目标 Bot、发送通道和收件来源，再配置触发规则。此入口只负责**以本人身份代答**。默认由插件收发，需要一个已认证、就绪且同时支持 `send` 和 `inbound` 的 `imUserBridge`。未就绪时可以保存关闭态配置。
+
+团队公共 Bot，或平台未绑定、未开通 `im:message.send_as_user` 时，可改用目标 Bot 的「Bot 配置 → 群内代答（以 Bot 身份）」。将 Bot 拉入群后，它以自己的身份回复，不需要 `send_as_user`。平台探测提示区提供直达该 Bot「群内代答」区块的按钮；尚未选择目标 Bot 时链接落到 Bot 配置页。此跳转不会自动修改配置，也不会把运行中的本人身份代答降级为 Bot 身份。
+
+「自动跟随主人进新群」位于「高级选项」。它只是可选的实时接收覆盖增强；无 Bot 群可在完成群聊增量授权后自动补充轮询，不再要求为每个新群手动拉 Bot。
 
 ### 插件统一收件，平台以本人身份回复
 
-1. 群聊插件收件需给目标 Bot 启用一个已登录且支持 `inbound` 的插件，并将允许的群聊 ID 同时填入插件和分身白名单；平台模式的原生私聊不依赖此插件。
-2. 将发送通道 `transport` 设为 `platform`，绑定本人身份并确认平台的 `send_as_user` 授权。将收件来源 `inboundTransport` 设为 `plugin`，按需开启群聊和真人私聊。群内有无 Bot 都由插件接收分身消息；平台模式的真人私聊由私有 Bot 原生读取，未命中分身条件的直接 @Bot 和 Bot 私聊仍走原路。
-3. 选择 `auto` 或 `plugin` 时，插件收件需要恰好一个已就绪的插件。平台模式仍自动轮询原生私聊，带前缀的内部私聊只由原生通道处理。只有同步了当前策略的插件可以补充接收免前缀提问。显式 `platform` 暂停插件收件，原生私聊仍由 `enableDm` 控制。
+1. 群聊插件收件需给目标 Bot 启用一个已登录且支持 `inbound` 的插件，并将允许的群聊 ID 同时填入插件和分身白名单；平台模式的原生群聊/私聊不依赖此插件。
+2. 将发送通道 `transport` 设为 `platform`，绑定本人身份并确认平台的 `send_as_user` 授权。未显式固定收件来源时，平台模式自动启用原生群聊与真人私聊；未命中分身条件的直接 @Bot 和 Bot 私聊仍走原路。
+3. 未显式固定收件来源时，群聊无需手动选择“有 Bot / 无 Bot”模式：Bot 所在群走实时 WebSocket，无 Bot 群由私有 Bot 增量轮询补覆盖，二者按权威 Bot 群名单自动互斥并共享消息去重。显式 `auto` 或 `plugin` 的插件收件仍需恰好一个已就绪插件，其中 `plugin` 只选择插件收件源。平台模式仍独立轮询原生私聊：带前缀的内部私聊只由原生通道处理，只有同步了当前策略的插件可以补充接收免前缀提问。显式 `platform` 会暂停插件/官方读源，但不替代 `enableDm` 的原生私聊开关。
 
-收件来源选「跟随发送通道」会移除 `inboundTransport`，恢复原有行为。平台发送时只接收 Bot 所在群的 WS 消息，插件发送时仍需同一插件收发。更换收件来源不会改变发送通道。平台授权或发送失败时停止投递。
+收件来源选「跟随发送通道」会移除 `inboundTransport`，恢复默认行为。更换收件来源不会改变发送通道。平台授权或发送失败时停止投递。
 
 也可编辑 `~/.botmux/config.json`：
 
@@ -96,6 +100,23 @@
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
 - `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
 - `disableControlCard`：是否关闭既有替身控制卡。
+
+## 有 Bot 群实时接收与无 Bot 群增量轮询
+
+平台发送通道下，启用全局分身与群聊、且未显式固定 `inboundTransport: "plugin"` 时，原生群聊链路自动生效，不需要再选择一种“群聊模式”：
+
+- 目标 Bot 已在群：由实时 WebSocket 接收。`PersonalSubstituteNativeGroupMembership` 以权威 Bot 群名单和 WebSocket 进退群事件维护成员状态。
+- 目标 Bot 不在群：由私有 Bot 使用机主用户态令牌增量读取群消息。Bot 后续入群/退群会切换接收路径，跨入口共用 `PersonalSubstituteMessageDedupLedger`，不会因路径交叠重复回复。
+- 下方「私有 Bot 群聊读取权限」的一键增量授权共请求 4 项零审批权限：`im:chat:read`、`im:message.p2p_msg:get_as_user`、`im:message.group_msg:get_as_user`、`im:message.reactions:write_only`，**不申请** `im:message.send_as_user`；最终回复仍复用中心平台的本人发送授权。缺少读取授权时不启动相应轮询，缺少发送授权时投递 fail-closed。
+- 「自动跟随主人进新群」已收进「高级选项」。它只增加 Bot 实时接收的覆盖范围，不是无 Bot 群轮询的前置条件。
+
+以下真实浏览器截图使用虚构 Bot、身份与权限数据，展示精简主面板、平台不支持 `send_as_user` 时的配置期回落入口，以及单 Bot「群内代答」的亮/暗色布局：
+
+| 场景 | 浅色 | 深色 |
+| --- | --- | --- |
+| AI 分身主面板（自动跟群已收进高级选项） | ![AI 分身主面板（浅色）](./assets/ai-twin-config-ia/ai-twin-main-light.png) | ![AI 分身主面板（深色）](./assets/ai-twin-config-ia/ai-twin-main-dark.png) |
+| 不支持 send_as_user 时的群内代答引导 | ![群内代答回落引导（浅色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-light.png) | ![群内代答回落引导（深色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-dark.png) |
+| 单 Bot 群内代答与旧配置迁移提示 | ![单 Bot 群内代答（浅色）](./assets/ai-twin-config-ia/bot-group-auto-reply-light.png) | ![单 Bot 群内代答（深色）](./assets/ai-twin-config-ia/bot-group-auto-reply-dark.png) |
 
 ## 私有 Bot 原生私聊
 

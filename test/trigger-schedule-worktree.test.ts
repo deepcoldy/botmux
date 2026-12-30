@@ -8,6 +8,7 @@ import { registerBot, synthesizeCoreOnlyBotConfig } from '../src/bot-registry.js
 import { config } from '../src/config.js';
 import { lookupNativeScheduleRegistration, reconcileIdempotencyLeasesOnBoot, triggerSessionTurn } from '../src/core/trigger-session.js';
 import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
+import { setOpeningFollowerHandOver } from '../src/core/opening-route.js';
 import type { DaemonSession } from '../src/core/types.js';
 import * as pool from '../src/core/worker-pool.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
@@ -62,6 +63,7 @@ async function start(auto: boolean | 'git', promptInjection: 'none' | 'default' 
   const fork = vi.spyOn(pool, 'forkWorker').mockImplementation((_ds, _input, _turn, opts) => {
     if (fault === 'fork refused') return false;
     if (fault === 'fork threw') throw new Error('spawn failed');
+    if (fault === 'still preparing') return true;
     opts?.onAdmission?.(fault === 'fork rejected' ? 'rejected' : 'accepted');
     return true;
   });
@@ -234,6 +236,57 @@ it.each([
   expect(await ctx.replay()).toMatchObject({ state: 'failed', idempotent: true });
   expect(ctx.create).toHaveBeenCalledTimes(auto ? 1 : 0);
   expect(fork).toHaveBeenCalledTimes(fault.startsWith('fork') ? 1 : 0);
+});
+
+it.each([
+  ['the worktree opening starts', undefined],
+  ['the worktree cannot be created', 'error'],
+  ['the worktree opening is refused', 'fork refused'],
+] as const)('hands over a turn queued behind the opening once %s (#6906)', async (_name, fault) => {
+  const handOver = vi.fn();
+  setOpeningFollowerHandOver(handOver);
+  try {
+    const ctx = await start(true, 'default', fault);
+    ctx.ds.session.queuedActivationTail = [
+      { id: 'tail-1', order: 1, turnId: 'follower', userPrompt: 'later', cliInput: { content: 'later' } },
+    ];
+    expect(ctx.ds.initialStartPending).toBe(true);
+    expect(handOver).not.toHaveBeenCalled();
+    if (fault === 'error') ctx.failed(new Error('git failed'));
+    else ctx.created();
+    await vi.waitFor(() => expect(ctx.ds.worktreeCreating).toBe(false));
+    expect(ctx.fork).toHaveBeenCalledTimes(fault === 'error' ? 0 : 1);
+    expect(handOver.mock.calls).toEqual([[ctx.ds]]);
+    // The release keeps the route until it has dealt with the queue.
+    expect(ctx.ds.initialStartPending).toBe(true);
+    if (!fault) pool.__testOnly_deliverFinalOutput(ctx.ds, { type: 'final_output', turnId: ctx.tid, content: 'done', lastUuid: ctx.tid }, 'test', 0);
+    await ctx.finish();
+  } finally {
+    setOpeningFollowerHandOver(() => {});
+  }
+});
+
+it.each(['accepted', 'rejected'] as const)('keeps the queued turn behind a worktree opening still being prepared until it is %s (#6906)', async outcome => {
+  const handOver = vi.fn();
+  setOpeningFollowerHandOver(handOver);
+  try {
+    const ctx = await start(true, 'default', 'still preparing');
+    ctx.ds.session.queuedActivationTail = [
+      { id: 'tail-1', order: 1, turnId: 'follower', userPrompt: 'later', cliInput: { content: 'later' } },
+    ];
+    ctx.created();
+    await vi.waitFor(() => expect(ctx.ds.worktreeCreating).toBe(false));
+    expect(ctx.fork).toHaveBeenCalledTimes(1);
+    // Protected egress DNS: the fork returned true and has reported nothing yet.
+    expect(handOver).not.toHaveBeenCalled();
+    expect(ctx.ds.initialStartPending).toBe(true);
+    ctx.fork.mock.calls[0]![3]!.onAdmission!(outcome);
+    expect(handOver.mock.calls).toEqual([[ctx.ds]]);
+    if (outcome === 'accepted') pool.__testOnly_deliverFinalOutput(ctx.ds, { type: 'final_output', turnId: ctx.tid, content: 'done', lastUuid: ctx.tid }, 'test', 0);
+    await ctx.finish();
+  } finally {
+    setOpeningFollowerHandOver(() => {});
+  }
 });
 
 it('retries only settlement when the first failure write was unavailable', async () => {

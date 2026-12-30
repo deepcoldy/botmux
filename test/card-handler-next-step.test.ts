@@ -172,7 +172,7 @@ beforeEach(() => {
   mocks.canOperate.mockReset().mockReturnValue(true);
   mocks.evaluateTalk.mockReset().mockReturnValue({ allowed: true, reason: 'allowedUser' });
   mocks.grantBlocked.mockReset().mockReturnValue(false);
-  mocks.enforceQuota.mockReset().mockResolvedValue(true);
+  mocks.enforceQuota.mockReset().mockResolvedValue({ outcome: 'allowed' });
   mocks.sendWorkerInput.mockReset().mockReturnValue(true);
   mocks.sendMessage.mockClear();
   vi.mocked(getMessageDetail).mockReset();
@@ -329,10 +329,27 @@ describe('p2pOpen DM continuation without operate permission', () => {
   it('surfaces quota denial and starts nothing', async () => {
     mocks.canOperate.mockReturnValue(false);
     mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
-    mocks.enforceQuota.mockResolvedValue(false);
+    mocks.enforceQuota.mockResolvedValue({ outcome: 'denied' });
     const { deps } = setup(async () => {}, ROOT, 'p2p');
     const result = await click(nextStepClick('超额了', CLICKER, 'oc_chat', 'p2p'), deps);
     expect(result.toast).toEqual({ type: 'error', content: t('card.click_turn.quota_denied') });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges handled as info and rejects a second click as replay', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
+    mocks.enforceQuota.mockResolvedValue({ outcome: 'handled' });
+    const { deps } = setup(async () => {}, ROOT, 'p2p');
+    const data = nextStepClick('交给外部', CLICKER, 'oc_chat', 'p2p');
+
+    const handled = await click(data, deps);
+    expect(handled.toast).toEqual({ type: 'info', content: t('card.click_turn.handled') });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+
+    const replay = await click(data, deps);
+    expect(replay.toast).toEqual({ type: 'error', content: t('card.click_turn.replayed') });
+    expect(mocks.enforceQuota).toHaveBeenCalledTimes(1);
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 

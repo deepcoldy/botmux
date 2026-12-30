@@ -573,6 +573,10 @@ it('allows all-internal owner commands outside scheduled hours without widening 
     mode: mode(config), chatId: 'oc_new', sender: { senderType: 'user', openId: 'ou_owner' },
     text: '!再看下', targetMentioned: false,
   };
+  const paused = mode({ ...config, ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false,
+    groupTriggerPrefixes: ['!'] });
+  expect(gate({ ...input, mode: paused, ownerSpokeAt: NOW - 60000 }).reason).toBe('owner_presence_pause');
+  expect(gate({ ...input, mode: paused, text: '! ! 再看下' })).toMatchObject({ ok: true, promptText: '再看下' });
   for (const prefix of ['!', '！', '!!', '！！', '! !']) {
     expect(gate({ ...input, text: prefix + '再看下' })).toMatchObject({ ok: true, promptText: '再看下' });
   }

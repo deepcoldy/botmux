@@ -18966,9 +18966,9 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     disclosure: rec.disclosure === 'none' ? 'none' : 'prefix',
     replyMode: rec.replyMode === 'quote' ? 'quote' : 'thread',
     disableControlCard: rec.disableControlCard === true,
-    replyAsOwner: rec.replyAsOwner === true,
-    readOnlyTools: rec.readOnlyTools === true,
-    ...(rec.ownerSendSignature !== undefined ? { ownerSendSignature: rec.ownerSendSignature } : {}),
+    // Legacy owner fields are read-only here. Never forward a stale browser
+    // snapshot; the store preserves the latest values inside its file lock.
+    // Dedicated migration/whole-config-disable paths own any explicit cleanup.
     ...(chats.length ? { chats } : {}),
     ...(excludedChats.length ? { excludedChats } : {}),
     // 两项可选路由能力随替身配置一起保存；缺省/空值由 store 清回默认。

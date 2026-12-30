@@ -1221,7 +1221,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('ownership probe unavailable'));
   });
 
-  it.each(['missing', 'exists', 'custom', 'busy', 'error', 'shared'] as const)(
+  it.each(['missing', 'exists', 'custom', 'busy', 'error', 'shared', 'default', 'legacy', 'unverified', 'quarantine', 'cwd'] as const)(
     'restores a delivered read-only Codex App session only after verified retirement (%s)', async result => {
       bot.cliId = 'codex-app';
       const s = makeActivePersistentSession('om_read_only');
@@ -1232,35 +1232,38 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
       s.lastCliInput = 'never replay';
       s.lastTurn = { turnId: 'done', outcome: 'delivered', at: Date.now() };
       s.ordinaryTurnRecovery = { logicalTurnId: 'done', currentTurnId: 'done', status: 'completed', continuationsStarted: 0 };
+      if (result === 'default') delete s.ordinaryTurnRecovery;
+      s.workingDir = result === 'cwd' ? join(tempDir, 'removed') : tempDir;
+      if (result === 'legacy') delete s.persistentBackendTarget.socketName;
       sessionStore.updateSession(s);
-      if (result === 'shared') {
+      const quarantine = new Set<string>();
+      if (result === 'shared' || result === 'quarantine') {
         const other = makeActivePersistentSession('om_busy');
         other.persistentBackendTarget = s.persistentBackendTarget;
         other.lastCliInputTurnId = 'running';
         sessionStore.updateSession(other);
+        if (result === 'quarantine') quarantine.add(other.sessionId);
       }
-      const kill = vi.mocked(TmuxBackend.killSession).mockReset().mockImplementation(() => {
+      const backend = await import('../src/core/persistent-backend.js');
+      const kill = vi.spyOn(backend, 'retireReadonlyPane').mockImplementation(() => {
         if (result === 'error') throw new Error('retirement failed');
-        if (result === 'missing') probe.result = 'missing';
+        if (result === 'missing' || result === 'default' || result === 'unverified') probe.result = 'missing';
+        return result !== 'unverified';
       });
       const map = new Map<string, DaemonSession>();
       wp.registry = map;
-      await restoreActiveSessions(map);
-      if (result === 'custom' || result === 'busy' || result === 'shared') expect(kill).not.toHaveBeenCalled();
-      else expect(kill).toHaveBeenCalledWith(name, 'botmux');
-      if (result === 'missing') {
-        expect(forkWorker).toHaveBeenCalledOnce();
-        expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({
-          session: expect.objectContaining({ substituteReadOnly: s.substituteReadOnly }),
-        }), '', true, { memoryNoticeAudience: 'owner-only' });
-      } else if (result !== 'busy') {
-        expect(forkWorker).not.toHaveBeenCalledWith(expect.objectContaining({
-          session: expect.objectContaining({ sessionId: s.sessionId }),
-        }), expect.anything(), expect.anything(), expect.anything());
-      }
+      await restoreActiveSessions(map, quarantine);
+      const calls = kill.mock.calls.slice();
+      kill.mockRestore();
+      expect(calls.length).toBe(['missing', 'default', 'exists', 'error', 'unverified'].includes(result) ? 1 : 0);
+      const forks = vi.mocked(forkWorker).mock.calls.filter(([ds]) => ds.session.sessionId === s.sessionId);
+      if (result === 'missing' || result === 'default') {
+        expect(forks).toHaveLength(1);
+        expect(forks[0].slice(1)).toEqual(['', true, { memoryNoticeAudience: 'owner-only' }]);
+      } else if (result !== 'busy') expect(forks).toHaveLength(0);
       expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
       expect(closeSession).not.toHaveBeenCalled();
-      kill.mockReset();
+
     },
   );
 

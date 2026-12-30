@@ -21,6 +21,7 @@ import {
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import {
   acceptCardClickTurn,
+  resolveCardClickTurnQuota,
   type CardClickBoundSession,
   type CardClickTurnRuntimeDeps,
 } from '../src/services/card-click-turn-runtime.js';
@@ -28,6 +29,9 @@ import {
 const SECRET = 'test-secret';
 const APP = 'cli_app';
 const NOW = 1_700_000_000_000;
+const QUOTA_ALLOWED = { outcome: 'allowed' } as const;
+const QUOTA_DENIED = { outcome: 'denied' } as const;
+const QUOTA_HANDLED = { outcome: 'handled' } as const;
 
 function issue(overrides: Partial<Parameters<typeof issueCardClickTurn>[0]> = {}) {
   const issued = issueCardClickTurn({
@@ -291,7 +295,7 @@ describe('acceptCardClickTurn', () => {
       workingDirReady: dir => dir === '/tmp',
       setWorkingDir: (session, dir) => { session.workingDir = dir; },
       sessionBlockedShape: () => 'ok',
-      enforceTalkQuota: vi.fn(async () => true),
+      enforceTalkQuota: vi.fn(async () => QUOTA_ALLOWED),
       startTurn: async (session, args) => {
         started.push({ senderOpenId: args.senderOpenId, prompt: args.prompt, session });
         return { ok: true, turnId: 'cct_test' };
@@ -518,7 +522,7 @@ describe('acceptCardClickTurn', () => {
     });
 
     it('runs the same quota gate as an ordinary DM message, keyed by the nonce', async () => {
-      const enforceTalkQuota = vi.fn(async () => true);
+      const enforceTalkQuota = vi.fn(async () => QUOTA_ALLOWED);
       const { deps } = p2pHarness({ enforceTalkQuota });
       const issued = issueNextStep();
       const accepted = await acceptNextStep(deps, issued);
@@ -536,7 +540,7 @@ describe('acceptCardClickTurn', () => {
     });
 
     it('rejects a forwarded card clicked in another chat before any talk/quota work', async () => {
-      const enforceTalkQuota = vi.fn(async () => true);
+      const enforceTalkQuota = vi.fn(async () => QUOTA_ALLOWED);
       const talk = vi.fn(() => ({ allowed: true, reason: 'p2pOpen' }));
       const { deps, started } = p2pHarness({ enforceTalkQuota, evaluateTalk: talk });
       const issued = issueNextStep();
@@ -598,18 +602,61 @@ describe('acceptCardClickTurn', () => {
     });
 
     it('denies when quota rejects and releases the nonce so a later click can retry', async () => {
-      const enforceTalkQuota = vi.fn(async () => false);
+      const enforceTalkQuota = vi.fn(async () => QUOTA_DENIED);
       const { deps } = p2pHarness({ enforceTalkQuota });
       const issued = issueNextStep();
       const denied = await acceptNextStep(deps, issued);
       expect(denied).toEqual({ ok: false, reason: 'quota_denied' });
-      enforceTalkQuota.mockResolvedValueOnce(true);
+      enforceTalkQuota.mockResolvedValueOnce(QUOTA_ALLOWED);
       const retried = await acceptNextStep(deps, issued);
       expect(retried.ok).toBe(true);
     });
 
+    it('forwards a real handled gate verdict once and keeps the nonce consumed', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'card-click-handled-gate-'));
+      dirs.push(dir);
+      const marker = join(dir, 'forwarded.txt');
+      const script = join(dir, 'handled.js');
+      writeFileSync(script, `
+        import { appendFileSync } from 'node:fs';
+        appendFileSync(${JSON.stringify(marker)}, 'forwarded\\n');
+        console.log(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }));
+      `);
+      process.env.BOTMUX_HOOKS_JSON = JSON.stringify([{
+        event: 'prompt.submit', mode: 'sync', command: `${process.execPath} ${script}`,
+      }]);
+      try {
+        const { evaluatePromptGate } = await import('../src/services/hook-runner.js');
+        const enforceTalkQuota = vi.fn(() => resolveCardClickTurnQuota(async onHandled => {
+          const decision = await evaluatePromptGate('prompt.submit', { content: 'next prompt' });
+          if (decision.handled) onHandled();
+          return decision.allowed;
+        }));
+        const { deps, started } = p2pHarness({ enforceTalkQuota });
+        const issued = issueNextStep();
+
+        expect(await acceptNextStep(deps, issued)).toEqual({ ok: false, reason: 'handled' });
+        expect(await acceptNextStep(deps, issued)).toEqual({ ok: false, reason: 'replayed' });
+        expect(enforceTalkQuota).toHaveBeenCalledTimes(1);
+        expect(readFileSync(marker, 'utf8').trim().split('\n')).toEqual(['forwarded']);
+        expect(started).toEqual([]);
+      } finally {
+        delete process.env.BOTMUX_HOOKS_JSON;
+      }
+    });
+
+    it('does not turn an adapter failure after handled into a retryable denial', async () => {
+      await expect(resolveCardClickTurnQuota(async onHandled => {
+        onHandled();
+        throw new Error('after handoff');
+      })).resolves.toEqual(QUOTA_HANDLED);
+      await expect(resolveCardClickTurnQuota(async () => {
+        throw new Error('before decision');
+      })).resolves.toEqual(QUOTA_DENIED);
+    });
+
     it('keeps the charge dedupe mark and releases the nonce for a definitive pre-IPC failure', async () => {
-      const enforceTalkQuota = vi.fn(async () => true);
+      const enforceTalkQuota = vi.fn(async () => QUOTA_ALLOWED);
       const { deps, started } = p2pHarness({
         enforceTalkQuota,
         startTurn: async () => ({ ok: false, reason: 'delivery_failed', delivered: false }),
@@ -731,13 +778,13 @@ describe('acceptCardClickTurn', () => {
       let consumes = 0;
       const realGate = async (input: { messageId: string; chatId: string; senderOpenId: string }) => {
         const charge = quotaDedup.beginCharge(APP, input.messageId);
-        if (charge === 'pending') return false;
-        if (charge === 'done') return true; // same nonce retry: idempotent
+        if (charge === 'pending') return QUOTA_DENIED;
+        if (charge === 'done') return QUOTA_ALLOWED; // same nonce retry: idempotent
         consumes += 1;
         const quota = await grantStore.consumeQuota(APP, grantStore.chatQuotaKey(input.chatId, input.senderOpenId));
-        if (!quota.allow) { quotaDedup.abortCharge(APP, input.messageId); return false; }
+        if (!quota.allow) { quotaDedup.abortCharge(APP, input.messageId); return QUOTA_DENIED; }
         quotaDedup.commitCharge(APP, input.messageId);
-        return true;
+        return QUOTA_ALLOWED;
       };
       const startTurn = vi.fn()
         .mockResolvedValueOnce({ ok: false, reason: 'delivery_failed', delivered: false })

@@ -427,7 +427,8 @@ export function evaluatePersonalSubstituteGate(
   // legacy defaults. group/dmRequirePrefix are preferences that only apply
   // while at least one trigger prefix is configured.
   const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
-  const configuredPrefix = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes) ?? bang;
+  const ordinary = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
+  const configuredPrefix = bang && (!ordinary || bang.prefix.length > ordinary.prefix.length) ? bang : ordinary;
   const prefixRequired = requiresPersonalSubstitutePrefix(config, input.chatType);
   const platformPlugin = input.bridge && !input.bridge.nativeP2p && !input.bridge.nativeGroup
     && config.transport === 'platform'
@@ -496,8 +497,8 @@ export function evaluatePersonalSubstituteGate(
   const presencePaused = pauseMinutes > 0 && spokeAt !== undefined
     && input.now >= spokeAt && input.now - spokeAt < pauseMinutes * 60_000;
   const explicitPresenceBypass = config.explicitPrefixBypassesPresencePause !== false
-    && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned || directOwnerQuestion);
-  if (presencePaused && !explicitPresenceBypass && !bang) {
+    && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned || directOwnerQuestion || bang);
+  if (presencePaused && !explicitPresenceBypass) {
     return denied('owner_presence_pause', explicitPrefix, dutyActive);
   }
 
