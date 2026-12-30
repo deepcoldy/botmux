@@ -2151,6 +2151,10 @@ function buildMarkdownElements(
         }
         if ((code.type !== 'fence' && code.type !== 'code_block') || !code.map) continue;
         pushSourceSlice(startLine, code.map[0]);
+        // Preserve the full prefix when it contains a step number. Pure bullet
+        // lists already lift code-only items without a separate empty bullet.
+        const listMarker = leadingListMarker(lines[code.map[0]] ?? '', tokens, nested);
+        if (listMarker && /\d/.test(listMarker)) buf.push(listMarker);
         flushBuf();
         const info = (code.info || '').trim();
         if (code.type === 'fence' && VEGA_LITE_FENCE_LANGS.has(info.split(/\s+/)[0]!.toLowerCase())) {
