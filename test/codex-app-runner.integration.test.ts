@@ -5499,7 +5499,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     } finally { await stopChild(harness.child); await control.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('registers the bounded browser dynamic tool only when the bridge is enabled', async () => {
+  it.each([false, true])('registers the bounded browser dynamic tool with extensions=%s', async enabled => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-browser-tool-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -5507,8 +5507,9 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     chmodSync(fakeCodex, 0o755);
     const control = new ControlCollector(dir);
     await control.listen();
+    const extensions = [{ id: 'preview', description: 'Preview', origin: 'https://example.test', executable: join(dir, 'provider') }];
     const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'success', control.bootstrap.path, {
-      extraArgs: ['--browser-family', 'chrome'],
+      extraArgs: ['--browser-family', 'chrome', ...(enabled ? ['--browser-extensions', JSON.stringify(extensions)] : [])],
     });
     try {
       await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
@@ -5525,6 +5526,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
           }),
         }),
       ]);
+      const schema = threadStart?.params.dynamicTools[0].inputSchema;
+      expect(schema.properties.operation.enum.includes('extension_start')).toBe(enabled);
+      expect(schema.properties.extensionId?.enum).toEqual(enabled ? ['preview'] : undefined);
+      expect(JSON.stringify(schema)).not.toContain(extensions[0].executable);
     } finally {
       await stopChild(harness.child);
       await control.close();
