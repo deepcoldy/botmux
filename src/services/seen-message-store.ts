@@ -144,11 +144,9 @@ function applyEvidenceRecall(
   entry.latestAt = Math.max(entry.latestAt, at);
   state.recalls.delete(key);
   state.recalls.set(key, entry);
-  while (state.recalls.size > MAX_ENTRIES) {
-    const oldestKey = state.recalls.keys().next().value;
-    if (oldestKey === undefined) break;
-    state.recalls.delete(oldestKey);
-  }
+  // Recall evidence is TTL-bounded (24h) and must not be evicted by the 5k
+  // delivery-claim cap: dropping an unexpired tombstone can reopen a recalled
+  // message after a later readback failure. Compaction removes expired entries.
   return true;
 }
 

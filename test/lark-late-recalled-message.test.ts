@@ -10,7 +10,7 @@
  * and real `InputCaptureRuntime`.
  */
 import './helpers/require-fenced-data-dir.js';
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -84,7 +84,7 @@ import {
 import {
   isSubstituteEnabledForChat,
 } from '../src/services/substitute-chat-toggle-store.js';
-import { _resetCacheForTest as resetTriggeredMessages } from '../src/services/triggered-message-store.js';
+import { _resetCacheForTest as resetTriggeredMessages, markMessageTriggered } from '../src/services/triggered-message-store.js';
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 
 // ─── Part A: Pure unit tests ────────────────────────────────────────────────
@@ -425,6 +425,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
   const tokenToApp = new Map<string, string>();
   const chatModes = new Map<string, 'p2p' | 'group' | 'topic'>();
   const chatModeErrors = new Set<string>();
+  const chatUserCounts = new Map<string, number>();
   const chatHistoryRows = new Map<string, Record<string, unknown>[]>();
   const listedChats = new Map<string, Array<{ chat_id: string; name: string; chat_status?: string; chat_mode?: string }>>();
   const messageBehaviors = new Map<string, FakeMessageBehavior>();
@@ -484,7 +485,9 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
               chat_id: chatId,
               chat_mode: mode,
               name: 'SyntheticChat',
-              ...(mode === 'p2p' ? { user_count: '1', bot_count: '1' } : { user_count: '3', bot_count: '2' }),
+              ...(mode === 'p2p'
+              ? { user_count: '1', bot_count: '1' }
+              : { user_count: String(chatUserCounts.get(chatId) ?? 3), bot_count: '2' }),
             },
           }));
           return;
@@ -576,6 +579,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     tokenToApp.clear();
     chatModes.clear();
     chatModeErrors.clear();
+    chatUserCounts.clear();
     chatHistoryRows.clear();
     listedChats.clear();
     messageBehaviors.clear();
@@ -3055,5 +3059,113 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
       if (prevDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
       else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = prevDelays;
     }
+  });
+
+  it('primary ingress respects a completed schedule-trigger marker across deployment modes', async () => {
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const bot = createBot({ runtimeOptions: { enqueuePrimary } });
+    const chat = 'oc_primary_triggered_marker';
+    const messageId = 'om_primary_triggered_marker';
+    chatModes.set(chat, 'group');
+    markMessageTriggered(bot.appId, messageId);
+
+    bot.receive(groupEvent(messageId, chat, 'schedule trigger consumed standalone', sentAgo(1_000), {
+      mentionBotOpenId: bot.botOpenId,
+    }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    expect(enqueuePrimary).not.toHaveBeenCalled();
+    expect(bot.woke).toEqual([]);
+  });
+
+  it('primary ingress does not treat a poll-only delivery claim as completed processing', async () => {
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const bot = createBot({ runtimeOptions: { enqueuePrimary } });
+    const chat = 'oc_primary_seen_only';
+    const messageId = 'om_primary_seen_only';
+    chatModes.set(chat, 'group');
+    claimMessageOnce(bot.appId, messageId);
+
+    bot.receive(groupEvent(messageId, chat, 'poll-only claim', sentAgo(1_000), {
+      mentionBotOpenId: bot.botOpenId,
+    }));
+    await vi.waitFor(() => {
+      expect(enqueuePrimary).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('does not evict unexpired recall evidence at the delivery-claim bucket cap', () => {
+    const appId = `cli_recall_cap_${++appSeq}`;
+    const firstId = 'om_recall_cap_first';
+    const lastId = 'om_recall_cap_last';
+    for (let i = 0; i < 5_001; i += 1) {
+      recordRecalledMessage(appId, i === 0 ? firstId : i === 5_000 ? lastId : `om_recall_cap_${i}`);
+    }
+    resetSeenMessages();
+    expect(hasRecalledMessage(appId, firstId)).toBe(true);
+    expect(hasRecalledMessage(appId, lastId)).toBe(true);
+  });
+
+  it('hydrates durable primary recalls once while preserving original deletedAt', async () => {
+    const appId = `cli_primary_hydration_${++appSeq}`;
+    const chat = 'oc_primary_hydration';
+    const recallId = 'om_primary_hydrated_recall';
+    const deletedAt = Date.now() - 60_000;
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const readPrimaryGroupContextRecalls = vi.fn(async () => [{ messageId: recallId, deletedAt }]);
+    const bot = createBot({
+      appId,
+      runtimeOptions: { enqueuePrimary, readPrimaryGroupContextRecalls },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    chatModes.set(chat, 'group');
+
+    const makeMessage = (messageId: string) => ({
+      eventId: `im.message.receive_v1:${appId}:${messageId}`,
+      eventType: 'lark.im.message.receive_v1' as const,
+      larkAppId: appId,
+      messageId,
+      partitionKey: `${appId}:${chat}`,
+      data: groupEvent(messageId, chat, 'fresh primary message', sentAgo(1_000), {
+        mentionBotOpenId: bot.botOpenId,
+      }),
+    });
+    const context = { signal: new AbortController().signal, claim: { attempts: 1, event: { createdAt: Date.now() } } } as any;
+
+    await bot.runtime.processDurableMessage(makeMessage('om_primary_hydration_1'), context);
+    await bot.runtime.processDurableMessage(makeMessage('om_primary_hydration_2'), context);
+
+    const evidencePath = join(config.session.dataDir, 'dedup', `seen-message-evidence-${appId}.ndjson`);
+    const records = readFileSync(evidencePath, 'utf8')
+      .split('\n')
+      .filter(line => line.includes(recallId))
+      .map(line => JSON.parse(line));
+    expect(records).toHaveLength(1);
+    expect(records[0].at).toBe(deletedAt);
+  });
+
+  it('writes assistant single-group capture tombstone without a cached context row', async () => {
+    const chat = 'oc_assistant_solo_capture';
+    const messageId = 'om_assistant_solo_capture';
+    chatModes.set(chat, 'group');
+    chatUserCounts.set(chat, 1);
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    const bot = createBot({
+      configPatch: { assistantMode: true, assistantGroupChat: false },
+      handlersPatch: {
+        hasPendingHumanInputCapture: () => true,
+        captureHumanInput: () => true,
+      },
+    });
+    const event = groupEvent(messageId, chat, 'deleted capture', sentAgo(1_000), {
+      mentionBotOpenId: bot.botOpenId,
+    });
+    event.message.deleted = true;
+
+    bot.receive(event);
+
+    await vi.waitFor(() => {
+      expect(getGroupContextMessage(bot.appId, chat, messageId)).toMatchObject({ deleted: true });
+    });
   });
 });
