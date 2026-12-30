@@ -701,6 +701,14 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
+    // Failed non-durable submits now release their exact turn and retire its id.
+    // Keep that cleanup real even in fixtures without a live turn or successor.
+    if (name === 'dropFailedBridgeMark' && key === 'queuedTypeAheadTurns') return scope.queuedTypeAheadTurns ??= [];
+    if (name === 'markTurnRetired' && key === 'retiredTurnIds') return scope.retiredTurnIds ??= new Set<string>();
+    if (name === 'dropFailedBridgeMark' && (key === 'releaseActiveTurnAuthority' || key === 'markTurnRetired')) {
+      if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
+      return dependencies.get(key);
+    }
     if (key === 'waitsBehindOtherSender') return waitsBehindOtherSender;
     if (key === 'hasQueuedOtherSenderAhead') return hasQueuedOtherSenderAhead;
     // Fixtures without a journal path use the worker's normal no-path guards.
