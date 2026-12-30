@@ -60,7 +60,7 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
-  personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; reminder?: boolean; nativeP2p?: true };
+  personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; reminder?: boolean; nativeP2p?: true; nativeGroup?: true };
   /** Configured signature; non-empty values add a final rich-post quote block. */
   ownerSendSignature?: string;
   /** Steward opt-out: preserve the legacy literal text/signed-post encoding. */
@@ -775,7 +775,7 @@ async function sendOwnerTextViaPlatformInner(
         if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
         try { recordBody(request.body); }
         catch { return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false }; }
-      } else if (input.personalPost.reminder || input.personalPost.nativeP2p) {
+      } else if (input.personalPost.reminder || input.personalPost.nativeP2p || input.personalPost.nativeGroup) {
         // A native poller can observe the provider message before its receipt
         // alias exists. Without the exact pre-POST body there is no safe way to
         // distinguish an answer from a new prompt, regardless of payload type.

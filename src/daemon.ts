@@ -1675,6 +1675,7 @@ import {
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
+  personalSubstituteNativeGroupActive,
 } from './core/personal-substitute-config.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
 import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
@@ -1691,6 +1692,8 @@ import {
   PersonalSubstituteInboundPoller,
 } from './core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from './core/personal-substitute-native-p2p-poller.js';
+import { PersonalSubstituteNativeGroupPoller } from './core/personal-substitute-native-group-poller.js';
+import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
 import {
   isPersonalSubstituteChatPaused,
   isPersonalSubstituteOwnerMessage,
@@ -5644,7 +5647,35 @@ function registerOncallTurn(ds: DaemonSession, turnId: string): void {
   }
 }
 
+function nativeGroupManagedChatIds(larkAppId: string, live: Iterable<DaemonSession>): ReadonlySet<string> {
+  const managed = new Set<string>();
+  const native = new Set<string>();
+  for (const ds of live) {
+    if (ds.larkAppId !== larkAppId || ds.chatType === 'p2p') continue;
+    const pendingNative = ds.pendingSubstituteTrigger?.personalEvidence?.bridge?.nativeGroup === true;
+    if (ds.session.nativeGroupSubstitute || pendingNative) native.add(ds.chatId);
+    else managed.add(ds.chatId);
+  }
+  for (const session of sessionStore.listSessionsStrict()) {
+    if ((session.larkAppId && session.larkAppId !== larkAppId) || session.chatType === 'p2p') continue;
+    const hasNativeTurn = Object.values(session.replyTargets ?? {}).some(entry =>
+      entry.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true);
+    if (session.nativeGroupSubstitute || hasNativeTurn || native.has(session.chatId)) native.add(session.chatId);
+    else managed.add(session.chatId);
+  }
+  return managed;
+}
+
 function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void {
+  const ownerPolicy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy;
+  const nativeGroup = ownerPolicy?.personalBridge?.source?.nativeGroup === true;
+  const ownerOpenId = ownerPolicy?.personalOwner?.openId;
+  if (nativeGroup && (!ds.session.nativeGroupSubstitute
+      || (ownerOpenId && ds.session.nativeGroupOwnerOpenId !== ownerOpenId))) {
+    ds.session.nativeGroupSubstitute = true;
+    if (ownerOpenId) ds.session.nativeGroupOwnerOpenId = ownerOpenId;
+    sessionStore.updateSession(ds.session);
+  }
   const origin = ds.session.turnReplyContexts?.[turnId];
   if (origin?.sourceMessageId && !origin.crossChatOrigin && ds.chatId) {
     admitSubstituteRoute(config.session.dataDir, ds.larkAppId, ds.chatId, origin.sourceMessageId, ds.session.sessionId, turnId);
@@ -5727,6 +5758,9 @@ async function prepareSubstituteModeAdmission(
       const evidence = trigger.personalEvidence;
       const source = evidence.bridge;
       const nativeP2p = source?.nativeP2p === true;
+      const nativeGroup = source?.nativeGroup === true;
+      const nativeDirect = nativeP2p || nativeGroup;
+      if (nativeP2p && nativeGroup) return 'personal_inbound_changed';
       if ((source?.ownerSelfChat || source?.p2pPeer) && personalBridgeInbound !== true) return 'personal_inbound_changed';
       if (source?.replyPlan) {
         const plan = planPersonalReplyForAdmission(mode.personalSubstitute, { ...source, chatId, chatType: evidence.chatType,
@@ -5752,20 +5786,30 @@ async function prepareSubstituteModeAdmission(
             || !nativeOwner?.openId
             || nativeOwner.openId !== trigger.target.openId) return 'personal_native_p2p_changed';
       }
-      const expectedTransport = nativeP2p
+      if (nativeGroup) {
+        const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
+        if (evidence.chatType !== 'group' || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
+            || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
+            || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
+            || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
+            || evidence.sender.senderType !== 'user' || evidence.sender.isSelf) {
+          return 'personal_native_group_changed';
+        }
+      }
+      const expectedTransport = nativeDirect
         ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
         : mode.personalSubstitute.transport ?? 'plugin';
       if ((trigger.ownerPolicy?.transport ?? 'plugin') !== expectedTransport) {
         return 'personal_transport_changed';
       }
-      if (!nativeP2p) {
+      if (!nativeDirect) {
         const route = personalSubstituteInboundRoute(mode.personalSubstitute, evidence.chatType);
         if (route === 'unavailable' || (evidence.bridge ? route !== 'plugin'
           : mode.personalSubstitute.transport === 'platform' && route !== 'bot-ws')) {
           return 'personal_inbound_changed';
         }
       }
-      if ((mode.personalSubstitute.transport === 'platform' && !nativeP2p)
+      if ((mode.personalSubstitute.transport === 'platform' && !nativeDirect)
           && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
         return 'personal_owner_identity_required';
       }
@@ -5835,18 +5879,20 @@ async function prepareSubstituteModeAdmission(
     delete trigger.personalSubstitute;
     delete trigger.customPrompt;
   }
+  const nativeDirectSource = trigger.personalEvidence?.bridge?.nativeP2p === true
+    || trigger.personalEvidence?.bridge?.nativeGroup === true;
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
-      transport: trigger.personalEvidence?.bridge?.nativeP2p === true
+      transport: nativeDirectSource
         ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
         : mode.personalSubstitute.transport ?? 'plugin' as const,
-      ...(trigger.personalEvidence?.bridge?.nativeP2p === true
+      ...(nativeDirectSource
           && mode.personalSubstitute.nativeP2pReactionReceipts !== false
         ? { privateBotReactionEmoji: mode.personalSubstitute.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI }
         : {}),
       ...(personalBridgeInbound && (trigger.personalEvidence?.bridge?.prefixedRequest
-          || trigger.personalEvidence?.bridge?.nativeP2p === true) && trigger.ownerPolicy?.replyFormat
+          || nativeDirectSource) && trigger.ownerPolicy?.replyFormat
         ? { replyFormat: trigger.ownerPolicy.replyFormat } : {}),
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
@@ -5863,6 +5909,7 @@ async function prepareSubstituteModeAdmission(
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
             ...(trigger.personalEvidence.bridge.nativeP2p === true ? { nativeP2p: true as const } : {}),
+            ...(trigger.personalEvidence.bridge.nativeGroup === true ? { nativeGroup: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.reactionPluginId
               ? { reactionPluginId: trigger.personalEvidence.bridge.reactionPluginId } : {}),
@@ -6008,7 +6055,8 @@ export async function noteTurnReceived(
   try {
     const nativeP2pPolicy = ds.session.replyTargets?.[_turnId ?? triggerMessageId]?.substituteOwnerPolicy;
     const nativeP2pTurn = nativeP2pPolicy?.transport === 'private-bot'
-      || nativeP2pPolicy?.personalBridge?.source?.nativeP2p === true;
+      || nativeP2pPolicy?.personalBridge?.source?.nativeP2p === true
+      || nativeP2pPolicy?.personalBridge?.source?.nativeGroup === true;
     const pendingReaction = triggerMessageId.startsWith('secretary_')
       || triggerMessageId.startsWith('reaction_')
       || (ds.session.substitutePersonalBridge === true && !nativeP2pTurn)
@@ -35626,7 +35674,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     senderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBotSender),
     parsed.messageId,
-    { skipMessageUnionRepair: ctx.nativeP2pSubstituteInbound === true },
+    { skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true) },
   );
   const trustedCaller = messageListener && inboundTrustedCaller
     ? { ...inboundTrustedCaller, observedByListener: true as const } : inboundTrustedCaller;
@@ -35999,14 +36047,16 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Resolve sender identity for <sender> tag injection. The first call to
   // resolveSender for an unseen open_id may await contact.v3.user.get with a
   // short budget; subsequent calls hit the cache and are sync-fast.
-  const groupChatNamePromise = resolveGroupChatNameForNativeTitle(
-    larkAppId,
-    chatId,
-    chatType,
-    botCfg.cliId,
-    parsed.content,
-    parsed.mentions,
-  );
+  const groupChatNamePromise = ctx.nativeGroupSubstituteInbound
+    ? Promise.resolve(ctx.substituteTrigger?.personalEvidence?.bridge?.chatName)
+    : resolveGroupChatNameForNativeTitle(
+      larkAppId,
+      chatId,
+      chatType,
+      botCfg.cliId,
+      parsed.content,
+      parsed.mentions,
+    );
   const newTopicSender = ctx.personalBridgeInbound
     ? personalBridgeSenderForTurn(ctx)
     : await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
@@ -36190,6 +36240,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const displayName = groupChatName ?? await traceChatNamePromise;
   if (displayName) session.chatDisplayName = displayName;
   session.larkAppId = larkAppId;
+  if (ctx.nativeGroupSubstituteInbound) {
+    session.nativeGroupSubstitute = true;
+    const ownerOpenId = ctx.substituteTrigger?.target.openId;
+    if (ownerOpenId) session.nativeGroupOwnerOpenId = ownerOpenId;
+  }
   // Foreign-bot senders own nothing (see isForeignBotSender above); owner stays
   // undefined so footers don't --mention-back the bot. creator/quoteTarget keep
   // the raw sender so botmux report + first-turn quote still resolve.
@@ -36233,7 +36288,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // and keep their normal streaming card — no compensation needed there.
   const shouldSendSubstituteControlCard = substituteTrigger
     && scope === 'chat'
-    && !ctx.nativeP2pSubstituteInbound
+    && !(ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true)
     && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
     && !session.substituteControlCardSent;
 
@@ -36458,7 +36513,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       anchor,
       messageId,
     });
-    const availableBots = await getAvailableBots(larkAppId, chatId);
+    const availableBots = ctx.nativeGroupSubstituteInbound ? [] : await getAvailableBots(larkAppId, chatId);
     // Ack reaction targets the ORIGINAL inbound message (2nd arg); the turn id
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
@@ -36486,7 +36541,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // Show repo selection card
   if (await replyInvalidWorkingDirs(anchor, larkAppId, ds)) return;
-  const missingDir = missingStartDir(ds);
+  const missingDir = ctx.nativeGroupSubstituteInbound ? undefined : missingStartDir(ds);
   if (missingDir) {
     // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
     markIngressAdmitted(ctx, ds);
@@ -36511,7 +36566,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
   }
   let repoCardPublished = false;
-  if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds)) {
+  if (!ctx.nativeGroupSubstituteInbound && (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds))) {
     ds.initialStartPending = false; // pendingRepo/card now owns buffering
     if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
@@ -36570,7 +36625,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       anchor,
       messageId,
     });
-    const availableBots = await getAvailableBots(larkAppId, chatId);
+    const availableBots = ctx.nativeGroupSubstituteInbound ? [] : await getAvailableBots(larkAppId, chatId);
     // Ack reaction targets the ORIGINAL inbound message (2nd arg); the turn id
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
@@ -38132,17 +38187,12 @@ async function handlePrincipalLaneLiveMessage(
     ...(preResolved?.status === 'ready' ? { callerLaneId: preResolved.laneId } : {}),
     ...(parsed.parentId ? { parentId: parsed.parentId } : {}),
   });
+  // Match the in-queue decision below. Only a suggestion targets another
+  // principal's runtime FIFO. Ordinary turns must join their source's pending
+  // key directly: a reused chat anchor can still alias the previous source.
   const referencedRuntimeAnchor = preReference.decision.kind === 'suggestion'
     ? preReference.target?.runtimeRoutingAnchor
-    : preReference.decision.kind === 'route_lane'
-      ? (preReference.provenance?.laneId === preReference.decision.laneId
-          ? sessionStore.getSession(preReference.provenance.sessionId)
-            ?.principalLane?.routingAnchor
-          : preResolved?.status === 'ready'
-            && preResolved.laneId === preReference.decision.laneId
-            ? preResolved.routingAnchor
-            : undefined)
-      : undefined;
+    : undefined;
   const admissionKey = referencedRuntimeAnchor
     ? principalLaneRuntimeAdmissionKey({
         larkAppId: ctx.larkAppId,
@@ -38921,7 +38971,7 @@ async function handleThreadReplyAdmittedInner(
     threadSenderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBot),
     parsed.messageId,
-    { skipMessageUnionRepair: ctx.nativeP2pSubstituteInbound === true },
+    { skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true) },
   );
   // Follow routing deliberately exempts a followed cross-chat thread from the
   // ordinary talk gate (only an explicit block is rejected upstream). That is
@@ -40781,7 +40831,7 @@ async function handleThreadReplyAdmittedInner(
     if (pinnedWorkingDir) {
       if (await replyInvalidWorkingDirs(anchor, larkAppId, newDs)) return;
       ensureSessionWhiteboard(newDs);
-      const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
+      const availableBots = ctx.nativeGroupSubstituteInbound ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
       const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
@@ -40822,7 +40872,7 @@ async function handleThreadReplyAdmittedInner(
       projects = scanMultipleProjects(scanDirs2, 3, repoPickerScanOptions());
     }
     let repoCardPublished = false;
-    if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs)) {
+    if (!ctx.nativeGroupSubstituteInbound && (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs))) {
       newDs.initialStartPending = false; // pendingRepo/card now owns buffering
       if (projects.length > 0) lastRepoScan.set(autoCreateChatId, projects);
       // 已 durable staging（picker）且通过放弃闸；卡片发送失败不得诱导重发。
@@ -40859,7 +40909,7 @@ async function handleThreadReplyAdmittedInner(
       markIngressAdmitted(ctx, newDs);
       newDs.pendingRepo = false;
       ensureSessionWhiteboard(newDs);
-      const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
+      const availableBots = ctx.nativeGroupSubstituteInbound ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
       const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
@@ -41006,7 +41056,8 @@ async function handleThreadReplyAdmittedInner(
     // near-simultaneous first messages can only produce one opener; the loser
     // degrades to an ordinary follow-up in queue order.
     const wantsOpening = !isBridge && isInitialUserTurnPending(ds);
-    const openingBots = wantsOpening ? await getAvailableBots(larkAppId, ds.chatId) : undefined;
+    const openingBots = wantsOpening && !ctx.nativeGroupSubstituteInbound
+      ? await getAvailableBots(larkAppId, ds.chatId) : undefined;
     const turnSender = await getThreadSender();
     stageStructuredLarkTurn(ds, parsed, attachments, turnSender?.name);
     // transcript 模式按轮重算 solo（bridge 会话本就是裸文本，跳过）。
@@ -41291,11 +41342,12 @@ async function handleThreadReplyAdmittedInner(
         }
       }
       else {
-        if (ctx.nativeP2pSubstituteInbound) {
+        if ((ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true)) {
           // A native durable-tail write can fail before any worker IPC. Do not
           // turn that non-admission into a normal return: the poller would settle
           // a message it must instead retry after the store fault heals.
-          throw new Error('native_p2p_live_worker_admission_failed');
+          throw new Error(ctx.nativeP2pSubstituteInbound
+            ? 'native_p2p_live_worker_admission_failed' : 'native_group_live_worker_admission_failed');
         }
         logger.warn(`[${tag(ds)}] Inbound ${parsed.messageId} was not accepted by the live worker`);
         if (durablePrimaryRejectedLiveSendDisposition(!!ctx.durablePrimaryDispatch) === 'retry') {
@@ -41645,7 +41697,8 @@ async function handleThreadReplyAdmittedInner(
     // user turn, so it must be built as a new topic. A queued(待办池) activation
     // is excluded: its queuedPrompt already owns the first turn.
     const wantsOpening = !ds.adoptedFrom && !queuedDashboardTurn && isInitialUserTurnPending(ds);
-    const openingBots = wantsOpening ? await getAvailableBots(larkAppId, ds.chatId) : undefined;
+    const openingBots = wantsOpening && !ctx.nativeGroupSubstituteInbound
+      ? await getAvailableBots(larkAppId, ds.chatId) : undefined;
     const reforkSender = await getThreadSender();
     stageStructuredLarkTurn(ds, parsed, attachments, reforkSender?.name);
     // transcript 模式按轮重算 solo：refork 走 worker-pool init 冻结 solo，且
@@ -47569,6 +47622,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       internalTaskConsumer.start();
       stopInternalTaskConsumers.push(() => { internalTaskConsumer?.stop(); unsubscribeInternalReady?.(); });
     }
+    const nativeGroupMembership = new PersonalSubstituteNativeGroupMembership({ larkAppId: cfg.larkAppId });
     const botEventHandlers: EventHandlers = {
       ...(internalTaskIngressConfig?.enabled ? {
         internalTaskIngressChatId: internalTaskIngressConfig.fixedChatId,
@@ -47632,6 +47686,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         handlePrincipalLaneLiveMessage(data, ctx, ownsSession),
       handleScheduleMessageTrigger: input => handleScheduleMessageTriggerInbound(input),
       hasScheduleMessageTrigger: input => hasScheduleMessageTriggerInbound(input),
+      observeBotMembership: (chatId, appId, member) => {
+        if (appId !== cfg.larkAppId) return;
+        if (member) nativeGroupMembership.noteBotAdded(chatId);
+        else nativeGroupMembership.noteBotRemoved(chatId);
+      },
       handleBotAdded: (chatId, operatorOpenId, appId) => withBotTurnAdmission(
         appId,
         () => handleBotAdded(chatId, operatorOpenId, appId),
@@ -47715,6 +47774,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       });
       stopInternalTaskConsumers.push(() => { void nativeP2pPoller.stop(); });
       startEventDispatchers.push(() => nativeP2pPoller.start());
+      const nativeGroupPoller = new PersonalSubstituteNativeGroupPoller({
+        larkAppId: cfg.larkAppId,
+        readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
+        membership: nativeGroupMembership,
+        managedChatIds: () => nativeGroupManagedChatIds(cfg.larkAppId, activeSessions.values()),
+        deliver: deliverPersonalSubstituteInbound,
+      });
+      stopInternalTaskConsumers.push(() => { void nativeGroupPoller.stop(); });
+      startEventDispatchers.push(() => nativeGroupPoller.start());
     }
     // 存起来供授权成功后重放消息用（replayGrantedMessage → replayMessageEvent）。
     botHandlers.set(cfg.larkAppId, botEventHandlers);

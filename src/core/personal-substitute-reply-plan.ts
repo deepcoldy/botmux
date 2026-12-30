@@ -45,7 +45,7 @@ export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' 
   const source = policy?.personalBridge?.source;
   if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId || !source
       || !personalBridgeAudience(source, true) || !source.replyTarget
-      || (source.nativeP2p !== true && !source.prefixedRequest)) return;
+      || (source.nativeP2p !== true && source.nativeGroup !== true && !source.prefixedRequest)) return;
   if (policy.replyFormat === 'legacy') return undefined;
   return policy.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT;
 }
@@ -55,7 +55,9 @@ export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' 
 export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
   const { chatId, messageId, chatType, chatMode, rootMessageId, parentMessageId, threadId } = source;
   const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
-  if (threadId !== undefined && (!native || !threadId.trim() || native.rootMessageId === messageId
+  const topicOpening = chatMode === 'topic' && typeof threadId === 'string' && !!threadId.trim()
+    && rootMessageId === undefined && parentMessageId === undefined && /^om_[\w-]+$/.test(messageId);
+  if (threadId !== undefined && !topicOpening && (!native || !threadId.trim() || native.rootMessageId === messageId
       || parentMessageId === messageId || (config.transport === 'platform' && !/^om_[\w-]+$/.test(native.rootMessageId)))) return;
   // Older topic-group readers may only supply a parent. Keep that anchor
   // local to topic groups so a timeline quote never becomes a thread.

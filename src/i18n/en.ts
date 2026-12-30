@@ -1433,6 +1433,8 @@ export const messages: Record<string, string> = {
   'cmd.adopt.resume_rollback_failed': '⚠️ The {cliName} session could not be started for resume, and restoring the original session state also failed. Check the current session before retrying.',
   'cmd.adopt.rollback_failed': '⚠️ The external session could not be attached, and restoring the original routing also failed: {error}. The session may still use the imported route. Check its state, then `/close` and retry if needed.',
   'cmd.adopt.resume_not_found': '⚠️ That past session no longer exists or is already in use.',
+  'cmd.adopt.codex_home_mismatch': '⚠️ The /adopt history and topic launch directories differ. Nothing was imported and the account was not changed. Check both directories and start a new topic if you changed the launch configuration.',
+  'cmd.adopt.codex_history_changed': 'The Codex history directory changed while selecting a session. Run /adopt again to see the current list.',
   'cmd.adopt.isolated_resume_unavailable': '🛡️ The {cliName} session could not be confirmed as resumable inside the sandboxed data home. Import was cancelled and the current session is unchanged. Host-only history is not migrated automatically; resume it in the original terminal or import it from a non-sandboxed topic.',
   'cmd.adopt.managed_other_topic': '⚠️ That ID belongs to a Botmux session in another topic and cannot be moved here with /adopt. Resume it from the original topic, or run `botmux resume {id}` locally.',
   'cmd.resume.none': '⚠️ There is no closed session to resume here.',

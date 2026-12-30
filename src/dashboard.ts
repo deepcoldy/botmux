@@ -4324,6 +4324,7 @@ function configuredBotAgentFields(configs?: readonly BotConfig[]): Map<string, C
       qoderPermissionMode: b.qoderPermissionMode,
       disableCliBypass: b.disableCliBypass,
       cliConfigDir: b.cliConfigDir,
+      codexAdoptHistoryDir: b.codexAdoptHistoryDir,
     }]));
   } catch {
     return new Map();
@@ -4405,6 +4406,7 @@ async function configuredBotDefaultsRecoveryRows(
           qoderPermissionMode: bot.qoderPermissionMode,
           disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
+          codexAdoptHistoryDir: bot.codexAdoptHistoryDir,
           promptInjection: bot.promptInjection,
           compiledWiki: bot.compiledWiki,
         }, {

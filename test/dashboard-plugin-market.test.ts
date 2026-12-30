@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  createPluginMarket, normalizePluginMarket, verifyPluginArchive,
+  createPluginMarket, normalizePluginMarket, parseNpmViewMetadata, PluginMarketError,
+  verifyPluginArchive,
   type MarketInstalledPlugin, type PluginInstallPlan, type PluginMarketDependencies,
 } from '../src/dashboard/plugin-market.js';
 import { pluginRecordHash } from '../src/core/plugins/mutation-guard.js';
@@ -306,5 +307,78 @@ describe('native plugin market', () => {
       releaseAsset: 'botmux-plugin-github-0.1.1.tgz',
     });
     await expect(f.market.prepare('github', 'owner-A')).rejects.toMatchObject({ status: 502 });
+  });
+});
+
+describe('parseNpmViewMetadata', () => {
+  const metadata = { version: '1.2.3', 'dist.integrity': integrity };
+  const parse = (stdout: string) => () => parseNpmViewMetadata(stdout);
+  const expectRejected = (stdout: string) => {
+    try {
+      parseNpmViewMetadata(stdout);
+      throw new Error('expected parseNpmViewMetadata to throw');
+    } catch (error) {
+      expect(error).toBeInstanceOf(PluginMarketError);
+      expect((error as PluginMarketError).status).toBe(502);
+      expect((error as Error).message).toBe('无法核验软件包版本或完整性');
+    }
+  };
+
+  it('accepts the npm 11 object form', () => {
+    expect(parseNpmViewMetadata(JSON.stringify(metadata)))
+      .toEqual({ version: '1.2.3', integrity });
+  });
+
+  it('accepts the npm 12 single-element array form', () => {
+    expect(parseNpmViewMetadata(JSON.stringify([metadata])))
+      .toEqual({ version: '1.2.3', integrity });
+  });
+
+  it('accepts nested dist.integrity in both object and array forms', () => {
+    const nested = { version: '1.2.3', dist: { integrity } };
+    expect(parseNpmViewMetadata(JSON.stringify(nested)))
+      .toEqual({ version: '1.2.3', integrity });
+    expect(parseNpmViewMetadata(JSON.stringify([nested])))
+      .toEqual({ version: '1.2.3', integrity });
+  });
+
+  it('tolerates surrounding whitespace in stdout', () => {
+    expect(parseNpmViewMetadata(`\n  ${JSON.stringify(metadata)}  \n`))
+      .toEqual({ version: '1.2.3', integrity });
+  });
+
+  it.each([
+    ['empty array', '[]'],
+    ['multiple element array', JSON.stringify([metadata, metadata])],
+    ['null top level', 'null'],
+    ['string top level', '"1.2.3"'],
+    ['number top level', '42'],
+    ['boolean top level', 'true'],
+    ['empty object', '{}'],
+    ['array with null element', '[null]'],
+    ['array with primitive element', '["1.2.3"]'],
+    ['array with empty object', '[{}]'],
+    ['missing version', JSON.stringify({ 'dist.integrity': integrity })],
+    ['missing integrity', JSON.stringify({ version: '1.2.3' })],
+    ['blank version', JSON.stringify({ version: '  ', 'dist.integrity': integrity })],
+    ['blank integrity', JSON.stringify({ version: '1.2.3', 'dist.integrity': '   ' })],
+    ['non-string version', JSON.stringify({ version: 1, 'dist.integrity': integrity })],
+    ['non-string integrity', JSON.stringify({ version: '1.2.3', 'dist.integrity': 5 })],
+    ['null version', JSON.stringify({ version: null, 'dist.integrity': integrity })],
+    ['null integrity', JSON.stringify({ version: '1.2.3', 'dist.integrity': null })],
+    ['malformed JSON', '{not-json'],
+    ['empty stdout', ''],
+  ])('fails closed for %s', (_label, stdout) => {
+    expect(parse(stdout)).toThrow(PluginMarketError);
+    expectRejected(stdout);
+  });
+
+  it('does not fall back to nested integrity when the explicit flat key is invalid', () => {
+    const conflicting = {
+      version: '1.2.3',
+      'dist.integrity': 123,
+      dist: { integrity },
+    };
+    expectRejected(JSON.stringify(conflicting));
   });
 });

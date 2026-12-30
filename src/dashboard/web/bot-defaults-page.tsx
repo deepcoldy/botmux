@@ -2528,7 +2528,7 @@ export function BotDefaultsCard(props: {
           <div className="bd-common-flow">
             <BdTabGrid layout="rail" className="bd-common-grid" filter={commonFilter}>
               {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
-                <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+                <BotAgentSection {...sectionProps.agent} showAdoptHistoryDir filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
               </section>:null}
               {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
                 <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
@@ -5050,6 +5050,8 @@ export function AgentManagedLock(props: {
 }
 
 export function BotAgentSection(props: {
+  /** Only the Lark bot editor persists this per-bot picker option. */
+  showAdoptHistoryDir?: boolean;
   commonOnly?:boolean;
   filterQuery?: string;
   modifiedOnly?: boolean;
@@ -5198,6 +5200,7 @@ export function BotAgentSection(props: {
   const [dshProfileTouched, setDshProfileTouched] = useState(false);
   const [cliConfigDir, setCliConfigDir] = useState(bot.cliConfigDir ?? '');
   const [cliConfigDirTouched, setCliConfigDirTouched] = useState(false);
+  const [adoptHistoryDir, setAdoptHistoryDir] = useState(bot.codexAdoptHistoryDir ?? '');
   const [dshProfileList, setDshProfileList] = useState<string[]>([]);
   const [dshProfileStatus, setDshProfileStatus] = useState<StatusMessage>(null);
   const dshPromptAbortRef = useRef<AbortController | null>(null);
@@ -5272,6 +5275,7 @@ export function BotAgentSection(props: {
     setDshProfile(bot.dshProfile ?? '');
     setDshProfileTouched(false);
     setCliConfigDir(bot.cliConfigDir ?? '');
+    setAdoptHistoryDir(bot.codexAdoptHistoryDir ?? '');
     setCliConfigDirTouched(false);
     setRuntimeDraft(runtimeDraftFromBot(bot));
     setRuntimeTouched(false);
@@ -5296,6 +5300,7 @@ export function BotAgentSection(props: {
     bot.qoderPermissionMode,
     bot.disableCliBypass,
     bot.cliConfigDir,
+    bot.codexAdoptHistoryDir,
     runtimeConfigKey,
     bot.wrapperCli,
     bot.skillInjection,
@@ -5682,6 +5687,8 @@ export function BotAgentSection(props: {
           ? { qoderPermissionMode: qoderPermissionMode || null }
           : {}),
         ...(cliSupportsConfigDir(saveCliId) && cliConfigDirTouched ? { cliConfigDir: cliConfigDir.trim() || null } : {}),
+        ...(props.showAdoptHistoryDir && saveCliId === 'codex' && adoptHistoryDir.trim() !== (bot.codexAdoptHistoryDir ?? '')
+          ? { codexAdoptHistoryDir: adoptHistoryDir.trim() || null } : {}),
         ...(runtimeTouched ? { cliRuntime } : {}),
         ...(saveCliId === 'traex' && nativePolicyTouched ? { nativeSubagentRuntime } : {}),
       };
@@ -5727,6 +5734,7 @@ export function BotAgentSection(props: {
             ? res.body.disableCliBypass
             : bot.disableCliBypass,
           cliConfigDir: typeof res.body.cliConfigDir === 'string' ? res.body.cliConfigDir : null,
+          ...(props.showAdoptHistoryDir ? { codexAdoptHistoryDir: res.body.codexAdoptHistoryDir ?? null } : {}),
           agentSelectionKey: res.body.selectionKey ?? cliKey,
           readIsolation: res.body.readIsolation === true,
           readIsolationSupported: res.body.readIsolationSupported === true,
@@ -6243,6 +6251,7 @@ export function BotAgentSection(props: {
     || (dshProfileTouched && dshProfile !== (bot.dshProfile ?? ''))
     || (qoderPermissionModeTouched && qoderPermissionMode !== (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? ''))
     || (cliConfigDirTouched && cliConfigDir.trim() !== (bot.cliConfigDir ?? '').trim())
+    || (props.showAdoptHistoryDir && selectedAgentCliId(cliKey) === 'codex' && adoptHistoryDir.trim() !== (bot.codexAdoptHistoryDir ?? ''))
     || runtimeTouched
     || nativePolicyTouched;
 
@@ -6570,6 +6579,17 @@ export function BotAgentSection(props: {
               spellCheck={false}
               onChange={event => { setCliConfigDir(event.currentTarget.value); setCliConfigDirTouched(true); }}
             />
+          </label>
+        </div>
+      )}
+      {props.showAdoptHistoryDir && selectedAgentCliId(cliKey) === 'codex' && (
+        <div className="bd-row">
+          <label>
+            <FieldTitle help={tr('botDefaults.codexAdoptHistoryDirHelp')}>{tr('botDefaults.codexAdoptHistoryDir')}</FieldTitle>
+            <input type="text" data-input="codexAdoptHistoryDir" value={adoptHistoryDir}
+              placeholder={tr('botDefaults.codexAdoptHistoryDirPlaceholder')} disabled={agentBusy}
+              autoCapitalize="none" autoComplete="off" spellCheck={false}
+              onChange={event => setAdoptHistoryDir(event.currentTarget.value)} />
           </label>
         </div>
       )}

@@ -35,6 +35,7 @@ import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { privateGuidance, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceIo } from '../src/services/private-guidance.js';
+import { deferred } from './helpers/feedback-deferred.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 import {
   decideFailureDispatcherMention,
@@ -1537,12 +1538,19 @@ describe('Bridge final_output delivery (P2 retry)', () => {
   });
 
   it('does not let an older reply card overwrite the target after a newer card completes first', async () => {
-    const pending = new Map<string, { card: string; resolve: (messageId: string) => void }>();
-    const sessionReply = vi.fn((_anchor: string, card: string) =>
-      new Promise<string>(resolve => {
-        const turnId = card.includes('old answer') ? 'om_old' : 'om_new';
-        pending.set(turnId, { card, resolve });
-      }));
+    vi.useRealTimers();
+    const delivery = () => ({
+      card: deferred<string>(),
+      reply: deferred<string>(),
+      complete: deferred<[boolean, string | undefined]>(),
+    });
+    const older = delivery();
+    const newer = delivery();
+    const sessionReply = vi.fn((_anchor: string, card: string) => {
+      const pending = card.includes('old answer') ? older : newer;
+      pending.card.resolve(card);
+      return pending.reply.promise;
+    });
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
     const ds = makeDs();
     ds.adoptedFrom = undefined;
@@ -1552,19 +1560,25 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.activeReasoningEffort = 'medium';
     ds.workerReady = true;
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
-    const oldComplete = vi.fn();
-    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer' }, 'tag', 0, oldComplete);
-    await vi.advanceTimersByTimeAsync(0);
-    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
-    await vi.advanceTimersByTimeAsync(0);
-    expect([...pending.keys()]).toEqual(['om_old', 'om_new']);
-    expect(pending.get('om_old')!.card).toContain('reply_effort_nonce');
-    expect(pending.get('om_new')!.card).toContain('reply_effort_nonce');
-    pending.get('om_new')!.resolve('om_new');
-    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
-    pending.get('om_old')!.resolve('om_old');
-    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
-    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+    try {
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer' }, 'tag', 0,
+        (ok, id) => older.complete.resolve([ok, id]));
+      expect(await older.card.promise).toContain('reply_effort_nonce');
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0,
+        (ok, id) => newer.complete.resolve([ok, id]));
+      expect(await newer.card.promise).toContain('reply_effort_nonce');
+      expect(sessionReply).toHaveBeenCalledTimes(2);
+
+      newer.reply.resolve('om_new');
+      expect(await newer.complete.promise).toEqual([true, 'om_new']);
+      expect(ds.replyEffortTarget?.messageId).toBe('om_new');
+      older.reply.resolve('om_old');
+      expect(await older.complete.promise).toEqual([true, 'om_old']);
+      expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+    } finally {
+      older.reply.resolve('om_old');
+      newer.reply.resolve('om_new');
+    }
   });
 
   it.each(['provider', 'prepare'] as const)('preserves the first delivery sequence across a LinkRef %s retry', async retryKind => {
@@ -9163,23 +9177,31 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('settled');
   });
 
+  // Lock retries interleave real file I/O and timers. Keep both on the real clock and
+  // give the competing send a turn while the provider reply is still held.
+  async function expectPendingSend(send: Promise<unknown>) {
+    const nextTurn = new Promise<void>(resolve => setImmediate(resolve));
+    expect(await Promise.race([send, nextTurn])).toBeUndefined();
+  }
+
   it('serializes a legacy automatic final with a later explicit send', async () => {
+    vi.useRealTimers();
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     getBot('app_test').config.replyCardMode = 'legacy';
     const turnId = 'om_legacy_explicit_race';
-    let automaticStarted = false;
-    let releaseAutomatic: ((messageId: string) => void) | undefined;
+    const automaticStarted = deferred<void>();
+    const automaticReply = deferred<string>();
     const sessionReply = vi.fn(async () => {
-      automaticStarted = true;
-      return new Promise<string>(resolve => { releaseAutomatic = messageId => resolve(messageId); });
+      automaticStarted.resolve();
+      return automaticReply.promise;
     });
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     __testOnly_setupWorkerHandlers(ds, ds.worker!);
     (ds.worker as any).emit('message', {
       ...finalOutputMsg(), sessionId: 'sid-final-out', turnId, content: 'Legacy automatic answer',
     });
-    await vi.waitFor(() => expect(automaticStarted).toBe(true));
+    await automaticStarted.promise;
 
     const ledger = new TurnSendLedger(config.session.dataDir);
     try {
@@ -9190,23 +9212,22 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         async () => { explicitDispatched = true; return 'om_forbidden_legacy_explicit'; },
         { fenced: true, providerUuid: 'brc_legacy_explicit_race', reuseExistingFinal: true },
       );
-      await vi.advanceTimersByTimeAsync(1_000);
+      await expectPendingSend(explicit);
       expect(explicitDispatched).toBe(false);
 
-      let explicitResult: Awaited<typeof explicit> | undefined;
-      void explicit.then(result => { explicitResult = result; });
-      releaseAutomatic?.('om_legacy_automatic_final');
-      await vi.waitFor(() => expect(explicitResult).toBeDefined());
+      automaticReply.resolve('om_legacy_automatic_final');
+      const explicitResult = await explicit;
       expect(explicitResult).toMatchObject({ messageId: 'om_legacy_automatic_final', replayed: true });
       expect(explicitDispatched).toBe(false);
       expect(sessionReply).toHaveBeenCalledTimes(1);
     } finally {
-      releaseAutomatic?.('om_legacy_automatic_cleanup');
+      automaticReply.resolve('om_legacy_automatic_cleanup');
       ledger.close();
     }
   });
 
   it('serializes an in-flight main IPC text fallback with an explicit ledger retry', async () => {
+    vi.useRealTimers();
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     getBot('app_test').config.replyCardMode = 'unified';
@@ -9220,23 +9241,23 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     }, async () => { throw { response: { status: 400, data: { code: 230099, msg: 'main explicit rejected' } } }; })).rejects.toBeDefined();
 
     const committed: string[] = [];
-    let releaseText!: (messageId: string) => void;
-    let textStarted = false;
+    const textStarted = deferred<void>();
+    const textReply = deferred<string>();
     let sentTextBody = '';
     initWorkerPool({
       sessionReply: async (_root: string, body: string, kind: string) => {
         if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'main explicit rejected on replay' } } };
-        textStarted = true;
         sentTextBody = body;
-        return await new Promise<string>(resolve => {
-          releaseText = messageId => { committed.push(messageId); resolve(messageId); };
-        });
+        textStarted.resolve();
+        const messageId = await textReply.promise;
+        committed.push(messageId);
+        return messageId;
       },
       getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
     });
     __testOnly_setupWorkerHandlers(ds, ds.worker!);
     (ds.worker as any).emit('message', { ...finalOutputMsg(), sessionId: 'sid-final-out', turnId, content: 'Main automatic bridge B' });
-    await vi.waitFor(() => expect(textStarted).toBe(true));
+    await textStarted.promise;
 
     const ledger = new TurnSendLedger(config.session.dataDir);
     let explicitDispatched = false;
@@ -9251,18 +9272,17 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         },
         { fenced: true, providerUuid: 'brc_main_explicit_retry', reuseExistingFinal: true },
       );
-      await vi.advanceTimersByTimeAsync(1_000);
+      await expectPendingSend(explicit);
       expect(explicitDispatched).toBe(false);
-      let explicitResult: Awaited<typeof explicit> | undefined;
-      void explicit.then(result => { explicitResult = result; });
-      releaseText('om_main_serialized_text');
-      await vi.waitFor(() => expect(explicitResult).toBeDefined());
-      expect(explicitResult!.messageId).toBe('om_main_explicit_retry_card');
+      textReply.resolve('om_main_serialized_text');
+      const explicitResult = await explicit;
+      expect(explicitResult.messageId).toBe('om_main_explicit_retry_card');
       expect(explicitDispatched).toBe(true);
       expect(committed).toEqual(['om_main_serialized_text', 'om_main_explicit_retry_card']);
       expect(sentTextBody).not.toContain(explicitText);
       expect(sentTextBody).not.toContain('Main automatic bridge B');
     } finally {
+      textReply.resolve('om_main_serialized_cleanup');
       ledger.close();
     }
   });

@@ -81,6 +81,7 @@ const FAKE_ACP_SCRIPT = `
 import { appendFileSync, closeSync, openSync, unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { devNull } from 'node:os';
 
 const logFile = process.env.FAKE_ACP_LOG;
 const leaseFile = process.env.FAKE_ACP_LEASE;
@@ -164,6 +165,9 @@ const keepAlive = () => {
 const closeStdoutFd = () => {
   try {
     closeSync(1);
+    // Keep fd 1 occupied after closing the pipe. Otherwise libuv can reuse it
+    // for an internal handle and abort before the fake child writes stderr.
+    openSync(devNull, 'w');
     log({ event: 'stdout_closed' });
   } catch (err) {
     log({ event: 'stdout_close_error', error: String(err) });
@@ -175,6 +179,11 @@ for await (const line of rl) {
   const msg = JSON.parse(line);
   log({ method: msg.method, id: msg.id });
   const { method, id, params } = msg;
+
+  if (method === 'test/stdout-observed') {
+    process.stderr.write('crash after stdout eof\\n', () => process.exit(1));
+    continue;
+  }
 
   if (method === 'initialize') {
     send({
@@ -262,10 +271,6 @@ for await (const line of rl) {
 
     if (text === 'eof-then-fast-exit') {
       closeStdoutFd();
-      setTimeout(() => {
-        writeErr('crash after stdout eof\\n');
-        setTimeout(() => process.exit(1), 10);
-      }, 15);
       continue;
     }
 
@@ -483,7 +488,11 @@ describe('AtomcodeAcpConnection premature stdout EOF, reaping, and wireClosed re
   });
 
   it('preserves atomcode_acp_process_exited and stderr diagnostics when stdout closes right before a normal crash exit', async () => {
-    installDirectDetachedSpawn();
+    // Only let the real child exit once the parent has observed EOF. Keep the
+    // parent's drain clock still while the OS delivers stderr and exit events.
+    installDirectDetachedSpawn(child => {
+      child.stdout.once('end', () => child.stdin.write('{"method":"test/stdout-observed"}\n'));
+    });
     const f = createFakeAcp();
     const session = new AtomcodeAcpSession({
       executable: f.bin,
@@ -492,6 +501,7 @@ describe('AtomcodeAcpConnection premature stdout EOF, reaping, and wireClosed re
       permission: 'full',
       idleTimeoutMs: 30_000,
     });
+    vi.useFakeTimers();
     try {
       await expect(session.runTurn({
         content: 'eof-then-fast-exit',
@@ -500,6 +510,7 @@ describe('AtomcodeAcpConnection premature stdout EOF, reaping, and wireClosed re
         /atomcode_acp_process_exited:.*crash after stdout eof/,
       );
     } finally {
+      vi.useRealTimers();
       await session.close(false);
     }
   });
