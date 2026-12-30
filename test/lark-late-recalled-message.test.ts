@@ -1,0 +1,1598 @@
+/**
+ * Regression tests for skipping late first-time Feishu/Lark `im.message.receive_v1`
+ * redeliveries of messages that were already recalled or deleted before arrival.
+ *
+ * Covers both pure unit behavior (`checkLateInboundMessageRecalled`) and full
+ * real-entry integration through `createLarkEventDispatcherRuntime` against a
+ * real local loopback Fake Feishu HTTP server, real `getMessageDetail`/`larkGet`,
+ * real disk-backed `seen-message-store`, real SQLite `group-context-store`,
+ * real `visible-thread-fallback`, real `BotLoopBreaker`, real `BotRoundGuardStore`,
+ * and real `InputCaptureRuntime`.
+ */
+import './helpers/require-fenced-data-dir.js';
+import { rmSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const transports = vi.hoisted(() => new Map<string, { dispatcher: any; lifecycle: any }>());
+
+vi.mock('../src/im/lark/transport/connection.js', () => ({
+  startLarkConnection: vi.fn((appId: string, _secret: string, dispatcher: any, _brand: unknown, lifecycle: any) => {
+    transports.set(appId, { dispatcher, lifecycle });
+    return { close: vi.fn(), isConnected: () => true, switchDomain: () => false };
+  }),
+}));
+
+import { __testOnly_resetBotRegistry, registerBot, type BotConfig } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import { setSessionHistoryLiveObserver } from '../src/dashboard/session-history-live-bridge.js';
+import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
+import { MessageWithdrawnError } from '../src/im/lark/client.js';
+import {
+  __recoverDurablePrimaryIngressOnceForTest,
+  __resetChatStatsForTest,
+  __resetEventClaimsForTest,
+  createLarkEventDispatcherRuntime,
+  markForwardFollowupsSessionsReady,
+  type EventHandlers,
+} from '../src/im/lark/event-dispatcher.js';
+import {
+  LATE_INBOUND_RECALL_CHECK_AGE_MS,
+  checkLateInboundMessageRecalled,
+  isLateInboundMessageAge,
+  isMessagePayloadMarkedDeleted,
+} from '../src/im/lark/late-recalled-message.js';
+import {
+  LARK_CODE_APP_SCOPE_MISSING,
+  LARK_CODE_FREQUENCY_LIMITED,
+  LARK_CODE_MESSAGE_DELETED,
+  LARK_CODE_MESSAGE_INVISIBLE,
+  LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_MONTHLY_QUOTA_EXCEEDED,
+  LarkApiError,
+} from '../src/im/lark/lark-errors.js';
+import {
+  clearVisibleThreadMessages,
+  getVisibleThreadMessage,
+  rememberVisibleThreadMessage,
+} from '../src/im/lark/visible-thread-fallback.js';
+import { BotLoopBreaker, botLoopKey } from '../src/services/bot-loop-breaker.js';
+import { getBotRoundGuardStore, invalidateBotRoundGuardStore } from '../src/services/bot-round-guard.js';
+import {
+  _resetGroupContextIngestForTest,
+  setGroupContextSettingsResolver,
+} from '../src/services/group-context-ingest.js';
+import {
+  _resetGroupContextStoreForTest,
+  listGroupContextMessages,
+} from '../src/services/group-context-store.js';
+import {
+  _resetCacheForTest as resetSeenMessages,
+} from '../src/services/seen-message-store.js';
+import {
+  isSubstituteEnabledForChat,
+} from '../src/services/substitute-chat-toggle-store.js';
+import { _resetCacheForTest as resetTriggeredMessages } from '../src/services/triggered-message-store.js';
+import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
+
+// ─── Part A: Pure unit tests ────────────────────────────────────────────────
+
+describe('checkLateInboundMessageRecalled (unit)', () => {
+  const NOW = 1_750_000_000_000;
+  const LATE_TIME = String(NOW - LATE_INBOUND_RECALL_CHECK_AGE_MS - 60_000);
+  const FRESH_TIME = String(NOW - 10_000);
+
+  it('skips lookup for fresh, boundary-age, future, or unparseable createTime and missing messageId', async () => {
+    const getMessageDetail = vi.fn(async () => ({ items: [{ message_id: 'om_any', deleted: true }] }));
+
+    for (const [label, messageId, createTime] of [
+      ['fresh', 'om_fresh', FRESH_TIME],
+      ['exact boundary', 'om_boundary', String(NOW - LATE_INBOUND_RECALL_CHECK_AGE_MS)],
+      ['future skew', 'om_future', String(NOW + 30_000)],
+      ['missing createTime', 'om_no_time', undefined],
+      ['empty createTime', 'om_empty_time', ''],
+      ['whitespace createTime', 'om_blank_time', '   '],
+      ['non-numeric createTime', 'om_nan_time', 'not-a-timestamp'],
+      ['zero createTime', 'om_zero_time', '0'],
+      ['negative createTime', 'om_neg_time', '-1000'],
+      ['missing messageId', '', LATE_TIME],
+      ['undefined messageId', undefined, LATE_TIME],
+    ] as const) {
+      const result = await checkLateInboundMessageRecalled({
+        larkAppId: 'cli_unit_1',
+        messageId,
+        chatId: 'oc_chat_1',
+        createTime,
+        now: NOW,
+        getMessageDetail,
+      });
+      expect(result.gone, label).toBe(false);
+    }
+
+    expect(getMessageDetail).not.toHaveBeenCalled();
+    expect(isLateInboundMessageAge(FRESH_TIME, NOW)).toBe(false);
+    expect(isLateInboundMessageAge(LATE_TIME, NOW)).toBe(true);
+    expect(isLateInboundMessageAge('   ', NOW)).toBe(false);
+    expect(isMessagePayloadMarkedDeleted({ deleted: true })).toBe(true);
+    expect(isMessagePayloadMarkedDeleted({ recalled: true })).toBe(true);
+    expect(isMessagePayloadMarkedDeleted({ is_recalled: true })).toBe(true);
+    expect(isMessagePayloadMarkedDeleted({ deleted: false })).toBe(false);
+  });
+
+  it.each([
+    [
+      'readback item deleted=true (ignoring unrelated child items)',
+      async () => ({
+        items: [
+          { message_id: 'om_child', chat_id: 'oc_chat_1', deleted: false },
+          { message_id: 'om_target', chat_id: 'oc_chat_1', deleted: true },
+        ],
+      }),
+      'readback_deleted',
+    ],
+    [
+      'readback item is_recalled=true',
+      async () => ({ items: [{ message_id: 'om_target', chat_id: 'oc_chat_1', is_recalled: true }] }),
+      'readback_deleted',
+    ],
+    [
+      'readback item recalled=true',
+      async () => ({ items: [{ message_id: 'om_target', chat_id: 'oc_chat_1', recalled: true }] }),
+      'readback_deleted',
+    ],
+    [
+      'LarkApiError 230011 (withdrawn)',
+      async () => { throw new LarkApiError('Failed to get message (code: 230011)', LARK_CODE_MESSAGE_WITHDRAWN); },
+      'error_withdrawn',
+    ],
+    [
+      'Axios HTTP 400 with code 230011',
+      async () => {
+        const err: any = new Error('Request failed with status code 400');
+        err.response = { status: 400, data: { code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn' } };
+        throw err;
+      },
+      'error_withdrawn',
+    ],
+    [
+      'MessageWithdrawnError',
+      async () => { throw new MessageWithdrawnError('om_target'); },
+      'error_withdrawn',
+    ],
+    [
+      'LarkApiError 230110 (deleted)',
+      async () => { throw new LarkApiError('Failed to get message (code: 230110)', LARK_CODE_MESSAGE_DELETED); },
+      'error_deleted',
+    ],
+    [
+      'Axios HTTP 400 with code 230110',
+      async () => {
+        const err: any = new Error('Request failed with status code 400');
+        err.response = { status: 400, data: { code: LARK_CODE_MESSAGE_DELETED, msg: 'deleted' } };
+        throw err;
+      },
+      'error_deleted',
+    ],
+  ])('returns gone=true on authoritative confirmation: %s', async (_label, impl, expectedReason) => {
+    const getMessageDetail = vi.fn(impl);
+    const result = await checkLateInboundMessageRecalled({
+      larkAppId: 'cli_unit_1',
+      messageId: 'om_target',
+      chatId: 'oc_chat_1',
+      createTime: LATE_TIME,
+      now: NOW,
+      getMessageDetail,
+    });
+    expect(result).toEqual({ gone: true, reason: expectedReason });
+    expect(getMessageDetail).toHaveBeenCalledTimes(1);
+    expect(getMessageDetail).toHaveBeenCalledWith(
+      'cli_unit_1',
+      'om_target',
+      expect.objectContaining({
+        userCardContent: false,
+        timeoutMs: expect.any(Number),
+        signal: expect.any(AbortSignal),
+      }),
+    );
+  });
+
+  it.each([
+    [
+      'message still exists (deleted: false)',
+      async () => ({ items: [{ message_id: 'om_target', chat_id: 'oc_chat_1', deleted: false }] }),
+      'present',
+    ],
+    [
+      'only a different merge_forward child is deleted',
+      async () => ({
+        items: [
+          { message_id: 'om_other_child', chat_id: 'oc_chat_1', deleted: true },
+          { message_id: 'om_target', chat_id: 'oc_chat_1', deleted: false },
+        ],
+      }),
+      'present',
+    ],
+    [
+      'target message missing from items',
+      async () => ({ items: [{ message_id: 'om_other', chat_id: 'oc_chat_1', deleted: true }] }),
+      'unconfirmed',
+    ],
+    [
+      'returned item chat_id disagrees with expected chatId',
+      async () => ({ items: [{ message_id: 'om_target', chat_id: 'oc_other_chat', deleted: true }] }),
+      'unconfirmed',
+    ],
+    [
+      'permission denied (99991672)',
+      async () => { throw new LarkApiError('Access denied (code: 99991672)', LARK_CODE_APP_SCOPE_MISSING); },
+      'lookup_failed',
+    ],
+    [
+      'rate limited (99991400)',
+      async () => { throw new LarkApiError('rate limited (code: 99991400)', LARK_CODE_FREQUENCY_LIMITED); },
+      'lookup_failed',
+    ],
+    [
+      'monthly quota exceeded (99991403)',
+      async () => { throw new LarkApiError('quota exceeded (code: 99991403)', LARK_CODE_MONTHLY_QUOTA_EXCEEDED); },
+      'lookup_failed',
+    ],
+    [
+      'message invisible (230050)',
+      async () => { throw new LarkApiError('invisible (code: 230050)', LARK_CODE_MESSAGE_INVISIBLE); },
+      'lookup_failed',
+    ],
+    [
+      'HTTP 500 server error',
+      async () => {
+        const err: any = new Error('Internal Server Error');
+        err.response = { status: 500, data: { code: 99991500, msg: 'internal' } };
+        throw err;
+      },
+      'lookup_failed',
+    ],
+    [
+      'plain Error mentioning 230011 in free text without structured code',
+      async () => { throw new Error('proxy text mentioning 230011 is not a structured Lark code'); },
+      'lookup_failed',
+    ],
+  ])('fails open (gone=false) when %s', async (_label, impl, expectedReason) => {
+    const result = await checkLateInboundMessageRecalled({
+      larkAppId: 'cli_unit_1',
+      messageId: 'om_target',
+      chatId: 'oc_chat_1',
+      createTime: LATE_TIME,
+      now: NOW,
+      getMessageDetail: vi.fn(impl),
+    });
+    expect(result.gone).toBe(false);
+    expect(result.reason).toBe(expectedReason);
+  });
+
+  it('bounds hung lookups with a hard timeout, aborts the signal, and suppresses late rejections', async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      let rejectLater!: (err: Error) => void;
+      const getMessageDetail = vi.fn((_app: string, _id: string, opts: { signal?: AbortSignal }) => {
+        capturedSignal = opts.signal;
+        return new Promise((_resolve, reject) => {
+          rejectLater = reject;
+        });
+      });
+
+      const pending = checkLateInboundMessageRecalled({
+        larkAppId: 'cli_unit_1',
+        messageId: 'om_hung',
+        chatId: 'oc_chat_1',
+        createTime: LATE_TIME,
+        now: NOW,
+        timeoutMs: 250,
+        getMessageDetail,
+      });
+
+      await vi.advanceTimersByTimeAsync(250);
+      const result = await pending;
+      expect(result).toEqual({ gone: false, reason: 'timeout' });
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Late rejection after timeout must not surface as unhandledRejection.
+      rejectLater(new Error('late socket close'));
+      await Promise.resolve();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('propagates parent AbortSignal cancellation cleanly without waiting for timeout', async () => {
+    const parent = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+    const getMessageDetail = vi.fn((_app: string, _id: string, opts: { signal?: AbortSignal }) => {
+      capturedSignal = opts.signal;
+      return new Promise(() => {});
+    });
+
+    const pending = checkLateInboundMessageRecalled({
+      larkAppId: 'cli_unit_1',
+      messageId: 'om_abort',
+      chatId: 'oc_chat_1',
+      createTime: LATE_TIME,
+      now: NOW,
+      timeoutMs: 10_000,
+      signal: parent.signal,
+      getMessageDetail,
+    });
+
+    parent.abort(new Error('leadership lost'));
+    const result = await pending;
+    expect(result).toEqual({ gone: false, reason: 'aborted' });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+});
+
+// ─── Part B: End-to-end integration against real event-dispatcher + fake Feishu HTTP server ───
+
+type FakeMessageBehavior =
+  | { kind: 'item'; item: Record<string, unknown> }
+  | { kind: 'httpError'; status: number; code: number; msg: string }
+  | { kind: 'codeError'; code: number; msg: string }
+  | { kind: 'destroySocket' }
+  | { kind: 'hold'; release: Promise<void>; onHit?: () => void; thenItem?: Record<string, unknown> };
+
+interface RecordedLookup {
+  appId: string;
+  messageId: string;
+  query: string;
+}
+
+interface RecordedOutbound {
+  op: 'reply' | 'create' | 'forward';
+  appId: string;
+  targetId?: string;
+}
+
+describe('late recalled inbound redelivery via real event-dispatcher entry', () => {
+  const USER_OPEN_ID = 'ou_test_owner_001';
+  const STRANGER_OPEN_ID = 'ou_test_stranger_002';
+  const TEAMMATE_OPEN_ID = 'ou_test_teammate_003';
+  const PEER_BOT_APP_ID = 'cli_peer_bot_009';
+  const PEER_BOT_OPEN_ID = 'ou_peer_bot_009';
+
+  let server: http.Server;
+  let baseUrl = '';
+  let appSeq = 0;
+
+  const tokenToApp = new Map<string, string>();
+  const chatModes = new Map<string, 'p2p' | 'group' | 'topic'>();
+  const chatHistoryRows = new Map<string, Record<string, unknown>[]>();
+  const listedChats = new Map<string, Array<{ chat_id: string; name: string; chat_status?: string; chat_mode?: string }>>();
+  const messageBehaviors = new Map<string, FakeMessageBehavior>();
+  const lookupLog: RecordedLookup[] = [];
+  const outboundCalls: RecordedOutbound[] = [];
+  const cleanups: Array<() => void> = [];
+
+  const behaviorKey = (appId: string, messageId: string) => `${appId}\0${messageId}`;
+
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        if (url.pathname === '/open-apis/auth/v3/tenant_access_token/internal') {
+          let appId = 'unknown';
+          try { appId = JSON.parse(body || '{}').app_id ?? 'unknown'; } catch { /* ignore */ }
+          const token = `tok_${appId}`;
+          tokenToApp.set(token, appId);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 0, msg: 'ok', tenant_access_token: token, expire: 7200 }));
+          return;
+        }
+
+        const auth = String(req.headers.authorization ?? '');
+        const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        const appId = tokenToApp.get(token) ?? 'unknown';
+
+        if (req.method === 'GET' && url.pathname === '/open-apis/im/v1/chats') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 0, msg: 'ok', data: { items: listedChats.get(appId) ?? [], has_more: false } }));
+          return;
+        }
+
+        if (req.method === 'GET' && url.pathname === '/open-apis/im/v1/messages') {
+          const containerId = url.searchParams.get('container_id') ?? '';
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 0, msg: 'ok', data: { items: chatHistoryRows.get(containerId) ?? [], has_more: false } }));
+          return;
+        }
+
+        const chatMatch = /^\/open-apis\/im\/v1\/chats\/([^/]+)$/.exec(url.pathname);
+        if (req.method === 'GET' && chatMatch) {
+          const chatId = decodeURIComponent(chatMatch[1]!);
+          const mode = chatModes.get(chatId) ?? 'group';
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            code: 0,
+            msg: 'ok',
+            data: {
+              chat_id: chatId,
+              chat_mode: mode,
+              name: 'SyntheticChat',
+              ...(mode === 'p2p' ? { user_count: '1', bot_count: '1' } : { user_count: '3', bot_count: '2' }),
+            },
+          }));
+          return;
+        }
+
+        const msgMatch = /^\/open-apis\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname);
+        if (req.method === 'GET' && msgMatch) {
+          const messageId = decodeURIComponent(msgMatch[1]!);
+          lookupLog.push({ appId, messageId, query: url.search });
+          const behavior = messageBehaviors.get(behaviorKey(appId, messageId))
+            ?? messageBehaviors.get(messageId);
+          if (!behavior) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 0, msg: 'ok', data: { items: [] } }));
+            return;
+          }
+          if (behavior.kind === 'destroySocket') {
+            req.socket.destroy();
+            return;
+          }
+          if (behavior.kind === 'hold') {
+            behavior.onHit?.();
+            void behavior.release.then(() => {
+              if (!res.writableEnded) {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({
+                  code: 0,
+                  msg: 'ok',
+                  data: { items: behavior.thenItem ? [behavior.thenItem] : [] },
+                }));
+              }
+            });
+            return;
+          }
+          if (behavior.kind === 'httpError') {
+            res.writeHead(behavior.status, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: behavior.code, msg: behavior.msg }));
+            return;
+          }
+          if (behavior.kind === 'codeError') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: behavior.code, msg: behavior.msg }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 0, msg: 'ok', data: { items: [behavior.item] } }));
+          return;
+        }
+
+        const forwardMatch = /^\/open-apis\/im\/v1\/messages\/([^/]+)\/forward$/.exec(url.pathname);
+        if (req.method === 'POST' && forwardMatch) {
+          const messageId = decodeURIComponent(forwardMatch[1]!);
+          outboundCalls.push({ op: 'forward', appId, targetId: messageId });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            code: 0,
+            msg: 'ok',
+            data: {
+              message_id: `om_out_fwd_${outboundCalls.length}`,
+              chat_id: `oc_dm_fwd_${outboundCalls.length}`,
+              msg_type: 'text',
+              body: { content: JSON.stringify({ text: 'forwarded' }) },
+            },
+          }));
+          return;
+        }
+
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 404, msg: `unhandled ${req.method} ${url.pathname}` }));
+      });
+    });
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  beforeEach(() => {
+    tokenToApp.clear();
+    chatModes.clear();
+    chatHistoryRows.clear();
+    listedChats.clear();
+    messageBehaviors.clear();
+    lookupLog.length = 0;
+    outboundCalls.length = 0;
+    transports.clear();
+    setSessionHistoryLiveObserver(undefined);
+    resetAssistantMultiUserNoticesForTest();
+    rmSync(join(config.session.dataDir, 'substitute-chat-toggles.json'), { force: true });
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    __resetChatStatsForTest();
+    __resetAnchorQueues();
+    resetSeenMessages();
+    resetTriggeredMessages();
+    _resetGroupContextIngestForTest();
+    clearVisibleThreadMessages();
+  });
+
+  afterEach(() => {
+    while (cleanups.length > 0) cleanups.pop()!();
+    setSessionHistoryLiveObserver(undefined);
+    resetAssistantMultiUserNoticesForTest();
+    rmSync(join(config.session.dataDir, 'substitute-chat-toggles.json'), { force: true });
+    _resetGroupContextStoreForTest();
+    _resetGroupContextIngestForTest();
+    invalidateBotRoundGuardStore(config.session.dataDir);
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    __resetChatStatsForTest();
+    __resetAnchorQueues();
+    resetSeenMessages();
+    resetTriggeredMessages();
+    clearVisibleThreadMessages();
+  });
+
+  interface TestBot {
+    appId: string;
+    botOpenId: string;
+    woke: Array<{ handler: 'new-topic' | 'thread-reply'; messageId: string; chatId: string; forwardSeedId?: string }>;
+    runtime: ReturnType<typeof createLarkEventDispatcherRuntime>;
+    receive: (event: any) => any;
+    recall: (event: any) => any;
+    update: (event: any) => any;
+  }
+
+  function createBot(opts: {
+    appId?: string;
+    botOpenId?: string;
+    allowedUsers?: string[];
+    configPatch?: Partial<BotConfig>;
+    runtimeOptions?: Parameters<typeof createLarkEventDispatcherRuntime>[5];
+    handlersPatch?: Partial<EventHandlers>;
+  } = {}): TestBot {
+    appSeq += 1;
+    const appId = opts.appId ?? `cli_late_recall_${appSeq}`;
+    const botOpenId = opts.botOpenId ?? `ou_bot_late_${appSeq}`;
+    const state = registerBot({
+      name: `Bot${appSeq}`,
+      larkAppId: appId,
+      larkAppSecret: `sec_${appId}`,
+      cliId: 'claude-code',
+      allowedUsers: opts.allowedUsers ?? [USER_OPEN_ID],
+      openApiBaseUrl: baseUrl,
+      ...opts.configPatch,
+    });
+    state.botOpenId = botOpenId;
+    state.botName = `Bot${appSeq}`;
+    // Intercept SDK outbound write primitives on the real client so replyMessage /
+    // sendUserMessage / forwardMessageReceipt actually succeed & record calls without
+    // tripping @larksuiteoapi/node-sdk's `:port` path-param parser on 127.0.0.1:<port>,
+    // while keeping ALL read APIs (getMessageDetail/larkGet/getChatInfo) 100% live HTTP.
+    const msgApi = (state.client as any).im.v1.message;
+    msgApi.reply = async (args: any) => {
+      outboundCalls.push({ op: 'reply', appId, targetId: args?.path?.message_id });
+      return { code: 0, msg: 'ok', data: { message_id: `om_out_reply_${outboundCalls.length}` } };
+    };
+    msgApi.create = async (args: any) => {
+      outboundCalls.push({ op: 'create', appId, targetId: args?.data?.receive_id });
+      return { code: 0, msg: 'ok', data: { message_id: `om_out_create_${outboundCalls.length}`, chat_id: `oc_dm_${outboundCalls.length}` } };
+    };
+    msgApi.forward = async (args: any) => {
+      outboundCalls.push({ op: 'forward', appId, targetId: args?.path?.message_id });
+      return {
+        code: 0,
+        msg: 'ok',
+        data: {
+          message_id: `om_out_fwd_${outboundCalls.length}`,
+          chat_id: `oc_dm_fwd_${outboundCalls.length}`,
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: 'forwarded' }) },
+        },
+      };
+    };
+
+    markForwardFollowupsSessionsReady(appId);
+
+    const woke: TestBot['woke'] = [];
+    const handlers: EventHandlers = {
+      handleNewTopic: async (_data, ctx) => {
+        woke.push({
+          handler: 'new-topic',
+          messageId: ctx.messageId,
+          chatId: ctx.chatId,
+          ...(ctx.forwardSeedData?.message?.message_id ? { forwardSeedId: ctx.forwardSeedData.message.message_id } : {}),
+        });
+        if (ctx.ingressAdmission) ctx.ingressAdmission.admitted = true;
+      },
+      handleThreadReply: async (_data, ctx) => {
+        woke.push({
+          handler: 'thread-reply',
+          messageId: ctx.messageId,
+          chatId: ctx.chatId,
+          ...(ctx.forwardSeedData?.message?.message_id ? { forwardSeedId: ctx.forwardSeedData.message.message_id } : {}),
+        });
+        if (ctx.ingressAdmission) ctx.ingressAdmission.admitted = true;
+      },
+      handleCardAction: async () => undefined,
+      isSessionOwner: () => false,
+      resolveDurableSession: (ctx) => ({
+        sessionId: `sess_${ctx.anchor}`,
+        larkAppId: appId,
+        chatId: ctx.chatId,
+        scope: ctx.scope,
+        anchor: ctx.anchor,
+        status: 'active',
+      } as any),
+      ...opts.handlersPatch,
+    };
+    const runtime = createLarkEventDispatcherRuntime(
+      appId,
+      `sec_${appId}`,
+      handlers,
+      'feishu',
+      undefined,
+      opts.runtimeOptions ?? {},
+    );
+    runtime.connect();
+    cleanups.push(() => runtime.close());
+    const dispatcher = transports.get(appId)!.dispatcher;
+    return {
+      appId,
+      botOpenId,
+      woke,
+      runtime,
+      receive: (event: any) => dispatcher.handles.get('im.message.receive_v1')(event),
+      recall: (event: any) => dispatcher.handles.get('im.message.recalled_v1')(event),
+      update: (event: any) => dispatcher.handles.get('im.message.updated_v1')(event),
+    };
+  }
+
+  const dmEvent = (messageId: string, chatId: string, text: string, createTime: string, openId = USER_OPEN_ID) => ({
+    header: { event_id: `evt_${messageId}_${Math.random().toString(36).slice(2, 6)}`, event_type: 'im.message.receive_v1' },
+    sender: { sender_id: { open_id: openId }, sender_type: 'user' },
+    message: {
+      message_id: messageId,
+      chat_id: chatId,
+      chat_type: 'p2p',
+      message_type: 'text',
+      create_time: createTime,
+      content: JSON.stringify({ text }),
+    },
+  });
+
+  const groupEvent = (
+    messageId: string,
+    chatId: string,
+    text: string,
+    createTime: string,
+    opts: {
+      openId?: string;
+      senderType?: 'user' | 'app';
+      senderAppId?: string;
+      mentionBotOpenId?: string;
+      extraMentions?: Array<{ key: string; name: string; id: { open_id: string } }>;
+      rootId?: string;
+      parentId?: string;
+      threadId?: string;
+      messageType?: string;
+      rawContent?: string;
+    } = {},
+  ) => ({
+    header: { event_id: `evt_${messageId}_${Math.random().toString(36).slice(2, 6)}`, event_type: 'im.message.receive_v1' },
+    sender: {
+      sender_id: {
+        open_id: opts.openId ?? USER_OPEN_ID,
+        ...(opts.senderAppId ? { app_id: opts.senderAppId } : {}),
+      },
+      sender_type: opts.senderType ?? 'user',
+    },
+    message: {
+      message_id: messageId,
+      chat_id: chatId,
+      chat_type: 'group',
+      message_type: opts.messageType ?? 'text',
+      create_time: createTime,
+      ...(opts.rootId ? { root_id: opts.rootId } : {}),
+      ...(opts.parentId ? { parent_id: opts.parentId } : {}),
+      ...(opts.threadId ? { thread_id: opts.threadId } : {}),
+      content: opts.rawContent ?? JSON.stringify({ text: opts.mentionBotOpenId ? `@_user_1 ${text}` : text }),
+      ...(opts.mentionBotOpenId || opts.extraMentions
+        ? {
+            mentions: [
+              ...(opts.mentionBotOpenId
+                ? [{ key: '@_user_1', name: 'Bot', id: { open_id: opts.mentionBotOpenId } }]
+                : []),
+              ...(opts.extraMentions ?? []),
+            ],
+          }
+        : {}),
+    },
+  });
+
+  const sentAgo = (ms: number) => String(Date.now() - ms);
+
+  it.each([
+    [
+      'readback deleted=true',
+      (id: string, chatId: string): FakeMessageBehavior => ({
+        kind: 'item',
+        item: { message_id: id, chat_id: chatId, msg_type: 'text', deleted: true, body: { content: 'This message was recalled' } },
+      }),
+    ],
+    [
+      'HTTP 400 code 230011 (withdrawn)',
+      (): FakeMessageBehavior => ({ kind: 'httpError', status: 400, code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn' }),
+    ],
+    [
+      'HTTP 200 code 230110 (deleted)',
+      (): FakeMessageBehavior => ({ kind: 'codeError', code: LARK_CODE_MESSAGE_DELETED, msg: 'deleted' }),
+    ],
+  ])('skips late recalled DM and group @mention (%s) and delivers a subsequent normal question', async (_label, makeBehavior) => {
+    const bot = createBot();
+    const dmChat = 'oc_dm_recalled';
+    const grpChat = 'oc_grp_recalled';
+    chatModes.set(dmChat, 'p2p');
+    chatModes.set(grpChat, 'group');
+
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_dm_old_gone'), makeBehavior('om_dm_old_gone', dmChat));
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_grp_old_gone'), makeBehavior('om_grp_old_gone', grpChat));
+
+    const lateTime = sentAgo(65 * 60_000);
+    const freshTime = sentAgo(5_000);
+
+    bot.receive(dmEvent('om_dm_old_gone', dmChat, 'recalled DM question', lateTime));
+    bot.receive(dmEvent('om_dm_next', dmChat, 'normal DM follow-up', freshTime));
+    bot.receive(groupEvent('om_grp_old_gone', grpChat, 'recalled group question', lateTime, { mentionBotOpenId: bot.botOpenId }));
+    bot.receive(groupEvent('om_grp_next', grpChat, 'normal group follow-up', freshTime, { mentionBotOpenId: bot.botOpenId }));
+
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId).sort()).toEqual(['om_dm_next', 'om_grp_next']);
+    });
+
+    expect(outboundCalls).toEqual([]);
+    expect(lookupLog.map(l => l.messageId).sort()).toEqual(['om_dm_old_gone', 'om_grp_old_gone']);
+    expect(lookupLog.every(l => !l.query.includes('user_card_content'))).toBe(true);
+  });
+
+  it('delivers fresh messages without any readback lookup and delivers late still-existing messages once', async () => {
+    const bot = createBot();
+    const dmChat = 'oc_dm_controls';
+    chatModes.set(dmChat, 'p2p');
+
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_fresh_ok'), {
+      kind: 'item',
+      item: { message_id: 'om_fresh_ok', chat_id: dmChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_late_alive'), {
+      kind: 'item',
+      item: { message_id: 'om_late_alive', chat_id: dmChat, msg_type: 'text', deleted: false },
+    });
+
+    bot.receive(dmEvent('om_fresh_ok', dmChat, 'fresh prompt', sentAgo(5_000)));
+    bot.receive(dmEvent('om_late_alive', dmChat, 'late still-existing prompt', sentAgo(65 * 60_000)));
+
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_fresh_ok', 'om_late_alive']);
+    });
+    expect(lookupLog.map(l => l.messageId)).toEqual(['om_late_alive']);
+  });
+
+  it.each([
+    ['HTTP 500 server error', { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' } as FakeMessageBehavior],
+    ['permission denied (99991672)', { kind: 'httpError', status: 403, code: LARK_CODE_APP_SCOPE_MISSING, msg: 'no scope' } as FakeMessageBehavior],
+    ['rate limited (99991400)', { kind: 'httpError', status: 429, code: LARK_CODE_FREQUENCY_LIMITED, msg: 'rate limited' } as FakeMessageBehavior],
+    ['socket disconnect', { kind: 'destroySocket' } as FakeMessageBehavior],
+  ])('fails open and delivers a late message once when readback hits %s', async (_label, behavior) => {
+    const bot = createBot();
+    const dmChat = 'oc_dm_failopen';
+    chatModes.set(dmChat, 'p2p');
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_late_err'), behavior);
+
+    bot.receive(dmEvent('om_late_err', dmChat, 'important delayed prompt', sentAgo(10 * 60_000)));
+
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_late_err']);
+    });
+    expect(lookupLog.map(l => l.messageId)).toEqual(['om_late_err']);
+  });
+
+  it('does not query Feishu for unaddressed late group chatter or target-only /grant mentions', async () => {
+    const bot = createBot();
+    const grpChat = 'oc_grp_chatter';
+    chatModes.set(grpChat, 'group');
+
+    bot.receive(groupEvent('om_late_chatter', grpChat, 'just chatting without mention', sentAgo(15 * 60_000)));
+    // `@OtherBot /grant @ThisBot`: ThisBot is only the target of /grant, never addressed.
+    bot.receive(groupEvent('om_late_grant_target', grpChat, '', sentAgo(15 * 60_000), {
+      rawContent: JSON.stringify({ text: '@_user_1 /grant @_user_2' }),
+      extraMentions: [
+        { key: '@_user_1', name: 'OtherBot', id: { open_id: PEER_BOT_OPEN_ID } },
+        { key: '@_user_2', name: 'ThisBot', id: { open_id: bot.botOpenId } },
+      ],
+    }));
+    bot.receive(groupEvent('om_fresh_ping', grpChat, 'ping bot', sentAgo(2_000), { mentionBotOpenId: bot.botOpenId }));
+
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_fresh_ping']);
+    });
+    expect(lookupLog).toEqual([]);
+  });
+
+  it('keeps teammate group context intact, never persists recalled text, and emits live history recall', async () => {
+    const bot = createBot();
+    const grpChat = 'oc_grp_ctx_preserve';
+    chatModes.set(grpChat, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    const liveEvents: Array<{ kind: string; messageId?: string }> = [];
+    setSessionHistoryLiveObserver(ev => liveEvents.push({
+      kind: ev.kind,
+      messageId: ev.kind === 'recall' ? ev.messageId : ev.message?.message?.message_id,
+    }));
+
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_recalled_secret'), {
+      kind: 'item',
+      item: { message_id: 'om_recalled_secret', chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+
+    bot.receive(groupEvent('om_teammate_line', grpChat, 'release branch is ready', sentAgo(20_000), { openId: TEAMMATE_OPEN_ID }));
+    bot.receive(groupEvent('om_recalled_secret', grpChat, 'sensitive recalled prompt', sentAgo(65 * 60_000), { mentionBotOpenId: bot.botOpenId }));
+    bot.receive(groupEvent('om_real_ask', grpChat, 'what is the release status?', sentAgo(2_000), { mentionBotOpenId: bot.botOpenId }));
+
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_real_ask']);
+    });
+
+    const stored = listGroupContextMessages(bot.appId, grpChat).messages;
+    const teammateRow = stored.find(m => m.messageId === 'om_teammate_line');
+    const recalledRows = stored.filter(m => m.messageId === 'om_recalled_secret');
+    expect(teammateRow).toMatchObject({ deleted: false, text: 'release branch is ready' });
+    expect(recalledRows).toHaveLength(1);
+    expect(recalledRows[0]).toMatchObject({ deleted: true, text: '' });
+    expect(JSON.stringify(stored)).not.toContain('sensitive recalled prompt');
+    expect(liveEvents.some(e => e.kind === 'recall' && e.messageId === 'om_recalled_secret')).toBe(true);
+  });
+
+  it('deduplicates repeated redeliveries across restarts without extra lookups', async () => {
+    const appId = `cli_persist_restart_${++appSeq}`;
+    const botOpenId = `ou_bot_persist_${appSeq}`;
+    const dmChat = 'oc_dm_restart';
+    chatModes.set(dmChat, 'p2p');
+
+    messageBehaviors.set(behaviorKey(appId, 'om_dup_recalled'), {
+      kind: 'httpError',
+      status: 400,
+      code: LARK_CODE_MESSAGE_WITHDRAWN,
+      msg: 'withdrawn',
+    });
+    messageBehaviors.set(behaviorKey(appId, 'om_dup_alive'), {
+      kind: 'item',
+      item: { message_id: 'om_dup_alive', chat_id: dmChat, msg_type: 'text', deleted: false },
+    });
+
+    const firstBoot = createBot({ appId, botOpenId });
+    const lateTime = sentAgo(20 * 60_000);
+    firstBoot.receive(dmEvent('om_dup_recalled', dmChat, 'recalled once', lateTime));
+    firstBoot.receive(dmEvent('om_dup_alive', dmChat, 'alive once', lateTime));
+
+    await vi.waitFor(() => {
+      expect(firstBoot.woke.map(w => w.messageId)).toEqual(['om_dup_alive']);
+    });
+    expect(lookupLog.map(l => l.messageId)).toEqual(['om_dup_recalled', 'om_dup_alive']);
+
+    firstBoot.runtime.close();
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    resetSeenMessages();
+    resetTriggeredMessages();
+    transports.clear();
+
+    const secondBoot = createBot({ appId, botOpenId });
+    secondBoot.receive(dmEvent('om_dup_recalled', dmChat, 'recalled once', lateTime));
+    secondBoot.receive(dmEvent('om_dup_alive', dmChat, 'alive once', lateTime));
+    secondBoot.receive(dmEvent('om_after_restart', dmChat, 'fresh after restart', sentAgo(2_000)));
+
+    await vi.waitFor(() => {
+      expect(secondBoot.woke.map(w => w.messageId)).toEqual(['om_after_restart']);
+    });
+    expect(lookupLog.map(l => l.messageId)).toEqual(['om_dup_recalled', 'om_dup_alive']);
+  });
+
+  it('isolates lookups and outcomes across different apps and concurrent chats', async () => {
+    const botA = createBot();
+    const botB = createBot();
+    const sharedChat = 'oc_grp_multi_app';
+    const otherChat = 'oc_dm_other';
+    chatModes.set(sharedChat, 'group');
+    chatModes.set(otherChat, 'p2p');
+
+    messageBehaviors.set(behaviorKey(botA.appId, 'om_shared_late'), {
+      kind: 'item',
+      item: { message_id: 'om_shared_late', chat_id: sharedChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(botB.appId, 'om_shared_late'), {
+      kind: 'httpError',
+      status: 403,
+      code: LARK_CODE_APP_SCOPE_MISSING,
+      msg: 'no scope for app B',
+    });
+
+    const lateTime = sentAgo(30 * 60_000);
+    botA.receive(groupEvent('om_shared_late', sharedChat, 'late shared', lateTime, { mentionBotOpenId: botA.botOpenId }));
+    botB.receive(groupEvent('om_shared_late', sharedChat, 'late shared', lateTime, { mentionBotOpenId: botB.botOpenId }));
+    botA.receive(dmEvent('om_other_chat_fresh', otherChat, 'separate chat prompt', sentAgo(2_000)));
+
+    await vi.waitFor(() => {
+      expect(botA.woke.map(w => w.messageId)).toEqual(['om_other_chat_fresh']);
+      expect(botB.woke.map(w => w.messageId)).toEqual(['om_shared_late']);
+    });
+    expect(lookupLog).toEqual(expect.arrayContaining([
+      expect.objectContaining({ appId: botA.appId, messageId: 'om_shared_late' }),
+      expect.objectContaining({ appId: botB.appId, messageId: 'om_shared_late' }),
+    ]));
+    expect(lookupLog.filter(l => l.messageId === 'om_other_chat_fresh')).toEqual([]);
+  });
+
+  it('does not issue redundant readbacks for alive lark-history backfill events, but drops deleted payloads', async () => {
+    const bot = createBot();
+    const dmChat = 'oc_dm_history';
+    chatModes.set(dmChat, 'p2p');
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_from_history'), {
+      kind: 'item',
+      item: { message_id: 'om_from_history', chat_id: dmChat, msg_type: 'text', deleted: true },
+    });
+
+    const historyAlive = {
+      ...dmEvent('om_from_history', dmChat, 'backfilled prompt', sentAgo(45 * 60_000)),
+      __durableRecovery: { source: 'lark-history', ingressGap: true },
+    };
+    const historyDeleted = {
+      ...dmEvent('om_from_history_deleted', dmChat, 'already marked deleted', sentAgo(45 * 60_000)),
+      __durableRecovery: { source: 'lark-history' },
+    };
+    (historyDeleted.message as any).deleted = true;
+
+    bot.receive(historyDeleted);
+    bot.receive(historyAlive);
+
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_from_history']);
+    });
+    expect(lookupLog).toEqual([]);
+  });
+
+  it('skips late recalled dispatcher slash commands, group grant cards, p2p denied replies, and p2p owner-DM grants (with positive fresh controls)', async () => {
+    // 1. Dispatcher slash command (/substitute off) + group grant card + p2pDeniedReply
+    const bot1 = createBot({
+      configPatch: {
+        p2pDeniedReply: 'Unauthorized DM notice',
+        substituteMode: { enabled: true, targets: [{ openId: TEAMMATE_OPEN_ID }] },
+      },
+    });
+    const grpChat = 'oc_grp_cmd_guard';
+    const strangerDm1 = 'oc_dm_stranger_1';
+    chatModes.set(grpChat, 'group');
+    chatModes.set(strangerDm1, 'p2p');
+
+    const lateTime = sentAgo(30 * 60_000);
+    messageBehaviors.set(behaviorKey(bot1.appId, 'om_recalled_sub_cmd'), {
+      kind: 'item',
+      item: { message_id: 'om_recalled_sub_cmd', chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(bot1.appId, 'om_recalled_grp_grant'), {
+      kind: 'item',
+      item: { message_id: 'om_recalled_grp_grant', chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(bot1.appId, 'om_recalled_p2p_denied'), {
+      kind: 'httpError',
+      status: 400,
+      code: LARK_CODE_MESSAGE_WITHDRAWN,
+      msg: 'withdrawn',
+    });
+
+    bot1.receive(groupEvent('om_recalled_sub_cmd', grpChat, '/substitute off', lateTime, { mentionBotOpenId: bot1.botOpenId }));
+    bot1.receive(groupEvent('om_recalled_grp_grant', grpChat, 'stranger ask', lateTime, {
+      openId: STRANGER_OPEN_ID,
+      mentionBotOpenId: bot1.botOpenId,
+    }));
+    bot1.receive(dmEvent('om_recalled_p2p_denied', strangerDm1, 'stranger dm', lateTime, STRANGER_OPEN_ID));
+    bot1.receive(groupEvent('om_sentinel_1', grpChat, 'sentinel', sentAgo(1_000), { mentionBotOpenId: bot1.botOpenId }));
+
+    await vi.waitFor(() => {
+      expect(bot1.woke.map(w => w.messageId)).toEqual(['om_sentinel_1']);
+    });
+    await vi.waitFor(() => {
+      expect(lookupLog.map(l => l.messageId)).toEqual(expect.arrayContaining([
+        'om_recalled_sub_cmd',
+        'om_recalled_grp_grant',
+        'om_recalled_p2p_denied',
+      ]));
+    });
+    expect(isSubstituteEnabledForChat(bot1.appId, grpChat)).toBe(true);
+    expect(outboundCalls).toEqual([]);
+
+    // Positive fresh controls prove these exact paths DO mutate state / emit outbound calls when not recalled.
+    bot1.receive(groupEvent('om_fresh_sub_cmd', grpChat, '/substitute off', sentAgo(1_000), { mentionBotOpenId: bot1.botOpenId }));
+    bot1.receive(groupEvent('om_fresh_grp_grant', grpChat, 'stranger fresh', sentAgo(1_000), {
+      openId: STRANGER_OPEN_ID,
+      mentionBotOpenId: bot1.botOpenId,
+    }));
+    bot1.receive(dmEvent('om_fresh_p2p_denied', strangerDm1, 'stranger fresh dm', sentAgo(1_000), STRANGER_OPEN_ID));
+
+    await vi.waitFor(() => {
+      expect(isSubstituteEnabledForChat(bot1.appId, grpChat)).toBe(false);
+      expect(outboundCalls.some(c => c.targetId === 'om_fresh_grp_grant')).toBe(true);
+      expect(outboundCalls.some(c => c.targetId === 'om_fresh_p2p_denied')).toBe(true);
+    });
+
+    // 2. grantRequestToOwnerDm path (late recalled skipped vs fresh emits owner DM)
+    outboundCalls.length = 0;
+    const bot2 = createBot({ configPatch: { grantRequestToOwnerDm: true } });
+    const strangerDm2 = 'oc_dm_stranger_2';
+    chatModes.set(strangerDm2, 'p2p');
+    messageBehaviors.set(behaviorKey(bot2.appId, 'om_recalled_p2p_grant'), {
+      kind: 'item',
+      item: { message_id: 'om_recalled_p2p_grant', chat_id: strangerDm2, msg_type: 'text', deleted: true },
+    });
+
+    bot2.receive(dmEvent('om_recalled_p2p_grant', strangerDm2, 'recalled grant ask', lateTime, STRANGER_OPEN_ID));
+    bot2.receive(dmEvent('om_owner_sentinel_2', 'oc_dm_owner_2', 'sentinel', sentAgo(1_000), USER_OPEN_ID));
+    await vi.waitFor(() => {
+      expect(bot2.woke.map(w => w.messageId)).toEqual(['om_owner_sentinel_2']);
+      expect(lookupLog.some(l => l.messageId === 'om_recalled_p2p_grant')).toBe(true);
+    });
+    expect(outboundCalls).toEqual([]);
+
+    bot2.receive(dmEvent('om_fresh_p2p_grant', strangerDm2, 'fresh grant ask', sentAgo(1_000), STRANGER_OPEN_ID));
+    await vi.waitFor(() => {
+      expect(outboundCalls.some(c => c.appId === bot2.appId && c.targetId === USER_OPEN_ID)).toBe(true);
+    });
+  });
+
+  it('skips late recalled bot-to-bot @mentions, bot listeners, assistant multi-user notices, and oncall-private-intake across restarts', async () => {
+    const appId = `cli_secondary_stages_${++appSeq}`;
+    const botOpenId = `ou_secondary_${appSeq}`;
+    const grpChat = 'oc_grp_bot_stages';
+    const oncallChat = 'oc_grp_oncall_private';
+    chatModes.set(grpChat, 'group');
+    chatModes.set(oncallChat, 'group');
+
+    const bot = createBot({
+      appId,
+      botOpenId,
+      allowedUsers: [USER_OPEN_ID, PEER_BOT_OPEN_ID],
+      configPatch: {
+        oncallGroup: { enabled: true, chatIds: [oncallChat], privateIntakeChatIds: [oncallChat] },
+        groupMessageListenerOverrides: {
+          [grpChat]: {
+            mode: 'custom',
+            listener: {
+              enabled: true,
+              prompt: 'watch bot alerts',
+              senderPolicy: { mode: 'all_except_excluded', includeSenderTypes: ['bot'] },
+              messagePolicy: { includeMsgTypes: ['text'], scope: 'all' },
+              replyPolicy: { mode: 'thread', sessionMode: 'per_message' },
+            },
+          },
+        },
+      },
+    });
+
+    const lateTime = sentAgo(15 * 60_000);
+    messageBehaviors.set(behaviorKey(appId, 'om_bot_recalled'), {
+      kind: 'httpError',
+      status: 400,
+      code: LARK_CODE_MESSAGE_WITHDRAWN,
+      msg: 'withdrawn',
+    });
+    messageBehaviors.set(behaviorKey(appId, 'om_bot_listener_recalled'), {
+      kind: 'item',
+      item: { message_id: 'om_bot_listener_recalled', chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(appId, 'om_oncall_recalled'), {
+      kind: 'item',
+      item: { message_id: 'om_oncall_recalled', chat_id: oncallChat, msg_type: 'text', deleted: true },
+    });
+
+    bot.receive(groupEvent('om_bot_recalled', grpChat, 'peer bot ping', lateTime, {
+      openId: PEER_BOT_OPEN_ID,
+      senderType: 'app',
+      senderAppId: PEER_BOT_APP_ID,
+      mentionBotOpenId: botOpenId,
+    }));
+    bot.receive(groupEvent('om_bot_listener_recalled', grpChat, 'peer bot alert', lateTime, {
+      openId: PEER_BOT_OPEN_ID,
+      senderType: 'app',
+      senderAppId: PEER_BOT_APP_ID,
+    }));
+    bot.receive(groupEvent('om_oncall_recalled', oncallChat, 'private intake recalled', lateTime, {
+      mentionBotOpenId: botOpenId,
+    }));
+    bot.receive(groupEvent('om_grp_sentinel', grpChat, 'sentinel', sentAgo(1_000), { mentionBotOpenId: botOpenId }));
+
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_grp_sentinel']);
+      expect(lookupLog.some(l => l.messageId === 'om_oncall_recalled')).toBe(true);
+    });
+    expect(outboundCalls).toEqual([]);
+
+    // Restart + transient 500 on redelivery of the previously skipped oncall-private-intake must NOT forward.
+    bot.runtime.close();
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    resetSeenMessages();
+    resetTriggeredMessages();
+    transports.clear();
+
+    messageBehaviors.set(behaviorKey(appId, 'om_oncall_recalled'), {
+      kind: 'httpError',
+      status: 500,
+      code: 99991500,
+      msg: 'transient error',
+    });
+    const lookupsBeforeRestart = lookupLog.length;
+    const rebooted = createBot({
+      appId,
+      botOpenId,
+      allowedUsers: [USER_OPEN_ID, PEER_BOT_OPEN_ID],
+      configPatch: { oncallGroup: { enabled: true, chatIds: [oncallChat], privateIntakeChatIds: [oncallChat] } },
+    });
+    rebooted.receive(groupEvent('om_oncall_recalled', oncallChat, 'private intake recalled', lateTime, {
+      mentionBotOpenId: botOpenId,
+    }));
+    rebooted.receive(dmEvent('om_reboot_sentinel', 'oc_dm_reboot', 'ok', sentAgo(1_000)));
+    await vi.waitFor(() => {
+      expect(rebooted.woke.map(w => w.messageId)).toEqual(['om_reboot_sentinel']);
+    });
+    expect(lookupLog.length).toBe(lookupsBeforeRestart);
+    expect(outboundCalls).toEqual([]);
+
+    // Positive fresh control: a fresh oncall private-intake mention actually forwards to DM.
+    rebooted.receive(groupEvent('om_oncall_fresh', oncallChat, 'fresh private intake', sentAgo(1_000), {
+      mentionBotOpenId: botOpenId,
+    }));
+    await vi.waitFor(() => {
+      expect(outboundCalls.some(c => c.op === 'forward' && c.targetId === 'om_oncall_fresh')).toBe(true);
+    });
+
+    // Assistant multi-user group off: late recalled @mention neither replies nor writes group-context tombstone.
+    outboundCalls.length = 0;
+    const assistantBot = createBot({
+      configPatch: { assistantMode: true, assistantGroupChat: false },
+    });
+    const multiGrp = 'oc_grp_assistant_multi';
+    chatModes.set(multiGrp, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    messageBehaviors.set(behaviorKey(assistantBot.appId, 'om_assistant_recalled'), {
+      kind: 'item',
+      item: { message_id: 'om_assistant_recalled', chat_id: multiGrp, msg_type: 'text', deleted: true },
+    });
+    assistantBot.receive(groupEvent('om_assistant_recalled', multiGrp, 'recalled ping', lateTime, {
+      mentionBotOpenId: assistantBot.botOpenId,
+    }));
+    await vi.waitFor(() => {
+      expect(lookupLog.some(l => l.messageId === 'om_assistant_recalled')).toBe(true);
+    });
+    expect(outboundCalls).toEqual([]);
+    expect(listGroupContextMessages(assistantBot.appId, multiGrp).messages).toEqual([]);
+
+    // Positive fresh control: a fresh @mention in multi-user group DOES emit the assistant notice.
+    assistantBot.receive(groupEvent('om_assistant_fresh', multiGrp, 'fresh ping', sentAgo(1_000), {
+      mentionBotOpenId: assistantBot.botOpenId,
+    }));
+    await vi.waitFor(() => {
+      expect(outboundCalls.some(c => c.targetId === 'om_assistant_fresh')).toBe(true);
+    });
+  });
+
+  it('guards captureHumanInput against late recalled messages in both standalone and durable-primary', async () => {
+    const dmChat = 'oc_dm_capture';
+    chatModes.set(dmChat, 'p2p');
+    const lateTime = sentAgo(10 * 60_000);
+    const capturedStandalone: string[] = [];
+
+    const standaloneBot = createBot({
+      handlersPatch: {
+        hasPendingHumanInputCapture: (data) => data?.message?.chat_id === dmChat,
+        captureHumanInput: (data) => {
+          capturedStandalone.push(data.message.message_id);
+          return true;
+        },
+      },
+    });
+    messageBehaviors.set(behaviorKey(standaloneBot.appId, 'om_cap_recalled'), {
+      kind: 'item',
+      item: { message_id: 'om_cap_recalled', chat_id: dmChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(standaloneBot.appId, 'om_cap_alive'), {
+      kind: 'item',
+      item: { message_id: 'om_cap_alive', chat_id: dmChat, msg_type: 'text', deleted: false },
+    });
+
+    await standaloneBot.receive(dmEvent('om_cap_recalled', dmChat, 'recalled approval', lateTime));
+    await standaloneBot.receive(dmEvent('om_cap_alive', dmChat, 'real approval', lateTime));
+    expect(capturedStandalone).toEqual(['om_cap_alive']);
+    expect(standaloneBot.woke).toEqual([]);
+
+    // Durable-primary capture path
+    const capturedPrimary: string[] = [];
+    const primaryBot = createBot({
+      runtimeOptions: { enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' })) },
+      handlersPatch: {
+        hasPendingHumanInputCapture: (data) => data?.message?.chat_id === dmChat,
+        captureHumanInput: (data) => {
+          capturedPrimary.push(data.message.message_id);
+          return true;
+        },
+      },
+    });
+    messageBehaviors.set(behaviorKey(primaryBot.appId, 'om_pri_cap_recalled'), {
+      kind: 'httpError',
+      status: 400,
+      code: LARK_CODE_MESSAGE_WITHDRAWN,
+      msg: 'withdrawn',
+    });
+    const res = await primaryBot.runtime.processDurableMessage(
+      {
+        eventId: `im.message.receive_v1:${primaryBot.appId}:om_pri_cap_recalled`,
+        eventType: 'lark.im.message.receive_v1',
+        larkAppId: primaryBot.appId,
+        messageId: 'om_pri_cap_recalled',
+        partitionKey: `${primaryBot.appId}:${dmChat}`,
+        data: dmEvent('om_pri_cap_recalled', dmChat, 'recalled primary approval', lateTime),
+      },
+      { signal: new AbortController().signal, claim: { attempts: 1, event: { createdAt: Date.now() } } } as any,
+    );
+    expect(res).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(capturedPrimary).toEqual([]);
+  });
+
+  it('prevents visible-thread-fallback and group-context leaks during lookup, on primary abort, and on standalone error', async () => {
+    const grpChat = 'oc_grp_abort_safety';
+    chatModes.set(grpChat, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    const lateTime = sentAgo(15 * 60_000);
+
+    const persistCalls: any[] = [];
+    const primaryBot = createBot({
+      runtimeOptions: {
+        enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' })),
+        persistPrimaryGroupContextRecall: async (input) => {
+          persistCalls.push(input);
+          if (input.messageId === 'om_persist_fail') throw new Error('primary recall DB unavailable');
+        },
+      },
+    });
+    rememberVisibleThreadMessage(primaryBot.appId, 'om_root_safe', 'om_prior_valid');
+
+    let hitLookup!: () => void;
+    let releaseLookup!: () => void;
+    const hitPromise = new Promise<void>(r => { hitLookup = r; });
+    messageBehaviors.set(behaviorKey(primaryBot.appId, 'om_pri_abort_leak'), {
+      kind: 'hold',
+      onHit: hitLookup,
+      release: new Promise<void>(r => { releaseLookup = r; }),
+      thenItem: { message_id: 'om_pri_abort_leak', chat_id: grpChat, deleted: true },
+    });
+
+    const ac = new AbortController();
+    const pending = primaryBot.runtime.processDurableMessage(
+      {
+        eventId: `im.message.receive_v1:${primaryBot.appId}:om_pri_abort_leak`,
+        eventType: 'lark.im.message.receive_v1',
+        larkAppId: primaryBot.appId,
+        messageId: 'om_pri_abort_leak',
+        partitionKey: `${primaryBot.appId}:${grpChat}`,
+        data: groupEvent('om_pri_abort_leak', grpChat, 'SECRET_RECALLED_ABORT', lateTime, {
+          mentionBotOpenId: primaryBot.botOpenId,
+          rootId: 'om_root_safe',
+          threadId: 'omt_safe',
+        }),
+      },
+      { signal: ac.signal, claim: { attempts: 1, event: { createdAt: Date.now() } } } as any,
+    );
+
+    await hitPromise;
+    // During in-flight lookup, visible-thread-fallback must NOT be speculatively overwritten.
+    expect(getVisibleThreadMessage(primaryBot.appId, 'om_root_safe')).toBe('om_prior_valid');
+
+    ac.abort(new Error('lease lost'));
+    await expect(pending).rejects.toThrow('lease lost');
+    releaseLookup();
+
+    // After abort: neither visible-thread-fallback nor group-context-store is poisoned.
+    expect(getVisibleThreadMessage(primaryBot.appId, 'om_root_safe')).toBe('om_prior_valid');
+    expect(listGroupContextMessages(primaryBot.appId, grpChat).messages).toEqual([]);
+
+    // Primary persistPrimaryGroupContextRecall failure must propagate (not falsely complete as ignored).
+    messageBehaviors.set(behaviorKey(primaryBot.appId, 'om_persist_fail'), {
+      kind: 'item',
+      item: { message_id: 'om_persist_fail', chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+    await expect(primaryBot.runtime.processDurableMessage(
+      {
+        eventId: `im.message.receive_v1:${primaryBot.appId}:om_persist_fail`,
+        eventType: 'lark.im.message.receive_v1',
+        larkAppId: primaryBot.appId,
+        messageId: 'om_persist_fail',
+        partitionKey: `${primaryBot.appId}:${grpChat}`,
+        data: groupEvent('om_persist_fail', grpChat, 'recalled persist fail', lateTime, {
+          mentionBotOpenId: primaryBot.botOpenId,
+        }),
+      },
+      { signal: new AbortController().signal, claim: { attempts: 1, event: { createdAt: Date.now() } } } as any,
+    )).rejects.toThrow('primary recall DB unavailable');
+    expect(persistCalls).toHaveLength(1);
+  });
+
+  it('prevents late recalled human messages from resetting BotLoopBreaker/BotRoundGuard, stealing forwardFollowups, or bypassing updated_v1/primary-history deleted flags', async () => {
+    const grpChat = 'oc_grp_side_effects';
+    chatModes.set(grpChat, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    const lateTime = sentAgo(15 * 60_000);
+
+    const bot = createBot({
+      configPatch: { chatMentionModes: { oc_topic_fwd_seed: 'never' } },
+    });
+    // 1. Pre-trip BotLoopBreaker and park a held message in BotRoundGuardStore.
+    const breaker = BotLoopBreaker.open(config.session.dataDir, bot.appId);
+    const loopKey = botLoopKey(grpChat, 'om_root_side', PEER_BOT_OPEN_ID);
+    expect(breaker.admitBotMessage(loopKey, 'om_b1', 1)).toBe(true);
+    expect(breaker.admitBotMessage(loopKey, 'om_b2', 1)).toBe(false);
+
+    const roundStore = getBotRoundGuardStore(config.session.dataDir);
+    const r1 = roundStore.evaluateInboundBotTrigger({
+      appId: bot.appId,
+      chatId: grpChat,
+      rootId: 'om_root_side',
+      peerKey: PEER_BOT_APP_ID,
+      peerAppId: PEER_BOT_APP_ID,
+      messageId: 'om_peer_1',
+      policy: { mode: 'confirm', maxRounds: 1 } as any,
+      payload: { message: { message_id: 'om_peer_1' } },
+      replyInThread: true,
+    });
+    expect(r1.decision).toBe('allow');
+    roundStore.recordEffectiveReply({
+      appId: bot.appId,
+      triggerMessageId: 'om_peer_1',
+      replyMessageId: 'om_reply_1',
+    });
+    const heldDecision = roundStore.evaluateInboundBotTrigger({
+      appId: bot.appId,
+      chatId: grpChat,
+      rootId: 'om_root_side',
+      peerKey: PEER_BOT_APP_ID,
+      peerAppId: PEER_BOT_APP_ID,
+      messageId: 'om_peer_held',
+      policy: { mode: 'confirm', maxRounds: 1 } as any,
+      payload: { message: { message_id: 'om_peer_held' } },
+      replyInThread: true,
+    });
+    expect(heldDecision.decision).toBe('confirm_new');
+
+    // Late recalled human message must NOT wipe BotLoopBreaker or invalidate BotRoundGuard.
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_human_recalled_side'), {
+      kind: 'item',
+      item: { message_id: 'om_human_recalled_side', chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+    bot.receive(groupEvent('om_human_recalled_side', grpChat, 'recalled human msg', lateTime, {
+      mentionBotOpenId: bot.botOpenId,
+      rootId: 'om_root_side',
+      threadId: 'omt_root_side',
+    }));
+    await vi.waitFor(() => {
+      expect(lookupLog.some(l => l.messageId === 'om_human_recalled_side')).toBe(true);
+    });
+    // Wait for settlement via fresh sentinel in a different chat.
+    chatModes.set('oc_dm_settle', 'p2p');
+    bot.receive(dmEvent('om_side_settle', 'oc_dm_settle', 'done', sentAgo(1_000)));
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_side_settle']);
+    });
+
+    expect(breaker.admitBotMessage(loopKey, 'om_b3', 1)).toBe(false);
+    expect(roundStore.isHeldMessageInvalidatedByHumanReset({
+      appId: bot.appId,
+      messageId: 'om_peer_held',
+      chatId: grpChat,
+      peerAppId: PEER_BOT_APP_ID,
+    })).toBe(false);
+
+    // 1b. Late recalled reply must NOT steal a held forwardFollowups seed.
+    const origWait = config.daemon.forwardFollowupWaitMs;
+    (config.daemon as any).forwardFollowupWaitMs = 2_000;
+    try {
+      const topicChat = 'oc_topic_fwd_seed';
+      chatModes.set(topicChat, 'topic');
+      messageBehaviors.set(behaviorKey(bot.appId, 'om_recalled_clarif'), {
+        kind: 'item',
+        item: { message_id: 'om_recalled_clarif', chat_id: topicChat, msg_type: 'text', deleted: true },
+      });
+      bot.receive({
+        header: { event_id: 'evt_seed_fwd', event_type: 'im.message.receive_v1' },
+        sender: { sender_id: { open_id: USER_OPEN_ID }, sender_type: 'user' },
+        message: {
+          message_id: 'om_seed_fwd',
+          chat_id: topicChat,
+          chat_type: 'group',
+          message_type: 'merge_forward',
+          create_time: sentAgo(1_000),
+          content: JSON.stringify({ text: 'forwarded chat' }),
+        },
+      });
+      await new Promise(r => setTimeout(r, 40));
+      bot.receive({
+        header: { event_id: 'evt_recalled_clarif', event_type: 'im.message.receive_v1' },
+        sender: { sender_id: { open_id: USER_OPEN_ID }, sender_type: 'user' },
+        message: {
+          message_id: 'om_recalled_clarif',
+          chat_id: topicChat,
+          chat_type: 'group',
+          message_type: 'text',
+          root_id: 'om_seed_fwd',
+          thread_id: 'omt_seed_fwd',
+          create_time: lateTime,
+          content: JSON.stringify({ text: 'recalled follow-up' }),
+        },
+      });
+      await vi.waitFor(() => {
+        expect(lookupLog.some(l => l.messageId === 'om_recalled_clarif')).toBe(true);
+      });
+      expect(bot.woke.some(w => w.messageId === 'om_seed_fwd' || w.messageId === 'om_recalled_clarif')).toBe(false);
+
+      // Subsequent real follow-up pairs cleanly with the preserved seed.
+      bot.receive({
+        header: { event_id: 'evt_real_clarif', event_type: 'im.message.receive_v1' },
+        sender: { sender_id: { open_id: USER_OPEN_ID }, sender_type: 'user' },
+        message: {
+          message_id: 'om_real_clarif',
+          chat_id: topicChat,
+          chat_type: 'group',
+          message_type: 'text',
+          root_id: 'om_seed_fwd',
+          thread_id: 'omt_seed_fwd',
+          create_time: sentAgo(500),
+          content: JSON.stringify({ text: 'please summarize this forward' }),
+        },
+      });
+      await vi.waitFor(() => {
+        expect(bot.woke.some(w => w.messageId === 'om_real_clarif' && w.forwardSeedId === 'om_seed_fwd')).toBe(true);
+      });
+    } finally {
+      (config.daemon as any).forwardFollowupWaitMs = origWait;
+    }
+
+    // 2. im.message.updated_v1 whose readback is deleted=true must write tombstone only and never wake bot.
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_upd_recalled'), {
+      kind: 'item',
+      item: {
+        message_id: 'om_upd_recalled',
+        chat_id: grpChat,
+        msg_type: 'text',
+        deleted: true,
+        create_time: lateTime,
+        body: { content: JSON.stringify({ text: '@_user_1 This message was recalled' }) },
+        mentions: [{ key: '@_user_1', name: 'Bot', id: bot.botOpenId, id_type: 'open_id' }],
+        sender: { id: USER_OPEN_ID, id_type: 'open_id', sender_type: 'user' },
+      },
+    });
+    await bot.update({ header: { event_id: 'evt_upd_recalled' }, message: { message_id: 'om_upd_recalled', chat_id: grpChat } });
+    await vi.waitFor(() => {
+      expect(lookupLog.some(l => l.messageId === 'om_upd_recalled')).toBe(true);
+    });
+    expect(bot.woke.some(w => w.messageId === 'om_upd_recalled')).toBe(false);
+    expect(listGroupContextMessages(bot.appId, grpChat).messages.find(m => m.messageId === 'om_upd_recalled')).toMatchObject({
+      deleted: true,
+      text: '',
+    });
+
+    // 3. recoverDurablePrimaryIngressOnce skips rows already marked deleted=true while keeping alive rows.
+    listedChats.set(bot.appId, [{ chat_id: grpChat, name: 'Test', chat_status: 'normal', chat_mode: 'group' }]);
+    chatHistoryRows.set(grpChat, [
+      {
+        message_id: 'om_pri_hist_deleted',
+        chat_id: grpChat,
+        msg_type: 'text',
+        deleted: true,
+        create_time: sentAgo(60_000),
+        body: { content: JSON.stringify({ text: 'recalled in history' }) },
+        sender: { id: USER_OPEN_ID, id_type: 'open_id', sender_type: 'user' },
+      },
+      {
+        message_id: 'om_pri_hist_alive',
+        chat_id: grpChat,
+        msg_type: 'text',
+        deleted: false,
+        create_time: sentAgo(50_000),
+        body: { content: JSON.stringify({ text: 'alive in history' }) },
+        sender: { id: USER_OPEN_ID, id_type: 'open_id', sender_type: 'user' },
+      },
+    ]);
+    const enqueuedPrimary: any[] = [];
+    await __recoverDurablePrimaryIngressOnceForTest({
+      larkAppId: bot.appId,
+      enqueue: async (item) => { enqueuedPrimary.push(item); },
+      now: Date.now(),
+    });
+    expect(enqueuedPrimary.map(e => e.data.message.message_id)).toEqual(['om_pri_hist_alive']);
+  });
+
+  it('honors a mid-flight im.message.recalled_v1 arriving while a slow getMessageDetail fails open', async () => {
+    const bot = createBot();
+    const grpChat = 'oc_grp_race_recall';
+    chatModes.set(grpChat, 'group');
+    const lateTime = sentAgo(15 * 60_000);
+
+    let hitLookup!: () => void;
+    let releaseLookup!: () => void;
+    const hitPromise = new Promise<void>(r => { hitLookup = r; });
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_race_recalled_v1'), {
+      kind: 'hold',
+      onHit: hitLookup,
+      release: new Promise<void>(r => { releaseLookup = r; }),
+      // Returns empty items (would fail open on its own), testing that local recalled_v1 still wins.
+    });
+
+    bot.receive(groupEvent('om_race_recalled_v1', grpChat, 'racing recall', lateTime, { mentionBotOpenId: bot.botOpenId }));
+    await hitPromise;
+    await bot.recall({ event: { chat_id: grpChat, message_id: 'om_race_recalled_v1', recall_time: String(Date.now()) } });
+    releaseLookup();
+
+    bot.receive(groupEvent('om_race_after', grpChat, 'after race', sentAgo(1_000), { mentionBotOpenId: bot.botOpenId }));
+    await vi.waitFor(() => {
+      expect(bot.woke.map(w => w.messageId)).toEqual(['om_race_after']);
+    });
+  });
+
+  it('handles durable-primary processDurableMessage: ignores late recalled and admits late alive', async () => {
+    const bot = createBot({ runtimeOptions: { enqueuePrimary: vi.fn(async () => ({ kind: 'inserted' })) } });
+    const dmChat = 'oc_dm_primary';
+    chatModes.set(dmChat, 'p2p');
+
+    const lateTime = sentAgo(25 * 60_000);
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_pri_recalled'), {
+      kind: 'item',
+      item: { message_id: 'om_pri_recalled', chat_id: dmChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(bot.appId, 'om_pri_alive'), {
+      kind: 'item',
+      item: { message_id: 'om_pri_alive', chat_id: dmChat, msg_type: 'text', deleted: false },
+    });
+
+    const makeClaim = (messageId: string, data: any) => ({
+      eventId: `im.message.receive_v1:${bot.appId}:${messageId}`,
+      eventType: 'lark.im.message.receive_v1' as const,
+      larkAppId: bot.appId,
+      messageId,
+      partitionKey: `${bot.appId}:${dmChat}`,
+      data,
+    });
+    const makeCtx = (signal: AbortSignal) => ({
+      signal,
+      claim: { attempts: 1, event: { createdAt: Date.now() } },
+    }) as any;
+
+    const resRecalled = await bot.runtime.processDurableMessage(
+      makeClaim('om_pri_recalled', dmEvent('om_pri_recalled', dmChat, 'recalled in primary', lateTime)),
+      makeCtx(new AbortController().signal),
+    );
+    expect(resRecalled).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(bot.woke).toEqual([]);
+
+    const resAlive = await bot.runtime.processDurableMessage(
+      makeClaim('om_pri_alive', dmEvent('om_pri_alive', dmChat, 'alive in primary', lateTime)),
+      makeCtx(new AbortController().signal),
+    );
+    expect(resAlive.kind).toBe('admitted');
+    expect(bot.woke.map(w => w.messageId)).toEqual(['om_pri_alive']);
+  });
+});

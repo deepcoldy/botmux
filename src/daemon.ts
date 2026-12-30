@@ -48041,6 +48041,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           return { kind: 'consumed' as const };
         },
       } : {}),
+      hasPendingHumanInputCapture: data => {
+        const message = data?.message;
+        const senderOpenId = data?.sender?.sender_id?.open_id;
+        return data?.sender?.sender_type === 'user'
+          && typeof message?.chat_id === 'string'
+          && typeof senderOpenId === 'string'
+          && inputCapture.hasActiveBindingForSender(message.chat_id, senderOpenId, Number(message.create_time));
+      },
       captureHumanInput: data => captureInboundText(data, inputCapture,
         id => isKnownPeerBot(config.session.dataDir, cfg.larkAppId, id),
         // Same fold as decideRouting: p2p chat mode keeps DM replies in the chat session unless the root seeded a /t topic.
