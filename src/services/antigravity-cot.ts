@@ -27,7 +27,12 @@
 import { closeSync, constants, existsSync, fstatSync, openSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { scanJsonlBackwardFd, scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
+import {
+  baselineJsonlCursor,
+  scanJsonlBackwardFd,
+  scanJsonlFromFd,
+  scanJsonlFromOffset,
+} from './jsonl-cursor.js';
 import { antigravityRuntimeSignature, readLatestAntigravityRuntimeObservation } from './antigravity-usage.js';
 import {
   antigravityFullSiblingPath,
@@ -104,6 +109,11 @@ interface TrackedChildSession {
   conversationId: string;
   kind: 'subagent' | 'swarm';
   label: string;
+  /** Un truncated protocol name for Swarm kill/status matching. */
+  canonicalName?: string;
+  /** Lark turn that launched this child; used when a later turn starts while
+   *  the child is still running. */
+  turnInput?: AntigravityCotTurnInput;
   typeName?: string;
   transcriptPath?: string;
   offset: number;
@@ -188,6 +198,44 @@ function parseToolArgsObject(raw: unknown): Record<string, unknown> | undefined 
     } catch { /* ignore */ }
   }
   return undefined;
+}
+
+function toolCallName(tc: unknown): string {
+  if (!tc || typeof tc !== 'object') return '';
+  const call = tc as { name?: unknown; function?: { name?: unknown } };
+  const name = typeof call.name === 'string' ? call.name : call.function?.name;
+  return typeof name === 'string' ? name : '';
+}
+
+function toolCallArgs(tc: unknown): unknown {
+  if (!tc || typeof tc !== 'object') return undefined;
+  const call = tc as { args?: unknown; function?: { arguments?: unknown } };
+  return call.args ?? call.function?.arguments;
+}
+
+function isFailureStatus(status: unknown): boolean {
+  return typeof status === 'string' && /^(error|failed|failure|cancelled|canceled)$/i.test(status.trim());
+}
+
+function childTurnKey(turnInput?: AntigravityCotTurnInput): string {
+  return turnInput ? `${turnInput.timestampMs}:${turnInput.text}` : '';
+}
+
+function groupChildrenByTurn(children: readonly TrackedChildSession[]): Map<
+  string,
+  { turnInput?: AntigravityCotTurnInput; children: TrackedChildSession[] }
+> {
+  const groups = new Map<string, { turnInput?: AntigravityCotTurnInput; children: TrackedChildSession[] }>();
+  for (const child of children) {
+    const key = childTurnKey(child.turnInput);
+    let group = groups.get(key);
+    if (!group) {
+      group = { turnInput: child.turnInput, children: [] };
+      groups.set(key, group);
+    }
+    group.children.push(child);
+  }
+  return groups;
 }
 
 /** Compact transcripts JSON-encode individual argument fields; full logs and
@@ -301,17 +349,18 @@ export function extractAntigravityCotEntriesFromRecord(
     if (hasToolCalls) {
       d.tool_calls.forEach((tc: any, idx: number) => {
         if (!tc || typeof tc !== 'object') return;
-        const toolName = typeof tc.name === 'string' && tc.name ? tc.name : 'tool';
+        const toolName = toolCallName(tc) || 'tool';
+        const rawArgs = toolCallArgs(tc);
         const id = toolCallId(tc.id, d.step_index, idx, pendingTools);
         pendingTools.push({ id, name: toolName });
         let argsStr = '';
-        if (typeof tc.args === 'string') {
-          argsStr = tc.args;
-        } else if (tc.args !== undefined) {
-          try { argsStr = JSON.stringify(tc.args); } catch { /* ignore */ }
+        if (typeof rawArgs === 'string') {
+          argsStr = rawArgs;
+        } else if (rawArgs !== undefined) {
+          try { argsStr = JSON.stringify(rawArgs); } catch { /* ignore */ }
         }
-        const rawSubject = formatSpecialToolSubject(toolName, tc.args)
-          || (tc.args ? subjectFromInputObject(tc.args) : '');
+        const rawSubject = formatSpecialToolSubject(toolName, rawArgs)
+          || (rawArgs ? subjectFromInputObject(rawArgs) : '');
         const subject = rawSubject ? boundSubjectForTransport(rawSubject) : undefined;
         entries.push({
           kind: 'tool_call',
@@ -452,7 +501,8 @@ function registerTrackedChild(
   const now = Date.now();
   const existing = tracking.children.get(cid);
   if (existing) {
-    existing.label = child.label || existing.label;
+    existing.label = child.label ? truncateForCot(collapseSubject(child.label), 36) : existing.label;
+    if (child.kind === 'swarm' && child.label) existing.canonicalName = collapseSubject(child.label);
     if (child.typeName) existing.typeName = child.typeName;
     existing.status = 'running';
     existing.lastActivityMs = now;
@@ -470,12 +520,25 @@ function registerTrackedChild(
   const transcriptPath = resolveAntigravityTranscriptPath(cid, { brainDir: state.brainDir }) ?? undefined;
   let offset = 0;
   if (opts.baselineToEof && transcriptPath && existsSync(transcriptPath)) {
-    try { offset = statSync(transcriptPath).size; } catch { offset = 0; }
+    try {
+      // Land after the last complete line. stat().size can include a half-written
+      // final JSONL record, whose suffix would otherwise be parsed and skipped.
+      offset = baselineJsonlCursor(transcriptPath).newOffset;
+    } catch { offset = 0; }
   }
+  const displayLabel = truncateForCot(
+    collapseSubject(child.label) || (child.kind === 'swarm' ? 'swarm-worker' : '子代理'),
+    36,
+  );
+  const canonicalName = child.kind === 'swarm' && child.label
+    ? collapseSubject(child.label)
+    : undefined;
   tracking.children.set(cid, {
     conversationId: cid,
     kind: child.kind,
-    label: truncateForCot(collapseSubject(child.label) || (child.kind === 'swarm' ? 'swarm-worker' : '子代理'), 36),
+    label: displayLabel,
+    ...(canonicalName ? { canonicalName } : {}),
+    ...(state.turnInput ? { turnInput: { ...state.turnInput } } : {}),
     ...(child.typeName ? { typeName: child.typeName } : {}),
     ...(transcriptPath ? { transcriptPath } : {}),
     offset,
@@ -491,6 +554,11 @@ function registerTrackedChild(
   }
 }
 
+function childMatchesSwarmName(child: TrackedChildSession, name: string): boolean {
+  const canonicalName = child.canonicalName ?? child.label;
+  return canonicalName === name || canonicalName.startsWith(`${name}-`);
+}
+
 function recordChildBudget(tracking: ChildTrackingState, text: string, cap: number): boolean {
   if (tracking.emittedChars + text.length > cap) return false;
   tracking.emittedChars += text.length;
@@ -501,14 +569,20 @@ function recordChildBudget(tracking: ChildTrackingState, text: string, cap: numb
  *  whitelisted milestone summaries (subagent reports, swarm board updates).
  *  When `emitMilestones` is false (during history restoration), state is updated
  *  without producing any CoT entries. */
+interface ChildMilestoneObservation {
+  entries: AntigravityCotEntry[];
+  turnInput?: AntigravityCotTurnInput;
+}
+
 function observeMainRecordForChildren(
   state: ReaderState,
   d: any,
   emitMilestones: boolean,
-): AntigravityCotEntry[] {
-  if (!d || typeof d !== 'object') return [];
+): ChildMilestoneObservation {
+  if (!d || typeof d !== 'object') return { entries: [] };
   const tracking = state.childTracking;
   const milestoneEntries: AntigravityCotEntry[] = [];
+  let milestoneTurnInput = state.turnInput ? { ...state.turnInput } : undefined;
   const now = Date.now();
 
   if (d.type === 'USER_INPUT' && (d.source === undefined || d.source === 'USER_EXPLICIT')) {
@@ -530,14 +604,14 @@ function observeMainRecordForChildren(
       if (child.status !== 'running') tracking.children.delete(cid);
       else child.nextEmitAtMs = now + state.childInitialDelayMs;
     }
-    return milestoneEntries;
+    return { entries: milestoneEntries, turnInput: milestoneTurnInput };
   }
 
   if (d.type === 'PLANNER_RESPONSE' && Array.isArray(d.tool_calls)) {
     for (const tc of d.tool_calls) {
       if (!tc || typeof tc !== 'object') continue;
-      const name = typeof tc.name === 'string' ? tc.name : '';
-      const args = parseToolArgsObject(tc.args);
+      const name = toolCallName(tc);
+      const args = parseToolArgsObject(toolCallArgs(tc));
       if (name === 'invoke_subagent') {
         const label = nonEmptyString(args?.Role) || nonEmptyString(args?.Prompt) || '子代理';
         const typeName = nonEmptyString(args?.TypeName) || undefined;
@@ -572,7 +646,7 @@ function observeMainRecordForChildren(
           const targetName = nonEmptyString(args?.name);
           if (targetName) {
             for (const child of tracking.children.values()) {
-              if (child.kind === 'swarm' && (child.label === targetName || child.label.startsWith(`${targetName}-`))) {
+              if (child.kind === 'swarm' && childMatchesSwarmName(child, targetName)) {
                 child.status = 'stopped';
               }
             }
@@ -580,14 +654,21 @@ function observeMainRecordForChildren(
         }
       }
     }
-    return milestoneEntries;
+    return { entries: milestoneEntries, turnInput: milestoneTurnInput };
   }
 
   if ((d.source === 'MODEL' || !d.source) && d.type === 'GENERIC' && typeof d.content === 'string' && d.content.length > 0) {
+    const jsonBody = tryParseJsonBody(d.content);
+    const failedReceipt = isFailureStatus(d.status) || isFailureStatus(jsonBody?.status);
+
     // 1. invoke_subagent result
     const subMatch = CREATED_SUBAGENT_RE.exec(d.content);
     if (subMatch) {
       const idx = tracking.pendingLaunches.findIndex(p => p.kind === 'subagent');
+      if (failedReceipt) {
+        if (idx >= 0) tracking.pendingLaunches.splice(idx, 1);
+        return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+      }
       const launch = idx >= 0 ? tracking.pendingLaunches.splice(idx, 1)[0] : undefined;
       registerTrackedChild(state, {
         conversationId: subMatch[1],
@@ -595,13 +676,17 @@ function observeMainRecordForChildren(
         label: launch?.label ?? '子代理',
         typeName: launch?.typeName,
       }, { baselineToEof: !emitMilestones });
-      return milestoneEntries;
+      return { entries: milestoneEntries, turnInput: milestoneTurnInput };
     }
 
     // 2. swarm result (add / kill / status)
     const addedWorkers = extractSwarmAddedWorkers(d.content);
     if (addedWorkers.length > 0) {
       const idx = tracking.pendingLaunches.findIndex(p => p.kind === 'swarm');
+      if (failedReceipt) {
+        if (idx >= 0) tracking.pendingLaunches.splice(idx, 1);
+        return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+      }
       if (idx >= 0) tracking.pendingLaunches.splice(idx, 1);
       for (const worker of addedWorkers) {
         registerTrackedChild(state, {
@@ -611,15 +696,14 @@ function observeMainRecordForChildren(
           typeName: worker.model,
         }, { baselineToEof: !emitMilestones });
       }
-      return milestoneEntries;
+      return { entries: milestoneEntries, turnInput: milestoneTurnInput };
     }
 
-    const jsonBody = tryParseJsonBody(d.content);
     if (jsonBody) {
       if (jsonBody.status === 'killed' && typeof jsonBody.name === 'string') {
         const killedName = nonEmptyString(jsonBody.name);
         for (const child of tracking.children.values()) {
-          if (child.kind === 'swarm' && child.label === killedName) child.status = 'stopped';
+          if (child.kind === 'swarm' && childMatchesSwarmName(child, killedName)) child.status = 'stopped';
         }
       } else if (Array.isArray(jsonBody.members)) {
         // Sync live worker state from `swarm(action: "status")`
@@ -630,7 +714,7 @@ function observeMainRecordForChildren(
           const mState = nonEmptyString(mRec.state).toLowerCase();
           if (!mName || !mState) continue;
           for (const child of tracking.children.values()) {
-            if (child.kind !== 'swarm' || child.label !== mName) continue;
+            if (child.kind !== 'swarm' || !childMatchesSwarmName(child, mName)) continue;
             if (mState === 'killed' || mState === 'stopped') child.status = 'stopped';
             else if (mState === 'waiting') child.status = 'waiting';
             else if (mState === 'working') {
@@ -641,7 +725,7 @@ function observeMainRecordForChildren(
         }
       }
     }
-    return milestoneEntries;
+    return { entries: milestoneEntries, turnInput: milestoneTurnInput };
   }
 
   // Whitelisted SYSTEM_MESSAGE milestones (never leak arbitrary system prompts)
@@ -649,10 +733,11 @@ function observeMainRecordForChildren(
   if (isSystem && typeof d.content === 'string') {
     const parsed = parseAntigravitySystemMessage(d.content);
     if (parsed.serverRestart) {
-      const hadRunning = Array.from(tracking.children.values()).some(c => c.status === 'running');
-      for (const child of tracking.children.values()) {
-        if (child.status === 'running' || child.status === 'waiting') child.status = 'stopped';
-      }
+      const affectedChildren = Array.from(tracking.children.values())
+        .filter(c => c.status === 'running' || c.status === 'waiting');
+      const hadRunning = affectedChildren.length > 0;
+      for (const child of affectedChildren) child.status = 'stopped';
+      milestoneTurnInput = affectedChildren.find(c => c.turnInput)?.turnInput ?? milestoneTurnInput;
       if (emitMilestones && hadRunning) {
         const text = '⚠️ 后台子代理已因服务重启中止';
         if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS)) {
@@ -660,12 +745,13 @@ function observeMainRecordForChildren(
           tracking.lastSummaryOrHeartbeatMs = now;
         }
       }
-      return milestoneEntries;
+      return { entries: milestoneEntries, turnInput: milestoneTurnInput };
     }
 
     if (parsed.sender) {
       const child = tracking.children.get(parsed.sender.toLowerCase());
       if (child && child.kind === 'subagent') {
+        milestoneTurnInput = child.turnInput ?? milestoneTurnInput;
         child.status = 'reported';
         child.lastActivityMs = now;
         if (emitMilestones) {
@@ -678,7 +764,7 @@ function observeMainRecordForChildren(
             tracking.lastSummaryOrHeartbeatMs = now;
           }
         }
-        return milestoneEntries;
+        return { entries: milestoneEntries, turnInput: milestoneTurnInput };
       }
     }
 
@@ -687,6 +773,7 @@ function observeMainRecordForChildren(
       if (boardMatch) {
         const seq = Number(boardMatch[1]);
         const swarmWorkers = Array.from(tracking.children.values()).filter(c => c.kind === 'swarm' && c.status !== 'stopped');
+        milestoneTurnInput = swarmWorkers.find(c => c.turnInput)?.turnInput ?? milestoneTurnInput;
         if (Number.isSafeInteger(seq) && (tracking.lastBoardSeq === undefined || seq > tracking.lastBoardSeq)) {
           tracking.lastBoardSeq = seq;
           if (emitMilestones && swarmWorkers.length > 0 && now - tracking.lastBoardNotifyMs >= state.boardNotifyIntervalMs) {
@@ -706,7 +793,7 @@ function observeMainRecordForChildren(
     }
   }
 
-  return milestoneEntries;
+  return { entries: milestoneEntries, turnInput: milestoneTurnInput };
 }
 
 function scanChildTranscript(state: ReaderState, child: TrackedChildSession, now: number): boolean {
@@ -747,9 +834,9 @@ function scanChildTranscript(state: ReaderState, child: TrackedChildSession, now
             : [];
           if (toolCalls.length > 0) {
             child.toolSteps += toolCalls.length;
-            const lastCall = toolCalls[toolCalls.length - 1] as { name?: unknown; args?: unknown };
-            const toolName = typeof lastCall.name === 'string' && lastCall.name ? lastCall.name : 'tool';
-            child.lastAction = summarizeChildToolCall(toolName, lastCall.args);
+            const lastCall = toolCalls[toolCalls.length - 1];
+            const toolName = toolCallName(lastCall) || 'tool';
+            child.lastAction = summarizeChildToolCall(toolName, toolCallArgs(lastCall));
             child.lastActivityMs = now;
             if (child.status === 'waiting') child.status = 'running';
             sawNewActivity = true;
@@ -805,47 +892,59 @@ function pollTrackedChildren(state: ReaderState): void {
   }
 
   if (dueUpdates.length > 0) {
-    let text: string;
-    if (dueUpdates.length === 1 && runningChildren.length <= 1) {
-      const c = dueUpdates[0];
-      text = `🔹 [${c.label}] ${c.lastAction}（第 ${c.toolSteps} 步）`;
-    } else {
-      const header = `🔄 后台并行进展（${runningChildren.length} 路运行中）`;
-      const lines = dueUpdates.map(c => `· [${c.label}] ${c.lastAction}（第 ${c.toolSteps} 步）`);
-      text = `${header}\n${lines.join('\n')}`;
-    }
-    for (const c of dueUpdates) {
-      c.lastReportedStep = c.toolSteps;
-      c.nextEmitAtMs = now + state.childSummaryIntervalMs;
-    }
-    if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
-      tracking.lastSummaryOrHeartbeatMs = now;
-      state.onEntries([{ kind: 'text', text }], state.turnInput ? { ...state.turnInput } : undefined);
+    for (const [turnKey, group] of groupChildrenByTurn(dueUpdates)) {
+      const groupRunning = runningChildren.filter(c => childTurnKey(c.turnInput) === turnKey);
+      let text: string;
+      if (group.children.length === 1 && groupRunning.length <= 1) {
+        const c = group.children[0]!;
+        text = `🔹 [${c.label}] ${c.lastAction}（第 ${c.toolSteps} 步）`;
+      } else {
+        const header = `🔄 后台并行进展（${groupRunning.length} 路运行中）`;
+        const lines = group.children.map(c => `· [${c.label}] ${c.lastAction}（第 ${c.toolSteps} 步）`);
+        text = `${header}\n${lines.join('\n')}`;
+      }
+      for (const c of group.children) {
+        c.lastReportedStep = c.toolSteps;
+        c.nextEmitAtMs = now + state.childSummaryIntervalMs;
+      }
+      if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
+        tracking.lastSummaryOrHeartbeatMs = now;
+        state.onEntries(
+          [{ kind: 'text', text }],
+          group.turnInput ? { ...group.turnInput } : undefined,
+        );
+      }
     }
     return;
   }
 
-  // Heartbeat when all running children are silently thinking without new tool
+  // Heartbeat when running children are silently thinking without new tool
   // calls for an extended stretch so the CoT bubble does not look frozen.
   if (
     runningChildren.length > 0 &&
     now - tracking.lastSummaryOrHeartbeatMs >= state.childHeartbeatIntervalMs
   ) {
-    const oldestStart = Math.min(...runningChildren.map(c => c.addedAtMs));
-    const elapsed = formatDurationCompact(now - oldestStart);
-    const hasSwarm = runningChildren.some(c => c.kind === 'swarm');
-    const hasSubagent = runningChildren.some(c => c.kind === 'subagent');
-    const subject = hasSwarm && hasSubagent
-      ? `${runningChildren.length} 路后台代理`
-      : hasSwarm
-        ? `${runningChildren.length} 路 Swarm worker`
-        : `${runningChildren.length} 个子代理`;
-    const names = runningChildren.slice(0, 3).map(c => c.label).join('、')
-      + (runningChildren.length > 3 ? ` 等` : '');
-    const text = `⏳ ${subject}执行中（${names}，已耗时 ${elapsed}）`;
-    tracking.lastSummaryOrHeartbeatMs = now;
-    if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
-      state.onEntries([{ kind: 'text', text }], state.turnInput ? { ...state.turnInput } : undefined);
+    for (const group of groupChildrenByTurn(runningChildren).values()) {
+      const children = group.children;
+      const oldestStart = Math.min(...children.map(c => c.addedAtMs));
+      const elapsed = formatDurationCompact(now - oldestStart);
+      const hasSwarm = children.some(c => c.kind === 'swarm');
+      const hasSubagent = children.some(c => c.kind === 'subagent');
+      const subject = hasSwarm && hasSubagent
+        ? `${children.length} 路后台代理`
+        : hasSwarm
+          ? `${children.length} 路 Swarm worker`
+          : `${children.length} 个子代理`;
+      const names = children.slice(0, 3).map(c => c.label).join('、')
+        + (children.length > 3 ? ` 等` : '');
+      const text = `⏳ ${subject}执行中（${names}，已耗时 ${elapsed}）`;
+      if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
+        tracking.lastSummaryOrHeartbeatMs = now;
+        state.onEntries(
+          [{ kind: 'text', text }],
+          group.turnInput ? { ...group.turnInput } : undefined,
+        );
+      }
     }
   }
 }
@@ -987,11 +1086,17 @@ function readNewTranscriptLines(state: ReaderState): void {
               state.turnInput = { text, timestampMs: recordTimestampMs(record) };
             }
             const entries = extractAntigravityCotEntriesFromRecord(record, state.pendingTools);
-            const milestoneEntries = observeMainRecordForChildren(state, record, true);
-            if (entries.length > 0 || milestoneEntries.length > 0) {
+            const milestone = observeMainRecordForChildren(state, record, true);
+            if (entries.length > 0) {
               state.onEntries(
-                milestoneEntries.length > 0 ? [...entries, ...milestoneEntries] : entries,
+                entries,
                 state.turnInput ? { ...state.turnInput } : undefined,
+              );
+            }
+            if (milestone.entries.length > 0) {
+              state.onEntries(
+                milestone.entries,
+                milestone.turnInput ? { ...milestone.turnInput } : undefined,
               );
             }
           } catch {
@@ -1065,6 +1170,20 @@ function restorePendingTools(
         } catch { /* malformed old record is not an input boundary */ }
       },
     });
+    // Child tracking can span multiple explicit turns (a background child from
+    // turn A may still be running when turn B starts). Replay pre-boundary
+    // records for child lifecycle state only; tool correlation still uses the
+    // latest turn below to avoid allocating stale call ids.
+    if (turnStart > 0) {
+      scanJsonlFromFd(fd, 0, {
+        endOffset: turnStart,
+        onLine: line => {
+          try {
+            onRestoredRecord?.(JSON.parse(line));
+          } catch { /* malformed historical record */ }
+        },
+      });
+    }
     const primed = scanJsonlFromFd(fd, turnStart, {
       endOffset: completeEnd,
       onLine: line => {

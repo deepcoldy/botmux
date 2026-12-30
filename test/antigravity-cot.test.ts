@@ -278,7 +278,8 @@ describe('antigravity-cot', () => {
     const forward = vi.spyOn(jsonlCursor, 'scanJsonlFromFd'); const entries = vi.fn();
     try {
       startAntigravityCot('conv-long-history', entries, { transcriptPath, pollIntervalMs: 20 });
-      expect(forward).toHaveBeenCalled(); expect(forward.mock.calls[0][1]).toBe(Buffer.byteLength(history));
+      expect(forward).toHaveBeenCalled();
+      expect(forward.mock.calls.some(call => call[1] === Buffer.byteLength(history))).toBe(true);
       expect(entries).not.toHaveBeenCalled();
       appendFileSync(transcriptPath, jsonl([{ type: 'GENERIC', source: 'MODEL', step_index: 502, content: 'current result' }]));
       await vi.advanceTimersByTimeAsync(40);
@@ -747,6 +748,27 @@ describe('antigravity-cot', () => {
         'add worker ×2',
         '123 (research)',
       ]);
+    });
+
+    it('reads function-call encoded tool name and arguments', () => {
+      const pending: Array<{ id: string; name: string }> = [];
+      const entries = extractAntigravityCotEntriesFromRecord({
+        step_index: 11,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{
+          id: 'fn-1',
+          function: {
+            name: 'swarm',
+            arguments: JSON.stringify({ action: 'add', name: 'function-worker' }),
+          },
+        }],
+      }, pending);
+      expect(entries[0]).toMatchObject({
+        kind: 'tool_call',
+        name: 'swarm',
+        subject: 'add function-worker',
+      });
     });
 
     it('emits aggregated progress summaries, report milestones, and heartbeats for multiple subagents', async () => {
@@ -1245,6 +1267,275 @@ describe('antigravity-cot', () => {
       expect(received.filter(e => e.kind === 'text').map(e => e.text)).toContain(
         '🔹 [视觉验收官] 读取文件 · page2.png（第 1 步）',
       );
+    });
+
+    it('keeps child attribution to its launch turn after a later explicit input', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-cross-turn-attr';
+      const childCid = 'child-cross-turn-attr';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+
+      const received: AntigravityCotEntry[] = [];
+      const calls: Array<{ entries: AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startAntigravityCot(mainCid, (entries, turnInput) => {
+        received.push(...entries);
+        calls.push({ entries, turnInput });
+      }, {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 1_000,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'lark turn A', created_at: '2026-12-30T02:00:00Z' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'sub-a', name: 'invoke_subagent', args: { Role: '跨回合子代理' } }],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(200);
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'local turn B', created_at: '2026-12-30T02:01:00Z' },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(childLog, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/result.txt' } }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(400);
+
+      const progressCall = calls.find(call => call.entries.some(
+        e => e.kind === 'text' && e.text.includes('读取文件'),
+      ));
+      expect(progressCall?.turnInput).toMatchObject({ text: 'lark turn A' });
+
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${childCid} content=done\n</SYSTEM_MESSAGE>`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      const reportCall = calls.find(call => call.entries.some(
+        e => e.kind === 'text' && e.text.includes('已回报'),
+      ));
+      expect(reportCall?.turnInput).toMatchObject({ text: 'lark turn A' });
+    });
+
+    it('restores running children from an earlier turn and keeps their launch attribution', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restore-cross-turn';
+      const childCid = 'child-restore-cross-turn';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+
+      writeFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'lark turn A', created_at: '2026-12-30T02:00:00Z' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'sub-a', name: 'invoke_subagent', args: { Role: '旧回合子代理' } }],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'unrelated turn B', created_at: '2026-12-30T02:01:00Z' },
+      ]));
+
+      const calls: Array<{ entries: AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startAntigravityCot(mainCid, (entries, turnInput) => {
+        calls.push({ entries, turnInput });
+      }, {
+        brainDir: tmpDir,
+        mode: 'baseline-existing',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 5_000,
+      });
+      await vi.advanceTimersByTimeAsync(300);
+
+      appendFileSync(childLog, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/late.txt' } }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(400);
+      const progressCall = calls.find(call => call.entries.some(
+        e => e.kind === 'text' && e.text.includes('late.txt'),
+      ));
+      expect(progressCall).toBeDefined();
+      expect(progressCall?.turnInput).toMatchObject({ text: 'lark turn A' });
+    });
+
+    it('baselines child transcripts at a complete line so a completed EOF half-line is not lost', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-half-line';
+      const childCid = 'child-half-line';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        {
+          step_index: 1, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+      ]));
+
+      const completeLine = jsonl([{
+        step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'run_command', args: { toolSummary: '历史步骤' } }],
+      }]);
+      const pendingRecord = JSON.stringify({
+        step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'run_command', args: { toolSummary: '补齐后的新步骤' } }],
+      });
+      const cut = Math.floor(pendingRecord.length / 2);
+      writeFileSync(childLog, `${completeLine}${pendingRecord.slice(0, cut)}`);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'baseline-existing',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 5_000,
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(received.filter(e => e.kind === 'text')).toEqual([]);
+
+      appendFileSync(childLog, `${pendingRecord.slice(cut)}\n`);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.filter(e => e.kind === 'text').map(e => e.text))
+        .toContain('🔹 [子代理] 执行命令 · 补齐后的新步骤（第 1 步）');
+    });
+
+    it('does not register a child from an ERROR creation receipt', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-error-launch';
+      const childCid = 'child-error-launch';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, childCid);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 500,
+      });
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'invoke_subagent', args: { Role: 'failed role' } }],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(received.filter(e => e.kind === 'text')).toEqual([]);
+    });
+
+    it('handles function-call encoding for manage_subagents kill', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-function-kill';
+      const childCid = 'child-function-kill';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, childCid);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 500,
+      });
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        {
+          step_index: 1, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{
+            function: {
+              name: 'manage_subagents',
+              arguments: JSON.stringify({ Action: 'kill', ConversationIds: [childCid] }),
+            },
+          }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(200);
+      const countAfterKill = received.filter(e => e.kind === 'text').length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(received.filter(e => e.kind === 'text')).toHaveLength(countAfterKill);
+    });
+
+    it('matches truncated Swarm display labels with the canonical full name', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-long-swarm-name';
+      const workerCid = 'swarm-long-worker-id';
+      const longName = 'swarm-worker-with-a-name-that-is-definitely-long';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, workerCid);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 500,
+      });
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'audit' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'swarm', args: { action: 'add', name: longName } }],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name: longName, conversation_id: workerCid }),
+        },
+        {
+          step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'swarm', args: { action: 'kill', name: longName } }],
+        },
+        {
+          step_index: 4, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'killed', name: longName }),
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(300);
+      const countAfterKill = received.filter(e => e.kind === 'text').length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(received.filter(e => e.kind === 'text')).toHaveLength(countAfterKill);
     });
   });
 });
