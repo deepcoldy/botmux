@@ -507,7 +507,7 @@ describe('native private-Bot P2P adaptive polling', () => {
     expect(get).toHaveBeenCalledTimes(calls);
   });
 
-  it('preserves REST sender authority for ignored users, owner presence, tiered guests and pre-receipt echoes', async () => {
+  it('preserves REST sender authority for ignored users, owner presence, readonly guests and pre-receipt echoes', async () => {
     const dataDir = directory();
     const previousDataDir = process.env.SESSION_DATA_DIR;
     process.env.SESSION_DATA_DIR = dataDir;
@@ -525,12 +525,11 @@ describe('native private-Bot P2P adaptive polling', () => {
       msg_type: 'post', body: { content: echoContent },
     };
     const mode = nativeMode({
-      dmTriggerPrefixes: ['/ai'], ignoredSenderOpenIds: ['ou_muted'], tieredAccessEnabled: true,
+      dmTriggerPrefixes: ['/ai'], ignoredSenderOpenIds: ['ou_muted'],
     });
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native', resolveMode: () => mode,
       ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
-      handleGuestDecision: vi.fn(async () => true),
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
         isPaused: () => false, ownerSpokeAt: () => undefined, noteOwnerSpoke,

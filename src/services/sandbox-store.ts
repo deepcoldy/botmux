@@ -14,15 +14,15 @@ import { globalConfigPath, readGlobalConfig } from '../global-config.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { loosensGuestAccess, widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
-import { applyGuestToolPolicyToPersonalSubstitute } from '../core/guest-tool-policy.js';
 import {
+  applyGuestToolPolicyToPersonalSubstitute,
+  loosensGuestAccess,
+  widensPersonalSubstituteAudience,
   guestToolPolicyChangeRequiresConfirmation,
   resolveGuestToolPolicy,
   type GuestToolPolicy,
   type ResolvedGuestToolPolicy,
 } from '../core/guest-tool-policy.js';
-import { tieredForScene } from '../core/personal-substitute-config.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -154,12 +154,7 @@ function guestPolicyExpansionNeedsConfirmation(input: {
   replacesFileSandbox: boolean;
 }): boolean {
   const { larkAppId, mode, beforeMode, beforePersonal, latestPersonal } = input;
-  const legacyDmOnlyTiered = beforeMode === 'tiered'
-    && beforePersonal?.enabled === true
-    && beforePersonal.targetBotAppId === larkAppId
-    && !tieredForScene(beforePersonal, 'group');
-  if (guestToolPolicyChangeRequiresConfirmation(beforeMode, mode)
-      || (mode === 'tiered' && legacyDmOnlyTiered) || input.replacesFileSandbox) return true;
+  if (guestToolPolicyChangeRequiresConfirmation(beforeMode, mode) || input.replacesFileSandbox) return true;
   // Compare cross-file activation with the SAME candidate Bot mode. If settings
   // commits first, the final Bot write must prove consent; if the Bot commits
   // first, settings performs the symmetric check against the committed Bot.
@@ -185,6 +180,7 @@ export async function updateBotGuestToolPolicy(
   let beforeMode: GuestToolPolicy = 'off';
   let beforePersonal: import('../core/personal-substitute-config.js').PersonalSubstituteGlobalConfig | undefined;
   let replacesFileSandbox = false;
+  let committedLegacyUniqueOwnerRequired = bot.config.legacyUniqueOwnerRequired === true;
   type MutationResult = ResolvedGuestToolPolicy | string;
   let committedSandbox: unknown;
   let r: Awaited<ReturnType<typeof rmwBotEntry<MutationResult>>>;
@@ -204,6 +200,7 @@ export async function updateBotGuestToolPolicy(
       return { write: false, result: 'guest_tool_policy_config_invalid' };
     }
     const current = { ...diskConfig, larkAppId } as BotConfig;
+    committedLegacyUniqueOwnerRequired = current.legacyUniqueOwnerRequired === true;
     const before = resolveGuestToolPolicy(current, personal);
     beforeMode = before.mode;
     beforePersonal = personal;
@@ -228,6 +225,8 @@ export async function updateBotGuestToolPolicy(
       if (!validation.ok) return { write: false, result: validation.error };
     }
     entry.guestToolPolicy = mode;
+    if (committedLegacyUniqueOwnerRequired) entry.legacyUniqueOwnerRequired = true;
+    else delete entry.legacyUniqueOwnerRequired;
     if (mode === 'readonly') {
       entry.sandbox = 'readonly';
       entry.readOnlyTools = nextReadOnlyTools;
@@ -269,6 +268,8 @@ export async function updateBotGuestToolPolicy(
 
   const cfg = bot.config;
   cfg.guestToolPolicy = mode;
+  if (committedLegacyUniqueOwnerRequired) cfg.legacyUniqueOwnerRequired = true;
+  else delete cfg.legacyUniqueOwnerRequired;
   if (mode === 'readonly') {
     cfg.sandbox = 'readonly';
     delete cfg.readIsolation;

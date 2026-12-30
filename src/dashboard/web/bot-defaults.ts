@@ -795,7 +795,6 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   sandbox?: boolean;
   /** Four-state selection ('off' absent historically → derive from sandbox). */
   sandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
-  guestLaunchSupported?: boolean;
   /** Effective Bot-level visitor policy, including read-only legacy fallback. */
   guestToolPolicy?: {
     mode: import('../../core/guest-tool-policy.js').GuestToolPolicy;

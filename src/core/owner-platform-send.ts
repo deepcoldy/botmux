@@ -115,8 +115,6 @@ export interface OwnerPlatformSendInput {
   /** Whole-operation deadline, including lookups, grant and the provider POST. */
   totalTimeoutMs?: number;
   beforeGrant?(): void;
-  /** Optional tiered-access probe, after local size validation. */
-  checkCapabilities?(): Promise<void>;
   /** Optional post-platform-roster verification hook executed AFTER platform bot
    * mentions resolve and BEFORE beforeSend/POST. Throwing aborts with providerAttempted: false. */
   verifyBotMentions?(resolved: {
@@ -820,7 +818,6 @@ async function sendOwnerTextViaPlatformInner(
   const preflight = prepareRequest(mentions);
   if (!preflight.ok) return { ok: false, code: preflight.code, providerAttempted: false };
   const prepared = botMentions.length || needsSignatureBot ? undefined : preflight;
-  if (input.checkCapabilities) await input.checkCapabilities();
 
   // Identity lookups and authority revalidation live in the shared grant path,
   // which applies the exact scopes this request needs.

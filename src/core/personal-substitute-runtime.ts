@@ -1,5 +1,4 @@
 import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
-import { boundOwner } from './guest-governance/identity.js';
 import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -10,11 +9,11 @@ import { matchesPersonalSignature } from './personal-substitute-signature.js';
 import { personalSubstituteInboundRoute, usesAllInternalGroups } from './personal-substitute-inbound-source.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  boundOwner,
   effectivePersonalSubstituteSceneTriggerPrefixes,
   effectivePersonalSubstituteTriggerPrefixes,
   hasFixedSelfChatSignature,
   requiresPersonalSubstitutePrefix,
-  tieredForScene,
   ownerBangChatAllowed,
   personalSubstituteScopeRejection,
   type PersonalSubstituteGlobalConfig,
@@ -41,7 +40,7 @@ export function composeEffectiveSubstituteMode(
   larkAppId: string,
   legacy: SubstituteModeConfig | undefined,
   personal: PersonalSubstituteGlobalConfig | undefined,
-  bot?: Pick<BotConfig, 'larkAppId' | 'guestToolPolicy'>,
+  bot?: Pick<BotConfig, 'larkAppId' | 'guestToolPolicy' | 'legacyUniqueOwnerRequired'>,
 ): EffectiveSubstituteMode | undefined {
   personal = applyGuestToolPolicyToPersonalSubstitute(personal, bot ?? { larkAppId });
   if (!isActivePersonalSubstitute(personal)) {
@@ -78,7 +77,7 @@ export function composeEffectiveSubstituteMode(
     // field. Only the target list inherits implicitly; migration copies the
     // remaining legacy fields explicitly so hidden per-bot rules cannot survive.
     replyAsOwner: true,
-    readOnlyTools: personal!.tieredAccessEnabled === true || personal!.readOnlyTools !== false,
+    readOnlyTools: personal!.readOnlyTools !== false,
     replyMode: personal!.replyMode ?? 'quote',
     ...(personal!.disableControlCard !== undefined ? { disableControlCard: personal!.disableControlCard } : {}),
     ...(personal!.chatScope === 'allowlist' && personal!.chats?.length ? { chats: personal!.chats } : {}),
@@ -137,7 +136,7 @@ export function isPersonalSubstituteOwnerSender(
 ): boolean {
   if (!mode?.personalSubstitute) return false;
   const config = mode.personalSubstitute;
-  if (config.tieredAccessEnabled || (config.transport === 'platform'
+  if (config.legacyUniqueOwnerRequired === true || (config.transport === 'platform'
       && personalSubstituteInboundRoute(config, 'group') === 'plugin')) {
     return sender.senderType === 'user' && !!sender.openId && sender.openId === boundOwner(mode.targets);
   }
@@ -338,7 +337,7 @@ export function personalSubstituteTrustAdmission(
   if (config.allowExternal !== true && trust.external !== false) return { allow: false };
   return {
     allow: true,
-    readOnly: trust.external || (!options.ownerSender && (tieredForScene(config, options.scene ?? 'group') || config.readOnlyTools !== false)),
+    readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
   };
 }
 
@@ -497,9 +496,6 @@ export function evaluatePersonalSubstituteGate(
   const platformPlugin = input.bridge && !input.bridge.nativeP2p && !input.bridge.nativeGroup
     && config.transport === 'platform'
     && personalSubstituteInboundRoute(config, input.chatType) === 'plugin';
-  // Approval commands are reserved even if an old configuration still lists
-  // them as prefixes. Decisions are handled before ordinary admission.
-  if (platformPlugin && /^\/(ok|reject|cancel)(?:\s|$)/i.test(input.text.trim())) return denied('prefix_required');
   const bare = platformPlugin && !configuredPrefix;
   if (input.bridge?.unprefixedRequest && !bare) return denied('prefix_required');
   if (bare) {
@@ -511,7 +507,7 @@ export function evaluatePersonalSubstituteGate(
         || !boundOwner(mode.targets) || ownerSender !== !!selfChat) return denied('sender_ignored');
     if (input.chatType === 'p2p') {
       if ((!peer && !selfChat) || input.text.trimStart().startsWith('@')) return denied('chat_not_allowed');
-      if (!selfChat && !tieredForScene(config, 'p2p') && config.readOnlyTools === false) return denied('disabled');
+      if (!selfChat && config.readOnlyTools === false) return denied('disabled');
       if (selfChat && (!hasFixedSelfChatSignature(config) || input.text.trimStart().startsWith('/')
           || [config.pauseCommand, config.resumeCommand].includes(input.text.trim().toLowerCase()))) {
         return denied('sender_ignored');
@@ -534,7 +530,7 @@ export function evaluatePersonalSubstituteGate(
     if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments
         || (input.bridge.chatMode !== 'group' && input.bridge.chatMode !== 'topic')) return denied('chat_not_allowed');
     if (sender.senderType !== 'user' || !senderOpenId || !boundOwner(mode.targets)) return denied('sender_ignored');
-    if (!ownerSender && !config.tieredAccessEnabled && config.readOnlyTools === false) return denied('disabled');
+    if (!ownerSender && config.readOnlyTools === false) return denied('disabled');
     if (!bare && !configuredPrefix?.text) return denied('prefix_required');
     if (!input.targetMentioned && (!ownerPrefix || input.bridge.leadingMention)) return denied('mention_required');
   }

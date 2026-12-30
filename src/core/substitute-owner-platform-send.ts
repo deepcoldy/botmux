@@ -26,7 +26,6 @@ export interface SubstituteOwnerPlatformSendInput {
   timeoutMs?: number;
   /** Revalidate turn/config authority before asking for a credential. */
   beforeGrant(): void;
-  checkCapabilities?(): Promise<void>;
   /** The journal's exact external-effect boundary, called after the grant. */
   beforeSend(identity: OutputProviderRequestIdentity): void;
 }
@@ -95,7 +94,6 @@ export async function sendSubstituteOwnerPlatform(
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     ...(input.phase === 'reminder' ? { totalTimeoutMs: 20_000 } : {}),
     beforeGrant: input.beforeGrant,
-    checkCapabilities: input.checkCapabilities,
     beforeSend: input.beforeSend,
   }, overrides);
 }
