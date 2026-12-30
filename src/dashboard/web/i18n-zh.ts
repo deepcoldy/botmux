@@ -3093,7 +3093,7 @@ export const zh = {
   'settings.personalSubstituteBareSelfHelp': '免前缀自聊会把普通笔记也当作提问。请在插件中绑定自聊 ID、允许本人提问，并在两端设置相同的单行固定签名。',
   'settings.personalSubstituteBareSelfDisabled': ' 当前签名不满足条件，免前缀自聊已停用。',
   'settings.saveError.personalSubstitute_self_chat_signature_required': '免前缀私聊也包括自聊。请设置不含变量的单行固定签名，或恢复强制前缀。',
-  'settings.personalSubstituteReplyMode': '普通群回复方式',
+  'settings.personalSubstituteReplyMode': '群聊回复方式',
   'settings.personalSubstituteReplyModeThread': '话题回复',
   'settings.personalSubstituteReplyModeQuote': '引用回复',
   'settings.personalSubstituteTargets': 'owner 身份匹配对象',

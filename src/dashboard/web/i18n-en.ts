@@ -3174,7 +3174,7 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstituteNativeP2pAuthorizationOpen': 'Open authorization page',
   'settings.personalSubstituteNativeP2pAuthorizationPending': 'The authorization page is open. Return here after approval and the state will be checked automatically.',
   'settings.personalSubstituteNativeP2pEmojiInvalid': 'Emoji type may contain only letters, digits, and underscores, up to 128 characters.',
-  'settings.personalSubstituteRequireMention': 'Groups must @mention a matched identity',
+  'settings.personalSubstituteRequireMention': 'Require @mention in group chats',
   'settings.personalSubstituteGroupPrefix': 'Groups require a trigger prefix',
   'settings.personalSubstituteDmPrefix': 'DMs require a trigger prefix',
   'settings.personalSubstitutePrefixToggleEmptyHelp': 'No trigger prefix is configured, so this requirement is inactive; it returns automatically once a prefix is entered on the main panel.',
