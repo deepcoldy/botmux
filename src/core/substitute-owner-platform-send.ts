@@ -83,7 +83,6 @@ export async function sendSubstituteOwnerPlatform(
       ? { chatIds: ownerChatAliases(input.chatId, bridge),
           journaled: !!source,
           senderOpenId: source?.senderOpenId,
-          reminder: input.phase === 'reminder',
           ...(source?.nativeP2p === true ? { nativeP2p: true as const } : {}),
           ...(source?.nativeGroup === true ? { nativeGroup: true as const } : {}),
           replyFormat: input.phase !== 'draft' ? personalFinalFormat(input.ownerPolicy) : undefined }
@@ -92,7 +91,6 @@ export async function sendSubstituteOwnerPlatform(
     clientRequestId: input.clientRequestId,
     ...(input.signal ? { signal: input.signal } : {}),
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-    ...(input.phase === 'reminder' ? { totalTimeoutMs: 20_000 } : {}),
     beforeGrant: input.beforeGrant,
     beforeSend: input.beforeSend,
   }, overrides);

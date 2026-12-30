@@ -768,7 +768,6 @@ import { sessionConfiguredRuntimeDisplayName } from './core/cli-runtime-display.
 import { isLocalCliOpenReady } from './services/local-cli-opener.js';
 import { SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response.js';
 import { modelMentions, personalSelfChat } from './core/personal-substitute-prompt.js';
-import { personalSubstituteReminders } from './core/substitute-owner-reply.js';
 import { personalSubstituteReactions } from './core/personal-substitute-reactions.js';
 import { startTurnReceivedReaction, streamingCardDisabledFor } from './core/turn-reaction-receipt.js';
 import { t as tr, localeForBot } from './i18n/index.js';
@@ -810,6 +809,7 @@ import {
   closeSession as closeSessionHelper,
   closeSessionForBackgroundCleanup,
   hasPendingOrdinaryImInput,
+  reconcileDeferredBackgroundReactionsOnAdmission,
   setActiveSessionIfActive,
   rollbackRejectedSessionAndGetWinner,
   ensureCliEnv,
@@ -1722,11 +1722,7 @@ import {
 import { PersonalSubstituteNativeP2pPoller } from './core/personal-substitute-native-p2p-poller.js';
 import { PersonalSubstituteNativeGroupPoller } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
-import {
-  isPersonalSubstituteChatPaused,
-  isPersonalSubstituteOwnerMessage,
-  personalSubstituteOwnerSpokeAt,
-} from './services/personal-substitute-state-store.js';
+import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { pluginCommandGateway } from './core/plugins/commands/runtime.js';
@@ -5903,6 +5899,9 @@ async function prepareSubstituteModeAdmission(
           && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
         return 'personal_owner_identity_required';
       }
+      if (!evidence.bridge && evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)) {
+        return 'personal_gate_chat_disabled';
+      }
       const decision = evaluatePersonalSubstituteGate({
         mode,
         chatType: evidence.chatType,
@@ -5912,13 +5911,8 @@ async function prepareSubstituteModeAdmission(
         sender: evidence.sender,
         text: evidence.gateText,
         targetMentioned: evidence.targetMentioned,
-        keywordText: evidence.keywordText,
         knownOwnerEcho: evidenceMessageIds.some(messageId => evidenceChatIds.some(evidenceChatId =>
           isPersonalSubstituteOwnerMessage(larkAppId, evidenceChatId, messageId))),
-        manualPaused: evidenceChatIds.some(evidenceChatId => isPersonalSubstituteChatPaused(larkAppId, evidenceChatId))
-          || (!evidence.bridge && evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)),
-        ownerSpokeAt: evidenceChatIds.map(evidenceChatId => personalSubstituteOwnerSpokeAt(larkAppId, evidenceChatId))
-          .find(value => value !== undefined),
         now: Date.now(),
         stewardSignature: bot.steward?.ownerSendSignature,
         hasAttachments: evidence.hasAttachments,
@@ -5967,9 +5961,9 @@ async function prepareSubstituteModeAdmission(
       : await resolveSubstituteChatTrust(larkAppId, chatId);
   }
 
-  // A trust lookup yields to operator edits and pause/resume commands. Re-read
-  // the complete policy afterwards and keep every trigger mutation after the
-  // last await, so no stale snapshot can freeze owner authority into the turn.
+  // A trust lookup yields to operator edits. Re-read the complete policy after
+  // the last await and keep every trigger mutation after it, so no stale snapshot
+  // can freeze owner authority into the turn.
   const mode = waitedForTrust ? resolveEffectiveSubstituteMode(larkAppId) : initialMode;
   const rejection = validateCurrent(mode);
   if (rejection) return rejection;
@@ -6157,6 +6151,10 @@ export async function noteTurnReceived(
   const bot = getBot(ds.larkAppId).config;
   registerOncallTurn(ds, _turnId ?? triggerMessageId);
   observeAdmittedSubstituteTurn(ds, _turnId ?? triggerMessageId);
+  // A new user turn must not inherit the previous turn's background-reaction
+  // deferral once its background wait is over; release the old snapshot before
+  // registering this message's own ack.
+  reconcileDeferredBackgroundReactionsOnAdmission(ds);
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.cliId;
   if (bot.showReplyTiming === true || cliId === 'codex' || isCodexAppCliId(cliId)) {
     const turnId = _turnId ?? triggerMessageId;
@@ -47079,7 +47077,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     async onSessionClosed(session, context) {
       if (session.substitutePersonalBridge || session.substitutePersonalSession) {
-        personalSubstituteReminders.endSession(session.sessionId);
         personalSubstituteReactions.endSession(session.sessionId);
       }
       autoCompactCoordinator.cancel(session.sessionId);

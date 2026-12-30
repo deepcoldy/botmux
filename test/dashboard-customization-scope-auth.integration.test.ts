@@ -457,18 +457,24 @@ it('round trips independent group and DM settings through the editor and real Da
     return send(base, 'PUT', '/api/settings', headers, { personalSubstitute: { ...config, revision: current.revision } });
   };
   expect((await read()).dmScope).toBeUndefined();
-  const initial = await save({ enableDm: true, chatScope: 'all', targets: [{ openId: 'ou_fixture' }], triggerPrefixes: ['ask'] });
+  const initial = await save({ enableDm: true, targets: [{ openId: 'ou_fixture' }], triggerPrefixes: ['ask'] });
   expect(initial.status, initial.body.error).toBe(200);
   expect((await read()).dmScope).toBeUndefined();
   expect((await read()).dmReplyMode).toBeUndefined();
-  const options = { chatScope: 'all', replyMode: 'thread', dmReplyMode: 'thread', enableDm: true };
-  for (const patch of [{ chats: ['oc_fixture'] }, { chats: [] }]) {
+  const options = {
+    replyMode: 'thread', dmReplyMode: 'thread', enableDm: true,
+    groupTriggerPrefixes: ['/assist-group'], dmTriggerPrefixes: ['/assist-dm'],
+  };
+  for (const patch of [
+    { groupRequirePrefix: false, dmRequirePrefix: true },
+    { groupTriggerPrefixes: [], dmTriggerPrefixes: [] },
+  ]) {
     const saved = await save({ ...options, ...patch });
     expect(saved.status, saved.body.error).toBe(200);
     expect(saved.body.settings.personalSubstitute).toMatchObject({ ...options, ...patch });
     expect(await read()).toMatchObject({ ...options, ...patch });
   }
-  expect((await save({ enableDm: false, chats: [] })).status).toBe(200);
+  expect((await save({ enableDm: false })).status).toBe(200);
   const current = await read();
   const residual = await send(base, 'PUT', '/api/settings', headers, { personalSubstitute: {
     enabled: false, revision: current.revision, dmScope: 'inherit', ownerCommandEnabled: false,

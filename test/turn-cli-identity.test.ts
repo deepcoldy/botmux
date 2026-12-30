@@ -810,6 +810,9 @@ describe('target daemon consumes signed message authority', () => {
       sessionStore: { updateSession: vi.fn(), listSessions: () => [] },
       // noteTurnReceived's reaction bookkeeping: a card-on session stops there.
       startTurnReceivedReaction: () => undefined,
+      // This harness isolates identity; background-reaction deferral cleanup is
+      // not under test and must not pull the full worker-pool module graph.
+      reconcileDeferredBackgroundReactionsOnAdmission: () => {},
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
       // noteTurnReceived records admission time for the Codex family; bind the

@@ -248,7 +248,10 @@ export class PersonalSubstituteReactions {
         turn.addedEmojiType = undefined;
         return;
       }
-      if (turn.reactionId) await this.issueRemove(turn);
+      const processingRemoved = !turn.reactionId || await this.issueRemove(turn);
+      // Never leave two different status markers on the source message. The
+      // exact processing reaction id remains available for bounded retry.
+      if (!processingRemoved) return;
       if (!turn.interrupted && doneEmoji !== null) {
         await this.issueAdd(turn, doneEmoji, false);
       }
@@ -335,36 +338,53 @@ export class PersonalSubstituteReactions {
     }
   }
 
-  private async issueRemove(turn: Turn): Promise<void> {
+  private async issueRemove(turn: Turn): Promise<boolean> {
     const reactionId = turn.reactionId;
-    if (!reactionId) return;
-    turn.reactionId = undefined;
-    turn.addedEmojiType = undefined;
+    if (!reactionId) return true;
     const bot = this.getBotConfig(turn.appId);
-    if (!bot) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    timer.unref();
-    try {
-      const { signal } = controller;
-      const result = await Promise.race([
-        new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
-        this.deleteReaction({
-          bot,
-          openId: turn.ownerOpenId,
-          messageId: turn.messageId,
-          reactionId,
-          signal,
-          timeoutMs: this.timeoutMs,
-        }),
-      ]);
-      if (!result?.ok) logger.debug('[personal-substitute] status reaction unavailable');
-    } catch {
-      // Never propagate provider errors or user/message identifiers.
-      logger.debug('[personal-substitute] status reaction skipped');
-    } finally {
-      clearTimeout(timer);
+    if (!bot) return false;
+    // DELETE is idempotent by the exact provider reaction id. Retain that id
+    // until removal is acknowledged so a transient 429/network/timeout cannot
+    // strand the processing marker or lose its only cleanup handle.
+    const retryDelaysMs = [1_000, 2_000] as const;
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+      if (attempt > 0) {
+        await new Promise<void>(resolve => {
+          const retry = setTimeout(resolve, retryDelaysMs[attempt - 1]);
+          retry.unref();
+        });
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      timer.unref();
+      try {
+        const { signal } = controller;
+        const result = await Promise.race([
+          new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
+          this.deleteReaction({
+            bot,
+            openId: turn.ownerOpenId,
+            messageId: turn.messageId,
+            reactionId,
+            signal,
+            timeoutMs: this.timeoutMs,
+          }),
+        ]);
+        if (result?.ok) {
+          if (turn.reactionId === reactionId) {
+            turn.reactionId = undefined;
+            turn.addedEmojiType = undefined;
+          }
+          return true;
+        }
+      } catch {
+        // Retry below; provider details and user/message ids stay out of logs.
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    logger.debug('[personal-substitute] status reaction removal unavailable after bounded retries');
+    return false;
   }
 }
 

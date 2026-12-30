@@ -4,9 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   computeInboundRateLimitBackoffMs,
-  createPersonalSubstituteInboundDelivery,
   PersonalSubstituteInboundPoller,
-  PersonalSubstituteMessageDedupLedger,
 } from '../src/core/personal-substitute-inbound.js';
 import {
   composeEffectiveSubstituteMode,
@@ -14,13 +12,11 @@ import {
   type EffectivePersonalSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
-import { inboundPolicy } from '../src/core/personal-substitute-inbound-source.js';
 import { isPluginEnabledAnywhere, tryReadBotsForPluginRefresh } from '../src/core/plugins/effective.js';
 import { parseBotConfigsJson } from '../src/setup/bot-config-editor.js';
 import { materializePlugin, readMaterializedPlugin } from '../src/core/plugins/materializer.js';
 import { upsertInstalledPlugin } from '../src/services/plugin-registry-store.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
-import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 
 const NOW = Date.parse('2026-12-30T10:00:00.000Z');
 const LEGACY = {
@@ -38,26 +34,6 @@ function makeMode(patch: Partial<PersonalSubstituteGlobalConfig> = {}): Effectiv
     triggerPrefixes: ['/ai'],
     ...patch,
   }) as EffectivePersonalSubstituteMode;
-}
-
-function makeMessage(patch: Partial<ImUserBridgeInboundMessage> = {}): ImUserBridgeInboundMessage {
-  return {
-    eventId: 'evt-1',
-    providerMessageId: '80001',
-    openMessageId: 'om_trigger',
-    chatId: 'oc_group',
-    providerChatId: 'oc_group',
-    openChatId: 'oc_group',
-    chatType: 'group',
-    chatMode: 'group',
-    isExternal: false,
-    sender: { openId: 'ou_colleague', name: 'Colleague', senderType: 'user', isSelf: false },
-    mentions: [{ openId: 'ou_owner', name: 'Owner', isSelf: true }],
-    text: '@Owner /ai hello',
-    hasAttachments: false,
-    createdAtMs: NOW,
-    ...patch,
-  };
 }
 
 describe('group unprefixed owner misfire guard', () => {
@@ -88,14 +64,13 @@ describe('group unprefixed owner misfire guard', () => {
       now: NOW,
     })).toMatchObject({ ok: false, reason: 'sender_ignored' });
 
-    // Even with dutyMode or trustedSenderOpenIds or self-mention, unprefixed owner speech stays blocked.
+    // Even trustedSenderOpenIds or self-mention cannot reopen unprefixed owner speech.
     expect(evaluatePersonalSubstituteGate({
       mode: makeMode({
         transport: 'platform',
         requireMention: true,
         groupRequirePrefix: true,
         trustedSenderOpenIds: ['ou_owner'],
-        dutyMode: { enabled: true, allowMentionWithoutPrefix: true },
       }),
       chatType: 'group',
       chatId: 'oc_group',
@@ -172,7 +147,7 @@ describe('group unprefixed owner misfire guard', () => {
     })).toMatchObject({ ok: false, reason: 'sender_ignored' });
   });
 
-  it('preserves bare self-chat DM, owner bang trigger, and group pause commands alongside the owner misfire guard', async () => {
+  it('preserves bare self-chat DM and owner bang trigger alongside the owner misfire guard', () => {
     const selfMode = makeMode({
       transport: 'platform',
       inboundTransport: 'plugin',
@@ -181,7 +156,6 @@ describe('group unprefixed owner misfire guard', () => {
       groupRequirePrefix: false,
       ownerSendSignature: 'AI回答',
       ownerBangChats: ['oc_bang'],
-      pauseCommand: '/pause',
     });
     // Self-chat unprefixed still admitted.
     expect(evaluatePersonalSubstituteGate({
@@ -216,36 +190,6 @@ describe('group unprefixed owner misfire guard', () => {
       manualPaused: false,
       now: NOW,
     })).toMatchObject({ ok: true, ownerBang: true, promptText: '帮我看下这个群里的报错' });
-
-    // Owner pause command in bridged group still updates pause state without triggering handleNewTopic.
-    const setPaused = vi.fn();
-    const handleNewTopic = vi.fn(async () => {});
-    const deliver = createPersonalSubstituteInboundDelivery({
-      larkAppId: 'cli_target',
-      resolveMode: () => selfMode,
-      ownsSession: () => false,
-      handleNewTopic,
-      handleThreadReply: handleNewTopic,
-      admissionDeps: {
-        dedup: new PersonalSubstituteMessageDedupLedger(),
-        now: () => NOW,
-        isPaused: () => false,
-        setPaused,
-      },
-    });
-    await deliver(makeMessage({
-      chatMode: 'topic',
-      rootMessageId: 'om_root',
-      sender: { openId: 'ou_owner', senderType: 'user', isSelf: true },
-      mentions: [],
-      text: '/pause',
-    }), {
-      pluginId: 'reader',
-      self: { openId: 'ou_owner' },
-      effectivePolicy: inboundPolicy(selfMode.personalSubstitute),
-    });
-    expect(setPaused).toHaveBeenCalledWith(['oc_group'], true);
-    expect(handleNewTopic).not.toHaveBeenCalled();
   });
 });
 

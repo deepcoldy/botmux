@@ -461,6 +461,56 @@ describe('personal substitute status reactions via private Bot user token', () =
     expect(ops).toEqual(['add:OnIt', 'del:rx_frozen', 'add:THUMBSUP']);
   });
 
+  it('retries the exact processing reaction removal before adding DONE after a transient failure', async () => {
+    let attempts = 0;
+    const f = fixture({
+      del: async () => {
+        attempts += 1;
+        return attempts === 1
+          ? { ok: false, code: 'lark_reaction_http_429', providerAttempted: true }
+          : ok();
+      },
+    });
+    f.begin();
+    await tick();
+    f.delivered();
+    await tick();
+    expect(f.deleteReaction).toHaveBeenCalledTimes(1);
+    expect(f.addReaction).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(f.deleteReaction).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.deleteReaction).toHaveBeenCalledTimes(2);
+    expect(f.deleteReaction.mock.calls.map(([input]) => input.reactionId)).toEqual(['rx_private', 'rx_private']);
+    expect(f.ops).toEqual([
+      ['add', 'Get', ownerOpenId],
+      ['remove', 'rx_private'],
+      ['remove', 'rx_private'],
+      ['add', 'DONE', ownerOpenId],
+    ]);
+  });
+
+  it('keeps DONE suppressed when bounded processing cleanup cannot be confirmed', async () => {
+    const f = fixture({
+      del: async () => ({ ok: false, code: 'lark_reaction_http_429', providerAttempted: true }),
+    });
+    f.begin();
+    await tick();
+    f.delivered();
+    await vi.advanceTimersByTimeAsync(60_000);
+    const attempts = f.deleteReaction.mock.calls.length;
+    expect(attempts).toBeGreaterThan(1);
+    expect(f.addReaction).toHaveBeenCalledTimes(1);
+    expect(f.ops.filter(op => op[0] === 'add' && op[1] === 'DONE')).toEqual([]);
+    expect(f.deleteReaction.mock.calls.every(([input]) => input.reactionId === 'rx_private')).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    f.end();
+    f.state.endSession('session');
+    await tick();
+    expect(f.deleteReaction).toHaveBeenCalledTimes(attempts);
+    expect(f.addReaction).toHaveBeenCalledTimes(1);
+  });
+
   it('aborts a stuck add without guessing which reaction to remove', async () => {
     const f = fixture({
       add: async input => input.emojiType === 'Get'
