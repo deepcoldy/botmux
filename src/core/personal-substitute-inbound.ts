@@ -21,6 +21,7 @@ import {
   isPersonalSubstituteNativeOwnerSender,
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetMatchesSender,
   personalSubstituteTrustAdmission,
   type EffectivePersonalSubstituteMode,
@@ -179,7 +180,9 @@ function isVerifiedOwnerSender(
   };
   return nativeP2p
     ? isPersonalSubstituteNativeOwnerSender(mode, sanitized)
-    : isPersonalSubstituteOwnerSender(mode, sanitized);
+      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized)
+    : isPersonalSubstituteOwnerSender(mode, sanitized)
+      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized);
 }
 
 function isVerifiedTargetMention(

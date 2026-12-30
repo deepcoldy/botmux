@@ -416,6 +416,27 @@ it.each([
   for (const fn of [state.agent, state.execute, state.ask, state.answer]) expect(fn).not.toHaveBeenCalled();
 });
 
+it('keeps an allowlisted external native group out of tiered workflow when read-only', async () => {
+  state.humanDm = true;
+  state.allowExternal = true;
+  const { data, ctx } = input('ou_guest', '@Owner /bot investigate', 'om_group_external');
+  ctx.personalBridgeInbound = true;
+  const trigger = ctx.substituteTrigger!;
+  trigger.personalEvidence!.bridge = {
+    external: true,
+    chatMode: 'group',
+    providerChatId: ctx.chatId,
+    nativeGroup: true,
+  };
+  const prepare = vi.fn(async () => {
+    trigger.readOnly = { external: true, trust: 'external', source: 'im-user-bridge' };
+    return undefined;
+  });
+  expect(await handleTieredTurn(data, ctx, prepare, false)).toBe(false);
+  expect(prepare).toHaveBeenCalledOnce();
+  for (const fn of [state.agent, state.execute, state.ask, state.answer]) expect(fn).not.toHaveBeenCalled();
+});
+
 it('drops a queued DM with missing peer evidence before invoking any guest tools', async () => {
   state.humanDm = true;
   const { data, ctx } = peerQuestion();

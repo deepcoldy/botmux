@@ -273,6 +273,17 @@ describe('parseNativeInboundMentions', () => {
     });
   });
 
+  it('removes an identity contradicted by an app_id entry under another key', () => {
+    const mentions = parseNativeInboundMentions([
+      { id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner' },
+      { id: OWNER.openId, id_type: 'app_id', key: '@_user_2', name: 'App' },
+    ], undefined, 'text');
+    expect(mentions).toHaveLength(2);
+    expect(mentions[0]!.openId).toBeUndefined();
+    expect(mentions[0]).toMatchObject({ key: '@_user_1', name: 'Owner' });
+    expect(mentions[1]!.openId).toBeUndefined();
+  });
+
   it('omits an app-only denied entry with no key or name instead of projecting an empty object', () => {
     expect(parseNativeInboundMentions([
       { id: 'cli_app', id_type: 'app_id' },

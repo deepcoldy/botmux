@@ -45,11 +45,11 @@ function identityTokens(mention: ImUserBridgeInboundMention): string[] {
 
 interface ParsedTopLevelMention {
   mention?: ImUserBridgeInboundMention;
-  /** All identity candidates observed on the raw entry, including ones that
-   *  conflicted with another source. Used to block re-promotion via a later
-   *  inline post node. */
+  /** All identity candidates observed on the raw entry, including denied ones. */
   candidates: string[];
   denied: boolean;
+  /** Denial that must also remove the same identity from another key. */
+  globalDenied?: boolean;
 }
 
 const HUMAN_NAMESPACES = ['openId', 'userId', 'unionId'] as const;
@@ -177,6 +177,7 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
     || nestedTypeMismatch
     || restPrefixMismatch;
 
+  const globalDenied = explicitAppId || restPrefixMismatch || nestedTypeMismatch;
   if (denied) {
     for (const appId of appIds) {
       if (appId.startsWith('ou_')) candidates.push(`open:${appId}`);
@@ -187,10 +188,11 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
     // Keep key/name for text projection. If there are no display fields, omit
     // the entry entirely so it cannot create an empty mention object.
     if (!key && !name) {
-      return { denied: true, candidates: [...new Set(candidates)] };
+      return { denied: true, globalDenied, candidates: [...new Set(candidates)] };
     }
     return {
       denied: true,
+      globalDenied,
       candidates: [...new Set(candidates)],
       mention: {
         ...(key ? { key } : {}),
@@ -288,6 +290,7 @@ export function parseNativeInboundMentions(
   const keyless: ImUserBridgeInboundMention[] = [];
   const deniedKeys = new Set<string>();
   const deniedTokens = new Set<string>();
+  const globalBlockedTokens = new Set<string>();
   const crossNamespaceOpenIds = new Set<string>();
 
   for (const item of parsedTopLevel) {
@@ -295,6 +298,7 @@ export function parseNativeInboundMentions(
     // a later inline post node from re-promoting the same raw ID.
     for (const token of item.candidates) {
       if (item.denied) deniedTokens.add(token);
+      if (item.globalDenied) globalBlockedTokens.add(token);
       if (token.startsWith('user:') || token.startsWith('union:')) {
         const id = token.slice(token.startsWith('user:') ? 5 : 6);
         if (id.startsWith('ou_')) crossNamespaceOpenIds.add(id);
@@ -345,19 +349,26 @@ export function parseNativeInboundMentions(
         }
       }
     }
+    const openId = record.values.openId.size === 1 ? [...record.values.openId][0] : undefined;
+    const userId = record.values.userId.size === 1 ? [...record.values.userId][0] : undefined;
+    const unionId = record.values.unionId.size === 1 ? [...record.values.unionId][0] : undefined;
     const mention: ImUserBridgeInboundMention = {
       key,
       ...(name ? { name } : {}),
-      ...(denied ? {} : {
-        ...(record.values.openId.size === 1 ? { openId: [...record.values.openId][0] } : {}),
-        ...(record.values.userId.size === 1 ? { userId: [...record.values.userId][0] } : {}),
-        ...(record.values.unionId.size === 1 ? { unionId: [...record.values.unionId][0] } : {}),
-      }),
+      ...(!denied && openId && !globalBlockedTokens.has(`open:${openId}`) ? { openId } : {}),
+      ...(!denied && userId && !globalBlockedTokens.has(`user:${userId}`) ? { userId } : {}),
+      ...(!denied && unionId && !globalBlockedTokens.has(`union:${unionId}`) ? { unionId } : {}),
     };
     byKey.set(key, mention);
     topLevel.push(mention);
   }
 
+  const stripCrossEntryDeniedIdentity = (mention: ImUserBridgeInboundMention): ImUserBridgeInboundMention => ({
+    ...mention,
+    ...(mention.openId && globalBlockedTokens.has(`open:${mention.openId}`) ? { openId: undefined } : {}),
+    ...(mention.userId && globalBlockedTokens.has(`user:${mention.userId}`) ? { userId: undefined } : {}),
+    ...(mention.unionId && globalBlockedTokens.has(`union:${mention.unionId}`) ? { unionId: undefined } : {}),
+  });
   const merged = [...topLevel];
   if (messageType === 'post' && typeof content === 'string') {
     for (const mention of postInlineMentions(
@@ -383,7 +394,7 @@ export function parseNativeInboundMentions(
       merged.push(mention);
     }
   }
-  return merged;
+  return merged.map(stripCrossEntryDeniedIdentity);
 }
 
 /**

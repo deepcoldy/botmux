@@ -1190,6 +1190,28 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
+  it('allows a valid owner prefix when multiple targets share one open_id', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_multi_target_owner', '@_user_1 /bot hello', {
+        sender: 'owner',
+        mentions: [REST_OWNER_MENTION],
+      }),
+    ], {
+      inboundTransport: 'auto',
+      tieredAccessEnabled: true,
+      targets: [
+        { openId: OWNER.openId },
+        { openId: OWNER.openId, userId: 'u_b' },
+      ],
+    });
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      await settled(store, ['om_multi_target_owner']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('does not treat a non-first target owner with a plain message as executable', async () => {
     const raw = restMessage('om_alternate_owner_plain', 'hello');
     raw.sender = { sender_type: 'user', sender_id: { user_id: 'u_b' } };

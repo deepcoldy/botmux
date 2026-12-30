@@ -234,11 +234,19 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   } else if (ctx.personalBridgeInbound || !senderId || senderId !== boundOwner(mode.targets)
       || !['text', 'post', 'image', 'file', 'audio', 'media', 'sticker'].includes(data.message.message_type)) return true;
 
-  // External human DMs never enter the internal approval/write workflow. The
-  // daemon revalidation above must also have preserved their hard read-only lane.
-  if (trigger && chatType === 'p2p' && evidence?.bridge?.external === true) {
+  // External human DMs and allowlisted native groups never enter the internal
+  // approval/write workflow. The daemon revalidation above must also have
+  // preserved their hard read-only lane.
+  const externalReadonlyBypass = (chatType === 'p2p'
+      && evidence?.bridge?.external === true)
+    || (chatType === 'group'
+      && evidence?.bridge?.external === true
+      && evidence?.bridge?.nativeGroup === true);
+  if (trigger && externalReadonlyBypass) {
     const current = resolveEffectiveSubstituteMode(appId)?.personalSubstitute;
-    return current?.allowExternal === true && current.enableDm !== false && trigger.readOnly ? false : true;
+    return current?.allowExternal === true
+      && (chatType === 'p2p' ? current.enableDm !== false : true)
+      && trigger.readOnly ? false : true;
   }
 
   const question = trigger?.promptText ?? directQuestion(data.message);
