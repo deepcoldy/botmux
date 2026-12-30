@@ -624,6 +624,29 @@ describe('buildCardBodyElements', () => {
           '> 1.', '```js\n```', '```\n2. literal\n```',
         ]);
       });
+
+      it('dedents quote continuation lines by the outer marker width', () => {
+        const source = '12. > first line\n    > second line\n13. next';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '12.', '> first line\n> second line', '13. next',
+        ]);
+      });
+
+      it.each([
+        ['info string', '> 1. ```js\n> x();\n> ```py',
+          ['> 1.', '```js\n```', 'x();', '```py\n```']],
+        ['different delimiter run', '> 1. ````js\n> x();\n> ```',
+          ['> 1.', '````js\n````', 'x();', '```\n```']],
+      ])('does not merge across a %s fence', (_label, source, expected) => {
+        expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
+      });
+
+      it('does not merge a nested quote line into the malformed fence', () => {
+        const source = '> 1. ```js\n> > quoted\n> ```';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\n```', '> > quoted', '```\n```',
+        ]);
+      });
     });
 
     it('preserves ordered markers for quote-only list items', () => {
