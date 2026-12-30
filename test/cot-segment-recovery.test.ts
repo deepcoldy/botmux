@@ -339,6 +339,33 @@ describe('CoT generation-scoped segment recovery', () => {
     expect(sequence).toBe(1);
   });
 
+  it('fails closed on an abandoned create intent even without a terminal tombstone', async () => {
+    const old = makeDs({ currentTurnId: 'om_turn' });
+    intercept = req => {
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+        deliver(req); intercept = undefined;
+        return new Promise(() => { /* remote created, ACK never arrives */ });
+      }
+      return undefined;
+    };
+    update(old, 'remote create whose ACK is lost');
+    await flush();
+    const next = makeDs({ currentTurnId: 'om_turn', workerGeneration: 2 });
+    expect(update(next, 'replacement without terminal')).toBe(true);
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    const intentFile = orphanFiles().find(file => file.startsWith('create-'));
+    expect(intentFile).toBeDefined();
+    expect(JSON.parse(readFileSync(join(dataDir, 'cot-orphans', intentFile!), 'utf8'))).toMatchObject({ abandoned: true });
+    expect(terminalMarkers()).toEqual([]);
+    expect(sequence).toBe(1);
+    expect(update(next, 'must remain fail closed without terminal')).toBe(false);
+    const calls = request.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(request.mock.calls.length).toBe(calls);
+    expect(sequence).toBe(1);
+  });
+
   it('bounds an abandoned create intent without retrying or guessing the remote outcome', async () => {
     const old = makeDs({ currentTurnId: 'om_turn' });
     intercept = req => {
@@ -540,6 +567,30 @@ describe('CoT generation-scoped segment recovery', () => {
     const restored = makeDs({ currentTurnId: 'om_turn', workerGeneration: 3 });
     expect(resumeCotMessage(restored, { turnId: 'om_turn' })).toBe(false);
     await settled(() => entities.get('cot1')!.status === 'done');
+  });
+
+  it('retires an older generation high segment when a newer generation base survives on disk', async () => {
+    const old = makeDs({ currentTurnId: 'om_turn' });
+    await rollToSegmentOne(old);
+    update(old, 'old generation segment two', 2);
+    await settled(() => deltas('cot3').includes('old generation segment two'));
+    const staleHighSegment = readFileSync(markerPath('cot3'), 'utf8');
+    await settleCotMessageForShutdown(old);
+
+    const next = makeDs({ currentTurnId: 'om_turn', workerGeneration: 2 });
+    expect(update(next, 'new generation base')).toBe(true);
+    await settled(() => deltas('cot4').includes('new generation base'));
+    await settleCotMessageForShutdown(next);
+    // Simulate a partially completed predecessor checkpoint: both generations
+    // are resumable on disk, and the older generation owns the higher segment.
+    writeFileSync(markerPath('cot3'), staleHighSegment, { mode: 0o600 });
+    entities.get('cot3')!.status = 'open';
+
+    const after = makeDs({ currentTurnId: 'om_turn', workerGeneration: 3 });
+    expect(resumeCotMessage(after, { turnId: 'om_turn' })).toBe(true);
+    await settled(() => entities.get('cot3')!.status === 'done');
+    expect(entities.get('cot4')!.status).toBe('open');
+    expect(readMarker('cot4')).toMatchObject({ turnKey: 'om_turn|#g2', workerGeneration: 2 });
   });
 
   it('rejects a replacement update after the recovered native identity changes', async () => {
