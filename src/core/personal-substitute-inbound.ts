@@ -517,14 +517,38 @@ function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], 
   return messageIds.some(messageId => chatIds.some(chatId => isPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId)));
 }
 
+function verifiedTargetMentionNames(
+  mode: EffectivePersonalSubstituteMode,
+  mentions: readonly ImUserBridgeInboundMention[],
+): string[] {
+  const names = new Set<string>();
+  for (const mention of mentions) {
+    const name = mention.name?.trim();
+    if (name && isVerifiedTargetMention(mode, mention)) names.add(name);
+  }
+  return [...names];
+}
+
 function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: ImUserBridgeInboundMessage,
   directBotMention = false, unprefixed = false): boolean {
   if (message.chatType === 'group' && (unprefixed || (!directBotMention && usesAllInternalGroups(mode.personalSubstitute)))) {
     const owner = boundOwner(mode.targets);
     const text = message.text.trimStart();
-    return !!owner && message.mentions.some(mention => {
+    if (!owner) return false;
+    const prefixMatch = !unprefixed
+      ? matchPersonalSubstitutePrefix(text, effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, 'group'))
+      : undefined;
+    return message.mentions.some(mention => {
       const name = mention.name?.trim();
-      return isVerifiedTargetMention(mode, mention) && nonEmptyId(mention.openId) === owner && !!name && text.startsWith('@' + name) && /^\s/u.test(text.slice(name.length + 1));
+      if (!isVerifiedTargetMention(mode, mention) || nonEmptyId(mention.openId) !== owner || !name) return false;
+      // Leading `@Owner <rest>` (required for unprefixed, also accepted for prefixed).
+      if (text.startsWith('@' + name) && /^\s/u.test(text.slice(name.length + 1))) return true;
+      // Reverse order `<prefix> @Owner [question]` (prefixed only, still requires verified Feishu mention).
+      if (prefixMatch && prefixMatch.text.startsWith('@' + name)
+          && /^(?:\s|$)/u.test(prefixMatch.text.slice(name.length + 1))) {
+        return true;
+      }
+      return false;
     });
   }
   return message.mentions.some(mention => isVerifiedTargetMention(mode, mention));
@@ -615,8 +639,9 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
     // A simultaneous verified target remains an explicit hand-off even when the
     // Bot is named first. Without a direct Bot mention, retain the stricter
-    // leading-owner rule for unified internal groups.
+    // leading-owner / prefix-then-owner rule for unified internal groups.
     const targetMentioned = mentionsBridgeTarget(mode, message, directBotMention, input.unprefixedRequest);
+    const targetMentionNames = verifiedTargetMentionNames(mode, message.mentions);
     const ownerSpokeAt = deps.ownerSpokeAt
       ? deps.ownerSpokeAt(chatIds) : resolveLatestOwnerSpokeAt(larkAppId, chatIds);
     const nativeP2pSelfPresence = input.unprefixedRequest && message.ownerSelfChat
@@ -645,6 +670,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
       text: stripped,
       keywordText: stripped,
       targetMentioned,
+      ...(targetMentionNames.length > 0 ? { targetMentionNames } : {}),
       manualPaused: deps.isPaused?.(chatIds) ?? chatIds.some(chatId => isPersonalSubstituteChatPaused(larkAppId, chatId)),
       ownerSpokeAt,
       now,
@@ -665,11 +691,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
       return { ok: false, reason: gate.reason, gate };
     }
     const withinActiveScope = !SCOPE_OR_DISABLED_REASONS.has(gate.reason);
-    // A self question must not pause itself during daemon revalidation.
+    // An admitted explicit-prefix self-trigger or bare self question must not
+    // record owner presence before daemon revalidation (prevents self-locking
+    // when ownerPresencePauseMinutes > 0 && explicitPrefixBypassesPresencePause === false).
     if (ownerSender && withinActiveScope && !(message.ownerSelfChat && input.unprefixedRequest)) {
-      const spokeAt = Number.isFinite(message.createdAtMs) ? message.createdAtMs : now;
-      if (deps.noteOwnerSpoke) {
-        deps.noteOwnerSpoke(chatIds, spokeAt);
+      if (gate.ok && gate.explicitPrefix) {
         if (nativeGroupPresenceToRecord) {
           recordPersonalSubstituteOwnerPresenceObservation(
             larkAppId,
@@ -680,17 +706,32 @@ export function admitPersonalSubstituteInboundMessage(input: {
             now,
           );
         }
-      } else if (nativeGroupPresenceToRecord) {
-        notePersonalSubstituteOwnerSpokeWithPresenceObservation(
-          larkAppId,
-          chatIds,
-          resolvedMessageId,
-          spokeAt,
-          nativeGroupPresenceToRecord.previous,
-          now,
-        );
       } else {
-        notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
+        const spokeAt = Number.isFinite(message.createdAtMs) ? message.createdAtMs : now;
+        if (deps.noteOwnerSpoke) {
+          deps.noteOwnerSpoke(chatIds, spokeAt);
+          if (nativeGroupPresenceToRecord) {
+            recordPersonalSubstituteOwnerPresenceObservation(
+              larkAppId,
+              chatIds,
+              resolvedMessageId,
+              nativeGroupPresenceToRecord.at,
+              nativeGroupPresenceToRecord.previous,
+              now,
+            );
+          }
+        } else if (nativeGroupPresenceToRecord) {
+          notePersonalSubstituteOwnerSpokeWithPresenceObservation(
+            larkAppId,
+            chatIds,
+            resolvedMessageId,
+            spokeAt,
+            nativeGroupPresenceToRecord.previous,
+            now,
+          );
+        } else {
+          notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
+        }
       }
     }
     if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };
@@ -757,6 +798,12 @@ export function admitPersonalSubstituteInboundMessage(input: {
       logger.warn('[personal-substitute] unverified_thread: missing or conflicting root, delivery suppressed');
       return { ok: false, reason: 'unverified_thread' };
     }
+    // Replies in a Bot-less native group or internal 1:1 colleague DM are
+    // visible to others; never let an owner self-trigger enter the unrestricted
+    // owner lane (ownerSelfChat remains untouched).
+    const sharedAudienceOwnerTrigger = ownerSender && (
+      input.nativeGroup === true || (message.chatType === 'p2p' && !message.ownerSelfChat)
+    );
     handedOff = true;
     return {
       ok: true,
@@ -764,7 +811,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
       ...(selfPresence ? { selfPresence } : {}),
       promptText: gate.promptText!,
       ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
-      readOnly: trust.readOnly,
+      readOnly: trust.readOnly || sharedAudienceOwnerTrigger,
       chatId: resolvedChatId,
       replyPlan, replyTarget: replyPlan.target,
       ...(sanitizedSender.name ? { senderName: sanitizedSender.name } : {}),
@@ -1013,12 +1060,12 @@ export function createPersonalSubstituteInboundDelivery(
       const deliveryTargetMentioned = mentionsBridgeTarget(
         mode, message, directBotMention, unprefixedRequest,
       );
-      const internalPrefixedRequest = mode.personalSubstitute.transport === 'platform'
+      const internalPrefixedRequest = (mode.personalSubstitute.transport === 'platform' || nativeP2p)
         && admission.gate.explicitPrefix && !!prefix?.text
         && message.isExternal === false
         && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
-        && (!nativeGroup || deliveryTargetMentioned)
+        && (!nativeGroup || deliveryTargetMentioned || verifiedNativeGroupOwner)
         && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
       const externalNativePrefixedRequest = nativeGroup === true
         && message.isExternal === true
@@ -1069,6 +1116,7 @@ export function createPersonalSubstituteInboundDelivery(
       const runtimeRoutingAnchor = botReadOnly
         ? botReadOnlySessionRoutingAnchor(anchor, botReadOnly.lane)
         : personalRoutingAnchor;
+      const targetMentionNames = verifiedTargetMentionNames(mode, message.mentions);
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
           ...(targetName ? { name: targetName } : {}),
@@ -1094,6 +1142,7 @@ export function createPersonalSubstituteInboundDelivery(
           sender: sanitizedSender,
           gateText,
           keywordText: gateText,
+          ...(targetMentionNames.length > 0 ? { targetMentionNames } : {}),
           ...(message.hasAttachments ? { hasAttachments: true } : {}),
           bridge: {
             ...bridgeGateEvidence(message, gateText),
@@ -1107,6 +1156,7 @@ export function createPersonalSubstituteInboundDelivery(
             replyPlan: admission.replyPlan,
             ...(parentMessageId ? { parentMessageId } : {}),
             ...(message.threadId ? { threadId: message.threadId } : {}),
+            ...(message.nativeTopicRoot ? { nativeTopicRoot: true as const } : {}),
             ...(rootMessageId ? { rootMessageId } : {}),
             ...(openMessageId ? { openMessageId } : {}),
             providerChatId,

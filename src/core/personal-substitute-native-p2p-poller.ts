@@ -65,6 +65,8 @@ interface NativeP2pChat {
   chatId: string;
   chatName?: string;
   isExternal: boolean;
+  peerType?: 'user';
+  peerOpenId?: string;
 }
 
 export interface PersonalSubstituteNativeP2pDeliveryContext {
@@ -522,9 +524,12 @@ export class PersonalSubstituteNativeP2pPoller {
           if (!item || item.chat_mode !== 'p2p' || !chatId?.startsWith('oc_')
               || typeof item.external !== 'boolean' || seenChatIds.has(chatId)) continue;
           seenChatIds.add(chatId);
+          const peer = item.p2p_target_id;
           chats.push({
             chatId,
             isExternal: item.external,
+            ...(item.p2p_target_type === 'user' && typeof peer === 'string' && /^ou_[\w-]{1,125}$/.test(peer)
+              ? { peerType: 'user' as const, peerOpenId: peer } : {}),
             ...(nonEmptyString(item.name) ? { chatName: nonEmptyString(item.name) } : {}),
           });
         }
@@ -590,6 +595,9 @@ export class PersonalSubstituteNativeP2pPoller {
     };
     const text = nativeRoutingText(messageType, content, projection, mentions);
     const self = ownerIsSender(active.owner, sender);
+    const peerOpenId = chat.peerType === 'user' ? chat.peerOpenId : undefined;
+    const isOwnerSelfChat = !chat.isExternal && peerOpenId === active.owner.openId
+      && sender.openId === active.owner.openId && self;
     const ownerOutboundEcho = self && isPersonalSubstituteOwnerOutboundEcho(
       this.options.larkAppId,
       {
@@ -622,6 +630,10 @@ export class PersonalSubstituteNativeP2pPoller {
         chatMode: 'direct',
         ...(chat.chatName ? { chatName: chat.chatName } : {}),
         isExternal: chat.isExternal,
+        ...(peerOpenId ? {
+          p2pPeer: { chatId: chat.chatId, peerOpenId, isOwnerSelfChat, isExternal: chat.isExternal },
+          ...(isOwnerSelfChat ? { ownerSelfChat: { chatId: chat.chatId, peerOpenId } } : {}),
+        } : {}),
         ...(nonEmptyString(raw.root_id) ? { rootMessageId: nonEmptyString(raw.root_id) } : {}),
         ...(nonEmptyString(raw.parent_id) ? { parentMessageId: nonEmptyString(raw.parent_id) } : {}),
         ...(nonEmptyString(raw.thread_id) ? { threadId: nonEmptyString(raw.thread_id) } : {}),

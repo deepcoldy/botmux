@@ -2163,6 +2163,8 @@ describe('native P2P shared admission', () => {
       eventId: `native:${id}`, providerMessageId: id, openMessageId: id,
       chatId: 'oc_direct', providerChatId: 'oc_direct', openChatId: 'oc_direct',
       chatType: 'p2p', chatMode: 'direct', isExternal: false,
+      ...(self ? { ownerSelfChat: { chatId: 'oc_direct', peerOpenId: OWNER.openId } } : {}),
+      p2pPeer: { chatId: 'oc_direct', peerOpenId: self ? OWNER.openId : 'ou_peer', isOwnerSelfChat: self, isExternal: false },
       sender: self ? { ...OWNER, senderType: 'user', isSelf: true }
         : { openId: 'ou_peer', unionId: 'on_peer', senderType: 'user', isSelf: false },
       mentions: [], text, hasAttachments: false, createdAtMs: NOW,
@@ -2405,7 +2407,8 @@ describe('native P2P shared admission', () => {
     expect(admission).toMatchObject({ ok: true, replyTarget: { mode: 'plain', chatId: 'oc_direct' } });
 
     const generic = admitPersonalSubstituteInboundMessage({
-      larkAppId: 'cli_native', message: message('om_generic_without_peer', '/ai same generic question'),
+      larkAppId: 'cli_native',
+      message: { ...message('om_generic_without_peer', '/ai same generic question'), p2pPeer: undefined },
       mode,
       deps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,

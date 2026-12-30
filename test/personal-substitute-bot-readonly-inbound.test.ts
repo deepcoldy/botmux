@@ -120,11 +120,11 @@ function dmMessage(
     text: '/bot 帮我查下状态',
     hasAttachments: false,
     createdAtMs: Date.now(),
-    ...(options.selfChat
+    ...(options.selfChat || (options.native && self)
       ? { ownerSelfChat: { chatId, peerOpenId: senderOpenId } }
       : {}),
-    ...(!options.native && senderOpenId !== OWNER
-      ? { p2pPeer: { chatId, peerOpenId: senderOpenId, isOwnerSelfChat: false, isExternal: false as const } }
+    ...(options.native || !self
+      ? { p2pPeer: { chatId, peerOpenId: senderOpenId, isOwnerSelfChat: self, isExternal: false as const } }
       : {}),
   };
 }
@@ -470,17 +470,17 @@ describe('session birth freezes personal lanes consistently with daemon admissio
     try {
       await deliver(dmMessage(OWNER, { native: true }), { nativeP2p: true, self: { openId: OWNER } }, {}, {
         handleNewTopic: async (_data, ctx) => {
-          // The incident shape: lane lives on the trigger, not the bare-command field.
+          // Owner self-chat stays on the privileged owner lane with no Bot readonly floor.
           expect(ctx.botReadOnly).toBeUndefined();
-          expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+          expect(ctx.personalSubstituteSessionLane).toBe('owner');
           expect(ctx.substituteTrigger.personalSubstitute).toBe(true);
-          expect(ctx.substituteTrigger.sessionLane).toBe('unrestricted');
+          expect(ctx.substituteTrigger.sessionLane).toBe('owner');
           expect(ctx.substituteTrigger.readOnly).toBeUndefined();
           born = await birthFromCtx(ctx);
         },
       });
       expect(born).toBeDefined();
-      expect(born.personalSubstituteSessionLane).toBe('unrestricted');
+      expect(born.personalSubstituteSessionLane).toBe('owner');
       expect(born.readOnlySessionLane).toBeUndefined();
       expect(born.substituteReadOnly).toBeUndefined();
     } finally {

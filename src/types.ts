@@ -312,6 +312,12 @@ export interface SubstituteOwnerTurnPolicy {
       chatMode?: 'group' | 'topic' | 'direct';
       parentMessageId?: string;
       threadId?: string;
+      /** Internal native-poller proof for a first-seen topic root. */
+      nativeTopicRoot?: true;
+      /** Polling generation frozen for this turn; recovery never reads a newer global epoch. */
+      nativeP2pEpoch?: number;
+      /** Native group polling generation frozen for this turn; recovery never reads a newer global epoch. */
+      nativeGroupEpoch?: number;
       senderOpenId?: string;
       p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
       replyTarget?: FrozenSessionReplyTarget;
@@ -2348,6 +2354,8 @@ export interface PersonalSubstituteTurnEvidence {
   gateText: string;
   /** Full immutable keyword projection, including post title and link text. */
   keywordText: string;
+  /** Verified target mention display names for post-prefix @me stripping on revalidation. */
+  targetMentionNames?: string[];
   hasAttachments?: boolean;
   /** Authenticated personal-bridge evidence; replaces Bot chat-trust lookups. */
   bridge?: {
@@ -2378,6 +2386,8 @@ export interface PersonalSubstituteTurnEvidence {
     chatId?: string;
     /** Daemon-polled user-token P2P, not a third-party bridge event. */
     nativeP2p?: true;
+    /** Internal native-poller proof that messageId itself is the topic root. */
+    nativeTopicRoot?: true;
     /** Daemon-polled user-token ordinary/topic group, with no Bot membership. */
     nativeGroup?: true;
   };
@@ -3356,6 +3366,9 @@ type DaemonToWorkerBase =
    *  as a model turn. Only adapters declaring buildSessionRenameCommand handle
    *  it; all other CLIs ignore it. */
   | { type: 'rename_session'; title: string }
+  /** Sync an authenticated native-group `omt_*` topic id onto a live worker
+   *  that was spawned before the first thread reply committed. */
+  | { type: 'native_group_context'; nativeGroupSubstitute: { ownerOpenId: string; threadId?: string } }
   | { type: 'close'; requestId?: string; codexCleanupRelease?: import('./services/codex-cleanup-release.js').CodexCleanupRelease }
   | { type: 'close_commit'; requestId: string }
   | { type: 'close_abort'; requestId: string }

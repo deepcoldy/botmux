@@ -5,6 +5,7 @@ import ts from 'typescript';
 import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerSender,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
@@ -16,10 +17,12 @@ import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
 import {
   personalSubstituteNativeGroupActive,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
   type PersonalSubstituteGlobalConfig,
 } from '../src/core/personal-substitute-config.js';
+import { isNativeTopicId } from '../src/core/native-topic-id.js';
 import {
   legacyPersonalSubstituteOwnerOnlyForScene,
   personalSubstituteSessionLaneForReadOnly,
@@ -79,8 +82,11 @@ async function admit(
   personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
     personalSubstituteNativeGroupActive,
+    personalSubstituteNativeP2pActive,
     personalSubstituteNativeP2pOwner,
     personalSubstituteNativeP2pOwnerTransport,
+    isNativeTopicId,
+    isPersonalSubstituteNativeOwnerSender,
     isPersonalSubstituteOwnerSender,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
@@ -602,7 +608,12 @@ describe('native group owner self-trigger revalidation', () => {
       bridgeInbound,
     );
     expect(accepted.rejection).toBeUndefined();
-    expect(accepted.trigger.sessionLane).toBe('unrestricted');
+    expect(accepted.trigger.sessionLane).toBe('read-only');
+    expect(accepted.trigger.readOnly).toEqual({
+      external: false,
+      trust: 'internal',
+      source: 'im-user-bridge',
+    });
 
     const bare = await admit(nativeGroupTrigger(owner), mode(true, settings), bridgeInbound);
     expect(bare.rejection).toBe('personal_native_group_changed');
@@ -653,11 +664,24 @@ describe('native group owner self-trigger revalidation', () => {
     expect(trigger.sessionLane).toBe('read-only');
   });
 
-  it('rejects native group prefixed owner requests without a verified mention', async () => {
-    const trigger = nativeGroupTrigger(owner, { prefixedRequest: true });
-    trigger.personalEvidence!.targetMentioned = false;
-    const result = await admit(trigger, mode(true, settings), bridgeInbound);
-    expect(result.rejection).toBe('personal_gate_mention_required');
+  it('allows internal native group explicit-prefix owner requests without mention read-only while rejecting external/colleague mentionless requests (A3.2)', async () => {
+    const internalOwner = nativeGroupTrigger(owner, { prefixedRequest: true });
+    internalOwner.personalEvidence!.targetMentioned = false;
+    const internalResult = await admit(internalOwner, mode(true, settings), bridgeInbound);
+    expect(internalResult.rejection).toBeUndefined();
+    expect(internalResult.trigger.sessionLane).toBe('read-only');
+
+    const externalOwner = nativeGroupTrigger(owner, { external: true, externalPrefixedRequest: true });
+    externalOwner.personalEvidence!.targetMentioned = false;
+    const externalResult = await admit(externalOwner, mode(true, {
+      ...settings, allowExternal: true, chatScope: 'allowlist', chats: ['oc_chat'],
+    }), bridgeInbound);
+    expect(externalResult.rejection).toBe('personal_gate_chat_not_allowed');
+
+    const colleagueMentionless = nativeGroupTrigger(colleague);
+    colleagueMentionless.personalEvidence!.targetMentioned = false;
+    const colleagueResult = await admit(colleagueMentionless, mode(true, settings), bridgeInbound);
+    expect(colleagueResult.rejection).toBe('personal_gate_mention_required');
   });
 
   it('rejects a partially matching owner identity with a conflicting secondary ID', async () => {
@@ -728,5 +752,94 @@ describe('native group owner self-trigger revalidation', () => {
       bridgeInbound,
     );
     expect(forwarded.rejection).toBe('personal_gate_chat_not_allowed');
+  });
+
+  it('never promotes native group or colleague DM owner self-trigger to unrestricted/owner lane even when readOnlyTools=false or legacyUniqueOwnerRequired=true', async () => {
+    for (const patch of [
+      { ...settings, readOnlyTools: false, legacyUniqueOwnerRequired: false },
+      { ...settings, readOnlyTools: false, legacyUniqueOwnerRequired: true },
+    ]) {
+      const groupRes = await admit(
+        nativeGroupTrigger(owner, { prefixedRequest: true }),
+        mode(true, patch),
+        bridgeInbound,
+      );
+      expect(groupRes.rejection).toBeUndefined();
+      expect(groupRes.trigger.sessionLane).toBe('read-only');
+      expect(groupRes.trigger.readOnly).toEqual({
+        external: false, trust: 'internal', source: 'im-user-bridge',
+      });
+    }
+
+    // Colleague DM owner explicit-prefix trigger is also forced read-only in daemon revalidation.
+    const cdmTrigger = personalTrigger(owner);
+    cdmTrigger.ownerPolicy = { personal: true, transport: 'platform' };
+    cdmTrigger.personalEvidence = {
+      ...cdmTrigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        prefixedRequest: true,
+        openChatId: 'oc_chat',
+        providerChatId: 'oc_chat',
+        chatId: 'oc_chat',
+        p2pPeer: { chatId: 'oc_chat', peerOpenId: 'ou_colleague', isOwnerSelfChat: false, isExternal: false },
+      },
+    };
+    const cdmAccepted = await admit(
+      cdmTrigger,
+      mode(true, { ...settings, enableDm: true, readOnlyTools: false, legacyUniqueOwnerRequired: false }),
+      bridgeInbound,
+    );
+    expect(cdmAccepted.rejection).toBeUndefined();
+    expect(cdmAccepted.trigger.sessionLane).toBe('read-only');
+    expect(cdmAccepted.trigger.readOnly).toEqual({
+      external: false, trust: 'internal', source: 'im-user-bridge',
+    });
+
+    // Owner self-chat stays on the full-privilege owner lane (zero regression).
+    const selfChatTrigger = personalTrigger({ ...owner, isSelf: true });
+    selfChatTrigger.ownerPolicy = { personal: true, transport: 'platform' };
+    selfChatTrigger.personalEvidence = {
+      ...selfChatTrigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        ownerSelfChat: { chatId: 'oc_self', peerOpenId: 'ou_owner_a' },
+        prefixedRequest: true,
+        openChatId: 'oc_self',
+        providerChatId: 'oc_self',
+        chatId: 'oc_self',
+        p2pPeer: { chatId: 'oc_self', peerOpenId: 'ou_owner_a', isOwnerSelfChat: true, isExternal: false },
+      },
+    };
+    const selfAccepted = await admit(
+      selfChatTrigger,
+      mode(true, { ...settings, enableDm: true, readOnlyTools: false }),
+      { ...bridgeInbound, chatId: 'oc_self' },
+    );
+    expect(selfAccepted.rejection).toBeUndefined();
+    expect(selfAccepted.trigger.sessionLane).toBe('owner');
+    expect(selfAccepted.trigger.readOnly).toBeUndefined();
+
+    // Without ingress-verified prefixedRequest, colleague DM owner trigger is rejected fail-closed!
+    const cdmUnprefixed = structuredClone(cdmTrigger);
+    delete cdmUnprefixed.personalEvidence!.bridge!.prefixedRequest;
+    const cdmRejected = await admit(
+      cdmUnprefixed,
+      mode(true, { ...settings, enableDm: true, readOnlyTools: false }),
+      bridgeInbound,
+    );
+    expect(cdmRejected.rejection).toBe('personal_native_p2p_changed');
   });
 });

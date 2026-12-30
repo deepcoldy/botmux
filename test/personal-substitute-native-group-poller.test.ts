@@ -894,7 +894,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       expect(seen[0]!.sender).toMatchObject({ isSelf: true, openId: OWNER.openId });
       expect(handled[0].messageId).toBe('om_rest_owner_bot');
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
-      expect(handled[0].substituteTrigger.sessionLane).toBe('unrestricted');
+      expect(handled[0].substituteTrigger.sessionLane).toBe('read-only');
       expect(handled[0].nativeGroupSubstituteInbound).toBe(true);
       expect(handled[0].substituteTrigger.personalEvidence?.bridge?.selfPresence).toEqual({
         at: NOW + 1,

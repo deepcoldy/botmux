@@ -163,10 +163,22 @@ export class OutputDeliveryJournal {
       CREATE TABLE IF NOT EXISTS output_transports(output_id TEXT NOT NULL,transport_key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(output_id,transport_key));
       CREATE TABLE IF NOT EXISTS personal_deliveries(
         request_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, phase TEXT NOT NULL, target TEXT NOT NULL,
-        state TEXT NOT NULL, reason TEXT, message_id TEXT, open_message_id TEXT, updated_at INTEGER NOT NULL
+        state TEXT NOT NULL, reason TEXT, message_id TEXT, open_message_id TEXT, thread_id TEXT, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS personal_receipts ON personal_deliveries(chat_id,message_id);
       CREATE TABLE IF NOT EXISTS output_effects(output_id TEXT NOT NULL,effect_key TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(output_id,effect_key));`);
+    this.transaction(() => {
+      const personalCols = this.db.prepare('PRAGMA table_info(personal_deliveries)').all() as Array<{ name: string }>;
+      if (!personalCols.some(col => col.name === 'thread_id')) {
+        try {
+          this.db.exec('ALTER TABLE personal_deliveries ADD COLUMN thread_id TEXT');
+        } catch (error) {
+          if (!/duplicate column name/i.test(error instanceof Error ? error.message : String(error))) {
+            throw error;
+          }
+        }
+      }
+    });
     chmodSync(this.filename, 0o600);
   }
   get isClosed(): boolean { return this.closed; }
@@ -471,9 +483,11 @@ export class OutputDeliveryJournal {
   }
 
   personalDelivery(requestId: string) {
-    return this.db.prepare(`SELECT state,target,reason,message_id AS messageId,open_message_id AS openMessageId
+    return this.db.prepare(`SELECT state,target,reason,message_id AS messageId,open_message_id AS openMessageId,
+      thread_id AS threadId
       FROM personal_deliveries WHERE request_id=?`).get(requestId) as {
-      state: 'attempting' | 'uncertain' | 'delivered'; target: string; reason?: string; messageId?: string; openMessageId?: string;
+      state: 'attempting' | 'uncertain' | 'delivered'; target: string; reason?: string;
+      messageId?: string; openMessageId?: string; threadId?: string | null;
     } | undefined;
   }
 
@@ -489,12 +503,12 @@ export class OutputDeliveryJournal {
       WHERE request_id=? AND state='attempting'`).run(reason, Date.now(), requestId);
   }
 
-  confirmPersonalDelivery(requestId: string, messageId: string, openMessageId?: string): void {
+  confirmPersonalDelivery(requestId: string, messageId: string, openMessageId?: string, threadId?: string): void {
     // Only the INSERT winner can present a real receipt. A concurrent reader
     // may have marked its in-flight request uncertain, but never sent another.
     const saved = this.db.prepare(`UPDATE personal_deliveries SET state='delivered',message_id=?,open_message_id=?,
-      reason=NULL,updated_at=? WHERE request_id=? AND state IN ('attempting','uncertain')`)
-      .run(messageId, openMessageId ?? null, Date.now(), requestId);
+      thread_id=?,reason=NULL,updated_at=? WHERE request_id=? AND state IN ('attempting','uncertain')`)
+      .run(messageId, openMessageId ?? null, threadId ?? null, Date.now(), requestId);
     if (Number(saved.changes) !== 1) throw new Error('personal_delivery_receipt_conflict');
   }
 

@@ -5,26 +5,47 @@ import { logger } from '../utils/logger.js';
 import { getJson, type PostJsonResult } from '../platform/platform-http.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import {
+  LARK_CODE_BOT_NOT_IN_CHAT,
+  LARK_CODE_CHAT_DISBANDED,
+  LARK_CODE_MESSAGE_DELETED,
+  LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_TOPIC_NOT_FOUND,
+  LARK_CODE_USER_OUT_OF_AVAILABILITY,
+} from '../im/lark/lark-errors.js';
+import {
   checkUserTokenScopes,
   resolveUserTokenWithScopes,
   type UserTokenScopeCheckResult,
 } from '../utils/user-token.js';
 import { PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
 import { larkScopeSatisfies } from '../utils/lark-scope-match.js';
+import { isNativeTopicId } from './native-topic-id.js';
 import {
   nativeRoutingText,
   parseNativeInboundMentions,
 } from './personal-substitute-native-mentions.js';
-import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
-import { PersonalSubstituteNativeP2pStore as PersonalSubstituteNativeGroupStore } from '../services/personal-substitute-native-p2p-store.js';
+import {
+  isPersonalSubstituteOwnerMessage,
+  isPersonalSubstituteOwnerOutboundEcho,
+} from '../services/personal-substitute-state-store.js';
+import {
+  PersonalSubstituteNativeP2pStore as PersonalSubstituteNativeGroupStore,
+  type NativeP2pThread as NativeGroupThread,
+} from '../services/personal-substitute-native-p2p-store.js';
 import {
   hasNativeP2pAdmission as hasNativeGroupAdmission,
   hasNativeP2pSettlement as hasNativeGroupSettlement,
   recordNativeP2pSettlement as recordNativeGroupSettlement,
 } from '../services/session-store.js';
 import type { OwnerBotUserBot } from './owner-bot-user-send.js';
-import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
+  isUnprefixedMentionlessCandidate,
+  matchPersonalSubstitutePrefix,
+  personalSubstituteTargetMatchesSender,
+  type EffectiveSubstituteMode,
+} from './personal-substitute-runtime.js';
+import {
+  effectivePersonalSubstituteSceneTriggerPrefixes,
   personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pOwner as personalSubstituteNativeGroupOwner,
   personalSubstituteScopeRejection,
@@ -42,8 +63,12 @@ const DEFAULT_MAX_ERROR_BACKOFF_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_RECONCILE_INTERVAL_MS = 1_000;
 const MAX_CHATS_PER_ITERATION = 8;
+const MAX_THREADS_PER_ITERATION = 4;
 const MAX_MESSAGE_PAGES_PER_CHAT = 1;
+const MAX_THREAD_PAGES = 3;
 const MESSAGE_PAGE_SIZE = 10;
+const THREAD_MESSAGE_PAGE_SIZE = 50;
+const MAX_SEED_RESOLVE_FAILURES = 3;
 const CHAT_PAGE_SIZE = 20;
 const NATIVE_GROUP_READ_SCOPES = PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES;
 const REQUEST_MAX_ATTEMPTS = 3;
@@ -51,6 +76,16 @@ const REQUEST_RETRY_BASE_MS = 200;
 const RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
 const AUTH_ERROR_CODES = new Set([401, 403, 99991672, 99991677, 99991679, 230027]);
 const RATE_LIMIT_ERROR_CODES = new Set([99991400]);
+/** Conclusive provider codes for deleted/disbanded threads or messages.
+ * Never includes rate-limit, auth, or transient server errors. */
+const THREAD_GONE_ERROR_CODES = new Set([
+  LARK_CODE_BOT_NOT_IN_CHAT,
+  LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_USER_OUT_OF_AVAILABILITY,
+  LARK_CODE_TOPIC_NOT_FOUND,
+  LARK_CODE_MESSAGE_DELETED,
+  LARK_CODE_CHAT_DISBANDED,
+]);
 const TRANSIENT_NETWORK_CODES = new Set([
   'EAI_AGAIN', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTDOWN', 'EHOSTUNREACH',
   'ENETDOWN', 'ENETRESET', 'ENETUNREACH', 'EPIPE', 'ERR_SOCKET_CLOSED', 'ETIMEDOUT',
@@ -68,6 +103,13 @@ interface NativeGroupChat {
   chatMode: 'group' | 'topic';
   isExternal: boolean;
 }
+
+type ConvertedGroupMessage = {
+  message: ImUserBridgeInboundMessage;
+  ownerOutboundEcho: boolean;
+  createdAtMs: number;
+  messageId: string;
+};
 
 export interface PersonalSubstituteNativeGroupDeliveryContext {
   nativeGroup: true;
@@ -112,6 +154,7 @@ export interface PersonalSubstituteNativeGroupPollerOptions {
 class NativeGroupAuthStopped extends Error {}
 class NativeGroupChatFailure extends Error {}
 class NativeGroupChatExcluded extends Error {}
+class NativeGroupThreadGone extends Error {}
 class NativeGroupRetryable extends Error {
   constructor(readonly kind: 'rate_limited' | 'provider' | 'network' | 'invalid_response') {
     super(`native_group_${kind}`);
@@ -150,6 +193,19 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/** Provider-verified thread root. A child position always wins over any
+ * apparent root evidence so timeline replies never spoof a topic root. */
+function isThreadRoot(row: Record<string, unknown>, chatId: string): row is Record<string, unknown> & {
+  message_id: string; thread_id: string;
+} {
+  return row.chat_id === chatId && row.deleted !== true
+    && isNativeTopicId(row.thread_id) && row.thread_id.length <= 160
+    && typeof row.message_id === 'string' && /^om_[\w-]{1,157}$/.test(row.message_id)
+    && String(row.message_position) !== '-3'
+    && (row.thread_message_position === undefined
+      ? !row.root_id && !row.parent_id : String(row.thread_message_position) === '-1');
 }
 
 function transientNetworkError(value: unknown): boolean {
@@ -285,6 +341,7 @@ export class PersonalSubstituteNativeGroupPoller {
   private previousActiveRanks = new Map<string, number>();
   private deferredChatIds = new Set<string>();
   private stableCursorChatId?: string;
+  private unverifiedThreadLogged = false;
   private readonly chatRetries = new Map<string, { count: number; retryAt: number }>();
 
   constructor(private readonly options: PersonalSubstituteNativeGroupPollerOptions) {
@@ -355,8 +412,12 @@ export class PersonalSubstituteNativeGroupPoller {
     this.previousActiveRanks.clear();
     this.deferredChatIds.clear();
     this.stableCursorChatId = undefined;
+    this.unverifiedThreadLogged = false;
     this.iterationController?.abort();
     if (key === null) return;
+    if (previous && next && previous.epoch !== next.epoch) {
+      this.chatRetries.clear();
+    }
     // A confirmed disabled state or an owner switch starts a fresh generation.
     // Epoch checks in ensureOwner additionally cover edits made while stopped.
     if (!next || (previous && previous.owner.openId !== next.owner.openId)) {
@@ -429,10 +490,15 @@ export class PersonalSubstituteNativeGroupPoller {
   ): Promise<Record<string, unknown>> {
     const bot = this.bot();
     const origin = larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi;
+    const detail = path.startsWith('/open-apis/im/v1/messages/');
+    const isThreadList = params.get('container_id_type') === 'thread';
+    const isolated = detail || isThreadList;
+    const attempts = detail ? 1 : REQUEST_MAX_ATTEMPTS;
     let response: PostJsonResult | undefined;
-    for (let attempt = 0; attempt < REQUEST_MAX_ATTEMPTS; attempt += 1) {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {
-        response = await (this.options.get ?? getJson)(`${origin}${path}?${params}`, {
+        const url = `${origin}${path}${params.size ? `?${params}` : ''}`;
+        response = await (this.options.get ?? getJson)(url, {
           headers: { authorization: `Bearer ${auth.token}` },
           timeoutMs: this.requestTimeoutMs,
           // Reuse the normal pool first. Only a failed transport attempt needs a
@@ -445,7 +511,7 @@ export class PersonalSubstituteNativeGroupPoller {
         break;
       } catch (error) {
         if (signal.aborted) throw error;
-        if (!transientNetworkError(error) || attempt === REQUEST_MAX_ATTEMPTS - 1) {
+        if (!transientNetworkError(error) || attempt === attempts - 1) {
           throw new NativeGroupRetryable('network');
         }
         await this.delay(REQUEST_RETRY_BASE_MS * 3 ** attempt, signal);
@@ -456,21 +522,33 @@ export class PersonalSubstituteNativeGroupPoller {
     if (signal.aborted) throw new Error('native_group_iteration_aborted');
     const body = record(response.json);
     const providerCode = typeof body?.code === 'number' ? body.code : Number(body?.code);
-    if (response.status === 401 || response.status === 403 || AUTH_ERROR_CODES.has(providerCode)) {
+    // Explicit credential failures outrank resource-local errors, including
+    // when Feishu wraps them in HTTP 200/403/5xx. An isolated HTTP 403 with a
+    // non-credential code remains resource-local.
+    if (response.status === 401 || AUTH_ERROR_CODES.has(providerCode)
+        || (response.status === 403 && !isolated)) {
       this.blockedCredentialKey = auth.credentialKey;
       throw new NativeGroupAuthStopped();
     }
     if (response.status === 429 || RATE_LIMIT_ERROR_CODES.has(providerCode)) {
       throw new NativeGroupRetryable('rate_limited');
     }
+    if (isolated && (response.status === 404 || response.status === 410
+        || THREAD_GONE_ERROR_CODES.has(providerCode))) {
+      throw new NativeGroupThreadGone();
+    }
+    if (isolated && response.status === 403) throw new NativeGroupChatFailure();
+    if (detail && response.status >= 500) throw new NativeGroupRetryable('provider');
     if (response.status >= 500) {
       if (path.endsWith('/messages')) throw new NativeGroupChatFailure();
       throw new NativeGroupRetryable('provider');
     }
-    if (response.status < 200 || response.status >= 300 || body?.code !== 0 || !record(body.data)) {
+    const success = detail ? response.status === 200 : response.status >= 200 && response.status < 300;
+    if (!success || body?.code !== 0 || !record(body.data)) {
       const pageToken = params.get('page_token');
       if (pageToken) throw new NativeGroupInvalidContinuation(pageToken);
-      if (path.endsWith('/messages') && response.status >= 400 && response.status < 500) {
+      if ((path.endsWith('/messages') && response.status >= 400 && response.status < 500)
+          || (detail && [400, 422].includes(response.status))) {
         throw new NativeGroupChatFailure();
       }
       throw new NativeGroupRetryable('invalid_response');
@@ -527,7 +605,7 @@ export class PersonalSubstituteNativeGroupPoller {
     active: ActiveNativeGroupConfig,
     chat: NativeGroupChat,
     raw: Record<string, unknown>,
-  ): { message: ImUserBridgeInboundMessage; ownerOutboundEcho: boolean; createdAtMs: number; messageId: string } | undefined {
+  ): ConvertedGroupMessage | undefined {
     const messageId = nonEmptyString(raw.message_id);
     const createdAtMs = Number(raw.create_time);
     const body = record(raw.body);
@@ -567,6 +645,9 @@ export class PersonalSubstituteNativeGroupPoller {
         },
       },
     );
+    const topicRoot = isThreadRoot(raw, chat.chatId);
+    const rootMessageId = topicRoot ? undefined : nonEmptyString(raw.root_id);
+    const parentMessageId = topicRoot ? undefined : nonEmptyString(raw.parent_id);
     return {
       messageId,
       createdAtMs,
@@ -582,8 +663,9 @@ export class PersonalSubstituteNativeGroupPoller {
         chatMode: chat.chatMode,
         ...(chat.chatName ? { chatName: chat.chatName } : {}),
         isExternal: chat.isExternal,
-        ...(nonEmptyString(raw.root_id) ? { rootMessageId: nonEmptyString(raw.root_id) } : {}),
-        ...(nonEmptyString(raw.parent_id) ? { parentMessageId: nonEmptyString(raw.parent_id) } : {}),
+        ...(rootMessageId ? { rootMessageId } : {}),
+        ...(parentMessageId ? { parentMessageId } : {}),
+        ...(topicRoot ? { nativeTopicRoot: true as const } : {}),
         ...(nonEmptyString(raw.thread_id) ? { threadId: nonEmptyString(raw.thread_id) } : {}),
         ...(nonEmptyString(raw.upper_message_id) ? { forwarded: true } : {}),
         sender: { ...sender, isSelf: self },
@@ -596,11 +678,15 @@ export class PersonalSubstituteNativeGroupPoller {
     };
   }
 
+  private hasPersistedAdmission(chatId: string, messageId: string): boolean {
+    const dataDir = dirname(this.store.filename);
+    return (this.options.hasPersistedAdmission ?? ((chat, message) =>
+      hasNativeGroupAdmission(this.options.larkAppId, chat, message, dataDir)))(chatId, messageId);
+  }
+
   private persistedOutcome(chatId: string, messageId: string): boolean {
     const dataDir = dirname(this.store.filename);
-    const admitted = (this.options.hasPersistedAdmission ?? ((chat, message) =>
-      hasNativeGroupAdmission(this.options.larkAppId, chat, message, dataDir)))(chatId, messageId);
-    if (admitted) return true;
+    if (this.hasPersistedAdmission(chatId, messageId)) return true;
     return (this.options.hasPersistedSettlement ?? ((chat, message) =>
       hasNativeGroupSettlement(this.options.larkAppId, chat, message, dataDir)))(chatId, messageId);
   }
@@ -608,6 +694,106 @@ export class PersonalSubstituteNativeGroupPoller {
   private recordSettlement(chatId: string, messageId: string): void {
     (this.options.recordPersistedSettlement ?? ((chat, message) =>
       recordNativeGroupSettlement(this.options.larkAppId, chat, message, dirname(this.store.filename))))(chatId, messageId);
+  }
+
+  private noteUnverifiedThread(): void {
+    if (this.unverifiedThreadLogged) return;
+    this.unverifiedThreadLogged = true;
+    this.log.warn('[personal-substitute-native-group] unverified_thread: inconsistent topic evidence, delivery suppressed');
+  }
+
+  /** Bound QPM in noisy groups: allowlisted chats track every verified root,
+   * while broad-scope groups only open slots for threads with trigger potential
+   * (already tracked, previously admitted, owner-authored, @owner, or prefixed). */
+  private hasThreadTriggerPotential(
+    active: ActiveNativeGroupConfig,
+    chat: NativeGroupChat,
+    messageId: string,
+    converted: ConvertedGroupMessage | undefined,
+    knownTopics: ReadonlyMap<string, string | undefined>,
+  ): boolean {
+    if (knownTopics.has(messageId)) return true;
+    if (this.hasPersistedAdmission(chat.chatId, messageId)) return true;
+    const cfg = active.mode.personalSubstitute;
+    if (cfg.chatScope === 'allowlist') return true;
+    if (!converted || converted.message.sender.senderType !== 'user' || converted.ownerOutboundEcho) return false;
+    // Intentionally track owner-authored topic roots so colleagues can follow
+    // up with @owner inside the thread; bounded by the 64-slot LRU + 4 threads/round cap.
+    if (converted.message.sender.isSelf) return true;
+    if (converted.message.mentions.some(mention =>
+      mention.isSelf === true || active.mode.targets.some(target => personalSubstituteTargetMatchesSender(target, mention)),
+    )) return true;
+    if (isUnprefixedMentionlessCandidate(cfg)) return true;
+    const prefixes = effectivePersonalSubstituteSceneTriggerPrefixes(cfg, 'group');
+    return prefixes.length > 0 && !!matchPersonalSubstitutePrefix(converted.message.text, prefixes);
+  }
+
+  private async deliverCandidate(
+    active: ActiveNativeGroupConfig,
+    chat: NativeGroupChat,
+    converted: ConvertedGroupMessage,
+    signal: AbortSignal,
+    thread?: NativeGroupThread,
+  ): Promise<boolean> {
+    const appId = this.options.larkAppId;
+    const owner = active.owner;
+    const { messageId, createdAtMs } = converted;
+    if (await this.chatExcluded(active, chat.chatId, signal)) throw new NativeGroupChatExcluded();
+    // Durable admission/settlement is authoritative for every candidate,
+    // not only a pending marker: capacity eviction may have removed that
+    // marker and its settled ledger before an already-handled chat returns.
+    let processed = false;
+    if (!this.persistedOutcome(chat.chatId, messageId)) {
+      processed = true;
+      if (thread) {
+        thread.pending = messageId;
+        if (!this.store.updateThread(appId, owner.openId, active.epoch, thread, 'claim')) {
+          throw new NativeGroupChatFailure();
+        }
+      } else {
+        this.store.claimMessage(appId, owner.openId, chat.chatId, messageId);
+      }
+      try {
+        // Owner user messages reach the echo/presence/pause/explicit-prefix gate.
+        // Inside tracked threads, skip confirmed outbound echoes and recorded AI
+        // receipts directly; bot messages stay settled locally with zero LLM work.
+        const route = converted.message.sender.senderType === 'user'
+          && (!thread || (!converted.ownerOutboundEcho && !isPersonalSubstituteOwnerMessage(appId, chat.chatId, messageId)));
+        if (route) {
+          await abortableNativeGroupDelivery(() => this.options.deliver(converted.message, {
+            nativeGroup: true,
+            self: {
+              openId: owner.openId,
+              ...(owner.userId ? { userId: owner.userId } : {}),
+              ...(owner.unionId ? { unionId: owner.unionId } : {}),
+              ...(owner.name ? { name: owner.name } : {}),
+            },
+            ownerOutboundEcho: converted.ownerOutboundEcho,
+            ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
+          }), signal);
+        }
+      } catch {
+        // A post-admission cleanup failure is not a pre-ingress rejection.
+        // The durable FIFO/opening write owns the turn; only heal the cursor.
+        if (!this.persistedOutcome(chat.chatId, messageId)) {
+          throw new NativeGroupChatFailure();
+        }
+      }
+      // Persist the conclusive outcome before healing the JSON cursor. A
+      // crash between these writes leaves pending proof and replays only the
+      // SQLite settlement check, never the business handler.
+      this.recordSettlement(chat.chatId, messageId);
+      if (signal.aborted) return processed;
+    }
+    if (thread) {
+      delete thread.pending;
+      thread.settled.push(messageId);
+      thread.lastActivityMs = Math.max(thread.lastActivityMs, createdAtMs);
+      this.store.updateThread(appId, owner.openId, active.epoch, thread, 'settle');
+    } else {
+      this.store.settleMessage(appId, owner.openId, chat.chatId, messageId, createdAtMs);
+    }
+    return processed;
   }
 
   private async currentExclusions(active: ActiveNativeGroupConfig, signal: AbortSignal): Promise<ReadonlySet<string>> {
@@ -639,6 +825,7 @@ export class PersonalSubstituteNativeGroupPoller {
     let cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
     if (!cursor) throw new Error('native_group_chat_not_initialized');
     let activity = 0;
+    let knownTopics: Map<string, string | undefined> | undefined;
     let pageToken = cursor.continuation?.pageToken;
     // A page-token chain is one immutable query. Never recompute start_time as
     // messages settle, including after a daemon restart.
@@ -678,59 +865,34 @@ export class PersonalSubstituteNativeGroupPoller {
         const raw = record(value);
         if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId) || raw.deleted === true) continue;
         const converted = this.inboundMessage(active, chat, raw);
+        if (raw.thread_id !== undefined) {
+          if (!isThreadRoot(raw, chat.chatId)) {
+            this.noteUnverifiedThread();
+            continue;
+          }
+          knownTopics ??= new Map(this.store.trackedThreads(this.options.larkAppId, active.owner.openId)
+            .filter(({ thread }) => thread.chatId === chat.chatId)
+            .map(({ thread }) => [thread.rootMessageId, thread.threadId]));
+          if (knownTopics.get(raw.message_id) !== raw.thread_id
+              && this.hasThreadTriggerPotential(active, chat, raw.message_id, converted, knownTopics)) {
+            const created = Number(raw.create_time);
+            if (this.store.trackThread(this.options.larkAppId, active.owner.openId, active.epoch, {
+              chatId: chat.chatId,
+              rootMessageId: raw.message_id,
+              threadId: raw.thread_id,
+              lastActivityMs: Number.isSafeInteger(created) && created >= 0 ? created : 0,
+            }, this.now())) {
+              knownTopics.set(raw.message_id, raw.thread_id);
+            }
+          }
+        }
         if (!converted || cursor!.settledMessageIds.has(converted.messageId)) continue;
         const alreadyPending = cursor!.pendingMessageIds.has(converted.messageId);
         // A pending message may be older than a later watermark in the same
         // interrupted page. Only that durable pending marker bypasses this filter.
         if (converted.createdAtMs < cursor!.watermarkMs && !alreadyPending) continue;
-        if (await this.chatExcluded(active, chat.chatId, signal)) throw new NativeGroupChatExcluded();
-        // Durable admission/settlement is authoritative for every candidate,
-        // not only a pending marker: capacity eviction may have removed that
-        // marker and its settled ledger before an already-handled chat returns.
-        if (this.persistedOutcome(chat.chatId, converted.messageId)) {
-          this.store.settleMessage(
-            this.options.larkAppId, active.owner.openId, chat.chatId,
-            converted.messageId, converted.createdAtMs,
-          );
-        } else {
-          this.store.claimMessage(
-            this.options.larkAppId, active.owner.openId, chat.chatId, converted.messageId,
-          );
-          try {
-            // Owner user messages reach the echo/presence/pause admission gate.
-            // Plain owner speech stays observation-only; an explicit configured
-            // prefix (with the target mention) is allowed to execute, matching
-            // the WS group and native P2P legs. Bot messages are still settled
-            // locally with zero daemon/LLM work.
-            if (converted.message.sender.senderType === 'user') {
-              await abortableNativeGroupDelivery(() => this.options.deliver(converted.message, {
-                nativeGroup: true,
-                self: {
-                  openId: active.owner.openId,
-                  ...(active.owner.userId ? { userId: active.owner.userId } : {}),
-                  ...(active.owner.unionId ? { unionId: active.owner.unionId } : {}),
-                  ...(active.owner.name ? { name: active.owner.name } : {}),
-                },
-                ownerOutboundEcho: converted.ownerOutboundEcho,
-                ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
-              }), signal);
-            }
-          } catch {
-            // A post-admission cleanup failure is not a pre-ingress rejection.
-            // The durable FIFO/opening write owns the turn; only heal the cursor.
-            if (!this.persistedOutcome(chat.chatId, converted.messageId)) {
-              throw new NativeGroupChatFailure();
-            }
-          }
-          // Persist the conclusive outcome before healing the JSON cursor. A
-          // crash between these writes leaves pending proof and replays only the
-          // SQLite settlement check, never the business handler.
-          this.recordSettlement(chat.chatId, converted.messageId);
-          this.store.settleMessage(
-            this.options.larkAppId, active.owner.openId, chat.chatId,
-            converted.messageId, converted.createdAtMs,
-          );
-        }
+        await this.deliverCandidate(active, chat, converted, signal);
+        if (signal.aborted) return activity;
         cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
         if (!cursor) throw new Error('native_group_chat_not_initialized');
         activity += 1;
@@ -758,6 +920,179 @@ export class PersonalSubstituteNativeGroupPoller {
       if (!next) break;
       visited.add(next);
       pageToken = next;
+    }
+    return activity;
+  }
+
+  private async readThread(
+    active: ActiveNativeGroupConfig,
+    auth: { token: string; credentialKey: string },
+    chat: NativeGroupChat,
+    thread: NativeGroupThread,
+    baselineAtMs: number,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const appId = this.options.larkAppId;
+    const ownerId = active.owner.openId;
+    if (!thread.threadId) {
+      // A successful reply_in_thread POST is never repeated to obtain a missing
+      // topic id; resolve it once via the owner user token on the root message.
+      const data = await this.request(
+        auth,
+        `/open-apis/im/v1/messages/${encodeURIComponent(thread.rootMessageId)}`,
+        new URLSearchParams(),
+        signal,
+      );
+      if (signal.aborted) return 0;
+      if (!Array.isArray(data.items)) throw new NativeGroupChatFailure();
+      const root = record(data.items[0]);
+      if (!root || root.deleted === true) throw new NativeGroupThreadGone();
+      // thread.rootMessageId is already host-authenticated from a committed
+      // reply_in_thread POST. A regular-group quote-reply turned thread root
+      // retains its original root_id/parent_id, so validate chat/thread/position
+      // without requiring root_id/parent_id to be absent.
+      const resolvedThreadId = isNativeTopicId(root.thread_id) && root.thread_id.length <= 160
+        ? root.thread_id : undefined;
+      const validSeedRoot = root.message_id === thread.rootMessageId
+        && root.chat_id === chat.chatId
+        && !!resolvedThreadId
+        && String(root.message_position) !== '-3'
+        && (root.thread_message_position === undefined || String(root.thread_message_position) === '-1');
+      if (!validSeedRoot
+          || !this.store.trackThread(appId, ownerId, active.epoch, { ...thread, threadId: resolvedThreadId }, this.now())) {
+        throw new NativeGroupChatFailure();
+      }
+      thread.threadId = resolvedThreadId;
+    }
+    const rows: Array<{ converted: ConvertedGroupMessage; position: number }> = [];
+    const seenIds = new Set<string>();
+    const visitedTokens = new Set<string>();
+    let pageToken: string | undefined;
+    for (let page = 0; page < MAX_THREAD_PAGES; page += 1) {
+      const data = await this.request(auth, '/open-apis/im/v1/messages', new URLSearchParams({
+        container_id_type: 'thread',
+        container_id: thread.threadId,
+        sort_type: 'ByCreateTimeDesc',
+        page_size: String(THREAD_MESSAGE_PAGE_SIZE),
+        with_sender_name: 'true',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      }), signal);
+      if (!Array.isArray(data.items)) throw new NativeGroupChatFailure();
+      let hitWatermarkOrSettled = false;
+      for (const value of data.items.slice(0, THREAD_MESSAGE_PAGE_SIZE)) {
+        const raw = record(value);
+        if (!raw || raw.deleted === true || raw.message_id === thread.rootMessageId) continue;
+        // Fail-closed on missing/mismatched chat_id, thread_id, or root_id so a
+        // spoofed or cross-chat provider row can never enter this group thread.
+        if (raw.chat_id !== chat.chatId || raw.thread_id !== thread.threadId
+            || raw.root_id !== thread.rootMessageId
+            || (raw.parent_id !== undefined && raw.parent_id === raw.message_id)) {
+          this.noteUnverifiedThread();
+          continue;
+        }
+        const converted = this.inboundMessage(active, chat, raw);
+        if (!converted || seenIds.has(converted.messageId)) continue;
+        seenIds.add(converted.messageId);
+        if (converted.createdAtMs < baselineAtMs) {
+          hitWatermarkOrSettled = true;
+          continue;
+        }
+        if (thread.settled.includes(converted.messageId)) {
+          hitWatermarkOrSettled = true;
+          continue;
+        }
+        const position = Number(raw.thread_message_position ?? NaN);
+        rows.push({
+          converted,
+          position: Number.isSafeInteger(position) && position >= 0 ? position : Number.MAX_SAFE_INTEGER,
+        });
+      }
+      const next = data.has_more === true ? nonEmptyString(data.page_token) : undefined;
+      if (!next || hitWatermarkOrSettled || visitedTokens.has(next)) break;
+      visitedTokens.add(next);
+      pageToken = next;
+    }
+    rows.sort((a, b) => a.position - b.position || a.converted.createdAtMs - b.converted.createdAtMs);
+    let activity = 0;
+    for (const { converted } of rows) {
+      if (signal.aborted) break;
+      if (thread.settled.includes(converted.messageId)) continue;
+      if (await this.deliverCandidate(active, chat, converted, signal, thread)) {
+        activity += 1;
+      }
+    }
+    // If an earlier failed delivery's message was deleted/recalled (so it is no
+    // longer returned by the thread listing), clear the zombie pending marker so
+    // it cannot pin an LRU slot for 7 days.
+    if (!signal.aborted && thread.pending && !rows.some(r => r.converted.messageId === thread.pending)) {
+      delete thread.pending;
+      this.store.updateThread(appId, ownerId, active.epoch, thread, 'settle');
+    }
+    return activity;
+  }
+
+  private async readThreads(
+    active: ActiveNativeGroupConfig,
+    auth: { token: string; credentialKey: string },
+    excludedChatIds: ReadonlySet<string>,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const appId = this.options.larkAppId;
+    const ownerId = active.owner.openId;
+    const threads = this.store.trackedThreads(appId, ownerId);
+    const roots = new Set(threads.map(({ thread }) => thread.rootMessageId));
+    for (const id of this.chatRetries.keys()) {
+      if (id.startsWith('om_') && !roots.has(id)) this.chatRetries.delete(id);
+    }
+    let activity = 0;
+    let remaining = MAX_THREADS_PER_ITERATION;
+    for (const { thread, chat, baselineAtMs } of threads) {
+      if (signal.aborted || !remaining) break;
+      if (!chat?.chatMode || excludedChatIds.has(thread.chatId)
+          || personalSubstituteScopeRejection(active.mode.personalSubstitute, 'group', thread.chatId, [thread.chatId])) {
+        continue;
+      }
+      const key = thread.rootMessageId;
+      if ((this.chatRetries.get(key)?.retryAt ?? 0) > this.now()) continue;
+      remaining -= 1;
+      try {
+        activity += await this.readThread(active, auth, {
+          chatId: chat.chatId,
+          chatMode: chat.chatMode,
+          isExternal: chat.isExternal,
+          ...(chat.chatName ? { chatName: chat.chatName } : {}),
+        }, thread, baselineAtMs, signal);
+        if (!signal.aborted) this.chatRetries.delete(key);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (error instanceof NativeGroupChatExcluded) continue;
+        if (error instanceof NativeGroupThreadGone) {
+          this.store.updateThread(appId, ownerId, active.epoch, thread, 'remove');
+          this.chatRetries.delete(key);
+          continue;
+        }
+        if (!thread.threadId && error instanceof NativeGroupChatFailure) {
+          this.noteChatFailure(key);
+          if ((this.chatRetries.get(key)?.count ?? 0) >= MAX_SEED_RESOLVE_FAILURES) {
+            this.store.updateThread(appId, ownerId, active.epoch, thread, 'discard');
+            this.chatRetries.delete(key);
+          }
+          continue;
+        }
+        if (error instanceof NativeGroupChatFailure || error instanceof NativeGroupInvalidContinuation
+            || nativeGroupChatConflict(error)
+            || (error instanceof NativeGroupRetryable && error.kind !== 'rate_limited')) {
+          // Transient network/5xx/invalid-continuation/isolated errors keep the
+          // valid thread tracked and back off only this thread; never evict it
+          // or trigger global poller backoff.
+          this.noteChatFailure(key);
+        } else {
+          // Auth revocation, rate-limit (429), or fatal storage errors stop the
+          // round without evicting or rotating past this thread.
+          throw error;
+        }
+      }
+      if (!signal.aborted) this.store.updateThread(appId, ownerId, active.epoch, thread, 'rotate');
     }
     return activity;
   }
@@ -883,7 +1218,6 @@ export class PersonalSubstituteNativeGroupPoller {
     if (lastStable) this.stableCursorChatId = lastStable.chatId;
     else if (activeWindow.length === 0) this.stableCursorChatId = undefined;
     this.previousActiveRanks = currentRanks;
-    if (selected.length === 0) return rankChanged ? 1 : 0;
     let activity = rankChanged ? 1 : 0;
     for (const chat of selected) {
       if (signal.aborted) break;
@@ -891,6 +1225,7 @@ export class PersonalSubstituteNativeGroupPoller {
         activity += await this.readChat(active, auth, chat, signal);
         this.chatRetries.delete(chat.chatId);
       } catch (error) {
+        if (signal.aborted) throw error;
         if (error instanceof NativeGroupChatExcluded) continue;
         if (error instanceof NativeGroupChatFailure || nativeGroupChatConflict(error)) {
           // A deterministic id conflict is isolated to this chat. Uncertain
@@ -900,6 +1235,9 @@ export class PersonalSubstituteNativeGroupPoller {
         }
         throw error;
       }
+    }
+    if (!signal.aborted) {
+      activity += await this.readThreads(active, auth, liveExcludedChatIds, signal);
     }
     return activity;
   }

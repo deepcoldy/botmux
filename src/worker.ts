@@ -23,6 +23,7 @@ import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from '
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason, substituteReadOnlyToolOptions } from './core/substitute-mode-policy.js';
 import { executeSubstituteSessionReadTool } from './core/substitute-session-read.js';
+import { isNativeTopicId } from './core/native-topic-id.js';
 import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
 import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
@@ -72577,6 +72578,25 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           lastCompletedQueueHandoffId = msg.queueHandoffId;
           publishWorkerQueueState();
         }
+      }
+      break;
+    }
+
+    case 'native_group_context': {
+      // Only update an already native-group session; never enable native-group
+      // mode, widen a thread session into a chat container, or retarget an
+      // already-bound thread id over IPC.
+      if (lastInitConfig?.nativeGroupSubstitute && msg.nativeGroupSubstitute) {
+        const current = lastInitConfig.nativeGroupSubstitute;
+        const next = msg.nativeGroupSubstitute;
+        if (current.threadId !== undefined) {
+          if (!isNativeTopicId(next.threadId)) break;
+          if (current.threadId && current.threadId !== next.threadId) break;
+        }
+        lastInitConfig.nativeGroupSubstitute = {
+          ownerOpenId: next.ownerOpenId || current.ownerOpenId,
+          ...(current.threadId !== undefined ? { threadId: next.threadId } : {}),
+        };
       }
       break;
     }

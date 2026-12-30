@@ -211,6 +211,40 @@ describe('personal substitute native-group user-token reads', () => {
     expectNoBotReads(h);
   });
 
+  it.each([
+    { label: 'deleted', patch: { deleted: true } },
+    { label: 'recalled', patch: { recalled: true } },
+    { label: 'private', patch: { is_private: true } },
+    { label: 'ephemeral', patch: { is_ephemeral: true } },
+    { label: 'visible_to_user_id', patch: { visible_to_user_id: OWNER } },
+  ])('withholds $label messages from both quoted reads and thread history without leaking content', async ({ patch }) => {
+    const quotedHarness = harness(async () => ok({
+      items: [message('om_restricted', 'PRIVATE_OR_RECALLED_SECRET', patch)],
+    }));
+    const quotedResult = await call(quotedHarness, HOST_QUOTED_TOOL, { messageIds: 'om_restricted' });
+    expect(quotedResult.isError).toBe(true);
+    expect(parsed(quotedResult)).toMatchObject({
+      messageId: 'om_restricted',
+      error: { code: 'native_group_message_unavailable' },
+      botFallback: false,
+    });
+    expect(quotedResult.text).not.toContain('PRIVATE_OR_RECALLED_SECRET');
+    expectNoBotReads(quotedHarness);
+
+    const historyHarness = harness(async () => ok({
+      items: [
+        message('om_public', 'visible public line', { create_time: '1787500002000' }),
+        message('om_hidden', 'PRIVATE_OR_RECALLED_SECRET', { create_time: '1787500001000', ...patch }),
+      ],
+      has_more: false,
+    }));
+    const historyResult = await call(historyHarness, HOST_HISTORY_TOOL, { view: 'full' });
+    expect(historyResult.isError).not.toBe(true);
+    expect(parsed(historyResult).messages.map((item: any) => item.messageId)).toEqual(['om_public']);
+    expect(historyResult.text).not.toContain('PRIVATE_OR_RECALLED_SECRET');
+    expectNoBotReads(historyHarness);
+  });
+
   it('reads metadata and one member page as the user with an app/chat/owner-bound cursor', async () => {
     const h = harness(async url => {
       const requestUrl = new URL(url);
