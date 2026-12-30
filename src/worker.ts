@@ -69821,6 +69821,7 @@ function publishLocalProcessAttestation(
     ...(cliInstallEntry ? { cliInstallEntry } : {}),
     ...(cliInstallAtSpawn ? { cliInstallAtSpawn } : {}),
     cliSpawnGeneration,
+    nativeWakeOwnerlessFence: true,
     ...(statuslineLaunchGen ? { statuslineLaunchGen } : {}),
     ...(opts.statuslineReattach ? { statuslineReattach: true } : {}),
     ...(cliPid && cliProcStart && opts.nativeStatusRelayWitness ? { nativeStatusRelayWitness: opts.nativeStatusRelayWitness } : {}),
@@ -73099,6 +73100,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'prompt_submitted': {
       const nativeWake = msg.nativeWake;
+      // Ownerless admission is an exact attempt property, not merely a missing
+      // turnId. The daemon can lag the worker's first origin publication, so
+      // fence the worker's own authority before readiness, hold or direct-submit
+      // side effects. This synchronous check is atomic with the handler below.
+      if (nativeWake?.ownerlessAdmission && activeTurnAuthority.snapshot()) {
+        send({ type: 'prompt_submitted_processed', requestId: nativeWake.requestId, disposition: 'stale' });
+        break;
+      }
       // This wake check was sent for the old owner. A delayed IPC must not
       // treat a successor's turn as an unrecognized local submit.
       if (nativeWake?.turnId && activeTurnAuthority.snapshot()?.turnId && !activeTurnAuthority.matches(nativeWake)) {

@@ -153,7 +153,7 @@ import { answerRestartWithoutWorkingDir, onlyUnstartedOpeningHolds, publishWorki
 import { validateAdoptTarget, adoptTargetKey, adoptTargetLabel, type AdoptableSession } from './session-discovery.js';
 import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
-import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
+import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, supportsExactAdoptId, type LiveAdoptTarget } from './adopt-target.js';
 import { parseNamedAdopt, matchNamedThreads, rememberNamedPicker } from '../services/codex-named-adopt.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
 import {
@@ -8532,7 +8532,7 @@ export async function handleCommand(
           ? { ...adoptBotEnv, CODEX_HOME: historySource ?? '' }
           : adoptBotEnv;
         const pickerKey = adoptPickerCacheKey(rootId, botCliId, ds, pickerEnv);
-        const targetedDirectCollect = Boolean(directTarget && (botCliId === 'atomcode' || botCliId === 'qodercli'));
+        const targetedDirectCollect = Boolean(directTarget && supportsExactAdoptId(botCliId));
         const collectOpts = (adoptBotEnv || targetedDirectCollect)
           ? {
               ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
@@ -8592,11 +8592,8 @@ export async function handleCommand(
           }
           // Fall back to a resumable session matched by its CLI-native id (or bare
           // native AtomCode id, which `atomcode resume` prints without the `acp-`
-          // prefix). For AtomCode and Qoder CLI, `collectAdoptCandidates` above
-          // already narrowed the disk query directly to `directTarget` with the
-          // exact `liveSessionIds` exclusion set so targets beyond the 20-entry
-          // picker cap are reached in a single pass without an upfront full-store
-          // scan.
+          // prefix). Codex, AtomCode and Qoder CLI have already narrowed the
+          // history query to this id, independently of the picker display cap.
           const resumeTarget = resumable.find(r =>
             r.cliSessionId === directTarget
             || (botCliId === 'atomcode' && r.cliSessionId === `acp-${directTarget}`));

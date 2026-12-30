@@ -1,13 +1,17 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { mkdtempSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync, openSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { findCodexRolloutByPid, readCodexLiveSessionId } from '../src/services/codex-transcript.js';
+import { collectLiveExclusionSet } from '../src/services/adopt-picker.js';
 import {
   discoverClaudeFamilySessions,
   discoverRolloutSessions,
   discoverAntigravitySessions,
   isBotmuxInjectedPrompt,
   claudeFirstUserTurn,
+  adjudicateExactTargetGroup,
 } from '../src/services/resumable-session-discovery.js';
 import { traexRolloutUserInputs, traexSessionIdFromRolloutPath, readTraexThreadDetails } from '../src/services/traex-transcript.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
@@ -598,6 +602,165 @@ describe('discoverRolloutSessions (codex / traex)', () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, name), jsonl(...lines));
   }
+
+  describe('Codex exact history lookup', () => {
+    const targetId = '019ebfca-4b59-7131-a924-440904afaff1';
+    const otherId = '019ebfca-4b59-7131-a924-440904afaff2';
+    const dir = '2026/12/29';
+    const name = (id: string) => `rollout-2026-12-29T10-00-00-${id}.jsonl`;
+    const records = (id: string, message = 'external', extra = {}) => [
+      { type: 'session_meta', payload: { id, cwd: '/work/project', ...extra } },
+      { type: 'event_msg', payload: { type: 'user_message', message } },
+    ];
+    let home: string;
+    beforeEach(() => {
+      home = sessionsRoot;
+      sessionsRoot = join(home, 'sessions');
+    });
+    afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+    const lookup = (id = targetId, exclude?: Set<string>) =>
+      createCodexAdapter('/bin/codex', home).listResumableSessions!({ limit: 1, targetId: id, exclude });
+
+    it('finds a resumed generation behind hundreds of newer files and verifies its native id', async () => {
+      const target = name(targetId + '_' + otherId);
+      writeRollout(dir, target, records(targetId));
+      utimesSync(join(sessionsRoot, dir, target), 1, 1);
+      for (let n = 0; n < 405; n++) {
+        const id = '10000000-0000-4000-8000-' + String(n).padStart(12, '0');
+        writeRollout(dir, name(id), records(id));
+      }
+      expect(await lookup()).toEqual([expect.objectContaining({ cliSessionId: targetId, title: 'external' })]);
+      expect(await lookup(otherId)).toEqual([]);
+      expect(await lookup(targetId, new Set([targetId]))).toEqual([]);
+
+      // A renamed segment is still evidence for the same id. It must win
+      // over the older generation even outside the picker's scan window.
+      writeRollout(dir, 'renamed.jsonl', records(targetId, '<user_message>bot</user_message>'));
+      utimesSync(join(sessionsRoot, dir, 'renamed.jsonl'), 2, 2);
+      expect(await lookup()).toEqual([]);
+    });
+
+    it('can find an exact legacy id using metadata when the filename has no id', async () => {
+      writeRollout(dir, 'renamed.jsonl', records('legacy-id'));
+      utimesSync(join(sessionsRoot, dir, 'renamed.jsonl'), 1, 1);
+      writeRollout(dir, 'newer.jsonl', records('different'));
+      expect(await lookup('legacy-id')).toEqual([expect.objectContaining({ cliSessionId: 'legacy-id' })]);
+      expect(await lookup('legacy')).toEqual([]);
+      expect(await lookup('')).toEqual([]);
+      expect(await lookup('../legacy-id')).toEqual([]);
+    });
+
+    it('does not treat a matching name as proof of identity or accept helper sessions', async () => {
+      writeRollout(dir, name(targetId), records(otherId));
+      expect(await lookup()).toEqual([]);
+      writeRollout(dir, name(targetId), records(targetId, 'internal', { source: { subagent: 'review' } }));
+      expect(await lookup()).toEqual([]);
+    });
+
+    it('cannot revive an older external segment after rejecting a newer botmux segment', async () => {
+      writeRollout(dir, name(targetId), records(targetId));
+      utimesSync(join(sessionsRoot, dir, name(targetId)), 1, 1);
+      writeRollout(dir, name(targetId + '_' + otherId), records(targetId, '<user_message>bot</user_message>'));
+      expect(await lookup()).toEqual([]);
+    });
+
+    it('adjudicates an equal-mtime group so a rejection wins regardless of order', () => {
+      const sessionResult = { kind: 'session', session: { cliSessionId: targetId, title: 'external' } };
+      const rejectedResult = { kind: 'rejected', cliSessionId: targetId };
+      expect(adjudicateExactTargetGroup(targetId, [sessionResult as any, rejectedResult as any]))
+        .toEqual({ kind: 'rejected' });
+      expect(adjudicateExactTargetGroup(targetId, [rejectedResult as any, sessionResult as any]))
+        .toEqual({ kind: 'rejected' });
+      expect(adjudicateExactTargetGroup(targetId, [sessionResult as any]))
+        .toEqual({ kind: 'session', session: expect.objectContaining({ cliSessionId: targetId }) });
+      expect(adjudicateExactTargetGroup(targetId, [{ kind: 'rejected', cliSessionId: otherId } as any]))
+        .toBeUndefined();
+    });
+
+    async function openLiveCodexPid(files: Array<{ name: string; lines?: unknown[]; raw?: string }>) {
+      const fds: number[] = [];
+      for (const file of files) {
+        const path = join(sessionsRoot, dir, file.name);
+        if (file.raw !== undefined) writeFileSync(path, file.raw);
+        else writeRollout(dir, file.name, file.lines ?? records(targetId));
+        fds.push(openSync(path, 'r'));
+      }
+      return fds;
+    }
+
+    it('excludes a live pid through its full rollout set even with a subagent rollout open', async () => {
+      const fds = await openLiveCodexPid([
+        { name: name(targetId), lines: records(targetId) },
+        { name: name(otherId), lines: records(otherId, 'review helper', { source: { subagent: 'review' } }) },
+      ]);
+      try {
+        expect(findCodexRolloutByPid(process.pid)).toBeUndefined();
+        expect(readCodexLiveSessionId(process.pid)).toBe(targetId);
+        expect(await lookup()).toHaveLength(1);
+        const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: process.pid } as any]);
+        expect(exclusion.codexEnumerationFailed).toBe(false);
+        expect(exclusion.ids.has(targetId)).toBe(true);
+        expect(await lookup(targetId, exclusion.ids)).toEqual([]);
+      } finally {
+        for (const fd of fds) closeSync(fd);
+      }
+    });
+
+    it('excludes every id when two top-level rollouts make single-id resolution ambiguous', async () => {
+      const fds = await openLiveCodexPid([
+        { name: name(targetId), lines: records(targetId) },
+        { name: name(otherId), lines: records(otherId, 'second user task') },
+      ]);
+      try {
+        // Selecting one top-level id is intentionally impossible here.
+        expect(readCodexLiveSessionId(process.pid)).toBeUndefined();
+        const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: process.pid } as any]);
+        expect(exclusion.ids.has(targetId)).toBe(true);
+        expect(exclusion.ids.has(otherId)).toBe(true);
+        expect(await lookup(targetId, exclusion.ids)).toEqual([]);
+      } finally {
+        for (const fd of fds) closeSync(fd);
+      }
+    });
+
+    it('keeps exclusion membership for an unverified in-flight rollout header', async () => {
+      const thirdId = '019ebfca-4b59-7131-a924-440904afaff3';
+      const fds = await openLiveCodexPid([
+        { name: name(targetId), lines: records(targetId) },
+        { name: name(thirdId), raw: '{"type":"session_meta"' },
+      ]);
+      try {
+        // The incomplete header fails closed for identity selection...
+        expect(readCodexLiveSessionId(process.pid)).toBeUndefined();
+        const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: process.pid } as any]);
+        // ...but filename/fd membership still excludes the open target rollout.
+        expect(exclusion.ids.has(targetId)).toBe(true);
+        expect(await lookup(targetId, exclusion.ids)).toEqual([]);
+      } finally {
+        for (const fd of fds) closeSync(fd);
+      }
+    });
+
+    it('marks enumeration failed when a Codex pid fd table cannot be read', () => {
+      const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: 99_999_999 } as any]);
+      expect(exclusion.codexEnumerationFailed).toBe(true);
+    });
+
+    it('does not let an equal-mtime external copy bypass a same-id rejection', async () => {
+      const externalName = 'tie-external.jsonl';
+      const rejectedName = 'tie-rejected.jsonl';
+      writeRollout(dir, externalName, records(targetId));
+      writeRollout(
+        dir, rejectedName, records(targetId, 'review helper', { source: { subagent: 'review' } }),
+      );
+      const stamp = 1_750_000_000;
+      utimesSync(join(sessionsRoot, dir, externalName), stamp, stamp);
+      utimesSync(join(sessionsRoot, dir, rejectedName), stamp, stamp);
+      // lstat completion order is not stable, so repeat to cover either order.
+      for (let n = 0; n < 10; n++) expect(await lookup()).toEqual([]);
+    });
+  });
 
   // #2716: envelope-less bare (transcript + solo) follow-ups are not matched as
   // botmux-origin (pre-existing gap), so they may reach the title assignment.
