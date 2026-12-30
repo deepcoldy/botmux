@@ -1589,16 +1589,23 @@ describe('readSessionTokenUsageFile caching', () => {
       expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
     });
 
+    function primeMixedHistory(p: string, gapMiB: number): void {
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      truncateSync(p, fileSize(p) + gapMiB * 1024 * 1024);
+      appendFileSync(p, ['', b, count(2_000_000), ''].join('\n'));
+      // Even a fresh read can reuse unchanged stat metadata. Give the cached
+      // version a distinct mtime before the same-size edit on coarse clocks.
+      utimesSync(p, 1_000, 1_000);
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+    }
+
     it.each(['model', 'count'] as const)(
       'keeps a mixed history when a %s edit is beyond the back-scan', part => {
         const p = join(dir, 'outside-window.jsonl');
         const prefix = [a, count(500_000), ''].join('\n');
         writeOversized(p, prefix + [b, count(1_000_000), ''].join('\n'));
         const second = fileSize(p) - Buffer.byteLength(b + '\n' + count(1_000_000) + '\n');
-        expect(read(p).modelAttributionIncomplete).toBe(true);
-        truncateSync(p, fileSize(p) + 40 * 1024 * 1024);
-        appendFileSync(p, ['', b, count(2_000_000), ''].join('\n'));
-        expect(read(p).modelAttributionIncomplete).toBe(true);
+        primeMixedHistory(p, 40);
 
         const size = fileSize(p);
         if (part === 'model') writeBytesAt(p, second, b.replace('gpt-5', 'gpt-4'));
@@ -1611,6 +1618,7 @@ describe('readSessionTokenUsageFile caching', () => {
           expect(usage.inputTokens).toBe(total);
           expect(usage.modelAttributionIncomplete).toBe(true);
           expect(estimateCostUsd(usage, resolveCardPricingConfig())).toBeNull();
+          expect(requestedBytes()).toBeGreaterThan(0);
           expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
         }
       },
@@ -1619,10 +1627,7 @@ describe('readSessionTokenUsageFile caching', () => {
     it('rebuilds a changed attribution when the wider scan reaches it', () => {
       const p = join(dir, 'inside-widen.jsonl');
       writeOversized(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
-      expect(read(p).modelAttributionIncomplete).toBe(true);
-      truncateSync(p, fileSize(p) + 6 * 1024 * 1024);
-      appendFileSync(p, ['', b, count(2_000_000), ''].join('\n'));
-      expect(read(p).modelAttributionIncomplete).toBe(true);
+      primeMixedHistory(p, 6);
 
       writeBytesAt(p, MAX_USAGE_TRANSCRIPT_BYTES + 2, b.padEnd(a.length));
       vi.mocked(readSync).mockClear();
@@ -1686,12 +1691,18 @@ describe('readSessionTokenUsageFile caching', () => {
       const readOriginal = original as unknown as (
         fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
       ) => number;
+      let injected = false;
       mock.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
-        if (position === failedOffset && length > 1) throw new Error('probe EIO');
+        if (position === failedOffset && length > 1) {
+          injected = true;
+          throw new Error('probe EIO');
+        }
         return readOriginal(fd, buffer, offset, length, position);
       }) as typeof readSync);
       try {
-        expect(read(p)).toBeNull();
+        const failed = read(p);
+        expect(injected).toBe(true);
+        expect(failed).toBeNull();
       } finally {
         mock.mockImplementation(original);
       }
@@ -1701,14 +1712,16 @@ describe('readSessionTokenUsageFile caching', () => {
       const p = join(dir, 'rebuild-error.jsonl');
       writeOversized(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
       const last = fileSize(p) - Buffer.byteLength(count(1_000_000) + '\n');
-      expect(read(p).modelAttributionIncomplete).toBe(true);
-      truncateSync(p, fileSize(p) + 8 * 1024 * 1024);
-      appendFileSync(p, ['', b, count(2_000_000), ''].join('\n'));
-      expect(read(p).modelAttributionIncomplete).toBe(true);
+      primeMixedHistory(p, 8);
 
       writeBytesAt(p, last, count(1_100_000));
-      expectFailedRead(p, fileSize(p) - CODEX_USAGE_MAX_BACKSCAN_BYTES);
+      const rebuildStart = fileSize(p) - CODEX_USAGE_MAX_BACKSCAN_BYTES;
+      expectFailedRead(p, rebuildStart);
+      vi.mocked(readSync).mockClear();
       const retry = read(p);
+      expect(vi.mocked(readSync).mock.calls.some(
+        (call: readonly unknown[]) => call[4] === rebuildStart && Number(call[3]) > 1,
+      )).toBe(true);
       expect(retry.modelAttributionIncomplete).toBe(true);
       expect(estimateCostUsd(retry, resolveCardPricingConfig())).toBeNull();
     });
