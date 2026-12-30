@@ -2725,7 +2725,6 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
   const larkCli = getLarkCliVersionSnapshot();
   const personalSubstitute = global.personalSubstitute;
-  const hasLegacyOwnerReplies = botSnapshot.configs.some(bot => bot.substituteMode?.replyAsOwner === true);
   const personalTarget = botSnapshot.configs.find(bot => bot.larkAppId === personalSubstitute?.targetBotAppId);
   const deploymentIdentity: Pick<import('./services/deployment-identity.js').DeploymentIdentity, 'ownerUnionId' | 'ownerName'>
     = peekDeploymentIdentity(config.session.dataDir) ?? {};
@@ -2799,18 +2798,12 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       enableGroup: personalSubstitute?.enableGroup !== false,
       enableDm: personalSubstitute?.enableDm !== false,
       chatScope: personalSubstitute?.chatScope ?? 'all',
-      // A genuinely fresh policy uses the simplified all-human DM default.
-      // Existing global blocks and legacy per-Bot owner replies keep inheritance.
-      dmScope: personalSubstitute?.dmScope
-        ?? (personalSubstitute || hasLegacyOwnerReplies ? 'inherit' : 'all_internal_human'),
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
       replyFormat: personalSubstitute?.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT,
       progressReminderSec: personalSubstitute?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC,
       // Leave the field absent for existing installations with legacy DM behavior.
       dmReplyMode: personalSubstitute?.dmReplyMode,
-      topicGroups: personalSubstitute?.topicGroups !== false,
-      topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
       disableControlCard: personalSubstitute?.disableControlCard === true,
       requireMention: personalSubstitute?.requireMention !== false,
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),

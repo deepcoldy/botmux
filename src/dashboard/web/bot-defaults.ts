@@ -251,7 +251,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.substituteEnabled', 'botDefaults.substituteTargets', 'botDefaults.substituteChats',
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
-      'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
+      'botDefaults.substituteControlCard',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
       'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.codexAppMixedSubstituteSteer', 'botDefaults.substituteIntentPlugin',
       'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
@@ -701,10 +701,6 @@ export type BotSubstituteMode = {
   replyAsOwner?: boolean;
   readOnlyTools?: boolean;
   ownerSendSignature?: string;
-  /** 话题群支持（缺省 true；显式 false 关）。 */
-  topicGroups?: boolean;
-  /** 话题里已有本 bot 活跃会话时是否仍触发替身（缺省 true）。 */
-  topicActiveSessionTrigger?: boolean;
 };
 
 export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settings.js').MermaidSettings> & {

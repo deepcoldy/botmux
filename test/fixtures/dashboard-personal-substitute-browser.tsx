@@ -46,7 +46,6 @@ const defaultOwnerTarget = platformMissingIdentity
     : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
 const personalSubstitute = {
   revision: 'original',
-  ownerCommandChats: platformScenario ? ['oc_demo_engineering'] : [],
   enabled: !emptyScenario,
   transport: platformScenario ? 'platform' : 'plugin',
   targetBotAppId: emptyScenario ? null : 'cli_demo_target',

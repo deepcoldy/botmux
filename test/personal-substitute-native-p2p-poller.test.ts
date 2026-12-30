@@ -524,7 +524,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       msg_type: 'post', body: { content: echoContent },
     };
     const mode = nativeMode({
-      dmTriggerPrefixes: [], ignoredSenderOpenIds: ['ou_muted'], tieredAccessEnabled: true,
+      dmTriggerPrefixes: ['/ai'], ignoredSenderOpenIds: ['ou_muted'], tieredAccessEnabled: true,
     });
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native', resolveMode: () => mode,
@@ -542,7 +542,7 @@ describe('native private-Bot P2P adaptive polling', () => {
         : { status: 200, json: { code: 0, data: { items: [
           rawMessage('om_rest_muted', NOW + 1, 'muted', 'ou_muted', true),
           rawMessage('om_rest_owner', NOW + 2, 'I will answer', 'ou_owner', true),
-          rawMessage('om_rest_guest', NOW + 3, 'guest question', 'ou_peer', true),
+          rawMessage('om_rest_guest', NOW + 3, '/ai guest question', 'ou_peer', true),
           echo,
         ], has_more: false } } };
     });
@@ -921,7 +921,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('settles unsupported attachments without creating an empty native prompt', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    const mode = nativeMode({ dmTriggerPrefixes: [] });
+    const mode = nativeMode({ dmTriggerPrefixes: ['/ai'] });
     const handleNewTopic = vi.fn(async () => {});
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native', resolveMode: () => mode,
@@ -941,7 +941,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       return url.pathname.endsWith('/chats')
         ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
         : { status: 200, json: { code: 0, data: { items: [
-          image, file, rawMessage('om_after_attachments', NOW + 3, 'text after attachments'),
+          image, file, rawMessage('om_after_attachments', NOW + 3, '/ai text after attachments'),
         ], has_more: false } } };
     });
     const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, { readMode: () => mode }));
@@ -1003,7 +1003,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it.each([false, true])('settles a durably admitted live turn once and continues after worker loss (post-accept throw=%s)', async postAcceptThrow => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    const mode = nativeMode({ dmTriggerPrefixes: [], replyMode: 'thread' });
+    const mode = nativeMode({ dmTriggerPrefixes: ['/ai'], replyMode: 'thread' });
     const admissions = new Set<string>();
     const handleNewTopic = vi.fn(async (data: { message: { message_id: string } }) => {
       const messageId = data.message.message_id;
@@ -1021,7 +1021,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       return url.pathname.endsWith('/chats')
         ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
         : { status: 200, json: { code: 0, data: { items: [
-          rawMessage('om_accepted', NOW + 1, 'first turn'), rawMessage('om_successor', NOW + 2, 'next turn'),
+          rawMessage('om_accepted', NOW + 1, '/ai first turn'), rawMessage('om_successor', NOW + 2, '/ai next turn'),
         ], has_more: false } } };
     });
     const hasPersistedAdmission = (_chatId: string, messageId: string) => admissions.has(messageId);
@@ -1063,7 +1063,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('settles a conclusive policy rejection without waiting for a worker admission', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    const mode = nativeMode({ dmTriggerPrefixes: [] });
+    const mode = nativeMode({ dmTriggerPrefixes: ['/ai'] });
     const handleNewTopic = vi.fn(async (_data: unknown, ctx: { ingressAdmission?: { admitted: boolean } }) => {
       // rejectSubstituteAdmission uses the generic marker for a conclusive
       // policy refusal; it is not evidence of a live-worker handoff.
@@ -1078,7 +1078,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       const url = new URL(urlText);
       return url.pathname.endsWith('/chats')
         ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
-        : { status: 200, json: { code: 0, data: { items: [rawMessage('om_policy_refused', NOW + 1, 'refused safely')], has_more: false } } };
+        : { status: 200, json: { code: 0, data: { items: [rawMessage('om_policy_refused', NOW + 1, '/ai refused safely')], has_more: false } } };
     });
     const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, {
       readMode: () => mode, hasPersistedAdmission: () => false,
@@ -1360,7 +1360,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('restores non-admission settlements and same-watermark ids after eviction', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    let mode = nativeMode();
+    let mode = nativeMode({ dmTriggerPrefixes: ['/old'] });
     const oldIgnored = {
       ...rawMessage('om_old_ignored', NOW + 1, 'please handle this later'), chat_id: 'oc_direct',
     };
@@ -1398,9 +1398,9 @@ describe('native private-Bot P2P adaptive polling', () => {
     });
     expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')).toBeUndefined();
 
-    // Relaxing policy must not revive the old ignored message. A genuinely new
+    // A changed prefix policy must not revive the old ignored message. A genuinely new
     // message in the same millisecond still needs the restored exact-id ledger.
-    mode = nativeMode({ dmTriggerPrefixes: [] });
+    mode = nativeMode({ dmTriggerPrefixes: ['/ai'] });
     items = [oldIgnored, sameMillisecondNew];
     const restarted = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, makeDelivery(), {
       readMode: () => mode, hasPersistedAdmission: () => false, now: () => NOW + 200,
@@ -2063,7 +2063,7 @@ describe('native P2P shared admission', () => {
     });
   });
 
-  it('requires owner prefixes in native DMs even when colleagues may omit them', async () => {
+  it('requires non-empty native DM prefixes for owners and colleagues', async () => {
     const handleNewTopic = vi.fn(async () => {});
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native',
@@ -2090,7 +2090,10 @@ describe('native P2P shared admission', () => {
     await deliver(message('om_owner_explicit_relaxed', '/ai deliberate owner request', true), {
       nativeP2p: true, self, ownerOutboundEcho: false,
     });
-    await deliver(message('om_guest_relaxed', 'guest question without prefix'), {
+    await deliver(message('om_guest_plain_relaxed', 'guest question without prefix'), {
+      nativeP2p: true, self, ownerOutboundEcho: false,
+    });
+    await deliver(message('om_guest_explicit_relaxed', '/ai deliberate guest request'), {
       nativeP2p: true, self, ownerOutboundEcho: false,
     });
     expect(handleNewTopic).toHaveBeenCalledTimes(2);
@@ -2135,7 +2138,7 @@ describe('native P2P shared admission', () => {
     const noteOwnerSpoke = vi.fn();
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native',
-      resolveMode: () => nativeMode({ dmTriggerPrefixes: [] }),
+      resolveMode: () => nativeMode({ dmTriggerPrefixes: ['/ai'] }),
       ownsSession: () => false,
       handleNewTopic,
       handleThreadReply: vi.fn(),
@@ -2160,7 +2163,7 @@ describe('native P2P shared admission', () => {
     expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_direct'], NOW);
     expect(handleNewTopic).not.toHaveBeenCalled();
 
-    await deliver(message('om_guest', 'hello'), {
+    await deliver(message('om_guest', '/ai hello'), {
       nativeP2p: true, self, ownerOutboundEcho: false,
     });
     expect(handleNewTopic).toHaveBeenCalledTimes(1);
@@ -2173,13 +2176,13 @@ describe('native P2P shared admission', () => {
     });
   });
 
-  it('keeps native thread reply mode plain even when the P2P message carries a root', () => {
-    const rooted = message('om_native_rooted', 'rooted native question');
+  it('keeps native thread replies plain and rooted direct follow-ups on the chat anchor', () => {
+    const rooted = message('om_native_rooted', '/ai rooted native question');
     rooted.rootMessageId = 'om_previous_root';
     const result = admitPersonalSubstituteInboundMessage({
       larkAppId: 'cli_native',
       message: rooted,
-      mode: nativeMode({ dmTriggerPrefixes: [], replyMode: 'thread', dmReplyMode: 'quote' }),
+      mode: nativeMode({ dmTriggerPrefixes: ['/ai'], replyMode: 'thread', dmReplyMode: 'quote' }),
       nativeP2p: true,
       deps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
@@ -2194,12 +2197,12 @@ describe('native P2P shared admission', () => {
   });
 
   it('keeps native legacy quote mode when the generic DM preference is thread', () => {
-    const rooted = message('om_native_quote_rooted', 'rooted quote question');
+    const rooted = message('om_native_quote_rooted', '/ai rooted quote question');
     rooted.rootMessageId = 'om_quote_root';
     const result = admitPersonalSubstituteInboundMessage({
       larkAppId: 'cli_native',
       message: rooted,
-      mode: nativeMode({ dmTriggerPrefixes: [], replyMode: 'quote', dmReplyMode: 'thread' }),
+      mode: nativeMode({ dmTriggerPrefixes: ['/ai'], replyMode: 'quote', dmReplyMode: 'thread' }),
       nativeP2p: true,
       deps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
@@ -2218,7 +2221,7 @@ describe('native P2P shared admission', () => {
     { transport: 'platform' as const, inboundTransport: 'plugin' as const },
   ])('accepts an internal native guest without weakening generic peer evidence (%s)', async transport => {
     const mode = nativeMode({
-      dmScope: 'all_internal_human', dmRequirePrefix: false, replyMode: 'thread', ...transport,
+      dmRequirePrefix: false, replyMode: 'thread', ...transport,
     });
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: 'cli_native', message: message('om_internal_guest', '/ai internal guest question'),

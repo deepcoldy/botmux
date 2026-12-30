@@ -18970,9 +18970,6 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     ...(rec.ownerSendSignature !== undefined ? { ownerSendSignature: rec.ownerSendSignature } : {}),
     ...(chats.length ? { chats } : {}),
     ...(excludedChats.length ? { excludedChats } : {}),
-    // 话题群开关：显式 false 才关（旧客户端不带字段 → normalize 缺省开）。
-    topicGroups: rec.topicGroups,
-    topicActiveSessionTrigger: rec.topicActiveSessionTrigger,
     // 两项可选路由能力随替身配置一起保存；缺省/空值由 store 清回默认。
     substituteIntentPlugin: rec.substituteIntentPlugin,
     substituteTopicSessions: rec.substituteTopicSessions,

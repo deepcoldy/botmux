@@ -10,7 +10,6 @@ import { matchesPersonalSignature } from './personal-substitute-signature.js';
 import { personalSubstituteInboundRoute, usesAllInternalGroups } from './personal-substitute-inbound-source.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
-  DEFAULT_OWNER_COMMAND_PREFIXES,
   effectivePersonalSubstituteSceneTriggerPrefixes,
   effectivePersonalSubstituteTriggerPrefixes,
   tieredForScene,
@@ -74,8 +73,6 @@ export function composeEffectiveSubstituteMode(
     replyAsOwner: true,
     readOnlyTools: personal!.tieredAccessEnabled === true || personal!.readOnlyTools !== false,
     replyMode: personal!.replyMode ?? 'quote',
-    topicGroups: personal!.topicGroups !== false,
-    topicActiveSessionTrigger: personal!.topicActiveSessionTrigger !== false,
     ...(personal!.disableControlCard !== undefined ? { disableControlCard: personal!.disableControlCard } : {}),
     ...(personal!.chatScope === 'allowlist' && personal!.chats?.length ? { chats: personal!.chats } : {}),
     ...(personal!.excludedChats?.length ? { excludedChats: personal!.excludedChats } : {}),
@@ -324,32 +321,6 @@ function denied(
   return { ok: false, reason, explicitPrefix, dutyActive };
 }
 
-// Accept one or two full/half-width bangs. Reject longer runs even when spaced.
-const OWNER_COMMAND_PREFIX = /^[!！](?:\s*[!！])?(?!\s*[!！])/u;
-
-function acceptsOwnerPrefix(text: string, prefixes?: string[]): boolean {
-  const bang = text.trimStart().match(OWNER_COMMAND_PREFIX)?.[0].replace(/\s/g, '');
-  if (!bang) return false;
-  const allowed: readonly string[] = prefixes ?? DEFAULT_OWNER_COMMAND_PREFIXES;
-  // Mixed-width double bangs remain aliases when both variants are enabled.
-  return allowed.includes(bang) || (bang.length === 2 && allowed.includes('!!') && allowed.includes('！！'));
-}
-
-/** Only the sole platform owner can address their own read-only substitute
- * with a leading bang. Recheck the app-scoped sender and chat at admission. */
-export function matchesOwnerCommand(
-  mode: EffectiveSubstituteMode | undefined, chatId: string, senderType: string | undefined,
-  openId: string | undefined, text: string,
-): boolean {
-  const config = mode?.personalSubstitute;
-  return !!mode && config?.transport === 'platform' && (config.tieredAccessEnabled || config.readOnlyTools !== false)
-    && config.ownerCommandEnabled !== false
-    && config.ownerCommandChats?.includes(chatId) === true
-    && senderType === 'user' && !!openId && mode.targets.length === 1
-    && mode.targets[0].openId === openId && !mode.targets[0].appId
-    && acceptsOwnerPrefix(text, config.ownerCommandPrefixes);
-}
-
 /** Single runtime rule table shared by initial admission and the post-async
  * revalidation. Manual pause and the blocklist precede every relaxation. */
 export function evaluatePersonalSubstituteGate(
@@ -361,7 +332,7 @@ export function evaluatePersonalSubstituteGate(
   const ownerPrefix = input.chatType === 'group' && input.bridge
     ? matchUnifiedOwnerGroupQuestion(mode, input.chatId, sender, input.text) : undefined;
   const selfChat = input.bridge?.ownerSelfChat;
-  const humanDm = input.chatType === 'p2p' && config.dmScope === 'all_internal_human';
+  const humanDm = input.chatType === 'p2p' && config.enableDm !== false;
   const signature = (ownerPrefix || selfChat || humanDm) && normalizeOwnerSendSignature(
     config.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
@@ -378,7 +349,7 @@ export function evaluatePersonalSubstituteGate(
   const chatIds = [...new Set([input.chatId, ...(input.chatIds ?? [])])];
   const matchesChat = (configured: readonly string[] | undefined) =>
     configured?.some(chatId => chatIds.includes(chatId)) === true;
-  const scope = personalSubstituteScopeRejection(config, input.chatType, input.chatId, chatIds, !!selfChat);
+  const scope = personalSubstituteScopeRejection(config, input.chatType, input.chatId, chatIds);
   if (scope) return denied(scope);
 
   const senderOpenId = sender.openId;
@@ -399,11 +370,15 @@ export function evaluatePersonalSubstituteGate(
   const peer = input.bridge?.p2pPeer;
   if ((humanDm || peer) && !nativeDirectP2p) {
     const owner = boundOwner(mode.targets);
-    if (input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct' || input.bridge.external !== false
+    const external = input.bridge?.external;
+    if (input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct'
+        || (external !== false && external !== true)
         || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
         || sender.senderType !== 'user' || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
         || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
-        || ((!selfChat || peer) && !matchesPersonalPeer(peer, input.chatId, senderOpenId, owner, !!selfChat))) {
+        || ((!selfChat || peer) && !matchesPersonalPeer(peer, input.chatId, senderOpenId, owner, !!selfChat, {
+          external: external === true, allowExternal: config.allowExternal === true,
+        }))) {
       return denied('chat_not_allowed');
     }
   }
@@ -416,11 +391,9 @@ export function evaluatePersonalSubstituteGate(
         || senderOpenId !== boundOwner(mode.targets) || selfChat.peerOpenId !== senderOpenId) return denied('sender_ignored');
   }
 
-  const ownerCommand = input.chatType === 'group' && !input.targetMentioned
-    && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
   const hours = config.activeHours;
   const alwaysOnGroup = input.chatType === 'group' && matchesChat(config.alwaysOnChats);
-  if (hours?.enabled && !ownerCommand && !alwaysOnGroup) {
+  if (hours?.enabled && !alwaysOnGroup) {
     // Use the gate clock for both initial admission and queued work, independent of host TZ.
     const beijing = new Date(input.now + 8 * 60 * 60 * 1000);
     const weekend = hours.weekendAllDay && [0, 6].includes(beijing.getUTCDay());
@@ -448,19 +421,17 @@ export function evaluatePersonalSubstituteGate(
     if (!configuredPrefix?.text) return denied('prefix_required');
     if (!input.targetMentioned && (!ownerPrefix || input.bridge.leadingMention)) return denied('mention_required');
   }
-  const prefix = ownerCommand
-    ? configuredPrefix ?? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }
-    : configuredPrefix;
+  const prefix = configuredPrefix;
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
   const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
-    && (input.bridge.chatMode === 'group' || (input.bridge.chatMode === 'topic' && config.topicGroups !== false))
+    && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
     && !input.bridge.forwarded && !input.bridge.leadingMention;
-  if (ownerSender && effectivePrefixes.length === 0 && !ownerCommand) {
+  if (ownerSender && effectivePrefixes.length === 0) {
     return denied('sender_ignored', false, dutyActive);
   }
   if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned
-      && !ownerCommand && !directOwnerQuestion) {
+      && !directOwnerQuestion) {
     return denied('mention_required', explicitPrefix, dutyActive);
   }
   const trusted = !!senderOpenId && config.trustedSenderOpenIds?.includes(senderOpenId);
@@ -481,7 +452,7 @@ export function evaluatePersonalSubstituteGate(
     && input.now - input.ownerSpokeAt < pauseMinutes * 60_000;
   const explicitPresenceBypass = config.explicitPrefixBypassesPresencePause !== false
     && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned || directOwnerQuestion);
-  if (presencePaused && !ownerCommand && !explicitPresenceBypass) {
+  if (presencePaused && !explicitPresenceBypass) {
     return denied('owner_presence_pause', explicitPrefix, dutyActive);
   }
 

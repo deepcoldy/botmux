@@ -468,7 +468,7 @@ export interface PersonalSubstituteInboundAdmissionDeps {
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'invalid_identity' | 'outbound_echo' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'unverified_thread' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'invalid_identity' | 'outbound_echo' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'unverified_thread' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
@@ -647,10 +647,6 @@ export function admitPersonalSubstituteInboundMessage(input: {
       claim.complete('ignored');
       return { ok: false, reason: gate.reason, gate };
     }
-    if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
-      claim.complete('ignored');
-      return { ok: false, reason: 'topic_disabled', gate };
-    }
     const trust = personalSubstituteTrustAdmission(
       mode.personalSubstitute,
       { external: message.isExternal },
@@ -810,16 +806,17 @@ export function createPersonalSubstituteInboundDelivery(
   return async (message, context) => {
     const mode = options.resolveMode();
     const nativeP2p = context?.nativeP2p === true;
+    const peerAttestedExternalDm = !nativeP2p && message.chatType === 'p2p' && !message.ownerSelfChat
+      && message.isExternal === true && message.p2pPeer?.isExternal === true;
     if (!mode?.personalSubstitute) return;
     if (nativeP2p) {
       if (message.chatType !== 'p2p' || message.chatMode !== 'direct'
           || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
           || !personalSubstituteNativeP2pOwner({ targets: mode.targets })) return;
     } else if (personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) !== 'plugin') return;
-    // Native P2P owns the DM lane when active. The generic bridge poller also
-    // reports direct messages; letting it claim first would send through the
-    // plugin identity/transport instead of the selected native owner channel.
-    if (!nativeP2p && message.chatType === 'p2p'
+    // Native P2P owns the internal DM lane when active. Peer-attested external
+    // DMs stay on the authenticated generic bridge: native evidence is internal-only.
+    if (!nativeP2p && message.chatType === 'p2p' && message.isExternal !== true
         && personalSubstituteNativeP2pActive(mode.personalSubstitute)) {
       return;
     }
@@ -839,9 +836,12 @@ export function createPersonalSubstituteInboundDelivery(
     if (message.p2pPeer && (!context?.self?.openId || context.self.openId !== boundOwner(mode.targets))) return;
     const tiered = tieredForScene(mode.personalSubstitute, message.chatType);
     if (tiered) {
-      if (message.forwarded || message.isExternal !== false || message.sender.senderType !== 'user' || !message.sender.openId) return;
+      if (message.forwarded || (message.isExternal !== false && message.isExternal !== true)
+          || (message.isExternal === true
+            && (!peerAttestedExternalDm || mode.personalSubstitute.allowExternal !== true))
+          || message.sender.senderType !== 'user' || !message.sender.openId) return;
       if (personalSubstituteScopeRejection(mode.personalSubstitute, message.chatType, message.openChatId ?? message.providerChatId,
-        [message.chatId, message.providerChatId], !!message.ownerSelfChat)) return;
+        [message.chatId, message.providerChatId])) return;
       const reply = topicDecision(options.larkAppId, personalSubstituteInboundLarkEvent(message));
       if (reply) {
         const owner = message.sender.isSelf && isVerifiedOwnerSender(mode, message.sender);
@@ -901,7 +901,9 @@ export function createPersonalSubstituteInboundDelivery(
       const prefixedRequest = mode.personalSubstitute.transport === 'platform' && admission.gate.explicitPrefix
         && !!matchPersonalSubstitutePrefix(gateText,
           effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, message.chatType))?.text
-        && message.isExternal === false && !message.forwarded && !message.hasAttachments
+        && (message.isExternal === false
+          || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true))
+        && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
         && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
       const reactionPluginId = prefixedRequest ? context?.pluginId : undefined;
@@ -1021,10 +1023,6 @@ export function createPersonalSubstituteInboundDelivery(
           ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
       };
       const ownsSession = options.ownsSession(runtimeRoutingAnchor);
-      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) {
-        admission.completeClaim('ignored');
-        return;
-      }
       if (ownsSession) await options.handleThreadReply(data, ctx);
       else await options.handleNewTopic(data, ctx);
     } catch (error) {
