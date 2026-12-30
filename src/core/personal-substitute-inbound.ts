@@ -615,8 +615,16 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const targetMentioned = mentionsBridgeTarget(mode, message, directBotMention, input.unprefixedRequest);
     const ownerSpokeAt = deps.ownerSpokeAt
       ? deps.ownerSpokeAt(chatIds) : resolveLatestOwnerSpokeAt(larkAppId, chatIds);
-    const selfPresence = input.unprefixedRequest && message.ownerSelfChat
-      ? dedup.nativePresence(resolvedChatId, resolvedMessageId) : undefined;
+    const nativeP2pSelfPresence = input.unprefixedRequest && message.ownerSelfChat
+      ? dedup.nativePresence(resolvedChatId, resolvedMessageId)
+      : undefined;
+    const nativeGroupSelfPresence = input.nativeGroup === true && ownerSender
+      ? {
+        at: Number.isFinite(message.createdAtMs) ? message.createdAtMs : now,
+        previous: ownerSpokeAt,
+      }
+      : undefined;
+    const selfPresence = nativeP2pSelfPresence ?? nativeGroupSelfPresence;
     const gate = evaluatePersonalSubstituteGate({
       mode,
       chatType: message.chatType,

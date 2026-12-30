@@ -895,6 +895,10 @@ describe('native group REST mention identity and owner self-trigger', () => {
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
       expect(handled[0].substituteTrigger.sessionLane).toBe('unrestricted');
       expect(handled[0].nativeGroupSubstituteInbound).toBe(true);
+      expect(handled[0].substituteTrigger.personalEvidence?.bridge?.selfPresence).toEqual({
+        at: NOW + 1,
+        previous: undefined,
+      });
       await settled(store, ['om_rest_owner_bot']);
     } finally {
       await poller.stop();
@@ -1073,6 +1077,73 @@ describe('native group REST mention identity and owner self-trigger', () => {
     try {
       await settled(store, ['om_app_id_inline_repromote']);
       expect(seen[0]!.mentions).toEqual([{ key: '@_user_1', name: OWNER.name }]);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('settles an inherited-prototype id_type item and continues with the next message', async () => {
+    const malformed = Object.assign(Object.create({ id_type: 'constructor' }), {
+      message_id: 'om_probe_constructor',
+      chat_id: 'oc_group',
+      msg_type: 'text',
+      create_time: String(NOW),
+      sender: { id: 'ou_guest', id_type: 'open_id', sender_type: 'user' },
+      body: { content: JSON.stringify({ text: '@_user_1 /bot hi' }) },
+      mentions: [{ id: OWNER.openId, key: '@_user_1', name: OWNER.name }],
+    });
+    const { store, handled, poller } = await startWith([
+      malformed as any,
+      restMessage('om_after_constructor', '@_user_1 /bot hello', {
+        mentions: [REST_OWNER_MENTION],
+      }),
+    ]);
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(handled[0].messageId).toBe('om_after_constructor');
+      await settled(store, ['om_probe_constructor', 'om_after_constructor']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not execute when nested app_id coexists with a human open_id', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_nested_app_human', '@_user_1 /bot hi', {
+        mentions: [{
+          id: { open_id: OWNER.openId, app_id: 'cli_app' },
+          key: '@_user_1',
+          name: OWNER.name,
+        }],
+      }),
+    ]);
+    try {
+      await settled(store, ['om_nested_app_human']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not execute when a flat app_id string is paired with an inline owner node', async () => {
+    const postContent = JSON.stringify({
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: OWNER.name }]],
+    });
+    const { store, handled, poller } = await startWith([
+      restMessage('om_flat_app_id_inline', '', {
+        msgType: 'post',
+        content: postContent,
+        mentions: [{
+          id: OWNER.openId,
+          id_type: 'app_id',
+          key: '@_user_1',
+          name: OWNER.name,
+        }],
+      }),
+    ]);
+    try {
+      await settled(store, ['om_flat_app_id_inline']);
       expect(handled).toHaveLength(0);
     } finally {
       await poller.stop();

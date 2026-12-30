@@ -57,6 +57,7 @@ async function admit(
     paused?: () => boolean;
     chatId?: string;
     personalBridgeInbound?: true;
+    ownerSpokeAt?: number;
     trust?: () => Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>;
   } = {},
 ) {
@@ -75,7 +76,7 @@ async function admit(
     isPersonalSubstituteOwnerMessage: () => false,
     isPersonalSubstituteChatPaused: () => options.paused?.() ?? false,
     isSubstituteEnabledForChat: () => true,
-    personalSubstituteOwnerSpokeAt: () => undefined,
+    personalSubstituteOwnerSpokeAt: () => options.ownerSpokeAt,
     supportsSubstituteDelivery: () => true,
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
@@ -596,6 +597,42 @@ describe('native group owner self-trigger revalidation', () => {
       bridgeInbound,
     );
     expect(result.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('discounts the current native-group presence during daemon revalidation', async () => {
+    const spokeAt = Date.now();
+    const pausedMode = {
+      ...settings,
+      ownerPresencePauseMinutes: 30,
+      explicitPrefixBypassesPresencePause: false,
+    };
+    const selfPresence = { at: spokeAt, previous: undefined };
+
+    const mentioned = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true, selfPresence }),
+      mode(true, pausedMode),
+      { ...bridgeInbound, ownerSpokeAt: spokeAt },
+    );
+    expect(mentioned.rejection).toBeUndefined();
+
+    const withoutObservation = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, pausedMode),
+      { ...bridgeInbound, ownerSpokeAt: spokeAt },
+    );
+    expect(withoutObservation.rejection).toBe('personal_gate_owner_presence_pause');
+
+    const mentionlessTrigger = nativeGroupTrigger(owner, {
+      prefixedRequest: true,
+      selfPresence,
+    });
+    mentionlessTrigger.personalEvidence!.targetMentioned = false;
+    const mentionless = await admit(
+      mentionlessTrigger,
+      mode(true, { ...pausedMode, requireMention: false }),
+      { ...bridgeInbound, ownerSpokeAt: spokeAt },
+    );
+    expect(mentionless.rejection).toBeUndefined();
   });
 
   it('revalidates the explicit prefix against the live policy and rejects forwards', async () => {

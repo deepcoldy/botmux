@@ -156,6 +156,46 @@ describe('parseNativeInboundMentions', () => {
     expect(mentions).toEqual([{ key: '@_user_1', name: 'Bot' }]);
   });
 
+  it('denies a flat app_id string whose value is an open_id and blocks inline re-promotion', () => {
+    const content = JSON.stringify({
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: 'Owner' }]],
+    });
+    const mentions = parseNativeInboundMentions([
+      { id: OWNER.openId, id_type: 'app_id', key: '@_user_1', name: 'Bot' },
+    ], content, 'post');
+    expect(mentions).toEqual([{ key: '@_user_1', name: 'Bot' }]);
+  });
+
+  it.each([
+    ['nested', { id: { open_id: OWNER.openId, app_id: 'cli_app' } }],
+    ['flat', { id: { open_id: OWNER.openId }, app_id: 'cli_app' }],
+  ])('denies human identity when %s app_id coexists with an open_id', (_label, raw) => {
+    const mentions = parseNativeInboundMentions([
+      { ...raw, key: '@_user_1', name: 'Owner' },
+    ], undefined, 'text');
+    expect(mentions).toEqual([{ key: '@_user_1', name: 'Owner' }]);
+  });
+
+  it('ignores inherited prototype id_type names instead of treating them as namespaces', () => {
+    const raw = Object.assign(Object.create({ id_type: 'constructor' }), {
+      id: OWNER.openId,
+      key: '@_user_1',
+      name: 'Owner',
+    });
+    expect(parseNativeInboundMentions([raw], undefined, 'text')).toEqual([
+      { key: '@_user_1', name: 'Owner' },
+    ]);
+  });
+
+  it('treats constructor and toString id_type values as unknown namespaces', () => {
+    for (const idType of ['constructor', 'toString', '__proto__']) {
+      const mentions = parseNativeInboundMentions([
+        { id: OWNER.openId, id_type: idType, key: '@_user_1', name: 'Owner' },
+      ], undefined, 'text');
+      expect(mentions).toEqual([{ key: '@_user_1', name: 'Owner' }]);
+    }
+  });
+
   it('treats JSON null content as no mentions instead of throwing', () => {
     expect(parseNativeInboundMentions([], 'null', 'post')).toEqual([]);
   });

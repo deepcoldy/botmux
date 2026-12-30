@@ -5,6 +5,7 @@ import {
   isPersonalSubstituteDutyActive,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
+  personalSubstituteOwnerIdentityConflict,
   personalSubstituteTrustAdmission,
   personalSubstituteTargetIsCurrent,
   type EffectivePersonalSubstituteMode,
@@ -217,6 +218,49 @@ describe('personal substitute trigger gate', () => {
       mode: mode({ ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false }),
       ...presence,
     }).reason).toBe('owner_presence_pause');
+  });
+
+  it('excludes the current native-group message from its own presence window on revalidation', () => {
+    const pausedMode = mode({
+      ownerPresencePauseMinutes: 30,
+      explicitPrefixBypassesPresencePause: false,
+    });
+    const bridge = {
+      nativeGroup: true as const,
+      external: false,
+      chatMode: 'group' as const,
+      selfPresence: { at: NOW, previous: undefined },
+    };
+    expect(gate({
+      mode: pausedMode,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      ownerSpokeAt: NOW,
+      bridge,
+    })).toMatchObject({ ok: true });
+
+    const olderPresence = { ...bridge, selfPresence: { at: NOW, previous: NOW - 60_000 } };
+    expect(gate({
+      mode: pausedMode,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      ownerSpokeAt: NOW,
+      bridge: olderPresence,
+    }).reason).toBe('owner_presence_pause');
+  });
+
+  it('does not make target conflict detection depend on target order', () => {
+    const identity = { openId: 'ou_owner', userId: 'wrong-user' };
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_owner', userId: 'owner-user' },
+      { openId: 'ou_other' },
+    ], identity)).toBe(true);
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_other' },
+      { openId: 'ou_owner', userId: 'owner-user' },
+    ], identity)).toBe(true);
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_owner', userId: 'owner-user' },
+      { openId: 'ou_owner' },
+    ], identity)).toBe(false);
   });
 
   it('does not retrigger from the signed owner-bridge answer', () => {

@@ -170,6 +170,7 @@ export function personalSubstituteOwnerIdentityConflict(
   const unionId = identity.unionId?.trim();
   if (!openId && !userId && !unionId) return false;
 
+  let partialMatch = false;
   for (const target of targets.filter(item => !item.appId)) {
     let compared = 0;
     let mismatched = 0;
@@ -184,9 +185,9 @@ export function personalSubstituteOwnerIdentityConflict(
     compare(userId, target.userId?.trim());
     compare(unionId, target.unionId?.trim());
     if (compared > 0 && mismatched === 0 && matched > 0) return false;
-    if (compared > 0 && matched > 0 && mismatched > 0) return true;
+    if (compared > 0 && matched > 0 && mismatched > 0) partialMatch = true;
   }
-  return false;
+  return partialMatch;
 }
 
 function escapeSignatureRegExp(value: string): string {
@@ -533,7 +534,9 @@ export function evaluatePersonalSubstituteGate(
   const pauseMinutes = config.ownerPresencePauseMinutes ?? 0;
   // Only discount a matching native observation of this self question.
   // Earlier speech and any newer presence still pause both admission passes.
-  const observation = bare && selfChat ? input.bridge?.selfPresence : undefined;
+  const observation = (bare && selfChat) || input.bridge?.nativeGroup === true
+    ? input.bridge?.selfPresence
+    : undefined;
   const spokeAt = observation && observation.at === input.ownerSpokeAt ? observation.previous : input.ownerSpokeAt;
   const presencePaused = pauseMinutes > 0 && spokeAt !== undefined
     && input.now >= spokeAt && input.now - spokeAt < pauseMinutes * 60_000;
