@@ -945,9 +945,13 @@ export function createPersonalSubstituteInboundDelivery(
     }
     if (message.p2pPeer && (!context?.self?.openId || context.self.openId !== boundOwner(mode.targets))) return;
     const tiered = tieredForScene(mode.personalSubstitute, message.chatType);
+    const externalNativeGroupAllowed = nativeGroup === true
+      && message.isExternal === true
+      && mode.personalSubstitute.allowExternal === true;
     if (tiered) {
       if (message.forwarded || (message.isExternal !== false && message.isExternal !== true)
           || (message.isExternal === true
+            && !externalNativeGroupAllowed
             && (!peerAttestedExternalDm || mode.personalSubstitute.allowExternal !== true))
           || message.sender.senderType !== 'user' || !message.sender.openId) return;
       if (personalSubstituteScopeRejection(mode.personalSubstitute, message.chatType, message.openChatId ?? message.providerChatId,

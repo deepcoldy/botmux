@@ -307,6 +307,7 @@ export interface SubstituteOwnerTurnPolicy {
     /** Frozen at admission. Never reinterpret a delayed DM as a group reply. */
     source?: {
       chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true;
+      external?: boolean;
       chatId?: string;
       chatMode?: 'group' | 'topic' | 'direct';
       parentMessageId?: string;

@@ -30,13 +30,15 @@ type PersonalBridgeSource = Omit<NonNullable<NonNullable<SubstituteOwnerTurnPoli
 };
 
 /** Distinguish authenticated external evidence from absence or contradiction.
- * External applies only to a peer-attested DM, never to a group or self chat. */
+ * External applies to peer-attested DMs and allowlisted native groups. */
 export function personalBridgeAudience(
   source: NonNullable<PersonalBridgeSource>, allowExternal = false,
 ): 'internal' | 'external' | undefined {
   if (source.internal === true) return source.p2pPeer?.isExternal === true ? undefined : 'internal';
-  return allowExternal === true && source.chatType === 'p2p' && source.p2pPeer?.isExternal === true
-    ? 'external' : undefined;
+  if (allowExternal !== true) return undefined;
+  if (source.chatType === 'p2p' && source.p2pPeer?.isExternal === true) return 'external';
+  if (source.nativeGroup === true && source.external === true) return 'external';
+  return undefined;
 }
 
 /** A format preference alone never upgrades a legacy turn or a Bot answer.

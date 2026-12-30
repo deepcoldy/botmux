@@ -789,11 +789,12 @@ describe('native group REST mention identity and owner self-trigger', () => {
   }
 
   function restGet(items: any[]) {
+    const external = items.some(item => item.chat_external === true);
     return vi.fn(async (urlText: string) => {
       const url = new URL(urlText);
       if (url.pathname.endsWith('/chats')) {
         return { status: 200, json: { code: 0, data: {
-          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
+          items: [{ chat_id: 'oc_group', chat_mode: 'group', external }], has_more: false,
         } } };
       }
       return { status: 200, json: { code: 0, data: { items, has_more: false } } };
@@ -1136,6 +1137,45 @@ describe('native group REST mention identity and owner self-trigger', () => {
     const { store, handled, poller } = await startWith([raw]);
     try {
       await settled(store, ['om_probe_app_only_guest']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('accepts an allowlisted external group under tiered access as read-only', async () => {
+    const raw = restMessage('om_external_tiered', '@_user_1 /bot hello', {
+      mentions: [REST_OWNER_MENTION],
+    });
+    raw.chat_external = true;
+    const { store, handled, poller } = await startWith([raw], {
+      tieredAccessEnabled: true,
+      allowExternal: true,
+      chatScope: 'allowlist',
+      chats: ['oc_group'],
+    });
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(handled[0].substituteTrigger.sessionLane).toBe('read-only');
+      await settled(store, ['om_external_tiered']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('rejects an external group under tiered access when external is not allowed', async () => {
+    const raw = restMessage('om_external_tiered_denied', '@_user_1 /bot hello', {
+      mentions: [REST_OWNER_MENTION],
+    });
+    raw.chat_external = true;
+    const { store, handled, poller } = await startWith([raw], {
+      tieredAccessEnabled: true,
+      allowExternal: false,
+      chatScope: 'allowlist',
+      chats: ['oc_group'],
+    });
+    try {
+      await settled(store, ['om_external_tiered_denied']);
       expect(handled).toHaveLength(0);
     } finally {
       await poller.stop();

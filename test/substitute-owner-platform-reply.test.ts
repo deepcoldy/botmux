@@ -80,6 +80,55 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     }
   });
 
+  it('rejects external native-group owner sends after allowExternal is revoked', async () => {
+    const platform = platformDeps();
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const personal = {
+      ...GLOBAL.personalSubstitute,
+      allowExternal: true,
+      tieredAccessEnabled: false,
+      targets: [owner],
+      chatScope: 'allowlist' as const,
+      chats: ['oc_ext'],
+    };
+    const ownerPolicy = { ...POLICY, personalOwner: owner, personalBridge: {
+      providerChatId: 'oc_ext',
+      source: {
+        chatType: 'group' as const,
+        messageId: 'om_ext',
+        nativeGroup: true as const,
+        external: true as const,
+        externalPrefixedRequest: true as const,
+      },
+    } };
+    const input = {
+      ...BASE,
+      chatId: 'oc_ext',
+      target: { mode: 'thread' as const, rootMessageId: 'om_ext' },
+      global: { personalSubstitute: personal },
+      ownerPolicy,
+      platform,
+    };
+    await expect(sendSubstituteOwnerFinal({
+      ...input,
+      global: { personalSubstitute: { ...personal, allowExternal: false } },
+    })).rejects.toMatchObject({ code: 'external_disabled' });
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+
+    let revoked = false;
+    platform.requestGrant.mockImplementationOnce(async () => {
+      revoked = true;
+      return grant();
+    });
+    await expect(sendSubstituteOwnerFinal({
+      ...input,
+      readLiveGlobal: () => ({
+        personalSubstitute: { ...personal, allowExternal: revoked ? false : true },
+      }),
+    })).rejects.toMatchObject({ code: 'external_disabled' });
+    expect(platform.post).not.toHaveBeenCalled();
+  });
+
   it('revalidates an owner self chat before grant and POST, including scope revocation and receipt aliases', async () => {
     const gateway = forbiddenGateway();
     const platform = platformDeps(vi.fn(async () => ({

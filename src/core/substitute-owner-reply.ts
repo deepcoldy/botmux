@@ -203,6 +203,11 @@ function assertOwnerSendEnabled(
           || (source?.chatType === 'group' && usesAllInternalGroups(personal) && source.internal !== true))) {
       throw new SubstituteOwnerSendError('not_enabled');
     }
+    // External native groups are read-only and require the live allowExternal
+    // grant on every send/grant boundary; a revoked policy must stop final POST.
+    if (nativeGroup && source?.external === true && personal.allowExternal !== true) {
+      throw new SubstituteOwnerSendError('external_disabled');
+    }
     if (input.ownerPolicy.transport === 'platform') {
       if (!evaluateNativeOwnerSendGate(liveNativeOwnerSendBotConfig(input.bot), 'personal_substitute_platform').allowed) {
         throw new SubstituteOwnerSendError('native_owner_send_disabled');
