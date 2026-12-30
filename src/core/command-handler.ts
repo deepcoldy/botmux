@@ -86,6 +86,7 @@ import { markReportReplyInput } from './report-source-reply.js';
 import { findEffortTaskConfirmation, recordEffortTaskConfirmation, effortTaskSenderFingerprint, recordEffortTaskSenderFlip, parseEffortTaskCommand } from '../services/codex-effort-task-state.js';
 import * as scheduleStore from '../services/schedule-store.js';
 import * as scheduler from './scheduler.js';
+import { schedulePromptName } from './schedule-prompt.js';
 import { scheduledTaskRunAs } from './schedule-run-as.js';
 import { scanMultipleProjects } from '../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../services/git-worktree.js';
@@ -1869,9 +1870,7 @@ async function handleScheduleCommand(
     // Dashboard 表单显式指定。
     const executionPosition = (requestedPosition ?? 'top-level') as ScheduleExecutionPosition;
     const taskScope: 'thread' | 'chat' = executionPosition === 'topic' || executionPosition === 'task' ? 'thread' : 'chat';
-    const schedName = schedPrompt !== parsed.prompt
-      ? (schedPrompt.length > 20 ? schedPrompt.slice(0, 20) + '...' : schedPrompt)
-      : parsed.name;
+    const schedName = schedPrompt !== parsed.prompt ? schedulePromptName(schedPrompt) : parsed.name;
     let personalRunAuthorizationActor: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor | undefined;
     if (larkAppId && senderOpenId && senderUnionId && canOperate(larkAppId, chatId, senderOpenId, senderUnionId)) {
       try {
