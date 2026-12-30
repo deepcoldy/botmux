@@ -19,6 +19,7 @@ import {
   privateBotP2pSubstituteScopes,
 } from '../utils/lark-scope-catalog.js';
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
+import { evaluateNativeOwnerSendGate } from '../core/native-owner-send-policy.js';
 
 const PATH_PREFIX = '/api/settings/personal-substitute/private-bot-p2p';
 
@@ -90,6 +91,18 @@ export async function handlePersonalSubstitutePrivateBotP2pApi(
       return true;
     }
     const scopes = p2pRequiredScopes(deps);
+    if (!evaluateNativeOwnerSendGate(bot, 'personal_substitute_private_bot').allowed) {
+      jsonRes(res, 200, {
+        ok: true,
+        state: 'disabled',
+        ready: false,
+        reason: 'native_owner_send_disabled',
+        requiredScopes: [...scopes],
+        grantedScopes: [],
+        missingScopes: [],
+      });
+      return true;
+    }
     const checkScopes = deps.checkScopes ?? checkUserTokenScopes;
     const result = checkScopes(
       bot.larkAppId, normalizeBrand(bot.brand), target.openId, scopes,
@@ -131,6 +144,10 @@ export async function handlePersonalSubstitutePrivateBotP2pApi(
     const bot = deps.loadBot(target.appId);
     if (!usableBot(bot)) {
       jsonRes(res, 404, { ok: false, error: 'personalSubstitute_target_unknown' });
+      return true;
+    }
+    if (!evaluateNativeOwnerSendGate(bot, 'personal_substitute_private_bot').allowed) {
+      jsonRes(res, 403, { ok: false, error: 'native_owner_send_disabled' });
       return true;
     }
     try {

@@ -2534,6 +2534,7 @@ export const messages: Record<string, string> = {
   'worker.restart_interrupted.notice_turn': 'the previous turn had not finished',
   'worker.queued_behind_other_sender': "Got it. I'm working on someone else's request and will start yours automatically when it finishes. No need to resend.",
   'worker.execution_capacity_queued': 'Queued for execution. There were {position} waiting sessions including this one at enqueue time. Scheduling rotates fairly across initiators; this is not a fixed execution order. Your input is saved and will start when capacity is available.',
+  'worker.execution_capacity_queued_with_active': 'Queued for execution. At enqueue time you were #{position} in the queue, with {activeCount} concurrent task(s) running (fair rotation across initiators; not a fixed execution order). Your input is saved and will start when capacity is available.',
   'worker.inflight_requeued': '{count} unfinished message(s) moved to the {cliName} recovery queue; submission still requires reconciliation.',
   'worker.restart_interrupted.notice_tasks': 'background tasks stopped: {count} ({tasks})',
   'worker.restart_interrupted.notice_separator': '; ',

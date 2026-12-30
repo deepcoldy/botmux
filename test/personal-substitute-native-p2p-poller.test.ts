@@ -515,10 +515,11 @@ describe('native private-Bot P2P adaptive polling', () => {
     const handleNewTopic = vi.fn(async () => {});
     const noteOwnerSpoke = vi.fn();
     const echoContent = JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: 'answer' }]] } });
-    const { notePersonalSubstituteOwnerOutbound } = await import('../src/services/personal-substitute-state-store.js');
-    notePersonalSubstituteOwnerOutbound(
+    const { notePersonalSubstituteOwnerOutbound, commitPersonalSubstituteOwnerOutbound } = await import('../src/services/personal-substitute-state-store.js');
+    const echoHandle = notePersonalSubstituteOwnerOutbound(
       'cli_native', 'rest-echo-request', 'post', echoContent, ['oc_direct'], { openId: 'ou_owner' }, NOW,
     );
+    expect(commitPersonalSubstituteOwnerOutbound(echoHandle)).toBe(true);
     const echo = {
       ...rawMessage('om_rest_echo', NOW + 4, '', 'ou_owner', true),
       msg_type: 'post', body: { content: echoContent },
