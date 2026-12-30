@@ -9,6 +9,7 @@ import {
   stopAntigravityCot,
   stopAllAntigravityCot,
   type AntigravityCotEntry,
+  type AntigravityCotTurnInput,
 } from '../src/services/antigravity-cot.js';
 import { isAntigravityTranscriptBusy } from '../src/adapters/cli/antigravity.js';
 import * as jsonlCursor from '../src/services/jsonl-cursor.js';
@@ -1075,7 +1076,7 @@ describe('antigravity-cot', () => {
       expect(received.filter(e => e.kind === 'text').length).toBe(countAfterKill);
     });
 
-    it('stops all tracked subagents when manage_subagents kill_all runs', async () => {
+    it('stops all tracked subagents when manage_subagents kill_all succeeds', async () => {
       vi.useFakeTimers();
       const mainCid = 'main-kill-all';
       const childCid = 'sub-kill-all';
@@ -1102,6 +1103,7 @@ describe('antigravity-cot', () => {
           step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
           tool_calls: [{ id: 'kill-all', name: 'manage_subagents', args: { Action: 'kill_all' } }],
         },
+        { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'all stopped' },
       ]));
       appendFileSync(childLog, jsonl([
         {
@@ -1536,6 +1538,735 @@ describe('antigravity-cot', () => {
       const countAfterKill = received.filter(e => e.kind === 'text').length;
       await vi.advanceTimersByTimeAsync(2_000);
       expect(received.filter(e => e.kind === 'text')).toHaveLength(countAfterKill);
+    });
+
+    function startChildReader(
+      cid: string,
+      onEntries: Parameters<typeof startAntigravityCot>[1],
+      mode: 'fresh' | 'baseline-existing' = 'fresh',
+      heartbeatMs = 5_000,
+    ): void {
+      startAntigravityCot(cid, onEntries, {
+        brainDir: tmpDir,
+        mode,
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 200,
+        childHeartbeatIntervalMs: heartbeatMs,
+        boardNotifyIntervalMs: 100,
+      });
+    }
+
+    function launchRecord(role: string, step = 1) {
+      return {
+        step_index: step, source: 'MODEL', type: 'PLANNER_RESPONSE',
+        tool_calls: [{ id: `launch-${step}`, name: 'invoke_subagent', args: { Role: role } }],
+      };
+    }
+
+    function createdRecord(cid: string, status = 'DONE', step = 2) {
+      return {
+        step_index: step, source: 'MODEL', type: 'GENERIC', status,
+        content: `Created the following subagent:\n{"conversationId":"${cid}"}`,
+      };
+    }
+
+    function childToolStep(summary: string, step = 3) {
+      return {
+        step_index: step, source: 'MODEL', type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'run_command', args: { toolSummary: summary } }],
+      };
+    }
+
+    it('re-reads a partial first child record completed after baseline', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-first-half-line';
+      const childCid = 'child-first-half-line';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        createdRecord(childCid, 'DONE', 1),
+      ]));
+      const pendingRecord = JSON.stringify(childToolStep('首行半写后补齐', 2));
+      const cut = Math.floor(pendingRecord.length / 2);
+      writeFileSync(childLog, pendingRecord.slice(0, cut));
+
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'baseline-existing');
+      await vi.advanceTimersByTimeAsync(300);
+      expect(received.filter(e => e.kind === 'text')).toEqual([]);
+      appendFileSync(childLog, `${pendingRecord.slice(cut)}\n`);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.filter(e => e.kind === 'text').map(e => e.text))
+        .toContain('🔹 [子代理] 执行命令 · 首行半写后补齐（第 1 步）');
+    });
+
+    it('keeps pending launch attribution when its creation receipt crosses a user turn', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-pending-cross-turn';
+      const childCid = 'child-pending-cross-turn';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' },
+        launchRecord('原回合角色'),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'local turn B' },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([createdRecord(childCid)]));
+      appendFileSync(childLog, jsonl([childToolStep('晚到创建回执后的步骤')]));
+      await vi.advanceTimersByTimeAsync(400);
+
+      const progress = calls.find(call => call.entries.some(
+        e => e.kind === 'text' && e.text.includes('晚到创建回执后的步骤'),
+      ));
+      expect(progress?.turnInput?.text).toBe('turn A');
+      expect(progress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[原回合角色]') });
+    });
+
+    it('keeps a waiting Swarm worker across a later user turn', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-waiting-cross-turn';
+      const workerCid = 'worker-waiting-cross-turn';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, workerCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'swarm', args: { action: 'add', name: 'waiting-worker' } },
+        ] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name: 'waiting-worker', conversation_id: workerCid }) },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(childLog, jsonl([
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'waiting on board' },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn B' }]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(childLog, jsonl([childToolStep('公告板唤醒后的步骤', 4)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('公告板唤醒后的步骤'))).toBe(true);
+    });
+
+    it('does not pair a successful retry with a failed launch that returned plain error text', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-failed-retry';
+      const childCid = 'child-successful-retry';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('失败角色', 1),
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'permission denied' },
+        launchRecord('成功角色', 3),
+        createdRecord(childCid, 'DONE', 4),
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('成功重试步骤', 5)]));
+      await vi.advanceTimersByTimeAsync(400);
+      const summary = received.find(e => e.kind === 'text' && e.text.includes('成功重试步骤'));
+      expect(summary).toMatchObject({ kind: 'text', text: expect.stringContaining('[成功角色]') });
+    });
+
+    it('ignores child lifecycle calls in a FAILED planner record', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-failed-planner';
+      const childCid = 'child-failed-planner';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('仍运行角色'), createdRecord(childCid),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      received.length = 0;
+      appendFileSync(mainLog, jsonl([{
+        step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'FAILED',
+        tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill_all' } }],
+      }]));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(received.some(e => e.kind === 'text' && e.text.startsWith('⏳'))).toBe(true);
+      appendFileSync(childLog, jsonl([childToolStep('失败planner后仍运行', 5)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('失败planner后仍运行'))).toBe(true);
+    });
+
+    it('restores a running child when its kill result fails', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-failed-kill-result';
+      const childCid = 'child-failed-kill-result';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('kill失败角色'), createdRecord(childCid),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      received.length = 0;
+      appendFileSync(mainLog, jsonl([
+        { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+        ] },
+        { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'FAILED', content: 'kill failed' },
+      ]));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(received.some(e => e.kind === 'text' && e.text.startsWith('⏳'))).toBe(true);
+      appendFileSync(childLog, jsonl([childToolStep('失败kill后仍运行', 6)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('失败kill后仍运行'))).toBe(true);
+    });
+
+    it('restores a reported child when follow-up send_message fails', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-failed-send-result';
+      const childCid = 'child-failed-send-result';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('已回报角色'), createdRecord(childCid),
+        { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+          `<SYSTEM_MESSAGE>\n[Message] sender=${childCid} content=done\n</SYSTEM_MESSAGE>` },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      received.length = 0;
+      appendFileSync(mainLog, jsonl([
+        { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'send_message', args: { Recipient: childCid, Message: 'retry' } },
+        ] },
+        { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'FAILED', content: 'send failed' },
+      ]));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'))).toEqual([]);
+    });
+
+    it('keeps the current turn budget independent from old-turn child output', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-turn-budget';
+      const oldChildCid = 'child-old-budget';
+      const newChildCid = 'child-new-budget';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const oldChildLog = createConvLog(tmpDir, oldChildCid);
+      const newChildLog = createConvLog(tmpDir, newChildCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' },
+        launchRecord('旧回合角色'), createdRecord(oldChildCid),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn B' }]));
+      await vi.advanceTimersByTimeAsync(150);
+
+      let previousOldCount = -1;
+      let stagnantPolls = 0;
+      for (let i = 0; i < 300 && stagnantPolls < 3; i += 1) {
+        appendFileSync(oldChildLog, jsonl([childToolStep(`旧回合步骤-${i}-${'x'.repeat(30)}`, 10 + i)]));
+        await vi.advanceTimersByTimeAsync(250);
+        const oldCount = received.filter(e => e.kind === 'text' && e.text.includes('旧回合步骤-')).length;
+        stagnantPolls = oldCount === previousOldCount ? stagnantPolls + 1 : 0;
+        previousOldCount = oldCount;
+      }
+      expect(stagnantPolls).toBeGreaterThanOrEqual(3);
+
+      appendFileSync(mainLog, jsonl([launchRecord('新回合角色', 400), createdRecord(newChildCid, 'DONE', 401)]));
+      appendFileSync(newChildLog, jsonl([childToolStep('新回合必须可见', 402)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('新回合必须可见'))).toBe(true);
+    });
+
+    it('delivers restart warnings to each affected originating turn', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restart-turns';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, 'child-restart-a');
+      createConvLog(tmpDir, 'child-restart-b');
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'restart A' },
+        launchRecord('restart A'), createdRecord('child-restart-a'),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'restart B' },
+        launchRecord('restart B', 3), createdRecord('child-restart-b', 'DONE', 4),
+        { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+          '<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>' },
+      ]));
+      await vi.advanceTimersByTimeAsync(300);
+      const warningTurns = calls.filter(call => call.entries.some(e => e.kind === 'text' && e.text.startsWith('⚠️')))
+        .map(call => call.turnInput?.text);
+      expect(warningTurns).toEqual(['restart A', 'restart B']);
+    });
+
+    it('delivers board milestones to each affected originating turn', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-board-turns';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, 'worker-board-a');
+      createConvLog(tmpDir, 'worker-board-b');
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+      const addWorker = (name: string, cid: string, step: number) => [
+        { step_index: step, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'swarm', args: { action: 'add', name } },
+        ] },
+        { step_index: step + 1, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name, conversation_id: cid }) },
+      ];
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'board A' },
+        ...addWorker('board-a', 'worker-board-a', 1),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'board B' },
+        ...addWorker('board-b', 'worker-board-b', 3),
+        { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+          '<SYSTEM_MESSAGE>\n[Message] sender=system content=[swarm] new board message #8\n</SYSTEM_MESSAGE>' },
+      ]));
+      await vi.advanceTimersByTimeAsync(300);
+      const boardTurns = calls.filter(call => call.entries.some(e => e.kind === 'text' && e.text.startsWith('🐝')))
+        .map(call => call.turnInput?.text);
+      expect(boardTurns).toEqual(['board A', 'board B']);
+    });
+
+    it('does not stop a prefixed sibling on another worker killed receipt', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-prefix-swarm';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, 'worker-auditor');
+      createConvLog(tmpDir, 'worker-auditor-helper');
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'swarm', args: { action: 'add', name: 'auditor' } },
+          { name: 'swarm', args: { action: 'add', name: 'auditor-helper' } },
+        ] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name: 'auditor', conversation_id: 'worker-auditor' }) },
+        { step_index: 3, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name: 'auditor-helper', conversation_id: 'worker-auditor-helper' }) },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      received.length = 0;
+      appendFileSync(mainLog, jsonl([
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', content: JSON.stringify({ status: 'killed', name: 'auditor' }) },
+      ]));
+      await vi.advanceTimersByTimeAsync(800);
+      const heartbeats = received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'));
+      expect(heartbeats).toHaveLength(1);
+      expect(heartbeats[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('1 路 Swarm worker') });
+      expect(heartbeats[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('auditor-helper') });
+    });
+
+    it('settles a late failed invoke without poisoning the next turn launch', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-late-invoke-failure';
+      const childCid = 'child-late-invoke-failure';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' }, launchRecord('role A'),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn B' }]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'late A permission denied' },
+        launchRecord('role B', 3), createdRecord(childCid, 'DONE', 4),
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('B progress', 5)]));
+      await vi.advanceTimersByTimeAsync(400);
+      const progress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('B progress')));
+      expect(progress?.turnInput?.text).toBe('turn B');
+      expect(progress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[role B]') });
+    });
+
+    it('settles an ordinary failed Swarm add before a later successful turn', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-failed-swarm-add';
+      const childCid = 'child-failed-swarm-add';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+      const add = (name: string, step: number, model: string) => ({
+        step_index: step, source: 'MODEL', type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'swarm', args: { action: 'add', name, model } }],
+      });
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'swarm A' },
+        add('failed-a', 1, 'model-a'),
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'ordinary add failure' },
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'swarm B' },
+        add('worker-b', 3, 'model-b'),
+        { step_index: 4, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name: 'worker-b', conversation_id: childCid }) },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('swarm B progress', 5)]));
+      await vi.advanceTimersByTimeAsync(400);
+      const progress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('swarm B progress')));
+      expect(progress?.turnInput?.text).toBe('swarm B');
+    });
+
+    it('keeps a surviving child visible when a late kill failure crosses a user turn', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-late-kill-failure';
+      const childCid = 'child-late-kill-failure';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' },
+        launchRecord('survivor'), createdRecord(childCid),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+        ] },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn B' },
+        { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'FAILED', content: 'late kill failed' },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('survived late kill', 6)]));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('survived late kill'))).toBe(true);
+    });
+
+    it('lets real child activity reconcile a missing kill receipt', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-missing-kill-receipt';
+      const childCid = 'child-missing-kill-receipt';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' },
+        launchRecord('survivor'), createdRecord(childCid),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+        ] },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      received.length = 0;
+      appendFileSync(childLog, jsonl([childToolStep('missing kill activity', 4)]));
+      await vi.advanceTimersByTimeAsync(600);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('missing kill activity'))).toBe(true);
+    });
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'does not create a phantom running child after failed send_message (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-failed-send-${mode}`;
+        const childCid = `child-failed-send-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        createConvLog(tmpDir, childCid);
+        const received: AntigravityCotEntry[] = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' },
+          launchRecord('reported child'), createdRecord(childCid),
+          { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+            `<SYSTEM_MESSAGE>\n[Message] sender=${childCid} content=done\n</SYSTEM_MESSAGE>` },
+          { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+            { name: 'send_message', args: { Recipient: childCid, Message: 'retry' } },
+          ] },
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn B' },
+          { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'FAILED', content: 'late send failed' },
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, entries => received.push(...entries), mode, 500);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'))).toEqual([]);
+      },
+    );
+
+    it('keeps an expired launch tombstone instead of adopting the current turn', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-expired-pending';
+      const childCid = 'child-expired-pending';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'expired turn A' }, launchRecord('expired role A'),
+      ]));
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'current turn B' }, createdRecord(childCid),
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('late expired progress', 3)]));
+      await vi.advanceTimersByTimeAsync(400);
+      const progress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('late expired progress')));
+      expect(progress?.turnInput?.text).toBe('expired turn A');
+      expect(progress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[expired role A]') });
+    });
+
+    it('does not let an exhausted old-turn due update starve a new turn heartbeat', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-heartbeat-starvation';
+      const oldChildCid = 'child-old-heartbeat';
+      const newChildCid = 'child-new-heartbeat';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const oldChildLog = createConvLog(tmpDir, oldChildCid);
+      createConvLog(tmpDir, newChildCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }), 'fresh', 400);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'old turn' },
+        launchRecord('old child'), createdRecord(oldChildCid),
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      let previousOldCount = -1;
+      let stagnantPolls = 0;
+      for (let i = 0; i < 300 && stagnantPolls < 3; i += 1) {
+        appendFileSync(oldChildLog, jsonl([childToolStep(`old-heartbeat-step-${i}-${'x'.repeat(30)}`, 10 + i)]));
+        await vi.advanceTimersByTimeAsync(250);
+        const oldCount = calls.filter(call => call.entries.some(
+          e => e.kind === 'text' && e.text.includes('old-heartbeat-step-'),
+        )).length;
+        stagnantPolls = oldCount === previousOldCount ? stagnantPolls + 1 : 0;
+        previousOldCount = oldCount;
+      }
+      expect(stagnantPolls).toBeGreaterThanOrEqual(3);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new heartbeat turn' },
+        launchRecord('new heartbeat child', 400), createdRecord(newChildCid, 'DONE', 401),
+      ]));
+      appendFileSync(oldChildLog, jsonl([childToolStep('old still due', 402)]));
+      await vi.advanceTimersByTimeAsync(1_000);
+      const newHeartbeats = calls.filter(call => call.turnInput?.text === 'new heartbeat turn'
+        && call.entries.some(e => e.kind === 'text' && e.text.startsWith('⏳')));
+      expect(newHeartbeats.length).toBeGreaterThan(0);
+    });
+
+    it('baselines a greater-than-64KiB first partial child record', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-long-first-eof';
+      const childCid = 'child-long-first-eof';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' }, createdRecord(childCid, 'DONE', 1),
+      ]));
+      const pendingRecord = JSON.stringify({
+        ...childToolStep('long first EOF completed', 2),
+        thinking: 'x'.repeat(70 * 1024),
+      });
+      const cut = Math.floor(pendingRecord.length / 2);
+      writeFileSync(childLog, pendingRecord.slice(0, cut));
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'baseline-existing');
+      await vi.advanceTimersByTimeAsync(300);
+      expect(received.filter(e => e.kind === 'text')).toEqual([]);
+      appendFileSync(childLog, `${pendingRecord.slice(cut)}\n`);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.filter(e => e.kind === 'text' && e.text.includes('long first EOF completed'))).toHaveLength(1);
+    });
+
+    it('keeps status.members matching exact for prefixed Swarm worker names', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-prefix-swarm-status';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, 'worker-status-auditor');
+      createConvLog(tmpDir, 'worker-status-auditor-helper');
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'swarm', args: { action: 'add', name: 'auditor' } },
+          { name: 'swarm', args: { action: 'add', name: 'auditor-helper' } },
+        ] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name: 'auditor', conversation_id: 'worker-status-auditor' }) },
+        { step_index: 3, source: 'MODEL', type: 'GENERIC',
+          content: JSON.stringify({ status: 'added', name: 'auditor-helper', conversation_id: 'worker-status-auditor-helper' }) },
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', content: JSON.stringify({ members: [
+          { name: 'auditor', state: 'killed' },
+        ] }) },
+      ]));
+      await vi.advanceTimersByTimeAsync(800);
+      const heartbeats = received.filter(e => e.kind === 'text' && e.text.startsWith('⏳'));
+      expect(heartbeats).toHaveLength(1);
+      expect(heartbeats[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('auditor-helper') });
+    });
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'does not queue an unexecuted FAILED planner ahead of a real Created (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-failed-planner-no-result-${mode}`;
+        const childCid = `child-failed-planner-no-result-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        const childLog = createConvLog(tmpDir, childCid);
+        const received: AntigravityCotEntry[] = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+          { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'FAILED', tool_calls: [
+            { name: 'invoke_subagent', args: { Role: 'not executed' } },
+          ] },
+          launchRecord('successful after failed planner', 2), createdRecord(childCid, 'DONE', 3),
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, entries => received.push(...entries), mode);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        appendFileSync(childLog, jsonl([childToolStep('success after failed planner', 4)]));
+        await vi.advanceTimersByTimeAsync(400);
+        expect(received.some(e => e.kind === 'text' && e.text.includes('success after failed planner'))).toBe(true);
+      },
+    );
+
+    it('matches Created to its launch across an unrelated pending tool result', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-out-of-order-mixed';
+      const childCid = 'child-out-of-order-mixed';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { id: 'slow-command', name: 'run_command', args: { CommandLine: 'sleep 10' } },
+          { id: 'fast-launch', name: 'invoke_subagent', args: { Role: 'fast launch role' } },
+        ] },
+        createdRecord(childCid, 'DONE', 2),
+        { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'slow command done' },
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('out of order launch progress', 4)]));
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('[fast launch role]')
+        && e.text.includes('out of order launch progress'))).toBe(true);
+    });
+
+    it.each(['fresh', 'baseline-existing'] as const)(
+      'keeps the second send activation when the first send fails (%s)',
+      async mode => {
+        vi.useFakeTimers();
+        const mainCid = `main-double-send-${mode}`;
+        const childCid = `child-double-send-${mode}`;
+        const mainLog = createConvLog(tmpDir, mainCid);
+        const childLog = createConvLog(tmpDir, childCid);
+        const received: AntigravityCotEntry[] = [];
+        const records = [
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn A' },
+          launchRecord('double send child'), createdRecord(childCid),
+          { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content:
+            `<SYSTEM_MESSAGE>\n[Message] sender=${childCid} content=done\n</SYSTEM_MESSAGE>` },
+          { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+            { id: 'send-1', name: 'send_message', args: { Recipient: childCid, Message: 'first' } },
+            { id: 'send-2', name: 'send_message', args: { Recipient: childCid, Message: 'second' } },
+          ] },
+          { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'FAILED', content: 'first send failed' },
+          { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn B' },
+          { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'second send accepted' },
+        ];
+        if (mode === 'baseline-existing') writeFileSync(mainLog, jsonl(records));
+        startChildReader(mainCid, entries => received.push(...entries), mode);
+        if (mode === 'fresh') appendFileSync(mainLog, jsonl(records));
+        appendFileSync(childLog, jsonl([childToolStep('second send progress', 7)]));
+        await vi.advanceTimersByTimeAsync(400);
+        expect(received.some(e => e.kind === 'text' && e.text.includes('second send progress'))).toBe(true);
+      },
+    );
+
+    it('fails closed when expired and active launches are ambiguous', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-expired-then-new-launch';
+      const childCid = 'child-expired-then-new-launch';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'old turn A' }, launchRecord('old expired role A'),
+      ]));
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new turn B' },
+        launchRecord('new successful role B', 2), createdRecord(childCid, 'DONE', 3),
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('new launch after old expiry', 4)]));
+      await vi.advanceTimersByTimeAsync(400);
+      const progress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('new launch after old expiry')));
+      expect(progress?.turnInput).toBeUndefined();
+      expect(progress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[子代理]') });
+    });
+
+    it('does not assign an old late Created to a newer pending launch', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-expired-late-before-new-result';
+      const childCid = 'child-expired-late-before-new-result';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const calls: Array<{ entries: readonly AntigravityCotEntry[]; turnInput?: AntigravityCotTurnInput }> = [];
+      startChildReader(mainCid, (entries, turnInput) => calls.push({ entries, turnInput }));
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'expired original A' }, launchRecord('original expired role A'),
+      ]));
+      await vi.advanceTimersByTimeAsync(31 * 60_000);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'new still pending B' },
+        launchRecord('new pending role B', 2), createdRecord(childCid, 'DONE', 3),
+      ]));
+      appendFileSync(childLog, jsonl([childToolStep('late original A progress', 4)]));
+      await vi.advanceTimersByTimeAsync(400);
+      const progress = calls.find(call => call.entries.some(e => e.kind === 'text' && e.text.includes('late original A progress')));
+      expect(progress?.turnInput).toBeUndefined();
+      expect(progress?.entries[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('[子代理]') });
+    });
+
+    it('lets non-tool child output reconcile a missing kill receipt', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-missing-kill-non-tool';
+      const childCid = 'child-missing-kill-non-tool';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+      const received: AntigravityCotEntry[] = [];
+      startChildReader(mainCid, entries => received.push(...entries), 'fresh', 500);
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run' },
+        launchRecord('non-tool survivor'), createdRecord(childCid),
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [
+          { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childCid] } },
+        ] },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      received.length = 0;
+      appendFileSync(childLog, jsonl([
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', content: 'real non-tool output' },
+      ]));
+      await vi.advanceTimersByTimeAsync(800);
+      expect(received.some(e => e.kind === 'text' && e.text.startsWith('⏳'))).toBe(true);
     });
   });
 });

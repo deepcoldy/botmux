@@ -28,7 +28,6 @@ import { closeSync, constants, existsSync, fstatSync, openSync, statSync, watch,
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
-  baselineJsonlCursor,
   scanJsonlBackwardFd,
   scanJsonlFromFd,
   scanJsonlFromOffset,
@@ -101,6 +100,23 @@ interface PendingChildLaunch {
   kind: 'subagent' | 'swarm';
   label: string;
   typeName?: string;
+  turnInput?: AntigravityCotTurnInput;
+}
+
+/** Independent lifecycle ledger. Unlike the display-layer pendingTools queue,
+ * these entries survive USER_INPUT until their matching result arrives. An
+ * expired entry remains as a bounded tombstone so a late Created cannot be
+ * adopted by the current turn with a fabricated attribution. */
+interface PendingLifecycleCall {
+  callId: string;
+  name: string;
+  action?: string;
+  turnInput?: AntigravityCotTurnInput;
+  createdAtMs: number;
+  expired?: boolean;
+  launch?: PendingChildLaunch;
+  affectedChildIds?: string[];
+  activationChildId?: string;
 }
 
 type TrackedChildStatus = 'running' | 'waiting' | 'reported' | 'stopped';
@@ -109,7 +125,7 @@ interface TrackedChildSession {
   conversationId: string;
   kind: 'subagent' | 'swarm';
   label: string;
-  /** Un truncated protocol name for Swarm kill/status matching. */
+  /** Untruncated protocol name for Swarm kill/status matching. */
   canonicalName?: string;
   /** Lark turn that launched this child; used when a later turn starts while
    *  the child is still running. */
@@ -121,27 +137,32 @@ interface TrackedChildSession {
   lastAction?: string;
   lastReportedStep: number;
   status: TrackedChildStatus;
+  /** Pending follow-up call ids. A failure removes only its own activation;
+   * real activity or any success activates the child independently. */
+  activationCallIds?: Set<string>;
+  /** Kill is pending confirmation: suppress output but keep scanning activity. */
+  stopRequested?: boolean;
   addedAtMs: number;
   lastActivityMs: number;
   nextEmitAtMs: number;
 }
 
 interface ChildTrackingState {
-  pendingLaunches: PendingChildLaunch[];
+  lifecycleCalls: PendingLifecycleCall[];
   children: Map<string, TrackedChildSession>;
-  emittedChars: number;
+  emittedCharsByTurn: Map<string, number>;
   lastBoardSeq?: number;
-  lastBoardNotifyMs: number;
-  lastSummaryOrHeartbeatMs: number;
+  lastBoardNotifyMsByTurn: Map<string, number>;
+  lastSummaryOrHeartbeatMsByTurn: Map<string, number>;
 }
 
 function createChildTrackingState(): ChildTrackingState {
   return {
-    pendingLaunches: [],
+    lifecycleCalls: [],
     children: new Map(),
-    emittedChars: 0,
-    lastBoardNotifyMs: 0,
-    lastSummaryOrHeartbeatMs: 0,
+    emittedCharsByTurn: new Map(),
+    lastBoardNotifyMsByTurn: new Map(),
+    lastSummaryOrHeartbeatMsByTurn: new Map(),
   };
 }
 
@@ -236,6 +257,140 @@ function groupChildrenByTurn(children: readonly TrackedChildSession[]): Map<
     group.children.push(child);
   }
   return groups;
+}
+
+function setLifecycleStopRequested(
+  tracking: ChildTrackingState,
+  call: PendingLifecycleCall,
+  requested: boolean,
+): void {
+  for (const cid of call.affectedChildIds ?? []) {
+    const child = tracking.children.get(cid);
+    if (child) child.stopRequested = requested;
+  }
+}
+
+function hasPendingActivation(child: TrackedChildSession): boolean {
+  return (child.activationCallIds?.size ?? 0) > 0;
+}
+
+function clearLifecycleActivation(tracking: ChildTrackingState, call: PendingLifecycleCall): void {
+  if (!call.activationChildId) return;
+  const child = tracking.children.get(call.activationChildId);
+  if (!child?.activationCallIds) return;
+  child.activationCallIds.delete(call.callId);
+  if (child.activationCallIds.size === 0) delete child.activationCallIds;
+}
+
+function pruneLifecycleCalls(tracking: ChildTrackingState, now: number): void {
+  for (const call of tracking.lifecycleCalls) {
+    if (call.expired || now - call.createdAtMs <= CHILD_IDLE_EXPIRE_MS) continue;
+    call.expired = true;
+    clearLifecycleActivation(tracking, call);
+  }
+}
+
+function queueLifecycleCall(tracking: ChildTrackingState, call: PendingLifecycleCall): void {
+  tracking.lifecycleCalls.push(call);
+  if (tracking.lifecycleCalls.length > 64) {
+    const dropped = tracking.lifecycleCalls.shift();
+    if (dropped) clearLifecycleActivation(tracking, dropped);
+  }
+}
+
+function resultCallId(record: any): string | undefined {
+  for (const key of ['tool_call_id', 'toolCallId', 'call_id'] as const) {
+    const value = record?.[key];
+    if ((typeof value === 'string' || typeof value === 'number') && value !== '') return String(value);
+  }
+  return undefined;
+}
+
+function takeLaunchCall(
+  tracking: ChildTrackingState,
+  kind: PendingChildLaunch['kind'],
+  record: any,
+): PendingLifecycleCall | undefined {
+  const id = resultCallId(record);
+  const candidates = tracking.lifecycleCalls
+    .map((call, index) => ({ call, index }))
+    .filter(({ call }) => call.launch?.kind === kind);
+  const exact = id ? candidates.find(({ call }) => call.callId === id) : undefined;
+  if (!exact && candidates.some(({ call }) => call.expired) && candidates.some(({ call }) => !call.expired)) {
+    // An old late receipt and a new successful receipt are indistinguishable
+    // without a call id. Do not guess either turn or consume either launch.
+    return undefined;
+  }
+  const active = candidates.find(({ call }) => !call.expired);
+  const selected = exact ?? active ?? candidates[0];
+  if (!selected) return undefined;
+  return tracking.lifecycleCalls.splice(selected.index, 1)[0];
+}
+
+function takeResultCall(tracking: ChildTrackingState, record: any): PendingLifecycleCall | undefined {
+  const id = resultCallId(record);
+  if (id) {
+    const index = tracking.lifecycleCalls.findIndex(call => call.callId === id);
+    if (index >= 0) return tracking.lifecycleCalls.splice(index, 1)[0];
+  }
+  const toolName = typeof record?.tool_name === 'string'
+    ? record.tool_name
+    : typeof record?.toolName === 'string' ? record.toolName : undefined;
+  if (toolName) {
+    const action = typeof record?.action === 'string' ? record.action : undefined;
+    const index = tracking.lifecycleCalls.findIndex(call => call.name === toolName
+      && (!action || call.action === action));
+    if (index >= 0) return tracking.lifecycleCalls.splice(index, 1)[0];
+  }
+  return tracking.lifecycleCalls.shift();
+}
+
+/** Drop accounting for turns that no longer have any active child or pending
+ * launch. Active old turns keep independent budgets across later USER_INPUTs. */
+function pruneInactiveTurnState(tracking: ChildTrackingState): void {
+  const activeKeys = new Set<string>();
+  for (const call of tracking.lifecycleCalls) {
+    if (call.launch && !call.expired) activeKeys.add(childTurnKey(call.launch.turnInput));
+  }
+  for (const child of tracking.children.values()) {
+    if (child.status === 'running' || child.status === 'waiting' || hasPendingActivation(child)) {
+      activeKeys.add(childTurnKey(child.turnInput));
+    }
+  }
+  for (const map of [
+    tracking.emittedCharsByTurn,
+    tracking.lastBoardNotifyMsByTurn,
+    tracking.lastSummaryOrHeartbeatMsByTurn,
+  ]) {
+    for (const key of map.keys()) {
+      if (!activeKeys.has(key)) map.delete(key);
+    }
+  }
+}
+
+function recordChildBudget(
+  tracking: ChildTrackingState,
+  text: string,
+  cap: number,
+  turnInput?: AntigravityCotTurnInput,
+): boolean {
+  const key = childTurnKey(turnInput);
+  const emitted = tracking.emittedCharsByTurn.get(key) ?? 0;
+  if (emitted + text.length > cap) return false;
+  tracking.emittedCharsByTurn.set(key, emitted + text.length);
+  return true;
+}
+
+function lastSummaryOrHeartbeatMs(tracking: ChildTrackingState, turnInput?: AntigravityCotTurnInput): number {
+  return tracking.lastSummaryOrHeartbeatMsByTurn.get(childTurnKey(turnInput)) ?? 0;
+}
+
+function markSummaryOrHeartbeat(
+  tracking: ChildTrackingState,
+  turnInput: AntigravityCotTurnInput | undefined,
+  now: number,
+): void {
+  tracking.lastSummaryOrHeartbeatMsByTurn.set(childTurnKey(turnInput), now);
 }
 
 /** Compact transcripts JSON-encode individual argument fields; full logs and
@@ -492,6 +647,7 @@ function registerTrackedChild(
     kind: 'subagent' | 'swarm';
     label: string;
     typeName?: string;
+    turnInput?: AntigravityCotTurnInput | null;
   },
   opts: { baselineToEof?: boolean } = {},
 ): void {
@@ -504,9 +660,14 @@ function registerTrackedChild(
     existing.label = child.label ? truncateForCot(collapseSubject(child.label), 36) : existing.label;
     if (child.kind === 'swarm' && child.label) existing.canonicalName = collapseSubject(child.label);
     if (child.typeName) existing.typeName = child.typeName;
+    if (child.turnInput) existing.turnInput = { ...child.turnInput };
+    else if (child.turnInput === undefined && !existing.turnInput && state.turnInput) existing.turnInput = { ...state.turnInput };
     existing.status = 'running';
     existing.lastActivityMs = now;
     existing.nextEmitAtMs = now + state.childInitialDelayMs;
+    if (!tracking.lastSummaryOrHeartbeatMsByTurn.has(childTurnKey(existing.turnInput))) {
+      markSummaryOrHeartbeat(tracking, existing.turnInput, now);
+    }
     return;
   }
   // Evict oldest inactive child first if at cap, otherwise ignore overflow.
@@ -521,9 +682,11 @@ function registerTrackedChild(
   let offset = 0;
   if (opts.baselineToEof && transcriptPath && existsSync(transcriptPath)) {
     try {
-      // Land after the last complete line. stat().size can include a half-written
-      // final JSONL record, whose suffix would otherwise be parsed and skipped.
-      offset = baselineJsonlCursor(transcriptPath).newOffset;
+      // Scan without parsing records: the cursor remains at the last complete
+      // newline even when the file contains only a partial first record or the
+      // pending record exceeds the bounded tail-probe window.
+      const baseline = scanJsonlFromOffset(transcriptPath, 0);
+      if (baseline) offset = baseline.newOffset;
     } catch { offset = 0; }
   }
   const displayLabel = truncateForCot(
@@ -533,12 +696,15 @@ function registerTrackedChild(
   const canonicalName = child.kind === 'swarm' && child.label
     ? collapseSubject(child.label)
     : undefined;
+  const childTurnInput = child.turnInput === null
+    ? undefined
+    : child.turnInput ?? state.turnInput;
   tracking.children.set(cid, {
     conversationId: cid,
     kind: child.kind,
     label: displayLabel,
     ...(canonicalName ? { canonicalName } : {}),
-    ...(state.turnInput ? { turnInput: { ...state.turnInput } } : {}),
+    ...(childTurnInput ? { turnInput: { ...childTurnInput } } : {}),
     ...(child.typeName ? { typeName: child.typeName } : {}),
     ...(transcriptPath ? { transcriptPath } : {}),
     offset,
@@ -549,20 +715,14 @@ function registerTrackedChild(
     lastActivityMs: now,
     nextEmitAtMs: now + state.childInitialDelayMs,
   });
-  if (tracking.lastSummaryOrHeartbeatMs === 0) {
-    tracking.lastSummaryOrHeartbeatMs = now;
+  if (!tracking.lastSummaryOrHeartbeatMsByTurn.has(childTurnKey(childTurnInput))) {
+    markSummaryOrHeartbeat(tracking, childTurnInput, now);
   }
 }
 
-function childMatchesSwarmName(child: TrackedChildSession, name: string): boolean {
+function childMatchesSwarmName(child: TrackedChildSession, name: string, allowDescendants = false): boolean {
   const canonicalName = child.canonicalName ?? child.label;
-  return canonicalName === name || canonicalName.startsWith(`${name}-`);
-}
-
-function recordChildBudget(tracking: ChildTrackingState, text: string, cap: number): boolean {
-  if (tracking.emittedChars + text.length > cap) return false;
-  tracking.emittedChars += text.length;
-  return true;
+  return canonicalName === name || (allowDescendants && canonicalName.startsWith(`${name}-`));
 }
 
 /** Observe a main-transcript record to keep child tracking in sync and emit
@@ -578,8 +738,8 @@ function observeMainRecordForChildren(
   state: ReaderState,
   d: any,
   emitMilestones: boolean,
-): ChildMilestoneObservation {
-  if (!d || typeof d !== 'object') return { entries: [] };
+): ChildMilestoneObservation[] {
+  if (!d || typeof d !== 'object') return [];
   const tracking = state.childTracking;
   const milestoneEntries: AntigravityCotEntry[] = [];
   let milestoneTurnInput = state.turnInput ? { ...state.turnInput } : undefined;
@@ -593,116 +753,165 @@ function observeMainRecordForChildren(
       text: unwrapAntigravityUserInput(typeof d.content === 'string' ? d.content : ''),
       timestampMs: recordTimestampMs(d),
     };
-    // New explicit user turn: drop settled children from prior turns and reset
-    // per-turn summary budget while preserving still-running background children.
-    tracking.pendingLaunches.length = 0;
-    tracking.emittedChars = 0;
-    tracking.lastBoardSeq = undefined;
-    tracking.lastBoardNotifyMs = 0;
-    tracking.lastSummaryOrHeartbeatMs = now;
+    // Creation receipts and waiting workers can outlive the turn that launched
+    // them. Preserve both, while dropping only settled child sessions.
+    pruneLifecycleCalls(tracking, now);
     for (const [cid, child] of tracking.children) {
-      if (child.status !== 'running') tracking.children.delete(cid);
+      if (child.status !== 'running' && child.status !== 'waiting' && !hasPendingActivation(child)) tracking.children.delete(cid);
       else child.nextEmitAtMs = now + state.childInitialDelayMs;
     }
-    return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+    pruneInactiveTurnState(tracking);
+    tracking.emittedCharsByTurn.set(childTurnKey(state.turnInput), 0);
+    tracking.lastBoardSeq = undefined;
+    tracking.lastBoardNotifyMsByTurn.set(childTurnKey(state.turnInput), 0);
+    markSummaryOrHeartbeat(tracking, state.turnInput, now);
+    return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
   }
 
   if (d.type === 'PLANNER_RESPONSE' && Array.isArray(d.tool_calls)) {
-    for (const tc of d.tool_calls) {
+    pruneLifecycleCalls(tracking, now);
+    const plannerFailed = isFailureStatus(d.status);
+    for (const [callIndex, tc] of d.tool_calls.entries()) {
       if (!tc || typeof tc !== 'object') continue;
       const name = toolCallName(tc);
       const args = parseToolArgsObject(toolCallArgs(tc));
-      if (name === 'invoke_subagent') {
-        const label = nonEmptyString(args?.Role) || nonEmptyString(args?.Prompt) || '子代理';
-        const typeName = nonEmptyString(args?.TypeName) || undefined;
-        tracking.pendingLaunches.push({ kind: 'subagent', label, ...(typeName ? { typeName } : {}) });
-      } else if (name === 'manage_subagents') {
-        const action = nonEmptyString(args?.Action);
-        if (action === 'kill_all') {
-          for (const child of tracking.children.values()) {
-            if (child.kind === 'subagent') child.status = 'stopped';
+      const action = name === 'manage_subagents'
+        ? nonEmptyString(args?.Action)
+        : name === 'swarm' ? nonEmptyString(args?.action) : undefined;
+      const rawCallId = (tc as { id?: unknown }).id;
+      const callId = (typeof rawCallId === 'string' || typeof rawCallId === 'number') && rawCallId !== ''
+        ? String(rawCallId)
+        : `call_${d.step_index ?? 'step'}_${callIndex}_${state.turnInput?.timestampMs ?? now}`;
+      const call: PendingLifecycleCall = {
+        callId,
+        name,
+        ...(action ? { action } : {}),
+        ...(state.turnInput ? { turnInput: { ...state.turnInput } } : {}),
+        createdAtMs: now,
+      };
+      if (!plannerFailed) {
+        if (name === 'invoke_subagent') {
+          const label = nonEmptyString(args?.Role) || nonEmptyString(args?.Prompt) || '子代理';
+          const typeName = nonEmptyString(args?.TypeName) || undefined;
+          call.launch = {
+            kind: 'subagent',
+            label,
+            ...(typeName ? { typeName } : {}),
+            ...(state.turnInput ? { turnInput: { ...state.turnInput } } : {}),
+          };
+        } else if (name === 'manage_subagents' && (action === 'kill' || action === 'kill_all')) {
+          const affected = action === 'kill_all'
+            ? Array.from(tracking.children.values()).filter(child => child.kind === 'subagent')
+            : stringList(args?.ConversationIds).map(rawId => tracking.children.get(rawId.toLowerCase()))
+              .filter((child): child is TrackedChildSession => child !== undefined);
+          call.affectedChildIds = affected.map(child => child.conversationId);
+          setLifecycleStopRequested(tracking, call, true);
+        } else if (name === 'send_message') {
+          const recipient = nonEmptyString(args?.Recipient).toLowerCase();
+          const child = recipient ? tracking.children.get(recipient) : undefined;
+          if (child && child.status !== 'stopped') {
+            call.activationChildId = child.conversationId;
+            child.activationCallIds ??= new Set();
+            child.activationCallIds.add(call.callId);
           }
-        } else if (action === 'kill') {
-          for (const rawId of stringList(args?.ConversationIds)) {
-            const child = tracking.children.get(rawId.toLowerCase());
-            if (child) child.status = 'stopped';
-          }
-        }
-      } else if (name === 'send_message') {
-        const recipient = nonEmptyString(args?.Recipient).toLowerCase();
-        const child = recipient ? tracking.children.get(recipient) : undefined;
-        if (child && child.status !== 'stopped') {
-          child.status = 'running';
-          child.lastActivityMs = now;
-          child.nextEmitAtMs = now + state.childInitialDelayMs;
-        }
-      } else if (name === 'swarm') {
-        const action = nonEmptyString(args?.action);
-        if (action === 'add') {
+        } else if (name === 'swarm' && action === 'add') {
           const label = nonEmptyString(args?.name) || 'swarm-worker';
           const model = nonEmptyString(args?.model) || undefined;
-          tracking.pendingLaunches.push({ kind: 'swarm', label, ...(model ? { typeName: model } : {}) });
-        } else if (action === 'kill') {
+          call.launch = {
+            kind: 'swarm',
+            label,
+            ...(model ? { typeName: model } : {}),
+            ...(state.turnInput ? { turnInput: { ...state.turnInput } } : {}),
+          };
+        } else if (name === 'swarm' && action === 'kill') {
           const targetName = nonEmptyString(args?.name);
           if (targetName) {
-            for (const child of tracking.children.values()) {
-              if (child.kind === 'swarm' && childMatchesSwarmName(child, targetName)) {
-                child.status = 'stopped';
-              }
-            }
+            call.affectedChildIds = Array.from(tracking.children.values())
+              .filter(child => child.kind === 'swarm' && childMatchesSwarmName(child, targetName, true))
+              .map(child => child.conversationId);
+            setLifecycleStopRequested(tracking, call, true);
           }
         }
       }
+      // A FAILED planner was never dispatched and has no result to consume.
+      // Queue only real calls, including unrelated tools, in both live and
+      // baseline replay so result ordering stays on this independent ledger.
+      if (!plannerFailed) queueLifecycleCall(tracking, call);
     }
-    return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+    return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
   }
 
   if ((d.source === 'MODEL' || !d.source) && d.type === 'GENERIC' && typeof d.content === 'string' && d.content.length > 0) {
+    pruneLifecycleCalls(tracking, now);
     const jsonBody = tryParseJsonBody(d.content);
     const failedReceipt = isFailureStatus(d.status) || isFailureStatus(jsonBody?.status);
-
-    // 1. invoke_subagent result
     const subMatch = CREATED_SUBAGENT_RE.exec(d.content);
-    if (subMatch) {
-      const idx = tracking.pendingLaunches.findIndex(p => p.kind === 'subagent');
-      if (failedReceipt) {
-        if (idx >= 0) tracking.pendingLaunches.splice(idx, 1);
-        return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+    const addedWorkers = extractSwarmAddedWorkers(d.content);
+
+    if (subMatch || addedWorkers.length > 0) {
+      const kind = subMatch ? 'subagent' : 'swarm';
+      const launchCall = takeLaunchCall(tracking, kind, d);
+      if (failedReceipt) return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
+      const launch = launchCall?.launch;
+      if (subMatch) {
+        registerTrackedChild(state, {
+          conversationId: subMatch[1],
+          kind: 'subagent',
+          label: launch?.label ?? '子代理',
+          typeName: launch?.typeName,
+          turnInput: launch?.turnInput ?? null,
+        }, { baselineToEof: !emitMilestones });
+      } else {
+        for (const worker of addedWorkers) {
+          registerTrackedChild(state, {
+            conversationId: worker.conversationId,
+            kind: 'swarm',
+            label: worker.name,
+            typeName: worker.model,
+            turnInput: launch?.turnInput ?? null,
+          }, { baselineToEof: !emitMilestones });
+        }
       }
-      const launch = idx >= 0 ? tracking.pendingLaunches.splice(idx, 1)[0] : undefined;
-      registerTrackedChild(state, {
-        conversationId: subMatch[1],
-        kind: 'subagent',
-        label: launch?.label ?? '子代理',
-        typeName: launch?.typeName,
-      }, { baselineToEof: !emitMilestones });
-      return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+      return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
     }
 
-    // 2. swarm result (add / kill / status)
-    const addedWorkers = extractSwarmAddedWorkers(d.content);
-    if (addedWorkers.length > 0) {
-      const idx = tracking.pendingLaunches.findIndex(p => p.kind === 'swarm');
-      if (failedReceipt) {
-        if (idx >= 0) tracking.pendingLaunches.splice(idx, 1);
-        return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+    const call = takeResultCall(tracking, d);
+    if (failedReceipt) {
+      // Launch calls are simply discarded; kill never changed status, and a
+      // follow-up activation removes only this call's pending id.
+      if (call) {
+        clearLifecycleActivation(tracking, call);
+        setLifecycleStopRequested(tracking, call, false);
       }
-      if (idx >= 0) tracking.pendingLaunches.splice(idx, 1);
-      for (const worker of addedWorkers) {
-        registerTrackedChild(state, {
-          conversationId: worker.conversationId,
-          kind: 'swarm',
-          label: worker.name,
-          typeName: worker.model,
-        }, { baselineToEof: !emitMilestones });
+      return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
+    }
+
+    if (call?.activationChildId) {
+      const child = tracking.children.get(call.activationChildId);
+      clearLifecycleActivation(tracking, call);
+      if (child) {
+        child.status = 'running';
+        child.lastActivityMs = now;
+        child.nextEmitAtMs = now + state.childInitialDelayMs;
       }
-      return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+    }
+
+    if (call && (call.action === 'kill' || call.action === 'kill_all')) {
+      for (const cid of call.affectedChildIds ?? []) {
+        const child = tracking.children.get(cid);
+        if (!child) continue;
+        delete child.activationCallIds;
+        child.stopRequested = false;
+        child.status = 'stopped';
+      }
     }
 
     if (jsonBody) {
       if (jsonBody.status === 'killed' && typeof jsonBody.name === 'string') {
         const killedName = nonEmptyString(jsonBody.name);
         for (const child of tracking.children.values()) {
+          // A result names exactly one worker. Prefix/descendant matching is
+          // limited to an explicit planner kill request, never this receipt.
           if (child.kind === 'swarm' && childMatchesSwarmName(child, killedName)) child.status = 'stopped';
         }
       } else if (Array.isArray(jsonBody.members)) {
@@ -725,7 +934,7 @@ function observeMainRecordForChildren(
         }
       }
     }
-    return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+    return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
   }
 
   // Whitelisted SYSTEM_MESSAGE milestones (never leak arbitrary system prompts)
@@ -735,17 +944,19 @@ function observeMainRecordForChildren(
     if (parsed.serverRestart) {
       const affectedChildren = Array.from(tracking.children.values())
         .filter(c => c.status === 'running' || c.status === 'waiting');
-      const hadRunning = affectedChildren.length > 0;
       for (const child of affectedChildren) child.status = 'stopped';
-      milestoneTurnInput = affectedChildren.find(c => c.turnInput)?.turnInput ?? milestoneTurnInput;
-      if (emitMilestones && hadRunning) {
-        const text = '⚠️ 后台子代理已因服务重启中止';
-        if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS)) {
-          milestoneEntries.push({ kind: 'text', text });
-          tracking.lastSummaryOrHeartbeatMs = now;
-        }
+      if (!emitMilestones) return [];
+      const observations: ChildMilestoneObservation[] = [];
+      const text = '⚠️ 后台子代理已因服务重启中止';
+      for (const group of groupChildrenByTurn(affectedChildren).values()) {
+        if (!recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS, group.turnInput)) continue;
+        markSummaryOrHeartbeat(tracking, group.turnInput, now);
+        observations.push({
+          entries: [{ kind: 'text', text }],
+          ...(group.turnInput ? { turnInput: { ...group.turnInput } } : {}),
+        });
       }
-      return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+      return observations;
     }
 
     if (parsed.sender) {
@@ -755,16 +966,19 @@ function observeMainRecordForChildren(
         child.status = 'reported';
         child.lastActivityMs = now;
         if (emitMilestones) {
-          const allSubagents = Array.from(tracking.children.values()).filter(c => c.kind === 'subagent' && c.status !== 'stopped');
+          const allSubagents = Array.from(tracking.children.values()).filter(
+            c => c.kind === 'subagent' && c.status !== 'stopped'
+              && childTurnKey(c.turnInput) === childTurnKey(milestoneTurnInput),
+          );
           const reportedCount = allSubagents.filter(c => c.status === 'reported').length;
           const progressTag = allSubagents.length > 1 ? `（${reportedCount}/${allSubagents.length}）` : '';
           const text = `✅ 子代理「${child.label}」已回报${progressTag}`;
-          if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS)) {
+          if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS, milestoneTurnInput)) {
             milestoneEntries.push({ kind: 'text', text });
-            tracking.lastSummaryOrHeartbeatMs = now;
+            markSummaryOrHeartbeat(tracking, milestoneTurnInput, now);
           }
         }
-        return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+        return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
       }
     }
 
@@ -773,27 +987,43 @@ function observeMainRecordForChildren(
       if (boardMatch) {
         const seq = Number(boardMatch[1]);
         const swarmWorkers = Array.from(tracking.children.values()).filter(c => c.kind === 'swarm' && c.status !== 'stopped');
-        milestoneTurnInput = swarmWorkers.find(c => c.turnInput)?.turnInput ?? milestoneTurnInput;
         if (Number.isSafeInteger(seq) && (tracking.lastBoardSeq === undefined || seq > tracking.lastBoardSeq)) {
           tracking.lastBoardSeq = seq;
-          if (emitMilestones && swarmWorkers.length > 0 && now - tracking.lastBoardNotifyMs >= state.boardNotifyIntervalMs) {
-            tracking.lastBoardNotifyMs = now;
-            const runningCount = swarmWorkers.filter(c => c.status === 'running').length;
+          if (!emitMilestones) return [];
+          const observations: ChildMilestoneObservation[] = [];
+          for (const group of groupChildrenByTurn(swarmWorkers).values()) {
+            const turnKey = childTurnKey(group.turnInput);
+            const lastNotify = tracking.lastBoardNotifyMsByTurn.get(turnKey) ?? 0;
+            if (now - lastNotify < state.boardNotifyIntervalMs) continue;
+            const runningCount = group.children.filter(c => c.status === 'running').length;
             const statusTag = runningCount > 0
-              ? `，活跃 ${runningCount}/${swarmWorkers.length}`
-              : `，共 ${swarmWorkers.length} 路协作`;
+              ? `，活跃 ${runningCount}/${group.children.length}`
+              : `，共 ${group.children.length} 路协作`;
             const text = `🐝 Swarm 公告板更新（#${seq}${statusTag}）`;
-            if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS)) {
-              milestoneEntries.push({ kind: 'text', text });
-              tracking.lastSummaryOrHeartbeatMs = now;
-            }
+            if (!recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS, group.turnInput)) continue;
+            tracking.lastBoardNotifyMsByTurn.set(turnKey, now);
+            markSummaryOrHeartbeat(tracking, group.turnInput, now);
+            observations.push({
+              entries: [{ kind: 'text', text }],
+              ...(group.turnInput ? { turnInput: { ...group.turnInput } } : {}),
+            });
           }
+          return observations;
         }
       }
     }
   }
 
-  return { entries: milestoneEntries, turnInput: milestoneTurnInput };
+  return [{ entries: milestoneEntries, turnInput: milestoneTurnInput }];
+}
+
+function isChildLifecycleActivity(record: any): boolean {
+  if (!record || typeof record !== 'object') return false;
+  if (record.type === 'PLANNER_RESPONSE') return true;
+  if (record.type === 'GENERIC' || record.type === 'SYSTEM_MESSAGE' || record.type === 'USER_INPUT') {
+    return typeof record.content === 'string' && record.content.trim().length > 0;
+  }
+  return false;
 }
 
 function scanChildTranscript(state: ReaderState, child: TrackedChildSession, now: number): boolean {
@@ -828,6 +1058,7 @@ function scanChildTranscript(state: ReaderState, child: TrackedChildSession, now
       try {
         const record = JSON.parse(trimmed);
         if (!record || typeof record !== 'object') return;
+        if (isChildLifecycleActivity(record)) sawNewActivity = true;
         if (record.type === 'PLANNER_RESPONSE') {
           const toolCalls = Array.isArray(record.tool_calls)
             ? record.tool_calls.filter((tc: unknown) => tc && typeof tc === 'object')
@@ -865,20 +1096,33 @@ function scanChildTranscript(state: ReaderState, child: TrackedChildSession, now
 
 function pollTrackedChildren(state: ReaderState): void {
   const tracking = state.childTracking;
+  const now = Date.now();
+  pruneLifecycleCalls(tracking, now);
   if (tracking.children.size === 0) return;
 
-  const now = Date.now();
   const dueUpdates: TrackedChildSession[] = [];
   const runningChildren: TrackedChildSession[] = [];
 
   for (const child of tracking.children.values()) {
-    if (child.status === 'stopped' || child.status === 'reported') continue;
+    if (child.status === 'stopped') continue;
+    if (child.status === 'reported' && !hasPendingActivation(child)) continue;
     // Expire long-idle children so stale subagents cannot poll forever.
     if (now - child.lastActivityMs > CHILD_IDLE_EXPIRE_MS) {
       child.status = 'stopped';
       continue;
     }
-    scanChildTranscript(state, child, now);
+    const sawActivity = scanChildTranscript(state, child, now);
+    if (sawActivity && child.stopRequested) {
+      // Real post-request activity disproves a provisional stop even when the
+      // tool result was lost. The child becomes visible again immediately.
+      child.stopRequested = false;
+    }
+    if (sawActivity && hasPendingActivation(child)) {
+      delete child.activationCallIds;
+      child.status = 'running';
+      child.nextEmitAtMs = now;
+    }
+    if (child.stopRequested) continue;
     if (child.status !== 'running') continue;
     runningChildren.push(child);
 
@@ -903,28 +1147,28 @@ function pollTrackedChildren(state: ReaderState): void {
         const lines = group.children.map(c => `· [${c.label}] ${c.lastAction}（第 ${c.toolSteps} 步）`);
         text = `${header}\n${lines.join('\n')}`;
       }
-      for (const c of group.children) {
-        c.lastReportedStep = c.toolSteps;
-        c.nextEmitAtMs = now + state.childSummaryIntervalMs;
-      }
-      if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
-        tracking.lastSummaryOrHeartbeatMs = now;
+      if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS, group.turnInput)) {
+        // Suppressed steps stay due for this turn's later window instead of
+        // being acknowledged before their summary was actually accepted.
+        for (const c of group.children) {
+          c.lastReportedStep = c.toolSteps;
+          c.nextEmitAtMs = now + state.childSummaryIntervalMs;
+        }
+        markSummaryOrHeartbeat(tracking, group.turnInput, now);
         state.onEntries(
           [{ kind: 'text', text }],
           group.turnInput ? { ...group.turnInput } : undefined,
         );
       }
     }
-    return;
   }
 
   // Heartbeat when running children are silently thinking without new tool
   // calls for an extended stretch so the CoT bubble does not look frozen.
-  if (
-    runningChildren.length > 0 &&
-    now - tracking.lastSummaryOrHeartbeatMs >= state.childHeartbeatIntervalMs
-  ) {
+  // Each originating turn owns an independent cadence and character budget.
+  if (runningChildren.length > 0) {
     for (const group of groupChildrenByTurn(runningChildren).values()) {
+      if (now - lastSummaryOrHeartbeatMs(tracking, group.turnInput) < state.childHeartbeatIntervalMs) continue;
       const children = group.children;
       const oldestStart = Math.min(...children.map(c => c.addedAtMs));
       const elapsed = formatDurationCompact(now - oldestStart);
@@ -938,8 +1182,8 @@ function pollTrackedChildren(state: ReaderState): void {
       const names = children.slice(0, 3).map(c => c.label).join('、')
         + (children.length > 3 ? ` 等` : '');
       const text = `⏳ ${subject}执行中（${names}，已耗时 ${elapsed}）`;
-      if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
-        tracking.lastSummaryOrHeartbeatMs = now;
+      if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS, group.turnInput)) {
+        markSummaryOrHeartbeat(tracking, group.turnInput, now);
         state.onEntries(
           [{ kind: 'text', text }],
           group.turnInput ? { ...group.turnInput } : undefined,
@@ -1086,18 +1330,20 @@ function readNewTranscriptLines(state: ReaderState): void {
               state.turnInput = { text, timestampMs: recordTimestampMs(record) };
             }
             const entries = extractAntigravityCotEntriesFromRecord(record, state.pendingTools);
-            const milestone = observeMainRecordForChildren(state, record, true);
+            const milestones = observeMainRecordForChildren(state, record, true);
             if (entries.length > 0) {
               state.onEntries(
                 entries,
                 state.turnInput ? { ...state.turnInput } : undefined,
               );
             }
-            if (milestone.entries.length > 0) {
-              state.onEntries(
-                milestone.entries,
-                milestone.turnInput ? { ...milestone.turnInput } : undefined,
-              );
+            for (const milestone of milestones) {
+              if (milestone.entries.length > 0) {
+                state.onEntries(
+                  milestone.entries,
+                  milestone.turnInput ? { ...milestone.turnInput } : undefined,
+                );
+              }
             }
           } catch {
             // Half-written or malformed JSON line; skip
