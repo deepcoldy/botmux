@@ -57,7 +57,21 @@ describe('inbound trusted caller union-id repair', () => {
     }
   });
 
-  it('repairs a missing human union_id from the exact message sender', async () => {
+  it('skips the message union-id repair for Bot-invisible native P2P ingress', async () => {
+    const resolveMessageSenderUnionId = vi.fn(async () => 'on_verified_sender');
+    const caller = await trustedCallerFromInbound({
+      larkAppId: 'cli_receiver',
+      senderOpenId: 'ou_human_sender',
+      senderIsBot: false,
+      messageId: 'om_native_p2p',
+      skipMessageUnionRepair: true,
+    }, { resolveMessageSenderUnionId });
+    expect(resolveMessageSenderUnionId).not.toHaveBeenCalled();
+    expect(caller).toMatchObject({ requestUserOpenId: 'ou_human_sender', senderType: 'user' });
+    expect(caller?.requestUserUnionId).toBeUndefined();
+  });
+
+  it('still repairs a missing human union_id from the exact message sender', async () => {
     const resolveMessageSenderUnionId = vi.fn(async () => 'on_verified_sender');
     await expect(trustedCallerFromInbound({
       larkAppId: 'cli_receiver',

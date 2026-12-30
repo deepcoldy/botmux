@@ -653,6 +653,7 @@ async function trustedCallerForInboundTurn(
   senderUnionId?: string,
   senderIsBot?: boolean,
   messageId?: string,
+  options?: { skipMessageUnionRepair?: boolean },
 ): Promise<TrustedCaller | undefined> {
   const caller = await trustedCallerFromInbound({
     larkAppId,
@@ -660,6 +661,7 @@ async function trustedCallerForInboundTurn(
     senderUnionId,
     senderIsBot,
     messageId,
+    skipMessageUnionRepair: options?.skipMessageUnionRepair,
   }, {
     resolveMessageSenderUnionId,
     resolveVerifiedUserEmail: async (appId, openId) => {
@@ -35204,6 +35206,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     senderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBotSender),
     parsed.messageId,
+    { skipMessageUnionRepair: ctx.nativeP2pSubstituteInbound === true },
   );
   const trustedCaller = messageListener && inboundTrustedCaller
     ? { ...inboundTrustedCaller, observedByListener: true as const } : inboundTrustedCaller;
@@ -38497,6 +38500,7 @@ async function handleThreadReplyAdmittedInner(
     threadSenderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBot),
     parsed.messageId,
+    { skipMessageUnionRepair: ctx.nativeP2pSubstituteInbound === true },
   );
   // Follow routing deliberately exempts a followed cross-chat thread from the
   // ordinary talk gate (only an explicit block is rejected upstream). That is
