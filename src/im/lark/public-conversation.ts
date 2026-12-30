@@ -49,7 +49,11 @@ function botReads(turn: Turn, signal: AbortSignal): Reads {
 function visible(m: any, turn: Turn) {
   return m?.chat_id === turn.chat && typeof m.message_id === 'string' && m.message_id.startsWith('om_')
     && m.message_id !== turn.id && Number(m.create_time) > 0 && Number(m.create_time) < turn.time
-    && !m.deleted && !m.is_recalled && (m.visible_to == null || (Array.isArray(m.visible_to) && !m.visible_to.length))
+    && !m.deleted && !m.is_recalled && !m.recalled
+    // 限人可见/临时消息可能仍经历史接口返回给机器人，但不属于群内公开内容；
+    // 与 guest-governance 的 publicMessages 使用同一组可见性信号。
+    && !m.is_private && !m.visible_to_user_id && !m.is_ephemeral
+    && (m.visible_to == null || (Array.isArray(m.visible_to) && !m.visible_to.length))
     && !containsTraeLoginSecret({ message: { ...m, message_type: m.msg_type, content: m.body?.content } });
 }
 

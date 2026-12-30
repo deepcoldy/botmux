@@ -28,9 +28,12 @@ function fixtures() {
   return {
     detail: vi.fn(async (id: string) => [root, parent, bot].find(m => m.message_id === id)),
     group: vi.fn(async (_before: number) => [row('background', 15), row('other-topic', 16, { thread_id: 'omt_else' }),
+      row('group-private', 17, { is_private: true }),
       row('deleted', 18, { deleted: true }), row('late', 31)]),
     thread: vi.fn(async () => [root, bot, row('owner-reply', 37, { thread_id: turn.thread }), parent,
-      ...[{ is_recalled: true }, { visible_to: ['ou_one'] }, { chat_id: 'oc_other' },
+      ...[{ is_recalled: true }, { visible_to: ['ou_one'] }, { is_private: true },
+        { visible_to_user_id: 'ou_one' }, { is_ephemeral: true }, { recalled: true },
+        { chat_id: 'oc_other' },
         { root_id: 'om_another' }, { sender: { sender_type: 'app', id: 'other' } },
         { message_id: turn.id }, { create_time: '70' }].map((extra, i) =>
         row('private-' + i, 54, { thread_id: turn.thread, ...extra }))]),
@@ -57,7 +60,7 @@ it('joins pre-topic, root, direct quote, public answer and images for both Codex
     const text = chunks.map(([, c]) => c.value).join('');
     expect(text).toMatch(/background.*visible-answer.*owner-reply.*Traceback.*ConnectError/s);
     expect(text.match(/ConnectError/g)).toHaveLength(1);
-    expect(text).not.toMatch(/private-|late|deleted|other-topic|owner-only/);
+    expect(text).not.toMatch(/private-|group-private|late|deleted|other-topic|owner-only/);
   }
   expect(JSON.stringify(opening)).not.toContain('owner-only');
 });
@@ -113,7 +116,7 @@ it('only admits opted-in internal platform turns and honors the group read polic
     normalizeBrand: () => 'feishu',
     groupContextReadPolicy: vi.fn(() => 'normal'),
     getChatRoutingFacts: vi.fn(async () => ({ mode: 'group', external: false })),
-    resolveEffectiveSubstituteMode: () => ({ personalSubstitute: { transport: 'platform', sharedGroupReads: true } }),
+    resolveEffectiveSubstituteMode: () => ({ personalSubstitute: { transport: 'platform' } }),
     publicConversation: (t: Parameters<typeof publicConversation>[0], allowed: () => Promise<boolean>) =>
       publicConversation(t, allowed, () => api),
   };
