@@ -9282,9 +9282,13 @@ async function passesDocCommentAuditGate(
   textSummary: string,
   rollbackAutoSub: () => void,
   kind: 'reply' | 'dropped-signal' = 'reply',
+  confirmAutoSub?: () => void,
 ): Promise<boolean> {
   const ownerOpenId = getOwnerOpenId(larkAppId);
-  if (ownerOpenId && requesterOpenId && requesterOpenId === ownerOpenId) return true;
+  if (ownerOpenId && requesterOpenId && requesterOpenId === ownerOpenId) {
+    confirmAutoSub?.();
+    return true;
+  }
 
   let notifyOwner = true;
   try {
@@ -9292,7 +9296,10 @@ async function passesDocCommentAuditGate(
   } catch {
     // Unregistered bot (e.g. isolated unit test) keeps default fail-closed audit gate.
   }
-  if (!notifyOwner) return true;
+  if (!notifyOwner) {
+    confirmAutoSub?.();
+    return true;
+  }
 
   if (!ownerOpenId) {
     logger.warn(`[doc-comment] non-owner @mention but no ownerOpenId configured — rejecting (audit gate) file=${fileToken.slice(0, 12)} requester=${requesterOpenId?.slice(0, 12) || '?'}`);
@@ -9311,6 +9318,7 @@ async function passesDocCommentAuditGate(
       `💬 ${textSummary.slice(0, 200)}${textSummary.length > 200 ? '…' : ''}`,
     ].join('\n');
     await sendUserMessage(larkAppId, ownerOpenId, notifyText);
+    confirmAutoSub?.();
     return true;
   } catch (e) {
     logger.warn(`[doc-comment] non-owner @mention but owner notification failed — rejecting (audit gate) file=${fileToken.slice(0, 12)} requester=${requesterOpenId?.slice(0, 12) || '?'} err=${e instanceof Error ? e.message : String(e)}`);
@@ -9341,6 +9349,7 @@ async function markCommentEventDropped(
   requesterOpenId: string | undefined,
   auditSummary: string,
   rollbackAutoSub: () => void,
+  confirmAutoSub?: () => void,
 ): Promise<DroppedSignalOutcome> {
   // reply_id 缺失时无处可打：reaction 端点要求 comment_id + reply_id 两者齐全。
   // 这条事件到此为止且从未过审计，auto-sub 占位必须回滚 —— 否则 malformed /
@@ -9381,7 +9390,7 @@ async function markCommentEventDropped(
   // 正文，失败路径传一句说明即可（见调用方传的 auditSummary）。也不能拿
   // 「本次是否新建了 auto-sub」当授权判据 —— 历史脏状态和并发窗口都会让
   // 未审计的订阅看起来像既有授权。
-  if (!await passesDocCommentAuditGate(larkAppId, file.fileToken, requesterOpenId, auditSummary, rollbackAutoSub, 'dropped-signal')) {
+  if (!await passesDocCommentAuditGate(larkAppId, file.fileToken, requesterOpenId, auditSummary, rollbackAutoSub, 'dropped-signal', confirmAutoSub)) {
     logger.info(`[doc-comment] dropped-signal skipped (audit gate): comment=${commentId.slice(0, 12)} requester=${requesterOpenId?.slice(0, 12) || '?'}`);
     return 'audit-rejected';
   }
@@ -9407,7 +9416,26 @@ export const __testOnly_markCommentEventDropped = markCommentEventDropped;
 
 // Flight counts are local to this daemon. Only the matching persisted
 // registration can be rolled back, even if a new one reuses the same file.
-const autoSubReaders = new Map<string, { active: number; rollback: boolean }>();
+const autoSubReaders = new Map<string, {
+  active: number;
+  rollback: boolean;
+  confirmed: boolean;
+  larkAppId: string;
+  fileToken: string;
+}>();
+
+function pruneIdleConfirmedAutoSubReaders(larkAppId: string, fileToken: string, currentRevision?: string): void {
+  // A quiescent confirmed flight has no finally left to run. Reconcile it when
+  // this document next arrives with a confirmed/replaced registration, rather
+  // than leaking it after a manual put or delete cleared the persisted ID.
+  for (const [revision, readers] of autoSubReaders) {
+    if (readers.active === 0 && readers.confirmed
+      && readers.larkAppId === larkAppId && readers.fileToken === fileToken
+      && revision !== currentRevision) {
+      autoSubReaders.delete(revision);
+    }
+  }
+}
 
 async function processCommentEvent(
   parsed: ReturnType<typeof parseCommentEvent>,
@@ -9462,26 +9490,47 @@ async function processCommentEvent(
   // 历史脏记录（旧版本留下的未审计订阅）和并发窗口（事件 A 刚 put、事件 B 就读到）
   // 都会让未授权的订阅看起来像既有授权。授权判据只有审计门本身。
   const deliver = handlers.handleDocComment;
-  const run = (rollback: () => void) =>
-    processSubscribedComment({ ...parsed, fileToken, commentId }, larkAppId, deliver, sub, rollback);
+  const run = (rollback: () => void, confirm: () => void) =>
+    processSubscribedComment({ ...parsed, fileToken, commentId }, larkAppId, deliver, sub, rollback, confirm);
+  const confirmAutoSub = () => settleDocAutoSubscription(config.session.dataDir, larkAppId, sub, 'confirm');
   const revision = sub.autoSubRollbackId;
+  pruneIdleConfirmedAutoSubReaders(larkAppId, fileToken, revision);
   if (!revision) {
-    return run(() => { if (autoCreatedSub) removeDocSubscription(config.session.dataDir, larkAppId, fileToken); });
+    return run(() => { if (autoCreatedSub) removeDocSubscription(config.session.dataDir, larkAppId, fileToken); }, confirmAutoSub);
   }
 
   // A second event can still be fetching the comment or notifying the owner.
   // Delay deletion until every reader of this exact placeholder has finished.
-  const readers = autoSubReaders.get(revision) ?? { active: 0, rollback: false };
+  const readers = autoSubReaders.get(revision) ?? {
+    active: 0, rollback: false, confirmed: false, larkAppId, fileToken,
+  };
   autoSubReaders.set(revision, readers);
   readers.active++;
   try {
-    // The creator may have failed to persist its rollback. Any rejected
-    // reader can retry it, guarded by the same persisted revision.
-    await run(() => { readers.rollback = true; });
+    await run(() => {
+      // Every rejected reader of this exact placeholder may request cleanup,
+      // unless any reader has already passed the audit boundary. The persisted
+      // ID check at settlement prevents deleting a replacement registration.
+      if (!readers.confirmed) readers.rollback = true;
+    }, () => {
+      // Mark authorization before the durable write: even if that write fails,
+      // a rejected peer must not delete a registration that already passed audit.
+      readers.confirmed = true;
+      confirmAutoSub();
+    });
   } finally {
     if (--readers.active === 0) {
-      autoSubReaders.delete(revision);
-      if (readers.rollback) settleDocAutoSubscription(config.session.dataDir, larkAppId, sub, 'rollback');
+      if (readers.rollback && !readers.confirmed) {
+        autoSubReaders.delete(revision);
+        settleDocAutoSubscription(config.session.dataDir, larkAppId, sub, 'rollback');
+      } else if (!readers.confirmed
+        || getDocSubscription(config.session.dataDir, larkAppId, sub.fileToken)?.autoSubRollbackId !== revision) {
+        autoSubReaders.delete(revision);
+      }
+      // If confirm could not be persisted, the store still holds this exact ID.
+      // Keep the authorized flight so a later rejected reader cannot turn that
+      // registration back into a provisional placeholder. A successful confirm
+      // or a replacement registration lets the entry be reclaimed above.
     }
   }
 }
@@ -9492,6 +9541,7 @@ async function processSubscribedComment(
   deliver: NonNullable<EventHandlers['handleDocComment']>,
   sub: DocSubscription,
   rollbackAutoSub: () => void,
+  confirmAutoSub: () => void,
 ): Promise<void> {
   const { fileToken, commentId } = parsed;
 
@@ -9546,6 +9596,7 @@ async function processSubscribedComment(
         parsed.replyId, parsed.operatorOpenId,
         '评论正文读取失败，bot 未处理该条 @，准备留下失败标记',
         rollbackAutoSub,
+        confirmAutoSub,
       );
       logger.info(`[doc-comment] dropped-signal outcome=${outcome} (取不到评论内容) comment=${commentId.slice(0, 12)}`);
     } else {
@@ -9573,6 +9624,7 @@ async function processSubscribedComment(
         parsed.replyId, parsed.operatorOpenId,
         '评论回复串未能补全，bot 读不到这条评论的正文，准备留下失败标记',
         rollbackAutoSub,
+        confirmAutoSub,
       );
       logger.info(`[doc-comment] dropped-signal outcome=${outcome} (触发回复不在拉到的回复里) comment=${commentId.slice(0, 12)}`);
     } else {
@@ -9634,6 +9686,7 @@ async function processSubscribedComment(
         trigger.replyId || parsed.replyId, requesterOpenId,
         '纯 @bot，无文本正文，bot 未处理，准备留下失败标记',
         rollbackAutoSub,
+        confirmAutoSub,
       );
       logger.info(`[doc-comment] dropped-signal outcome=${outcome} (纯 @bot 无正文) comment=${commentId.slice(0, 12)}`);
     } else {
@@ -9648,14 +9701,10 @@ async function processSubscribedComment(
   // （owner 自己触发的不通知，直接放行。）
   // 走同一个 helper —— 「回复」和「失败标记」共用一套规则，规则分叉迟早会让
   // 其中一条悄悄绕过审计（本 PR 就险些如此）。这里传的是真实评论正文摘要。
-  if (!await passesDocCommentAuditGate(larkAppId, fileToken, requesterOpenId, text, rollbackAutoSub)) {
+  if (!await passesDocCommentAuditGate(larkAppId, fileToken, requesterOpenId, text, rollbackAutoSub, 'reply', confirmAutoSub)) {
     noteOutcome('audit-rejected');
     return;
   }
-
-  // Admission may wait for the worker. A slower rejected event must lose
-  // rollback ownership before that wait, even before pending/dispatch is set.
-  if (sub.autoSubRollbackId) settleDocAutoSubscription(config.session.dataDir, larkAppId, sub, 'confirm');
 
   const delivery: DocCommentContext = {
     larkAppId,
