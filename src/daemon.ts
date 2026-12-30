@@ -14624,6 +14624,15 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       return jsonRes(res, 403, { ok: false, error: 'schedule_ask_answer_scope_invalid',
         ...(expectedRoot ? { cardRootMessageId: expectedRoot } : {}) });
     }
+    if (expectedRoot) {
+      // The root string alone does not prove the card lives in this session's
+      // chat: cross-chat followed threads can freeze a foreign-chat root into
+      // a chat-scope session. Resolve it live and fail closed on lookup error.
+      const rootChatId = await getMessageChatId(ds.larkAppId, expectedRoot);
+      if (rootChatId !== ds.chatId) {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_ask_answer_scope_invalid' });
+      }
+    }
   }
   const direct = directHuman || providerActor || !!cardAnswer;
   const scheduledParentTaskId = parseScheduledTurnId(turnId);

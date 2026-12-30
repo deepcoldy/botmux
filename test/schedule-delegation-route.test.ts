@@ -108,7 +108,8 @@ function harness(overrides: Record<string, unknown> = {}) {
       tools: ['lark-cli', 'bytedcli'] } } }),
     pickTurnReplyTarget, dispatchCallerFromReply, registryTurnMayAuthenticateHuman,
     isSilentMessageListenerSession, messageListenerSendBlocked,
-    getMessageChatId: vi.fn(async (): Promise<string | null> => null),
+    getMessageChatId: vi.fn(async (_app: string, messageId: string) =>
+      messageId === 'om_foreign_root' ? 'oc_other_chat' : 'oc_chat'),
     dispatchUserForTurn: async () => ({
       domain: 'botmux.dispatch-user.v2', deliveryId: 'delivery-1', messageId: turnId,
       sourceSessionId: 'source-session', sourceAppId: 'cli_source', sourceTurnId: 'om_human',
@@ -2083,6 +2084,30 @@ describe('schedule creation from the turn that hands a card answer back', () => 
     const result = await h.run();
     expect(result.status).toBeGreaterThanOrEqual(400);
     if (!('resultDelivery' in change)) expect(result).toMatchObject(SCOPE);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses a card root whose live chat differs from the session chat', async () => {
+    const h = cardAnswerHarness('trg_click_foreign_root', 'ou_user_target', 'om_foreign_root');
+    h.body.task.rootMessageId = 'om_foreign_root';
+    expect(await h.run()).toMatchObject(SCOPE);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the card root chat cannot be resolved', async () => {
+    const h = cardAnswerHarness('trg_click_root_unknown');
+    h.scope.getMessageChatId = vi.fn(async () => null);
+    expect(await h.run()).toMatchObject(SCOPE);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses extra recipients for a top-level card even when the position matches', async () => {
+    const h = cardAnswerHarness('trg_click_recipients_top', 'ou_user_target', undefined);
+    Object.assign(h.body.task, {
+      executionPosition: 'top-level', rootMessageId: undefined,
+      resultDelivery: { users: ['ou_recipient'], chats: [] },
+    });
+    expect(await h.run()).toMatchObject(SCOPE);
     expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
   });
 
