@@ -190,8 +190,39 @@ function parseToolArgsObject(raw: unknown): Record<string, unknown> | undefined 
   return undefined;
 }
 
+/** Compact transcripts JSON-encode individual argument fields; full logs and
+ *  function-call encodings usually carry native values. Decode one layer for
+ *  the fields this feature reads. */
+function decodeArgumentValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
 function nonEmptyString(value: unknown): string {
-  return typeof value === 'string' ? collapseSubject(value) : '';
+  if (typeof value !== 'string') return '';
+  const decoded = decodeArgumentValue(value);
+  const text = typeof decoded === 'string' ? decoded : value;
+  return collapseSubject(text);
+}
+
+function stringList(value: unknown): string[] {
+  const decoded = decodeArgumentValue(value);
+  return Array.isArray(decoded)
+    ? decoded.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+function integerCount(value: unknown, minimum: number): number | undefined {
+  const decoded = decodeArgumentValue(value);
+  return typeof decoded === 'number'
+    && Number.isInteger(decoded)
+    && decoded >= minimum
+    ? decoded
+    : undefined;
 }
 
 function formatSpecialToolSubject(toolName: string, rawArgs: unknown): string {
@@ -203,11 +234,12 @@ function formatSpecialToolSubject(toolName: string, rawArgs: unknown): string {
     if (role && typeName) return `${role} (${typeName})`;
     if (role) return role;
     if (typeName) return typeName;
-    return subjectFromInputObject(args);
+    const prompt = nonEmptyString(args.Prompt);
+    return prompt || subjectFromInputObject(args);
   }
   if (toolName === 'manage_subagents') {
     const action = nonEmptyString(args.Action);
-    const ids = Array.isArray(args.ConversationIds) ? args.ConversationIds.filter(x => typeof x === 'string') : [];
+    const ids = stringList(args.ConversationIds);
     if (action === 'kill' && ids.length > 0) return `kill (${ids.length})`;
     return action;
   }
@@ -215,8 +247,9 @@ function formatSpecialToolSubject(toolName: string, rawArgs: unknown): string {
     const action = nonEmptyString(args.action);
     const name = nonEmptyString(args.name);
     const title = nonEmptyString(args.title);
-    const tasks = Array.isArray(args.tasks) ? args.tasks : undefined;
-    const count = typeof args.n === 'number' && Number.isInteger(args.n) && args.n > 1 ? args.n : undefined;
+    const tasksValue = decodeArgumentValue(args.tasks);
+    const tasks = Array.isArray(tasksValue) ? tasksValue : undefined;
+    const count = integerCount(args.n, 2);
     if (action === 'add') {
       if (name && tasks && tasks.length > 0) return `add ${name} ×${tasks.length}`;
       if (name && count) return `add ${name} ×${count}`;
@@ -479,6 +512,13 @@ function observeMainRecordForChildren(
   const now = Date.now();
 
   if (d.type === 'USER_INPUT' && (d.source === undefined || d.source === 'USER_EXPLICIT')) {
+    // Restore replay needs the same attribution boundary as the live scan;
+    // otherwise adopt/shared-bridge workers fail closed after a restart while
+    // a quiet parent waits on background children.
+    state.turnInput = {
+      text: unwrapAntigravityUserInput(typeof d.content === 'string' ? d.content : ''),
+      timestampMs: recordTimestampMs(d),
+    };
     // New explicit user turn: drop settled children from prior turns and reset
     // per-turn summary budget while preserving still-running background children.
     tracking.pendingLaunches.length = 0;
@@ -508,9 +548,8 @@ function observeMainRecordForChildren(
           for (const child of tracking.children.values()) {
             if (child.kind === 'subagent') child.status = 'stopped';
           }
-        } else if (action === 'kill' && Array.isArray(args?.ConversationIds)) {
-          for (const rawId of args.ConversationIds) {
-            if (typeof rawId !== 'string') continue;
+        } else if (action === 'kill') {
+          for (const rawId of stringList(args?.ConversationIds)) {
             const child = tracking.children.get(rawId.toLowerCase());
             if (child) child.status = 'stopped';
           }
@@ -1016,7 +1055,13 @@ function restorePendingTools(
         if (!line.includes('"USER_INPUT"') && !line.includes('"USER_EXPLICIT"')) return;
         try {
           const record = JSON.parse(line.toString('utf8'));
-          if (record.type === 'USER_INPUT' || record.source === 'USER_EXPLICIT') { turnStart = start; return true; }
+          if (
+            record.type === 'USER_INPUT'
+            && (record.source === undefined || record.source === 'USER_EXPLICIT')
+          ) {
+            turnStart = start;
+            return true;
+          }
         } catch { /* malformed old record is not an input boundary */ }
       },
     });

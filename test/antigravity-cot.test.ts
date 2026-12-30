@@ -284,7 +284,7 @@ describe('antigravity-cot', () => {
       await vi.advanceTimersByTimeAsync(40);
       expect(entries).toHaveBeenCalledWith(
         [{ kind: 'tool_result', id: 'current-tool', result: 'current result' }],
-        undefined,
+        expect.objectContaining({ text: 'current turn' }),
       );
     } finally { forward.mockRestore(); }
   });
@@ -706,6 +706,49 @@ describe('antigravity-cot', () => {
       ]);
     });
 
+    it('decodes JSON-encoded argument fields from compact transcripts', () => {
+      const pending: Array<{ id: string; name: string }> = [];
+      const entries = extractAntigravityCotEntriesFromRecord({
+        step_index: 10,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            id: 'c1',
+            name: 'invoke_subagent',
+            args: {
+              Role: '"代码审查员"',
+              TypeName: '"research"',
+              Prompt: '"审查改动"',
+            },
+          },
+          {
+            id: 'c2',
+            name: 'manage_subagents',
+            args: { Action: '"kill"', ConversationIds: '["a","b"]' },
+          },
+          {
+            id: 'c3',
+            name: 'swarm',
+            args: { action: '"add"', name: '"worker"', n: '"3"', tasks: '["t1","t2"]' },
+          },
+          {
+            id: 'c4',
+            name: 'invoke_subagent',
+            args: { Role: '123', TypeName: 'research' },
+          },
+        ],
+      }, pending);
+
+      const subjects = entries.filter(e => e.kind === 'tool_call').map(e => e.subject);
+      expect(subjects).toEqual([
+        '代码审查员 (research)',
+        'kill (2)',
+        'add worker ×2',
+        '123 (research)',
+      ]);
+    });
+
     it('emits aggregated progress summaries, report milestones, and heartbeats for multiple subagents', async () => {
       vi.useFakeTimers();
       const mainCid = 'main-multi-sub';
@@ -876,6 +919,33 @@ describe('antigravity-cot', () => {
       const boardNotifs = received.filter(e => e.kind === 'text' && e.text.startsWith('🐝 Swarm 公告板更新')).map(e => e.text);
       expect(boardNotifs).toEqual(['🐝 Swarm 公告板更新（#5，活跃 1/2）']);
 
+      // A newer sequence inside the notify interval is throttled; the next
+      // sequence after the interval is emitted.
+      await vi.advanceTimersByTimeAsync(100);
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 9, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T02:02:02Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #6\n</SYSTEM_MESSAGE>',
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      expect(received.filter(e => e.kind === 'text' && e.text.startsWith('🐝 Swarm 公告板更新')).map(e => e.text))
+        .toEqual(['🐝 Swarm 公告板更新（#5，活跃 1/2）']);
+
+      await vi.advanceTimersByTimeAsync(400);
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T02:02:03Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #7\n</SYSTEM_MESSAGE>',
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      expect(received.filter(e => e.kind === 'text' && e.text.startsWith('🐝 Swarm 公告板更新')).map(e => e.text))
+        .toEqual([
+          '🐝 Swarm 公告板更新（#5，活跃 1/2）',
+          '🐝 Swarm 公告板更新（#7，活跃 1/2）',
+        ]);
+
       // Killing swarm workers stops tracking and prevents further heartbeats.
       appendFileSync(mainLog, jsonl([
         {
@@ -894,6 +964,173 @@ describe('antigravity-cot', () => {
       expect(received.filter(e => e.kind === 'text').length).toBe(countAfterKill);
     });
 
+    it('syncs swarm member state from a status response', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-swarm-status';
+      const worker = 'swarm-status-worker';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, worker);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 1_000,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'audit' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'sw-add', name: 'swarm', args: { action: 'add', name: 'auditor' } }],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: `{"status":"added","name":"auditor","conversation_id":"${worker}"}`,
+        },
+        {
+          step_index: 3, source: 'MODEL', type: 'GENERIC',
+          content: '{"status":"ok","members":[{"name":"auditor","state":"killed"}]}',
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(300);
+      const countAfterStatus = received.filter(e => e.kind === 'text').length;
+      expect(countAfterStatus).toBe(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(received.filter(e => e.kind === 'text')).toHaveLength(countAfterStatus);
+    });
+
+    it('stops tracking a child when compact-encoded kill arguments are parsed', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-encoded-kill';
+      const childCid = 'sub-encoded-kill';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 1_000,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run work' },
+        {
+          step_index: 1, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+
+      appendFileSync(childLog, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'run_command', args: { toolSummary: '查询数据' } }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(received.some(e => e.kind === 'text' && e.text.includes('查询数据'))).toBe(true);
+
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{
+            id: 'kill-1', name: 'manage_subagents',
+            args: { Action: '"kill"', ConversationIds: JSON.stringify([childCid]) },
+          }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      const countAfterKill = received.filter(e => e.kind === 'text').length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(received.filter(e => e.kind === 'text').length).toBe(countAfterKill);
+    });
+
+    it('stops all tracked subagents when manage_subagents kill_all runs', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-kill-all';
+      const childCid = 'sub-kill-all';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 1_000,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run work' },
+        {
+          step_index: 1, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'kill-all', name: 'manage_subagents', args: { Action: 'kill_all' } }],
+        },
+      ]));
+      appendFileSync(childLog, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'run_command', args: { toolSummary: '查询数据' } }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(300);
+      const countAfterKill = received.filter(e => e.kind === 'text').length;
+      expect(countAfterKill).toBe(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(received.filter(e => e.kind === 'text')).toHaveLength(countAfterKill);
+    });
+
+    it('stops all subagents and reports a milestone on a server-restart notice', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restart';
+      const childCid = 'sub-restart';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      createConvLog(tmpDir, childCid);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 100,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 1_000,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run work' },
+        {
+          step_index: 1, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+        {
+          step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T02:02:00Z sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>',
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(200);
+
+      const texts = received.filter(e => e.kind === 'text').map(e => e.text);
+      expect(texts).toContain('⚠️ 后台子代理已因服务重启中止');
+      const count = texts.length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(received.filter(e => e.kind === 'text')).toHaveLength(count);
+    });
+
     it('restores active subagents across restart without replaying historical child lines', async () => {
       vi.useFakeTimers();
       const mainCid = 'main-restore-sub';
@@ -903,7 +1140,7 @@ describe('antigravity-cot', () => {
 
       // Historical parent turn already spawned a running subagent; child already ran step 1.
       writeFileSync(mainLog, jsonl([
-        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run work' },
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run work', created_at: '2026-12-30T02:00:00Z' },
         {
           step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
           tool_calls: [{ id: 'sub-1', name: 'invoke_subagent', args: { Role: '历史恢复子代理', TypeName: 'research' } }],
@@ -911,6 +1148,10 @@ describe('antigravity-cot', () => {
         {
           step_index: 2, source: 'MODEL', type: 'GENERIC',
           content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+        {
+          step_index: 3, source: 'SYSTEM', type: 'USER_INPUT',
+          content: '<SYSTEM_MESSAGE>\n[Message] sender=system content=background notice\n</SYSTEM_MESSAGE>',
         },
       ]));
       writeFileSync(childLog, jsonl([
@@ -921,7 +1162,11 @@ describe('antigravity-cot', () => {
       ]));
 
       const received: AntigravityCotEntry[] = [];
-      startAntigravityCot(mainCid, entries => received.push(...entries), {
+      const turnInputs: Array<{ text: string; timestampMs: number } | undefined> = [];
+      startAntigravityCot(mainCid, (entries, turnInput) => {
+        received.push(...entries);
+        turnInputs.push(turnInput);
+      }, {
         brainDir: tmpDir,
         mode: 'baseline-existing',
         pollIntervalMs: 100,
@@ -944,6 +1189,10 @@ describe('antigravity-cot', () => {
       expect(received).toEqual([
         { kind: 'text', text: '🔹 [历史恢复子代理] 执行命令 · 恢复后的新步骤（第 1 步）' },
       ]);
+      expect(turnInputs.at(-1)).toEqual({
+        text: 'run work',
+        timestampMs: Date.parse('2026-12-30T02:00:00Z'),
+      });
     });
 
     it('reactivates a reported subagent when send_message dispatches follow-up work', async () => {

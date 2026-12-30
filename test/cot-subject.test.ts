@@ -45,6 +45,11 @@ describe('subjectFromInputObject', () => {
     expect(subjectFromInputObject({ TypeName: 'research', Prompt: '检查图片' })).toBe('检查图片');
     expect(subjectFromInputObject({ action: 'status' })).toBe('status');
   });
+  it('keeps pre-existing fallback precedence ahead of Antigravity-only fields', () => {
+    expect(subjectFromInputObject({ description: '子任务', name: 'worker', action: 'add' })).toBe('子任务');
+    expect(subjectFromInputObject({ prompt: '做点事', Prompt: '大写提示', Role: '角色' })).toBe('做点事');
+    expect(subjectFromInputObject({ code: 'return 1;', action: 'status', name: 'worker' })).toBe('return 1;');
+  });
   it('description / prompt / code as last resort (preserving higher-priority fields)', () => {
     expect(subjectFromInputObject({ description: '子任务', prompt: '做点事', code: 'return 1;' })).toBe('子任务');
     expect(subjectFromInputObject({ prompt: '做点事', code: 'return 1;' })).toBe('做点事');
