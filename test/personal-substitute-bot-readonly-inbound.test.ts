@@ -342,7 +342,11 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     expect(restoredAnchor).toBe(
       botReadOnlySessionRoutingAnchor(first.ctx.anchor, first.ctx.botReadOnly.lane),
     );
-    const second = await deliver(dmMessage(sender, { native: true }), context, {}, options);
+    // A native tiered continuation carries the original root explicitly; this
+    // must resolve to the same durable read-only anchor after a restart.
+    const followup = dmMessage(sender, { native: true });
+    followup.rootMessageId = first.ctx.messageId;
+    const second = await deliver(followup, context, {}, options);
 
     expect(newTopicCount).toBe(1);
     expect(threadReply).toHaveBeenCalledTimes(1);

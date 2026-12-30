@@ -1348,7 +1348,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('restores non-admission settlements and same-watermark ids after eviction', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    let mode = nativeMode();
+    let mode = nativeMode({ dmTriggerPrefixes: ['/old'] });
     const oldIgnored = {
       ...rawMessage('om_old_ignored', NOW + 1, 'please handle this later'), chat_id: 'oc_direct',
     };
@@ -1386,9 +1386,9 @@ describe('native private-Bot P2P adaptive polling', () => {
     });
     expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')).toBeUndefined();
 
-    // Relaxing policy must not revive the old ignored message. A genuinely new
+    // A changed prefix policy must not revive the old ignored message. A genuinely new
     // message in the same millisecond still needs the restored exact-id ledger.
-    mode = nativeMode({ dmTriggerPrefixes: [] });
+    mode = nativeMode({ dmTriggerPrefixes: ['/ai'] });
     items = [oldIgnored, sameMillisecondNew];
     const restarted = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, makeDelivery(), {
       readMode: () => mode, hasPersistedAdmission: () => false, now: () => NOW + 200,
