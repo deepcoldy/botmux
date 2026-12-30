@@ -633,6 +633,15 @@ describe('native private-Bot P2P adaptive polling', () => {
           sender_id: { open_id: 'ou_owner' },
         },
       },
+      {
+        ...rawMessage('om_conflicting_id_type', NOW + 4, '/ai hello', 'ou_owner', true),
+        sender: {
+          id: 'ou_owner',
+          id_type: 'open_id',
+          idType: 'app_id',
+          sender_type: 'user',
+        },
+      },
     ];
     const get = vi.fn(async (urlText: string) => {
       const url = new URL(urlText);
@@ -648,11 +657,12 @@ describe('native private-Bot P2P adaptive polling', () => {
     }));
     poller.start();
     try {
-      await eventually(() => expect(delivered).toHaveLength(3));
+      await eventually(() => expect(delivered).toHaveLength(4));
       expect(delivered[0]!.sender).not.toMatchObject({ isSelf: true, openId: 'ou_owner' });
       expect(delivered[0]!.sender.senderType).toBe('unknown');
       expect(delivered[1]!.sender.senderType).toBe('unknown');
       expect(delivered[2]!.sender.senderType).toBe('unknown');
+      expect(delivered[3]!.sender.senderType).toBe('unknown');
     } finally {
       await poller.stop();
     }

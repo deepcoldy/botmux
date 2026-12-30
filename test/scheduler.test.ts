@@ -401,6 +401,41 @@ describe('extractScheduleModifiers (dedicated task-topic keyword)', () => {
   });
 });
 
+describe('Multiline /schedule instructions', () => {
+  it.each([
+    '工作日每天9:30', '每日17：50', '每周一9点', '每月1号9点30分',
+    '每小时', '每2小时', '每30分钟', '30分钟后', '2小时后', '明天9:00',
+  ])('keeps instructions after the first line for %s', (rule) => {
+    const prompt = '检查服务状态\n\n  仅在异常时通知\n  附上失败原因';
+    const result = parseNaturalSchedule(`${rule} 帮我${prompt}`);
+    expect(result?.prompt).toBe(prompt);
+    expect(result?.name).toBe('检查服务状态');
+  });
+
+  it('keeps line breaks between modifiers and the instruction', () => {
+    const result = parseNaturalSchedule('每30分钟 静默\r\n独立话题 检查服务\r\n只在异常时通知');
+    expect(result?.parsed.expr).toBe('*/30 * * * *');
+    expect(extractScheduleModifiers(result!.prompt)).toMatchObject({
+      silent: true, executionPosition: 'task', prompt: '检查服务\r\n只在异常时通知',
+    });
+  });
+
+  it('keeps a task body that starts on the next line and still rejects a missing body', () => {
+    expectParse('每天9:00\n汇总周报\n不要发送原文', '0 9 * * *', '汇总周报\n不要发送原文');
+    expect(parseNaturalSchedule('每天9:00\n  ')).toBeNull();
+  });
+
+  it('keeps quotes on separate instruction lines', () => {
+    const prompt = '「检查主服务」\n「检查备用服务」';
+    expectParse(`每天9:00 ${prompt}`, '0 9 * * *', prompt);
+  });
+
+  it('keeps English prompts intact and their generated names on one line', () => {
+    const prompt = 'Check health.\nNotify only on failures.';
+    expect(parseNaturalSchedule(`daily at 9am ${prompt}`)).toMatchObject({ prompt, name: 'Check health.' });
+  });
+});
+
 describe('Prompt cleaning', () => {
   it('removes 给我 prefix', () => {
     expectParse('每天9:00 给我查看状态', '0 9 * * *', '查看状态');
