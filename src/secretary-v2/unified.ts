@@ -902,6 +902,18 @@ export class SecretaryRequests {
     return 'cancelled';
   }
 
+  private assertSourceFresh(ticket: Ticket): void {
+    let createdAt = ticket.origin.createdAt;
+    const sourceRequestId = ticket.origin.outbound?.sourceRequestId;
+    if (sourceRequestId) {
+      const sourcePath = join(this.dir, `${sourceRequestId}.json`);
+      const source = existsSync(sourcePath) ? readJsonStrict<Ticket>(sourcePath) : undefined;
+      if (!source || source.origin.requestId !== sourceRequestId) throw new Error('secretary_request_expired');
+      createdAt = source.origin.createdAt;
+    }
+    if (Date.now() - createdAt > DRAFT_TTL_MS) throw new Error('secretary_confirmation_expired');
+  }
+
   private async sendClaimed(ticket: Ticket, text: string, deps: SecretaryDelivery, checkLive: () => void): Promise<string> {
     const { requestId } = ticket.origin;
     const mentions = ticket.origin.outbound?.mentions ?? ticket.publicMentions ?? [];
@@ -926,6 +938,7 @@ export class SecretaryRequests {
       withDirLock(boardDirFor(this.dataDir, this.binding.secretaryAppId, this.binding.ownerUnionId), () => {
         const checked = this.change(requestId, current => {
           checkLive();
+          this.assertSourceFresh(current);
           if (!deps.canOperate(this.binding.ownerOpenId, this.binding.ownerUnionId)) throw new Error('secretary_destination_unavailable');
           const repeatProviderAttempt = fenceChecks > 1;
           if (current.state !== 'sending' || token(current) !== token(ticket)

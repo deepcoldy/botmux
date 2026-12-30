@@ -681,6 +681,71 @@ describe('request-bound delivery', () => {
     await expect(requests.publish(origin.requestId, '进度', deps, () => true)).rejects.toThrow('secretary_duplicate_notice');
   });
 
+  it('rechecks source age in the final lock after slow async checks', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const now = Date.now();
+    vi.setSystemTime(now);
+    const { origin } = input();
+    requests.open(origin);
+    requests.preview(origin.requestId, '稿');
+    const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const ticket = JSON.parse(readFileSync(path, 'utf8'));
+    ticket.origin.createdAt = now - (7 * 24 * 3600 * 1000 - 1000);
+    writeFileSync(path, JSON.stringify(ticket));
+    const card = requests.reviewCard(origin.requestId);
+    card.bind('om_late_review');
+    const decision = requests.quotedDecision('om_late_review', true)!;
+    const deps = delivery();
+    deps.internalGroup = async () => { vi.advanceTimersByTime(2000); return true; };
+    deps.reply = vi.fn(async (_origin, _body, _kind, _uuid, check) => { await check(); return 'om_late'; });
+    await expect(requests.decide(decision.requestId, decision.proof, true, deps, 'om_late_review'))
+      .rejects.toThrow('secretary_confirmation_expired');
+    await expect(deps.reply.mock.results[0]?.value).rejects.toThrow('secretary_confirmation_expired');
+  });
+
+  it('rechecks age after slow mention resolution in publish', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now());
+    const { origin } = input();
+    requests.open(origin);
+    const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const ticket = JSON.parse(readFileSync(path, 'utf8'));
+    ticket.origin.createdAt = Date.now() - (7 * 24 * 3600 * 1000 - 3600 * 1000);
+    writeFileSync(path, JSON.stringify(ticket));
+    const deps = delivery();
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = async () => {
+      vi.advanceTimersByTime(2 * 3600 * 1000);
+      return [{ openId: 'ou_exec', displayName: 'Exec' }];
+    };
+    deps.reply = vi.fn(async (_origin, _body, _kind, _uuid, check) => { await check(); return 'om_publish'; });
+    await expect(requests.publish(origin.requestId, '进度', deps, () => true, ['Exec']))
+      .rejects.toThrow('secretary_confirmation_expired');
+    await expect(deps.reply.mock.results[0]?.value).rejects.toThrow('secretary_confirmation_expired');
+  });
+
+  it('rechecks the source request age for source-bound deliver after target lookup', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now());
+    const { origin } = input('oc_group', 'om_source_turn', false);
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const source = JSON.parse(readFileSync(path, 'utf8'));
+    source.origin.createdAt = Date.now() - (7 * 24 * 3600 * 1000 - 3600 * 1000);
+    writeFileSync(path, JSON.stringify(source));
+    const deps = delivery();
+    deps.send = vi.fn();
+    deps.listAuthorizedCandidateChats = async () => {
+      vi.advanceTimersByTime(2 * 3600 * 1000);
+      return [{ chatId: 'oc_group', name: '项目群', chatMode: 'group' }];
+    };
+    deps.reply = vi.fn(async (_origin, _body, _kind, _uuid, check) => { await check(); return 'om_deliver'; });
+    await expect(requests.deliver(`secretary_${origin.requestId}`, { revision: binding.revision },
+      { chat: 'oc_group', text: '分工' }, deps, () => {})).rejects.toThrow('未取得投送回执');
+    await expect(deps.reply.mock.results[0]?.value).rejects.toThrow('secretary_confirmation_expired');
+  });
+
   it('expires an old confirmation draft before checking a stale duplicate and sending', async () => {
     const { origin } = input();
     requests.open(origin);
