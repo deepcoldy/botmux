@@ -1192,6 +1192,30 @@ describe('bot-config store', () => {
     expect(store.coerceConfigValue(spec, '{"enabled":true,"buttonAlign":"center"}')).toEqual({ ok: false, reason: 'invalid_json' });
   });
 
+  it('keeps an explicit buttonPlacement standalone on the bot layer so it can override a team footer', async () => {
+    const { store } = await loaded();
+    const spec = store.findConfigField('feedback')!;
+    const team = { enabled: true, buttonPlacement: 'footer' } as const;
+    const stored = (raw: string) => {
+      const result = store.coerceConfigValue(spec, raw);
+      expect(result.ok).toBe(true);
+      return (result as { ok: true; value: unknown }).value as FeedbackPolicyLayer;
+    };
+
+    const explicitStandalone = stored('{"enabled":true,"buttonPlacement":"standalone"}');
+    expect(explicitStandalone.buttonPlacement).toBe('standalone');
+    const effective = resolveEffectiveFeedbackPolicy({ team, bot: explicitStandalone })!;
+    expect(effective.enabled).toBe(true);
+    expect('buttonPlacement' in effective).toBe(false);
+
+    const unset = stored('{"enabled":true}');
+    expect('buttonPlacement' in unset).toBe(false);
+    expect(resolveEffectiveFeedbackPolicy({ team, bot: unset })?.buttonPlacement).toBe('footer');
+
+    expect(stored('{"enabled":true,"buttonPlacement":"footer"}').buttonPlacement).toBe('footer');
+    expect(store.coerceConfigValue(spec, '{"enabled":true,"buttonPlacement":"inline"}')).toEqual({ ok: false, reason: 'invalid_json' });
+  });
+
   it('persists presentation rules through the config store and reloads the same policy', async () => {
     const { registry, store } = await loaded({ feedback: { enabled: true } });
     const spec = store.findConfigField('feedbackPresentation')!;

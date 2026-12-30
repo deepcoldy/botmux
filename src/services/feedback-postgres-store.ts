@@ -7,6 +7,7 @@ import { resolveTurnTerminalWrite, backfillExistingTurnCompletionNativeTurnId, t
 import { normalizeFeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination } from './feedback-outbox.js';
 import { validateFeedbackEventCursor, type FeedbackEventCursor, type SequencedFeedbackEvent } from './feedback-event-stream.js';
+import { containsFeedbackElement } from '../im/lark/skill-feedback-card.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 
 type Input<Method extends keyof FeedbackStore> = Parameters<FeedbackStore[Method]>[0];
@@ -37,7 +38,7 @@ function cardTemplate(value: Record<string, unknown> | undefined): Record<string
   if (!value) return undefined;
   const card = structuredClone(value) as { body?: { elements?: Array<{ element_id?: string }> } };
   const elements = card.body?.elements ?? [];
-  const index = elements.findIndex(element => element.element_id === 'botmux_feedback');
+  const index = elements.findIndex(element => containsFeedbackElement(element));
   if (index < 0) return undefined;
   card.body!.elements = elements.slice(index);
   return card;
