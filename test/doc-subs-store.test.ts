@@ -11,6 +11,7 @@ import {
   listAllDocSubscriptions,
   setCommentTriggerMode,
   docCommentThreadAnchor,
+  docCommentWatchAnchor,
   isDocNativeWatchSubscription,
   commitDocCommentPollCursor,
   normalizeDocNativeWatchSubscription,
@@ -301,5 +302,19 @@ describe('isPollingDocTriggerMode（哪些模式靠轮询而非 WS 推送）', (
     expect(isPollingDocTriggerMode('owner-mention')).toBe(true);
     expect(isPollingDocTriggerMode('mention-only')).toBe(false);
     expect(isPollingDocTriggerMode(undefined)).toBe(false);
+  });
+});
+
+describe('docCommentWatchAnchor（未订阅文档的评论默认落点）', () => {
+  it('配了 docCommentDefaultChatId 就用该群会话锚点，否则保持文档原生 watch 锚点', () => {
+    expect(docCommentWatchAnchor('doccnFILE1')).toBe('doc:doccnFILE1:watch');
+    expect(docCommentWatchAnchor('doccnFILE1', '   ')).toBe('doc:doccnFILE1:watch');
+    expect(docCommentWatchAnchor('doccnFILE1', ' oc_group1 ')).toBe('oc_group1');
+  });
+  it('默认群锚点不算文档原生 watch 订阅（会找群里的 chat-scope 会话，而不是另开 doc 会话）', () => {
+    const groupAnchor = docCommentWatchAnchor('doccnFILE1', 'oc_group1');
+    const nativeAnchor = docCommentWatchAnchor('doccnFILE1');
+    expect(isDocNativeWatchSubscription(sub({ managedBy: 'watch-comment', scope: 'chat', sessionAnchor: groupAnchor, chatId: groupAnchor }))).toBe(false);
+    expect(isDocNativeWatchSubscription(sub({ managedBy: 'watch-comment', scope: 'chat', sessionAnchor: nativeAnchor, chatId: nativeAnchor }))).toBe(true);
   });
 });

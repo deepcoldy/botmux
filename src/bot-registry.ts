@@ -3261,6 +3261,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    */
   docSubscribeDefaultMode?: 'mention-only' | 'all';
   /**
+   * 文档评论的默认会话：未单独订阅的文档里有人 @ 本 bot 时，评论默认交给这个群
+   * （chat_id，oc_…）的 chat-scope 会话回答，不再为每篇文档另开 doc 会话。
+   * 不设时保持原行为：auto-sub 绑 `doc:<fileToken>:watch`，按需创建文档会话。
+   */
+  docCommentDefaultChatId?: string;
+  /**
    * 文档 → 本地仓库/目录映射。当文档评论触发且无活跃 session 时，auto-create
    * session 会按 fileToken 查此表确定 agent 的 workingDir。
    * 键是飞书文档的 file_token（wiki 已解析为底层 obj_token），值是本地绝对路径。
@@ -6524,6 +6530,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,
+      // 文档评论默认群会话（oc_…）；空值归一化为 undefined。
+      docCommentDefaultChatId: typeof entry.docCommentDefaultChatId === 'string' && entry.docCommentDefaultChatId.trim()
+        ? entry.docCommentDefaultChatId.trim()
+        : undefined,
       // 文档 → 本地仓库映射。file_token → 绝对路径。
       docRepoMap: entry.docRepoMap && typeof entry.docRepoMap === 'object' && !Array.isArray(entry.docRepoMap)
         ? Object.fromEntries(

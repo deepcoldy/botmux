@@ -172,6 +172,14 @@ export function docWatchAnchor(fileToken: string): string {
   return `doc:${fileToken}:watch`;
 }
 
+/** Anchor for a doc comment that has no explicit subscription yet: the bot's
+ *  configured `docCommentDefaultChatId` (its chat-scope group session answers)
+ *  when set, else the per-document doc-native watch anchor. */
+export function docCommentWatchAnchor(fileToken: string, defaultChatId?: string): string {
+  const chatId = typeof defaultChatId === 'string' ? defaultChatId.trim() : '';
+  return chatId || docWatchAnchor(fileToken);
+}
+
 export function docCommentThreadAnchor(fileToken: string, commentId: string): string {
   return `doc:${fileToken}:${commentId}`;
 }

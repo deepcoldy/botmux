@@ -699,7 +699,7 @@ import {
   removeDocSubscription,
   setCommentTriggerMode,
   setDocCommentPollCursor,
-  docWatchAnchor,
+  docCommentWatchAnchor,
   isDocNativeWatchSubscription,
   isPollingDocTriggerMode,
   docWatchModeGate,
@@ -17689,7 +17689,7 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
   // 统一识别；除此之外（真实 om_/oc_ 绑定）一律沿用，本次登记只改可配置部分。否则
   // 用户「改一下工作目录」就会把评论落点从群话题搬到独立文档会话，且界面无提示。
   const keepsExistingBinding = !!existing && !isDocNativeWatchSubscription(existing);
-  const watchAnchor = docWatchAnchor(file.fileToken);
+  const watchAnchor = docCommentWatchAnchor(file.fileToken, getBot(cachedLarkAppId).config.docCommentDefaultChatId);
 
   const reuseBaseline = isPollingDocTriggerMode(mode)
     && existing?.managedBy === 'watch-comment'
