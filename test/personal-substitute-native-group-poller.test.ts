@@ -6,6 +6,11 @@ import { PersonalSubstituteNativeGroupPoller } from '../src/core/personal-substi
 import { PersonalSubstituteNativeGroupMembership } from '../src/core/personal-substitute-native-group-membership.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
 import { nativeP2pAdmissionWrite } from '../src/core/personal-substitute-native-p2p-admission.js';
+import { buildOwnerMarkdownPostPayload } from '../src/core/owner-send-markdown-post.js';
+import {
+  commitPersonalSubstituteOwnerOutbound,
+  notePersonalSubstituteOwnerOutbound,
+} from '../src/services/personal-substitute-state-store.js';
 import { GROUP_MSG_GET_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { composeEffectiveSubstituteMode, type EffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import {
@@ -836,6 +841,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
     items: any[],
     modePatch: Record<string, unknown> = {},
     depsPatch: Record<string, unknown> = {},
+    pollerPatch: Record<string, unknown> = {},
   ) {
     const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
     const { deliver, handled } = harness(modePatch, depsPatch);
@@ -845,7 +851,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       await deliver(message, context as any);
     };
     const get = restGet(items);
-    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, wrapped));
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, wrapped, pollerPatch));
     poller.start();
     return { store, handled, seen, poller };
   }
@@ -994,6 +1000,44 @@ describe('native group REST mention identity and owner self-trigger', () => {
       expect(seen[0]!.text).toBe(`@${OWNER.name} /bot hello`);
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
       await settled(store, ['om_post_at']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('suppresses a committed rich-post echo from a non-first target alias without recording presence', async () => {
+    const payload = buildOwnerMarkdownPostPayload({ body: 'ordinary AI answer', signature: '' });
+    expect(payload.msg_type).toBe('post');
+    const handle = notePersonalSubstituteOwnerOutbound(
+      APP, 'native-group-alias-post-echo', payload.msg_type, payload.content, ['oc_group'],
+      { openId: OWNER.openId, unionId: OWNER.unionId }, NOW,
+    );
+    expect(commitPersonalSubstituteOwnerOutbound(handle)).toBe(true);
+    const targets = [
+      { openId: OWNER.openId, unionId: OWNER.unionId, name: OWNER.name },
+      OWNER,
+    ];
+    const modePatch = {
+      targets, chatScope: 'allowlist', chats: ['oc_group'], ownerSendSignature: '',
+    };
+    const echo = {
+      ...restMessage('om_post_alias_echo', '', {
+        msgType: 'post', content: payload.content, mentions: [],
+      }),
+      sender: { id: OWNER.userId, id_type: 'user_id', sender_type: 'user' },
+    };
+    const noteOwnerSpoke = vi.fn();
+    const { store, handled, seen, poller } = await startWith(
+      [echo], modePatch, { noteOwnerSpoke },
+      { readMode: () => nativeMode({ triggerPrefixes: ['/bot'], ...modePatch }) },
+    );
+    try {
+      await settled(store, ['om_post_alias_echo']);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.sender).toMatchObject({ userId: OWNER.userId, isSelf: false });
+      expect(seen[0]!.postContent).toBe(payload.content);
+      expect(noteOwnerSpoke).not.toHaveBeenCalled();
+      expect(handled).toHaveLength(0);
     } finally {
       await poller.stop();
     }

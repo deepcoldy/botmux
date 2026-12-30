@@ -521,9 +521,11 @@ function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], 
 }
 
 function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: ImUserBridgeInboundMessage,
-  directBotMention = false, unprefixed = false): boolean {
+  directBotMention = false, unprefixed = false, nativeGroup = false): boolean {
   if (message.chatType === 'group' && (unprefixed || (!directBotMention && usesAllInternalGroups(mode.personalSubstitute)))) {
-    const owner = boundOwner(mode.targets);
+    const owner = nativeGroup
+      ? personalSubstituteNativeP2pOwner({ targets: mode.targets })?.openId
+      : boundOwner(mode.targets);
     const text = message.text.trimStart();
     return !!owner && message.mentions.some(mention => {
       const name = mention.name?.trim();
@@ -628,7 +630,9 @@ export function admitPersonalSubstituteInboundMessage(input: {
     // A simultaneous verified target remains an explicit hand-off even when the
     // Bot is named first. Without a direct Bot mention, retain the stricter
     // leading-owner rule for unified internal groups.
-    const targetMentioned = mentionsBridgeTarget(mode, message, directBotMention, input.unprefixedRequest);
+    const targetMentioned = mentionsBridgeTarget(
+      mode, message, directBotMention, input.unprefixedRequest, input.nativeGroup === true,
+    );
     const ownerSpokeAt = deps.ownerSpokeAt
       ? deps.ownerSpokeAt(chatIds) : resolveLatestOwnerSpokeAt(larkAppId, chatIds);
     const nativeP2pSelfPresence = input.unprefixedRequest && message.ownerSelfChat
@@ -1023,7 +1027,7 @@ export function createPersonalSubstituteInboundDelivery(
       // Neither sender exemptions nor a format preference confer eligibility.
       const directBotMention = isDirectBotMention(message);
       const deliveryTargetMentioned = mentionsBridgeTarget(
-        mode, message, directBotMention, unprefixedRequest,
+        mode, message, directBotMention, unprefixedRequest, nativeGroup,
       );
       const internalPrefixedRequest = mode.personalSubstitute.transport === 'platform'
         && admission.gate.explicitPrefix && !!prefix?.text

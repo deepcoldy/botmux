@@ -16,6 +16,7 @@ import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
 import {
   personalSubstituteNativeGroupActive,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
   type PersonalSubstituteGlobalConfig,
@@ -25,6 +26,10 @@ import {
   personalSubstituteSessionLaneForReadOnly,
 } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
+import {
+  createPersonalSubstituteInboundDelivery,
+  PersonalSubstituteMessageDedupLedger,
+} from '../src/core/personal-substitute-inbound.js';
 
 // 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
 // 断言的是准入结果和 trigger 变异，不是实现文本。
@@ -79,6 +84,7 @@ async function admit(
   personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
     personalSubstituteNativeGroupActive,
+    personalSubstituteNativeP2pActive,
     personalSubstituteNativeP2pOwner,
     personalSubstituteNativeP2pOwnerTransport,
     isPersonalSubstituteOwnerSender,
@@ -782,5 +788,68 @@ describe('native group owner self-trigger revalidation', () => {
       bridgeInbound,
     );
     expect(forwarded.rejection).toBe('personal_gate_chat_not_allowed');
+  });
+});
+
+describe('native P2P delivery trigger daemon revalidation', () => {
+  const settings: Partial<PersonalSubstituteGlobalConfig> = {
+    transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['/bot'],
+    enableDm: true, chatScope: 'all', readOnlyTools: true,
+  };
+
+  async function nativeP2pTriggerFromDelivery(
+    targets: PersonalSubstituteGlobalConfig['targets'] = [
+      { openId: 'ou_owner_a' },
+      { openId: 'ou_owner_a', userId: 'owner-user' },
+    ],
+  ) {
+    const current = mode(true, {
+      ...settings,
+      targets,
+    });
+    let routed: any;
+    const capture = async (_data: unknown, ctx: any) => {
+      ctx.ingressAdmission.admitted = true;
+      routed = ctx;
+    };
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a', resolveMode: () => current,
+      ownsSession: () => false, handleNewTopic: capture, handleThreadReply: capture,
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(),
+        isKnownOwnerEcho: () => false, isPaused: () => false,
+        ownerSpokeAt: () => undefined, noteOwnerSpoke: vi.fn(),
+      },
+    });
+    await delivery({
+      eventId: 'native-p2p-alias', providerMessageId: 'om_native_p2p_alias',
+      openMessageId: 'om_native_p2p_alias', chatId: 'oc_chat',
+      providerChatId: 'oc_chat', openChatId: 'oc_chat',
+      chatType: 'p2p', chatMode: 'direct', isExternal: false,
+      sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+      mentions: [], text: '/bot answer', hasAttachments: false, createdAtMs: Date.now(),
+    }, { nativeP2p: true, self: { openId: 'ou_owner_a' }, ownerOutboundEcho: false });
+    expect(routed?.substituteTrigger).toBeTruthy();
+    return { current, trigger: routed.substituteTrigger as SubstituteTrigger };
+  }
+
+  it('keeps a same-open_id userId alias on the ingress owner lane', async () => {
+    const { current, trigger } = await nativeP2pTriggerFromDelivery();
+    expect(trigger.sessionLane).toBe('owner');
+    const result = await admit(trigger, current, { personalBridgeInbound: true });
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('owner');
+  });
+
+  it('rejects a partially matching P2P identity with a conflicting secondary ID', async () => {
+    const { current, trigger } = await nativeP2pTriggerFromDelivery([
+      { openId: 'ou_owner_a', userId: 'owner-user' },
+      { openId: 'ou_owner_a', userId: 'owner-user' },
+    ]);
+    trigger.personalEvidence!.sender = {
+      openId: 'ou_owner_a', userId: 'wrong-user', senderType: 'user', isSelf: false,
+    };
+    const result = await admit(trigger, current, { personalBridgeInbound: true });
+    expect(result.rejection).toBe('personal_native_p2p_changed');
   });
 });

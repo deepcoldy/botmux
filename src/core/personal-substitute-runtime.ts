@@ -15,6 +15,7 @@ import {
   hasFixedSelfChatSignature,
   requiresPersonalSubstitutePrefix,
   ownerBangChatAllowed,
+  personalSubstituteNativeP2pOwner,
   personalSubstituteScopeRejection,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
@@ -552,9 +553,12 @@ export function evaluatePersonalSubstituteGate(
     if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments
         || (input.bridge.chatMode !== 'group' && input.bridge.chatMode !== 'topic')) return denied('chat_not_allowed');
     const nativeGroupOwner = input.bridge?.nativeGroup === true && nativeGroupOwnerSender;
+    const groupOwnerOpenId = input.bridge?.nativeGroup === true
+      ? personalSubstituteNativeP2pOwner({ targets: mode.targets })?.openId
+      : boundOwner(mode.targets);
     if (sender.senderType !== 'user'
         || (!senderOpenId && !nativeGroupOwner)
-        || (!boundOwner(mode.targets) && !nativeGroupOwner)) {
+        || !groupOwnerOpenId) {
       return denied('sender_ignored');
     }
     if (!ownerSender && config.readOnlyTools === false) return denied('disabled');

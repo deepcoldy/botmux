@@ -5857,7 +5857,7 @@ async function prepareSubstituteModeAdmission(
       if (nativeP2p) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
         if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
-            || !nativeOwner?.openId
+            || ownerIdentityConflict || !nativeOwner?.openId
             || nativeOwner.openId !== trigger.target.openId) return 'personal_native_p2p_changed';
       }
       if (nativeGroup) {
@@ -6024,11 +6024,13 @@ async function prepareSubstituteModeAdmission(
   } : undefined;
   if (mode?.personalSubstitute) {
     const evidenceSender = trigger.personalEvidence?.sender;
-    const nativeGroupOwnerSender = trigger.personalEvidence?.bridge?.nativeGroup === true
-      && !!evidenceSender
+    const evidenceBridge = trigger.personalEvidence?.bridge;
+    const nativeDirectOwnerSender = !!evidenceSender
+      && (evidenceBridge?.nativeP2p === true || evidenceBridge?.nativeGroup === true)
+      && !personalSubstituteOwnerIdentityConflict(mode.targets, evidenceSender)
       && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender);
     const ownerSender = !!trigger.personalEvidence
-      && (isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender) || nativeGroupOwnerSender);
+      && (isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender) || nativeDirectOwnerSender);
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;

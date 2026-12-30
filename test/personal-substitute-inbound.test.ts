@@ -479,6 +479,50 @@ describe('personal bridge admission without a Bot in chat', () => {
     expect(result).toMatchObject({ ok: true, readOnly: true });
   });
 
+  it('derives all-internal native mentions and colleague admission across same-open_id targets', () => {
+    const targets = [
+      { openId: 'ou_owner', unionId: 'on_owner', name: 'Owner' },
+      { openId: 'ou_owner', unionId: 'on_owner', userId: 'owner-user', name: 'Owner' },
+    ];
+    for (const testCase of [
+      {
+        id: 'owner', sender: { userId: 'owner-user', senderType: 'user', isSelf: false }, readOnly: false,
+      },
+      {
+        id: 'colleague', sender: { openId: 'ou_colleague', senderType: 'user', isSelf: false }, readOnly: true,
+      },
+    ] as const) {
+      const result = admitPersonalSubstituteInboundMessage({
+        larkAppId: 'cli_target',
+        message: message({
+          eventId: `native-all-internal-${testCase.id}`,
+          providerMessageId: `om_native_all_internal_${testCase.id}`,
+          openMessageId: `om_native_all_internal_${testCase.id}`,
+          sender: testCase.sender,
+          mentions: [{ openId: 'ou_owner', name: 'Owner' }],
+          text: '@Owner /bot hello',
+        }),
+        mode: mode({
+          targets,
+          transport: 'platform',
+          inboundTransport: 'auto',
+          chatScope: 'all',
+          triggerPrefixes: ['/bot'],
+        }),
+        nativeGroup: true,
+        deps: {
+          dedup: new PersonalSubstituteMessageDedupLedger(),
+          now: () => NOW,
+          isKnownOwnerEcho: () => false,
+          isPaused: () => false,
+          ownerSpokeAt: () => undefined,
+        },
+      });
+      expect(result).toMatchObject({ ok: true, readOnly: testCase.readOnly, promptText: 'hello' });
+      if (result.ok) result.completeClaim('ignored');
+    }
+  });
+
   it('recognizes a userId-only native owner copy of a committed outbox echo', () => {
     const content = JSON.stringify({ text: '/bot answer' });
     const handle = notePersonalSubstituteOwnerOutbound(

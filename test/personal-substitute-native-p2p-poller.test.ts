@@ -36,6 +36,7 @@ import {
 } from '../src/services/session-store.js';
 import { registerBot } from '../src/bot-registry.js';
 import { nativeP2pAdmissionWrite } from '../src/core/personal-substitute-native-p2p-admission.js';
+import { buildOwnerMarkdownPostPayload } from '../src/core/owner-send-markdown-post.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const BOT = {
@@ -557,6 +558,70 @@ describe('native private-Bot P2P adaptive polling', () => {
       expect(noteOwnerSpoke).toHaveBeenCalledTimes(1);
       expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_direct'], NOW + 2);
       expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')?.settledMessageIds.has('om_rest_echo')).toBe(true);
+    } finally {
+      await poller.stop();
+      initSessionStore('cli_native_test_cleanup');
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
+    }
+  });
+
+  it('suppresses a committed rich-post echo from a non-first target alias without recording presence', async () => {
+    const dataDir = directory();
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = dataDir;
+    const store = new PersonalSubstituteNativeP2pStore(dataDir);
+    const payload = buildOwnerMarkdownPostPayload({ body: 'ordinary AI answer', signature: '' });
+    expect(payload.msg_type).toBe('post');
+    const { notePersonalSubstituteOwnerOutbound, commitPersonalSubstituteOwnerOutbound } = await import('../src/services/personal-substitute-state-store.js');
+    const echoHandle = notePersonalSubstituteOwnerOutbound(
+      'cli_native', 'native-p2p-alias-post-echo', payload.msg_type, payload.content, ['oc_direct'],
+      { openId: OWNER.openId, unionId: OWNER.unionId }, NOW,
+    );
+    expect(commitPersonalSubstituteOwnerOutbound(echoHandle)).toBe(true);
+    const mode = nativeMode({
+      transport: 'platform', inboundTransport: 'auto', chatScope: 'all', ownerSendSignature: '',
+      targets: [
+        { openId: OWNER.openId, unionId: OWNER.unionId, name: OWNER.name },
+        OWNER,
+      ],
+    });
+    const handleNewTopic = vi.fn(async () => {});
+    const noteOwnerSpoke = vi.fn();
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => mode,
+      ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined, noteOwnerSpoke,
+      },
+    });
+    const seen: ImUserBridgeInboundMessage[] = [];
+    const echo = {
+      ...rawMessage('om_rest_alias_post_echo', NOW + 1, '', OWNER.openId, true),
+      sender: { id: OWNER.userId, id_type: 'user_id', sender_type: 'user' },
+      msg_type: 'post', body: { content: payload.content },
+    };
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
+        : { status: 200, json: { code: 0, data: { items: [echo], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async (message, context?: unknown) => {
+      seen.push(message);
+      await delivery(message, context as any);
+    }, { readMode: () => mode }));
+    poller.start();
+    try {
+      await eventually(() => expect(
+        store.cursor('cli_native', 'ou_owner', 'oc_direct')?.settledMessageIds.has('om_rest_alias_post_echo'),
+      ).toBe(true));
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.sender).toMatchObject({ userId: OWNER.userId, isSelf: false });
+      expect(seen[0]!.postContent).toBe(payload.content);
+      expect(noteOwnerSpoke).not.toHaveBeenCalled();
+      expect(handleNewTopic).not.toHaveBeenCalled();
     } finally {
       await poller.stop();
       initSessionStore('cli_native_test_cleanup');
