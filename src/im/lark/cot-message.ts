@@ -864,6 +864,19 @@ export function cotThinkingEnabled(ds: DaemonSession): boolean {
   }
 }
 
+/** 原生思考气泡是否显示工具节点：bot 级 `replyCardShowTools`，默认 ON，显式 false
+ *  时不产生任何工具事件（TOOL_CALL_START/ARGS/END/RESULT），只剩思考摘要与旁白。
+ * `/cot show`（`ds.cotForced`）是用户显式召唤的一轮，照常显示工具节点。
+ * 每个 entry 现场读注册表，改配置下一批推送即生效。 */
+export function cotToolCallsEnabled(ds: DaemonSession): boolean {
+  if (ds.cotForced) return true;
+  try {
+    return getBot(ds.larkAppId).config.replyCardShowTools !== false;
+  } catch {
+    return true;
+  }
+}
+
 function shouldStripCotSentinels(ds: Pick<DaemonSession, 'session'> & Partial<Pick<DaemonSession, 'initConfig'>>): boolean {
   return !ds.session.adoptedFrom && !ds.initConfig?.adoptMode;
 }
@@ -880,11 +893,13 @@ export function sanitizeCotText(text: string, stripSentinels = true): string {
   return cleaned.trim().length > 0 ? cleaned : '';
 }
 
-function hasVisibleCotEntries(entries: readonly CotEntry[], showThinking: boolean, stripSentinels = true): boolean {
+/** 本轮还有没有能显示的内容。工具类 entry（tool_call / tool_result）只有在
+ *  `replyCardShowTools !== false` 时才算可见。 */
+function hasVisibleCotEntries(entries: readonly CotEntry[], showThinking: boolean, showTools: boolean, stripSentinels = true): boolean {
   return entries.some(entry => {
     if (entry.kind === 'thinking') return showThinking;
     if (entry.kind === 'text') return sanitizeCotText(entry.text, stripSentinels).length > 0;
-    return true;
+    return showTools;
   });
 }
 
@@ -1749,6 +1764,9 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     return events;
   }
   if (entry.kind === 'tool_call') {
+    // `replyCardShowTools=false` 时本轮不产生任何工具事件，也不补占位 reasoning
+    // （占位本身就是工具节点的父节点，没有工具就没有占位的理由）。
+    if (!cotToolCallsEnabled(ds)) return [];
     // 必须在构造 TOOL_CALL_START 之前求值：开启 thinking 且尚无父节点时补占位，
     // 关闭 thinking 时不伪造占位 reasoning，让工具节点直接顶层展示。
     const placeholder = !state.lastParentId && cotThinkingEnabled(ds)
@@ -1796,6 +1814,14 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       ...toolCallArgsEvents(entry.id, entry.args, parentMessageId, state),
       ev('TOOL_CALL_END', { toolCallId: entry.id, ...parentField }, state),
     ];
+  }
+  // `replyCardShowTools=false` 时工具节点整体不存在：清掉本轮的关联状态即可，
+  // 不产生任何事件。
+  if (!cotToolCallsEnabled(ds)) {
+    state.resultLanguages?.delete(entry.id);
+    state.toolCallScripts?.delete(entry.id);
+    state.toolParentIds?.delete(entry.id);
+    return [];
   }
   // TOOL_CALL_RESULT settles the tool node. Empty results still need a compact
   // completion marker so the Feishu renderer does not leave the node spinning.
@@ -1853,6 +1879,14 @@ function closeDisabledCot(ds: DaemonSession, state: CotState): void {
   void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
 }
 
+/** 原生通道当前还有没有能显示的内容。思考或工具可见时照旧建气泡（ordering barrier
+ *  不变）；两者都被关掉时只剩旁白 —— 旁白还没到就不建气泡，等它到达再补建，
+ *  这样空探针不会白烧一次飞书 API。 */
+function cotChannelHasContent(ds: DaemonSession, state: CotState): boolean {
+  if (cotThinkingEnabled(ds) || cotToolCallsEnabled(ds)) return true;
+  return hasVisibleCotEntries(state.pendingEntries ?? [], false, false, shouldStripCotSentinels(ds));
+}
+
 /** Single publisher for creation, ordered process events and terminal cleanup. */
 async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   if (state.pumping) return;
@@ -1875,6 +1909,19 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
             state.disabled = true;
             break;
           }
+        }
+        // 通道里还没有能显示的内容（思考与工具都被关掉、旁白尚未到达）→ 不建气泡、
+        // 不发 PUT。空探针因此不白烧飞书 API；旁白到达后再补建这一轮的气泡。
+        if (!cotChannelHasContent(ds, state)) {
+          // 丢弃这批不可见 entry：下一次快照是累积的，重放也不会重复或丢失。
+          state.pendingEntries = undefined;
+          state.releasePublication?.();
+          if (state.finishStatus) {
+            // 本回合自始至终没有可见内容：直接收尾，不建消息也不发 PUT。
+            state.settled = true;
+            logger.info(`[cot] skipped empty cot turn=${state.turnId.substring(0, 24)}`);
+          }
+          break;
         }
         reserveCreateIntent(ds, state);
         await apiCreate(ds, state);
@@ -2052,7 +2099,7 @@ export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate, wai
   if (!acceptsDetails(ds, msg) || ds.cotForced) return 'native';
   const key = turnKeyOf(msg);
   if (earlyTerminals.get(ds)?.has(key) || retiredKeys.get(ds)?.includes(key)) return 'deferred';
-  if (!hasVisibleCotEntries(msg.entries, cotThinkingEnabled(ds), shouldStripCotSentinels(ds))) return 'deferred';
+  if (!hasVisibleCotEntries(msg.entries, cotThinkingEnabled(ds), cotToolCallsEnabled(ds), shouldStripCotSentinels(ds))) return 'deferred';
   const previous = currentDetails(ds);
   if (!waitingForCard && cotEnabled(ds)) {
     if (!previous?.opened) appDetails.delete(ds);
@@ -2200,13 +2247,15 @@ function publishThinkingUpdate(
   if (state?.settled) return true; // late updates after terminal: swallow
   if (!state) {
     const showThinking = cotThinkingEnabled(ds);
+    const showTools = cotToolCallsEnabled(ds);
     const stripSentinels = shouldStripCotSentinels(ds);
     // Avoid creating an empty CoT bubble when a real thinking_update batch
-    // carries only filtered-out entries (e.g. hidden `thinking` or sentinel-only
-    // text). Empty-entry probes from `prepareCotMessageBeforeReply` in unified
-    // mode still create the ordering barrier before the reply card so later
-    // tool calls and narration are not permanently lost.
-    if (msg.entries.length > 0 && !hasVisibleCotEntries(msg.entries, showThinking, stripSentinels)) {
+    // carries only filtered-out entries (e.g. hidden `thinking`, hidden tool
+    // calls or sentinel-only text). Empty-entry probes from
+    // `prepareCotMessageBeforeReply` in unified mode still create the ordering
+    // barrier before the reply card so later tool calls and narration are not
+    // permanently lost.
+    if (msg.entries.length > 0 && !hasVisibleCotEntries(msg.entries, showThinking, showTools, stripSentinels)) {
       return false;
     }
     state = {

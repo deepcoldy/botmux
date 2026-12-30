@@ -2822,7 +2822,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   cotShowThinking?: boolean;
   /** Legacy tool-output preference; false still suppresses result bodies. */
   thinkingCardToolResult?: boolean;
-  /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
+  /** Show tool-call nodes in unified reply cards and in the native CoT bubble.
+   *  Default on; false keeps thinking text and mid-turn narration but emits no
+   *  tool node at all (an explicit `/cot show` still reveals them for one turn). */
   replyCardShowTools?: boolean;
   /**
    * Unified reply cards: what to do with a normally finished turn's「执行过程」

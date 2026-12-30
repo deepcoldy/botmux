@@ -232,6 +232,65 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it('creates no native CoT message and no PUT for a tool-only turn when cotShowThinking and replyCardShowTools are both off', async () => {
+    bot.config.cotEnabled = false;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '隐藏思考' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"README.md"}' },
+        { kind: 'tool_result', id: 'tc1', result: 'ok' },
+      ],
+    });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    await updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'terminal', phase: 'completed' }, send);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+
+    // Nothing to show → no CoT entity and no Feishu write at all.
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(0);
+    expect(events()).toHaveLength(0);
+    // The answer card still carries the turn.
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps only the narration in the native bubble when replyCardShowTools is off', async () => {
+    bot.config.cotEnabled = false;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '隐藏思考' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"README.md"}' },
+        { kind: 'tool_result', id: 'tc1', result: 'ok' },
+        { kind: 'text', text: '已读取文档' },
+      ],
+    });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    await updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'terminal', phase: 'completed' }, send);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+
+    const evs = events();
+    expect(evs.some(e => e.type.startsWith('TOOL_CALL_'))).toBe(false);
+    expect(evs.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    expect(evs.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['已读取文档']);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['create', 'prologue'] as const)('waits for a slow native %s before publishing the first answer', async stage => {
     bot.config.replyCardNativeCot = true;
     const order: string[] = [];

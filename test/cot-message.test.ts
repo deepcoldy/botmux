@@ -2775,3 +2775,95 @@ describe('AG-UI event ordering and tool call parent binding', () => {
   });
 });
 
+describe('replyCardShowTools gate on the native CoT bubble', () => {
+  const tool = { kind: 'tool_call', id: 'c1', name: 'Bash', args: '{"command":"ls"}' };
+  const result = { kind: 'tool_result', id: 'c1', result: 'ok' };
+  const hidden = { cotEnabled: true, cotShowThinking: false, replyCardShowTools: false };
+
+  it('creates no bubble and no API call for a tool-only turn when replyCardShowTools is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: hidden } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([tool, result]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(orphanDir)).toBe(false);
+  });
+
+  it('keeps the narration but drops every tool node when replyCardShowTools is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: hidden } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('内部推理'), tool, result, say('公开进度')]))).toBe(true);
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+
+    const events = pushedEvents();
+    expect(events.map(e => e.type)).toEqual([
+      'RUN_STARTED',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+      'RUN_FINISHED',
+    ]);
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['公开进度']);
+  });
+
+  it('creates no CoT message and no PUT for a tool-only unified turn when thinking and tools are both hidden', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { ...hidden, replyCardNativeCot: true } } as any);
+    const ds = makeDs();
+    // The unified ordering barrier probe must not create a bubble on its own.
+    expect(await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn1' })).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // The update is accepted (the turn's state already exists) but nothing is
+    // published: no visible entry means no bubble and no PUT.
+    expect(handleCotThinkingUpdate(ds, upd([think('内部推理'), tool, result]), 'unified')).toBe(true);
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(orphanDir)).toBe(false);
+  });
+
+  it('creates the bubble for narration that arrives after the unified barrier probe was skipped', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { ...hidden, replyCardNativeCot: true } } as any);
+    const ds = makeDs();
+    expect(await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn1' })).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    expect(handleCotThinkingUpdate(ds, upd([think('内部推理'), say('公开进度')]), 'unified')).toBe(true);
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+
+    const events = pushedEvents();
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['公开进度']);
+    expect(events.some(e => e.type.startsWith('TOOL_CALL_'))).toBe(false);
+    expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    expect(events.at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it('keeps the tool nodes when replyCardShowTools is unset', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([say('先跑一步'), tool]));
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_START')).toBe(true);
+  });
+
+  it('lets an explicit /cot show summon the hidden tool nodes for one turn', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: hidden } as any);
+    const ds = makeDs({ cotForced: true });
+    handleCotThinkingUpdate(ds, upd([tool, result]));
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    const events = pushedEvents();
+    expect(events.some(e => e.type === 'TOOL_CALL_START')).toBe(true);
+    expect(events.some(e => e.type === 'TOOL_CALL_RESULT')).toBe(true);
+  });
+});
+
