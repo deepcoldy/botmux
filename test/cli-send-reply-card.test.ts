@@ -1509,6 +1509,42 @@ describe('real CLI send into a running reply card', () => {
     }
   }, 35_000);
 
+  it('degrades footer feedback through a real CLI send when capability checking fails', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-send-footer-feedback-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: key.sessionId, turnId: key.turnId,
+      }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'legacy',
+        feedback: { enabled: true, audience: 'everyone', buttonPlacement: 'footer' },
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'claude-code', larkAppId: key.larkAppId,
+        chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      mkdirSync(join(dataDir, 'botmux-feedback.sqlite'));
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Footer feedback'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 30_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const request = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)))[0];
+      const card = JSON.parse(request.body.content);
+      const feedback = card.body.elements.find((element: any) => element.element_id === 'botmux_feedback');
+      expect(feedback).toBeDefined();
+      expect(feedback.columns[0].elements[0].size).toBeUndefined();
+      expect(String(result.stderr)).toContain('capability_check_failed');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 35_000);
+
   it.concurrent.each([
     ['isolated (no host secret): hands the row to the daemon', false],
     // A CLI's own sandbox (e.g. a workspace-write policy) can deny the store
