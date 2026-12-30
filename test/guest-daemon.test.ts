@@ -6,6 +6,7 @@ import { decideGuestTask, handleTieredTurn, startGuestGovernance } from '../src/
 import { cardDecision, topicDecision } from '../src/core/guest-governance/ingress.js';
 import { SubstituteOwnerSendError } from '../src/core/substitute-owner-reply.js';
 import type { GuestAgentRequest } from '../src/core/guest-governance/workflow.js';
+import { planPersonalReplyForAdmission } from '../src/core/personal-substitute-reply-plan.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
 const state = vi.hoisted(() => ({
@@ -65,8 +66,7 @@ vi.mock('../src/im/lark/client.js', () => {
   };
 });
 
-const input = (sender: string, text = 'investigate') => {
-  const messageId = 'om_input';
+const input = (sender: string, text = 'investigate', messageId = 'om_input') => {
   const data = { sender: { sender_type: 'user', sender_id: { open_id: sender } },
     message: { chat_type: 'group', message_type: 'text', chat_id: 'oc_test', root_id: 'om_topic', message_id: messageId,
       parent_id: 'om_quote', content: JSON.stringify({ text }) } };
@@ -81,8 +81,8 @@ const input = (sender: string, text = 'investigate') => {
   return { data, ctx };
 };
 const write = { tool: 'modify', target: 'repository', parameters: { branch: 'release' } };
-const approve = async () => {
-  const card = JSON.parse(state.ask.mock.calls[0][2]);
+const approve = async (callIndex = 0) => {
+  const card = JSON.parse(state.ask.mock.calls[callIndex][2]);
   const decision = cardDecision(state.app, { operator: { open_id: 'ou_owner' },
     context: { open_chat_id: 'oc_dm', open_message_id: 'om_card' }, action: { value: card.elements[1].actions[0].value } })!;
   return decideGuestTask(decision.id, decision.input);
@@ -281,22 +281,29 @@ it('can retry service initialization after a rejected binding load', async () =>
   expect(state.ask).toHaveBeenCalledOnce();
 });
 
-function peerQuestion(external = false) {
-  const { data, ctx } = input('ou_guest');
-  const { messageId, chatId } = ctx;
-  Object.assign(data.message, { chat_type: 'p2p', root_id: undefined, parent_id: undefined });
-  Object.assign(ctx, { chatType: 'p2p', personalBridgeInbound: true, anchor: messageId });
+function peerQuestion(external = false, messageId = 'om_input', text = 'investigate', nativeP2p = false, rootId?: string) {
+  const { data, ctx } = input('ou_guest', text, messageId);
+  const { chatId } = ctx;
+  Object.assign(data.message, { chat_type: 'p2p', root_id: rootId, parent_id: undefined });
+  const plan = nativeP2p ? planPersonalReplyForAdmission({
+    enabled: true, targetBotAppId: state.app, tieredAccessEnabled: true, targets: [{ openId: 'ou_owner' }],
+    chatScope: 'all', enableDm: true, dmReplyMode: 'thread', transport: 'platform', inboundTransport: 'plugin',
+  }, { chatId, messageId, chatType: 'p2p', chatMode: 'direct', rootMessageId: rootId }, { nativeP2p: true }) : undefined;
+  Object.assign(ctx, { chatType: 'p2p', personalBridgeInbound: true, anchor: plan?.anchor ?? messageId,
+    ...(plan ? { scope: plan.scope } : {}) });
   const trigger = ctx.substituteTrigger!;
   const p2pPeer = { chatId, peerOpenId: 'ou_guest', isExternal: external, isOwnerSelfChat: false };
-  const target = { mode: 'thread' as const, rootMessageId: messageId };
+  const target = plan?.target ?? { mode: 'thread' as const, rootMessageId: messageId };
   trigger.personalEvidence!.chatType = 'p2p';
   trigger.personalEvidence!.bridge = {
     external, chatMode: 'direct', providerChatId: chatId, providerMessageId: messageId, p2pPeer,
-    replyPlan: { scope: 'thread', anchor: messageId, target },
+    ...(rootId ? { rootMessageId: rootId } : {}),
+    replyPlan: plan ?? { scope: 'thread', anchor: messageId, target },
   };
   trigger.ownerPolicy = { personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
     personalBridge: { providerChatId: chatId, source: { chatId, chatType: 'p2p', chatMode: 'direct', messageId,
-      ...(!external ? { internal: true as const } : {}), senderOpenId: 'ou_guest', p2pPeer, replyTarget: target } } };
+      ...(!external ? { internal: true as const } : {}), senderOpenId: 'ou_guest', p2pPeer, replyTarget: target,
+      ...(rootId ? { rootMessageId: rootId } : {}) } } };
   return { data, ctx };
 }
 
@@ -335,6 +342,36 @@ it.each(['running', 'awaiting approval', 'disabled', 'cancelled'])('handles a pr
     if (scenario === 'disabled') expect(await finished).toBe('guest_deadline');
     else await finished;
   }
+});
+
+it.each([undefined, 'om_shared_root'])('separates native chat continuity from per-question approval identity across restart (shared root: %s)', async rootId => {
+  state.humanDm = true;
+  const first = peerQuestion(false, 'om_first', 'first write request', true, rootId);
+  expect(first.ctx).toMatchObject({ anchor: first.ctx.chatId, scope: 'chat' });
+  await handleTieredTurn(first.data, first.ctx, async () => undefined, false);
+  expect(state.ask).toHaveBeenCalledOnce();
+  expect(await approve()).toBe(true);
+  await vi.waitFor(() => expect(state.answer).toHaveBeenCalledOnce());
+  expect(state.execute).toHaveBeenCalledOnce();
+
+  close();
+  await Promise.resolve();
+  close = startGuestGovernance(state.app);
+
+  const second = peerQuestion(false, 'om_second', 'an independent write request', true, rootId);
+  expect(second.ctx).toMatchObject({ anchor: second.ctx.chatId, scope: 'chat' });
+  await handleTieredTurn(second.data, second.ctx, async () => undefined, false);
+  expect(state.ask).toHaveBeenCalledTimes(2);
+  const secondCard = JSON.parse(state.ask.mock.calls[1][2]);
+  expect(JSON.stringify(secondCard)).not.toContain('扩大范围');
+  expect(state.agent.mock.calls.map(([request]) => request.origin.rootId))
+    .toEqual(['om_first', 'om_first', 'om_second']);
+  expect(state.agent.mock.calls.map(([request]) => request.origin.messageId))
+    .toEqual(['om_first', 'om_first', 'om_second']);
+
+  expect(await approve(1)).toBe(true);
+  await vi.waitFor(() => expect(state.answer).toHaveBeenCalledTimes(2));
+  expect(state.execute).toHaveBeenCalledTimes(2);
 });
 
 it('uses the approval workflow for internal human DMs even when groups are not tiered', async () => {

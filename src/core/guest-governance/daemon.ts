@@ -255,7 +255,12 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   if (plan && (plan.anchor !== ctx.anchor || plan.scope !== ctx.scope
       || data.message.root_id !== evidence.bridge?.rootMessageId || data.message.parent_id !== evidence.bridge?.parentMessageId
       || data.message.thread_id !== evidence.bridge?.threadId)) return true;
-  const rootId = plan?.anchor ?? (data.message.root_id || ctx.recoveredThreadRootId || quote || messageId);
+  // A chat-scoped native DM shares its CLI session, not its approval task.
+  // Only a verified thread plan inherits the thread root; each direct question
+  // keeps its own message identity even when it carries a quote/root marker.
+  const rootId = plan
+    ? plan.scope === 'thread' ? plan.anchor : messageId
+    : data.message.root_id || ctx.recoveredThreadRootId || quote || messageId;
   const messages = chatType === 'group' && !evidence?.bridge ? await contextFor(appId, chatId, rootId, quote) : [];
   const { workflow, ledger, snapshot } = await service(appId);
   if (JSON.stringify(mode) !== JSON.stringify(resolveEffectiveSubstituteMode(appId))) return true;
