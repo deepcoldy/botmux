@@ -3437,6 +3437,24 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
   });
 
+  it('degrades footer feedback through daemon final_output when capability checking fails', async () => {
+    const sessionReply = vi.fn(async () => 'om_footer_capability');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.session.ownerOpenId = 'ou_requester';
+    ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+    mkdirSync(join(config.session.dataDir, 'botmux-feedback.sqlite'));
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+
+    __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+    const card = JSON.parse(String(sessionReply.mock.calls[0][1]));
+    const feedback = card.body.elements.find((element: any) => element.element_id === 'botmux_feedback');
+    expect(feedback).toBeDefined();
+    expect(feedback.columns[0].elements[0].size).toBeUndefined();
+  });
+
   it('uses the worker-start feedback policy snapshot after live config is disabled', async () => {
     const sessionReply = vi.fn(async () => 'om_snapshot_feedback');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
