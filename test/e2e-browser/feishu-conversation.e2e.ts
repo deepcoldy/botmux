@@ -264,6 +264,13 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
         }
       }
     }
+    // Depth is meaningful only between an untitled shared ancestor and one
+    // independently titled surface. Multiple titled nested panels are just as
+    // ambiguous as siblings: an outer tag can be inherited from the inner one.
+    const panelsWithOwnTitle = tiedPanels.filter((panel) => titles.some((titleEl) =>
+      panel.contains(titleEl) && !tiedPanels.some((other) =>
+        other !== panel && panel.contains(other) && other.contains(titleEl))));
+    if (panelsWithOwnTitle.length > 1) return '';
     // Compute the maximum depth first: several composers can share a shallow
     // outer panel, and an early equal-depth return would otherwise depend on
     // DOM order and skip a deeper nested panel that appears later.

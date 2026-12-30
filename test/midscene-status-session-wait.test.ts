@@ -746,7 +746,6 @@ if (hasChromium) {
       await expectRejects(`
         <div id="main">
           <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
-            <div class="panel-title" style="height:48px;"><span>话题</span></div>
             <div class="msg">${TAG} probe</div>
             <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
             <div id="staleNested" style="position:absolute;left:2000px;top:0;width:700px;height:100%;">
@@ -766,7 +765,6 @@ if (hasChromium) {
       await expectRejects(`
         <div id="main">
           <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
-            <div class="panel-title" style="height:48px;"><span>话题</span></div>
             <div class="msg">${TAG} probe</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
@@ -798,6 +796,24 @@ if (hasChromium) {
             <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects nested independently titled panels when the outer tag is virtualized', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            <div id="staleNested">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">${TAG} probe</div>
+              <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
           </div>
         </div>`);
     }, 30_000);
