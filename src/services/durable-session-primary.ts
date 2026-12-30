@@ -147,7 +147,18 @@ function preserveRemoteBackendLineage(current: Session, next: Session): Session 
     && incoming.generation >= prior && !conflictsWithRemoteBinding(current, next)) {
     return next;
   }
-  return { ...next, remoteBackendState: current.remoteBackendState };
+  // Keep the same remote-owned fields together as commitDurableLarkRemoteSnapshot.
+  // Missing values on either side matter: an old snapshot must neither erase
+  // current recovery data nor resurrect a turn the current owner has cleared.
+  const keepFailure = current.lastFailedTurn?.recoveredRemoteTurn || next.lastFailedTurn?.recoveredRemoteTurn;
+  return {
+    ...next,
+    remoteBackendState: current.remoteBackendState,
+    remoteRunnerUsage: current.remoteRunnerUsage,
+    openTodos: current.openTodos,
+    activeTurnOwners: current.activeTurnOwners,
+    lastFailedTurn: keepFailure ? current.lastFailedTurn : next.lastFailedTurn,
+  };
 }
 
 /** Full local snapshots can lag both independently committed checkpoints.

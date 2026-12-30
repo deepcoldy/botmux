@@ -1108,6 +1108,87 @@ describe('durable-session-primary hardening', () => {
     const key = 'om_root::cli_test';
     const stale = { ...remote, generation: 2, remoteSessionId: 'rs-2' };
 
+    function remoteFields(generation: number) {
+      return {
+        remoteRunnerUsage: { generation, snapshot: { context: null, tokens: { in: generation, out: 1 } } },
+        openTodos: {
+          total: 1, done: 0, remaining: 1, hasInProgress: false,
+          items: [{ status: 'pending', text: 'plan-' + generation }],
+        },
+        activeTurnOwners: [{
+          turnId: 'owner-' + generation, recordedAtMs: generation,
+          caller: { requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_user', senderType: 'user' },
+        }],
+        lastFailedTurn: {
+          turnId: 'failed-' + generation, userPrompt: 'prompt', cliInput: 'cli', status: 'ambiguous',
+          failedAt: '2026-10-05T00:02:00.000Z', retryCount: 0, recoveredRemoteTurn: true,
+        },
+      } satisfies Partial<Session>;
+    }
+
+    it.each(['stale', 'omitted', 'unbound', 'conflict', 'invalid', 'newer', 'cleared'] as const)(
+      'keeps remote usage, todos and recovery data with their binding across checkpoint mode %s',
+      async mode => {
+        await withSqliteTempDir('botmux-checkpoint-recovery-', async dir => {
+          const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'));
+          const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+          try {
+            const seed = makeSession({ backendType: 'remote-runner', remoteBackendState: remote, ...remoteFields(5) });
+            await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: seed });
+            const incoming = {
+              stale: { remoteBackendState: stale, ...remoteFields(2) },
+              omitted: { remoteBackendState: stale },
+              unbound: {},
+              conflict: { remoteBackendState: { ...remote, remoteSessionId: 'other' }, ...remoteFields(2) },
+              invalid: { remoteBackendState: { ...remote, generation: 5.5 }, ...remoteFields(2) },
+              newer: { remoteBackendState: { ...remote, generation: 6, remoteSessionId: 'rs-6' }, ...remoteFields(6) },
+              cleared: { remoteBackendState: { ...remote, generation: 6, remoteSessionId: undefined } },
+            }[mode];
+            const message = makeMessage('om_pending');
+            const effort = makeEffort(message.messageId);
+            const session = makeSession({ backendType: 'remote-runner', ...incoming, codexEffortTaskConfirmations: [effort] });
+            expect((await checkpointDurableLarkSession({ facade, message, session })).kind).toBe('checkpointed');
+            const saved = parseDurablePrimarySessionRecord((await store.readSession(key))!).session;
+            const expected = mode === 'newer' || mode === 'cleared' ? session : seed;
+            expect(saved.codexEffortTaskConfirmations).toEqual([effort]);
+            expect(saved.remoteBackendState).toEqual(expected.remoteBackendState);
+            expect(saved.remoteRunnerUsage).toEqual(expected.remoteRunnerUsage);
+            expect(saved.openTodos).toEqual(expected.openTodos);
+            expect(saved.activeTurnOwners).toEqual(expected.activeTurnOwners);
+            expect(saved.lastFailedTurn).toEqual(expected.lastFailedTurn);
+          } finally {
+            await facade.stop();
+            await store.close();
+          }
+        });
+      },
+    );
+
+    it('does not resurrect cleared remote data or suppress an ordinary local failure', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        await admitDurableLarkSession({
+          facade, message: makeMessage('om_seed'), session: makeSession({ remoteBackendState: remote }),
+        });
+        const message = makeMessage('om_pending');
+        const session = makeSession({ remoteBackendState: stale, ...remoteFields(2) });
+        await checkpointDurableLarkSession({ facade, message, session });
+        const saved = parseDurablePrimarySessionRecord(records.get(key)!).session;
+        expect(saved.remoteBackendState).toEqual(remote);
+        expect(saved.remoteRunnerUsage).toBeUndefined();
+        expect(saved.openTodos).toBeUndefined();
+        expect(saved.activeTurnOwners).toBeUndefined();
+        expect(saved.lastFailedTurn).toBeUndefined();
+
+        const ordinary = { ...remoteFields(2).lastFailedTurn, turnId: 'local', recoveredRemoteTurn: undefined };
+        await checkpointDurableLarkSession({ facade, message, session: { ...session, lastFailedTurn: ordinary } });
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.lastFailedTurn?.turnId).toBe('local');
+      } finally {
+        await facade.stop();
+      }
+    });
+
     it.each([
       undefined, stale,
       { ...remote, generation: 5.5 },
