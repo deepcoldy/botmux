@@ -786,6 +786,8 @@ export class SuperAgentStore {
       .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
       .get(routerAppId) as { next_seq?: number } | undefined;
     const seq = seqRow ? Number(seqRow.next_seq) : 1;
+    // 异常迁移或手工修改可能留下非正计数器；T-0、T--1 均无法寻址。
+    if (seq < 1) throw new Error(`invalid superagent ticket sequence for ${routerAppId} at seq ${seq}`);
     // SQLite INTEGER 经 JS Number 读取；越过安全整数后工单 ID 无法被
     // normalizeTicketId 寻址，且 seq+1 会停止递增触发唯一键冲突。显式耗尽，不写精度丢失的计数器。
     if (!Number.isSafeInteger(seq) || seq >= MAX_SAFE_TICKET_SEQ) {

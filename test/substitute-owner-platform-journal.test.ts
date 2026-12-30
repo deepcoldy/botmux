@@ -141,7 +141,9 @@ describe('platform owner idempotent journal recovery', () => {
     const first = journal(dir);
     const saved = record(first);
     expect(first.claim(saved.id, 'old-owner')).toBe(true);
-    const source = { chatType: 'p2p' as const, messageId: 'om_legacy_source', internal: true as const };
+    // Keep this journal fixture on the group lane used by record(), chatId and
+    // target. An unauthenticated p2p source is invalid under all-human DM policy.
+    const source = { chatType: 'group' as const, messageId: 'om_legacy_source', internal: true as const };
     const patch: Partial<SubstituteOwnerFinalInput> = {
       global: { plugins: [], personalSubstitute: {
         enabled: true, targetBotAppId: 'cli_target', transport: 'platform', inboundTransport: 'plugin',
@@ -151,9 +153,10 @@ describe('platform owner idempotent journal recovery', () => {
         personal: true, transport: 'platform', personalOwner: { unionId: 'on_owner' },
         personalBridge: { providerChatId: 'oc_group', source },
       },
+      target: { mode: 'quote', rootMessageId: source.messageId },
     };
     const requestId = personalOwnerDeliveryRequestId('cli_target', 'on_owner', 'oc_group', source.messageId, 'final');
-    const target = JSON.stringify(['plain', 'oc_group']);
+    const target = JSON.stringify(['quote', source.messageId]);
     expect(first.beginPersonalDelivery(requestId, 'oc_group', 'final', target)).toBe(true);
     first.confirmPersonalDelivery(requestId, 'om_preexisting');
 

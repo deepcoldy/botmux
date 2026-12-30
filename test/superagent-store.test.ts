@@ -125,6 +125,25 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
   });
 
+  it.each([0, -2])('拒绝不可寻址的工单序号 %i，预占与直接建单均不改库', seq => {
+    const { dir, store } = createTempStore();
+    const db = openDatabaseSyncOrThrow(superAgentDbPath(dir));
+    const routerAppId = 'cli_router_a';
+    try {
+      db.prepare('INSERT INTO sa_ticket_seq (router_app_id, next_seq) VALUES (?, ?)').run(routerAppId, seq);
+      expect(() => store.reserveTicketId(routerAppId)).toThrow(/invalid.*sequence/);
+      expect(() => store.createTicket({ routerAppId, title: '不可寻址', originChatId: 'oc_dm_a' }))
+        .toThrow(/invalid.*sequence/);
+      expect(db.prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?').get(routerAppId))
+        .toMatchObject({ next_seq: seq });
+      expect(store.listTickets(routerAppId, { limit: 10 })).toEqual([]);
+      expect(store.reserveTicketId('cli_router_b')).toBe('T-1');
+    } finally {
+      db.close();
+      store.close();
+    }
+  });
+
 it('工单序号到达 JS 安全整数上限时显式耗尽，不生成无法寻址的 T-2^53', () => {
     const { dir, store } = createTempStore();
     const dbPath = superAgentDbPath(dir);

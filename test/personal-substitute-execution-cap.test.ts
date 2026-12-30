@@ -51,6 +51,40 @@ function newTopicSlash(text: string, personalBridgeInbound = true) {
 }
 
 describe('personal bridge execution cap after full command classification', () => {
+  it.each([
+    ['executeNewTopicSlash', true], ['executeNewTopicSlash', false],
+    ['executeThreadSlash', true], ['executeThreadSlash', false],
+  ] as const)('keeps /queue native P2P distinct from ordinary bridge traffic in %s (native=%s)', async (name, native) => {
+    const command = '/queue follow up';
+    const routed = { sessionReply: vi.fn() };
+    const commandDepsForInvocation = vi.fn((_input: { messageId: string; nativeP2pSubstituteInbound?: true }) => routed);
+    const scope = {
+      ...routingScope({}),
+      commandDepsForInvocation,
+      activeSessions: new Map([['route-key', { session: { cliId: 'codex-app', status: 'active' }, worker: { killed: false } }]]),
+      sessionKey: () => 'route-key',
+      mentionOpeningBotConfig: () => ({ cliId: 'codex-app' }),
+      getBot: () => ({ config: { cliId: 'codex-app' } }),
+      deriveSessionPhase: () => 'running',
+      isResumeRecoveryPlaceholder: () => false,
+      isRemoteBackendSession: () => false,
+      isPiDmResetRouteSurface: () => false,
+      isSyntheticPiDmResetTurn: () => false,
+      pendingTopicRepoRecoveryByOwner: () => false,
+    };
+    const execute = loadDaemonFunction(name, scope);
+    const slash = newTopicSlash(command);
+    expect(await execute({
+      ...slash, ctx: { ...slash.ctx, ...(native ? { nativeP2pSubstituteInbound: true } : {}) },
+      routingChatId: slash.chatId, getThreadSender: vi.fn(), botSteerRequested: false,
+    })).toBe(true);
+    const invocation = commandDepsForInvocation.mock.calls[0][0];
+    expect(invocation.messageId).toBe(slash.parsed.messageId);
+    expect(invocation.nativeP2pSubstituteInbound === true).toBe(native);
+    expect(scope.handleCommand).toHaveBeenCalledWith('/queue', slash.anchor,
+      expect.objectContaining({ messageId: slash.parsed.messageId }), routed, slash.larkAppId, undefined, expect.anything());
+  });
+
   it('caps new-topic cold-start raw content only after the full /goal decision', async () => {
     const full = '/goal ' + 'G'.repeat(CAP + 6000);
     const captured: Record<string, any> = {};

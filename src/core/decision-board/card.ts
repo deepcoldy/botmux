@@ -397,16 +397,17 @@ export interface TaskBoardCardInput {
   retired?: 'collapsed' | 'disabled';
 }
 
-/** 渲染已进行时长，只显示最大的一个单位。 */
-function taskDuration(createdAt: number, now: number, locale: Locale): string {
-  const minutes = Math.max(0, Math.floor((now - createdAt) / 60_000));
+/** 渲染已进行时长或距上次更新的时间，只显示最大的一个单位。 */
+function taskDuration(since: number, now: number, locale: Locale, mode: 'elapsed' | 'ago' = 'elapsed'): string {
+  const minutes = Math.max(0, Math.floor((now - since) / 60_000));
   if (minutes === 0) return locale === 'en' ? 'just now' : '刚刚';
   const value = minutes >= 1440 ? Math.floor(minutes / 1440) : minutes >= 60 ? Math.floor(minutes / 60) : minutes;
   if (locale === 'en') {
     const unit = minutes >= 1440 ? 'day' : minutes >= 60 ? 'hour' : 'minute';
-    return `${value} ${unit}${value === 1 ? '' : 's'}`;
+    return `${value} ${unit}${value === 1 ? '' : 's'}${mode === 'ago' ? ' ago' : ''}`;
   }
-  return `${value}${minutes >= 1440 ? '天' : minutes >= 60 ? '小时' : '分钟'}`;
+  const unit = minutes >= 1440 ? '天' : minutes >= 60 ? '小时' : '分钟';
+  return `${value}${unit}${mode === 'ago' ? '前' : ''}`;
 }
 
 function taskDoneButton(input: TaskBoardCardInput, item: BoardItem, cascadeDescendantCount = 0): Record<string, unknown> {
@@ -1351,6 +1352,15 @@ function compactOriginThreadTaskBoardCard(input: TaskBoardCardInput, config: Res
   });
 }
 
+function taskTimeCell(item: BoardItem, { now, locale, timeZone }: TaskBoardCardInput) {
+  const age = taskDuration(item.updatedAt, now, locale, 'ago');
+  const clock = formatBoardClock(item.updatedAt, timeZone);
+  const elapsed = taskDuration(item.createdAt, now, locale);
+  return taskLine(locale === 'en'
+    ? `Updated ${age} (${clock})\nElapsed ${elapsed}`
+    : `更新 ${age}（${clock}）\n已进行 ${elapsed}`);
+}
+
 function originTable(input: TaskBoardCardInput, config: ResolvedBoardCardConfig, data: OriginThreadMainTaskData) {
   const en = input.locale === 'en';
   const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
@@ -1380,8 +1390,7 @@ function originTable(input: TaskBoardCardInput, config: ResolvedBoardCardConfig,
         }
         case 'status':
           return taskLine(`<text_tag color='${{ decide: 'orange', accept: 'purple', active: 'blue', waiting: 'neutral' }[item.state as typeof TASK_BOARD_STATES[number]]}'>${labels[item.state]}</text_tag>${item.stage ? `\n${escapeNoticeMarkdown(clip(oneLine(item.stage), 80))}` : ''}`);
-        case 'time':
-          return taskLine(`${en ? 'Updated' : '更新'} ${formatBoardClock(item.updatedAt, input.timeZone)}\n${en ? 'Elapsed' : '已进行'} ${taskDuration(item.createdAt, input.now, input.locale)}`);
+        case 'time': return taskTimeCell(item, input);
         case 'threads': {
           const formatted = inline.map((link, index) => formatGroupedThreadLink(link, index, input, config));
           const lines = formatted.map(f => f.line);
@@ -1518,9 +1527,7 @@ function tableTaskBoardCard(input: TaskBoardCardInput, config: ResolvedBoardCard
     switch (column) {
       case 'task': return taskLine(`${noticeMarkdownLink(`#${item.seq}`, taskUrl(itemUrl))} ${escapeNoticeMarkdown(clip(oneLine(item.title), 160))}`);
       case 'status': return taskLine(`<text_tag color='${{ decide: 'orange', accept: 'purple', active: 'blue', waiting: 'neutral' }[item.state as typeof TASK_BOARD_STATES[number]]}'>${labels[item.state]}</text_tag>${item.stage ? `\n${escapeNoticeMarkdown(clip(oneLine(item.stage), 80))}` : ''}`);
-      case 'time': {
-        return taskLine(`${en ? 'Updated' : '更新'} ${formatBoardClock(item.updatedAt, input.timeZone)}\n${en ? 'Elapsed' : '已进行'} ${taskDuration(item.createdAt, input.now, input.locale)}`);
-      }
+      case 'time': return taskTimeCell(item, input);
       case 'threads': {
         const topics = links.filter((link, index) => link.kind === 'thread' && /^oc_[\w-]{1,128}\/omt_[\w-]{1,128}$/.test(link.ref)
           && links.findIndex(other => other.kind === 'thread' && other.ref === link.ref) === index);

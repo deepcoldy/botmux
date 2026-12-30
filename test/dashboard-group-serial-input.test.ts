@@ -17,20 +17,42 @@ it('persists the exact bot/group switch, retains the old state on failure and di
   let renderer!: TestRenderer.ReactTestRenderer;
   await act(async()=>{renderer=TestRenderer.create(React.createElement(GroupSerialInputRow,props));});
   try {
-    await act(async()=>renderer.root.findByType('input').props.onChange({target:{checked:true}}));
+    const select = () => renderer.root.findByType('select');
+    await act(async()=>select().props.onChange({target:{value:'true'}}));
     expect(fetcher).toHaveBeenLastCalledWith('/api/groups/oc_demo/serial-input/app-a',expect.objectContaining({method:'PUT',body:'{"enabled":true}'}));
-    expect(renderer.root.findByType('input').props.checked).toBe(true);
+    expect(select().props.value).toBe('true');
     expect(props.onSaved).toHaveBeenCalledOnce();
     failure=true;
-    await act(async()=>renderer.root.findByType('input').props.onChange({target:{checked:false}}));
-    expect(renderer.root.findByType('input').props.checked).toBe(true);
+    await act(async()=>select().props.onChange({target:{value:'false'}}));
+    expect(select().props.value).toBe('true');
     expect(renderer.root.findByProps({role:'status'}).children.join('')).toContain('offline');
     failure=false;
-    await act(async()=>renderer.root.findByType('input').props.onChange({target:{checked:false}}));
-    expect(renderer.root.findByType('input').props.checked).toBe(false);
+    await act(async()=>select().props.onChange({target:{value:'false'}}));
+    expect(select().props.value).toBe('false');
     await act(async()=>renderer.update(React.createElement(GroupSerialInputRow,{...props,disabled:true})));
-    await act(async()=>renderer.root.findByType('input').props.onChange({target:{checked:true}}));
+    await act(async()=>select().props.onChange({target:{value:'true'}}));
     expect(fetcher).toHaveBeenCalledTimes(3);
+  } finally {await act(async()=>renderer.unmount());}
+});
+
+it('persists the others-only mode and maps the returned value', async () => {
+  const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+    const {enabled} = JSON.parse(init.body as string);
+    return new Response(JSON.stringify({ok:true,enabled}), {status:200});
+  });
+  vi.stubGlobal('fetch',fetcher);
+  const props = {chatId:'oc_demo',appId:'app-a',botName:'Assistant',enabled:false as const,onSaved:vi.fn(async()=>undefined)};
+  let renderer!: TestRenderer.ReactTestRenderer;
+  await act(async()=>{renderer=TestRenderer.create(React.createElement(GroupSerialInputRow,props));});
+  try {
+    const select = () => renderer.root.findByType('select');
+    expect(select().props.value).toBe('false');
+    await act(async()=>select().props.onChange({target:{value:'others'}}));
+    expect(fetcher).toHaveBeenLastCalledWith('/api/groups/oc_demo/serial-input/app-a',expect.objectContaining({method:'PUT',body:'{"enabled":"others"}'}));
+    expect(select().props.value).toBe('others');
+    expect(props.onSaved).toHaveBeenCalledOnce();
+    await act(async()=>renderer.update(React.createElement(GroupSerialInputRow,{...props,enabled:'others'})));
+    expect(select().props.value).toBe('others');
   } finally {await act(async()=>renderer.unmount());}
 });
 it('proxies the group switch and invalidates cache only after a successful write',async()=>{

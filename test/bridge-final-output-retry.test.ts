@@ -400,6 +400,26 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     vi.useRealTimers();
   });
 
+  it.each([['hello', 'text'], ['- first\n- second', 'post']])(
+    'keeps the first bubble across a timeout and a toggle (%s)', async (content, type) => {
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.larkAppId = 'app_test';
+      ds.chatType = ds.session.chatType = 'p2p';
+      const bot = getBot('app_test');
+      bot.config.adaptiveReplies = true;
+      const sessionReply = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValue('om_delivered');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), content, turnId: 'om_source' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      bot.config.adaptiveReplies = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(sessionReply.mock.calls.map(call => call[2])).toEqual([type, type]);
+      expect(sessionReply.mock.calls[0][1]).toBe(sessionReply.mock.calls[1][1]);
+      expect(ds.turnTerminalCarriers?.get('om_source')?.kind).toBe('non_patchable');
+    });
+
   async function emitDshFollowUp(ds: DaemonSession, output: Record<string, unknown>): Promise<string> {
     const msg = { ...finalOutputMsg(), ...output, sessionId: ds.session.sessionId } as any;
     const snapshot = outputSnapshot(ds.larkAppId, msg);
@@ -5750,8 +5770,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
           expect(sessionReply).toHaveBeenCalledOnce();
           const card = String(sessionReply.mock.calls[0][1]);
           expect(card).not.toContain(`<at id=${openId}></at>`);
-          expect(warn).toHaveBeenCalledOnce();
-          expect(warn.mock.calls[0][0]).toContain('om_unknown');
+          // The process-wide logger can also receive a late journal warning
+          // from another turn. Count every warning for this exact turn.
+          expect(warn.mock.calls.filter(([message]) => String(message).includes('om_unknown'))).toHaveLength(1);
         } finally { warn.mockRestore(); }
       });
 

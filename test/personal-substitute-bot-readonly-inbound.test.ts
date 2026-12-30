@@ -1,0 +1,448 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createPersonalSubstituteInboundDelivery,
+  PersonalSubstituteMessageDedupLedger,
+} from '../src/core/personal-substitute-inbound.js';
+import {
+  composeEffectiveSubstituteMode,
+  type EffectivePersonalSubstituteMode,
+} from '../src/core/personal-substitute-runtime.js';
+import {
+  botReadOnlySessionLaneMatches,
+  botReadOnlySessionRoutingAnchor,
+  botReadOnlyTurnDecision,
+  freezeBotReadOnlySessionPolicy,
+} from '../src/core/bot-read-only-admission.js';
+import { resolveRoutingBotReadOnly } from '../src/core/bot-read-only-routing.js';
+import {
+  substituteReadOnlySessionAdmission,
+  substituteReadOnlySupportReason,
+} from '../src/core/substitute-mode-policy.js';
+import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
+import * as sessionStore from '../src/services/session-store.js';
+import {
+  getBot,
+  getStrictOwnerOpenId,
+  registerBot,
+  __testOnly_resetBotRegistry,
+} from '../src/bot-registry.js';
+import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
+import { storedRuntimeSessionAnchorId, type DaemonSession } from '../src/core/types.js';
+import type { BotConfig } from '../src/bot-registry.js';
+import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
+
+const APP = 'cli_readonly_inbound';
+const OWNER = 'ou_twin_owner';
+const COLLEAGUE = 'ou_colleague';
+
+let dataDir: string;
+
+function personalConfig(patch: Record<string, unknown> = {}) {
+  return {
+    enabled: true,
+    targetBotAppId: APP,
+    transport: 'platform',
+    inboundTransport: 'plugin',
+    enableDm: true,
+    readOnlyTools: true,
+    triggerPrefixes: ['/bot'],
+    targets: [{ openId: OWNER, name: 'Owner' }],
+    ...patch,
+  };
+}
+
+function mode(patch: Record<string, unknown> = {}): EffectivePersonalSubstituteMode {
+  return composeEffectiveSubstituteMode(
+    APP,
+    undefined,
+    personalConfig(patch) as any,
+    getBot(APP).config as Pick<BotConfig, 'larkAppId' | 'guestToolPolicy'>,
+  ) as EffectivePersonalSubstituteMode;
+}
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'botmux-readonly-inbound-'));
+  const state = registerBot({
+    larkAppId: APP,
+    larkAppSecret: 'fixture-secret',
+    cliId: 'claude-code',
+    brand: 'feishu',
+    sandbox: 'readonly',
+    allowedUsers: [OWNER],
+    defaultWorkingDir: dataDir,
+  } as BotConfig);
+  state.resolvedAllowedUsers = [OWNER];
+});
+
+afterEach(() => {
+  __testOnly_resetBotRegistry();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+let seq = 0;
+function uniqueIds() {
+  seq += 1;
+  return {
+    eventId: `evt-${seq}`,
+    messageId: `om_${seq}`,
+  };
+}
+
+function dmMessage(
+  senderOpenId: string,
+  options: { native?: boolean; selfChat?: boolean } = {},
+): ImUserBridgeInboundMessage {
+  const ids = uniqueIds();
+  const chatId = senderOpenId === OWNER ? 'oc_owner_self' : 'oc_colleague_dm';
+  const self = senderOpenId === OWNER;
+  return {
+    eventId: ids.eventId,
+    providerMessageId: ids.messageId,
+    openMessageId: ids.messageId,
+    chatId,
+    providerChatId: chatId,
+    openChatId: chatId,
+    chatType: 'p2p',
+    chatMode: 'direct',
+    isExternal: false,
+    sender: { senderType: 'user', openId: senderOpenId, isSelf: self },
+    mentions: [],
+    text: '/bot 帮我查下状态',
+    hasAttachments: false,
+    createdAtMs: Date.now(),
+    ...(options.selfChat
+      ? { ownerSelfChat: { chatId, peerOpenId: senderOpenId } }
+      : {}),
+    ...(!options.native && senderOpenId !== OWNER
+      ? { p2pPeer: { chatId, peerOpenId: senderOpenId, isOwnerSelfChat: false, isExternal: false as const } }
+      : {}),
+  };
+}
+
+function groupMessage(senderOpenId: string): ImUserBridgeInboundMessage {
+  const ids = uniqueIds();
+  return {
+    eventId: ids.eventId,
+    providerMessageId: ids.messageId,
+    openMessageId: ids.messageId,
+    chatId: 'oc_unified_group',
+    providerChatId: 'oc_unified_group',
+    openChatId: 'oc_unified_group',
+    chatType: 'group',
+    chatMode: 'group',
+    isExternal: false,
+    sender: { senderType: 'user', openId: senderOpenId, isSelf: senderOpenId === OWNER },
+    mentions: [{ openId: OWNER, name: 'Owner', isSelf: true }],
+    text: '@Owner /bot 查一下',
+    hasAttachments: false,
+    createdAtMs: Date.now(),
+  };
+}
+
+interface CapturedTurn {
+  data: any;
+  ctx: any;
+}
+
+interface DeliverOptions {
+  ownsSession?: (anchor: string) => boolean;
+  handleNewTopic?: (data: any, ctx: any) => Promise<void>;
+  handleThreadReply?: (data: any, ctx: any) => Promise<void>;
+  dedup?: PersonalSubstituteMessageDedupLedger;
+}
+
+async function deliver(
+  message: ImUserBridgeInboundMessage,
+  context?: Record<string, unknown>,
+  modePatch: Record<string, unknown> = {},
+  options: DeliverOptions = {},
+): Promise<CapturedTurn> {
+  let captured: CapturedTurn | undefined;
+  const captureNewTopic = async (data: any, ctx: any) => {
+    captured = { data, ctx };
+    await options.handleNewTopic?.(data, ctx);
+  };
+  const captureThreadReply = async (data: any, ctx: any) => {
+    captured = { data, ctx };
+    await options.handleThreadReply?.(data, ctx);
+  };
+  const deliver = createPersonalSubstituteInboundDelivery({
+    larkAppId: APP,
+    resolveMode: () => mode(modePatch),
+    ownsSession: options.ownsSession ?? (() => false),
+    handleThreadReply: captureThreadReply,
+    handleNewTopic: options.handleNewTopic ? captureNewTopic : async (data, ctx) => {
+      captured = { data, ctx };
+      ctx.ingressAdmission!.admitted = true;
+    },
+    admissionDeps: {
+      dedup: options.dedup ?? new PersonalSubstituteMessageDedupLedger(),
+      isKnownOwnerEcho: () => false,
+      isPaused: () => false,
+      ownerSpokeAt: () => undefined,
+    },
+  });
+  await deliver(message, context as any);
+  if (!captured) throw new Error('delivery did not reach daemon ingress');
+  return captured;
+}
+
+/** Execute the real daemon gate extracted from src/daemon.ts. The scope mirrors
+ * test/guest-lark.integration.test.ts but uses the live registry. */
+function loadAdmissionGate() {
+  const scope: Record<string, unknown> = {
+    botReadOnlyTurnDecision,
+    botReadOnlySessionLaneMatches,
+    substituteReadOnlySupportReason,
+    substituteReadOnlySessionAdmission,
+    resolveBotCodexRpcInput,
+    getBot,
+    getStrictOwnerOpenId,
+    config: { codexRpcInputDefault: false },
+  };
+  scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
+  const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
+  return { validate };
+}
+
+/** Mirror prepareSubstituteModeAdmission's trigger mutation for an admitted
+ * internal trust turn. Guest turns carry the read-only policy; owner internal
+ * turns do not (strict-owner exemption). */
+function prepareTriggerLikeDaemon(ctx: any) {
+  if (ctx.botReadOnly?.readOnly === true) {
+    ctx.substituteTrigger.readOnly = {
+      external: false,
+      trust: 'internal',
+      source: 'im-user-bridge',
+    };
+  }
+}
+
+describe('personal substitute inbound fills Bot read-only routing evidence', () => {
+  it('freezes the read-only decision for a non-owner native-P2P visitor', async () => {
+    const { ctx } = await deliver(
+      dmMessage(COLLEAGUE, { native: true }),
+      { nativeP2p: true, self: { openId: OWNER } },
+    );
+    expect(ctx.botReadOnly).toMatchObject({ active: true, readOnly: true, lane: 'read-only' });
+    expect(ctx.botReadOnlySender).toEqual({ openId: COLLEAGUE, senderType: 'user' });
+    expect(ctx.nativeP2pSubstituteInbound).toBe(true);
+  });
+
+  it('freezes the owner-exempt unrestricted decision for native owner DMs', async () => {
+    const { ctx } = await deliver(
+      dmMessage(OWNER, { native: true }),
+      { nativeP2p: true, self: { openId: OWNER } },
+    );
+    expect(ctx.botReadOnly).toMatchObject({
+      active: true,
+      readOnly: false,
+      lane: 'unrestricted',
+      ownerOpenId: OWNER,
+    });
+    expect(ctx.botReadOnlySender).toEqual({ openId: OWNER, senderType: 'user' });
+  });
+
+  it('keeps the owner self-chat lane unrestricted with explicit self-chat evidence', async () => {
+    const { ctx } = await deliver(
+      dmMessage(OWNER, { native: true, selfChat: true }),
+      { nativeP2p: true, self: { openId: OWNER } },
+      { chatScope: 'allowlist', chats: ['oc_owner_self'] },
+    );
+    expect(ctx.personalSubstituteSessionLane).toBe('owner');
+    expect(ctx.botReadOnly).toMatchObject({ readOnly: false, lane: 'unrestricted' });
+    const gate = loadAdmissionGate();
+    expect(gate.validate(ctx, undefined, ctx.substituteTrigger)).toBeUndefined();
+  });
+
+  it('fills the same evidence on the generic bridge group ingress', async () => {
+    const { ctx } = await deliver(groupMessage(COLLEAGUE));
+    expect(ctx.personalBridgeInbound).toBe(true);
+    expect(ctx.nativeP2pSubstituteInbound).toBeUndefined();
+    expect(ctx.botReadOnly).toMatchObject({ active: true, readOnly: true, lane: 'read-only' });
+    expect(ctx.botReadOnlySender).toEqual({ openId: COLLEAGUE, senderType: 'user' });
+  });
+
+  it('does not mark an owner bridge turn read-only under the legacy sandbox floor', async () => {
+    const { ctx } = await deliver(groupMessage(OWNER));
+    expect(ctx.botReadOnly).toMatchObject({ readOnly: false, lane: 'unrestricted' });
+  });
+
+  it('passes the real daemon admission gate for unchanged legacy readonly config', async () => {
+    const gate = loadAdmissionGate();
+    const cases: Array<{ label: string; message: ImUserBridgeInboundMessage; context?: Record<string, unknown> }> = [
+      { label: 'native guest', message: dmMessage(COLLEAGUE, { native: true }), context: { nativeP2p: true, self: { openId: OWNER } } },
+      { label: 'native owner', message: dmMessage(OWNER, { native: true }), context: { nativeP2p: true, self: { openId: OWNER } } },
+      { label: 'bridge guest', message: groupMessage(COLLEAGUE) },
+      { label: 'bridge owner', message: groupMessage(OWNER) },
+    ];
+    for (const c of cases) {
+      const { ctx } = await deliver(c.message, c.context);
+      prepareTriggerLikeDaemon(ctx);
+      expect(gate.validate(ctx, undefined, ctx.substituteTrigger), c.label).toBeUndefined();
+      const ds = {
+        session: { readOnlySessionLane: ctx.botReadOnly?.lane ?? 'unrestricted' },
+      } as unknown as DaemonSession;
+      expect(gate.validate(ctx, ds, ctx.substituteTrigger), `${c.label} existing lane`).toBeUndefined();
+    }
+  });
+
+  it('freezes the read-only session lane from the routing decision', () => {
+    const decision = resolveRoutingBotReadOnly(APP, COLLEAGUE, 'user', true, true);
+    const session: { readOnlySessionLane?: string } = {};
+    freezeBotReadOnlySessionPolicy(session as any, decision);
+    expect(session.readOnlySessionLane).toBe('read-only');
+    expect(botReadOnlySessionLaneMatches(session.readOnlySessionLane as any, decision!.lane)).toBe(true);
+  });
+
+  it.each([
+    ['native guest', COLLEAGUE],
+    ['native owner', OWNER],
+  ] as const)('keeps continuation on the restored bot-readonly anchor (%s)', async (_label, sender) => {
+    sessionStore.init(APP);
+    const dedup = new PersonalSubstituteMessageDedupLedger();
+    let restoredAnchor: string | undefined;
+    let newTopicCount = 0;
+    const threadReply = vi.fn(async () => {});
+    const handleNewTopic = vi.fn(async (_data: unknown, ctx: any) => {
+      newTopicCount += 1;
+      ctx.ingressAdmission.admitted = true;
+      const session = sessionStore.createSession(
+        ctx.chatId,
+        ctx.anchor,
+        'readonly inbound regression',
+        ctx.chatType,
+        ctx.scope,
+        {
+          source: 'test',
+          substituteTrigger: ctx.substituteTrigger,
+          botReadOnly: ctx.botReadOnly,
+          personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+        } as any,
+      );
+      // Simulate daemon restart: reopen the durable store and derive the key
+      // from the persisted lane, without carrying the in-memory ctx anchor.
+      sessionStore.init(APP);
+      const restored = sessionStore.getSession(session.sessionId);
+      expect(restored).toBeDefined();
+      restoredAnchor = storedRuntimeSessionAnchorId(restored!);
+    });
+    const context = { nativeP2p: true, self: { openId: OWNER } };
+    const options = {
+      ownsSession: (anchor: string) => anchor === restoredAnchor,
+      handleNewTopic,
+      handleThreadReply: threadReply,
+      dedup,
+    };
+
+    const first = await deliver(dmMessage(sender, { native: true }), context, {}, options);
+    expect(restoredAnchor).toBe(
+      botReadOnlySessionRoutingAnchor(first.ctx.anchor, first.ctx.botReadOnly.lane),
+    );
+    // An ordinary native direct-P2P follow-up has no root. It must still reuse
+    // the durable chat-scoped lane after a restart instead of opening a session.
+    const followup = dmMessage(sender, { native: true });
+    const second = await deliver(followup, context, {}, options);
+
+    expect(newTopicCount).toBe(1);
+    expect(threadReply).toHaveBeenCalledTimes(1);
+    expect(second.ctx.runtimeRoutingAnchor).toBe(restoredAnchor);
+  });
+});
+
+describe('explicit guestToolPolicy owns the personal lane', () => {
+  it.each(['readonly', 'tiered', 'off'] as const)('leaves Bot sandbox evidence out for %s', async policy => {
+    getBot(APP).config.guestToolPolicy = policy;
+    const { ctx } = await deliver(
+      dmMessage(COLLEAGUE, { native: true }),
+      { nativeP2p: true, self: { openId: OWNER } },
+    );
+    expect(ctx.botReadOnly).toBeUndefined();
+    expect(ctx.botReadOnlySender).toBeUndefined();
+    const gate = loadAdmissionGate();
+    expect(gate.validate(ctx, undefined, ctx.substituteTrigger)).toBeUndefined();
+    delete getBot(APP).config.guestToolPolicy;
+  });
+
+  it('keeps the substitute trust marker available for explicit readonly', () => {
+    getBot(APP).config.guestToolPolicy = 'readonly';
+    expect(resolveRoutingBotReadOnly(APP, COLLEAGUE, 'user', true, true)).toBeUndefined();
+    const admission = substituteReadOnlySessionAdmission(
+      { schemaVersion: 1, external: false, trust: 'internal', source: 'im-user-bridge' },
+      { external: false, trust: 'internal', source: 'im-user-bridge' },
+    );
+    expect(admission.ok).toBe(true);
+    delete getBot(APP).config.guestToolPolicy;
+  });
+});
+
+describe('Bot policy drift during async admission stays fail-closed', () => {
+  it('refuses a sandbox readonly -> unrestricted flip after routing froze the decision', async () => {
+    const { ctx } = await deliver(
+      dmMessage(COLLEAGUE, { native: true }),
+      { nativeP2p: true, self: { openId: OWNER } },
+    );
+    prepareTriggerLikeDaemon(ctx);
+    const gate = loadAdmissionGate();
+    // Simulate the live Bot config edit landing while the trust await is in flight.
+    await Promise.resolve();
+    getBot(APP).config.sandbox = false;
+    try {
+      expect(gate.validate(ctx, undefined, ctx.substituteTrigger)).toBe('bot_readonly_policy_changed');
+    } finally {
+      getBot(APP).config.sandbox = 'readonly';
+    }
+  });
+
+  it('refuses an explicit guestToolPolicy introduction after routing froze the legacy floor', async () => {
+    const { ctx } = await deliver(
+      dmMessage(COLLEAGUE, { native: true }),
+      { nativeP2p: true, self: { openId: OWNER } },
+    );
+    prepareTriggerLikeDaemon(ctx);
+    const gate = loadAdmissionGate();
+    getBot(APP).config.guestToolPolicy = 'off';
+    try {
+      expect(gate.validate(ctx, undefined, ctx.substituteTrigger)).toBe('bot_readonly_policy_changed');
+    } finally {
+      delete getBot(APP).config.guestToolPolicy;
+    }
+  });
+
+  it('refuses a lane mismatch against an existing session', async () => {
+    const { ctx } = await deliver(
+      dmMessage(COLLEAGUE, { native: true }),
+      { nativeP2p: true, self: { openId: OWNER } },
+    );
+    prepareTriggerLikeDaemon(ctx);
+    const gate = loadAdmissionGate();
+    const ds = { session: { readOnlySessionLane: 'unrestricted' } } as unknown as DaemonSession;
+    expect(gate.validate(ctx, ds, ctx.substituteTrigger)).toBe('bot_readonly_session_lane_mismatch');
+  });
+});
+
+describe('resolveRoutingBotReadOnly parity', () => {
+  it('returns undefined when the Bot registry has no entry instead of throwing', () => {
+    __testOnly_resetBotRegistry();
+    expect(resolveRoutingBotReadOnly('missing-app', 'ou_x', 'user', false, true)).toBeUndefined();
+  });
+
+  it('force-restricts when substitute trust is read-only even for the strict owner', () => {
+    expect(resolveRoutingBotReadOnly(APP, OWNER, 'user', true, false)).toMatchObject({
+      readOnly: true,
+      lane: 'read-only',
+    });
+  });
+
+  it('does not exempt non-user senders', () => {
+    expect(botReadOnlyTurnDecision({
+      sandbox: 'readonly',
+      strictOwnerOpenId: OWNER,
+      senderOpenId: OWNER,
+      senderType: 'app',
+    })).toMatchObject({ readOnly: true, lane: 'read-only' });
+  });
+});

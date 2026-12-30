@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ProjectCoordinator, type ProjectCoordinatorTransport } from '../src/services/project-coordinator.js';
+import { ProjectCoordinator, parseProjectCoordinatorAction, type ProjectCoordinatorTransport } from '../src/services/project-coordinator.js';
 import { listProjectGroups, mutateProjectGroup, readProjectGroup } from '../src/services/project-group-store.js';
 import { readGroupCollaborationMode, writeGroupCollaborationMode } from '../src/services/group-collaboration-mode-store.js';
 import {
@@ -94,6 +94,36 @@ async function fixture(opts: { owners?: string[]; coordinatorAppId?: string; leg
 }
 
 describe('project card runtime sync', () => {
+  it.each([
+    ['completed', 100], ['in_progress', 65], ['pending', 0], ['blocked', 30],
+  ] as const)('keeps an early %s report across root reservation and CLI start retries', async (status, progress) => {
+    const f = await fixture();
+    const dispatchRoot = 'om_direct';
+    const deferred = { ...f.context, cardPublication: 'deferred' as const };
+    const reserve = { action: 'dispatch' as const, directPhase: 'reserve' as const, dispatchRoot, title: '直接派发',
+      owners: ['cli_worker'], status: 'pending' as const, progress: 0 };
+    const start = parseProjectCoordinatorAction({ ...reserve, directPhase: 'start', status: 'in_progress' })!;
+    const pending = await f.coordinator.run(deferred, reserve);
+    expect(pending.workstreams.find(row => row.dispatchRoot === dispatchRoot)).toMatchObject({ status: 'pending', progress: 0 });
+    expect(f.updates()).toBe(0);
+    await f.coordinator.run(deferred, { action: 'report', dispatchRoot, content: 'early result', status, progress });
+    await f.coordinator.run(deferred, reserve);
+    await f.coordinator.run(f.context, start);
+    await f.coordinator.run(f.context, start);
+    const rows = readProjectGroup(f.dataDir, f.context.chatId)!.workstreams.filter(row => row.dispatchRoot === dispatchRoot);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status, progress, lastReport: 'early result' });
+  });
+
+  it('advances a reserved project workstream after start when no report arrived', async () => {
+    const f = await fixture();
+    const reserve = { action: 'dispatch' as const, directPhase: 'reserve' as const, dispatchRoot: 'om_direct',
+      title: '直接派发', status: 'pending' as const, progress: 0 };
+    await f.coordinator.run({ ...f.context, cardPublication: 'deferred' }, reserve);
+    const next = await f.coordinator.run(f.context, { ...reserve, directPhase: 'start', status: 'in_progress' });
+    expect(next.workstreams.find(row => row.dispatchRoot === 'om_direct')).toMatchObject({ status: 'in_progress', progress: 0 });
+  });
+
   it('只在卡片摘要变化时调飞书：同一状态反复 tick 不重复更新', async () => {
     const f = await fixture();
     for (let i = 0; i < 5; i += 1) await f.sync.sync();

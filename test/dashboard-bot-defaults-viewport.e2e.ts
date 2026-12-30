@@ -35,7 +35,7 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false, sandboxScene?: 'readonly' | 'advice') {
+async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false, sandboxScene?: 'off' | 'readonly' | 'tiered' | 'advice') {
   const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
   const errors: string[] = [];
   const writes: string[] = [];
@@ -69,11 +69,15 @@ async function openPage(width = 1280, height = 720, provider = 'lark', startOnOv
     if (sandboxScene && path === '/api/bots') {
       const snapshot = body as { bots: Array<Record<string, unknown>> };
       const readonly = sandboxScene === 'readonly';
+      const guestMode = readonly ? 'readonly' : sandboxScene === 'tiered' ? 'tiered' : 'off';
       body = { ...snapshot, bots: snapshot.bots.map(bot => bot.larkAppId === 'cli_project' ? {
         ...bot,
+        model: 'fixture-model',
         sandbox: readonly,
         sandboxMode: readonly ? 'readonly' : 'off',
         effectiveSandboxMode: readonly ? 'readonly' : 'off',
+        guestToolPolicy: { mode: guestMode, source: sandboxScene === 'advice' ? 'default' : 'configured' },
+        guestLaunchSupported: true,
         readOnlyTools: {
           workspaceCode: true, chatHistory: true, larkRead: true,
           ghRead: true, extensionsRead: true, webRead: true,
@@ -121,17 +125,18 @@ describe('Bot configuration viewport', () => {
       const {page, errors} = await openPage(width, width === 390 ? 844 : 1000, 'lark', true, false, false, 'readonly');
       try {
         await page.locator('#bd-tab-security').click();
-        const section = page.locator('.bd-section[data-sandbox-mode="readonly"]');
+        const section = page.locator('.bd-section[data-guest-tool-policy="readonly"]');
         await section.waitFor({state: 'visible'});
-        await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(4);
+        await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(3);
         await expect.poll(() => section.locator('input[data-readonly-tool]').count()).toBe(6);
+        await expect.poll(() => page.locator('.bd-section[data-sandbox-mode="off"] .bd-seg-btn').count()).toBe(3);
         expect(await section.locator('input[data-readonly-tool]').evaluateAll(inputs =>
           inputs.every(input => (input as HTMLInputElement).checked))).toBe(true);
         expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
         if (width === 1440) {
           for (const theme of ['light', 'dark'] as const) {
             await setTheme(page, theme);
-            await capture(page, `bot-readonly-tools-${theme}`, '.bd-section[data-sandbox-mode="readonly"]', readonlyScreenshotDir);
+            await capture(page, `bot-guest-policy-readonly-${theme}`, '.bd-section[data-guest-tool-policy="readonly"]', readonlyScreenshotDir);
           }
         }
         expect(errors).toEqual([]);
@@ -146,6 +151,39 @@ describe('Bot configuration viewport', () => {
       expect(await section.locator('[data-shared-sandbox-advice]').textContent()).toContain('只读工具');
       await setTheme(page, 'light');
       await capture(page, 'bot-readonly-tools-advice', '.bd-section[data-sandbox-mode="off"]', readonlyScreenshotDir);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it.each(['off', 'tiered'] as const)('renders the %s visitor policy in light and dark without overflow', async mode => {
+    const {page, errors} = await openPage(1440, 1000, 'lark', true, false, false, mode);
+    try {
+      await page.locator('#bd-tab-security').click();
+      const section = page.locator(`.bd-section[data-guest-tool-policy="${mode}"]`);
+      await section.waitFor({state: 'visible'});
+      await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(3);
+      await expect.poll(() => section.locator(`[data-action="guest-tool-policy-${mode}"]`).getAttribute('aria-pressed')).toBe('true');
+      if (mode === 'off') await section.locator('[data-guest-policy-risk="off"]').waitFor({state: 'visible'});
+      else await section.locator('[data-guest-policy-risk="tiered"]').waitFor({state: 'visible'});
+      for (const theme of ['light', 'dark'] as const) {
+        await setTheme(page, theme);
+        const audit = await section.evaluate(element => {
+          const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+          const luminance = (rgb: number[]) => rgb.map(value => {
+            const c = value / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+          }).reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index]!, 0);
+          const a = luminance(channels(getComputedStyle(element).color));
+          const b = luminance(channels(getComputedStyle(document.body).backgroundColor));
+          return {
+            contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05),
+            overflow: element.scrollWidth > element.clientWidth + 1,
+          };
+        });
+        expect(audit.overflow).toBe(false);
+        expect(audit.contrast).toBeGreaterThanOrEqual(4.5);
+        await capture(page, `bot-guest-policy-${mode}-${theme}`, `.bd-section[data-guest-tool-policy="${mode}"]`, readonlyScreenshotDir);
+      }
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });

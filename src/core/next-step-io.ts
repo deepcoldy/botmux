@@ -34,6 +34,8 @@ export const nextStepIo: NextStepIo = {
     dataDir: config.session.dataDir,
     larkAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,
+    chatId: ds.chatId,
+    chatType: ds.chatType,
     prompt,
     responseToTurnId,
     ttlMs: NEXT_STEP_TOKEN_TTL_MS,

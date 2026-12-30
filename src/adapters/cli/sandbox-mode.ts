@@ -79,8 +79,10 @@ export function sessionCardSandboxMode(
 
 /** The mode a NEW session of this bot would freeze right now — the same rule
  *  as `freezeSessionSandboxDecision` (legacy readIsolation implies oncall). */
-export function botConfigSandboxMode(botCfg: { sandbox?: unknown; readIsolation?: boolean }): SandboxMode {
-  return botCfg.readIsolation === true ? 'oncall' : normalizeSandboxMode(botCfg.sandbox);
+export function botConfigSandboxMode(botCfg: { sandbox?: unknown; readIsolation?: boolean; guestToolPolicy?: unknown }): SandboxMode {
+  if (botCfg.readIsolation === true) return 'oncall';
+  const configured = normalizeSandboxMode(botCfg.sandbox);
+  return configured === 'off' && botCfg.guestToolPolicy === 'readonly' ? 'readonly' : configured;
 }
 
 /** Session vs. current bot sandbox mismatch for the dashboard badge. Undefined
