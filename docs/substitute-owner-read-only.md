@@ -4,7 +4,7 @@
 
 > 新配置请优先使用 Dashboard「全局设置 → AI 分身」的机器级唯一 Bot 入口，它提供跨 Bot 互斥、触发/值守/静默与自定义提示词。详见[个人替身配置](./personal-substitute.md)。下列 per-bot `replyAsOwner` 继续用于兼容尚未迁移的旧配置。若只需团队公共 Bot 或平台不支持 `send_as_user`，请使用单 Bot「Bot 配置 → 群内代答（以 Bot 身份）」，它不需要本人身份发送权限。
 
-需要严格禁止写入时，请在目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」选择「只读工具」，不要使用分级审批。可选的[主客分权](./personal-substitute.md#主客分权)允许访客使用原生工具，在独立任务中执行获批操作。入口的拦截能力不同，未上报的远端操作可能提前执行。旧全局 `readOnlyTools` / `tieredAccessEnabled` 仅在 Bot 的 `guestToolPolicy` 缺失时兼容生效；显式迁移后旧字段保留但不再覆盖 Bot 策略。下文的硬只读边界仅适用于只读模式。
+需要严格禁止写入时，请在目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」选择「只读工具」。访客工具权限只有「关闭（不限制）」与「只读工具」两档。旧全局 `readOnlyTools` / `tieredAccessEnabled` 仅在 Bot 的 `guestToolPolicy` 缺失时兼容生效；旧 `tieredAccessEnabled: true` 会 fail-closed 归一化为只读，旧键在下次保存全局配置时移除。显式 Bot 策略优先于旧字段。下文的硬只读边界仅适用于只读模式。
 
 ## 配置
 

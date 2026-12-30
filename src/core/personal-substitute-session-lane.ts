@@ -4,11 +4,11 @@ export type PersonalSubstituteSessionLane = 'unrestricted' | 'read-only' | 'owne
 
 export function personalSubstituteSessionLaneForReadOnly(
   readOnly: boolean,
-  tiered = false,
+  ownerOnly = false,
 ): PersonalSubstituteSessionLane {
-  // A legacy unrestricted pane may contain pre-switch colleague traffic.
-  // A tiered owner can never resume one, even on cold restore.
-  return readOnly ? 'read-only' : tiered ? 'owner' : 'unrestricted';
+  // A legacy unrestricted pane may contain pre-switch colleague traffic. An
+  // authenticated owner-only chat can never resume one, even on cold restore.
+  return readOnly ? 'read-only' : ownerOnly ? 'owner' : 'unrestricted';
 }
 
 /** Missing or mismatched durable proof is never compatible with an admitted

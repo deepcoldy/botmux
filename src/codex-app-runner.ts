@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { isolatedAppConfirmed } from './services/constrained-invocation/guest-protocol.js';
+import { isolatedAppConfirmed } from './services/constrained-invocation/isolation.js';
 import { boundSteerKey, matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';

@@ -87,21 +87,9 @@ describe('Bot readonly session birth persistence', () => {
     expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
   });
 
-  it('fails closed for ordinary traffic when tiered policy is not owned by a substitute workflow', () => {
-    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered' });
-    const created = store.createSession('oc_chat', 'om_tiered_ordinary', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });
-    store.init(APP_ID);
-    const restored = store.getSessionFresh(created.sessionId)!;
-    expect(restored).toMatchObject({
-      readOnlySessionLane: 'read-only',
-      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
-      readOnlyTools: ALL_OFF,
-    });
-  });
-
   it('does not freeze an authenticated owner personal lane for slash-command cold start', () => {
-    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered' });
-    const created = store.createSession('oc_chat', 'om_owner_cmd', '/ok', 'group', 'thread', {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'readonly' });
+    const created = store.createSession('oc_chat', 'om_owner_cmd', '/status', 'group', 'thread', {
       source: 'ordinary-feishu',
       personalSubstituteSessionLane: 'owner',
     });
@@ -113,8 +101,8 @@ describe('Bot readonly session birth persistence', () => {
   });
 
   it('does not derive an ordinary read-only marker for a substitute-triggered session', () => {
-    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered' });
-    const created = store.createSession('oc_chat', 'om_tiered_personal', 'substitute task', 'group', 'thread', {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'readonly' });
+    const created = store.createSession('oc_chat', 'om_readonly_personal', 'substitute task', 'group', 'thread', {
       source: 'ordinary-feishu',
       substituteTrigger: { personalSubstitute: true, sessionLane: 'read-only' },
     });
@@ -156,9 +144,9 @@ describe('Bot readonly session birth persistence', () => {
     expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
   });
 
-  it('persists configured grants for a substitute-triggered tiered turn at first row', () => {
-    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered', readOnlyTools: { ...ALL_OFF } });
-    const created = store.createSession('oc_chat', 'om_tiered_substitute', 'substitute task', 'group', 'thread', {
+  it('persists configured grants for a substitute-triggered readonly turn at first row', () => {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'readonly', readOnlyTools: { ...ALL_OFF } });
+    const created = store.createSession('oc_chat', 'om_readonly_substitute', 'substitute task', 'group', 'thread', {
       source: 'ordinary-feishu',
       botReadOnly: { active: true, readOnly: true, lane: 'read-only' },
       substituteTrigger: { readOnly: true },

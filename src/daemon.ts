@@ -1677,9 +1677,7 @@ import type { SavedWorkflowActorContext } from './workflows/v3/library-service.j
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
-import { tieredForScene } from './core/personal-substitute-config.js';
 import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
-import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import {
   DEFAULT_NATIVE_P2P_REACTION_EMOJI,
@@ -5778,7 +5776,7 @@ async function validateBarePersonalSubstituteAdmission(ctx: RoutingContext): Pro
     scene: 'group',
   });
   if (!admission.allow) return 'external_chat_disabled';
-  const lane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, policy.tieredAccessEnabled);
+  const lane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
   if (lane !== ctx.personalSubstituteSessionLane
       || trust.external !== evidence.external || trust.trust !== evidence.trust) {
     return 'personal_policy_changed';
@@ -5889,9 +5887,7 @@ async function prepareSubstituteModeAdmission(
       if (!decision.ok) return `personal_gate_${decision.reason}`;
       if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
     }
-    if (!(mode?.personalSubstitute && trigger.personalEvidence?.bridge?.external !== true
-        && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))
-      && (mode?.replyAsOwner === true || mode?.readOnlyTools === true)
+    if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
       && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true
         || trigger.personalEvidence?.bridge?.external === true)) {
       return 'owner_reply_transcript_unsupported';
@@ -5992,8 +5988,10 @@ async function prepareSubstituteModeAdmission(
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
-    const sessionLane = personalSubstituteSessionLaneForReadOnly(readOnly,
-      tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group') || !!trigger.personalEvidence?.bridge?.ownerSelfChat);
+    const sessionLane = personalSubstituteSessionLaneForReadOnly(
+      readOnly,
+      !!trigger.personalEvidence?.bridge?.ownerSelfChat,
+    );
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
     // trust flip keeps this delivery silent instead of entering the wrong process.
@@ -6007,10 +6005,7 @@ async function prepareSubstituteModeAdmission(
   } else if (mode?.readOnlyTools === true) {
     trigger.readOnly = trust!;
   }
-  // Internal tiered guests terminate in handleTieredTurn, ahead of worker dispatch.
-  // External and legacy read-only workers still require their own support check.
-  if (!trigger.readOnly || (mode?.personalSubstitute && trigger.personalEvidence?.bridge?.external !== true
-      && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))) return undefined;
+  if (!trigger.readOnly) return undefined;
   const unsupported = substituteReadOnlySupportReason({
     ...bot,
     codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),
@@ -11617,7 +11612,6 @@ let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefin
 let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
 
 const cardDeps: CardHandlerDeps = {
-  guestDecision: decideGuestTask,
   activeSessions,
   sessionReply,
   lastRepoScan,
@@ -29164,12 +29158,11 @@ export const __testOnly_resolvePinnedWorkingDir = resolvePinnedWorkingDir;
 // The dispatcher and in-process integration fixtures share the very same
 // turn entry points, including the card gateway and admission locks.
 export const larkTurnHandlers: Pick<EventHandlers,
-  'handleCardAction' | 'handleGuestDecision' | 'handleNewTopic' | 'handleThreadReply'> = {
+  'handleCardAction' | 'handleNewTopic' | 'handleThreadReply'> = {
   handleCardAction: (data, appId) => {
     noteCardStopBeforeAdmission(data, activeSessions, appId);
     return withBotTurnAdmission(appId, () => cardActionPluginGateway.dispatch(data, appId));
   },
-  handleGuestDecision: decideGuestTask,
   handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
   handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
 };
@@ -35369,23 +35362,6 @@ function authorizeTakeoverIngress(data: any, context: TakeoverIngressRouting): b
 function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | undefined {
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
-async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promise<void>): Promise<void> {
-  const sender = data.sender?.sender_id?.open_id;
-  let handled;
-  try {
-    handled = await handleTieredTurn(data, ctx,
-      (appId, chatId, trigger) => prepareSubstituteModeAdmission(appId, chatId, trigger, undefined, ctx.personalBridgeInbound),
-      !!sender && (sender === getBot(ctx.larkAppId).botOpenId || isKnownPeerBot(config.session.dataDir, ctx.larkAppId, sender)));
-  } catch {
-    logger.warn('[guest] isolated turn unavailable, interactive fallback refused');
-    await rejectSubstituteAdmission(ctx, 'guest_isolation_or_delivery_unavailable');
-    return;
-  }
-  if (handled === true) return;
-  await next();
-  if (handled && ctx.ingressAdmission?.admitted) handled();
-}
-
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
   // Rotation removes the old active owner before the next message arrives, so
   // the dispatcher falls back to handleNewTopic. Re-enter the existing thread
@@ -35404,10 +35380,7 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
   }
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
-  return runProtectedHumanInboundRead(data, ctx, () => ctx.tieredSubstitute || (ctx.substituteTrigger?.personalSubstitute
-    && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled)
-    ? admitTieredTurn(data, ctx, () => handleNewTopicAdmittedInner(data, ctx))
-    : handleNewTopicAdmittedInner(data, ctx));
+  return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
 }
 
 async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
@@ -38780,9 +38753,7 @@ async function handleThreadReplyAdmitted(
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
   const next = () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent);
-  return runProtectedHumanInboundRead(data, ctx, () => ctx.tieredSubstitute || (ctx.substituteTrigger?.personalSubstitute
-    && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled)
-    ? admitTieredTurn(data, ctx, next) : next());
+  return runProtectedHumanInboundRead(data, ctx, next);
 }
 
 async function handleThreadReplyAdmittedInner(
@@ -48058,11 +48029,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         });
       },
     };
-    if (!cfg.apiOnly) stopInternalTaskConsumers.push(startGuestGovernance(cfg.larkAppId));
     const deliverPersonalSubstituteInbound = createPersonalSubstituteInboundDelivery({
       larkAppId: cfg.larkAppId,
       resolveMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
-      handleGuestDecision: decideGuestTask,
       ownsSession: anchor => activeSessions.has(sessionKey(anchor, cfg.larkAppId)),
       handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
       handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),

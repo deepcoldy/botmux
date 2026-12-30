@@ -147,7 +147,6 @@ describe('personal substitute settings projection', () => {
       customPrompt: '',
       ownerSendSignature: DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: true,
-      tieredAccessEnabled: false,
       botOptions: [],
       defaultOwnerTarget: null,
       legacyOwnerBotAppIds: [],
@@ -244,7 +243,6 @@ describe('personal substitute settings projection', () => {
       customPrompt: 'Be concise',
       ownerSendSignature: '— owner',
       readOnlyTools: false,
-      tieredAccessEnabled: true,
     });
   });
 
@@ -1591,97 +1589,86 @@ describe('PersonalSubstituteSettingsEditor', () => {
       .toContain('无需 @/前缀');
   });
 
-  it.each(['off', 'readonly', 'tiered'] as const)('shows the $mode target-Bot policy as read-only with a security deep link', async mode => {
+  it.each(['off', 'readonly'] as const)('shows exactly one $mode target-Bot policy with a security deep link while advanced is mounted', async mode => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer } = await mountEditor(value({
       targets: [{ openId: 'ou_owner' }],
       botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
-        guestLaunchSupported: true, guestToolPolicy: { mode, source: 'configured' } }],
+        guestToolPolicy: { mode, source: 'configured' } }],
     }));
+    openAdvanced(renderer);
     const summaries = renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-guest-policy' });
-    expect(summaries.length).toBeGreaterThan(0);
+    expect(summaries).toHaveLength(1);
     expect(summaries[0]!.props['data-policy']).toBe(mode);
-    expect(renderer.root.findAllByProps({ 'data-action': 'personal-substitute-tiered' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-policy-capability' }))
+      .toHaveLength(mode === 'readonly' ? 1 : 0);
     expect(renderer.root.findAllByProps({ 'data-action': 'personal-substitute-read-only' })).toHaveLength(0);
-    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-guest-policy-open' })[0]!.props.href)
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-guest-policy-open' })).toHaveLength(1);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-guest-policy-open' }).props.href)
       .toBe('#/bot-defaults?bot=cli_target&tab=security&section=guest-tool-policy');
   });
 
-  it('applies the inherited tiered policy whenever DM replies are enabled', async () => {
+  it('keeps the inherited readonly policy stable and allows enabling DM replies', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
-    const { renderer } = await mountEditor(value({
+    vi.stubGlobal('window', { confirm: vi.fn(() => true), addEventListener() {}, removeEventListener() {} });
+    const { renderer, onSave } = await mountEditor(value({
       enabled: true,
       enableDm: false,
       targets: [{ openId: 'ou_owner' }],
       botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
-        guestLaunchSupported: true,
         guestToolPolicy: { mode: 'readonly', source: 'legacy-substitute' } }],
     }));
-    const summary = () => renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-guest-policy' })[0]!;
+    const summary = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-guest-policy' });
     expect(summary().props['data-policy']).toBe('readonly');
     act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-dm' }).props.onChange({
       currentTarget: { checked: true },
     }));
-    expect(summary().props['data-policy']).toBe('tiered');
+    expect(summary().props['data-policy']).toBe('readonly');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('valid');
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ enableDm: true, confirmAccessExpansion: true }));
   });
 
-  it.each([
-    [{ openId: 'ou_a' }, { openId: 'ou_b' }],
-    [{ unionId: 'on_portable' }],
-    [{ userId: 'no-open-id' }],
-  ].map(targets => ({ targets })))('blocks tiered saves without one app-scoped owner $targets', async ({ targets }) => {
+  it('uses the legacy default-DM runtime projection for policy display and readonly support validation', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
-    const { renderer, onSave } = await mountEditor(value({ enabled: true, targets,
-      botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
-        guestLaunchSupported: true, guestToolPolicy: { mode: 'tiered', source: 'configured' } }],
+    const { renderer } = await mountEditor(value({
+      enabled: true, enableDm: true, readOnlyTools: false,
+      targets: [{ openId: 'ou_owner' }],
+      botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: false,
+        guestToolPolicy: { mode: 'readonly', source: 'legacy-substitute' } }],
     }));
-    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
-    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('uniqueOwner');
-    expect(save.props.disabled).toBe(true);
-    act(() => save.props.onClick());
-    expect(onSave).not.toHaveBeenCalled();
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-guest-policy' }).props['data-policy'])
+      .toBe('readonly');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe('readOnly');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
   });
 
-  it.each(['linbo', 'antigravity', 'doubao', 'codex'])('requires informed confirmation for %s independent of legacy read-only support', async cliId => {
+  it('requires informed confirmation before enabling an explicit off target', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
     vi.stubGlobal('window', { confirm, addEventListener() {}, removeEventListener() {} });
     const { renderer, onSave } = await mountEditor(value({
-      enabled: false, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
-      botOptions: [{ larkAppId: 'cli_target', cliId, readOnlySupported: false, guestLaunchSupported: true,
-        guestToolPolicy: { mode: 'tiered', source: 'configured' } }],
+      enabled: false, targets: [{ openId: 'ou_owner' }],
+      botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
+        guestToolPolicy: { mode: 'off', source: 'configured' } }],
     }));
-    const capability = renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-policy-capability' })[0]!;
-    expect(capability.props['data-strategy']).not.toBe('unsupported');
     act(() => renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.onChange({ currentTarget: { checked: true } }));
     const save = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick();
     act(save);
     expect(onSave).not.toHaveBeenCalled();
-    expect(confirm.mock.calls[0][0]).toContain(createDashboardTranslator('zh')('settings.guestCapability.risk'));
+    expect(confirm.mock.calls[0][0]).toContain(createDashboardTranslator('zh')('settings.personalSubstituteConfirmExpansion'));
     act(save);
-    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ tieredAccessEnabled: false, confirmAccessExpansion: true }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ confirmAccessExpansion: true }));
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty('tieredAccessEnabled');
   });
 
-  it('shows the actual unsupported launch for the inherited tiered policy', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
-    const { renderer } = await mountEditor(value({
-      enabled: true, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
-      botOptions: [{ larkAppId: 'cli_target', cliId: 'codex-app', readOnlySupported: true, guestLaunchSupported: false,
-        guestToolPolicy: { mode: 'tiered', source: 'configured' } }],
-    }));
-    const capability = renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-policy-capability' })[0]!;
-    expect(capability.props['data-strategy']).toBe('unsupported');
-    expect(JSON.stringify(capability.children)).toContain(createDashboardTranslator('zh')('settings.guestCapability.launch'));
-    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('guestLaunch');
-  });
-
-  it('allows unrelated saves when a legacy Bot read-only field coexists with tiered access', async () => {
+  it('allows unrelated saves with a legacy readonly file sandbox and an explicit readonly Bot policy', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer, onSave } = await mountEditor(value({
-      enabled: true, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
+      enabled: true, targets: [{ openId: 'ou_owner' }],
       botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', sandbox: 'readonly',
-        readOnlySupported: true, guestLaunchSupported: true,
-        guestToolPolicy: { mode: 'tiered', source: 'configured' } }],
+        readOnlySupported: true, guestToolPolicy: { mode: 'readonly', source: 'configured' } }],
     }));
     act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-signature' }).props.onChange({ currentTarget: { value: '— owner' } }));
     const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
@@ -1691,54 +1678,23 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    { bot: { sandbox: 'readonly' as const, guestLaunchSupported: true,
-      guestToolPolicy: { mode: 'tiered' as const, source: 'configured' as const } }, expected: null },
-    { bot: { sandbox: false as const, guestLaunchSupported: false }, expected: 'guestLaunch' },
-  ])('applies $expected validation when only DMs use the guest workflow', async ({ bot, expected }) => {
-    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
-    const confirm = vi.fn(() => true);
-    vi.stubGlobal('window', { confirm, addEventListener() {}, removeEventListener() {} });
-    const { renderer, onSave } = await mountEditor(value({
-      enabled: true, enableDm: false, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
-      botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true, ...bot }],
-    }));
-    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-dm' }).props.onChange({
-      currentTarget: { checked: true },
-    }));
-    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
-    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
-      .toBe(expected ?? 'valid');
-    expect(save.props.disabled).toBe(expected !== null);
-    if (expected) {
-      act(() => save.props.onClick());
-      expect(onSave).not.toHaveBeenCalled();
-    } else {
-      await act(async () => save.props.onClick());
-      expect(confirm).toHaveBeenCalledOnce();
-      expect(onSave).toHaveBeenCalledOnce();
-    }
+  it('localizes access-expansion settings save failures in both supported languages', () => {
+    const key = 'settings.saveError.personalSubstitute_confirm_access_expansion';
+    const zh = createDashboardTranslator('zh')(key);
+    const en = createDashboardTranslator('en')(key);
+    expect(zh).toMatch(/\p{Script=Han}/u);
+    expect(en).not.toBe(key);
+    expect(en).not.toBe(zh);
   });
 
-  it('localizes tiered settings save failures in both supported languages', () => {
-    for (const code of ['unique_owner_required', 'guest_launch_unsupported', 'confirm_access_expansion']) {
-      const key = 'settings.saveError.personalSubstitute_' + code;
-      const zh = createDashboardTranslator('zh')(key);
-      const en = createDashboardTranslator('en')(key);
-      expect(zh).toMatch(/\p{Script=Han}/u);
-      expect(en).not.toBe(key);
-      expect(en).not.toBe(zh);
-    }
-  });
-
-  it('keeps legacy guest switches untouched when saving another field under an explicit Bot policy', async () => {
+  it('keeps the raw readonly field untouched when saving another field under an explicit off Bot policy', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const confirm = vi.fn();
     vi.stubGlobal('window', { confirm, addEventListener() {}, removeEventListener() {} });
     const { renderer, onSave } = await mountEditor(value({
-      targets: [{ openId: 'ou_owner' }], enabled: true, tieredAccessEnabled: true, readOnlyTools: false,
+      targets: [{ openId: 'ou_owner' }], enabled: true, readOnlyTools: false,
       botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
-        guestLaunchSupported: true, guestToolPolicy: { mode: 'off', source: 'configured' } }],
+        guestToolPolicy: { mode: 'off', source: 'configured' } }],
     }));
     openAdvanced(renderer);
     expect(renderer.root.findAllByProps({ 'data-action': 'personal-substitute-read-only' })).toHaveLength(0);
@@ -1748,9 +1704,10 @@ describe('PersonalSubstituteSettingsEditor', () => {
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
     expect(confirm).not.toHaveBeenCalled();
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
-      readOnlyTools: false, tieredAccessEnabled: true, customPrompt: 'Reply briefly',
+      readOnlyTools: false, customPrompt: 'Reply briefly',
     }));
     expect(onSave.mock.calls[0][0]).not.toHaveProperty('confirmAccessExpansion');
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty('tieredAccessEnabled');
   });
 
   it('edits controlled fields locally and saves the complete known config once', async () => {
@@ -1823,9 +1780,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(senderPicker.onSave).toHaveBeenCalledWith(expect.objectContaining({ trustedSenderOpenIds: ['ou_trusted_new'] }));
 
     const missingTargets = await mountEditor(value({ enabled: true, targets: [] }));
-    // Enabled all-human DMs enter the tiered guest workflow, which requires one
-    // app-scoped owner even before the form can be saved.
-    expect(missingTargets.renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('uniqueOwner');
+    expect(missingTargets.renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('targets');
     const unsupportedReadOnly = await mountEditor(value({
       enabled: true,
       enableDm: false,
@@ -1871,7 +1826,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
     const { renderer, onMigrationComplete } = await mountEditor(value({
       enabled: false, readOnlyTools: true, targets: [{ openId: 'ou_owner' }], legacyOwnerBotAppIds: ['cli_target'],
       botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
-        guestLaunchSupported: true, guestToolPolicy: { mode: 'off', source: 'configured' } }],
+        guestToolPolicy: { mode: 'off', source: 'configured' } }],
     }));
     const button = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' });
     await act(async () => button().props.onClick());

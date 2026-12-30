@@ -69,7 +69,7 @@ beforeEach(() => {
 });
 
 describe('freezeSessionSandboxDecision', () => {
-  it('keeps configured all-off grants for tiered substitute sessions instead of defaulting them', () => {
+  it('keeps configured all-off grants for readonly substitute sessions instead of defaulting them', () => {
     const ds = makeSession();
     ds.session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
     const allOff = {
@@ -77,7 +77,7 @@ describe('freezeSessionSandboxDecision', () => {
       ghRead: false, extensionsRead: false, webRead: false,
     };
     freezeSessionSandboxDecision(ds, botCfg({
-      sandbox: false, guestToolPolicy: 'tiered', readOnlyTools: allOff,
+      sandbox: false, guestToolPolicy: 'readonly', readOnlyTools: allOff,
     }));
     expect(frozenReadOnlyWorkerInitFields(ds.session)?.readOnlyTools).toEqual(allOff);
   });

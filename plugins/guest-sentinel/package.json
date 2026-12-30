@@ -1,8 +1,0 @@
-{
-  "name": "botmux-guest-sentinel",
-  "version": "1.0.0",
-  "private": true,
-  "type": "module",
-  "exports": "./sentinel.mjs",
-  "botmux": { "schemaVersion": 1, "id": "guest-sentinel", "displayName": "Guest Sentinel" }
-}

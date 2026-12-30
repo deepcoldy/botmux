@@ -188,11 +188,11 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       chatId: 'oc_dm', chatType: 'p2p' as const, chatMode: 'direct' as const, messageId: 'om_external',
       senderOpenId: 'ou_guest', prefixedRequest: true as const,
       p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_guest', isExternal: true, isOwnerSelfChat: false },
-      replyTarget: { mode: 'plain' as const, chatId: 'oc_dm' },
+      replyTarget: { mode: 'quote' as const, rootMessageId: 'om_external' },
     };
     const ownerPolicy = { ...POLICY, replyFormat: 'card' as const, personalOwner: owner,
       personalBridge: { providerChatId: 'oc_dm', source } };
-    const input = { ...BASE, chatId: 'oc_dm', target: { mode: 'plain' as const, chatId: 'oc_dm' },
+    const input = { ...BASE, chatId: 'oc_dm', target: { mode: 'quote' as const, rootMessageId: 'om_external' },
       gateway, platform, global, ownerPolicy };
 
     await expect(sendSubstituteOwnerFinal({ ...input,

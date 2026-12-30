@@ -10,6 +10,17 @@ import {
 import { migratePersonalSubstitute, type PersonalSubstituteMigrationDeps } from '../src/services/personal-substitute-migration.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { resolveGuestToolPolicy } from '../src/core/guest-tool-policy.js';
+import { personalSubstituteRevision } from '../src/core/personal-substitute-revision.js';
+import {
+  composeEffectiveSubstituteMode,
+  isPersonalSubstituteOwnerSender,
+  personalSubstituteTrustAdmission,
+  type EffectivePersonalSubstituteMode,
+} from '../src/core/personal-substitute-runtime.js';
+import {
+  parsePersonalSubstituteSettings,
+  personalSubstituteConfigForSave,
+} from '../src/dashboard/web/personal-substitute-settings.js';
 
 function bot(larkAppId: string, replyAsOwner: boolean, patch: Record<string, unknown> = {}): any {
   return {
@@ -281,6 +292,46 @@ describe('personal substitute one-click migration', () => {
   });
 });
 
+it('preserves unique-owner authority through the real browser serializer, migration and fresh disk read', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-migration-owner-marker-'));
+  vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(directory, 'config.json'));
+  try {
+    const current: PersonalSubstituteGlobalConfig = {
+      enabled: true, targetBotAppId: 'cli_a', enableDm: false, readOnlyTools: true,
+      targets: [{ openId: 'ou_a' }, { openId: 'ou_b' }], legacyUniqueOwnerRequired: true,
+    };
+    writePersonalSubstituteConfig(current);
+    const saved = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute!;
+    const browser = personalSubstituteConfigForSave(parsePersonalSubstituteSettings(saved));
+    expect(browser).not.toHaveProperty('legacyUniqueOwnerRequired');
+
+    const target = bot('cli_a', true);
+    const h = harness([target]);
+    h.deps.readCurrent = () => readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
+    h.deps.writeGlobal = (config, expectedCurrent) => {
+      writePersonalSubstituteMigrationConfig(config, { current: expectedCurrent });
+    };
+    await migratePersonalSubstitute({
+      targetBotAppId: 'cli_a', revision: personalSubstituteRevision(saved),
+      config: { ...browser, targetBotAppId: 'cli_a' },
+    }, h.deps);
+
+    const fresh = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute!;
+    expect(fresh).toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true });
+    expect(fresh).not.toHaveProperty('tieredAccessEnabled');
+    const effective = composeEffectiveSubstituteMode('cli_a', undefined, fresh, target) as EffectivePersonalSubstituteMode;
+    for (const openId of ['ou_a', 'ou_b']) {
+      const ownerSender = isPersonalSubstituteOwnerSender(effective, { openId, senderType: 'user' });
+      expect(ownerSender).toBe(false);
+      expect(personalSubstituteTrustAdmission(effective.personalSubstitute, { external: false }, { ownerSender }))
+        .toEqual({ allow: true, readOnly: true });
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 it('preserves supported DM options during migration without enabling them for legacy targets or recreating removed keys', async () => {
   const migrate = async (config?: PersonalSubstituteGlobalConfig, botPatch: Record<string, unknown> = {}, confirmAccessExpansion = false) =>
     (await migratePersonalSubstitute({ targetBotAppId: 'cli_a', config, confirmAccessExpansion }, harness([bot('cli_a', true, botPatch)]).deps)).config;
@@ -292,7 +343,7 @@ it('preserves supported DM options during migration without enabling them for le
   expect(legacy.dmReplyMode).toBeUndefined();
   const options = { enabled: true, enableDm: true, chatScope: 'all',
     replyMode: 'quote', dmReplyMode: 'thread', chats: [] } as const;
-  await expect(migrate({ ...options, chats: [] }, {}, true)).rejects.toThrow('personalSubstitute_guest_launch_unsupported');
+  expect(await migrate({ ...options, chats: [] }, {}, true)).toMatchObject(options);
   expect(await migrate({ ...options, chats: [] }, { model: 'fixture' }, true)).toMatchObject(options);
 });
 

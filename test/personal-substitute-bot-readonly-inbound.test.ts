@@ -194,8 +194,8 @@ async function deliver(
   return captured;
 }
 
-/** Execute the real daemon gate extracted from src/daemon.ts. The scope mirrors
- * test/guest-lark.integration.test.ts but uses the live registry. */
+/** Execute the real daemon gate extracted from src/daemon.ts with the live
+ * registry and explicit trust/policy dependencies. */
 function loadAdmissionGate(options: {
   resolveMode?: () => EffectivePersonalSubstituteMode | undefined;
   trustResolver?: any;
@@ -394,7 +394,7 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
 });
 
 describe('explicit guestToolPolicy owns the personal lane', () => {
-  it.each(['readonly', 'tiered', 'off'] as const)('leaves Bot sandbox evidence out for %s', async policy => {
+  it.each(['readonly', 'off'] as const)('leaves Bot sandbox evidence out for %s', async policy => {
     getBot(APP).config.guestToolPolicy = policy;
     const { ctx } = await deliver(
       dmMessage(COLLEAGUE, { native: true }),

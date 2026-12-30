@@ -3334,7 +3334,7 @@ function buildNewSession(
     const personalLane = intent.personalSubstituteSessionLane;
     if (personalLane) session.personalSubstituteSessionLane = personalLane;
     const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
-      && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
+      && bot?.guestToolPolicy === 'readonly';
     const personalReadOnly = personalLane === 'read-only';
     // Explicit Bot policy owns personal lanes. Ordinary traffic always keeps
     // the legacy floor; personal lanes keep it only until that explicit policy exists.
@@ -3519,10 +3519,8 @@ export function createDispatchLaunchSession(input: {
   createdAt: string;
   expiresAt: string;
 }): Session {
-  if (input.sandbox === 'readonly'
-      || input.guestToolPolicy === 'readonly'
-      || input.guestToolPolicy === 'tiered') {
-    throw new Error('dispatch launch does not support readonly or tiered guest tool policy sessions');
+  if (input.sandbox === 'readonly' || input.guestToolPolicy === 'readonly') {
+    throw new Error('dispatch launch does not support readonly guest tool policy sessions');
   }
   loadForWrite();
   const session: Session = {

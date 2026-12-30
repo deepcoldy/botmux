@@ -12,7 +12,7 @@ import {
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
-import { tieredForScene, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
 
@@ -62,7 +62,7 @@ async function admit(
   const gate = vi.fn(evaluatePersonalSubstituteGate);
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
-    tieredForScene, planPersonalReplyForAdmission, samePersonalTarget,
+    planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
     personalSubstituteInboundRoute,
     isPersonalSubstituteOwnerSender,
@@ -215,10 +215,15 @@ describe('personal substitute admission source freeze', () => {
 
       const colleague = await admit(personalTrigger({ openId: 'ou_colleague', senderType: 'user' }), mode(true, { readOnlyTools }));
       expect(colleague.rejection).toBeUndefined();
-      expect(colleague.trigger.readOnly).toEqual(readOnlyTools
-        ? { external: false }
-        : undefined);
+      expect(colleague.trigger.readOnly).toEqual({ external: false });
     }
+
+    const unrestrictedGroup = await admit(
+      personalTrigger({ openId: 'ou_colleague', senderType: 'user' }),
+      mode(true, { readOnlyTools: false, enableDm: false }),
+    );
+    expect(unrestrictedGroup.rejection).toBeUndefined();
+    expect(unrestrictedGroup.trigger.readOnly).toBeUndefined();
   });
 
   it('forces the ownerBang command onto the read-only lane and freezes the policy flag', async () => {
@@ -308,7 +313,7 @@ describe('personal substitute admission source freeze', () => {
     const makeTrigger = () => {
       const trigger = personalTrigger({ senderType: 'user', openId: 'ou_owner_a', isSelf: true });
       trigger.ownerPolicy = { personal: true, transport: 'platform' };
-      trigger.sessionLane = 'owner';
+      trigger.sessionLane = 'unrestricted';
       trigger.personalEvidence = {
         ...trigger.personalEvidence!, gateText: 'ask answer', targetMentioned: false,
         bridge: { external: false, chatMode: 'topic', providerChatId: 'oc_chat', providerMessageId: 'om_source',
@@ -317,12 +322,12 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
+      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'],
       chatScope: 'allowlist', chats: ['oc_chat'], ownerPresencePauseMinutes: 10,
     };
     const accepted = await admit(makeTrigger(), mode(true, settings));
     expect(accepted.rejection).toBeUndefined();
-    expect(accepted.trigger).toMatchObject({ sessionLane: 'owner', ownerPolicy: {
+    expect(accepted.trigger).toMatchObject({ sessionLane: 'unrestricted', ownerPolicy: {
       transport: 'platform', personalBridge: { source: { messageId: 'om_source', rootMessageId: 'om_original' } },
     } });
     for (const evidence of [{ forwarded: true }, { external: true }, { leadingMention: true }]) {
@@ -350,7 +355,7 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
+      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
       chatScope: 'allowlist', chats: ['oc_chat', 'oc_colleague'], enableDm: true,
     };
     const opts = { personalBridgeInbound: true as const };
@@ -385,7 +390,7 @@ describe('personal substitute admission source freeze', () => {
 
   it('freezes an authorized bare topic reply only while its live scene and plugin evidence still match', async () => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [] };
+      chatScope: 'all', readOnlyTools: true, groupTriggerPrefixes: [] };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
@@ -414,7 +419,7 @@ describe('personal substitute admission source freeze', () => {
     ['duty bypass', { dutyMode: { enabled: true, allowMentionWithoutPrefix: true } }],
   ])('does not let a %s grant a frozen bare request after prefixes are required again', async (_label, extra) => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [], ...extra };
+      chatScope: 'all', readOnlyTools: true, groupTriggerPrefixes: [], ...extra };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
