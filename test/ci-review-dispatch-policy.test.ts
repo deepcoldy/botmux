@@ -1718,7 +1718,21 @@ describe('Commit Status finalization freshness and partial failures', () => {
 });
 
 describe('scripts/ci-checkout-pr-merge.mjs — verified synthetic 2-parent merge', () => {
+  // Put the fork or the sync past the first shallow fetch in one Git process.
+  function extendMaster(work: string, count = 100) {
+    const input = Array.from({ length: count }, (_, i) => [
+      'commit refs/heads/master',
+      `committer Test <test@example.invalid> ${1700000000 + i} +0000`,
+      'data 0',
+      '',
+      ...(i === 0 ? ['from refs/heads/master^0'] : []),
+      '',
+    ].join('\n')).join('\n');
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: work, env: GIT_ENV, input });
+  }
+
   function initRemoteWithPr(opts: {
+    longSharedHistory?: boolean;
     baseUpdate?: (work: string) => void;
     prCommit: (work: string) => void;
   }) {
@@ -1735,6 +1749,7 @@ describe('scripts/ci-checkout-pr-merge.mjs — verified synthetic 2-parent merge
     writeRel(seed, 'scripts/ci-binary-trigger.mjs', 'export const trusted = true;\n');
     git(seed, ['add', '.']);
     git(seed, ['commit', '-m', 'base init']);
+    if (opts.longSharedHistory) extendMaster(seed);
     git(seed, ['push', 'origin', 'master']);
 
     git(seed, ['checkout', '-b', 'pr-branch']);
@@ -1753,12 +1768,12 @@ describe('scripts/ci-checkout-pr-merge.mjs — verified synthetic 2-parent merge
     }
     const baseSha = git(seed, ['rev-parse', 'HEAD']);
 
-    const cloneCheckout = (name: string) => {
+    const cloneCheckout = (name: string, depth = 1) => {
       const work = join(root, name);
       mkdirSync(work);
       git(work, ['init']);
       git(work, ['remote', 'add', 'origin', remote]);
-      git(work, ['fetch', '--depth=1', 'origin', baseSha]);
+      git(work, ['fetch', `--depth=${depth}`, 'origin', baseSha]);
       git(work, ['checkout', '--detach', 'FETCH_HEAD']);
       return work;
     };
@@ -1801,6 +1816,68 @@ describe('scripts/ci-checkout-pr-merge.mjs — verified synthetic 2-parent merge
       strategy: 'pr-merge-commit',
       files: ['scripts/ci-binary-trigger.mjs', 'src/feature.ts'],
     });
+  });
+
+  function initSyncedPr(count: number, change: 'revert' | 'delete') {
+    const { seed, baseSha, cloneCheckout } = initRemoteWithPr({
+      baseUpdate: (work) => writeRel(work, 'shared.txt', 'master edit\n'),
+      prCommit: (work) => writeRel(work, 'feature.txt', 'PR only\n'),
+    });
+    // Using the old fork as merge base silently resurrects the reverted edit
+    // or reports a spurious modify/delete conflict after the file is retired.
+    if (change === 'revert') {
+      git(seed, ['revert', '--no-edit', baseSha]);
+    } else {
+      git(seed, ['rm', 'shared.txt']);
+      git(seed, ['commit', '-m', 'retire shared file']);
+    }
+    extendMaster(seed, count);
+    git(seed, ['checkout', 'pr-branch']);
+    git(seed, ['merge', '--no-edit', 'master']);
+    const headSha = git(seed, ['rev-parse', 'HEAD']);
+    git(seed, ['push', 'origin', 'HEAD:refs/pull/42/head']);
+    expect(git(seed, ['merge-base', baseSha, headSha])).toBe(baseSha);
+
+    return { seed, baseSha, headSha, cwd: cloneCheckout('synced', 2) };
+  }
+
+  function expectSyncedTree({ seed, baseSha, headSha, cwd }: ReturnType<typeof initSyncedPr>) {
+    const result = synthesizePrTestMerge({ cwd, baseSha, headSha, prNumber: 42, log: () => {} });
+    expect(result.ok, result.error).toBe(true);
+    expect(git(cwd, ['show', '-s', '--format=%P', 'HEAD'])).toBe(`${baseSha} ${headSha}`);
+    expect(git(cwd, ['rev-parse', 'HEAD^{tree}'])).toBe(git(seed, ['rev-parse', 'HEAD^{tree}']));
+  }
+
+  it('does not silently restore an edit reverted on master before the PR synced', () => {
+    expectSyncedTree(initSyncedPr(100, 'revert'));
+  });
+
+  it('avoids a false modify/delete conflict when the PR synced beyond the depth limit', () => {
+    expectSyncedTree(initSyncedPr(1200, 'delete'));
+  });
+
+  it('does not report a conflict when the sync history cannot be deepened', () => {
+    const { baseSha, headSha, cwd } = initSyncedPr(100, 'delete');
+    git(cwd, ['fetch', '--depth=3', 'origin', headSha]);
+    expect(git(cwd, ['merge-base', baseSha, headSha])).toBe(git(cwd, ['rev-parse', 'HEAD^']));
+    git(cwd, ['remote', 'remove', 'origin']);
+
+    const result = synthesizePrTestMerge({ cwd, baseSha, headSha, prNumber: 42, log: () => {} });
+    expect(result).toMatchObject({ ok: false, mergeConflict: false });
+    expect(git(cwd, ['rev-parse', 'HEAD'])).toBe(baseSha);
+  });
+
+  it('keeps a normal divergent PR shallow once both sides reach their fork', () => {
+    const { baseSha, headSha, cloneCheckout } = initRemoteWithPr({
+      longSharedHistory: true,
+      baseUpdate: (work) => writeRel(work, 'master.txt', 'base\n'),
+      prCommit: (work) => writeRel(work, 'feature.txt', 'PR\n'),
+    });
+    const cwd = cloneCheckout('divergent', 2);
+    const result = synthesizePrTestMerge({ cwd, baseSha, headSha, prNumber: 42, log: () => {} });
+    expect(result.ok, result.error).toBe(true);
+    expect(git(cwd, ['rev-parse', '--is-shallow-repository'])).toBe('true');
+    expect(git(cwd, ['diff', '--name-only', baseSha, 'HEAD'])).toBe('feature.txt');
   });
 
   it('fails closed with explicit mergeConflict when base and head conflict and aborts merge cleanly', () => {

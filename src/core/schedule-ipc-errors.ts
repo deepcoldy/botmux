@@ -70,6 +70,9 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
   schedule_talker_scope_invalid:
     '非管理员创建的定时任务只能投到当前会话（顶层或当前话题），不支持跨群、新话题、跟随话题、本地投递、'
     + 'until-done 或通知设置。定时任务未创建。',
+  schedule_ask_answer_scope_invalid:
+    '由点卡作答接续的回合只能把定时任务建在那张卡所在的话题（卡不在话题里时为会话顶层），不支持跨群、换话题、新话题、'
+    + '跟随话题、本地投递、个人投递、until-done 或通知设置。定时任务未创建。',
   schedule_talker_root_mismatch:
     '非管理员创建的定时任务只能绑定当前话题；请在目标话题里创建。定时任务未创建。',
   schedule_talker_root_forbidden:
@@ -121,6 +124,8 @@ const SCHEDULE_IPC_ERROR_TEXT: Record<string, string> = {
     '来源群已设置静默执行，不能把定时任务投到来源群；任务需要定时发往其他群时请显式指定 --chat-id。定时任务未创建。',
 };
 
-export function scheduleIpcErrorMessage(code: string | undefined): string | undefined {
-  return code ? SCHEDULE_IPC_ERROR_TEXT[code] : undefined;
+/** `cardRootMessageId`: only with schedule_ask_answer_scope_invalid, the topic the caller may use. */
+export function scheduleIpcErrorMessage(code: string | undefined, cardRootMessageId?: string): string | undefined {
+  const text = code ? SCHEDULE_IPC_ERROR_TEXT[code] : undefined;
+  return text && cardRootMessageId ? `${text}可加 --topic --root-msg-id ${cardRootMessageId} 建在那张卡的话题。` : text;
 }

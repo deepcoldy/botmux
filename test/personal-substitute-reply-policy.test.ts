@@ -57,6 +57,24 @@ describe('personal substitute frozen reply policy', () => {
     })).toBeUndefined();
   });
 
+  it('preserves card formatting for an allowlisted external native group', () => {
+    const policy: SubstituteOwnerTurnPolicy = {
+      personal: true,
+      transport: 'platform',
+      replyFormat: 'card',
+      personalOwner: { openId: 'ou_owner' },
+      personalBridge: { providerChatId: 'oc_ext', source: {
+        chatType: 'group',
+        messageId: 'om_ext',
+        nativeGroup: true,
+        external: true,
+        externalPrefixedRequest: true,
+        replyTarget: { mode: 'plain', chatId: 'oc_ext' },
+      } },
+    };
+    expect(personalFinalFormat(policy)).toBe('card');
+  });
+
   it('does not mark an ordinary turn as personal owner delivery', () => {
     const ds = session();
     beginReplyTargetTurn(ds, 'om_plain', 'om_plain', '2026-12-20T00:00:00.000Z', {});

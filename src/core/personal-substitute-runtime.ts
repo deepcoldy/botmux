@@ -154,6 +154,70 @@ export function isPersonalSubstituteNativeOwnerSender(
     && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
 
+/**
+ * True when the identity is fully consistent with at least one configured
+ * human target. Unlike `personalSubstituteOwnerIdentityConflict`, an unrelated
+ * guest identity returns false rather than being treated as a conflict.
+ */
+export function personalSubstituteOwnerIdentityMatchesAnyTarget(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): boolean {
+  const openId = identity.openId?.trim();
+  const userId = identity.userId?.trim();
+  const unionId = identity.unionId?.trim();
+  if (!openId && !userId && !unionId) return false;
+  return targets.some(target => {
+    if (target.appId) return false;
+    let compared = 0;
+    let matched = 0;
+    const compare = (value: string | undefined, targetValue: string | undefined): void => {
+      if (!value || !targetValue) return;
+      compared += 1;
+      if (value === targetValue) matched += 1;
+    };
+    compare(openId, target.openId?.trim());
+    compare(userId, target.userId?.trim());
+    compare(unionId, target.unionId?.trim());
+    return compared > 0 && matched === compared;
+  });
+}
+
+/**
+ * True when a sender supplies one owner ID that matches a configured target and
+ * another comparable owner ID that conflicts. An unrelated colleague whose IDs
+ * match no target is not an identity conflict and must remain evaluable as a
+ * normal guest.
+ */
+export function personalSubstituteOwnerIdentityConflict(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): boolean {
+  const openId = identity.openId?.trim();
+  const userId = identity.userId?.trim();
+  const unionId = identity.unionId?.trim();
+  if (!openId && !userId && !unionId) return false;
+
+  let partialMatch = false;
+  for (const target of targets.filter(item => !item.appId)) {
+    let compared = 0;
+    let mismatched = 0;
+    let matched = 0;
+    const compare = (value: string | undefined, targetValue: string | undefined): void => {
+      if (!value || !targetValue) return;
+      compared += 1;
+      if (value === targetValue) matched += 1;
+      else mismatched += 1;
+    };
+    compare(openId, target.openId?.trim());
+    compare(userId, target.userId?.trim());
+    compare(unionId, target.unionId?.trim());
+    if (compared > 0 && mismatched === 0 && matched > 0) return false;
+    if (compared > 0 && matched > 0 && mismatched > 0) partialMatch = true;
+  }
+  return partialMatch;
+}
+
 function escapeSignatureRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -450,6 +514,13 @@ export function evaluatePersonalSubstituteGate(
       }
     } else if (!input.targetMentioned || !input.bridge.leadingMention) return denied('mention_required');
   }
+  // Native group polling never has a synchronized plugin route, so the
+  // all-internal-group evidence block below does not run for it. A forwarded
+  // or merged message must not be executed as an authored request on this leg
+  // either; the poller maps upper_message_id to bridge.forwarded.
+  if (input.chatType === 'group' && input.bridge?.nativeGroup && input.bridge.forwarded) {
+    return denied('chat_not_allowed');
+  }
   // Native P2P observes ordinary owner/colleague conversations. Only an
   // authenticated plugin question can be exempt from the explicit prefix.
   if ((selfChat || humanDm || nativeOwnerDm) && !bare && !configuredPrefix?.text) return denied('prefix_required');
@@ -468,7 +539,10 @@ export function evaluatePersonalSubstituteGate(
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
   const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
     && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
-    && !input.bridge.forwarded && !input.bridge.leadingMention;
+    && !input.bridge.forwarded && !input.bridge.leadingMention
+    // Native REST group intake has no synchronized plugin owner-prefix proof;
+    // its explicit prefix path still requires a verified target mention.
+    && input.bridge.nativeGroup !== true;
   if (ownerSender && effectivePrefixes.length === 0 && !bare && !bang) {
     return denied('sender_ignored', false, dutyActive);
   }
@@ -488,7 +562,9 @@ export function evaluatePersonalSubstituteGate(
   const pauseMinutes = config.ownerPresencePauseMinutes ?? 0;
   // Only discount a matching native observation of this self question.
   // Earlier speech and any newer presence still pause both admission passes.
-  const observation = bare && selfChat ? input.bridge?.selfPresence : undefined;
+  const observation = (bare && selfChat) || input.bridge?.nativeGroup === true
+    ? input.bridge?.selfPresence
+    : undefined;
   const spokeAt = observation && observation.at === input.ownerSpokeAt ? observation.previous : input.ownerSpokeAt;
   const presencePaused = pauseMinutes > 0 && spokeAt !== undefined
     && input.now >= spokeAt && input.now - spokeAt < pauseMinutes * 60_000;

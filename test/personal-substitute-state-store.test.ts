@@ -14,6 +14,8 @@ import {
   notePersonalSubstituteOwnerOutbound,
   commitPersonalSubstituteOwnerOutbound,
   isPersonalSubstituteOwnerOutboundEcho,
+  getPersonalSubstituteOwnerPresenceObservation,
+  recordPersonalSubstituteOwnerPresenceObservation,
 } from '../src/services/personal-substitute-state-store.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
@@ -49,6 +51,19 @@ describe('personal substitute per-chat state store', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('prunes owner presence observations in inactive chats during later writes', () => {
+    const oldAt = NOW - 9 * 24 * 60 * 60_000;
+    recordPersonalSubstituteOwnerPresenceObservation(
+      'cli_a', ['oc_old'], 'om_old', oldAt, undefined, NOW,
+    );
+    recordPersonalSubstituteOwnerPresenceObservation(
+      'cli_a', ['oc_new'], 'om_new', NOW, undefined, NOW,
+    );
+    expect(getPersonalSubstituteOwnerPresenceObservation('cli_a', ['oc_old'], 'om_old')).toBeUndefined();
+    expect(getPersonalSubstituteOwnerPresenceObservation('cli_a', ['oc_new'], 'om_new'))
+      .toEqual({ at: NOW });
   });
 
   it('persists manual pause independently per Bot/chat until explicit resume', () => {

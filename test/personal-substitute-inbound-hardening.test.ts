@@ -17,7 +17,12 @@ import {
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
-import { notePersonalSubstituteOwnerSpoke } from '../src/services/personal-substitute-state-store.js';
+import {
+  getPersonalSubstituteOwnerPresenceObservation,
+  notePersonalSubstituteOwnerSpoke,
+  notePersonalSubstituteOwnerSpokeAliases,
+  recordPersonalSubstituteOwnerPresenceObservation,
+} from '../src/services/personal-substitute-state-store.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const LEGACY = {
@@ -1014,5 +1019,74 @@ describe('missing human target dedup settlement and mention stripping bounds', (
     expect(result.startsWith('@user_0 ')).toBe(true);
     expect(result.endsWith('X'.repeat(100))).toBe(true);
     expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
+describe('native group owner presence retry', () => {
+  it('reuses the original previous presence when the same message is admitted again', () => {
+    const chatId = 'oc_presence_retry_durable';
+    const messageId = 'om_presence_retry_durable';
+    const message = makeMessage({
+      eventId: 'evt_presence_retry_durable',
+      providerMessageId: messageId,
+      openMessageId: messageId,
+      chatId,
+      providerChatId: chatId,
+      openChatId: chatId,
+      createdAtMs: NOW,
+      sender: { openId: 'ou_owner', userId: 'owner-user', senderType: 'user', isSelf: true },
+      mentions: [{ openId: 'ou_owner', name: 'Owner', isSelf: true }],
+      text: '@Owner /botmux hello',
+    });
+    const mode = makeMode({
+      ownerPresencePauseMinutes: 30,
+      explicitPrefixBypassesPresencePause: false,
+    });
+    let currentNow = NOW;
+    const deps = {
+      dedup: new PersonalSubstituteMessageDedupLedger(),
+      now: () => currentNow,
+      isKnownOwnerEcho: () => false,
+      isPaused: () => false,
+    };
+    const first = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_target', message, mode, nativeGroup: true, deps,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error('first admission should pass');
+    expect(first.selfPresence).toEqual({ at: NOW, previous: undefined });
+    first.releaseClaim();
+
+    const retry = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_target',
+      message,
+      mode,
+      nativeGroup: true,
+      deps: { ...deps, dedup: new PersonalSubstituteMessageDedupLedger() },
+    });
+    expect(retry.ok).toBe(true);
+    expect(retry.selfPresence).toEqual({ at: NOW, previous: undefined });
+
+    // A newer owner observation must not be folded into the current message.
+    notePersonalSubstituteOwnerSpoke('cli_target', chatId, NOW + 60_000, NOW + 60_000);
+    currentNow = NOW + 120_000;
+    const newer = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_target',
+      message,
+      mode,
+      nativeGroup: true,
+      deps: { ...deps, dedup: new PersonalSubstituteMessageDedupLedger() },
+    });
+    expect(newer.ok).toBe(false);
+    if (newer.ok) throw new Error('newer presence should pause');
+    expect(newer.reason).toBe('owner_presence_pause');
+
+    const stored = getPersonalSubstituteOwnerPresenceObservation('cli_target', [chatId], messageId);
+    expect(stored).toEqual({ at: NOW });
+    recordPersonalSubstituteOwnerPresenceObservation(
+      'cli_target', [chatId], messageId, NOW + 1, NOW, NOW,
+    );
+    expect(getPersonalSubstituteOwnerPresenceObservation('cli_target', [chatId], messageId))
+      .toEqual({ at: NOW });
   });
 });
