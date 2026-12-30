@@ -13891,7 +13891,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/rename', async (req, res, params) => 
   const source = normalizeSessionTitleSource(body.source, 'dashboard');
   const updated = updateSessionTitle(session, title, source);
   if (!updated.ok) return jsonRes(res, 400, { ok: false, error: updated.error });
-  if (active && (source === 'agent' || source === 'user')) {
+  if (active && (source === 'agent' || source === 'user' || source === 'dashboard')) {
     const sharedTopicRootId = resolveSharedTopicRootId(session, active.currentTurnId);
     if (sharedTopicRootId) {
       const topicApplied = applySharedTopicTitle(session, sharedTopicRootId, updated.title, 'manual');

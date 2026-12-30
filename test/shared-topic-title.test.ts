@@ -224,4 +224,36 @@ describe('shared-topic-title', () => {
     expect(maybeScheduleSharedTopicAiTitle(ds, 'om_topic_b', '分析构建失败原因', { deps: allowedDeps })).toBe(true);
     await vi.waitFor(() => expect(generateTitle).toHaveBeenCalledTimes(2));
   });
+
+  it('does not record or schedule for p2p DM topic replies', () => {
+    const ds = makeSharedSession();
+    ds.chatType = 'p2p';
+    ds.session.chatType = 'p2p';
+    const persistSession = vi.fn();
+    const res = noteSharedTopicTurnInput(ds, 'om_turn_b', '帮我排查私聊里的报错', {
+      // Explicit root must also be gated, not only the resolver path.
+      topicRootId: 'om_topic_b',
+      deps: {
+        getBotConfig: () => ({ cliId: 'claude-code', streamingCardAutoTitle: true, streamingCardSharedTopicAiTitle: true }),
+        generateTitle: vi.fn(),
+        isOneShotAllowed: () => true,
+        persistSession,
+      },
+    });
+    expect(res).toEqual({ requestRecorded: false, aiScheduled: false });
+    expect(ds.session.sharedTopicTitles).toBeUndefined();
+    expect(persistSession).not.toHaveBeenCalled();
+  });
+
+  it('swallows title-bookkeeping failures so admission is never blocked', () => {
+    const ds = makeSharedSession();
+    const persistSession = vi.fn();
+    expect(() => noteSharedTopicTurnInput(ds, 'om_turn_b', '帮我排查支付超时', {
+      deps: {
+        getBotConfig: () => { throw new Error('config boom'); },
+        persistSession,
+      },
+    })).not.toThrow();
+    expect(ds.session.sharedTopicTitles?.om_topic_b?.source).toBe('request');
+  });
 });

@@ -745,4 +745,43 @@ describe('shared-session per-topic streaming card titles', () => {
       userText: '帮我重构任务队列',
     });
   });
+
+  it('keeps p2p chat sessions on the legacy single-title path even with an om_ root', () => {
+    const dmSession = {
+      scope: 'chat' as const,
+      chatType: 'p2p' as const,
+      rootMessageId: 'om_dm_root',
+      title: '会话级手动标题',
+      titleSource: 'user' as const,
+      ...CURRENT_NATIVE,
+      replyTargets: { om_turn: { rootMessageId: 'om_dm_root', updatedAt: '2026-12-30T10:00:00.000Z' } },
+      currentReplyTarget: { rootMessageId: 'om_dm_root', turnId: 'om_turn', updatedAt: '2026-12-30T10:00:00.000Z' },
+      sharedTopicTitles: {
+        om_dm_root: { title: '私聊话题标题', source: 'manual' as const, updatedAt: '2026-12-30T10:00:00.000Z' },
+      },
+    };
+    expect(resolveSharedTopicRootId(dmSession, 'om_turn')).toBeUndefined();
+    expect(resolveStreamingCardTitle(dmSession, '看下这个报错', 'Claude Code', {
+      autoTitle: true,
+      topicRootId: 'om_dm_root',
+    })).toBe('会话级手动标题');
+  });
+
+  it('protects manual titles from LRU eviction when the topic map is bounded', () => {
+    const map: Record<string, { title: string; source: 'request' | 'manual'; updatedAt: string }> = {};
+    for (let i = 0; i < SHARED_TOPIC_TITLES_MAX + 6; i++) {
+      map[`om_${i}`] = {
+        title: `请求主题 ${i}`,
+        source: 'request',
+        updatedAt: new Date(Date.UTC(2026, 11, 30, 10, 0, i)).toISOString(),
+      };
+    }
+    map.om_manual_old = { title: '老话题手动名', source: 'manual', updatedAt: '2026-12-30T09:00:00.000Z' };
+    const pruned = pruneSharedTopicTitles(map);
+    expect(Object.keys(pruned)).toHaveLength(SHARED_TOPIC_TITLES_MAX);
+    expect(pruned.om_manual_old?.title).toBe('老话题手动名');
+    // The newest routine entries survive; the oldest routine one is evicted first.
+    expect(pruned.om_0).toBeUndefined();
+    expect(pruned[`om_${SHARED_TOPIC_TITLES_MAX + 5}`]).toBeDefined();
+  });
 });

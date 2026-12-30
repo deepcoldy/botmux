@@ -78,28 +78,34 @@ export function noteSharedTopicTurnInput(
     deps?: SharedTopicAiTitleDeps;
   },
 ): { requestRecorded: boolean; aiScheduled: boolean; topicRootId?: string } {
-  const topicRootId = options?.topicRootId ?? resolveSharedTopicRootId(ds.session, turnId);
-  if (ds.session.scope !== 'chat' || !topicRootId) {
+  // The title side-channel must never throw into message admission / turn start.
+  try {
+    const topicRootId = options?.topicRootId ?? resolveSharedTopicRootId(ds.session, turnId);
+    if (ds.session.scope !== 'chat' || ds.chatType === 'p2p' || !topicRootId) {
+      return { requestRecorded: false, aiScheduled: false };
+    }
+
+    const persistSession = options?.deps?.persistSession ?? ((session) => sessionStore.updateSession(session));
+    const recorded = recordSharedTopicRequestTitle(ds.session, topicRootId, rawUserText, options?.mentions);
+    if (recorded.changed) {
+      try {
+        persistSession(ds.session);
+      } catch (error) {
+        logger.warn(`[shared-topic-title] request title persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    const aiScheduled = maybeScheduleSharedTopicAiTitle(ds, topicRootId, rawUserText, {
+      mentions: options?.mentions,
+      repaintCard: options?.repaintCard,
+      deps: options?.deps,
+    });
+
+    return { requestRecorded: recorded.changed, aiScheduled, topicRootId };
+  } catch (error) {
+    logger.warn(`[shared-topic-title] turn input handling failed: ${error instanceof Error ? error.message : String(error)}`);
     return { requestRecorded: false, aiScheduled: false };
   }
-
-  const persistSession = options?.deps?.persistSession ?? ((session) => sessionStore.updateSession(session));
-  const recorded = recordSharedTopicRequestTitle(ds.session, topicRootId, rawUserText, options?.mentions);
-  if (recorded.changed) {
-    try {
-      persistSession(ds.session);
-    } catch (error) {
-      logger.warn(`[shared-topic-title] request title persistence failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  const aiScheduled = maybeScheduleSharedTopicAiTitle(ds, topicRootId, rawUserText, {
-    mentions: options?.mentions,
-    repaintCard: options?.repaintCard,
-    deps: options?.deps,
-  });
-
-  return { requestRecorded: recorded.changed, aiScheduled, topicRootId };
 }
 
 /**
@@ -116,7 +122,7 @@ export function maybeScheduleSharedTopicAiTitle(
     deps?: SharedTopicAiTitleDeps;
   },
 ): boolean {
-  if (ds.session.status === 'closed' || ds.session.scope !== 'chat' || !topicRootId) return false;
+  if (ds.session.status === 'closed' || ds.session.scope !== 'chat' || ds.chatType === 'p2p' || !topicRootId) return false;
 
   const getBotConfig = options?.deps?.getBotConfig ?? ((appId: string) => {
     try { return getBot(appId).config; } catch { return undefined; }

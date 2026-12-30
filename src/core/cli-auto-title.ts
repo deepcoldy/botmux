@@ -30,10 +30,15 @@ function isValidTopicRootId(id: string | undefined): id is string {
  * that do not anchor under a specific Feishu thread root (`om_...`).
  */
 export function resolveSharedTopicRootId(
-  session: Partial<Pick<Session, 'scope' | 'replyTargets' | 'currentReplyTarget'>>,
+  session: Partial<Pick<Session, 'scope' | 'chatType' | 'replyTargets' | 'currentReplyTarget'>>,
   turnId?: string,
 ): string | undefined {
   if (session.scope !== 'chat') return undefined;
+  // This isolation is scoped to regular groups, where several Feishu topics
+  // fold into one chat-scope session. DM threads keep their flat behaviour.
+  // An unknown chatType (legacy row) is treated as a group to avoid changing
+  // group behaviour on sessions that predate the persisted field.
+  if (session.chatType === 'p2p') return undefined;
   if (turnId) {
     const turnRoot = session.replyTargets?.[turnId]?.rootMessageId;
     if (isValidTopicRootId(turnRoot)) return turnRoot;
@@ -53,9 +58,17 @@ export function pruneSharedTopicTitles(
 ): Record<string, SharedTopicTitleEntry> {
   const entries = Object.entries(map);
   if (entries.length <= max) return map;
-  entries.sort((a, b) => (a[1].updatedAt || '').localeCompare(b[1].updatedAt || ''));
-  const kept = entries.slice(entries.length - max);
-  return Object.fromEntries(kept);
+  const byUpdatedAt = (
+    a: [string, SharedTopicTitleEntry],
+    b: [string, SharedTopicTitleEntry],
+  ): number => (a[1].updatedAt || '').localeCompare(b[1].updatedAt || '');
+  // User-set manual titles outlive routine topic churn. Evict non-manual
+  // entries first; only if more than `max` manual titles exist keep the newest.
+  const manual = entries.filter(([, entry]) => entry.source === 'manual').sort(byUpdatedAt);
+  const routine = entries.filter(([, entry]) => entry.source !== 'manual').sort(byUpdatedAt);
+  const keptManual = manual.slice(-Math.min(manual.length, max));
+  const keptRoutine = routine.slice(-(max - keptManual.length));
+  return Object.fromEntries([...keptManual, ...keptRoutine]);
 }
 
 function isSharedTopicEntryUsable(
@@ -228,7 +241,7 @@ export function pickClaudeAutoTitle(titles: { customTitle?: string; aiTitle?: st
  */
 export function resolveStreamingCardTitle(
   session: Pick<Session, 'title' | 'titleSource' | 'cliAutoTitle' | 'cliSessionId' | 'cliTitleNativeSessionId' | 'nativeSessionTitleUserDefined'>
-    & Partial<Pick<Session, 'scope' | 'rootMessageId' | 'sharedTopicTitles'>>,
+    & Partial<Pick<Session, 'scope' | 'chatType' | 'rootMessageId' | 'sharedTopicTitles'>>,
   currentTurnTitle: string | undefined,
   fallbackCliName: string,
   options?: { autoTitle?: boolean; topicRootId?: string },
@@ -236,7 +249,8 @@ export function resolveStreamingCardTitle(
   if (options?.autoTitle !== true) {
     return currentTurnTitle || session.title || fallbackCliName;
   }
-  const topicRootId = session.scope === 'chat' && isValidTopicRootId(options.topicRootId)
+  const topicRootId = session.scope === 'chat' && session.chatType !== 'p2p'
+    && isValidTopicRootId(options.topicRootId)
     ? options.topicRootId
     : undefined;
   if (topicRootId) {

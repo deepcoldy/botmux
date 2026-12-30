@@ -174,6 +174,8 @@ export const SETUP_CLI_USAGE = `botmux setup — 脚本化（非 TUI）用法
                              AI 在后台盯长任务时等待进展收进折叠区，不刷屏发新消息（默认 true）
   --streaming-card-auto-title <bool>
                              实时卡片标题优先展示手动重命名或 CLI 自动总结标题，并跟随更新（默认 false）
+  --streaming-card-shared-topic-ai-title <bool>
+                             普通群共享会话新话题后台 AI 总结标题（默认 false，需先开启 auto-title）
   --brand <feishu|lark>      租户类型（仅 add）
   --lang <zh|en>             Bot 语言（zh | en；edit 传 - 清空以继承全局语言）
   --welcome-message <text>   机器人首次成功上线后私聊 owner 的欢迎语，只发一次；
