@@ -51,7 +51,17 @@ export interface DispatchLaunchTargetDependencies {
     chatType: 'group' | 'p2p',
   ): Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
   resolveChatType(chatId: string): Promise<'group' | 'p2p' | undefined>;
-  capacityAvailable(): boolean;
+  capacityAvailable(input?: {
+    reservedSlots: number;
+    reservedSessionIds?: ReadonlyArray<string>;
+    excludeSessionId?: string;
+  }): boolean;
+  /**
+   * Optional start-phase capacity reclaim hook invoked under the target
+   * mutation gate before committing admission and creating launch side effects.
+   * When omitted, `start` falls back to `capacityAvailable`.
+   */
+  ensureLaunchCapacity?(input?: { excludeSessionId?: string }): Promise<boolean> | boolean;
   resolveSourceOpenId(chatId: string, sourceLarkAppId: string): Promise<string>;
   /** Authorize the target-app-scoped source bot identity only. */
   authorizeTalk(chatId: string, sourceOpenId: string, sourceLarkAppId: string, sourceProofVerified: boolean): {
@@ -137,6 +147,56 @@ function admissionSourceProofCompatible(
 
 /** Target-authoritative prepare/start state machine. External effects are injected for tests. */
 export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTargetDependencies) {
+  /** Dispatch ids currently inside `start` (from reclaim through worker fork)
+   *  so a concurrent `prepare` cannot steal a freshly freed slot between
+   *  reclaim/commit and `forkWorker`. */
+  const activeStartReservations = new Set<string>();
+
+  const countReservedLaunchSlots = (excludeDispatchId?: string): {
+    reservedSlots: number;
+    reservedSessionIds: string[];
+  } => {
+    const now = deps.now();
+    const reservedWithoutSession = new Set<string>();
+    const reservedWithSession = new Map<string, string>();
+    try {
+      for (const receipt of deps.admissionStore.listAuthorized()) {
+        if (receipt.dispatchId === excludeDispatchId) continue;
+        let op: DispatchLaunchOperationV1 | undefined;
+        try { op = deps.operationStore.get(receipt.dispatchId); }
+        catch { continue; }
+        if (!op || terminal(op) || op.state === 'awaiting_proof' || expired(op, now)) continue;
+        if ('targetSessionId' in op && op.targetSessionId) {
+          reservedWithSession.set(receipt.dispatchId, op.targetSessionId);
+        } else {
+          reservedWithoutSession.add(receipt.dispatchId);
+        }
+      }
+    } catch { /* isolate unrelated store read errors */ }
+    // Committed `starting` operations survive transient errors and daemon
+    // restarts until their worker forks or the operation expires/fails.
+    try {
+      for (const op of deps.operationStore.listRecoverable()) {
+        if (op.dispatchId === excludeDispatchId || op.owner !== 'target') continue;
+        if (op.state !== 'starting' || op.workerGeneration || expired(op, now)) continue;
+        if (op.targetSessionId) {
+          reservedWithoutSession.delete(op.dispatchId);
+          reservedWithSession.set(op.dispatchId, op.targetSessionId);
+        } else if (!reservedWithSession.has(op.dispatchId)) {
+          reservedWithoutSession.add(op.dispatchId);
+        }
+      }
+    } catch { /* isolate unrelated store read errors */ }
+    for (const dispatchId of activeStartReservations) {
+      if (dispatchId === excludeDispatchId || reservedWithSession.has(dispatchId)) continue;
+      reservedWithoutSession.add(dispatchId);
+    }
+    return {
+      reservedSlots: reservedWithoutSession.size,
+      reservedSessionIds: [...reservedWithSession.values()],
+    };
+  };
+
   const failOperation = (
     operation: DispatchLaunchOperationV1,
     errorCode: DispatchLaunchFailure['errorCode'],
@@ -276,7 +336,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       return fail('OPERATION_CONFLICT', `admission receipt is already ${existingAdmission.state}`);
     }
 
-    if (!deps.capacityAvailable()) {
+    if (!deps.capacityAvailable(countReservedLaunchSlots(request.dispatchId))) {
       failOperation(created, 'CAPACITY_UNAVAILABLE');
       return fail('CAPACITY_UNAVAILABLE', 'target has no launch capacity');
     }
@@ -305,6 +365,19 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         ? requestedDir.workingDir
         : await deps.resolveWorkingDir(request.chatId);
     if (!workingDir) { failOperation(created, 'WORKDIR_REQUIRED'); return fail('WORKDIR_REQUIRED', 'target has no concrete working directory'); }
+
+    // Re-check synchronously after async lookups with zero intervening awaits
+    // so concurrent `prepare` calls cannot both claim the last reclaimable slot,
+    // and duplicate concurrent retries for the same dispatchId stay idempotent.
+    const latest = deps.operationStore.get(request.dispatchId);
+    if (latest && (latest.state === 'prepared' || latest.state === 'root_reserved'
+      || latest.state === 'starting' || latest.state === 'awaiting_proof' || terminal(latest))) {
+      return { ok: true, operation: latest };
+    }
+    if (!deps.capacityAvailable(countReservedLaunchSlots(request.dispatchId))) {
+      failOperation(created, 'CAPACITY_UNAVAILABLE');
+      return fail('CAPACITY_UNAVAILABLE', 'target has no launch capacity');
+    }
 
     deps.admissionStore.authorize({
       schemaVersion: DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION, dispatchId: request.dispatchId, state: 'authorized',
@@ -435,8 +508,17 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         return refusal;
       }
     }
+    const failCapacityUnavailable = async (op: DispatchLaunchOperationV1): Promise<DispatchLaunchTargetResult> => {
+      if (op.state === 'starting' && op.targetSessionId && deps.cancelSession) {
+        await deps.cancelSession(op.dispatchId, op.targetSessionId);
+      }
+      return { ok: true, operation: failOperation(op, 'CAPACITY_UNAVAILABLE') };
+    };
+    const excludeSessionId = 'targetSessionId' in operation ? operation.targetSessionId : undefined;
     if (operation.directProtocol) {
-      if (!deps.capacityAvailable()) return { ok: true, operation: failOperation(operation, 'CAPACITY_UNAVAILABLE') };
+      if (!deps.capacityAvailable({ reservedSlots: 0, excludeSessionId })) {
+        return failCapacityUnavailable(operation);
+      }
       if (await deps.resolveChatType(operation.chatId) !== admission.chatType) {
         return { ok: true, operation: failOperation(operation, 'TARGET_CHAT_UNSUPPORTED') };
       }
@@ -469,83 +551,94 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         return { ok: true, operation: failOperation(operation, 'OPERATION_CONFLICT') };
       }
     }
-    if (operation.state !== 'starting') {
-      operation = deps.operationStore.transition({
-        dispatchId: operation.dispatchId, expectedState: operation.state,
-        next: { ...operation, state: 'starting', updatedAt: deps.now().toISOString() },
-      });
-    }
-    let starting = operation as StartingOperation;
-    if (admission.state === 'authorized') {
-      if (admission.quotaKey) {
-        const quota = await deps.consumeQuotaOnce({
-          receiptId: admission.quotaReceiptId, quotaKey: admission.quotaKey,
-          // A same-chat grant omits grantChatId; only inherited grants name
-          // their originating chat. The quota transaction needs the actual anchor.
-          grantChatId: starting.directProtocol && admission.talkReason === 'chatGrant'
-            ? admission.grantChatId ?? starting.chatId : admission.grantChatId,
-          sourceOpenId: admission.sourceOpenId,
+    activeStartReservations.add(operation.dispatchId);
+    try {
+      const launchCapacityOk = deps.ensureLaunchCapacity
+        ? await deps.ensureLaunchCapacity({ excludeSessionId })
+        : deps.capacityAvailable({ reservedSlots: 0, excludeSessionId });
+      if (!launchCapacityOk) {
+        return await failCapacityUnavailable(operation);
+      }
+      if (operation.state !== 'starting') {
+        operation = deps.operationStore.transition({
+          dispatchId: operation.dispatchId, expectedState: operation.state,
+          next: { ...operation, state: 'starting', updatedAt: deps.now().toISOString() },
         });
-        if (!quota.allow) {
-          deps.admissionStore.release(starting.dispatchId, deps.now().toISOString());
-          operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
-          return { ok: true, operation };
+      }
+      let starting = operation as StartingOperation;
+      if (admission.state === 'authorized') {
+        if (admission.quotaKey) {
+          const quota = await deps.consumeQuotaOnce({
+            receiptId: admission.quotaReceiptId, quotaKey: admission.quotaKey,
+            // A same-chat grant omits grantChatId; only inherited grants name
+            // their originating chat. The quota transaction needs the actual anchor.
+            grantChatId: starting.directProtocol && admission.talkReason === 'chatGrant'
+              ? admission.grantChatId ?? starting.chatId : admission.grantChatId,
+            sourceOpenId: admission.sourceOpenId,
+          });
+          if (!quota.allow) {
+            deps.admissionStore.release(starting.dispatchId, deps.now().toISOString());
+            operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
+            return { ok: true, operation };
+          }
         }
+        deps.admissionStore.commit(starting.dispatchId, deps.now().toISOString());
       }
-      deps.admissionStore.commit(starting.dispatchId, deps.now().toISOString());
-    }
 
-    if (!starting.rootMessageId) {
-      if (deps.now().getTime() - Date.parse(starting.updatedAt) >= DISPATCH_LAUNCH_PROVIDER_IDEMPOTENCY_MS) {
-        operation = failOperation(starting, 'DELIVERY_UNKNOWN');
-        return { ok: true, operation };
-      }
-      const rootMessageId = starting.kickoff.payload.topicStart?.rootMessageId ?? await deps.ensureRoot({ operation: starting, providerUuid: stableId('dl', starting.dispatchId) });
-      starting = deps.operationStore.transition({
-        dispatchId: starting.dispatchId, expectedState: 'starting',
-        next: { ...starting, rootMessageId, updatedAt: deps.now().toISOString() },
-      }) as StartingOperation;
-    }
-    const rootMessageId = starting.rootMessageId!;
-    if (!starting.targetSessionId) {
-      const session = await deps.ensureSession({ operation: starting, rootMessageId, sourceOpenId: admission.sourceOpenId });
-      starting = deps.operationStore.transition({
-        dispatchId: starting.dispatchId, expectedState: 'starting',
-        next: { ...starting, targetSessionId: session.sessionId, updatedAt: deps.now().toISOString() },
-      }) as StartingOperation;
-    }
-    if (!starting.kickoffTurnId || !starting.workerGeneration) {
-      // The provider may have accepted the first turn just before the daemon
-      // stopped. Once attempted, a topic kickoff must never be injected again.
-      if (starting.directProtocol || starting.kickoff.payload.topicStart) {
-        if (starting.kickoffTurnId) {
+      if (!starting.rootMessageId) {
+        if (deps.now().getTime() - Date.parse(starting.updatedAt) >= DISPATCH_LAUNCH_PROVIDER_IDEMPOTENCY_MS) {
           operation = failOperation(starting, 'DELIVERY_UNKNOWN');
           return { ok: true, operation };
         }
+        const rootMessageId = starting.kickoff.payload.topicStart?.rootMessageId ?? await deps.ensureRoot({ operation: starting, providerUuid: stableId('dl', starting.dispatchId) });
         starting = deps.operationStore.transition({
           dispatchId: starting.dispatchId, expectedState: 'starting',
-          next: { ...starting, kickoffTurnId: starting.directProtocol ? rootMessageId : starting.sourceTurnId, updatedAt: deps.now().toISOString() },
+          next: { ...starting, rootMessageId, updatedAt: deps.now().toISOString() },
         }) as StartingOperation;
       }
-      let worker: Awaited<ReturnType<typeof deps.ensureWorker>>;
-      try {
-        worker = await deps.ensureWorker({
-          operation: starting, rootMessageId, sessionId: starting.targetSessionId!, sourceOpenId: admission.sourceOpenId,
-        });
-      } catch (error) {
-        if (!starting.directProtocol) throw error;
-        return { ok: true, operation: settleWorkerAttempt(starting) };
+      const rootMessageId = starting.rootMessageId!;
+      if (!starting.targetSessionId) {
+        const session = await deps.ensureSession({ operation: starting, rootMessageId, sourceOpenId: admission.sourceOpenId });
+        starting = deps.operationStore.transition({
+          dispatchId: starting.dispatchId, expectedState: 'starting',
+          next: { ...starting, targetSessionId: session.sessionId, updatedAt: deps.now().toISOString() },
+        }) as StartingOperation;
       }
-      starting = deps.operationStore.transition({
+      if (!starting.kickoffTurnId || !starting.workerGeneration) {
+        // The provider may have accepted the first turn just before the daemon
+        // stopped. Once attempted, a topic kickoff must never be injected again.
+        if (starting.directProtocol || starting.kickoff.payload.topicStart) {
+          if (starting.kickoffTurnId) {
+            operation = failOperation(starting, 'DELIVERY_UNKNOWN');
+            return { ok: true, operation };
+          }
+          starting = deps.operationStore.transition({
+            dispatchId: starting.dispatchId, expectedState: 'starting',
+            next: { ...starting, kickoffTurnId: starting.directProtocol ? rootMessageId : starting.sourceTurnId, updatedAt: deps.now().toISOString() },
+          }) as StartingOperation;
+        }
+        let worker: Awaited<ReturnType<typeof deps.ensureWorker>>;
+        try {
+          worker = await deps.ensureWorker({
+            operation: starting, rootMessageId, sessionId: starting.targetSessionId!, sourceOpenId: admission.sourceOpenId,
+          });
+        } catch (error) {
+          if (!starting.directProtocol) throw error;
+          return { ok: true, operation: settleWorkerAttempt(starting) };
+        }
+        starting = deps.operationStore.transition({
+          dispatchId: starting.dispatchId, expectedState: 'starting',
+          next: { ...starting, kickoffTurnId: worker.kickoffTurnId, workerGeneration: worker.workerGeneration, updatedAt: deps.now().toISOString() },
+        }) as StartingOperation;
+      }
+      operation = deps.operationStore.transition({
         dispatchId: starting.dispatchId, expectedState: 'starting',
-        next: { ...starting, kickoffTurnId: worker.kickoffTurnId, workerGeneration: worker.workerGeneration, updatedAt: deps.now().toISOString() },
-      }) as StartingOperation;
+        next: { ...starting, state: 'awaiting_proof', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
+      });
+      return { ok: true, operation };
+    } finally {
+      activeStartReservations.delete(operation.dispatchId);
     }
-    operation = deps.operationStore.transition({
-      dispatchId: starting.dispatchId, expectedState: 'starting',
-      next: { ...starting, state: 'awaiting_proof', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
-    });
-    return { ok: true, operation };
   };
 
   const start = (request: DispatchLaunchStartRequestV1) => advance(request, 'start');

@@ -1477,6 +1477,8 @@ import {
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
+  hasCapacityForLiveWorker,
+  reclaimIdleWorkersForLiveCapAfterTurnDrain,
   sweepIdleWorkersAfterTurnDrain,
   DEFAULT_MAX_LIVE_WORKERS,
   IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS,
@@ -12056,9 +12058,29 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
       const mode = await getChatModeStrict(cfg.larkAppId, chatId);
       return mode === 'unknown' ? undefined : mode === 'p2p' ? 'p2p' : 'group';
     },
-    capacityAvailable: () => {
-      const cap = cfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-      return cap <= 0 || [...activeSessions.values()].filter(ds => !!ds.worker && !ds.worker.killed).length < cap;
+    capacityAvailable: (input) => hasCapacityForLiveWorker(activeSessions, {
+      maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+      reservedSlots: input?.reservedSlots,
+      reservedSessionIds: input?.reservedSessionIds,
+      larkAppId: cfg.larkAppId,
+      excludeSessionId: input?.excludeSessionId,
+    }),
+    ensureLaunchCapacity: async (input) => {
+      const result = await reclaimIdleWorkersForLiveCapAfterTurnDrain(cfg.larkAppId, activeSessions, {
+        get maxLiveWorkers() { return getBot(cfg.larkAppId).config.maxLiveWorkers; },
+        excludeSessionId: input?.excludeSessionId,
+      });
+      if (result.suspended.length > 0) {
+        logger.info(
+          `[dispatch-launch] reclaimed ${result.suspended.length} idle session(s) for launch capacity `
+          + `[cap-limit=${getBot(cfg.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}; `
+          + `sessions=${result.suspended.map(entry => entry.sessionId).join(',')}]`,
+        );
+        for (const entry of result.suspended) {
+          autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration);
+        }
+      }
+      return result.available;
     },
     resolveSourceOpenId: async (chatId, sourceLarkAppId) => {
       const resolved = await resolveCurrentChatBotOpenIdsByLarkAppIds(cfg.larkAppId, chatId, [sourceLarkAppId]);

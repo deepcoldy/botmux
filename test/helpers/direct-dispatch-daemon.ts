@@ -65,7 +65,7 @@ mock.module('../../src/core/dispatch-launch-target.js', () => ({
   createDispatchLaunchTargetCoordinator(deps: Parameters<typeof launchTarget.createDispatchLaunchTargetCoordinator>[0]) {
     const coordinator = launchTarget.createDispatchLaunchTargetCoordinator({
       ...deps,
-      capacityAvailable: () => scenario === 'project-capacity-failure' && rootReserved ? false : deps.capacityAvailable(),
+      capacityAvailable: input => scenario === 'project-capacity-failure' && rootReserved ? false : deps.capacityAvailable(input),
       resolveRequestedWorkingDir: (operation, sourceOpenId, chatType) =>
         scenario === 'project-refusal-failure' && rootReserved
           ? Promise.resolve({ ok: false as const, errorCode: 'POLICY_DENIED' as const,
