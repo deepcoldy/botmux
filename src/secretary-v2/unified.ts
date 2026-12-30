@@ -106,7 +106,8 @@ function deliveryIntent(text: string, revision: number): DeliveryIntent {
   const match = /^(?:请)?(?:告诉|通知|发到|发送到|投送到)[ \t]*([^：:\r\n]{1,120})[：:]([\s\S]+)$/u.exec(text.trim());
   const selector = match?.[1].trim();
   const body = match?.[2].trim();
-  if (!selector || !body || body.length > 4000) return Object.freeze({ revision });
+  if (!selector || !body) return Object.freeze({ revision });
+  // 即使正文超长也保留字面锁定；deliver 会按长度拒绝，不能降级成可被模型改写的自由 proposal。
   return Object.freeze({ revision, literal: Object.freeze({ selector, text: body }) });
 }
 
@@ -159,6 +160,7 @@ export function classifySecretaryOwner(binding: SecretaryBinding, sender: any): 
 
 interface SecretaryCandidateGate {
   text: string;
+  body: string;
   group: boolean;
   topicId?: string;
 }
@@ -191,7 +193,7 @@ function secretaryCandidateGate(
   // Slash commands and pasted OAuth/code URLs stay on their original route.
   if (!body || body.startsWith('/') || (/^https?:\/\//i.test(body) && /[?&]code=/.test(body))) return null;
   const topicId = group && message.thread_id ? message.root_id || ctx.recoveredThreadRootId || message.message_id : undefined;
-  return { text, group, ...(topicId ? { topicId } : {}) };
+  return { text, body, group, ...(topicId ? { topicId } : {}) };
 }
 
 /**
@@ -224,11 +226,11 @@ export function secretaryInput(binding: SecretaryBinding, data: any, ctx: Routin
   if (!gate) return null;
   // 双因子必须全部匹配；任一因子缺失/冲突由 secretaryIdentityAnomaly 走 fail-closed。
   if (classifySecretaryOwner(binding, data?.sender) !== 'owner') return null;
-  const { text, group, topicId } = gate;
+  const { text, body, group, topicId } = gate;
   const origin: SecretaryOrigin = {
     requestId: sha256Hex(JSON.stringify([ctx.larkAppId, binding.revision, ctx.chatId, ctx.messageId])).slice(0, 24),
     revision: binding.revision, chatId: ctx.chatId, messageId: ctx.messageId, createdAt: Date.now(),
-    ...(group ? { inputDigest: sha256Hex(text), allowPublicReply: true as const } : { deliveryIntent: deliveryIntent(text, binding.revision) }),
+    ...(group ? { inputDigest: sha256Hex(text), allowPublicReply: true as const } : { deliveryIntent: deliveryIntent(body, binding.revision) }),
     ...(topicId ? { topicId, threadId: data?.message?.thread_id } : {}),
   };
   const turnId = group ? `secretary_${origin.requestId}` : ctx.messageId;
@@ -773,6 +775,8 @@ export class SecretaryRequests {
       }
       const currentInternal = await deps.internalGroup?.(ticket.origin.chatId).catch(() => false) === true;
       if (!currentInternal && (!ticket.draft || ticket.audience !== 'external')) throw new Error('secretary_audience_changed');
+      // 所有异步成员/受众检查完成后再核一次成员资格，避免检查间隙内主人退群仍进入写锁。
+      await this.verify(ticket.origin, deps);
       withDirLock(boardDirFor(this.dataDir, this.binding.secretaryAppId, this.binding.ownerUnionId), () => {
         const checked = this.change(requestId, current => {
           checkLive();

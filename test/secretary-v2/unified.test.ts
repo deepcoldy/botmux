@@ -90,6 +90,56 @@ it('rejects old buttons and quoted approvals after a group reply is edited', asy
   expect(deps.reply).toHaveBeenCalledExactlyOnceWith(origin, '改稿', 'text', expect.any(String), expect.any(Function));
 });
 
+it('parses literal delivery intent after stripping a leading mention placeholder', () => {
+  const data = {
+    sender: { sender_type: 'user', sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId } },
+    message: {
+      chat_id: owner.dmChatId, message_id: 'om_literal_mention', chat_type: 'p2p', message_type: 'text',
+      content: JSON.stringify({ text: '@_user_1 告诉 项目群：原文' }),
+    },
+  };
+  const ctx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, messageId: 'om_literal_mention',
+    chatType: 'p2p', scope: 'chat', anchor: owner.dmChatId };
+  const origin = secretaryInput(binding, data, ctx, false)!.origin;
+  expect(origin.deliveryIntent?.literal).toEqual({ selector: '项目群', text: '原文' });
+});
+
+it('keeps an overlong literal intent locked instead of degrading to free proposal', async () => {
+  const text = `告诉 项目群：${'字'.repeat(4001)}`;
+  const data = {
+    sender: { sender_type: 'user', sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId } },
+    message: { chat_id: owner.dmChatId, message_id: 'om_long_literal', chat_type: 'p2p', message_type: 'text',
+      content: JSON.stringify({ text }) },
+  };
+  const ctx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, messageId: 'om_long_literal',
+    chatType: 'p2p', scope: 'chat', anchor: owner.dmChatId };
+  const intent = secretaryInput(binding, data, ctx, false)!.origin.deliveryIntent!;
+  const deps = delivery();
+  const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+  deps.send = send;
+  await expect(requests.deliver('om_long_literal', intent, { chat: 'oc_other', text: '压缩改写' }, deps, () => {}))
+    .rejects.toThrow('secretary_delivery_literal_locked');
+  expect(send).not.toHaveBeenCalled();
+  await expect(requests.deliver('om_long_literal', intent, undefined, deps, () => {}))
+    .rejects.toThrow('仅支持不含凭据、控制字符和结构化 @ 的普通文本');
+});
+
+it('rechecks membership after asynchronous audience checks before claiming the write', async () => {
+  const deps = delivery();
+  const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+  deps.send = send;
+  let userChecks = 0;
+  deps.isUserInChat = async () => {
+    userChecks += 1;
+    return userChecks < 3;
+  };
+  deps.listAuthorizedCandidateChats = async () => [{ chatId: 'oc_one', name: '项目群', chatMode: 'group' }];
+  const intent = { revision: binding.revision };
+  await expect(requests.deliver('om_membership_race', intent, { chat: 'oc_one', text: '原文' }, deps, () => {}))
+    .rejects.toThrow('未取得投送回执');
+  await expect(send.mock.results[0]?.value).rejects.toThrow('secretary_destination_unavailable');
+});
+
 describe('owner intake', () => {
   it('runs after actor authorization and before normal lanes, with a private reply registry even on first contact', async () => {
     vi.useFakeTimers();
