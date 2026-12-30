@@ -460,11 +460,15 @@ describe('delegated schedule add route', () => {
     expect(created.chatType).toBeUndefined();
   });
 
-  it('rejects multiple host-terminal targets because one chatType cannot describe all chats', async () => {
+  it.each([
+    ['multiple targets', ['oc_dm', 'oc_group'], 'oc_chat'],
+    ['one mismatched target', ['oc_other'], 'oc_chat'],
+  ] as const)('rejects %s before chat lookup or persistence', async (_label, chatIds, chatId) => {
     const h = harness({ sessionId: '' });
     h.scope.findActiveBySessionId = () => undefined;
     h.scope.isTrustedHostIpcRequest = () => true;
-    h.body.task.chatIds = ['oc_dm', 'oc_group'];
+    h.body.task.chatId = chatId;
+    h.body.task.chatIds = [...chatIds];
     h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'p2p' as const }));
     h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
     expect(await h.run()).toMatchObject({ status: 400, value: { error: 'schedule_delegation_scope_invalid' } });
