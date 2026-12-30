@@ -134,7 +134,7 @@ if (hasChromium) {
       return page;
     }
 
-    async function expectResolves(bodyHtml: string, seen = new Set<string>()) {
+    async function expectResolves(bodyHtml: string, seen = new Set<string>([HISTORICAL_SESSION, OLD_SESSION])) {
       const page = await openPage(bodyHtml);
       try {
         await expect(
@@ -149,7 +149,7 @@ if (hasChromium) {
       const page = await openPage(bodyHtml);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
@@ -218,7 +218,7 @@ if (hasChromium) {
           }, 600);
         }, NEW_SESSION);
         await expect(
-          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -261,7 +261,7 @@ if (hasChromium) {
       }, TAG);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -297,7 +297,7 @@ if (hasChromium) {
       }, TAG);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
@@ -324,7 +324,7 @@ if (hasChromium) {
       });
       try {
         await expect(
-          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -345,7 +345,7 @@ if (hasChromium) {
         </div>`);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
@@ -367,7 +367,7 @@ if (hasChromium) {
         </div>`);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -392,7 +392,7 @@ if (hasChromium) {
           </div>
         </div>`);
       let settled: { id?: string; error?: unknown } | undefined;
-      const observed = waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE)
+      const observed = waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE)
         .then((id) => ({ id }), (error: unknown) => ({ error }))
         .then((result) => { settled = result; return result; });
       try {
@@ -1138,7 +1138,7 @@ if (hasChromium) {
           }, 600);
         }, NEW_SESSION);
         await expect(
-          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();

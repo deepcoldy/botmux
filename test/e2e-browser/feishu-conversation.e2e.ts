@@ -117,7 +117,8 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * return '' and fail closed; there is deliberately no global echo fallback
  * that could read a background or left-list conversation's UUID.
  */
-const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
+const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
+  const seen = new Set(seenIds.map((id) => id.toLowerCase()));
   const width = document.documentElement.clientWidth || 1920;
   const height = document.documentElement.clientHeight || 1080;
   const edge = width * 0.3;
@@ -280,13 +281,18 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
       panel.contains(titleEl) && !candidatePanels.some((other) =>
         other !== panel && panel.contains(other) && other.contains(titleEl))));
     if (panelsWithOwnTitle.length > 1) return '';
-    // Compute the maximum depth first: several composers can share a shallow
-    // outer panel, and an early equal-depth return would otherwise depend on
-    // DOM order and skip a deeper nested panel that appears later.
-    const maxDepth = Math.max(...visibleTied.map((candidate) => depthOf(candidate.panel)));
-    const deepest = visibleTied.filter((candidate) => depthOf(candidate.panel) === maxDepth);
-    if (deepest.length !== 1) return '';
-    active = deepest[0];
+    const viable = [];
+    for (const candidate of visibleTied) {
+      const text = readEvidence(candidate.panel, candidate.composer, candidate.titleEl);
+      const match = text.match(SESSION_RE);
+      if (match && !seen.has(match[0].toLowerCase())) {
+        viable.push({ candidate, text, id: match[0].toLowerCase() });
+      }
+    }
+    // Never use DOM depth as ownership proof. Exactly one unseen session may
+    // win a tie; zero or multiple distinct new ids remain ambiguous.
+    if (viable.length === 0 || new Set(viable.map((entry) => entry.id)).size !== 1) return '';
+    active = viable[0].candidate;
   }
 
   if (!active.panel || !inViewport(active.composer)) return '';
@@ -308,8 +314,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     candidate.panel === active.panel && inViewport(candidate.composer));
   if (composersInPanel.length !== 1) return '';
 
-  const titlePanel = active.panel;
-  const composer = active.composer;
+  function readEvidence(titlePanel, composer, activeTitle) {
   const nestedPanels = [];
   const addExcluded = (panel, list) => {
     if (panel && panel !== titlePanel && titlePanel.contains(panel) && !list.includes(panel)) {
@@ -326,7 +331,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     while (surface && surface !== titlePanel) {
       const text = surface.innerText || '';
       if (text.indexOf('/status') !== -1 || SESSION_RE.test(text)) {
-        if (titleEl === active.titleEl && (surface === titlePanel
+        if (titleEl === activeTitle && (surface === titlePanel
           || (firstLocalTag && surface.contains(firstLocalTag)))) {
           surface = null;
           break;
@@ -342,9 +347,8 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   // after the answer must not move the lower bound past that answer.
   const panelTagNode = tagNodes.find((node) => titlePanel.contains(node)
     && !inNestedSurface(node) && (composer.compareDocumentPosition(node) & PRECEDING)) || null;
-  const hasLocalMountedTag = tagNodes.some((node) =>
-    titlePanel.contains(node) && !inNestedSurface(node));
-  if (hasLocalMountedTag && !panelTagNode) return '';
+  const hasMountedTagInPanel = tagNodes.some((node) => titlePanel.contains(node));
+  if (hasMountedTagInPanel && !panelTagNode) return '';
 
   const renderedContainer = (el) => {
     let container = el;
@@ -355,47 +359,63 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   const elements = [titlePanel, ...titlePanel.querySelectorAll('*')];
   const commandMatches = elements.filter((el) => (el.innerText || '').indexOf('/status') !== -1
     && visibleMain(renderedContainer(el)));
-  const sessionMatches = elements.filter((el) => SESSION_RE.test(el.innerText || ''));
   const deepest = (matches) => matches.filter((el) =>
     !matches.some((other) => other !== el && el.contains(other)));
   const commands = deepest(commandMatches);
   if (commands.length === 0) return '';
-  const latestCommand = commands[commands.length - 1];
-  const sessionsAfter = deepest(sessionMatches.filter((el) =>
-    latestCommand.compareDocumentPosition(el) & FOLLOWING));
-  const latest = [[latestCommand, /status/i]];
-  // Validate the same first Session after the command that replyAfterCommand
-  // will parse. A command with no later Session remains a cutoff, not an answer.
-  if (sessionsAfter.length > 0) latest.push([sessionsAfter[0], /session:/i]);
-  for (const [el, needle] of latest) {
+  const findSource = (el, needle) => {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let sourceNode = null;
-    let fallbackNode = null;
+    let fallback = null;
     let textNode;
     while ((textNode = walker.nextNode())) {
-      fallbackNode = textNode;
-      if (textNode.nodeValue && needle.test(textNode.nodeValue)) sourceNode = textNode;
+      if (!fallback) fallback = textNode;
+      if (textNode.nodeValue && needle.test(textNode.nodeValue)) return textNode;
     }
-    if (!sourceNode) sourceNode = fallbackNode;
-    if (!sourceNode) return '';
-    const container = renderedContainer(sourceNode.parentElement);
-    if (!visibleMain(container) || inNestedSurface(sourceNode)) return '';
-    if (!(composer.compareDocumentPosition(sourceNode) & PRECEDING)) return '';
-    if (panelTagNode && !(panelTagNode.compareDocumentPosition(sourceNode) & FOLLOWING)) return '';
+    return fallback;
+  };
+  const latestCommand = commands[commands.length - 1];
+  const commandSource = findSource(latestCommand, /status/i);
+  if (!commandSource) return '';
+  let sessionSource = null;
+  const sessionWalker = document.createTreeWalker(titlePanel, NodeFilter.SHOW_TEXT);
+  let sessionText;
+  while ((sessionText = sessionWalker.nextNode())) {
+    if (!SESSION_RE.test(sessionText.nodeValue || '')) continue;
+    if (sessionText === commandSource
+      || (commandSource.compareDocumentPosition(sessionText) & FOLLOWING)) {
+      sessionSource = sessionText;
+      break;
+    }
+  }
+  const latest = [[latestCommand, /status/i, commandSource]];
+  // Validate the same first Session after the command that replyAfterCommand
+  // will parse. A command with no later Session remains a cutoff, not an answer.
+  if (sessionSource) latest.push([sessionSource.parentElement, /session:/i, sessionSource]);
+  for (const [el, needle, sourceNode] of latest) {
+    const source = sourceNode || findSource(el, needle);
+    if (!source) return '';
+    const container = renderedContainer(source.parentElement);
+    if (!visibleMain(container) || inNestedSurface(source)) return '';
+    if (!(composer.compareDocumentPosition(source) & PRECEDING)) return '';
+    if (panelTagNode && !(panelTagNode.compareDocumentPosition(source) & FOLLOWING)) return '';
   }
   // Keep the panel's rendered conversation intact so a newer command-only echo
   // still cuts off older replies. The two latest sources were validated above.
   // A trailing newline also makes a final bare /status a real cutoff.
   return titlePanel.innerText + '\\n';
+}
+
+  return readEvidence(active.panel, active.composer, active.titleEl);
 })`;
 
-async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
+async function readStatusTopicText(page: Page, rootMessage: string, seen: Set<string>): Promise<string> {
   const tag = messageTag(rootMessage);
   try {
-    const text = await page.evaluate(`${STATUS_TOPIC_PANEL_TEXT}(${JSON.stringify(tag)})`);
+    const text = await page.evaluate(
+      `${STATUS_TOPIC_PANEL_TEXT}(${JSON.stringify(tag)}, ${JSON.stringify([...seen])})`,
+    );
     return typeof text === 'string' ? text : '';
   } catch {
-    // The walker is self-contained, but a detached/closed page must read as
     // empty so the caller keeps its reopen and fail-closed behavior.
     return '';
   }
@@ -419,7 +439,7 @@ export async function waitForNewStatusSession(
 ): Promise<string> {
   const match = await awaitCommandReply(
     {
-      read: () => rootMessage ? readStatusTopicText(page, rootMessage) : page.locator('body').innerText(),
+      read: () => rootMessage ? readStatusTopicText(page, rootMessage, seen) : page.locator('body').innerText(),
       nudge: () => scrollConversation(page),
       reopen,
       isPageClosed: () => page.isClosed(),
