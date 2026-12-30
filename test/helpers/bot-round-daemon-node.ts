@@ -33,6 +33,7 @@ import {
   resolveBotRoundPeerAppId,
   resolveBotRoundPeerIdentity,
 } from '../../src/im/lark/event-dispatcher.js';
+import { larkThreadReply } from '../../src/im/lark/thread-placement.js';
 import { handleCardAction, type CardHandlerDeps } from '../../src/im/lark/card-handler.js';
 import {
   recoverApprovedBotRoundHeldMessages,
@@ -603,10 +604,20 @@ async function main(): Promise<void> {
             await drainPrimaryInbox();
           } else {
             botEventHandlers.replayMessageEvent(eventPayload);
-            // replayMessageEvent enters the ingress queue on setImmediate. Line up
-            // behind it on the same anchor; the parent RPC already bounds the wait.
+            // replayMessageEvent enters the ingress queue on setImmediate. Wait for
+            // processMessageEvent itself (admission and confirm-card emission) on
+            // the chat-level ingress anchor.
             await new Promise<void>(resolve => setImmediate(resolve));
             await serializeByAnchor(rawMessageIngressAnchor(appId, eventPayload.message), async () => {}, 0);
+            // Bot @mention handling is enqueued fire-and-forget on the routing
+            // anchor (the thread root). It is enqueued before processMessageEvent
+            // settles, so wait for that queue too; otherwise the RPC can return
+            // before recordEffectiveReply runs and the next admission sees the
+            // prior turn still in flight.
+            const routingAnchor = larkThreadReply(eventPayload.message)?.rootMessageId;
+            if (routingAnchor) {
+              await serializeByAnchor(routingAnchor, async () => {}, 0);
+            }
           }
           reply({ ok: true, messageId: raw.messageId });
           break;
