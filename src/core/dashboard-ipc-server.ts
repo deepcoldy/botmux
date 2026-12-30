@@ -357,7 +357,7 @@ import {
   type CurrentTurnPeerAttestationInput,
   type LoopbackPeerResolution,
 } from './current-actor-attestation.js';
-import { managedTurnEpochValue } from './managed-turn-epoch.js';
+import { hasManagedTurnOriginPending, managedTurnEpochValue } from './managed-turn-epoch.js';
 import {
   PROTECTED_LOOPBACK_ATTESTATION_HEADER,
   verifyProtectedLoopbackProxyAttestation,
@@ -5092,6 +5092,7 @@ async function ownerlessNativeWakeProven(
 ): Promise<OwnerlessNativeWakeProof> {
   const remainingMs = deadlineAt - Date.now();
   if (remainingMs <= 0) return { state: 'unconfirmed' };
+  if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
   if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
   const waitMs = Math.min(remainingMs, NATIVE_WAKE_SYNC_WAIT_MS);
   let peerResolveDetail: string | undefined;
@@ -5119,7 +5120,8 @@ async function ownerlessNativeWakeProven(
     // The epoch was captured before the request's first await. A complete
     // ownerless → live → ownerless ABA is still a successor, even when the
     // final origin and any optional contract metadata look ownerless again.
-    if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
+    if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
+  if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
     const member = peer.ok ? attestSessionProcessLoopbackPeer({
       sessionId, peer: peer.peer, findSession: findActiveBySessionId,
       onRefusal: reason => { proofRefusal = reason; },
@@ -5322,6 +5324,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (attempt && !sameNativeWakePayload(attempt, payloadIdentity)) {
       return blockedNativeWake('native_wake_request_conflict');
     }
+    if (!attempt && hasManagedTurnOriginPending(ds)) {
+      return blockedNativeWake('native_wake_worker_unconfirmed');
+    }
     if (!attempt) {
       attempt = startNativeWakeAttempt({
         session: ds,
@@ -5350,6 +5355,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (ownerlessNativeWakeHasLiveTurn(attempt)) {
       return blockedNativeWake('native_wake_owner_changed');
     }
+    if (hasManagedTurnOriginPending(attempt.session)) {
+      return blockedNativeWake('native_wake_worker_unconfirmed');
+    }
     const outcome = await awaitNativeWakeOutcome(
       attempt, Math.max(0, Math.min(NATIVE_WAKE_SYNC_WAIT_MS, attempt.deadlineAt - Date.now())));
     const attemptDs = attempt.session;
@@ -5358,6 +5366,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     // request that happens to observe the outcome.
     if (ownerlessNativeWakeHasLiveTurn(attempt)) {
       return blockedNativeWake('native_wake_owner_changed');
+    }
+    if (hasManagedTurnOriginPending(attempt.session)) {
+      return blockedNativeWake('native_wake_worker_unconfirmed');
     }
     if (outcome.state === 'unconfirmed') {
       // The original worker may still acknowledge: the hook retries this same

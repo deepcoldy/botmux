@@ -1657,6 +1657,9 @@ export interface DaemonSession {
   /** Daemon-local successor epoch, advanced only by a distinct turn-bearing
    * execution publication. Anonymous rotations/revokes do not change it. */
   managedTurnEpoch?: import('./managed-turn-epoch.js').ManagedTurnEpoch;
+  /** Authenticated managed-origin events between ingest and legacy delivery.
+   * Ownerless native wake admission must wait for this count to reach zero. */
+  managedTurnOriginPending?: number;
   /** Bounded per-worker-generation tombstone set of revoked managed-origin
    *  capabilities. Prevents an async-delayed `managed_turn_origin` from
    *  reinstalling a capability whose `managed_turn_origin_revoked` already

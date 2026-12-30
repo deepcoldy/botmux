@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { sameTrustedPrincipal } from '../src/core/active-turn-authority.js';
-import { managedTurnEpochValue, noteManagedTurnPublication } from '../src/core/managed-turn-epoch.js';
+import { managedTurnEpochValue, noteManagedTurnPublication, beginManagedTurnOriginPending, hasManagedTurnOriginPending, settleManagedTurnOriginPending } from '../src/core/managed-turn-epoch.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 
@@ -44,5 +44,27 @@ it('advances the daemon epoch only for a distinct turn-bearing execution', async
   await publish('om_b');
   expect(managedTurnEpochValue(ds)).toBe(3);
   await publish(); // Anonymous residue/capability rotation has no turn epoch.
+  expect(managedTurnEpochValue(ds)).toBe(3);
+});
+
+it('clears pending on out-of-order settlement without rolling back the epoch', () => {
+  const ds = { session: { sessionId: 'pending-epoch' } } as DaemonSession;
+  const first = beginManagedTurnOriginPending(ds, { turnId: 'om_first' });
+  const second = beginManagedTurnOriginPending(ds, { turnId: 'om_second' });
+  expect(hasManagedTurnOriginPending(ds)).toBe(true);
+  expect(managedTurnEpochValue(ds)).toBe(2);
+
+  settleManagedTurnOriginPending(ds, first);
+  expect(hasManagedTurnOriginPending(ds)).toBe(true);
+  expect(managedTurnEpochValue(ds)).toBe(2);
+  settleManagedTurnOriginPending(ds, second);
+  expect(hasManagedTurnOriginPending(ds)).toBe(false);
+  expect(managedTurnEpochValue(ds)).toBe(2);
+
+  // A rejected publication cannot strand later ownerless admissions either:
+  // their baseline is the latest epoch, and pending reaches zero on every path.
+  const third = beginManagedTurnOriginPending(ds, { turnId: 'om_third' });
+  settleManagedTurnOriginPending(ds, third);
+  expect(hasManagedTurnOriginPending(ds)).toBe(false);
   expect(managedTurnEpochValue(ds)).toBe(3);
 });

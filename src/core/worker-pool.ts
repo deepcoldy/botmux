@@ -2168,7 +2168,11 @@ import {
   managedOriginCapabilityPath,
   replaceManagedOriginCapabilityFile,
 } from './managed-origin-capability.js';
-import { noteManagedTurnPublication } from './managed-turn-epoch.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from './managed-turn-epoch.js';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
 import { recentCliUpgrade } from './cli-version-history.js';
 import {
@@ -48580,6 +48584,9 @@ function setupWorkerHandlers(
         return;
       }
     }
+    const managedOriginPending = (msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked')
+      ? beginManagedTurnOriginPending(ds, msg)
+      : undefined;
     if (msg.type === 'managed_turn_origin' && metadata?.version === 2
       && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1) {
       // Preserve the latest authenticated-ingest publication per execution
@@ -48616,21 +48623,33 @@ function setupWorkerHandlers(
       && (admission.kind === 'current' || admission.kind === 'historical')
       ? { turnId: msg.turnId, context: admission.context }
       : undefined;
-    await sessionController.flushPrimary();
-    if (ingestedNativeDelivery) {
-      completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
+    try {
+      await sessionController.flushPrimary();
+      if (ingestedNativeDelivery) {
+        completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
+      }
+      admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg),
+        sessionController.preparedOriginFor(
+          msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
+          admission.context,
+        ));
+    } catch (error) {
+      // Persistence/gateway failed before legacy delivery. Clear the pending
+      // gate without rolling back the epoch: later requests use its new baseline.
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
+      throw error;
     }
-    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg),
-      sessionController.preparedOriginFor(
-        msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
-        admission.context,
-      ));
     if (admission.kind === 'reject') {
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       logRejected(admission.reason);
       applyLiveWorkerRevokeBackstop(admission.reason);
       return;
     }
-    if (admission.kind === 'defer') { logDeferred('gateway'); return; }
+    if (admission.kind === 'defer') {
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
+      logDeferred('gateway');
+      return;
+    }
     // A physical exit can be durably settled yet remain historical solely
     // because a replacement reservation is still pending. Retain its original
     // notification until that reservation resolves; otherwise a later refusal
@@ -49015,8 +49034,12 @@ function setupWorkerHandlers(
       if (physicalExitClaimOwner) {
         sessionController.store.releasePhysicalExitNotification(sessionController.ref, metadata!.eventId, physicalExitClaimOwner);
       }
+      // Once legacy was entered, an uncertain outcome must not erase the
+      // successor fence. Pending is cleared on every path; epochs never roll back.
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       throw error;
     }
+    if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
     if (metadata && !retainPhysicalExit) sessionController.store.acknowledgeDeferred(sessionController.ref, metadata.eventId);
   };
   worker.on('message', msg => {
