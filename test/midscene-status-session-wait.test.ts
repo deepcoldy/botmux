@@ -916,13 +916,13 @@ if (hasChromium) {
 
     it('preserves inline and display-contents text in the selected surface', async () => {
       await expectResolves(`
-        <style>.reply{display:none}#main .reply{display:block}</style>
+        <style>.reply{display:none}.conversation .reply{display:block}</style>
         <div id="main">
-          <div id="topicPanel">
+          <div id="topicPanel"><div class="conversation">
             <div class="msg">${TAG} probe</div>
             <div class="msg reply"><span>/</span><span>status</span><br><span>Session: </span><span style="display:contents">${NEW_SESSION}</span><br>Status: 运行中</div>
             ${COMPOSER}
-          </div>
+          </div></div>
         </div>`);
     }, 30_000);
 
@@ -992,6 +992,47 @@ if (hasChromium) {
               <div contenteditable="true" data-placeholder="回复话题"
                 style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
             </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects two disjoint titled descendants in document order', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
+            <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">${TAG} probe</div>
+              <div id="staleA" style="position:absolute;top:0;left:0"><div class="panel-title"><span>话题</span></div><div class="msg">A /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div></div>
+              <div id="staleB" style="position:absolute;top:0;left:0"><div class="panel-title"><span>话题</span></div><div class="msg">B /status<br>Session: ${OLD_SESSION}<br>等待中</div></div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects an opacity-zero historical reply in the selected surface', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg" style="opacity:0">/status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects an old reply when the only local tag follows the unique active composer', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            ${COMPOSER}
+            <div class="msg">${TAG} probe</div>
           </div>
         </div>`);
     }, 30_000);

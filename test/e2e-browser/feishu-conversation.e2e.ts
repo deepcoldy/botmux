@@ -326,13 +326,30 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   const panelTagNodes = tagNodes.filter((node) => titlePanel.contains(node)
     && !inNestedSurface(node) && (composer.compareDocumentPosition(node) & PRECEDING));
   const panelTagNode = panelTagNodes[panelTagNodes.length - 1] || null;
-  if (tied.length > 1 && !panelTagNode) return '';
+  const hasLocalMountedTag = tagNodes.some((node) =>
+    titlePanel.contains(node) && !inNestedSurface(node));
+  if (hasLocalMountedTag && !panelTagNode) return '';
 
   // Also exclude hidden status containers while preserving zero-box inline and
   // display:contents text. Only the rendered status container needs this check.
+  // Exclude hidden status containers while preserving zero-box inline and
+  // display:contents text. Only the rendered status container needs this check.
+  // Exclude hidden status containers while preserving zero-box inline and
+  // display:contents text. Only the rendered status container needs this check.
+  const statusWalker = document.createTreeWalker(titlePanel, NodeFilter.SHOW_TEXT);
+  let statusText;
+  while ((statusText = statusWalker.nextNode())) {
+    if (!statusText.nodeValue || statusText.nodeValue.indexOf('/status') === -1) continue;
+    let container = statusText.parentElement;
+    while (container && container !== titlePanel
+      && getComputedStyle(container).display === 'contents') container = container.parentElement;
+    if (container && container !== titlePanel && !visibleMain(container)) {
+      addExcluded(container, nestedPanels);
+    }
+  }
   const excluded = nestedPanels
     .filter((panel) => !nestedPanels.some((other) => other !== panel && other.contains(panel)))
-    .sort((a, b) => a.compareDocumentPosition(b) & FOLLOWING ? 1 : -1);
+    .sort((a, b) => a.compareDocumentPosition(b) & FOLLOWING ? -1 : 1);
 
   // Clone only bounded ranges into the ORIGINAL panel, preserving ancestor
   // selectors and rendered inline text without moving the panel out of context.
@@ -355,7 +372,11 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     start = excludedPanel;
   }
   appendRange(start, composer);
-  titlePanel.appendChild(wrapper);
+  let rangeContext = panelTagNode ? panelTagNode.parentElement : composer.parentElement;
+  while (rangeContext && rangeContext !== titlePanel && !rangeContext.contains(composer)) {
+    rangeContext = rangeContext.parentElement;
+  }
+  (rangeContext || titlePanel).appendChild(wrapper);
   const text = wrapper.innerText || '';
   wrapper.remove();
   if (text.indexOf('/status') === -1) return '';
