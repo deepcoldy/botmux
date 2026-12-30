@@ -10984,6 +10984,7 @@ function armCompactPassthroughTurn(
  * finished; that is the only evidence that the round is really over.
  */
 function settleCompletedCompactPassthroughTurns(): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
   if (compactPassthroughTurnTracker.peek().length === 0) return;
   const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
   const completed = compactPassthroughTurnTracker.takeCompleted({
@@ -11000,6 +11001,7 @@ function settleCompletedCompactPassthroughTurns(): void {
 
 /** Fail the `/compact` turns whose completion signal never arrived. */
 function failExpiredCompactPassthroughTurns(): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
   if (compactPassthroughTurnTracker.peek().length === 0) return;
   const expired = compactPassthroughTurnTracker.takeExpired(Date.now(), COMPACT_PASSTHROUGH_TIMEOUT_MS);
   if (expired.length === 0) {

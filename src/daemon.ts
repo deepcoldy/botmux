@@ -9400,6 +9400,7 @@ function persistPendingCompactStatus(ds: DaemonSession, pending: Session['pendin
  * posted when the outcome arrives shows the right phase once its id lands.
  */
 function settleCompactStatus(sessionId: string, phase: CompactStatusPhase): void {
+  if (typeof compactStatusTracker === 'undefined') return;
   const entry = compactStatusTracker.settle(sessionId, phase);
   if (!entry) return;
   patchCompactStatusCard(entry, phase);
@@ -9413,6 +9414,7 @@ function settleCompactStatus(sessionId: string, phase: CompactStatusPhase): void
  */
 function startCompactStatus(ds: DaemonSession, turnId?: string): void {
   try {
+    if (typeof compactStatusTracker === 'undefined') return;
     const now = Date.now();
     const entry: CompactStatusEntry = {
       sessionId: ds.session.sessionId,
@@ -9471,6 +9473,7 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
  * as interrupted. The persisted message id is what makes that possible.
  */
 function adoptPendingCompactStatus(ds: DaemonSession): void {
+  if (typeof compactStatusTracker === 'undefined') return;
   const pending = ds.session.pendingCompactStatus;
   if (!pending) return;
   if (compactStatusTracker.peek(ds.session.sessionId)) return;
@@ -9494,6 +9497,7 @@ function adoptPendingCompactStatus(ds: DaemonSession): void {
 
 /** Settle every compaction status that never got its completion signal. */
 function sweepCompactStatusTimeouts(): void {
+  if (typeof compactStatusTracker === 'undefined') return;
   for (const entry of compactStatusTracker.sweep(Date.now())) {
     logger.warn(`[compact-status] compaction did not report back within ${COMPACT_STATUS_TIMEOUT_MS}ms; marking it interrupted`);
     patchCompactStatusCard(entry, 'interrupted');
