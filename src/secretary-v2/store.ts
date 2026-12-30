@@ -482,6 +482,7 @@ function reconcileConfirmedNudgesUnlocked(
       turnId: pending.turnId,
       createdAt: pending.createdAt,
       requestFingerprint: pending.requestFingerprint,
+      autoMentionIntent: pending.autoMentionIntent,
       ref: pending.ref,
       taskBatchId: pending.taskBatchId,
       targetChatId: pending.targetChatId,
@@ -1415,6 +1416,7 @@ export function claimNudgeSend(
     targetChatId: string;
     targetTopicId?: string;
     mentionOpenIds: string[];
+    autoMentionAppId?: string;
     bodyText: string;
     by: 'owner' | 'schedule';
     expectedBindingRevision: number;
@@ -1437,6 +1439,13 @@ export function claimNudgeSend(
     mentionOpenIds: input.mentionOpenIds,
     bodyDigest,
   });
+  const autoMentionIntent = input.autoMentionAppId ? sha256Hex(canonicalJson({
+    appId: input.autoMentionAppId, taskBatchId: input.expectedTaskBatchId, ref: input.ref,
+    targetChatId: input.targetChatId, targetTopicId: input.targetTopicId ?? null, bodyDigest,
+  })) : undefined;
+  const sameRequest = (record: PendingNudge | NudgeOutcomeRecord) => record.autoMentionIntent !== undefined
+    ? record.autoMentionIntent === autoMentionIntent
+    : record.requestFingerprint === requestFingerprint;
 
   return withDirLock(boardDir, () => {
     const binding = assertBindingActive(
@@ -1450,7 +1459,7 @@ export function claimNudgeSend(
     // 1. Check durable outcome ledger first (never evicted by recentRequests).
     const existingOutcome = state.nudgeOutcomes[requestKey];
     if (existingOutcome) {
-      if (existingOutcome.requestFingerprint !== requestFingerprint) {
+      if (!sameRequest(existingOutcome)) {
         throw new SecretaryV2Error(
           'nudge_idempotency_conflict',
           `requestKey ${requestKey} already settled with different parameters`,
@@ -1472,7 +1481,7 @@ export function claimNudgeSend(
     // 2. Check in-flight pendingNudges.
     const existingPending = state.pendingNudges.find(p => p.requestKey === requestKey);
     if (existingPending) {
-      if (existingPending.requestFingerprint !== requestFingerprint) {
+      if (!sameRequest(existingPending)) {
         throw new SecretaryV2Error(
           'nudge_idempotency_conflict',
           `requestKey ${requestKey} in-flight with different parameters`,
@@ -1497,6 +1506,9 @@ export function claimNudgeSend(
         || (input.expectedTaskBatchId !== undefined && found.task.taskBatchId !== input.expectedTaskBatchId)
         || !nudgeTargetMatchesNode(found.node, input.targetChatId, input.targetTopicId)) {
         throw new SecretaryV2Error('secretary_task_not_found', `active task batch for ${input.ref} no longer active`);
+      }
+      if (existingPending.requestFingerprint !== requestFingerprint) {
+        clearNudgeAutoMention(existingPending);
       }
       existingPending.authSnapshot = {
         secretaryAppId: ctx.secretaryAppId,
@@ -1542,6 +1554,7 @@ export function claimNudgeSend(
       requestId: input.requestId,
       uuid: buildNudgeFeishuUuid(ctx.secretaryAppId, requestKey),
       requestFingerprint,
+      autoMentionIntent,
       ref: found.task.ref,
       taskBatchId: found.task.taskBatchId,
       targetChatId: input.targetChatId,
@@ -1595,13 +1608,17 @@ function updateUncrossedNudge(ctx: StoreContext, input: NudgeClaimFence, edit: (
   });
 }
 
+function clearNudgeAutoMention(pending: PendingNudge): void {
+  pending.mentionOpenIds = [];
+  pending.requestFingerprint = buildNudgeFingerprint(pending);
+}
+
 export function dropNudgeAutoMention(ctx: StoreContext, input: NudgeClaimFence, executorOpenId: string): void {
   updateUncrossedNudge(ctx, input, pending => {
     if (pending.mentionOpenIds.length !== 1 || pending.mentionOpenIds[0] !== executorOpenId) {
       throw new SecretaryV2Error('nudge_idempotency_conflict', 'nudge recipient changed before fallback');
     }
-    pending.mentionOpenIds = [];
-    pending.requestFingerprint = buildNudgeFingerprint(pending);
+    clearNudgeAutoMention(pending);
   });
 }
 
@@ -1707,6 +1724,7 @@ export function failNudgeSend(
       turnId: pending.turnId,
       createdAt: pending.createdAt,
       requestFingerprint: pending.requestFingerprint,
+      autoMentionIntent: pending.autoMentionIntent,
       ref: pending.ref,
       taskBatchId: pending.taskBatchId,
       targetChatId: pending.targetChatId,

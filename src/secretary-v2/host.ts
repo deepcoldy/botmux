@@ -1609,6 +1609,7 @@ export async function executeSecretaryV2Action(
         targetChatId: node.chatId,
         ...(node.topicId ? { targetTopicId: node.topicId } : {}),
         mentionOpenIds: mentions,
+        autoMentionAppId: autoMention ? task.assignee.appId : undefined,
         bodyText: text,
         by: run.token.principalKind,
         expectedBindingRevision: run.token.bindingRevision,
@@ -1620,6 +1621,10 @@ export async function executeSecretaryV2Action(
         err('delivery_unknown', `delivery result unknown for ${claim.requestKey} (uuid ${claim.uuid}); check the chat before retrying with a new --request-id`);
       }
       const intent = claim.intent;
+      if (autoMention && !intent.mentionOpenIds.length) {
+        mentions = [];
+        executorOpenId = undefined;
+      }
       const claimId = intent.claimId;
       if (!claimId || !intent.claimedAt) err('secretary_state_corrupt', `claimed nudge ${intent.requestKey} lacks claim identity`);
       let body = `${mentions.length ? `${mentionMarkup(mentions)} ` : ''}${neutralizeMentions(text)}`;

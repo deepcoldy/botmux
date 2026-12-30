@@ -20,6 +20,7 @@ import { hostedFederationRosters, secretaryFactsForInbound, secretaryFactsForLiv
 import { registerDeployment } from '../../src/services/federation-store.js';
 import { FEDERATION_STALE_MS } from '../../src/services/federation-roster.js';
 import { boardDirFor } from '../../src/secretary-v2/bindings.js';
+import { buildNudgeFingerprint } from '../../src/secretary-v2/store.js';
 import { writeFileSync } from 'node:fs';
 import { t } from '../../src/i18n/index.js';
 import { normalizeSecretaryV2Action, parseSecretaryV2Args } from '../../src/secretary-v2/cli.js';
@@ -239,15 +240,70 @@ describe('secretary v2 turn injection', () => {
     if (outcome === 'sent') {
       expect((await nudge()).data?.messageId).toBe('om_sent_2');
       expect((await nudge()).data?.messageId).toBe('om_sent_2');
+      world.chatBots.add('ou_exec_bot');
+      expect((await nudge()).data?.messageId).toBe('om_sent_2');
     } else {
       expect(await codeOf(nudge())).toBe('delivery_unknown');
       expect(await codeOf(nudge())).toBe('delivery_unknown');
+      world.chatBots.add('ou_exec_bot');
+      expect(await codeOf(nudge())).toBe('delivery_unknown');
       const state = loadSecretaryState({ dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION });
       expect(state.pendingNudges).toMatchObject([{ mentionOpenIds: [], crossedAt: expect.any(String) }]);
+      const pending = state.pendingNudges[0]!;
+      expect(pending.requestFingerprint).toBe(buildNudgeFingerprint(pending));
     }
+    expect(await codeOf(executeSecretaryV2Action({
+      deps: world.deps, sessionChatId: DM, liveFacts: () => scheduledFacts,
+    }, { action: 'nudge', ref, text: 'remind', requestId: 'fallback', mentions: ['ou_exec_bot'] }))).toBe('nudge_idempotency_conflict');
     expect(attempts).toBe(2);
     expect(world.sends).toHaveLength(1);
     expect(world.sends[0]!.text).toBe(`请更新任务 ${ref} 的进展。`);
+  });
+
+  it.each(['release', 'takeover'])('keeps the no-mention fallback after the executor rejoins before %s', async mode => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const task = await run(world, ownerFacts(GROUP), { action: 'task.new', title: 'task', assignee: EXEC_APP });
+    const facts = ownerFacts(DM);
+    const nudge = () => run(world, facts, { action: 'nudge', ref: String(task.data!.ref), text: 'ping', requestId: 'retry' });
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const writes: string[] = [];
+    let attempts = 0;
+    world.sendImpl = async input => {
+      attempts += 1;
+      if (attempts === 1) world.chatBots.clear();
+      if (attempts === 2) {
+        paused.resolve();
+        if (mode === 'release') throw new Error('preflight failed');
+        await resume.promise;
+      }
+      await input.beforeWrite();
+      expect(input.crossPrincipalAs).toBeUndefined();
+      writes.push(input.text);
+      return 'om_retry';
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      const first = codeOf(nudge());
+      await paused.promise;
+      if (mode === 'release') expect(await first).toBe('nudge_send_failed');
+      world.chatBots.add('ou_exec_bot');
+      if (mode === 'takeover') {
+        vi.setSystemTime(Date.now() + 599_999);
+        expect(await codeOf(nudge())).toBe('delivery_unknown');
+        vi.setSystemTime(Date.now() + 1);
+      }
+      expect((await nudge()).data?.messageId).toBe('om_retry');
+      resume.resolve();
+      expect(await first).not.toBe('ok');
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).not.toContain('<at ');
+    } finally {
+      resume.resolve();
+      vi.useRealTimers();
+    }
   });
 
   it('keeps full ledger write semantics in assistant mode even from the bound DM session', async () => {

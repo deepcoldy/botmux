@@ -1,7 +1,7 @@
 /** 秘书 IPC：血缘核验（异步）期间回合轮换，旧请求不得按新回合身份执行。
  * 真实 HTTP IPC 路由与鉴权；只替换进程血缘核验与动作执行。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seedPersistedSessionRows } from '../helpers/session-store-disk.js';
@@ -58,7 +58,7 @@ import { activeSessionKey, type DaemonSession } from '../../src/core/types.js';
 import { config } from '../../src/config.js';
 import { SECRETARY_V2_ROUTE } from '../../src/secretary-v2/cli.js';
 import { daemonIpcAuthHeaders } from '../../src/core/daemon-ipc-auth.js';
-import { enableBinding } from '../../src/secretary-v2/bindings.js';
+import { boardDirFor, enableBinding } from '../../src/secretary-v2/bindings.js';
 import { SecretaryRequests } from '../../src/secretary-v2/unified.js';
 import { __resetSecretaryInboundForTest, rememberSecretaryInbound } from '../../src/secretary-v2/host.js';
 
@@ -197,7 +197,7 @@ describe('secretary v2 IPC lineage proof', () => {
     expect(requests.quotedDecision('om_separate_message', true)).toMatchObject({ requestId: origin.requestId });
   }, 30000);
 
-  it('pins the internal audience of an ordinary CLI final reply before private approval', async () => {
+  it.each(['internal', 'external'])('pins the %s audience of an ordinary CLI final reply before private approval', async audience => {
     const dataDir = config.session.dataDir;
     const binding = enableBinding(dataDir, { secretaryAppId: APP, ownerUnionId: 'on_owner', ownerOpenId: 'ou_owner', dmChatId: ds.chatId });
     const origin = { requestId: 'c'.repeat(24), revision: binding.revision, chatId: 'oc_group', messageId: 'om_question',
@@ -208,18 +208,28 @@ describe('secretary v2 IPC lineage proof', () => {
     rememberSecretaryInbound(APP, turnId, { chatId: origin.chatId, openId: 'ou_owner', unionId: 'on_owner', senderType: 'user' });
     mocks.detail.mockResolvedValue({ items: [{ chat_id: origin.chatId, deleted: false, message_id: origin.messageId }] });
     mocks.reply.mockClear();
-    const output = await runOwnerCli(turnId, ['send', '--response-kind', 'final', '--no-mention', '内部确认稿'], true);
+    mocks.routing.mockResolvedValueOnce({ mode: 'group', external: audience === 'external' });
+    const output = await runOwnerCli(turnId, ['send', '--response-kind', 'final', '--no-mention', '确认稿'], true);
     expect(mocks.reply).not.toHaveBeenCalled();
     const writes = output.split('\n').filter(line => line.startsWith('CAPTURE_REPLY=')).map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)).body);
     expect(writes).toEqual([expect.objectContaining({ receive_id: ds.chatId, msg_type: 'interactive' })]);
-    const decision = requests.quotedDecision('om_separate_message', true)!;
+    const path = join(boardDirFor(dataDir, APP, binding.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    expect(JSON.parse(readFileSync(path, 'utf8')).audience).toBe(audience);
+    const restored = new SecretaryRequests(dataDir, binding);
+    const decision = restored.quotedDecision('om_separate_message', true)!;
     const sent = vi.fn();
-    await expect(requests.decide(decision.requestId, decision.proof, true, {
+    const approval = restored.decide(decision.requestId, decision.proof, true, {
       internalGroup: async () => false, isUserInChat: async () => true, isBotInChat: async () => true,
       canOperate: () => true, topicRoot: async () => ({ chatId: origin.chatId }),
       reply: async (_origin, body, _kind, _uuid, check) => { await check(); sent(body); return 'om_reply'; },
-    }, 'om_separate_message')).rejects.toThrow('secretary_audience_changed');
-    expect(sent).not.toHaveBeenCalled();
+    }, 'om_separate_message');
+    if (audience === 'external') {
+      await expect(approval).resolves.toBe('om_reply');
+      expect(sent).toHaveBeenCalledExactlyOnceWith('确认稿');
+    } else {
+      await expect(approval).rejects.toThrow('secretary_audience_changed');
+      expect(sent).not.toHaveBeenCalled();
+    }
   }, 30000);
 
   it('executes when the turn stays put during lineage verification', async () => {
