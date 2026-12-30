@@ -247,6 +247,21 @@ describe('personal substitute trigger gate', () => {
     }).reason).toBe('owner_presence_pause');
   });
 
+  it('requires a target mention for native group owner prefixes', () => {
+    const result = gate({
+      mode: mode({ requireMention: true, groupRequirePrefix: true, triggerPrefixes: ['/bot'] }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: false,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
+  });
+
   it('does not make target conflict detection depend on target order', () => {
     const identity = { openId: 'ou_owner', userId: 'wrong-user' };
     expect(personalSubstituteOwnerIdentityConflict([

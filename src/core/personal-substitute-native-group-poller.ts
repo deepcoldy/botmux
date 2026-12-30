@@ -223,6 +223,17 @@ function senderIdentity(raw: Record<string, unknown>): {
   const restKey = restIdType === 'open_id' ? 'openId'
     : restIdType === 'user_id' ? 'userId'
       : restIdType === 'union_id' ? 'unionId' : undefined;
+  const appIds = [
+    nonEmptyString(nested?.app_id),
+    nonEmptyString(nested?.appId),
+    nonEmptyString(sender.app_id),
+    nonEmptyString(sender.appId),
+    ...(restIdType === 'app_id' && restId ? [restId] : []),
+  ].filter((value): value is string => !!value);
+  const hasHumanId = !!(nestedIds.openId || nestedIds.userId || nestedIds.unionId || restKey);
+  // An app identity and a human identity in one sender payload are ambiguous
+  // and must not establish owner (or guest) authority.
+  if (appIds.length > 0 && hasHumanId) return undefined;
   // A REST id without a recognized namespace, or a contradictory WS/REST pair,
   // is never promoted to owner/guest authority.
   if (restId && (!restIdType || (restIdType !== 'app_id' && !restKey))) return undefined;

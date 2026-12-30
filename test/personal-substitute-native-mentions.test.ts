@@ -236,6 +236,49 @@ describe('parseNativeInboundMentions', () => {
     }
   });
 
+  it('denies an ou_ value declared as user_id and blocks inline open_id re-promotion', () => {
+    const content = JSON.stringify({
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: 'Owner' }]],
+    });
+    const mentions = parseNativeInboundMentions([
+      { id: OWNER.openId, id_type: 'user_id', key: '@_user_1', name: 'Owner' },
+    ], content, 'post');
+    expect(mentions).toEqual([{ key: '@_user_1', name: 'Owner' }]);
+  });
+
+  it('denies explicit unknown or mismatched id_type on nested id objects', () => {
+    const cases = [
+      { id: { open_id: OWNER.openId }, id_type: 'tenant_key' },
+      { id: { open_id: OWNER.openId }, id_type: 'user_id' },
+    ];
+    for (const raw of cases) {
+      const mentions = parseNativeInboundMentions([
+        { ...raw, key: '@_user_1', name: 'Owner' },
+      ], undefined, 'text');
+      expect(mentions).toEqual([{ key: '@_user_1', name: 'Owner' }]);
+    }
+  });
+
+  it('merges duplicate placeholder keys so a later conflicting identity is not bypassed', () => {
+    const mentions = parseNativeInboundMentions([
+      { id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner' },
+      { id: OWNER.openId, id_type: 'open_id', user_id: 'u_other', key: '@_user_1', name: 'Owner' },
+    ], undefined, 'text');
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0]).toEqual({
+      openId: OWNER.openId,
+      userId: 'u_other',
+      key: '@_user_1',
+      name: 'Owner',
+    });
+  });
+
+  it('omits an app-only denied entry with no key or name instead of projecting an empty object', () => {
+    expect(parseNativeInboundMentions([
+      { id: 'cli_app', id_type: 'app_id' },
+    ], undefined, 'text')).toEqual([]);
+  });
+
   it('treats JSON null content as no mentions instead of throwing', () => {
     expect(parseNativeInboundMentions([], 'null', 'post')).toEqual([]);
   });

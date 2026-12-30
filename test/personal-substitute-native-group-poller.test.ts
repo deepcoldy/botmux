@@ -1108,6 +1108,57 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
+  it('does not execute when app and human sender identities coexist', async () => {
+    const raw = restMessage('om_sender_app_human', '@_user_1 /bot hi', {
+      sender: 'owner',
+      mentions: [REST_OWNER_MENTION],
+    });
+    raw.sender = {
+      id: 'cli_other',
+      id_type: 'app_id',
+      sender_type: 'user',
+      sender_id: { open_id: OWNER.openId },
+    };
+    const { store, handled, poller } = await startWith([raw]);
+    try {
+      await settled(store, ['om_sender_app_human']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not treat a non-first target owner with a plain message as executable', async () => {
+    const raw = restMessage('om_alternate_owner_plain', 'hello');
+    raw.sender = { sender_type: 'user', sender_id: { user_id: 'u_b' } };
+    const { store, handled, poller } = await startWith([raw], {
+      requireMention: false,
+      groupRequirePrefix: false,
+      targets: [
+        { openId: OWNER.openId },
+        { openId: OWNER.openId, userId: 'u_b' },
+      ],
+    });
+    try {
+      await settled(store, ['om_alternate_owner_plain']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('rejects an explicit prefix without a target mention in a native group', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_no_mention', '/bot hello'),
+    ]);
+    try {
+      await settled(store, ['om_no_mention']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('does not admit conflicting snake/camel mention identity aliases', async () => {
     const { store, handled, poller } = await startWith([
       restMessage('om_snake_camel_conflict', '@_user_1 /bot hi', {

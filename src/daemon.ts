@@ -1684,6 +1684,7 @@ import {
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
   resolveEffectiveSubstituteMode,
@@ -5848,17 +5849,18 @@ async function prepareSubstituteModeAdmission(
       }
       if (nativeGroup) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        if (evidence.chatType !== 'group' || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
+        const ownerIdentityConflict = personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender);
+        const ownerMatchesTarget = personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidence.sender);
+        const ownerWithoutPrefix = ownerMatchesTarget && source?.prefixedRequest !== true;
+        const nativeGroupRejected = evidence.chatType !== 'group'
+            || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
             || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
             || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
             || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
             || evidence.sender.senderType !== 'user'
-            || personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender)
-            // Owner speech stays observation-only unless the ingress factory
-            // verified an explicit configured prefix (+ target mention, internal
-            // chat, no forward/attachment). The gate decision below revalidates
-            // the live policy; a stale/drifted prefix is rejected there.
-            || (evidence.sender.isSelf && source?.prefixedRequest !== true)) {
+            || ownerIdentityConflict
+            || ownerWithoutPrefix;
+        if (nativeGroupRejected) {
           return 'personal_native_group_changed';
         }
       }

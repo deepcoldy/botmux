@@ -156,6 +156,35 @@ export function isPersonalSubstituteNativeOwnerSender(
 }
 
 /**
+ * True when the identity is fully consistent with at least one configured
+ * human target. Unlike `personalSubstituteOwnerIdentityConflict`, an unrelated
+ * guest identity returns false rather than being treated as a conflict.
+ */
+export function personalSubstituteOwnerIdentityMatchesAnyTarget(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): boolean {
+  const openId = identity.openId?.trim();
+  const userId = identity.userId?.trim();
+  const unionId = identity.unionId?.trim();
+  if (!openId && !userId && !unionId) return false;
+  return targets.some(target => {
+    if (target.appId) return false;
+    let compared = 0;
+    let matched = 0;
+    const compare = (value: string | undefined, targetValue: string | undefined): void => {
+      if (!value || !targetValue) return;
+      compared += 1;
+      if (value === targetValue) matched += 1;
+    };
+    compare(openId, target.openId?.trim());
+    compare(userId, target.userId?.trim());
+    compare(unionId, target.unionId?.trim());
+    return compared > 0 && matched === compared;
+  });
+}
+
+/**
  * True when a sender supplies one owner ID that matches a configured target and
  * another comparable owner ID that conflicts. An unrelated colleague whose IDs
  * match no target is not an identity conflict and must remain evaluable as a
@@ -514,7 +543,10 @@ export function evaluatePersonalSubstituteGate(
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
   const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
     && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
-    && !input.bridge.forwarded && !input.bridge.leadingMention;
+    && !input.bridge.forwarded && !input.bridge.leadingMention
+    // Native REST group intake has no synchronized plugin owner-prefix proof;
+    // its explicit prefix path still requires a verified target mention.
+    && input.bridge.nativeGroup !== true;
   if (ownerSender && effectivePrefixes.length === 0 && !bare && !bang) {
     return denied('sender_ignored', false, dutyActive);
   }

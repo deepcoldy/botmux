@@ -608,6 +608,40 @@ describe('native private-Bot P2P adaptive polling', () => {
     }
   });
 
+  it('does not preserve a human open_id when app and human sender identities coexist', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const delivered: ImUserBridgeInboundMessage[] = [];
+    const item = {
+      ...rawMessage('om_sender_app_human', NOW + 1, '/ai hello', 'ou_owner', true),
+      sender: {
+        id: 'cli_other',
+        id_type: 'app_id',
+        sender_type: 'user',
+        sender_id: { open_id: 'ou_owner' },
+      },
+    };
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false,
+        } } };
+      }
+      return { status: 200, json: { code: 0, data: { items: [item], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      delivered.push(message);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toHaveLength(1));
+      expect(delivered[0]!.sender).not.toMatchObject({ isSelf: true, openId: 'ou_owner' });
+      expect(delivered[0]!.sender.senderType).toBe('unknown');
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('continues a frozen page chain after 100 same-second messages and a restart', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
     const items = Array.from({ length: 101 }, (_, index) =>

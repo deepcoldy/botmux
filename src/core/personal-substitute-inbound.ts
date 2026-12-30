@@ -986,10 +986,12 @@ export function createPersonalSubstituteInboundDelivery(
     }
 
     const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
-    const nativeGroupRawSelf = nativeGroup === true && message.sender.isSelf === true;
-    const verifiedNativeGroupOwner = nativeGroupRawSelf
+    const nativeGroupCandidate = nativeGroup;
+    const verifiedNativeGroupOwner = nativeGroupCandidate
       && isVerifiedOwnerSender(mode, sanitizedSender, false);
-    if (nativeGroupRawSelf && (!admission.gate.explicitPrefix || !verifiedNativeGroupOwner)) {
+    if (nativeGroupCandidate
+      && (message.sender.isSelf === true || verifiedNativeGroupOwner)
+      && (!admission.gate.explicitPrefix || !verifiedNativeGroupOwner)) {
       // Plain owner speech is observation/presence only in a native group.
       // An explicit configured prefix (and the target mention gate) is allowed
       // through to execution only for a complete, non-contradictory owner
@@ -1023,12 +1025,17 @@ export function createPersonalSubstituteInboundDelivery(
       const preferredChatId = nonEmptyId(message.chatId) ?? chatId;
       // Keep literal prefix evidence separate from authorized bare requests.
       // Neither sender exemptions nor a format preference confer eligibility.
+      const directBotMention = isDirectBotMention(message);
+      const deliveryTargetMentioned = mentionsBridgeTarget(
+        mode, message, directBotMention, unprefixedRequest,
+      );
       const prefixedRequest = mode.personalSubstitute.transport === 'platform'
         && admission.gate.explicitPrefix && !!prefix?.text
         && (message.isExternal === false
           || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true))
         && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
+        && (!nativeGroup || deliveryTargetMentioned)
         && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
       const verifiedRequest = prefixedRequest || unprefixedRequest;
       const reactionPluginId = verifiedRequest ? context?.pluginId : undefined;
@@ -1082,7 +1089,7 @@ export function createPersonalSubstituteInboundDelivery(
         sessionLane,
         personalEvidence: {
           chatType: message.chatType,
-          targetMentioned: mentionsBridgeTarget(mode, message, isDirectBotMention(message), unprefixedRequest),
+          targetMentioned: deliveryTargetMentioned,
           messageId,
           sender: sanitizedSender,
           gateText,

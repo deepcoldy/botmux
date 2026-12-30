@@ -376,6 +376,18 @@ function applyPresenceObservation(
 ): void {
   const cutoff = now - PRESENCE_RETENTION_MS;
   const byApp = store.ownerPresence[larkAppId] ??= {};
+
+  // Apply TTL and per-chat message caps to every chat, not only the chat being
+  // written, so inactive chats cannot accumulate unbounded state.
+  for (const [chatId, messages] of Object.entries(byApp)) {
+    const entries = Object.entries(messages)
+      .filter(([, entry]) => entry.at >= cutoff)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
+    if (entries.length) byApp[chatId] = Object.fromEntries(entries);
+    else delete byApp[chatId];
+  }
+
   for (const chatId of chatIds) {
     const messages = byApp[chatId] ??= {};
     // The first attempt owns the original previous timestamp. Retries must
@@ -391,6 +403,15 @@ function applyPresenceObservation(
       .sort((a, b) => b[1].at - a[1].at)
       .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
     byApp[chatId] = Object.fromEntries(entries);
+  }
+
+  const chatRank = Object.entries(byApp)
+    .map(([chatId, messages]) => [chatId, Math.max(...Object.values(messages).map(entry => entry.at))] as const)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
+  const retainedChats = new Set(chatRank.map(([chatId]) => chatId));
+  for (const chatId of Object.keys(byApp)) {
+    if (!retainedChats.has(chatId)) delete byApp[chatId];
   }
 }
 

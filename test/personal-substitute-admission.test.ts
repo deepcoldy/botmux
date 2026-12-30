@@ -7,6 +7,7 @@ import {
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
   type EffectiveSubstituteMode,
@@ -67,6 +68,7 @@ async function admit(
     tieredForScene, planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
     personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
     personalSubstituteNativeGroupActive,
     personalSubstituteNativeP2pOwner,
@@ -579,6 +581,13 @@ describe('native group owner self-trigger revalidation', () => {
   it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
     const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
     expect(result.rejection).toBeUndefined();
+  });
+
+  it('rejects native group prefixed owner requests without a verified mention', async () => {
+    const trigger = nativeGroupTrigger(owner, { prefixedRequest: true });
+    trigger.personalEvidence!.targetMentioned = false;
+    const result = await admit(trigger, mode(true, settings), bridgeInbound);
+    expect(result.rejection).toBe('personal_gate_mention_required');
   });
 
   it('rejects a partially matching owner identity with a conflicting secondary ID', async () => {

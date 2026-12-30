@@ -44,7 +44,7 @@ function identityTokens(mention: ImUserBridgeInboundMention): string[] {
 }
 
 interface ParsedTopLevelMention {
-  mention: ImUserBridgeInboundMention;
+  mention?: ImUserBridgeInboundMention;
   /** All identity candidates observed on the raw entry, including ones that
    *  conflicted with another source. Used to block re-promotion via a later
    *  inline post node. */
@@ -93,7 +93,10 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
 
   const nested = record(mention.id) ?? {};
   const restId = ownString(mention, 'id');
-  const idTypes = new Set(ownValues(mention, 'id_type', 'idType'));
+  const idTypes = new Set([
+    ...ownValues(mention, 'id_type', 'idType'),
+    ...ownValues(nested, 'id_type', 'idType'),
+  ]);
   const values: Record<HumanNamespace, Set<string>> = {
     openId: new Set(),
     userId: new Set(),
@@ -123,9 +126,12 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
       : undefined)
     .filter((namespace): namespace is HumanNamespace => namespace !== undefined);
   const typeConflict = idTypes.size > 1;
-  const recognizedRestNamespace = !typeConflict && recognizedNamespaces.length === 1
+  const explicitHumanType = idTypes.size === 1
+    && [...idTypes][0] !== 'app_id'
+    && recognizedNamespaces.length === 1
     ? recognizedNamespaces[0]
     : undefined;
+  const recognizedRestNamespace = restId ? explicitHumanType : undefined;
   if (restId && recognizedRestNamespace) {
     addNamespaceValue(values, recognizedRestNamespace, restId);
   }
@@ -138,6 +144,17 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
     else if (namespaceValues[0]) identity[namespace] = namespaceValues[0];
   }
 
+  // A WS nested object may omit id_type and carry all namespaces. An explicit
+  // type on that object must correspond to the sole supplied namespace; a
+  // mismatch (for example user_id plus an open_id object) is not a REST string.
+  const nestedTypeMismatch = !!explicitHumanType && !restId
+    && (values[explicitHumanType].size === 0
+      || HUMAN_NAMESPACES.some(namespace =>
+        namespace !== explicitHumanType && values[namespace].size > 0));
+  const restPrefixMismatch = !!restId && !!explicitHumanType
+    && ((restId.startsWith('ou_') && explicitHumanType !== 'openId')
+      || (restId.startsWith('on_') && explicitHumanType !== 'unionId'));
+
   const candidates = [...new Set([
     ...HUMAN_NAMESPACES.flatMap(namespace =>
       [...values[namespace]].map(value => `${namespace === 'openId' ? 'open' : namespace === 'userId' ? 'user' : 'union'}:${value}`),
@@ -146,11 +163,19 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
   ])];
 
   const explicitAppId = idTypes.has('app_id') || appIds.size > 0;
+  const hasExplicitUnknownType = [...idTypes].some(idType =>
+    idType !== 'app_id' && !Object.prototype.hasOwnProperty.call(ID_NAMESPACE, idType));
   // A REST string without a recognized human namespace cannot establish human
   // identity. Deny the entry and block an inline node from re-promoting the
   // same raw ID through a different source.
   const unrecognizedRestId = !!restId && !recognizedRestNamespace && !explicitAppId;
-  const denied = conflict || typeConflict || explicitAppId || unrecognizedRestId;
+  const denied = conflict
+    || typeConflict
+    || explicitAppId
+    || unrecognizedRestId
+    || hasExplicitUnknownType
+    || nestedTypeMismatch
+    || restPrefixMismatch;
 
   if (denied) {
     for (const appId of appIds) {
@@ -159,7 +184,11 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
     if (restId?.startsWith('ou_')) {
       candidates.push(`open:${restId}`);
     }
-    // Keep key/name for text projection, but refuse to promote any identity.
+    // Keep key/name for text projection. If there are no display fields, omit
+    // the entry entirely so it cannot create an empty mention object.
+    if (!key && !name) {
+      return { denied: true, candidates: [...new Set(candidates)] };
+    }
     return {
       denied: true,
       candidates: [...new Set(candidates)],
@@ -190,6 +219,7 @@ function postInlineMentions(
   topByKey: ReadonlyMap<string, ImUserBridgeInboundMention>,
   deniedKeys: ReadonlySet<string>,
   deniedTokens: ReadonlySet<string>,
+  crossNamespaceOpenIds: ReadonlySet<string>,
 ): ImUserBridgeInboundMention[] {
   let parsed: unknown;
   try {
@@ -211,7 +241,10 @@ function postInlineMentions(
       const name = nonEmptyString(at.user_name);
       const linked = topByKey.get(target);
       const denied = deniedKeys.has(target)
-        || (target.startsWith('ou_') && deniedTokens.has(`open:${target}`));
+        || (target.startsWith('ou_') && (
+          deniedTokens.has(`open:${target}`)
+          || crossNamespaceOpenIds.has(target)
+        ));
       // A contradictory top-level entry already keeps its key/name for text
       // rendering; never append a second, identity-less projection of it.
       if (denied) continue;
@@ -246,20 +279,81 @@ export function parseNativeInboundMentions(
       return parsed ? [parsed] : [];
     })
     : [];
-  const topLevel = parsedTopLevel.map(item => item.mention);
-  const byKey = new Map<string, ImUserBridgeInboundMention>();
+  const keyOrder: string[] = [];
+  const keyRecords = new Map<string, {
+    names: Set<string>;
+    values: Record<HumanNamespace, Set<string>>;
+    denied: boolean;
+  }>();
+  const keyless: ImUserBridgeInboundMention[] = [];
   const deniedKeys = new Set<string>();
   const deniedTokens = new Set<string>();
+  const crossNamespaceOpenIds = new Set<string>();
+
   for (const item of parsedTopLevel) {
-    if (item.mention.key) byKey.set(item.mention.key, item.mention);
-    if (item.denied) {
-      if (item.mention.key) deniedKeys.add(item.mention.key);
-      for (const token of item.candidates) deniedTokens.add(token);
+    const key = item.mention?.key;
+    if (!key) {
+      if (item.mention) keyless.push(item.mention);
+      continue;
+    }
+    if (!keyRecords.has(key)) {
+      keyOrder.push(key);
+      keyRecords.set(key, {
+        names: new Set(),
+        values: { openId: new Set(), userId: new Set(), unionId: new Set() },
+        denied: false,
+      });
+    }
+    const record = keyRecords.get(key)!;
+    if (item.mention?.name) record.names.add(item.mention.name);
+    if (item.denied) record.denied = true;
+    for (const token of item.candidates) {
+      if (token.startsWith('open:')) record.values.openId.add(token.slice(5));
+      else if (token.startsWith('user:')) {
+        const id = token.slice(5);
+        record.values.userId.add(id);
+        if (id.startsWith('ou_')) crossNamespaceOpenIds.add(id);
+      } else if (token.startsWith('union:')) {
+        const id = token.slice(6);
+        record.values.unionId.add(id);
+        if (id.startsWith('ou_')) crossNamespaceOpenIds.add(id);
+      }
     }
   }
+
+  const byKey = new Map<string, ImUserBridgeInboundMention>();
+  const topLevel = [...keyless];
+  for (const key of keyOrder) {
+    const record = keyRecords.get(key)!;
+    const namespaceConflict = HUMAN_NAMESPACES.some(namespace => record.values[namespace].size > 1);
+    const denied = record.denied || namespaceConflict;
+    const name = [...record.names][0];
+    if (denied) {
+      deniedKeys.add(key);
+      for (const namespace of HUMAN_NAMESPACES) {
+        for (const id of record.values[namespace]) {
+          deniedTokens.add(`${namespace === 'openId' ? 'open' : namespace === 'userId' ? 'user' : 'union'}:${id}`);
+        }
+      }
+    }
+    const mention: ImUserBridgeInboundMention = {
+      key,
+      ...(name ? { name } : {}),
+      ...(denied ? {} : {
+        ...(record.values.openId.size === 1 ? { openId: [...record.values.openId][0] } : {}),
+        ...(record.values.userId.size === 1 ? { userId: [...record.values.userId][0] } : {}),
+        ...(record.values.unionId.size === 1 ? { unionId: [...record.values.unionId][0] } : {}),
+      }),
+    };
+    byKey.set(key, mention);
+    topLevel.push(mention);
+  }
+
   const merged = [...topLevel];
   if (messageType === 'post' && typeof content === 'string') {
-    for (const mention of postInlineMentions(content, byKey, deniedKeys, deniedTokens)) {
+    for (const mention of postInlineMentions(
+      content, byKey, deniedKeys, deniedTokens, crossNamespaceOpenIds,
+    )) {
       const key = mention.key;
       const existingByKey = key ? byKey.get(key) : undefined;
       if (existingByKey) {
