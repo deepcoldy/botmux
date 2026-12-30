@@ -1386,6 +1386,8 @@ export const messages: Record<string, string> = {
   'cmd.watch.started': '✅ Now watching comments on doc {title}… ({mode}).\nComments feed into this session and AI replies go back into the original comment thread.',
   'cmd.watch.started_moved': '✅ Now watching comments on doc {title}… ({mode}).\n⚠️ This doc was bound to another session and is now rebound to this one.',
   'cmd.watch.started_lazy': '✅ Registered a comment watch for doc {title}… ({mode}).\nNo session is bound yet. Botmux will create a doc-native session and start the CLI when the first matching comment arrives.',
+  'cmd.watch.started_group': '✅ Registered a comment watch for doc {title}… ({mode}).\nThe assigned group session handles comments and replies in the original comment thread. Botmux retries until the group session is active.',
+  'cmd.watch.started_kept': '✅ Updated the comment watch for doc {title}… ({mode}) and kept its current session binding.',
   'cmd.watch.prewarming': 'Starting and warming the AI session now: it will read the document, build meeting context, and then wait for comments.',
   'cmd.watch.project_optional_session': 'No project is bound to this session. To use local code in answers, send `/cd <project directory>`; otherwise Botmux will answer from the document only.',
   'cmd.watch.project_optional_lazy': 'No project is bound to this watch. It will answer from the document only; rerun with `--dir <project directory>` if local code is needed.',

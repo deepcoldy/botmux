@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as atomic from '../src/utils/atomic-write.js';
 
 import {
   putDocSubscription,
@@ -44,6 +45,23 @@ beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'botmux-doc-subs-')); })
 afterEach(() => { if (dataDir) { rmSync(dataDir, { recursive: true, force: true }); dataDir = ''; } });
 
 describe('doc-subs-store', () => {
+  it('retains a deferred group comment after a transient write failure and surfaces repeated failures', () => {
+    const watch = sub({ managedBy: 'watch-comment', sessionAnchor: 'oc_team', chatId: 'oc_team', scope: 'chat' });
+    putDocSubscription(dataDir, APP_A, watch);
+    const queue = () => settleDocCommentWsDelivery(dataDir, APP_A, watch.fileToken,
+      { commentId: 'one', replyId: 'two', text: 'question', queuedAt: 1 }, false);
+    const fail = () => { throw new Error('write failed'); };
+    const write = vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementationOnce(fail);
+    try {
+      expect(queue()).toBe('queued');
+      expect(getDocSubscription(dataDir, APP_A, watch.fileToken)?.pendingDocCommentDeliveries).toHaveLength(1);
+      write.mockImplementation(fail);
+      expect(queue).toThrow('write failed');
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it('returns null / empty when nothing stored', () => {
     expect(getDocSubscription(dataDir, APP_A, 'doccnX')).toBeNull();
     expect(listAllDocSubscriptions(dataDir, APP_A)).toEqual([]);
@@ -309,6 +327,7 @@ describe('docCommentWatchAnchor（未订阅文档的评论默认落点）', () =
   it('配了 docCommentDefaultChatId 就用该群会话锚点，否则保持文档原生 watch 锚点', () => {
     expect(docCommentWatchAnchor('doccnFILE1')).toBe('doc:doccnFILE1:watch');
     expect(docCommentWatchAnchor('doccnFILE1', '   ')).toBe('doc:doccnFILE1:watch');
+    expect(docCommentWatchAnchor('doccnFILE1', 'om_thread')).toBe('doc:doccnFILE1:watch');
     expect(docCommentWatchAnchor('doccnFILE1', ' oc_group1 ')).toBe('oc_group1');
   });
   it('默认群锚点不算文档原生 watch 订阅（会找群里的 chat-scope 会话，而不是另开 doc 会话）', () => {

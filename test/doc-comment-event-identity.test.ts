@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  defaultChat: undefined as string | undefined,
   events: {} as Record<string, (data: unknown) => void>,
   getDocComment: vi.fn(),
   sendUserMessage: vi.fn(),
@@ -27,7 +28,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getBot: vi.fn(() => ({
     botOpenId: 'ou_comment_bot',
-    config: { larkAppId: 'app-comment-identity', lang: 'zh' },
+    config: { larkAppId: 'app-comment-identity', lang: 'zh', docCommentDefaultChatId: mocks.defaultChat },
   })),
   getOwnerOpenId: vi.fn(() => 'ou_comment_owner'),
 }));
@@ -94,6 +95,7 @@ async function dispatch(payload: unknown) {
 }
 
 beforeEach(() => {
+  mocks.defaultChat = undefined;
   vi.useFakeTimers();
   vi.clearAllMocks();
   __resetEventClaimsForTest();
@@ -116,6 +118,31 @@ afterEach(() => {
 });
 
 describe('document comment event identity', () => {
+  it.each(['manual', 'pending'])('a late rejected mention keeps a concurrent %s watch', async change => {
+    mocks.defaultChat = 'oc_team';
+    mocks.getDocSubscription.mockReturnValue(null);
+    mocks.getDocComment.mockImplementationOnce(async () => {
+      const watch = mocks.putDocSubscription.mock.calls[0]![2];
+      mocks.getDocSubscription.mockReturnValue(change === 'manual'
+        ? { ...watch, sessionAnchor: 'om_other', autoCreated: false }
+        : { ...watch, pendingDocCommentDeliveries: [{ replyId: 'next' }] });
+      return comment(OWNER, 'other', [OTHER]);
+    });
+    await dispatch(event({ from_user_id: { open_id: OWNER } }));
+    expect(mocks.putDocSubscription).toHaveBeenCalledOnce();
+    expect(mocks.handleDocComment).not.toHaveBeenCalled();
+    expect(mocks.removeDocSubscription).not.toHaveBeenCalled();
+  });
+
+  it('binds a first mention to the default group without pinning a session', async () => {
+    mocks.defaultChat = 'oc_team';
+    mocks.getDocSubscription.mockReturnValue(null);
+    await dispatch(event({ from_user_id: { open_id: OWNER } }));
+    const route = expect.objectContaining({ chatId: 'oc_team', sessionAnchor: 'oc_team', scope: 'chat', sessionId: undefined });
+    expect(mocks.putDocSubscription).toHaveBeenCalledWith(expect.any(String), APP, route);
+    expect(mocks.handleDocComment).toHaveBeenCalledWith(expect.objectContaining({ sub: route }));
+  });
+
   it.each([
     { stringify: false, wrapped: false },
     { stringify: true, wrapped: false },

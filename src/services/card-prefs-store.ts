@@ -1,6 +1,7 @@
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
 import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import { normalizeReplyFooterCost } from './reply-turn-cost.js';
+import { normalizeDocCommentDefaultChatId } from '../core/doc-comment-routing.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -232,6 +233,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   regularGroupMentionMode: 'always' | 'topic' | 'never' | 'ambient';
   /** 文档订阅新订阅默认评论触发范围（default 'mention-only'）。 */
   docSubscribeDefaultMode: 'mention-only' | 'all';
+  docCommentDefaultChatId: string;
   /** Explicit /summary records a project-local summary.md when enabled. */
   summaryMemory: boolean;
   /** Target path for summary memory. Relative paths resolve against the current project root. */
@@ -318,6 +320,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       regularGroupMentionMode: c.regularGroupMentionMode === 'topic' || c.regularGroupMentionMode === 'never' || c.regularGroupMentionMode === 'ambient'
         ? c.regularGroupMentionMode : 'always',
       docSubscribeDefaultMode: c.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+      docCommentDefaultChatId: c.docCommentDefaultChatId ?? '',
       summaryMemory: c.summaryMemory === true,
       summaryMemoryPath: typeof c.summaryMemoryPath === 'string' && c.summaryMemoryPath.trim() ? c.summaryMemoryPath.trim() : 'summary.md',
     };
@@ -389,6 +392,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       regularGroupReplyMode: 'chat-topic',
       regularGroupMentionMode: 'always',
       docSubscribeDefaultMode: 'mention-only',
+      docCommentDefaultChatId: '',
       summaryMemory: false,
       summaryMemoryPath: 'summary.md',
     };
@@ -434,6 +438,11 @@ async function updateBotCardPrefsInternal(
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  if (patch.docCommentDefaultChatId !== undefined) {
+    const chatId = normalizeDocCommentDefaultChatId(patch.docCommentDefaultChatId);
+    if (!chatId && patch.docCommentDefaultChatId !== '') return { ok: false, reason: 'invalid_doc_comment_default_chat_id' };
+    patch.docCommentDefaultChatId = chatId ?? '';
+  }
   const diagrams = mermaidPatch(patch);
   if (!diagrams) return { ok: false, reason: 'invalid_mermaid_settings' };
   if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
@@ -671,6 +680,7 @@ async function updateBotCardPrefsInternal(
     applyMode(entry, 'regularGroupReplyMode', patch.regularGroupReplyMode);
     applyMention(entry, 'regularGroupMentionMode', patch.regularGroupMentionMode);
     applyDocMode(entry, 'docSubscribeDefaultMode', patch.docSubscribeDefaultMode);
+    applyStr(entry, 'docCommentDefaultChatId', patch.docCommentDefaultChatId);
     apply(entry, 'summaryMemory', patch.summaryMemory);
     applyStr(entry, 'summaryMemoryPath', patch.summaryMemoryPath);
     committedReactionEmojis = {
@@ -768,6 +778,7 @@ async function updateBotCardPrefsInternal(
           ? entry.regularGroupMentionMode
           : 'always',
         docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+        docCommentDefaultChatId: normalizeDocCommentDefaultChatId(entry.docCommentDefaultChatId) ?? '',
         summaryMemory: entry.summaryMemory === true,
         summaryMemoryPath: typeof entry.summaryMemoryPath === 'string' && entry.summaryMemoryPath.trim() ? entry.summaryMemoryPath.trim() : 'summary.md',
       },
@@ -988,6 +999,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.docSubscribeDefaultMode !== undefined) {
     bot.config.docSubscribeDefaultMode = patch.docSubscribeDefaultMode === 'all' ? 'all' : undefined;
+  }
+  if (patch.docCommentDefaultChatId !== undefined) {
+    bot.config.docCommentDefaultChatId = patch.docCommentDefaultChatId || undefined;
   }
   if (patch.summaryMemory !== undefined) {
     bot.config.summaryMemory = patch.summaryMemory || undefined;

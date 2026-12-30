@@ -15,6 +15,7 @@
  */
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDefaultChatWatch, normalizeDocCommentDefaultChatId } from '../core/doc-comment-routing.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withManagedDirectories } from './managed-directory-retention.js';
 
@@ -176,8 +177,18 @@ export function docWatchAnchor(fileToken: string): string {
  *  configured `docCommentDefaultChatId` (its chat-scope group session answers)
  *  when set, else the per-document doc-native watch anchor. */
 export function docCommentWatchAnchor(fileToken: string, defaultChatId?: string): string {
-  const chatId = typeof defaultChatId === 'string' ? defaultChatId.trim() : '';
-  return chatId || docWatchAnchor(fileToken);
+  return normalizeDocCommentDefaultChatId(defaultChatId) ?? docWatchAnchor(fileToken);
+}
+
+/** Apply the group default only at registration. Editing the watch must not
+ *  move an existing document or thread into a different conversation. */
+export function docWatchRoute(fileToken: string, defaultChatId?: string, existing?: DocSubscription | null) {
+  if (existing && !isDocNativeWatchSubscription(existing)) {
+    const { sessionAnchor, sessionId, scope, chatId } = existing;
+    return { sessionAnchor, sessionId, scope, chatId };
+  }
+  const anchor = docCommentWatchAnchor(fileToken, existing ? undefined : defaultChatId);
+  return { sessionAnchor: anchor, sessionId: undefined, scope: 'chat' as const, chatId: anchor };
 }
 
 export function docCommentThreadAnchor(fileToken: string, commentId: string): string {
@@ -425,7 +436,14 @@ export function upsertPendingDocCommentDelivery(
       : delivery;
   } else pending.push(delivery);
   sub.pendingDocCommentDeliveries = pending;
-  writeFile(dataDir, larkAppId, data);
+  try {
+    writeFile(dataDir, larkAppId, data);
+  } catch (error) {
+    // The push is already ACKed. A group that is still starting depends on
+    // this exact row for replay. Retry the same atomic write once, synchronously.
+    if (!isDefaultChatWatch(sub)) throw error;
+    writeFile(dataDir, larkAppId, data);
+  }
   return true;
 }
 
@@ -440,7 +458,11 @@ export function settleDocCommentWsDelivery(
   const sub = getDocSubscription(dataDir, larkAppId, fileToken);
   if (!sub) return 'stopped';
   if (accepted) {
-    if (sub.managedBy === 'watch-comment' && sub.commentTriggerMode === 'all') {
+    // On group recovery the WS retry and poller can see the same reply in
+    // one tick. Keep the acceptance marker until the cursor commits.
+    const waitingForCursor = sub.commentTriggerMode === 'all'
+      || (isDefaultChatWatch(sub) && sub.commentTriggerMode === 'owner-mention');
+    if (sub.managedBy === 'watch-comment' && waitingForCursor) {
       upsertPendingDocCommentDelivery(dataDir, larkAppId, fileToken, {
         ...delivery,
         acceptedAt: Date.now(),

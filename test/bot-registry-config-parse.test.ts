@@ -16,6 +16,8 @@ describe('Bot document delivery config parsing', () => {
     expect(parse({}).docCommentDefaultChatId).toBeUndefined();
     expect(parse({ docCommentDefaultChatId: '  ' }).docCommentDefaultChatId).toBeUndefined();
     expect(parse({ docCommentDefaultChatId: 123 }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 'om_thread' }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 'oc_bad id' }).docCommentDefaultChatId).toBeUndefined();
     expect(parse({ docCommentDefaultChatId: ' oc_group1 ' }).docCommentDefaultChatId).toBe('oc_group1');
   });
   it('preserves optional booleans without enabling an absent choice', () => {
