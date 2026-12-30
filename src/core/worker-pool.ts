@@ -28312,7 +28312,11 @@ function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botCo
           || existing.phase === 'waiting_for_capacity'
           || existing.phase === 'reconciliation_required'
           || existing.pending.length > 0
-          || existing.inFlight.length > 0,
+          || existing.inFlight.length > 0
+          // `not_started` history is a durable exact-retry obligation, not
+          // settled history; skipping admission would let the same request
+          // be dispatched again after capacity is re-enabled.
+          || existing.history.some(input => input.outcome === 'not_started'),
         )
       : ds.session.executionCapacity.phase === 'reserved'
         || ds.session.executionCapacity.phase === 'executing'

@@ -57,7 +57,7 @@ import { activeSessionKey } from '../src/core/types.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import * as larkClient from '../src/im/lark/client.js';
-import { admitExecutionCapacity } from '../src/services/execution-capacity.js';
+import { admitExecutionCapacity, failExecutionCapacityStart } from '../src/services/execution-capacity.js';
 import * as sessionStore from '../src/services/session-store.js';
 
 const APP_ID = 'app_cap_disabled_restart_fence';
@@ -420,5 +420,59 @@ describe('disabled executionConcurrency with historical session.executionCapacit
     const recordAfter = sessionStore.readExecutionCapacityRecord(APP_ID, ds.session.sessionId);
     expect(recordAfter?.token).toBeUndefined();
     expect(recordAfter?.phase).toBe('idle');
+  });
+
+  it('keeps a retryable not_started history in the ledger and deduplicates the exact input', () => {
+    const ds = makeWorkerlessSession();
+    const policy = resolveExecutionConcurrencyPolicy(ENABLED_POLICY);
+    const turnId = 'om_not_started_retry';
+    const requestId = JSON.stringify([turnId, null]);
+    const payload = { content: 'retryable pre-IPC input' };
+    const admitted = admitExecutionCapacity({
+      botId: APP_ID,
+      sessionId: ds.session.sessionId,
+      policy,
+      bootId: workerPool.getDaemonBootId(),
+      request: {
+        id: requestId,
+        kind: 'input',
+        turnId,
+        payload,
+        state: 'prepared',
+        admittedAt: Date.now(),
+      },
+    });
+    expect(admitted.kind).toBe('dispatch');
+    if (admitted.kind !== 'dispatch') throw new Error('setup admission did not dispatch');
+
+    failExecutionCapacityStart(APP_ID, ds.session.sessionId, admitted.token, 'worker_spawn_failed');
+    ds.session.executionCapacity = sessionStore.getOwnedSession(ds.session.sessionId)?.executionCapacity;
+    const failedRecord = sessionStore.readExecutionCapacityRecord(APP_ID, ds.session.sessionId);
+    expect(failedRecord?.history.map(entry => entry.outcome)).toEqual(['not_started']);
+
+    writeGlobalConcurrency(false);
+    const accepted = workerPool.sendWorkerInput(ds, payload, turnId);
+    expect(accepted).toBe(true);
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+
+    const retriedRecord = sessionStore.readExecutionCapacityRecord(APP_ID, ds.session.sessionId);
+    expect(retriedRecord?.history.some(entry => entry.outcome === 'not_started')).toBe(false);
+    expect(retriedRecord?.token).toBeTruthy();
+
+    const duplicate = admitExecutionCapacity({
+      botId: APP_ID,
+      sessionId: ds.session.sessionId,
+      policy,
+      bootId: workerPool.getDaemonBootId(),
+      request: {
+        id: requestId,
+        kind: 'input',
+        turnId,
+        payload,
+        state: 'prepared',
+        admittedAt: Date.now(),
+      },
+    });
+    expect(duplicate.kind).toBe('duplicate');
   });
 });
