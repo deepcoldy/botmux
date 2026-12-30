@@ -1248,6 +1248,7 @@ import {
   ensureSessionWhiteboard,
   resumeSession,
   takeOverDurableActiveRemoteSession,
+  reuseClaimedDurableActiveRemoteSession,
   closeCliMismatchedSessionsForBot,
   promptHookRunsInCli,
   setSuperAgentContextBlockProvider,
@@ -48155,7 +48156,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 takeoverFailureBudget.recordSuccess(stableKey);
               }
               await externalAuthorizationCoordinator?.restoreSession(local);
-              return { session: local.session, owner: local };
+              return reuseClaimedDurableActiveRemoteSession(
+                local, claimed.session, session => sessionStore.updateSession(session),
+              );
             }
             const takeover = await takeOverDurableActiveRemoteSession(
               claimed.session,
