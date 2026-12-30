@@ -6,6 +6,7 @@ import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
+  personalSubstituteOwnerIdentityConflict,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
   type EffectiveSubstituteMode,
@@ -64,6 +65,7 @@ async function admit(
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
     tieredForScene, planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
+    personalSubstituteOwnerIdentityConflict,
     personalSubstituteInboundRoute,
     personalSubstituteNativeGroupActive,
     personalSubstituteNativeP2pOwner,
@@ -576,6 +578,24 @@ describe('native group owner self-trigger revalidation', () => {
   it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
     const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
     expect(result.rejection).toBeUndefined();
+  });
+
+  it('rejects a partially matching owner identity with a conflicting secondary ID', async () => {
+    const conflictOwner = {
+      senderType: 'user' as const,
+      openId: 'ou_owner_a',
+      userId: 'wrong-user',
+      isSelf: true,
+    };
+    const result = await admit(
+      nativeGroupTrigger(conflictOwner, { prefixedRequest: true }),
+      mode(true, {
+        ...settings,
+        targets: [{ openId: 'ou_owner_a', userId: 'owner-user' }],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBe('personal_native_group_changed');
   });
 
   it('revalidates the explicit prefix against the live policy and rejects forwards', async () => {

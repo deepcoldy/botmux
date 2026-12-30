@@ -155,6 +155,40 @@ export function isPersonalSubstituteNativeOwnerSender(
     && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
 
+/**
+ * True when a sender supplies one owner ID that matches a configured target and
+ * another comparable owner ID that conflicts. An unrelated colleague whose IDs
+ * match no target is not an identity conflict and must remain evaluable as a
+ * normal guest.
+ */
+export function personalSubstituteOwnerIdentityConflict(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): boolean {
+  const openId = identity.openId?.trim();
+  const userId = identity.userId?.trim();
+  const unionId = identity.unionId?.trim();
+  if (!openId && !userId && !unionId) return false;
+
+  for (const target of targets.filter(item => !item.appId)) {
+    let compared = 0;
+    let mismatched = 0;
+    let matched = 0;
+    const compare = (value: string | undefined, targetValue: string | undefined): void => {
+      if (!value || !targetValue) return;
+      compared += 1;
+      if (value === targetValue) matched += 1;
+      else mismatched += 1;
+    };
+    compare(openId, target.openId?.trim());
+    compare(userId, target.userId?.trim());
+    compare(unionId, target.unionId?.trim());
+    if (compared > 0 && mismatched === 0 && matched > 0) return false;
+    if (compared > 0 && matched > 0 && mismatched > 0) return true;
+  }
+  return false;
+}
+
 function escapeSignatureRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

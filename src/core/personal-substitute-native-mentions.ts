@@ -52,19 +52,21 @@ interface ParsedTopLevelMention {
   denied: boolean;
 }
 
-function candidateTokens(ids: HumanMentionIdentity): string[] {
-  const tokens: string[] = [];
-  if (ids.openId) tokens.push(`open:${ids.openId}`);
-  if (ids.userId) tokens.push(`user:${ids.userId}`);
-  if (ids.unionId) tokens.push(`union:${ids.unionId}`);
-  return [...new Set(tokens)];
-}
+const HUMAN_NAMESPACES = ['openId', 'userId', 'unionId'] as const;
+type HumanNamespace = (typeof HUMAN_NAMESPACES)[number];
 
-function namespaceToken(idType: string | undefined, id: string): string | undefined {
-  if (idType === 'open_id') return `open:${id}`;
-  if (idType === 'user_id') return `user:${id}`;
-  if (idType === 'union_id') return `union:${id}`;
-  return undefined;
+const NAMESPACE_ALIASES: Record<HumanNamespace, readonly string[]> = {
+  openId: ['open_id', 'openId'],
+  userId: ['user_id', 'userId'],
+  unionId: ['union_id', 'unionId'],
+};
+
+function addNamespaceValue(
+  values: Record<HumanNamespace, Set<string>>,
+  namespace: HumanNamespace,
+  value: string | undefined,
+): void {
+  if (value) values[namespace].add(value);
 }
 
 /** Parse one top-level `mentions[]` entry without ever promoting an app id. */
@@ -75,74 +77,66 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
   const name = nonEmptyString(mention.name);
 
   const nested = record(mention.id);
-  const nestedIds: HumanMentionIdentity = {
-    ...(nonEmptyString(nested?.open_id) ? { openId: nonEmptyString(nested!.open_id) } : {}),
-    ...(nonEmptyString(nested?.user_id) ? { userId: nonEmptyString(nested!.user_id) } : {}),
-    ...(nonEmptyString(nested?.union_id) ? { unionId: nonEmptyString(nested!.union_id) } : {}),
-  };
-  // REST flat form: `id` is the string itself.
   const restId = nonEmptyString(mention.id);
   const idType = nonEmptyString(mention.id_type) ?? nonEmptyString(mention.idType);
-
-  // Legacy/camelCase flat sibling fields are only used for contradiction
-  // detection; they never independently promote an identity.
-  const flatIds: HumanMentionIdentity = {
-    ...(nonEmptyString(mention.open_id) || nonEmptyString(mention.openId)
-      ? { openId: nonEmptyString(mention.open_id) ?? nonEmptyString(mention.openId) } : {}),
-    ...(nonEmptyString(mention.user_id) || nonEmptyString(mention.userId)
-      ? { userId: nonEmptyString(mention.user_id) ?? nonEmptyString(mention.userId) } : {}),
-    ...(nonEmptyString(mention.union_id) || nonEmptyString(mention.unionId)
-      ? { unionId: nonEmptyString(mention.union_id) ?? nonEmptyString(mention.unionId) } : {}),
+  const values: Record<HumanNamespace, Set<string>> = {
+    openId: new Set(),
+    userId: new Set(),
+    unionId: new Set(),
   };
 
-  const candidates = [...new Set([
-    ...candidateTokens(nestedIds),
-    ...candidateTokens(flatIds),
-    ...(restId ? [namespaceToken(idType, restId)].filter((token): token is string => !!token) : []),
-  ])];
-
-  let conflict = false;
-  const identity: HumanMentionIdentity = {};
-  if (restId) {
-    const namespace = idType ? ID_NAMESPACE[idType] : undefined;
-    if (namespace) {
-      if ((nestedIds[namespace] && nestedIds[namespace] !== restId)
-          || (flatIds[namespace] && flatIds[namespace] !== restId)) {
-        conflict = true;
-      } else {
-        identity[namespace] = restId;
-      }
-    }
-    // `app_id`, missing `id_type` and unknown namespaces carry no human id.
-  } else if (nested) {
-    for (const namespace of ['openId', 'userId', 'unionId'] as const) {
-      const value = nestedIds[namespace];
-      if (!value) continue;
-      if (flatIds[namespace] && flatIds[namespace] !== value) {
-        conflict = true;
-        continue;
-      }
-      identity[namespace] = value;
-    }
-    // An explicit app_id namespace must not be relabelled as a human open_id.
-    if (idType === 'app_id') {
-      delete identity.openId;
-      delete identity.userId;
-      delete identity.unionId;
-    }
+  for (const namespace of HUMAN_NAMESPACES) {
+    const [snakeKey, camelKey] = NAMESPACE_ALIASES[namespace];
+    addNamespaceValue(values, namespace, nonEmptyString(nested?.[snakeKey!]));
+    // Legacy/camelCase flat sibling fields are retained as identity candidates
+    // so a partial owner match plus a conflicting secondary ID fails closed in
+    // target-aware admission instead of disappearing during projection.
+    addNamespaceValue(values, namespace, nonEmptyString(mention[snakeKey!]));
+    addNamespaceValue(values, namespace, nonEmptyString(mention[camelKey!]));
   }
 
-  if (conflict) {
+  const recognizedRestNamespace = idType ? ID_NAMESPACE[idType] : undefined;
+  if (restId && recognizedRestNamespace) {
+    addNamespaceValue(values, recognizedRestNamespace, restId);
+  }
+
+  const identity: HumanMentionIdentity = {};
+  let conflict = false;
+  for (const namespace of HUMAN_NAMESPACES) {
+    const namespaceValues = [...values[namespace]];
+    if (namespaceValues.length > 1) conflict = true;
+    else if (namespaceValues[0]) identity[namespace] = namespaceValues[0];
+  }
+
+  const candidates = [...new Set([
+    ...HUMAN_NAMESPACES.flatMap(namespace =>
+      [...values[namespace]].map(value => `${namespace === 'openId' ? 'open' : namespace === 'userId' ? 'user' : 'union'}:${value}`),
+    ),
+    ...(restId && idType === 'app_id' ? [`app:${restId}`] : []),
+  ])];
+
+  const explicitAppId = idType === 'app_id';
+  // A REST string without a recognized human namespace cannot establish human
+  // identity. Deny the entry and block an inline node from re-promoting the
+  // same raw ID through a different source.
+  const unrecognizedRestId = !!restId && !recognizedRestNamespace && !explicitAppId;
+  const denied = conflict || explicitAppId || unrecognizedRestId;
+
+  if (denied) {
+    if (unrecognizedRestId && restId?.startsWith('ou_')) {
+      candidates.push(`open:${restId}`);
+    }
     // Keep key/name for text projection, but refuse to promote any identity.
     return {
       denied: true,
-      candidates,
+      candidates: [...new Set(candidates)],
       mention: {
         ...(key ? { key } : {}),
         ...(name ? { name } : {}),
       },
     };
   }
+
   const normalized: ImUserBridgeInboundMention = {
     ...identity,
     ...(key ? { key } : {}),
@@ -170,7 +164,9 @@ function postInlineMentions(
   } catch {
     return [];
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
   const body = resolvePostBody(parsed as Record<string, unknown>);
+  if (!Array.isArray(body.content)) return [];
   const out: ImUserBridgeInboundMention[] = [];
   for (const paragraph of body.content) {
     const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
@@ -209,6 +205,7 @@ function postInlineMentions(
 export function parseNativeInboundMentions(
   rawMentions: unknown,
   content?: string,
+  messageType?: string,
 ): ImUserBridgeInboundMention[] {
   const parsedTopLevel = Array.isArray(rawMentions)
     ? rawMentions.flatMap(raw => {
@@ -227,21 +224,26 @@ export function parseNativeInboundMentions(
       for (const token of item.candidates) deniedTokens.add(token);
     }
   }
-  const seenTokens = new Set<string>();
-  const seenKeys = new Set<string>();
-  for (const mention of topLevel) {
-    for (const token of identityTokens(mention)) seenTokens.add(token);
-    if (mention.key) seenKeys.add(mention.key);
-  }
-
   const merged = [...topLevel];
-  if (typeof content === 'string') {
+  if (messageType === 'post' && typeof content === 'string') {
     for (const mention of postInlineMentions(content, byKey, deniedKeys, deniedTokens)) {
-      if (mention.key && seenKeys.has(mention.key)) continue;
+      const key = mention.key;
+      const existingByKey = key ? byKey.get(key) : undefined;
+      if (existingByKey) {
+        // The top-level entry often carries stable IDs while the post node
+        // supplies the display name. Merge metadata instead of dropping it.
+        if (mention.name && !existingByKey.name) existingByKey.name = mention.name;
+        continue;
+      }
       const tokens = identityTokens(mention);
-      if (tokens.some(token => seenTokens.has(token))) continue;
-      for (const token of tokens) seenTokens.add(token);
-      if (mention.key) seenKeys.add(mention.key);
+      const existingByToken = merged.find(existing =>
+        identityTokens(existing).some(token => tokens.includes(token)),
+      );
+      if (existingByToken) {
+        if (mention.name && !existingByToken.name) existingByToken.name = mention.name;
+        if (mention.key && !existingByToken.key) existingByToken.key = mention.key;
+        continue;
+      }
       merged.push(mention);
     }
   }
@@ -268,32 +270,34 @@ export function nativeRoutingText(
     } catch {
       parsed = undefined;
     }
-    if (parsed !== undefined) {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const body = resolvePostBody(parsed as Record<string, unknown>);
-      const nameByTarget = new Map<string, string>();
-      for (const mention of mentions) {
-        if (!mention.name) continue;
-        // REST at nodes may reference either the placeholder key or the
-        // open_id directly; index both so rendering never drops the name.
-        if (mention.key) nameByTarget.set(mention.key, mention.name);
-        if (mention.openId) nameByTarget.set(mention.openId, mention.name);
-        if (mention.userId) nameByTarget.set(mention.userId, mention.name);
-        if (mention.unionId) nameByTarget.set(mention.unionId, mention.name);
+      if (Array.isArray(body.content)) {
+        const nameByTarget = new Map<string, string>();
+        for (const mention of mentions) {
+          if (!mention.name) continue;
+          // REST at nodes may reference either the placeholder key or the
+          // open_id directly; index both so rendering never drops the name.
+          if (mention.key) nameByTarget.set(mention.key, mention.name);
+          if (mention.openId) nameByTarget.set(mention.openId, mention.name);
+          if (mention.userId) nameByTarget.set(mention.userId, mention.name);
+          if (mention.unionId) nameByTarget.set(mention.unionId, mention.name);
+        }
+        const lines = body.content.map(paragraph => {
+          const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
+          return nodes.map(node => {
+            const part = record(node);
+            if (part?.tag === 'text' && typeof part.text === 'string') return part.text;
+            if (part?.tag === 'at') {
+              const name = nonEmptyString(part.user_name)
+                ?? (typeof part.user_id === 'string' ? nameByTarget.get(part.user_id) : undefined);
+              return name ? `@${name}` : '';
+            }
+            return '';
+          }).join('');
+        }).filter(Boolean);
+        if (lines.length > 0) return lines.join('\n');
       }
-      const lines = body.content.map(paragraph => {
-        const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-        return nodes.map(node => {
-          const part = record(node);
-          if (part?.tag === 'text' && typeof part.text === 'string') return part.text;
-          if (part?.tag === 'at') {
-            const name = nonEmptyString(part.user_name)
-              ?? (typeof part.user_id === 'string' ? nameByTarget.get(part.user_id) : undefined);
-            return name ? `@${name}` : '';
-          }
-          return '';
-        }).join('');
-      }).filter(Boolean);
-      if (lines.length > 0) return lines.join('\n');
     }
   }
   return extractMessageTextForRouting(projection) ?? '';

@@ -945,12 +945,16 @@ export function createPersonalSubstituteInboundDelivery(
       return;
     }
 
-    if (nativeGroup && message.sender.isSelf && !admission.gate.explicitPrefix) {
+    const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
+    const nativeGroupRawSelf = nativeGroup === true && message.sender.isSelf === true;
+    const verifiedNativeGroupOwner = nativeGroupRawSelf
+      && isVerifiedOwnerSender(mode, sanitizedSender, false);
+    if (nativeGroupRawSelf && (!admission.gate.explicitPrefix || !verifiedNativeGroupOwner)) {
       // Plain owner speech is observation/presence only in a native group.
       // An explicit configured prefix (and the target mention gate) is allowed
-      // through to execution, matching the WS group and native owner DM legs.
-      // Echo/signature/pause checks above already rejected AI answers and
-      // known outbound echoes, so this cannot re-enter the answer loop.
+      // through to execution only for a complete, non-contradictory owner
+      // identity. Echo/signature/pause checks above already rejected AI
+      // answers and known outbound echoes, so this cannot re-enter the loop.
       admission.completeClaim('ignored');
       return;
     }
@@ -999,7 +1003,6 @@ export function createPersonalSubstituteInboundDelivery(
       const targetOpenId = nonEmptyId(target.openId);
       const targetUserId = nonEmptyId(target.userId);
       const targetUnionId = nonEmptyId(target.unionId);
-      const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
       // Freeze the same Bot read-only evidence the WS ingress fills. Daemon
       // admission recomputes the live decision and rejects any drift; omitting
       // these fields made legacy sandbox:"readonly" Bots look policy-changed on

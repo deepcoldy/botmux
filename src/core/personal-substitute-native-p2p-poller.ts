@@ -567,7 +567,7 @@ export class PersonalSubstituteNativeP2pPoller {
     const sender = senderIdentity(raw) ?? { senderType: 'unknown' };
     const messageType = nonEmptyString(raw.msg_type) ?? nonEmptyString(raw.message_type) ?? '';
     const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
-    const mentions = parseNativeInboundMentions(raw.mentions, content);
+    const mentions = parseNativeInboundMentions(raw.mentions, content, messageType);
     const projection = {
       message_id: messageId,
       chat_id: chat.chatId,

@@ -993,6 +993,127 @@ describe('native group REST mention identity and owner self-trigger', () => {
       await poller.stop();
     }
   });
+
+  it('merges an inline post display name into a keyed mention without a name', async () => {
+    const postContent = JSON.stringify({
+      content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: OWNER.name },
+        { tag: 'text', text: ' /bot hello' },
+      ]],
+    });
+    const { store, handled, seen, poller } = await startWith([
+      restMessage('om_post_inline_name', '', {
+        msgType: 'post',
+        content: postContent,
+        mentions: [{ id: OWNER.openId, id_type: 'open_id', key: '@_user_1' }],
+      }),
+    ]);
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(seen[0]!.mentions).toEqual([
+        { openId: OWNER.openId, key: '@_user_1', name: OWNER.name },
+      ]);
+      expect(handled[0].substituteTrigger.promptText).toBe('hello');
+      await settled(store, ['om_post_inline_name']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not mine inline at nodes from a text message', async () => {
+    const content = JSON.stringify({
+      text: '/bot hello',
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: OWNER.name }]],
+    });
+    const { store, handled, poller } = await startWith([
+      restMessage('om_text_phantom_at', '', { content, mentions: [] }),
+    ], { chatScope: 'allowlist', chats: ['oc_group'] });
+    try {
+      await settled(store, ['om_text_phantom_at']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not admit a cross-namespace contradictory mention identity', async () => {
+    const mention = {
+      id: { open_id: OWNER.openId },
+      user_id: 'u_other',
+      key: '@_user_1',
+      name: OWNER.name,
+    };
+    const { store, handled, poller } = await startWith([
+      restMessage('om_cross_namespace_mention', '@_user_1 /bot hi', { mentions: [mention] }),
+    ]);
+    try {
+      await settled(store, ['om_cross_namespace_mention']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not let an app_id mention regain human identity from an inline post node', async () => {
+    const postContent = JSON.stringify({
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: OWNER.name }]],
+    });
+    const { store, handled, seen, poller } = await startWith([
+      restMessage('om_app_id_inline_repromote', '', {
+        msgType: 'post',
+        content: postContent,
+        mentions: [{
+          id: { open_id: OWNER.openId },
+          id_type: 'app_id',
+          key: '@_user_1',
+          name: OWNER.name,
+        }],
+      }),
+    ]);
+    try {
+      await settled(store, ['om_app_id_inline_repromote']);
+      expect(seen[0]!.mentions).toEqual([{ key: '@_user_1', name: OWNER.name }]);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not execute a contradictory owner sender through raw isSelf', async () => {
+    const raw = restMessage('om_sender_conflict', '@_user_1 /bot hi', {
+      sender: 'owner',
+      mentions: [REST_OWNER_MENTION],
+    });
+    raw.sender = {
+      id: OWNER.openId,
+      id_type: 'open_id',
+      sender_type: 'user',
+      sender_id: { open_id: OWNER.openId, user_id: 'u_other' },
+    };
+    const { store, handled, poller } = await startWith([raw]);
+    try {
+      await settled(store, ['om_sender_conflict']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('settles malformed JSON-null content and continues with the next message', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_null_content', '', { msgType: 'post', content: 'null' }),
+      restMessage('om_after_null', '@_user_1 /bot hello', {
+        mentions: [REST_OWNER_MENTION],
+      }),
+    ]);
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(handled[0].messageId).toBe('om_after_null');
+      await settled(store, ['om_null_content', 'om_after_null']);
+    } finally {
+      await poller.stop();
+    }
+  });
 });
 
 describe('native group reply anchors', () => {

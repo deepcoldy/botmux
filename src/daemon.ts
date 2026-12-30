@@ -1680,7 +1680,14 @@ import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } f
 import { tieredForScene } from './core/personal-substitute-config.js';
 import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
-import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
+import {
+  evaluatePersonalSubstituteGate,
+  isPersonalSubstituteOwnerSender,
+  personalSubstituteOwnerIdentityConflict,
+  personalSubstituteTargetIsCurrent,
+  personalSubstituteTrustAdmission,
+  resolveEffectiveSubstituteMode,
+} from './core/personal-substitute-runtime.js';
 import {
   DEFAULT_NATIVE_P2P_REACTION_EMOJI,
   personalSubstituteNativeP2pActive,
@@ -5846,6 +5853,7 @@ async function prepareSubstituteModeAdmission(
             || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
             || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
             || evidence.sender.senderType !== 'user'
+            || personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender)
             // Owner speech stays observation-only unless the ingress factory
             // verified an explicit configured prefix (+ target mention, internal
             // chat, no forward/attachment). The gate decision below revalidates

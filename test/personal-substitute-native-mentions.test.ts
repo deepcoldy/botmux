@@ -12,7 +12,7 @@ describe('parseNativeInboundMentions', () => {
       { id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner' },
       { id: OWNER.userId, id_type: 'user_id', key: '@_user_2', name: 'Owner U' },
       { id: OWNER.unionId, id_type: 'union_id', key: '@_user_3', name: 'Owner N' },
-    ])).toEqual([
+    ], undefined, 'text')).toEqual([
       { openId: OWNER.openId, key: '@_user_1', name: 'Owner' },
       { userId: OWNER.userId, key: '@_user_2', name: 'Owner U' },
       { unionId: OWNER.unionId, key: '@_user_3', name: 'Owner N' },
@@ -22,7 +22,7 @@ describe('parseNativeInboundMentions', () => {
   it('parses the WebSocket nested-object form', () => {
     expect(parseNativeInboundMentions([
       { id: { open_id: OWNER.openId, user_id: OWNER.userId, union_id: OWNER.unionId }, key: '@_user_1', name: 'Owner' },
-    ])).toEqual([
+    ], undefined, 'text')).toEqual([
       { openId: OWNER.openId, userId: OWNER.userId, unionId: OWNER.unionId, key: '@_user_1', name: 'Owner' },
     ]);
   });
@@ -33,7 +33,7 @@ describe('parseNativeInboundMentions', () => {
       { id: 'ou_unknown', id_type: 'tenant_key', key: '@_user_2', name: 'Unknown' },
       { id: 'ou_owner', key: '@_user_3', name: 'NoType' },
       { id: 'ou_owner', id_type: 'open_id', key: '@_user_4', name: 'Owner' },
-    ]);
+    ], undefined, 'text');
     expect(mentions[0]).toEqual({ key: '@_user_1', name: 'Bot' });
     expect(mentions[0]!.openId).toBeUndefined();
     expect(mentions[1]).toEqual({ key: '@_user_2', name: 'Unknown' });
@@ -43,7 +43,7 @@ describe('parseNativeInboundMentions', () => {
     expect(mentions[3]!.openId).toBe(OWNER.openId);
   });
 
-  it('withholds identity when nested and flat ids contradict', () => {
+  it('withholds identity when nested and flat same-namespace ids contradict', () => {
     const mentions = parseNativeInboundMentions([
       {
         id: { open_id: 'ou_nested', user_id: 'u_nested' },
@@ -51,8 +51,22 @@ describe('parseNativeInboundMentions', () => {
         key: '@_user_1',
         name: 'Contradiction',
       },
-    ]);
+    ], undefined, 'text');
     expect(mentions).toEqual([{ key: '@_user_1', name: 'Contradiction' }]);
+  });
+
+  it('preserves a conflicting secondary namespace for target-aware admission', () => {
+    const mentions = parseNativeInboundMentions([
+      {
+        id: { open_id: OWNER.openId },
+        user_id: 'u_other',
+        key: '@_user_1',
+        name: 'Owner',
+      },
+    ], undefined, 'text');
+    expect(mentions).toEqual([
+      { openId: OWNER.openId, userId: 'u_other', key: '@_user_1', name: 'Owner' },
+    ]);
   });
 
   it('extracts inline at nodes from posts when top-level mentions are empty', () => {
@@ -62,9 +76,17 @@ describe('parseNativeInboundMentions', () => {
         { tag: 'text', text: ' hello' },
       ]] },
     });
-    expect(parseNativeInboundMentions([], content)).toEqual([
+    expect(parseNativeInboundMentions([], content, 'post')).toEqual([
       { openId: OWNER.openId, name: 'Owner' },
     ]);
+  });
+
+  it('does not mine inline at nodes from non-post message content', () => {
+    const content = JSON.stringify({
+      text: '/bot hi',
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: 'Owner' }]],
+    });
+    expect(parseNativeInboundMentions([], content, 'text')).toEqual([]);
   });
 
   it('links a REST post at node placeholder key to the top-level mention identity', () => {
@@ -76,7 +98,19 @@ describe('parseNativeInboundMentions', () => {
     });
     const mentions = parseNativeInboundMentions([
       { id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner' },
-    ], content);
+    ], content, 'post');
+    expect(mentions).toEqual([
+      { openId: OWNER.openId, key: '@_user_1', name: 'Owner' },
+    ]);
+  });
+
+  it('merges an inline display name into a keyed top-level identity', () => {
+    const content = JSON.stringify({
+      content: [[{ tag: 'at', user_id: '@_user_1', user_name: 'Owner' }]],
+    });
+    const mentions = parseNativeInboundMentions([
+      { id: OWNER.openId, id_type: 'open_id', key: '@_user_1' },
+    ], content, 'post');
     expect(mentions).toEqual([
       { openId: OWNER.openId, key: '@_user_1', name: 'Owner' },
     ]);
@@ -88,7 +122,7 @@ describe('parseNativeInboundMentions', () => {
     });
     const mentions = parseNativeInboundMentions([
       { id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner' },
-    ], content);
+    ], content, 'post');
     expect(mentions).toHaveLength(1);
   });
 
@@ -103,8 +137,27 @@ describe('parseNativeInboundMentions', () => {
         key: '@_user_1',
         name: 'Contradiction',
       },
-    ], content);
+    ], content, 'post');
     expect(mentions).toEqual([{ key: '@_user_1', name: 'Contradiction' }]);
+  });
+
+  it('does not let an app_id entry regain human identity through an inline node', () => {
+    const content = JSON.stringify({
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: 'Owner' }]],
+    });
+    const mentions = parseNativeInboundMentions([
+      {
+        id: { open_id: OWNER.openId },
+        id_type: 'app_id',
+        key: '@_user_1',
+        name: 'Bot',
+      },
+    ], content, 'post');
+    expect(mentions).toEqual([{ key: '@_user_1', name: 'Bot' }]);
+  });
+
+  it('treats JSON null content as no mentions instead of throwing', () => {
+    expect(parseNativeInboundMentions([], 'null', 'post')).toEqual([]);
   });
 });
 
@@ -116,7 +169,7 @@ describe('nativeRoutingText', () => {
         { tag: 'text', text: ' /bot hi' },
       ]] },
     });
-    const mentions = parseNativeInboundMentions([], content);
+    const mentions = parseNativeInboundMentions([], content, 'post');
     const text = nativeRoutingText('post', content, { content, mentions: [] }, mentions);
     expect(text).toBe('@Owner /bot hi');
   });
@@ -130,7 +183,7 @@ describe('nativeRoutingText', () => {
     });
     const mentions = parseNativeInboundMentions([
       { id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner' },
-    ], content);
+    ], content, 'post');
     const text = nativeRoutingText('post', content, { content }, mentions);
     expect(text).toBe('@Owner /bot hi');
   });
@@ -140,10 +193,15 @@ describe('nativeRoutingText', () => {
     const rawMentions = [{
       id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner',
     }];
-    const mentions = parseNativeInboundMentions(rawMentions, content);
+    const mentions = parseNativeInboundMentions(rawMentions, content, 'text');
     const text = nativeRoutingText('text', content, {
       content, mentions: rawMentions, message_type: 'text',
     }, mentions);
     expect(text).toBe('@Owner /bot hi');
+  });
+
+  it('returns empty post routing text for JSON null content', () => {
+    const text = nativeRoutingText('post', 'null', { content: 'null', mentions: [] }, []);
+    expect(text).toBe('');
   });
 });
