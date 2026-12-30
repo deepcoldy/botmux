@@ -58,10 +58,10 @@ if (args[0] === 'pack') {
     process.exit(1);
   }
   if (process.env.LOOKUP_STDOUT !== undefined) {
-  console.log(process.env.LOOKUP_STDOUT);
-} else {
-  console.log(JSON.stringify(process.env.LOOKUP_RESULT));
-}
+    console.log(process.env.LOOKUP_STDOUT);
+  } else {
+    console.log(JSON.stringify(process.env.LOOKUP_RESULT));
+  }
 } else if (args[0] === 'publish') {
   console.log('+ test-idempotent-package@1.2.3');
 } else {
