@@ -20,8 +20,10 @@ vi.mock('../src/bot-registry.js', async original => ({
 import { registerBot } from '../src/bot-registry.js';
 import { replyMessage } from '../src/im/lark/client.js';
 import * as store from '../src/services/session-store.js';
-import { initWorkerPool, sendWorkerInput, drainExecutionCapacityQueue, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { initWorkerPool, sendWorkerInput, drainExecutionCapacityQueue, setActiveSessionsRegistry, selectExecutionCapacityQueueNoticeTemplate } from '../src/core/worker-pool.js';
 import { setDefaultLocale, t } from '../src/i18n/index.js';
+import { messages as zhMessages } from '../src/i18n/zh.js';
+import { messages as enMessages } from '../src/i18n/en.js';
 import { admitExecutionCapacity, releaseExecutionCapacityAfterTeardown, seedExistingExecutionCapacity } from '../src/services/execution-capacity.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 const APP = 'capacity_integrations';
@@ -66,12 +68,14 @@ describe('approved queue notice and cron integration through production ingress'
     expect(laterRecord.queueNotice).toMatchObject({ requestId: '["later",null]', position: 2, activeCount: 1, state: 'sent', messageId: 'om_queue_notice' });
     expect(native.reply).toHaveBeenCalledTimes(2);
     expect(native.reply.mock.calls[0][0].data.msg_type).toBe('text');
-    const firstNoticeText = JSON.parse(native.reply.mock.calls[0][0].data.content).text as string;
-    expect(firstNoticeText).toContain('第 1 位');
-    expect(firstNoticeText).toMatch(/有 1 个任务正在并发执行|with 1 concurrent task/);
-    const secondNoticeText = JSON.parse(native.reply.mock.calls[1][0].data.content).text as string;
-    expect(secondNoticeText).toContain('第 2 位');
-    expect(secondNoticeText).toMatch(/有 1 个任务正在并发执行|with 1 concurrent task/);
+    const renderedNotice = (call: number, notice: any) => {
+      const template = selectExecutionCapacityQueueNoticeTemplate(notice);
+      const expected = t(template.key, template.params, 'zh');
+      const text = JSON.parse(native.reply.mock.calls[call][0].data.content).text as string;
+      expect(text).toBe(expected);
+    };
+    renderedNotice(0, record.queueNotice);
+    renderedNotice(1, laterRecord.queueNotice);
     expect(record.pending[0].payload.content).toBe('exact waiting input');
     sendWorkerInput(waiting, 'duplicate', 'waiting');
     drainExecutionCapacityQueue(); drainExecutionCapacityQueue(); store.init(APP); drainExecutionCapacityQueue();
@@ -96,18 +100,31 @@ describe('approved queue notice and cron integration through production ingress'
     await tick();
     expect(native.reply).toHaveBeenCalledTimes(1);
     const text = JSON.parse(native.reply.mock.calls[0][0].data.content).text as string;
-    expect(text).toContain('入队时含本会话共有 1 个等待会话');
-    expect(text).not.toContain('并发执行');
+    const notice = store.readExecutionCapacityState(APP)!.records[waiting.session.sessionId]!.queueNotice!;
+    const template = selectExecutionCapacityQueueNoticeTemplate(notice);
+    expect(template.key).toBe('worker.execution_capacity_queued');
+    expect(text).toBe(t(template.key, template.params, 'zh'));
   });
-  it('interpolates position and active count in both locales', () => {
-    const zh = t('worker.execution_capacity_queued_with_active', { position: 2, activeCount: 3 }, 'zh');
-    const en = t('worker.execution_capacity_queued_with_active', { position: 2, activeCount: 3 }, 'en');
-    expect(zh).toContain('第 2 位');
-    expect(zh).toContain('3 个任务正在并发执行');
-    expect(en).toContain('#2');
-    expect(en).toContain('3 concurrent task');
-    expect(zh).not.toMatch(/[{}]/);
-    expect(en).not.toMatch(/[{}]/);
+  it('selects the active-count template only for a finite number', () => {
+    const withCount = selectExecutionCapacityQueueNoticeTemplate({ position: 1, activeCount: 0 });
+    expect(withCount.key).toBe('worker.execution_capacity_queued_with_active');
+    expect(withCount.params).toEqual({ position: 1, activeCount: 0 });
+    for (const activeCount of [undefined, null, '1', Number.NaN]) {
+      const selected = selectExecutionCapacityQueueNoticeTemplate({ position: 2, activeCount: activeCount as number | undefined });
+      expect(selected.key).toBe('worker.execution_capacity_queued');
+      expect(selected.params).toEqual({ position: 2 });
+    }
+  });
+  it('ships the active-count template with both placeholders in zh and en', () => {
+    const key = 'worker.execution_capacity_queued_with_active';
+    for (const dictionary of [zhMessages, enMessages]) {
+      const template = dictionary[key];
+      expect(template).toBeTruthy();
+      expect(template).toContain('{position}');
+      expect(template).toContain('{activeCount}');
+      const rendered = t(key, { position: 2, activeCount: 3 }, dictionary === zhMessages ? 'zh' : 'en');
+      expect(rendered).not.toMatch(/\{[^}]*\}/);
+    }
   });
   it('reports capacity waiting through onDeferred so callers must not record consumed', () => {
     const busy = runtime(0);

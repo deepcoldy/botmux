@@ -604,9 +604,12 @@ export function admitExecutionCapacity(args: {
       const aheadCount = Object.values(state.records).filter(other =>
         other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0
         && (!isWarm || other.warmContinuation === true)).length;
-      // The queued record may still hold its own lease on a cold replacement;
-      // report only other slots occupied by tasks outside this request.
-      const activeCount = Object.values(state.records).filter(other => other !== record && held(other)).length;
+      // Only sessions with accepted work in flight are executing tasks. A
+      // queued cold-replacement record may still retain its old lease with an
+      // empty inFlight list until the replacement is dequeued; counting that
+      // lease as active would overstate running tasks.
+      const activeCount = Object.values(state.records)
+        .filter(other => other !== record && held(other) && other.inFlight.length > 0).length;
       record.queueNotice = { requestId: input.id, position: 1 + aheadCount, activeCount,
         queuedAt: input.admittedAt, uuid: randomUUID(), state: 'pending' };
     }
