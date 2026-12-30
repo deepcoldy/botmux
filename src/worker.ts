@@ -7298,6 +7298,7 @@ function maybeRetryAntigravityStartupAuth(source: string): boolean {
     void restartCliProcess('antigravity startup auth transient network failure', {
       immediate: true,
       preservePending: true,
+      preserveUnwrittenInputsOnFailure: true,
       skipRestartBudget: true,
     }).then(() => {
       // A restart that is rejected before bumping the spawn generation (e.g.

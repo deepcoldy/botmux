@@ -250,7 +250,12 @@ describe('worker startup blocker IPC', () => {
     vi.advanceTimersByTime(ANTIGRAVITY_STARTUP_AUTH_RETRY_BACKOFF_MS[0]!);
     expect(h.restarts).toEqual([{
       reason: 'antigravity startup auth transient network failure',
-      opts: { immediate: true, preservePending: true, skipRestartBudget: true },
+      opts: {
+        immediate: true,
+        preservePending: true,
+        preserveUnwrittenInputsOnFailure: true,
+        skipRestartBudget: true,
+      },
     }]);
   });
 
