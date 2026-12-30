@@ -7,7 +7,7 @@ import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
-import { resolveSessionGroupSettings } from './session-model.js';
+import { resolveSessionGroupSettings, resolveSessionLaunchModel } from './session-model.js';
 import { isLeadOnlySession } from './lead-only.js';
 import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymentContinuationClaimCurrent, setDeploymentContinuation } from '../services/deployment-continuation.js';
 import { canTalk } from '../im/lark/event-dispatcher.js';
@@ -7488,6 +7488,21 @@ export function resolveScheduledTaskExecutionPosition(
   return task.scope !== 'chat' && task.rootMessageId ? 'topic' : 'top-level';
 }
 
+/** Save-time scope for model/effort validation. A loud new-topic/task fire
+ * publishes an om_ seed and therefore launches a thread; their silent deferred
+ * sessions stay chat-scoped. Top-level chat-mode promotions are revalidated at
+ * fire time once the real anchor and regular-group mode are known. */
+export function resolveScheduledTaskModelValidationScope(
+  task: Pick<ScheduledTask,
+    'executionPosition' | 'scope' | 'rootMessageId' | 'deliver' | 'silent' | 'resultDelivery'>,
+): 'thread' | 'chat' {
+  if (isSchedulePrivateDelivery(task.resultDelivery)) return 'chat';
+  if (resolveScheduledTaskScope(task) === 'thread') return 'thread';
+  const position = resolveScheduledTaskExecutionPosition(task);
+  return task.silent !== true && (position === 'new-topic' || position === 'task')
+    ? 'thread' : 'chat';
+}
+
 async function buildScheduledTargetNotice(params: {
   kind: 'chat' | 'thread';
   taskName: string;
@@ -8250,12 +8265,6 @@ export async function executeScheduledTask(
   const firePrompt = silent
     ? `${buildSilentScheduleHint(task.name, localeForBot(larkAppId))}\n\n${effectivePrompt}`
     : effectivePrompt;
-  // Per-task model / effort, resolved against the bot that is about to run it.
-  // Stale intent is dropped with a warning rather than failing the run.
-  const modelOverride = resolveScheduleModelOverride(task, bot.config);
-  for (const warning of modelOverride.warnings) {
-    logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
-  }
 
   const key = sessionKey(anchor, larkAppId);
   const freezeScheduledReplyTarget = (selected: DaemonSession): void => {
@@ -8350,6 +8359,18 @@ export async function executeScheduledTask(
       const resumableOwner = isRelayableRealSession(existing)
         || !!existing.session.suspendedColdResume;
       if (isContinuation && resumableOwner) {
+        // This process is already running; resolve only for accurate logging,
+        // using the same immutable group snapshot that session actually owns.
+        const modelOverride = resolveScheduleModelOverride(task, bot.config, [{
+          chatId: existing.chatId,
+          scope: existing.scope ?? existing.session.scope ?? 'thread',
+          chatType: existing.chatType,
+          groupDefaultModelsSnapshot: existing.session.groupDefaultModels ?? null,
+          launchModel: resolveSessionLaunchModel(existing, bot.config),
+        }]);
+        for (const warning of modelOverride.warnings) {
+          logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
+        }
         // Model and effort are CLI process launch arguments, so a fire that
         // reuses this task's existing session runs on whatever that process
         // started with. Documented as fresh-spawn-only (ScheduledTask.model) and
@@ -8536,6 +8557,7 @@ export async function executeScheduledTask(
     const runtimeScope: 'thread' | 'chat' = privateDelivery ? 'chat' : deferredFreshTopic
       ? 'chat'
       : scope === 'chat' && anchor !== task.chatId ? 'thread' : scope;
+    const executionChatId = privateDelivery ? anchor : task.chatId;
     // 个人助理模式：定时会话归 chat 的主人（私聊 = 建任务的人），cwd 固定在主人的 work/；
     // 群未认领 → 本次失败（宁可漏一次，也不在共享目录里起会话）。
     const assistantSpawn = resolveAssistantSpawn(larkAppId, task.chatId, task.chatType === 'p2p' ? 'p2p' : 'group',
@@ -8543,7 +8565,6 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const executionChatId = privateDelivery ? anchor : task.chatId;
     const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
@@ -8577,10 +8598,6 @@ export async function executeScheduledTask(
       };
     }
     session.lastMessageAt = new Date(now).toISOString();
-    // Effort is persisted with the session (mirroring trigger-session): unlike
-    // the model it is not re-resolved from the bot on every spawn, so a later
-    // resume of this scheduled session must find it here.
-    if (modelOverride.reasoningEffort) session.reasoningEffort = modelOverride.reasoningEffort;
     sessionStore.updateSession(session);
     messageQueue.ensureQueue(anchor);
 
@@ -8601,10 +8618,6 @@ export async function executeScheduledTask(
       initialStartPending: true,
       pendingPrompt: firePrompt,
       pendingPromptEnqueuedAt: Date.now(),
-      // In-memory only, exactly like the trigger API's per-turn model: persisting
-      // it would let it outrank the bot's configured model for every later
-      // resume of this session (see resolveSessionLaunchModel).
-      ...(modelOverride.model ? { spawnModelOverride: modelOverride.model } : {}),
     };
     noteTurnStarted(ds, scheduledTurnId);
     freezeScheduledReplyTarget(ds);
@@ -8666,6 +8679,30 @@ export async function executeScheduledTask(
         await closeSession(session.sessionId);
         return 'deferred';
       }
+      // Settle model/effort after the last await, against the immutable group
+      // snapshot created above and the same live bot config used for this fork.
+      const liveBotCfg = getBot(larkAppId).config;
+      // Resolve the launch model on the real ds so launch-time routing (Codex
+      // defaultTasks backup route, pins, quota fallback) is included; the
+      // explicit task model path short-circuits inside the override resolver.
+      const launchModel = resolveSessionLaunchModel(ds, liveBotCfg);
+      const modelOverride = resolveScheduleModelOverride(task, liveBotCfg, [{
+        chatId: executionChatId,
+        scope: runtimeScope,
+        chatType: task.chatType === 'p2p' ? 'p2p' : 'group',
+        groupDefaultModelsSnapshot: session.groupDefaultModels ?? null,
+        launchModel,
+      }]);
+      for (const warning of modelOverride.warnings) {
+        logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
+      }
+      // Effort rides the durable session for later resumes; model stays a
+      // one-shot in-memory spawn override (mirroring trigger-session).
+      if (modelOverride.reasoningEffort) {
+        session.reasoningEffort = modelOverride.reasoningEffort;
+        sessionStore.updateSession(session);
+      }
+      if (modelOverride.model) ds.spawnModelOverride = modelOverride.model;
       if (openingRoute.fork(options => forkWorker(ds, prompt, scheduledTurnId, options))) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);

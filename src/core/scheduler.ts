@@ -4150,6 +4150,99 @@ export function toggleDelivery(id: string): {
   return { ok: true, deliver, executionPosition };
 }
 
+export interface ScheduleUpdateRoutingUpdates {
+  deliver?: 'origin' | 'new-topic';
+  resultDelivery?: ScheduleResultDelivery | null;
+  executionPosition?: ScheduleExecutionPosition;
+  chatId?: string;
+  chatIds?: readonly string[] | null;
+  rootMessageId?: string;
+}
+
+/** Settle the routing fields shared by the real update and Dashboard model
+ * validation. Keeping private-delivery redirection and root clearing here
+ * prevents the two paths from validating different sessions. */
+export function resolveScheduleUpdateRouting(
+  task: ScheduledTask,
+  updates: ScheduleUpdateRoutingUpdates,
+): { ok: false; error: string } | {
+  ok: true;
+  executionPosition?: ScheduleExecutionPosition;
+  finalExecutionPosition: ScheduleExecutionPosition;
+  finalResultDelivery?: ScheduleResultDelivery;
+  targets: scheduleStore.ScheduleChatTargets;
+  targetUpdate: boolean;
+  primaryChatChanged: boolean;
+  rootAfterPatch?: string;
+} {
+  const executionPosition = updates.executionPosition
+    ?? (updates.deliver === 'new-topic' ? 'new-topic' : undefined)
+    ?? updates.resultDelivery?.position;
+  let targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
+  let targets: scheduleStore.ScheduleChatTargets;
+  try {
+    targets = targetUpdate
+      ? scheduleStore.normalizeScheduleChatTargets({
+        chatId: updates.chatId ?? task.chatId,
+        chatIds: updates.chatIds !== undefined ? updates.chatIds : null,
+      })
+      : { chatId: task.chatId, chatIds: task.chatIds };
+    if (targetUpdate) {
+      assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId], task.chatIds ?? [task.chatId]);
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  const storedPosition: ScheduleExecutionPosition = task.executionPosition === 'task'
+    ? 'task' : resolveTaskExecutionPosition(task);
+  const finalExecutionPosition = executionPosition ?? updates.resultDelivery?.position ?? storedPosition;
+  const finalResultDelivery = updates.resultDelivery === null ? undefined
+    : updates.resultDelivery ?? task.resultDelivery;
+  const privateDelivery = isSchedulePrivateDelivery(finalResultDelivery);
+  if (privateDelivery) {
+    targets = { chatId: SCHEDULE_PRIVATE_CHAT_ID };
+    targetUpdate = true;
+    if (finalExecutionPosition === 'topic') return { ok: false, error: 'schedule_private_topic_unsupported' };
+  } else if (targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) {
+    if (!finalResultDelivery?.chats.length) return { ok: false, error: 'schedule_group_required' };
+    targets = { chatId: finalResultDelivery.chats[0]! };
+    targetUpdate = true;
+  }
+  const targetChatIds = targets.chatIds ?? [targets.chatId];
+  if (finalResultDelivery && targetChatIds.length > 1) return { ok: false, error: 'schedule_result_requires_single_execution_chat' };
+  if (finalResultDelivery && task.deliver === 'local') return { ok: false, error: 'schedule_result_local_conflict' };
+  if (finalExecutionPosition === 'topic' && targetChatIds.length > 1) {
+    return { ok: false, error: 'multiple_chats_topic_unsupported' };
+  }
+  if (finalExecutionPosition === 'task' && targetChatIds.length > 1) {
+    return { ok: false, error: 'multiple_chats_task_unsupported' };
+  }
+  const primaryChatChanged = targetUpdate && targets.chatId !== task.chatId;
+  const explicitRootMessageId = updates.rootMessageId?.trim();
+  const nextRootMessageId = primaryChatChanged
+    ? explicitRootMessageId : updates.rootMessageId ?? task.rootMessageId;
+  if (finalExecutionPosition === 'topic' && !nextRootMessageId) {
+    return { ok: false, error: 'topic_root_required' };
+  }
+  if (finalExecutionPosition === 'task' && explicitRootMessageId) {
+    return { ok: false, error: 'task_root_not_user_settable' };
+  }
+  const rootAfterPatch = finalExecutionPosition === 'task'
+    ? task.executionPosition === 'task' && !primaryChatChanged
+      ? task.rootMessageId?.trim() || undefined : undefined
+    : nextRootMessageId?.trim() || undefined;
+  return {
+    ok: true,
+    executionPosition,
+    finalExecutionPosition,
+    finalResultDelivery,
+    targets,
+    targetUpdate,
+    primaryChatChanged,
+    rootAfterPatch,
+  };
+}
+
 /**
  * Update editable fields of a scheduled task (name, prompt, schedule, silent,
  * execution targets, position and retained topic root).
@@ -4258,75 +4351,12 @@ export function updateTask(
     eventPatch.reasoningEffort = patch.reasoningEffort ?? null;
   }
 
-  const legacyPosition = updates.deliver === 'new-topic'
-    ? 'new-topic'
-    : undefined;
-  const executionPosition = updates.executionPosition ?? legacyPosition ?? updates.resultDelivery?.position;
-  let targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
-  let targets: scheduleStore.ScheduleChatTargets;
-  try {
-    targets = targetUpdate
-      ? scheduleStore.normalizeScheduleChatTargets({
-          chatId: updates.chatId ?? task.chatId,
-          chatIds: updates.chatIds !== undefined ? updates.chatIds : null,
-        })
-      : { chatId: task.chatId, chatIds: task.chatIds };
-    if (targetUpdate) {
-      assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId], task.chatIds ?? [task.chatId]);
-    }
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-  // A stored task-position row projects to 'topic' once its first-fire root
-  // exists (API projection), but edits must keep the dedicated-task semantics:
-  // no user-settable root and the chat-change rule belongs to task, not topic.
-  const storedPosition: ScheduleExecutionPosition = task.executionPosition === 'task'
-    ? 'task'
-    : resolveTaskExecutionPosition(task);
-  const finalExecutionPosition = executionPosition ?? updates.resultDelivery?.position ?? storedPosition;
-  const finalResultDelivery = updates.resultDelivery === null ? undefined
-    : updates.resultDelivery ?? task.resultDelivery;
-  const privateDelivery = isSchedulePrivateDelivery(finalResultDelivery);
-  if (privateDelivery) {
-    targets = { chatId: SCHEDULE_PRIVATE_CHAT_ID };
-    targetUpdate = true;
-    if (finalExecutionPosition === 'topic') return { ok: false, error: 'schedule_private_topic_unsupported' };
-  } else if (targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) {
-    if (!finalResultDelivery?.chats.length) return { ok: false, error: 'schedule_group_required' };
-    targets = { chatId: finalResultDelivery.chats[0]! };
-    targetUpdate = true;
-  }
-  const targetChatIds = targets.chatIds ?? [targets.chatId];
-  if (finalResultDelivery && targetChatIds.length > 1) return { ok: false, error: 'schedule_result_requires_single_execution_chat' };
-  if (finalResultDelivery && task.deliver === 'local') return { ok: false, error: 'schedule_result_local_conflict' };
-  if (finalExecutionPosition === 'topic' && targetChatIds.length > 1) {
-    return { ok: false, error: 'multiple_chats_topic_unsupported' };
-  }
-  if (finalExecutionPosition === 'task' && targetChatIds.length > 1) {
-    return { ok: false, error: 'multiple_chats_task_unsupported' };
-  }
-  const primaryChatChanged = targetUpdate && targets.chatId !== task.chatId;
-  const explicitRootMessageId = updates.rootMessageId?.trim();
-  const nextRootMessageId = primaryChatChanged
-    ? explicitRootMessageId
-    : updates.rootMessageId ?? task.rootMessageId;
-  if (finalExecutionPosition === 'topic' && !nextRootMessageId) {
-    return { ok: false, error: 'topic_root_required' };
-  }
-  // A task-position root is owned by the runtime (first fire / restart
-  // recovery writeback) — clients may never inject one.
-  if (finalExecutionPosition === 'task' && explicitRootMessageId) {
-    return { ok: false, error: 'task_root_not_user_settable' };
-  }
-  // Validate against the root that will actually remain after this patch, not
-  // the pre-edit root. Entering task position drops any foreign topic root;
-  // moving an already materialized task to another chat drops its old root;
-  // an in-place edit of the same task keeps the root it already owns.
-  const rootAfterPatch = finalExecutionPosition === 'task'
-    ? task.executionPosition === 'task' && !primaryChatChanged
-      ? task.rootMessageId?.trim() || undefined
-      : undefined
-    : nextRootMessageId?.trim() || undefined;
+  const routing = resolveScheduleUpdateRouting(task, updates);
+  if (!routing.ok) return { ok: false, error: routing.error };
+  const {
+    executionPosition, finalExecutionPosition, targets, targetUpdate,
+    primaryChatChanged, rootAfterPatch,
+  } = routing;
   const nextPosition = finalExecutionPosition;
   const nextFollowActive = updates.followActive ?? task.followActive;
   if (updates.followActive === true && nextPosition !== 'topic') {

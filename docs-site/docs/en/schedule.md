@@ -280,7 +280,7 @@ The Dashboard form has **Model** and **Reasoning effort** fields too; leave them
 | New topic each run | Every run starts a new session, so the model applies **every time** |
 | Dedicated task topic / specific topic / chat top level | Only the run that creates the session applies it; later runs keep the session's original model |
 
-Reasoning effort can be `low` / `medium` / `high` / `xhigh` / `max` / `ultra`; which levels work depends on the model. Per-task models are supported on Codex, Codex App, Claude Code, Grok, TRAE (TraeX), Kimi, ZCode and Remote Runner. If at run time the bot has switched to a CLI without support, or the model no longer supports the level, that setting is dropped with a warning and the task runs anyway; it is never skipped for this reason.
+Reasoning effort can be `low` / `medium` / `high` / `xhigh` / `max` / `ultra`; which levels work depends on the model. Per-task models are supported on Codex, Codex App, Claude Code, Grok, TRAE (TraeX), Kimi, ZCode, Antigravity and Remote Runner. If at run time the bot has switched to a CLI without support, or the model no longer supports the level, that setting is dropped with a warning and the task runs anyway; it is never skipped for this reason.
 
 ## Until done: stateful follow-up tasks
 
