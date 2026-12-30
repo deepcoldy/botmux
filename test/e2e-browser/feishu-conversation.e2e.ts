@@ -109,8 +109,8 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * (whose messages Feishu virtualizes away):
  *  1. collect visible topic composers (hidden stale composers ignored);
  *  2. pick the lowest composer as the active surface; an equal-bottom tie is
- *     resolved by the deepest title ancestor panel, while a panel containing
- *     multiple composers stays fail closed;
+ *     resolved only when the probe tag uniquely anchors a title panel, and a
+ *     panel containing multiple composers stays fail closed;
  *  3. only accept visible `/status` echoes inside that panel.
  * If the header/panel cannot be established (or no panel echo is mounted),
  * return '' and fail closed; there is deliberately no global echo fallback
@@ -202,17 +202,20 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     return panel;
   };
 
-  // The active surface is the composer with the largest bottom edge. A tie
-  // within 4px is the same-bottom layout (background + native side panel) and
-  // is resolved by the deepest title panel; a unique lowest composer wins even
-  // when an unrelated background wrapper nests its own title panel deeper.
-  const candidates = composers
-    .map((composerEl) => ({
-      composer: composerEl,
-      panel: resolvePanel(composerEl),
-      bottom: composerEl.getBoundingClientRect().bottom,
-    }))
-    .filter((candidate) => candidate.panel);
+  const depthOf = (el) => {
+    let depth = 0;
+    for (let node = el; node; node = node.parentElement) depth += 1;
+    return depth;
+  };
+
+  // Select the active composer from ALL visible composers before requiring a
+  // title panel: a lower composer without a 「话题」 ancestor must fail closed,
+  // never be dropped so a higher titled background becomes the fallback.
+  const candidates = composers.map((composerEl) => ({
+    composer: composerEl,
+    panel: resolvePanel(composerEl),
+    bottom: composerEl.getBoundingClientRect().bottom,
+  }));
   if (candidates.length === 0) return '';
 
   candidates.sort((a, b) => b.bottom - a.bottom);
@@ -221,23 +224,25 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
 
   let active = tied[0];
   if (tied.length > 1) {
-    let deepestDepth = -1;
-    let deepest = [];
-    for (const candidate of tied) {
-      let depth = 0;
-      for (let node = candidate.panel; node; node = node.parentElement) depth += 1;
-      if (depth > deepestDepth) {
-        deepestDepth = depth;
-        deepest = [candidate];
-      } else if (depth === deepestDepth) {
-        deepest.push(candidate);
-      }
+    // Same-bottom layout (background conversation + current topic side panel).
+    // Absolute DOM depth is not evidence of ownership: a meaningless wrapper
+    // can make a background panel deeper. The probe tag names this probe's own
+    // panel; only panels containing it are eligible, and the deepest eligible
+    // one (closest ancestor of the tag) wins. Without tag evidence or with a
+    // tie, fail closed rather than guess.
+    if (tied.some((candidate) => !candidate.panel)) return '';
+    if (!tagNode) return '';
+    const anchored = tied.filter((candidate) => candidate.panel.contains(tagNode));
+    if (anchored.length === 0) return '';
+    let deepest = anchored[0];
+    for (const candidate of anchored.slice(1)) {
+      if (depthOf(candidate.panel) > depthOf(deepest.panel)) deepest = candidate;
+      else if (depthOf(candidate.panel) === depthOf(deepest.panel)) return '';
     }
-    // Same-depth distinct panels, or multiple composers sharing one panel,
-    // remain ambiguous and fail closed.
-    if (deepest.length !== 1) return '';
-    active = deepest[0];
+    active = deepest;
   }
+
+  if (!active.panel) return '';
 
   // Ownership is ambiguous only when the chosen panel itself contains more
   // than one topic composer. Composers in a background panel must not veto the

@@ -468,25 +468,86 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
-    it('fails closed when two titled panels tie at the same bottom edge', async () => {
-      // The first panel holds the probe tag and a fresh echo, so without the
-      // equal-bottom guard stable DOM order would select it and accept; the
-      // tie must stay ambiguous even though one panel appears first.
-      await expectRejects(`
+    it('uses the probe tag to disambiguate same-bottom panels that both have titles', async () => {
+      await expectResolves(`
         <div id="main">
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
             <div class="panel-title" style="height:48px;"><span>话题</span></div>
             <div class="msg">${TAG} probe</div>
             <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
           </div>
+        </div>`);
+    }, 30_000);
+
+    it('does not let a deeper background wrapper win a same-bottom tie without a current echo', async () => {
+      // The tag anchors the current (titled) panel, but it has no /status echo
+      // yet. The background panel adds a meaningless wrapper that makes its
+      // absolute depth greater; it must not supply its historical UUID.
+      await expectRejects(`
+        <div id="main">
           <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
             <div class="panel-title" style="height:48px;"><span>话题</span></div>
-            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div class="msg">${TAG} probe</div>
+            <div id="late"></div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
           </div>
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div id="backgroundTopic">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('fails closed on a same-bottom tie when the probe tag is virtualized away', async () => {
+      // No tag text is mounted, so depth must not guess ownership: the deeper
+      // wrapped background panel holds a historical echo and must not be read.
+      await expectRejects(`
+        <div id="main">
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div id="backgroundTopic">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('fails closed when the lowest composer has no title panel instead of falling back to background', async () => {
+      // Body-level siblings (LCA is the excluded body): the lower current
+      // composer has no 话题 header, while the higher background panel does.
+      await expectRejects(`
+        <div id="untitledCurrent" style="position:absolute;left:1200px;top:0;width:700px;height:100%;background:#fff;">
+          <div class="msg">${TAG} probe</div>
+          <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+          <div contenteditable="true" data-placeholder="回复话题"
+            style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+        </div>
+        <div id="titledBackground" style="position:absolute;left:610px;top:0;width:700px;height:100%;">
+          <div class="panel-title" style="height:48px;"><span>话题</span></div>
+          <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+          <div contenteditable="true" data-placeholder="回复话题"
+            style="position:absolute;bottom:120px;left:0;width:100%;height:100px;"></div>
         </div>`);
     }, 30_000);
 
