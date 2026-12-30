@@ -129,12 +129,16 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (!el || !el.getBoundingClientRect) return false;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
-    // Must intersect the viewport: off-screen stale composers (e.g. cached
-    // editors translated above the panel) are not visible ambiguity.
-    if (rect.bottom <= 0 || rect.top >= height) return false;
     const style = getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
     return rect.left >= edge;
+  };
+
+  // Viewport intersection is only applied to composers: off-screen tag/echo
+  // nodes must still participate in the document-order lower bound.
+  const inViewport = (el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.bottom > 0 && rect.top < height;
   };
 
   const editors = Array.from(document.querySelectorAll('[contenteditable="true"], textarea'));
@@ -151,7 +155,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
         if (TOPIC_RE.test(node.innerText || '')) { isTopic = true; break; }
       }
     }
-    if (isTopic && visibleMain(ed)) composers.push(ed);
+    if (isTopic && visibleMain(ed) && inViewport(ed)) composers.push(ed);
   }
   if (composers.length === 0) return '';
 
@@ -227,10 +231,14 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   if (candidates.length === 0) return '';
 
   candidates.sort((a, b) => b.bottom - a.bottom);
-  const activeBottom = candidates[0].bottom;
-  // Strict 4px boundary: a gap of exactly 4px is a unique lower composer,
-  // matching the pre-existing same-bottom tie semantics.
-  const tied = candidates.filter((candidate) => Math.abs(candidate.bottom - activeBottom) < 4);
+  // Build the top cluster transitively: consecutive edges less than 4px apart
+  // belong to the same same-bottom group, so a 100/97/94 chain is not split by
+  // comparing every edge only to the maximum. The boundary is strict.
+  const tied = [candidates[0]];
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i - 1].bottom - candidates[i].bottom < 4) tied.push(candidates[i]);
+    else break;
+  }
 
   let active = tied[0];
   if (tied.length > 1) {

@@ -663,6 +663,52 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
+    it('includes a transitive near-neighbor in the tie and rejects a stale sibling panel', async () => {
+      // Bottom edges 100/97/94 form a 3px chain; the 94px current panel is 6px
+      // from the maximum and was dropped by max-based grouping, letting the
+      // nested stale panel at 97px supply its HIST UUID.
+      await expectRejects(`
+        <div id="main">
+          <div id="outerBg" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;top:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="stalePanel" style="position:absolute;left:0;top:0;width:700px;height:100%;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;top:-3px;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div id="late"></div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;top:-6px;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('keeps an off-viewport tag as the echo lower bound while filtering only composers', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg" style="position:absolute;top:-300px;left:0;">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
     it('ignores an off-viewport stale composer when counting composers in the selected panel', async () => {
       await expectResolves(`
         <div id="main">
