@@ -6649,6 +6649,8 @@ export async function recoverIngressGapOnce(input: {
   signal?: AbortSignal;
   /** 会话库里已知的私聊容器；读不到就抛错，私聊记为未覆盖。 */
   listKnownP2pChats?: () => string[];
+  /** Native personal-substitute containers are owned by their user-token pollers. */
+  excludedChatIds?: () => ReadonlySet<string>;
   /** 本次断线前几轮已经补完的会话容器，重试时跳过。 */
   doneChats?: Set<string>;
   pacer?: PrimaryRecoveryPacer;
@@ -6663,6 +6665,7 @@ export async function recoverIngressGapOnce(input: {
   const signal = input.signal ?? new AbortController().signal;
   const pacer = input.pacer ?? newPrimaryRecoveryPacer();
   const doneChats = input.doneChats ?? new Set<string>();
+  const excludedChatIds = input.excludedChatIds?.() ?? new Set<string>();
   const cliId = getBot(larkAppId).config.cliId;
   const passthrough = resolvePassthroughCommands(larkAppId, cliId, true);
   const coldStartPassthrough: ReadonlySet<string> = new Set();
@@ -6954,7 +6957,7 @@ export async function recoverIngressGapOnce(input: {
       ),
       ...p2pChatIds.map(chatId => ({ chatId, chatMode: 'p2p' })),
     ],
-    skipChat: chatId => doneChats.has(chatId),
+    skipChat: chatId => doneChats.has(chatId) || excludedChatIds.has(chatId),
     onScanLimit: chatId => { truncatedChats.push(chatId); },
     onChatFailed: (chatId, error) => { failedChats.push({ chatId, error }); },
     skipMessage: (message, chatId) => {
@@ -7151,6 +7154,7 @@ function startIngressGapTracker(input: {
   dispatch: (data: any) => void;
   sessionsReady: Promise<void>;
   listKnownP2pChats?: () => string[];
+  excludedChatIds?: () => ReadonlySet<string>;
   isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
   hasScheduleMessageTrigger?: EventHandlers['hasScheduleMessageTrigger'];
   resolveCrossChatFollowedThread?: EventHandlers['resolveCrossChatFollowedThread'];
@@ -7259,6 +7263,7 @@ function startIngressGapTracker(input: {
           dispatch: input.dispatch,
           signal: controller.signal,
           listKnownP2pChats: input.listKnownP2pChats,
+          excludedChatIds: input.excludedChatIds,
           doneChats,
           pacer,
           isSessionOwner: input.isSessionOwner,
@@ -8263,6 +8268,8 @@ export interface EventHandlers {
   captureHumanInput?: (data: any) => boolean;
   /** 会话库里本 bot 已知的私聊容器，单机断线补收用来覆盖私聊。 */
   listKnownP2pChats?: () => string[];
+  /** 由 native user-token poller 拥有的会话，禁止 Bot 身份补收。 */
+  excludedIngressGapChatIds?: () => ReadonlySet<string>;
   handleCardAction: (data: any, larkAppId: string) => Promise<any>;
   /** 飞书机器人自定义菜单点击（application.bot.menu_v6，仅单聊菜单可用）。 */
   handleBotMenu?: (event: BotMenuClickEvent, larkAppId: string) => Promise<void>;
@@ -14894,6 +14901,7 @@ export function createLarkEventDispatcherRuntime(
         },
         sessionsReady,
         listKnownP2pChats: handlers.listKnownP2pChats,
+        excludedChatIds: handlers.excludedIngressGapChatIds,
         isSessionOwner: (anchor, appId) => handlers.isSessionOwner?.(anchor, appId) ?? false,
         hasScheduleMessageTrigger: handlers.hasScheduleMessageTrigger,
         resolveCrossChatFollowedThread: handlers.resolveCrossChatFollowedThread,

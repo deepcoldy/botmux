@@ -764,7 +764,10 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const replyPlan = planPersonalReplyForAdmission(mode.personalSubstitute, {
       ...message, chatId: resolvedChatId, messageId: resolvedMessageId, ownerSelfChat: !!message.ownerSelfChat,
       rootMessageId: nonEmptyId(message.rootMessageId), parentMessageId: nonEmptyId(message.parentMessageId),
-    }, { ...(input.nativeP2p === true ? { nativeP2p: true as const } : {}) });
+    }, {
+      ...(input.nativeP2p === true ? { nativeP2p: true as const } : {}),
+      ...(input.nativeGroup === true ? { nativeGroup: true as const } : {}),
+    });
     if (!replyPlan) {
       logger.warn('[personal-substitute] unverified_thread: missing or conflicting root, delivery suppressed');
       return { ok: false, reason: 'unverified_thread' };

@@ -12,6 +12,7 @@ import {
 const STORE_SCHEMA_VERSION = 1;
 const MAX_OWNERS_PER_BOT = 16;
 const MAX_CHATS_PER_OWNER = 200;
+const MAX_THREADS_PER_CHAT = 16;
 
 type SettledMessage = { id: string; createdAtMs: number };
 type PageContinuation = { pageToken: string; startTimeSec: number };
@@ -22,6 +23,31 @@ export type NativeP2pChatMetadata = {
   /** Native group discovery preserves topic routing across restart/continuation. */
   chatMode?: 'group' | 'topic';
 };
+export type NativeP2pThreadMetadata = {
+  threadId: string;
+  rootMessageId?: string;
+};
+export type NativeP2pThreadDiscovery = NativeP2pThreadMetadata & {
+  /** First safe read position for a newly registered container. */
+  baselineAtMs: number;
+  /** Provider/session activity, not the observation time, drives TTL expiry. */
+  activeAtMs: number;
+};
+export type NativeP2pActiveThread = {
+  chat: NativeP2pChatMetadata;
+  thread: NativeP2pThreadMetadata;
+  lastActiveAtMs: number;
+  lastPolledAtMs?: number;
+  interrupted: boolean;
+};
+type ThreadCursor = NativeP2pThreadMetadata & {
+  watermarkMs: number;
+  lastActiveAtMs: number;
+  lastPolledAtMs?: number;
+  settled: SettledMessage[];
+  continuation?: PageContinuation;
+  pending: string[];
+};
 type ChatCursor = NativeP2pChatMetadata & {
   watermarkMs: number;
   /** Last appearance in the provider's active-first discovery window. */
@@ -31,6 +57,8 @@ type ChatCursor = NativeP2pChatMetadata & {
   continuation?: PageContinuation;
   /** Written before ingress; settled only after conclusive handling. */
   pending: string[];
+  /** Independent native-topic cursors; omitted by the P2P channel and legacy files. */
+  threads?: Record<string, ThreadCursor>;
 };
 type OwnerCursor = {
   epoch: number;
@@ -57,6 +85,48 @@ function validPageToken(value: unknown): value is string {
     && value.length <= 4_096 && !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
+function normalizeSettled(raw: unknown): SettledMessage[] {
+  if (!Array.isArray(raw)) throw new Error('invalid_native_p2p_store');
+  return raw.map(entry => {
+    const value = record(entry);
+    if (!value || !validId(value.id) || !validTimestamp(value.createdAtMs)) {
+      throw new Error('invalid_native_p2p_store');
+    }
+    return { id: value.id, createdAtMs: value.createdAtMs };
+  });
+}
+
+function normalizeContinuation(raw: unknown): PageContinuation | undefined {
+  if (raw === undefined) return undefined;
+  const value = record(raw);
+  if (!validPageToken(value?.pageToken) || !validTimestamp(value?.startTimeSec)) {
+    throw new Error('invalid_native_p2p_store');
+  }
+  return { pageToken: value.pageToken, startTimeSec: value.startTimeSec };
+}
+
+function normalizeThread(raw: unknown, threadId: string): ThreadCursor {
+  const thread = record(raw);
+  if (!validId(threadId) || !threadId.startsWith('omt_') || !thread
+      || !validTimestamp(thread.watermarkMs) || !validTimestamp(thread.lastActiveAtMs)
+      || (thread.lastPolledAtMs !== undefined && !validTimestamp(thread.lastPolledAtMs))
+      || (thread.rootMessageId !== undefined && (!validId(thread.rootMessageId) || !thread.rootMessageId.startsWith('om_')))
+      || !Array.isArray(thread.pending) || thread.pending.some(id => !validId(id))) {
+    throw new Error('invalid_native_p2p_store');
+  }
+  const continuation = normalizeContinuation(thread.continuation);
+  return {
+    threadId,
+    ...(typeof thread.rootMessageId === 'string' ? { rootMessageId: thread.rootMessageId } : {}),
+    watermarkMs: thread.watermarkMs,
+    lastActiveAtMs: thread.lastActiveAtMs,
+    ...(thread.lastPolledAtMs !== undefined ? { lastPolledAtMs: thread.lastPolledAtMs } : {}),
+    settled: normalizeSettled(thread.settled),
+    ...(continuation ? { continuation } : {}),
+    pending: [...new Set(thread.pending as string[])],
+  };
+}
+
 function normalizeChat(raw: unknown, chatId: string): ChatCursor {
   if (!validId(chatId) || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('invalid_native_p2p_store');
@@ -67,25 +137,22 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
       || typeof chat.isExternal !== 'boolean') {
     throw new Error('invalid_native_p2p_store');
   }
-  const settled = chat.settled.map(entry => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('invalid_native_p2p_store');
-    const value = entry as Record<string, unknown>;
-    if (!validId(value.id) || !validTimestamp(value.createdAtMs)) throw new Error('invalid_native_p2p_store');
-    return { id: value.id, createdAtMs: value.createdAtMs };
-  });
-  let continuation: PageContinuation | undefined;
-  if (chat.continuation !== undefined) {
-    const value = record(chat.continuation);
-    if (!validPageToken(value?.pageToken) || !validTimestamp(value?.startTimeSec)) {
-      throw new Error('invalid_native_p2p_store');
-    }
-    continuation = { pageToken: value.pageToken, startTimeSec: value.startTimeSec };
-  }
+  const settled = normalizeSettled(chat.settled);
+  const continuation = normalizeContinuation(chat.continuation);
   if (chat.lastDiscoveredAtMs !== undefined && !validTimestamp(chat.lastDiscoveredAtMs)) {
     throw new Error('invalid_native_p2p_store');
   }
   if (chat.chatMode !== undefined && chat.chatMode !== 'group' && chat.chatMode !== 'topic') {
     throw new Error('invalid_native_p2p_store');
+  }
+  let threads: Record<string, ThreadCursor> | undefined;
+  if (chat.threads !== undefined) {
+    const rawThreads = record(chat.threads);
+    if (!rawThreads) throw new Error('invalid_native_p2p_store');
+    threads = {};
+    for (const [threadId, rawThread] of Object.entries(rawThreads)) {
+      threads[threadId] = normalizeThread(rawThread, threadId);
+    }
   }
   return {
     chatId,
@@ -97,6 +164,7 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
     settled,
     ...(continuation ? { continuation } : {}),
     pending: [...new Set(chat.pending as string[])],
+    ...(threads && Object.keys(threads).length > 0 ? { threads } : {}),
   };
 }
 
@@ -106,8 +174,30 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function interruptedThread(thread: ThreadCursor): boolean {
+  return thread.pending.length > 0 || thread.continuation !== undefined;
+}
+
 function interrupted(chat: ChatCursor): boolean {
-  return chat.pending.length > 0 || chat.continuation !== undefined;
+  return chat.pending.length > 0 || chat.continuation !== undefined
+    || Object.values(chat.threads ?? {}).some(interruptedThread);
+}
+
+function pruneThreads(chat: ChatCursor, pinnedThreadIds: ReadonlySet<string>, maxThreads: number): void {
+  const threads = chat.threads;
+  if (!threads) return;
+  const entries = Object.entries(threads);
+  if (entries.length <= maxThreads) return;
+  const pinned = entries.filter(([threadId, thread]) => interruptedThread(thread) || pinnedThreadIds.has(threadId));
+  const dormant = entries.filter(([threadId, thread]) => !interruptedThread(thread) && !pinnedThreadIds.has(threadId))
+    .sort(([, left], [, right]) => right.lastActiveAtMs - left.lastActiveAtMs);
+  const retained = new Set([
+    ...pinned.map(([threadId]) => threadId),
+    ...dormant.slice(0, Math.max(0, maxThreads - pinned.length)).map(([threadId]) => threadId),
+  ]);
+  for (const [threadId] of entries) {
+    if (!retained.has(threadId)) delete threads[threadId];
+  }
 }
 
 function pruneChats(
@@ -242,6 +332,18 @@ export class PersonalSubstituteNativeP2pStore {
     return chat;
   }
 
+  private thread(
+    store: NativeP2pStoreDocument,
+    appId: string,
+    ownerOpenId: string,
+    chatId: string,
+    threadId: string,
+  ): ThreadCursor {
+    const thread = this.chat(store, appId, ownerOpenId, chatId).threads?.[threadId];
+    if (!thread) throw new Error('native_group_thread_not_initialized');
+    return thread;
+  }
+
   /** Register only this round's active-first discovery snapshot. New chats use
    * the owner's original baseline, never the current round: a contact first seen
    * after baseline may already have a new message waiting in that gap. Every
@@ -303,6 +405,16 @@ export class PersonalSubstituteNativeP2pStore {
     return chats ? Object.values(chats).filter(interrupted).map(chat => this.metadata(chat)) : [];
   }
 
+  chatMetadata(larkAppId: string, ownerOpenId: string, chatId: string): NativeP2pChatMetadata | undefined {
+    const chat = this.read().bots[larkAppId]?.[ownerOpenId]?.chats[chatId];
+    return chat ? this.metadata(chat) : undefined;
+  }
+
+  hasThreadRoot(larkAppId: string, ownerOpenId: string, chatId: string, rootMessageId: string): boolean {
+    const threads = this.read().bots[larkAppId]?.[ownerOpenId]?.chats[chatId]?.threads;
+    return !!threads && Object.values(threads).some(thread => thread.rootMessageId === rootMessageId);
+  }
+
   cursor(larkAppId: string, ownerOpenId: string, chatId: string): {
     watermarkMs: number;
     settledMessageIds: ReadonlySet<string>;
@@ -316,6 +428,175 @@ export class PersonalSubstituteNativeP2pStore {
       pendingMessageIds: new Set(chat.pending),
       ...(chat.continuation ? { continuation: { ...chat.continuation } } : {}),
     } : undefined;
+  }
+
+  /** Register bounded native-topic containers under an already discovered chat.
+   * New cursors never move backwards when a later observation supplies an older
+   * baseline. Interrupted containers are pinned; dormant LRU eviction is safe
+   * because exact Session/SQLite outcome proof remains authoritative. */
+  registerDiscoveredThreads(input: {
+    larkAppId: string;
+    ownerOpenId: string;
+    chatId: string;
+    threads: readonly NativeP2pThreadDiscovery[];
+    maxThreadsPerChat?: number;
+  }): void {
+    if (input.threads.some(thread => !validId(thread.threadId) || !thread.threadId.startsWith('omt_')
+        || (thread.rootMessageId !== undefined && (!validId(thread.rootMessageId) || !thread.rootMessageId.startsWith('om_')))
+        || !validTimestamp(thread.baselineAtMs) || !validTimestamp(thread.activeAtMs))) {
+      throw new Error('invalid_native_group_thread_discovery');
+    }
+    const maxThreads = Math.max(1, Math.min(MAX_THREADS_PER_CHAT,
+      Math.floor(input.maxThreadsPerChat ?? MAX_THREADS_PER_CHAT)));
+    this.mutate(store => {
+      const owner = this.owner(store, input.larkAppId, input.ownerOpenId);
+      const chat = this.chat(store, input.larkAppId, input.ownerOpenId, input.chatId);
+      const threads = (chat.threads ??= {});
+      for (const candidate of input.threads) {
+        const existing = threads[candidate.threadId];
+        if (existing) {
+          if (!existing.rootMessageId && candidate.rootMessageId) existing.rootMessageId = candidate.rootMessageId;
+          existing.lastActiveAtMs = Math.max(existing.lastActiveAtMs, candidate.activeAtMs);
+          continue;
+        }
+        threads[candidate.threadId] = {
+          threadId: candidate.threadId,
+          ...(candidate.rootMessageId ? { rootMessageId: candidate.rootMessageId } : {}),
+          watermarkMs: Math.max(owner.baselineAtMs, candidate.baselineAtMs),
+          lastActiveAtMs: candidate.activeAtMs,
+          settled: [],
+          pending: [],
+        };
+      }
+      // All candidates are already inside this locked mutation; unlike separate
+      // discovery pages, the batch itself needs no pin. Only real interrupted
+      // work is exempt, while every dormant row competes by activity for capacity.
+      pruneThreads(chat, new Set(), maxThreads);
+    });
+  }
+
+  /** TTL applies only to dormant containers. A durable pending admission or a
+   * frozen continuation must survive arbitrarily long provider/backoff gaps. */
+  listActiveThreads(
+    larkAppId: string,
+    ownerOpenId: string,
+    now: number,
+    maxAgeMs: number,
+    maxThreadsPerChat = MAX_THREADS_PER_CHAT,
+  ): NativeP2pActiveThread[] {
+    const chats = this.read().bots[larkAppId]?.[ownerOpenId]?.chats;
+    if (!chats) return [];
+    const maxThreads = Math.max(1, Math.min(MAX_THREADS_PER_CHAT, Math.floor(maxThreadsPerChat)));
+    const result: NativeP2pActiveThread[] = [];
+    for (const chat of Object.values(chats)) {
+      const eligible = Object.values(chat.threads ?? {}).filter(thread =>
+        interruptedThread(thread) || now <= thread.lastActiveAtMs + maxAgeMs);
+      const pinned = eligible.filter(interruptedThread);
+      const dormant = eligible.filter(thread => !interruptedThread(thread))
+        .sort((left, right) => right.lastActiveAtMs - left.lastActiveAtMs);
+      const selected = [...pinned, ...dormant.slice(0, Math.max(0, maxThreads - pinned.length))];
+      for (const thread of selected) {
+        result.push({
+          chat: this.metadata(chat),
+          thread: {
+            threadId: thread.threadId,
+            ...(thread.rootMessageId ? { rootMessageId: thread.rootMessageId } : {}),
+          },
+          lastActiveAtMs: thread.lastActiveAtMs,
+          ...(thread.lastPolledAtMs !== undefined ? { lastPolledAtMs: thread.lastPolledAtMs } : {}),
+          interrupted: interruptedThread(thread),
+        });
+      }
+    }
+    return result;
+  }
+
+  threadCursor(larkAppId: string, ownerOpenId: string, chatId: string, threadId: string): {
+    watermarkMs: number;
+    settledMessageIds: ReadonlySet<string>;
+    pendingMessageIds: ReadonlySet<string>;
+    continuation?: PageContinuation;
+  } | undefined {
+    const thread = this.read().bots[larkAppId]?.[ownerOpenId]?.chats[chatId]?.threads?.[threadId];
+    return thread ? {
+      watermarkMs: thread.watermarkMs,
+      settledMessageIds: new Set(thread.settled.map(entry => entry.id)),
+      pendingMessageIds: new Set(thread.pending),
+      ...(thread.continuation ? { continuation: { ...thread.continuation } } : {}),
+    } : undefined;
+  }
+
+  claimThreadMessage(
+    larkAppId: string, ownerOpenId: string, chatId: string, threadId: string, messageId: string,
+  ): boolean {
+    if (!validId(messageId)) throw new Error('invalid_native_p2p_message');
+    return this.mutate(store => {
+      const thread = this.thread(store, larkAppId, ownerOpenId, chatId, threadId);
+      const alreadyPending = thread.pending.includes(messageId);
+      if (!alreadyPending) thread.pending.push(messageId);
+      return alreadyPending;
+    });
+  }
+
+  settleThreadMessage(
+    larkAppId: string,
+    ownerOpenId: string,
+    chatId: string,
+    threadId: string,
+    messageId: string,
+    createdAtMs: number,
+  ): void {
+    if (!validId(messageId) || !validTimestamp(createdAtMs)) throw new Error('invalid_native_p2p_message');
+    this.mutate(store => {
+      const thread = this.thread(store, larkAppId, ownerOpenId, chatId, threadId);
+      thread.watermarkMs = Math.max(thread.watermarkMs, createdAtMs);
+      thread.lastActiveAtMs = Math.max(thread.lastActiveAtMs, createdAtMs);
+      thread.settled = [...thread.settled.filter(entry => entry.id !== messageId), { id: messageId, createdAtMs }];
+      thread.pending = thread.pending.filter(id => id !== messageId);
+    });
+  }
+
+  commitThreadPage(input: {
+    larkAppId: string;
+    ownerOpenId: string;
+    chatId: string;
+    threadId: string;
+    requestPageToken?: string;
+    nextPageToken?: string;
+    startTimeSec: number;
+    polledAtMs: number;
+  }): void {
+    if (!validTimestamp(input.startTimeSec) || !validTimestamp(input.polledAtMs)
+        || (input.requestPageToken !== undefined && !validPageToken(input.requestPageToken))
+        || (input.nextPageToken !== undefined && !validPageToken(input.nextPageToken))) {
+      throw new Error('invalid_native_p2p_page');
+    }
+    this.mutate(store => {
+      const thread = this.thread(store, input.larkAppId, input.ownerOpenId, input.chatId, input.threadId);
+      if ((thread.continuation?.pageToken ?? undefined) !== input.requestPageToken) {
+        throw new Error('native_p2p_stale_message_page');
+      }
+      thread.lastPolledAtMs = input.polledAtMs;
+      if (input.nextPageToken) {
+        thread.continuation = { pageToken: input.nextPageToken, startTimeSec: input.startTimeSec };
+        return;
+      }
+      delete thread.continuation;
+      const overlapStartMs = Math.floor(thread.watermarkMs / 1_000) * 1_000;
+      thread.settled = thread.settled.filter(entry => entry.createdAtMs >= overlapStartMs);
+    });
+  }
+
+  clearThreadContinuation(
+    larkAppId: string, ownerOpenId: string, chatId: string, threadId: string, pageToken: string,
+  ): boolean {
+    if (!validPageToken(pageToken)) throw new Error('invalid_native_p2p_page');
+    return this.mutate(store => {
+      const thread = this.thread(store, larkAppId, ownerOpenId, chatId, threadId);
+      if (thread.continuation?.pageToken !== pageToken) return false;
+      delete thread.continuation;
+      return true;
+    });
   }
 
   /** Persist the pre-ingress marker before any daemon handler can run. */
