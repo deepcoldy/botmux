@@ -496,6 +496,7 @@ import {
   advanceTopicContextHintPendingTurn,
   buildInboundTopicContext,
   isBareSelfMention,
+  isExistingTopicReply,
   isMessageMentioningSelf,
   isTopicContextHintStillPending,
   recordTopicContextHintPending,
@@ -1146,7 +1147,8 @@ import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnc
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
 import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon, resolveMentionlessAnswerWithTopicLease } from './services/topic-lease-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
-import { cloneSanitizedAttachmentRefusals } from './im/lark/lark-errors.js';
+import { cloneSanitizedAttachmentRefusals, LARK_CODE_MESSAGE_INTERNAL_ERROR } from './im/lark/lark-errors.js';
+import { isRetryableLarkError } from './im/lark/api-gate.js';
 import {
   recoverCodexAppBtwQuotaReservations,
   reserveCodexAppBtwQuota,
@@ -15546,6 +15548,13 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   };
   const managedExplicit = askInput.originKind === 'explicit' && !!askInput.requestId && !!askSession;
   const explicitInput = { ...askInput, originKind: 'host_explicit', requestId: askInput.requestId! };
+  if (managedExplicit && explicitAskContinuation.hasIdentityConflict?.(explicitInput)) {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'identity_conflict',
+      detail: 'explicit ask invocation identity conflict',
+    });
+  }
   // 显式 `--into` 同群与话题根校验：首次登记或变更参数时必须查飞书确认目标属于本群且为话题根；
   // 已通过校验并落盘的同身份重连（含已结算结果取回与 acknowledge）直接复用本地回执，避免原消息
   // 撤回或瞬时网络抖动阻断结果取回。
@@ -15558,8 +15567,12 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       const apiCode = (error as { code?: unknown } | null)?.code;
       const httpStatus = (error as { status?: unknown; response?: { status?: unknown } } | null)?.status
         ?? (error as { response?: { status?: unknown } } | null)?.response?.status;
-      const deterministicClientErr = (typeof apiCode === 'number' && apiCode > 0)
-        || (typeof httpStatus === 'number' && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429);
+      const retryableLookup = isRetryableLarkError(error)
+        || (typeof apiCode === 'number' && apiCode === LARK_CODE_MESSAGE_INTERNAL_ERROR)
+        || (typeof httpStatus === 'number' && (httpStatus === 429 || httpStatus >= 500));
+      const deterministicClientErr = !retryableLookup
+        && ((typeof apiCode === 'number' && apiCode > 0)
+          || (typeof httpStatus === 'number' && httpStatus >= 400 && httpStatus < 500));
       return jsonRes(res, deterministicClientErr ? 403 : 503, {
         ok: false,
         error: deterministicClientErr ? 'into_lookup_failed' : 'into_lookup_unavailable',
@@ -15576,6 +15589,8 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     }
     const itemRootId = typeof item?.root_id === 'string' ? item.root_id.trim() : '';
+    const itemParentId = typeof item?.parent_id === 'string' ? item.parent_id.trim() : '';
+    const itemThreadId = typeof item?.thread_id === 'string' ? item.thread_id.trim() : '';
     if (itemRootId && itemRootId !== boundAsk.intoRootMessageId) {
       return jsonRes(res, 400, {
         ok: false,
@@ -15583,11 +15598,16 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         detail: `--into 需要传入话题根消息 ID，而不是话题内子回复（该话题根消息为 ${itemRootId}）`,
       });
     }
-    if (findActiveBySessionId(boundAsk.sessionId) !== askSession || askSession!.chatId !== boundAsk.chatId) {
-      return jsonRes(res, 409, {
+    if (isExistingTopicReply({
+      messageId: boundAsk.intoRootMessageId,
+      rootId: itemRootId || undefined,
+      parentId: itemParentId || undefined,
+      threadId: itemThreadId || undefined,
+    })) {
+      return jsonRes(res, 400, {
         ok: false,
-        error: 'session_changed',
-        detail: '校验 --into 话题期间会话状态发生变化，请重试',
+        error: 'into_not_topic_root',
+        detail: '--into 需要传入话题根消息 ID，而不是话题内子回复；请使用该话题的根消息 ID',
       });
     }
   }
@@ -15605,6 +15625,14 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     isPeerBot: openId => isKnownPeerBot(config.session.dataDir, boundAsk.larkAppId, openId),
     isHuman: openId => isHumanOpenId(boundAsk.larkAppId, openId),
   });
+  if (boundAsk.intoRootMessageId
+      && (findActiveBySessionId(boundAsk.sessionId) !== askSession || askSession?.chatId !== boundAsk.chatId)) {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'session_changed',
+      detail: '校验 --into 话题期间会话状态发生变化，请重试',
+    });
+  }
   if (asyncInput && !isAsyncAskCurrent()) {
     return jsonRes(res, 409, { ok: false, error: 'async_question_origin_unavailable' });
   }

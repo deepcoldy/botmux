@@ -42,6 +42,8 @@ import { askResponseBody, noWaitUnsupportedReason, parseAskBody, registerAskForR
 import { authorizeSessionScopedIpc, bindSessionScopedIpcIdentity } from '../src/core/daemon-ipc-session-auth.js';
 import { createExplicitAskContinuation, explicitAskOriginIsLive, explicitAskSessionBound } from '../src/core/explicit-ask-continuation.js';
 import { frozenReplyContextForTurn } from '../src/core/reply-target.js';
+import { isExistingTopicReply } from '../src/im/lark/topic-root-context.js';
+import { isRetryableLarkError } from '../src/im/lark/api-gate.js';
 import { createLarkAskCardDispatcher } from '../src/im/lark/ask-card.js';
 import { isSilentMessageListenerSession } from '../src/core/message-listener-silence.js';
 import { resolveAskDeliveryRoute } from '../src/core/native-gateway-ask-dispatch.js';
@@ -149,6 +151,8 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       localeForBot: () => 'zh',
       verifiedAskMention,
       getMessageDetail: async (_appId: string, messageId: string) => ({ items: [{ message_id: messageId, chat_id: CHAT }] }),
+      isExistingTopicReply,
+      isRetryableLarkError,
       noWaitUnsupportedReason,
       isKnownPeerBot: () => false,
       isHumanOpenId: async () => true,
@@ -610,6 +614,18 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       ]);
       expect(sent).toEqual([]);
 
+      // 根消息撤回后，子回复可能只带 thread_id/parent_id 而无 root_id；同样不能当作话题根。
+      const rootlessChildReply = post(ds, askBody(TURN, { requestId: 'req-rootless-child', intoRootMessageId: TARGET_TOPIC }), {
+        getMessageDetail: async () => ({
+          items: [{ message_id: TARGET_TOPIC, chat_id: CHAT, thread_id: 'omt_topic', parent_id: 'om_parent_reply' }],
+        }),
+      });
+      await rootlessChildReply.done;
+      expect(rootlessChildReply.responses).toEqual([
+        { status: 400, payload: expect.objectContaining({ ok: false, error: 'into_not_topic_root' }) },
+      ]);
+      expect(sent).toEqual([]);
+
       // 飞书业务权限错 → 确定性 403 into_lookup_failed
       const lookupDenied = post(ds, askBody(TURN, { requestId: 'req-err-403', intoRootMessageId: TARGET_TOPIC }), {
         getMessageDetail: async () => { throw Object.assign(new Error('feishu 230002 no permission'), { code: 230002 }); },
@@ -617,6 +633,16 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       await lookupDenied.done;
       expect(lookupDenied.responses).toEqual([
         { status: 403, payload: expect.objectContaining({ ok: false, error: 'into_lookup_failed' }) },
+      ]);
+      expect(sent).toEqual([]);
+
+      // 飞书限频业务码是可重试的瞬时错误，不能当成确定性权限失败。
+      const lookupRateLimited = post(ds, askBody(TURN, { requestId: 'req-err-ratelimit', intoRootMessageId: TARGET_TOPIC }), {
+        getMessageDetail: async () => { throw Object.assign(new Error('feishu rate limited'), { code: 99991400 }); },
+      });
+      await lookupRateLimited.done;
+      expect(lookupRateLimited.responses).toEqual([
+        { status: 503, payload: expect.objectContaining({ ok: false, error: 'into_lookup_unavailable' }) },
       ]);
       expect(sent).toEqual([]);
 
@@ -661,6 +687,23 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
         getMessageDetail: async () => {
           active = undefined;
           return { items: [{ message_id: TARGET_TOPIC, chat_id: CHAT }] };
+        },
+      });
+      await done;
+      expect(responses).toEqual([
+        { status: 409, payload: expect.objectContaining({ ok: false, error: 'session_changed' }) },
+      ]);
+      expect(sent).toEqual([]);
+    });
+
+    it('TOCTOU 防护：点名核验等后续异步期间会话消失时仍拒绝发卡', async () => {
+      const ds = chatScopeSession({});
+      let active: Ds | undefined = ds;
+      const { done, responses } = post(ds, askBody(TURN, { requestId: 'req-toctou-mention', intoRootMessageId: TARGET_TOPIC }), {
+        findActiveBySessionId: (id: string) => id === ds.session.sessionId ? active : undefined,
+        verifiedAskMention: async () => {
+          active = undefined;
+          return undefined;
         },
       });
       await done;
@@ -724,12 +767,25 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       expect(reconnectLookup).not.toHaveBeenCalled();
       expect(sent).toHaveLength(1);
 
-      // 改 --into 话题：返回确定性 409 identity_conflict
-      const diffTopic = post(ds, askBody(TURN, { requestId: 'req-into-id', intoRootMessageId: OTHER_TOPIC }));
+      // 改 --into 话题：返回确定性 409 identity_conflict，且不再查询飞书元数据。
+      const conflictLookup = vi.fn(async () => ({ items: [{ message_id: OTHER_TOPIC, chat_id: CHAT }] }));
+      const diffTopic = post(ds, askBody(TURN, { requestId: 'req-into-id', intoRootMessageId: OTHER_TOPIC }), {
+        getMessageDetail: conflictLookup,
+      });
       await diffTopic.done;
       expect(diffTopic.responses).toEqual([
         { status: 409, payload: expect.objectContaining({ ok: false, error: 'identity_conflict' }) },
       ]);
+      expect(conflictLookup).not.toHaveBeenCalled();
+
+      // acknowledge 重连携带不同 --into 同样在发卡前返回 identity_conflict。
+      const ackConflictLookup = vi.fn(async () => ({ items: [{ message_id: OTHER_TOPIC, chat_id: CHAT }] }));
+      const ackConflict = post(ds, { ...base, acknowledge: true, intoRootMessageId: OTHER_TOPIC }, { getMessageDetail: ackConflictLookup });
+      await ackConflict.done;
+      expect(ackConflict.responses).toEqual([
+        { status: 409, payload: expect.objectContaining({ ok: false, error: 'identity_conflict' }) },
+      ]);
+      expect(ackConflictLookup).not.toHaveBeenCalled();
 
       // 删去 --into：返回确定性 409 identity_conflict
       const dropInto = post(ds, askBody(TURN, { requestId: 'req-into-id' }));

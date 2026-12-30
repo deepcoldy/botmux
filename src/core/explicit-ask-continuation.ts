@@ -589,7 +589,12 @@ export function createExplicitAskContinuation(deps: {
     if (!receipt) return false;
     return sameExplicitInvocation(receipt.input, input);
   }
-  return { wait, registerPending, acknowledge, sweep, describe, inspect, retire, recordedResult, hasMatchingReceipt };
+  /** Whether an existing receipt for this requestId belongs to another invocation. */
+  function hasIdentityConflict(input: CreateAskInput & { requestId: string }): boolean {
+    const receipt = read(keyFor(input));
+    return !!receipt && !sameExplicitInvocation(receipt.input, input);
+  }
+  return { wait, registerPending, acknowledge, sweep, describe, inspect, retire, recordedResult, hasMatchingReceipt, hasIdentityConflict };
 }
 
 /** Whether the live session still owns an explicit Ask's routing binding. The
