@@ -371,6 +371,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
 
   const tokenToApp = new Map<string, string>();
   const chatModes = new Map<string, 'p2p' | 'group' | 'topic'>();
+  const chatModeErrors = new Set<string>();
   const chatHistoryRows = new Map<string, Record<string, unknown>[]>();
   const listedChats = new Map<string, Array<{ chat_id: string; name: string; chat_status?: string; chat_mode?: string }>>();
   const messageBehaviors = new Map<string, FakeMessageBehavior>();
@@ -416,6 +417,11 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
         const chatMatch = /^\/open-apis\/im\/v1\/chats\/([^/]+)$/.exec(url.pathname);
         if (req.method === 'GET' && chatMatch) {
           const chatId = decodeURIComponent(chatMatch[1]!);
+          if (chatModeErrors.has(chatId)) {
+            res.writeHead(500, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 99991500, msg: 'internal' }));
+            return;
+          }
           const mode = chatModes.get(chatId) ?? 'group';
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({
@@ -516,6 +522,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
   beforeEach(() => {
     tokenToApp.clear();
     chatModes.clear();
+    chatModeErrors.clear();
     chatHistoryRows.clear();
     listedChats.clear();
     messageBehaviors.clear();
@@ -1745,5 +1752,112 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     const rows = listGroupContextMessages(bot.appId, grpChat).messages;
     expect(rows.filter(row => row.isLatest)).toHaveLength(1);
     expect(rows.filter(row => row.isLatest).every(row => row.deleted)).toBe(true);
+
+    // The authoritative history row also claims the message for later realtime
+    // redelivery; a transient readback 500 must not reopen it.
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError',
+      status: 500,
+      code: 99991500,
+      msg: 'internal',
+    });
+    // Simulate restart: only the persisted seen-message claim can block the
+    // redelivery, since the in-process recall cache was cleared.
+    __resetEventClaimsForTest();
+    bot.receive(groupEvent(messageId, grpChat, 'realtime after history recall', sentAgo(30_000), {
+      mentionBotOpenId: bot.botOpenId,
+    }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(bot.woke).toEqual([]);
+    expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(0);
+  });
+
+  it('writes updated-event recall tombstone even when chat-mode refresh fails', async () => {
+    const bot = createBot();
+    const grpChat = 'oc_updated_mode_error';
+    const messageId = 'om_updated_mode_error';
+    chatModes.set(grpChat, 'group');
+    chatModeErrors.add(grpChat);
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    upsertGroupContextMessage(bot.appId, {
+      messageId,
+      chatId: grpChat,
+      rootId: '',
+      threadId: '',
+      parentId: '',
+      senderId: USER_OPEN_ID,
+      senderName: 'User',
+      msgType: 'text',
+      sourceAppId: bot.appId,
+      text: 'cached before deleted edit',
+      rawText: 'cached before deleted edit',
+      createTime: Date.now() - 30_000,
+      updateTime: Date.now() - 30_000,
+    });
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'item',
+      item: { message_id: messageId, chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+
+    await bot.update({ header: { event_id: 'evt_updated_mode_error' }, message: { message_id: messageId, chat_id: grpChat } });
+
+    await vi.waitFor(() => {
+      expect(lookupLog.some(l => l.messageId === messageId)).toBe(true);
+      expect(getGroupContextMessage(bot.appId, grpChat, messageId)).toMatchObject({ deleted: true });
+    });
+  });
+
+  it('writes mention-reverify deleted-row cleanup instead of only stopping retries', async () => {
+    const bot = createBot();
+    const grpChat = 'oc_reverify_deleted';
+    const messageId = 'om_reverify_deleted';
+    chatModes.set(grpChat, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    upsertGroupContextMessage(bot.appId, {
+      messageId,
+      chatId: grpChat,
+      rootId: '',
+      threadId: '',
+      parentId: '',
+      senderId: USER_OPEN_ID,
+      senderName: 'User',
+      msgType: 'text',
+      sourceAppId: bot.appId,
+      text: 'unresolved mention',
+      rawText: 'unresolved mention',
+      createTime: Date.now() - 30_000,
+      updateTime: Date.now() - 30_000,
+    });
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'sequence',
+      items: [
+        {
+          message_id: messageId,
+          chat_id: grpChat,
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '@_user_1 unresolved mention' }) },
+          mentions: [],
+        },
+        {
+          message_id: messageId,
+          chat_id: grpChat,
+          msg_type: 'text',
+          deleted: true,
+          body: { content: JSON.stringify({ text: '@_user_1 unresolved mention' }) },
+        },
+      ],
+    });
+    const previousDelays = process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+    process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = '10,20,40';
+    try {
+      await bot.update({ header: { event_id: 'evt_reverify_deleted' }, message: { message_id: messageId, chat_id: grpChat } });
+      await vi.waitFor(() => {
+        expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(2);
+        expect(getGroupContextMessage(bot.appId, grpChat, messageId)).toMatchObject({ deleted: true });
+      }, 5000);
+    } finally {
+      if (previousDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+      else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = previousDelays;
+    }
   });
 });

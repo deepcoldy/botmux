@@ -6572,6 +6572,11 @@ async function recoverDurablePrimaryIngressOnce(input: {
           ? rawMessage.chat_id
           : chat.chatId;
         if (messageId) {
+          // A history row is authoritative recall evidence. Keep both the
+          // process-local race cache and the persistent dedupe claim so a later
+          // realtime redelivery cannot fail open after a transient readback error.
+          rememberLocallyRecalledMessage(input.larkAppId, messageId);
+          claimMessageOnce(input.larkAppId, messageId);
           threadPositionCache.markMessageRecalled(input.larkAppId, messageId);
           observeSessionHistoryLive({
             kind: 'recall',
@@ -14040,6 +14045,7 @@ export function createLarkEventDispatcherRuntime(
           ? String(current.chat_id ?? eventMessage?.chat_id)
           : '';
         logger.info(`[message-updated:${larkAppId}] 回读确认消息已撤回/删除，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
+        rememberLocallyRecalledMessage(larkAppId, messageId);
         threadPositionCache.markMessageRecalled(larkAppId, messageId);
         observeSessionHistoryLive({
           kind: 'recall',
@@ -14049,8 +14055,15 @@ export function createLarkEventDispatcherRuntime(
         });
         if (recalledChatId && isGroupContextEnabled(larkAppId, recalledChatId)
             && !(assistantMultiUserGroupsOff(larkAppId) && await assistantGroupIsMultiUser(larkAppId, recalledChatId).catch(() => true))) {
-          const mode = getCachedChatMode(larkAppId, recalledChatId) ?? await getChatModeStrict(larkAppId, recalledChatId).catch(() => 'unknown' as const);
-          if (mode === 'group' || mode === 'topic') {
+          const explicitP2p = current.chat_type === 'p2p' || eventMessage?.chat_type === 'p2p';
+          const cachedMode = getCachedChatMode(larkAppId, recalledChatId);
+          const mode = explicitP2p
+            ? 'p2p'
+            : cachedMode ?? await getChatModeStrict(larkAppId, recalledChatId).catch(() => 'unknown' as const);
+          // A missing chat-mode answer must not suppress a deletion tombstone for
+          // a chat whose group-context setting is enabled. Deletion is safe to
+          // record even if the chat type cannot be refreshed.
+          if (mode !== 'p2p') {
             if (primary && runtimeOptions.persistPrimaryGroupContextRecall) {
               await runtimeOptions.persistPrimaryGroupContextRecall({
                 larkAppId,
@@ -14303,9 +14316,25 @@ export function createLarkEventDispatcherRuntime(
       return 'retry';
     }
     if (isMessagePayloadMarkedDeleted(current)) {
+      const recalledChatId = typeof (current.chat_id ?? chatId) === 'string'
+        ? String(current.chat_id ?? chatId)
+        : '';
       logger.debug(
         `[mention-reverify:${larkAppId}] 回读确认消息已撤回/删除，放弃 msg=${messageId.substring(0, 12)}`,
       );
+      rememberLocallyRecalledMessage(larkAppId, messageId);
+      threadPositionCache.markMessageRecalled(larkAppId, messageId);
+      observeSessionHistoryLive({
+        kind: 'recall',
+        larkAppId,
+        messageId,
+        ...(recalledChatId ? { chatId: recalledChatId } : {}),
+      });
+      if (recalledChatId && isGroupContextEnabled(larkAppId, recalledChatId)
+          && !(assistantMultiUserGroupsOff(larkAppId)
+            && await assistantGroupIsMultiUser(larkAppId, recalledChatId).catch(() => true))) {
+        ingestGroupContextRecall(larkAppId, { chatId: recalledChatId, messageId });
+      }
       return 'elsewhere';
     }
     // 与编辑补 @ 同构的 REST → receive 形态归一化；群上下文在原消息入站时已采集，
