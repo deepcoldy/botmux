@@ -63,6 +63,12 @@ import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-stor
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import {
+  recordTurnDeliverySink,
+  restoreTurnDeliverySink,
+  snapshotTurnDeliverySink,
+  syncTurnDeliverySinkFromLedger,
+} from '../../src/core/turn-absorption.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
@@ -162,6 +168,10 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'noteDeliveryAdmissionAttempt') return noteDeliveryAdmissionAttempt;
   if (key === 'rollbackDeliveryAdmissionAttempt') return rollbackDeliveryAdmissionAttempt;
   if (key === 'confirmDeliveryAdmission') return confirmDeliveryAdmission;
+  if (key === 'recordTurnDeliverySink') return recordTurnDeliverySink;
+  if (key === 'snapshotTurnDeliverySink') return snapshotTurnDeliverySink;
+  if (key === 'restoreTurnDeliverySink') return restoreTurnDeliverySink;
+  if (key === 'syncTurnDeliverySinkFromLedger') return syncTurnDeliverySinkFromLedger;
   // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
   // scopes that do not model a restart have none in flight.
   if (key === 'isSessionRestartInFlight') return () => false;
