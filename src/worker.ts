@@ -9923,6 +9923,7 @@ const freshnessInputQueue = new CodexRunnerFreshnessInputQueue<
 >(
   () => codexRunnerFreshness,
   state => { codexRunnerFreshness = state; },
+  () => initPromptMaterialized ? undefined : cliSpawnGeneration,
 );
 const pendingMessages = freshnessInputQueue.normal;
 /** Async init must materialize its opening input before follow-ups may flush
@@ -71315,6 +71316,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           observeUnconfirmedQueuedActivation(item);
         } else if (!initialTurnCancelled && postInitReconcileToken) {
           acknowledgeQueuedActivationToken(postInitReconcileToken, msg.sessionId);
+        }
+        // Re-check signed idle authority after init, never replay the input.
+        if (!closeRequested && freshnessInputQueue.takeDeferredPrompt(cliSpawnGeneration)) {
+          markPromptReady();
         }
       } catch (err: any) {
         if (err instanceof CliSpawnSupersededError) return;
