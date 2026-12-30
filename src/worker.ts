@@ -45054,6 +45054,9 @@ function scheduleSubmitFailureNotify(
             : !quarantineAtSchedule ? 'no input-delivery quarantine'
               : 'quarantine belongs to another turn';
     log(`TRAE draft rescue not armed for turn=${turnIdentity?.turnId ?? '-'}: ${why}`);
+  } else if (lastInitConfig?.cliId === 'traex'
+    && retainQuarantinedReceipt && quarantineAtSchedule?.pasteUnconfirmed) {
+    log(`TRAE draft rescue disabled for unconfirmed paste turn=${turnIdentity?.turnId ?? '-'}`);
   }
   // One line per distinct reason: after the warning this chain keeps polling
   // every 20s, and the same skip must not flood the worker log.
