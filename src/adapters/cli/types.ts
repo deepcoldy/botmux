@@ -188,6 +188,8 @@ export interface SubmitGuard {
  *  re-spawns via `<cli> --resume <cliSessionId>` in `cwd`; the original CLI need
  *  not be running. */
 export interface ResumableSession {
+  /** Daemon-only scan source: null = legacy Codex default, absent = not captured. */
+  codexAdoptHistoryHome?: string | null;
   /** CLI-native session id passed to `--resume` (jsonl basename / rollout
    *  session_meta id / antigravity conversationId). */
   cliSessionId: string;

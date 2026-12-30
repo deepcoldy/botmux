@@ -1,9 +1,20 @@
+import { createHash } from 'node:crypto';
+import type { ResumableSession } from '../adapters/cli/types.js';
 import type { AdoptableSession } from './session-discovery.js';
 import type { ZellijAdoptableSession } from './zellij-adopt-discovery.js';
 import type { OrcaAdoptableSession } from './orca-adopt-discovery.js';
 import type { DaemonSession } from './types.js';
 
 export type LiveAdoptTarget = AdoptableSession | ZellijAdoptableSession | OrcaAdoptableSession;
+
+/** Keep a custom-home selection bound to the store on the displayed card,
+ * even after a cache refresh or restart. No home path travels in the callback. */
+export function adoptResumeKey(row: ResumableSession): string {
+  const home = row.codexAdoptHistoryHome;
+  return home
+    ? `resume:${createHash('sha256').update(home).digest('hex')}/${row.cliSessionId}`
+    : `resume:${row.cliSessionId}`;
+}
 
 export function isOrcaAdoptTarget(target: LiveAdoptTarget): target is OrcaAdoptableSession {
   return 'source' in target && target.source === 'orca';

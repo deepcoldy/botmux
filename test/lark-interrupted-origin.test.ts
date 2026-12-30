@@ -26,6 +26,7 @@ import {
   __testOnly_resetTurnTerminalReportingClis,
   resumeExecutionCapacityQueue,
 } from '../src/core/worker-pool.js';
+import { pendingStartingCardPublication } from '../src/core/starting-card-publication.js';
 import {
   codexAppSupersededHeadMatchesSuccessor,
   hasSupersededSameConversationFollowUpWithStores,
@@ -34,7 +35,7 @@ import {
 } from '../src/core/superseded-turn-origin.js';
 import { samePrivateReplySender } from '../src/core/turn-absorption.js';
 import { replyCardKey, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
-import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { TurnReplyCardStore, type ReplyCardPhase } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -114,6 +115,32 @@ async function drainAsync(ticks = 15): Promise<void> {
   for (let i = 0; i < ticks; i++) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
+}
+
+async function waitForCardPhase(ds: DaemonSession, turnId: string, phase: ReplyCardPhase, dispatchAttempt?: number) {
+  const store = new TurnReplyCardStore(dataDir);
+  return vi.waitFor(() => {
+    const record = store.read(replyCardKey(ds, turnId, dispatchAttempt));
+    expect(record?.phase, turnId).toBe(phase);
+    // The phase can be on disk before the card has been posted.
+    if (phase === 'ambiguous' || phase === 'working') expect(record?.messageId, turnId).toBeDefined();
+    return record;
+  }, { timeout: 3_000, interval: 20 });
+}
+
+// Keep startup replies out of the count for a later notice on the same turn.
+async function waitForStartupReply(turnId: string) {
+  await vi.waitFor(() => {
+    expect(postedReplies.some(r => r.turnId === turnId && r.msgType === 'interactive'), turnId).toBe(true);
+  }, { timeout: 3_000, interval: 20 });
+}
+
+// Legacy mode has no reply-card phase. The terminal outcome is recorded
+// after the failure delivery decision, including the intentionally silent case.
+async function waitForTurnOutcome(ds: DaemonSession, turnId: string, outcome: 'interrupted' | 'no_output') {
+  await vi.waitFor(() => {
+    expect(ds.session.lastTurn).toMatchObject({ turnId, outcome });
+  }, { timeout: 3_000, interval: 20 });
 }
 
 function createSharedChatSession(opts: {
@@ -331,7 +358,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     expect(sendWorkerInput(ds, 'question in topic B', 'om_topic_b')).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_topic_b' });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_topic_b' });
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_topic_b', 'working');
     postedReplies = [];
 
     worker.emit('message', {
@@ -341,12 +368,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       status: 'ambiguous',
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
-
-    const store = new TurnReplyCardStore(dataDir);
-    const recA = store.read(replyCardKey(ds, 'om_topic_a'));
-    expect(recA?.phase).toBe('ambiguous');
-    expect(recA?.messageId).toBeDefined();
+    const recA = await waitForCardPhase(ds, 'om_topic_a', 'ambiguous');
     expect(recA?.deliveredTarget).toEqual({ mode: 'thread', rootMessageId: 'om_root_a' });
     const postA = postedReplies.find(r => r.turnId === 'om_topic_a');
     expect(postA).toBeDefined();
@@ -364,7 +386,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     expect(sendWorkerInput(ds, 'question in topic B', 'om_topic_b')).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_topic_b' });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_topic_b' });
-    await drainAsync();
+    await waitForStartupReply('om_topic_a');
     postedReplies = [];
 
     worker.emit('message', {
@@ -374,7 +396,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       status: 'ambiguous',
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
+    await waitForTurnOutcome(ds, 'om_topic_a', 'interrupted');
 
     const postA = postedReplies.find(r => r.turnId === 'om_topic_a' && r.msgType === 'interactive');
     expect(postA).toBeDefined();
@@ -393,7 +415,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     expect(sendWorkerInput(ds, 'follow up in same topic A', 'om_topic_a_2')).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_topic_a_2' });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_topic_a_2' });
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_topic_a_2', 'working');
     const postsBeforeTerminal = postedReplies.length;
 
     worker.emit('message', {
@@ -403,11 +425,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       status: 'ambiguous',
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
-
-    const store = new TurnReplyCardStore(dataDir);
-    const recA1 = store.read(replyCardKey(ds, 'om_topic_a_1'));
-    expect(recA1?.phase).toBe('superseded');
+    const recA1 = await waitForCardPhase(ds, 'om_topic_a_1', 'superseded');
     expect(recA1?.messageId).toBeUndefined();
     expect(postedReplies.length).toBe(postsBeforeTerminal);
   });
@@ -422,7 +440,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     freezeTopicTurn(ds, 'om_topic_a_2', 'om_root_a', 'ou_user_a');
     expect(sendWorkerInput(ds, 'rejected follow up', 'om_topic_a_2')).toBe(true);
     worker.emit('message', { type: 'turn_input_rejected', turnId: 'om_topic_a_2', reason: 'cli_not_ready' });
-    await drainAsync();
+    await waitForStartupReply('om_topic_a_1');
     postedReplies = [];
 
     worker.emit('message', {
@@ -432,12 +450,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       status: 'ambiguous',
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
-
-    const store = new TurnReplyCardStore(dataDir);
-    const recA1 = store.read(replyCardKey(ds, 'om_topic_a_1'));
-    expect(recA1?.phase).toBe('ambiguous');
-    expect(recA1?.messageId).toBeDefined();
+    const recA1 = await waitForCardPhase(ds, 'om_topic_a_1', 'ambiguous');
     expect(recA1?.deliveredTarget).toEqual({ mode: 'thread', rootMessageId: 'om_root_a' });
     const postA1 = postedReplies.find(r => r.turnId === 'om_topic_a_1');
     expect(postA1?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_a' });
@@ -446,6 +459,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
   it('Antigravity antigravity_turn_superseded: terminal interruption (no IM follow-up) posts failure card to Topic A and marks outcome interrupted', async () => {
     const ds = createSharedChatSession({ larkAppId: APP_UNIFIED, cliId: 'antigravity', scope: 'thread' });
     const worker = bootSession(ds, 'om_agy_a', 'antigravity');
+    // No startup reply is expected in this thread. Isolate setup from the terminal event below.
     await drainAsync();
     postedReplies = [];
 
@@ -457,10 +471,9 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       status: 'ambiguous',
       errorCode: 'antigravity_turn_superseded',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
+    await waitForTurnOutcome(ds, 'om_agy_a', 'interrupted');
 
     expect(postedReplies.some(r => r.turnId === 'om_agy_a' && r.msgType === 'interactive')).toBe(true);
-    expect(ds.session.lastTurn?.outcome).toBe('interrupted');
   });
 
   it('Pi pi_session_rotated: cross-topic /new in chat-scope settles Topic A as ambiguous at Topic A', async () => {
@@ -471,7 +484,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
 
     // Topic B triggers /new, rotating Pi out from under Topic A.
     freezeTopicTurn(ds, 'om_pi_b_new', 'om_root_b', 'ou_user_b');
-    await drainAsync();
+    await waitForStartupReply('om_pi_a');
     postedReplies = [];
 
     worker.emit('message', {
@@ -482,12 +495,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       errorCode: 'pi_session_rotated',
       supersededByTurnId: 'om_pi_b_new',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
-
-    const store = new TurnReplyCardStore(dataDir);
-    const rec = store.read(replyCardKey(ds, 'om_pi_a'));
-    expect(rec?.phase).toBe('ambiguous');
-    expect(rec?.messageId).toBeDefined();
+    const rec = await waitForCardPhase(ds, 'om_pi_a', 'ambiguous');
     expect(rec?.deliveredTarget).toEqual({ mode: 'thread', rootMessageId: 'om_root_a' });
     const postA = postedReplies.find(r => r.turnId === 'om_pi_a');
     expect(postA?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_a' });
@@ -839,6 +847,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     const { controller: ctrlA, context: ctxA } = makeHistoricalController(dsHist, 'om_hist_a');
     vi.spyOn(sessionController, 'controllerForSession').mockReturnValue(ctrlA as any);
     const workerHist = bootSession(dsHist, 'om_hist_b', 'grok', { commitFirstTurn: false });
+    // These uncommitted worker boots have no new card to wait for. Keep their setup separate from replay.
     await drainAsync();
     postedReplies = [];
 
@@ -850,10 +859,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       errorCode: 'grok_turn_cancelled',
       sessionContract: ctxA,
     } as any);
-    await drainAsync();
-
-    const store = new TurnReplyCardStore(dataDir);
-    expect(store.read(replyCardKey(dsHist, 'om_hist_a'))?.phase).toBe('ambiguous');
+    await waitForCardPhase(dsHist, 'om_hist_a', 'ambiguous');
     const postHistA = postedReplies.find(r => r.turnId === 'om_hist_a');
     expect(postHistA?.target).toEqual({ mode: 'thread', rootMessageId: 'om_hist_root_a' });
 
@@ -882,9 +888,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       errorCode: 'grok_turn_cancelled',
       sessionContract: ctxS,
     } as any);
-    await drainAsync();
-
-    expect(store.read(replyCardKey(dsHistSame, 'om_hist_s1'))?.phase).toBe('superseded');
+    await waitForCardPhase(dsHistSame, 'om_hist_s1', 'superseded');
     expect(postedReplies.filter(r => r.turnId === 'om_hist_s1')).toHaveLength(0);
 
     // 3. Historical cross-topic supersededFinalDelivered -> does NOT mark Topic B externalFinal=true.
@@ -906,9 +910,8 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       supersededFinalSourceTurnId: 'om_hs_a',
       sessionContract: ctxSup,
     } as any);
-    await drainAsync();
-
-    expect(store.read(replyCardKey(dsHistSup, 'om_hs_b'))?.externalFinal).not.toBe(true);
+    const final = await waitForCardPhase(dsHistSup, 'om_hs_b', 'completed');
+    expect(final?.externalFinal).not.toBe(true);
   });
 
   it('worker emitReadyCodexTurns attaches supersededFinalSourceTurnId and supersededByTurnId/supersededByLocal metadata', () => {
@@ -1200,7 +1203,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       status: 'failed',
       errorCode: 'grok_turn_failed',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync(20);
+    await waitForCardPhase(dsFailedFollowUp, 'om_fu_a2', 'failed');
     slowReplies.length = 0;
 
     workerFu.emit('message', {
@@ -1210,10 +1213,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       status: 'ambiguous',
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync(20);
-
-    const store = new TurnReplyCardStore(dataDir);
-    expect(store.read(replyCardKey(dsFailedFollowUp, 'om_fu_a1'))?.phase).toBe('ambiguous');
+    await waitForCardPhase(dsFailedFollowUp, 'om_fu_a1', 'ambiguous');
   });
 });
 
@@ -1536,7 +1536,6 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
       senderIsBot: false, acceptSlashFromBots: false, cascadeCapable: false,
     })).toEqual({ kind: 'passthrough', cmd: '/resume', content: '/resume', delivery: 'to_session' });
 
-    const store = new TurnReplyCardStore(dataDir);
     const t0 = 100_000;
 
     for (const { label, scopeMode, cmd, turnId, cmdTurnId, settleCmdCompleted } of [
@@ -1569,8 +1568,11 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
           type: 'turn_terminal', sessionId: ds.session.sessionId,
           turnId: cmdTurnId, status: 'completed', outputDisposition: 'nothing_to_send',
         } as WorkerToDaemon);
-        await drainAsync();
+        await waitForCardPhase(ds, cmdTurnId, 'completed');
       }
+      // Drain any startup/status POST already started before clearing the counter;
+      // a deferred queued placeholder has no publication and is created by the terminal path.
+      await pendingStartingCardPublication(ds, { waitForSettlement: true });
       postedReplies = [];
 
       // Local terminal runs `/new` at t0 + 5s -> must NOT attribute to bare `/import` or `/resume`.
@@ -1587,11 +1589,8 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         errorCode: wh.emittedTerminals[0]!.errorCode,
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-
-      const rec = store.read(replyCardKey(ds, turnId));
+      await waitForCardPhase(ds, turnId, 'ambiguous');
       const posts = postedReplies.filter(r => r.turnId === turnId);
-      expect(rec?.phase, label).toBe('ambiguous');
       expect(posts, label).toHaveLength(1);
       if (scopeMode === 'chat') {
         expect(posts[0]?.target, label).toEqual({ mode: 'thread', rootMessageId: rootA });
@@ -1602,7 +1601,6 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
   it('Default config deferred /new (hookReviewInputHold & sessionInputBlocksDeliveryNow) and write-failed /new (recoveryFailureReason & adopt fence) never mask local rotation', async () => {
     const passthrough = resolvePassthroughCommands(APP_PI_DEFAULT, 'pi');
     expect(passthrough.has('/new')).toBe(true);
-    const store = new TurnReplyCardStore(dataDir);
     const t0 = 200_000;
 
     // 1. Deferred at case 'raw_input' via hookReviewInputHold.
@@ -1632,8 +1630,7 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         turnId: 'om_dh_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, 'om_dh_a'))?.phase).toBe('ambiguous');
+      await waitForCardPhase(ds, 'om_dh_a', 'ambiguous');
       expect(postedReplies.find(r => r.turnId === 'om_dh_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_dh_a' });
     }
 
@@ -1667,8 +1664,7 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         turnId: 'om_db_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, 'om_db_a'))?.phase).toBe('ambiguous');
+      await waitForCardPhase(ds, 'om_db_a', 'ambiguous');
       expect(postedReplies.find(r => r.turnId === 'om_db_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_db_a' });
     }
 
@@ -1709,8 +1705,7 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         turnId: 'om_wfr_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, 'om_wfr_a'))?.phase).toBe('ambiguous');
+      await waitForCardPhase(ds, 'om_wfr_a', 'ambiguous');
       expect(postedReplies.find(r => r.turnId === 'om_wfr_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_wfr_a' });
     }
 
@@ -1740,7 +1735,6 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
   });
 
   it('Cross-topic races (Pi /new vs Topic A bare /import, FIFO two-/new race, and Antigravity /resume + /clear) settle Topic A at original location', async () => {
-    const store = new TurnReplyCardStore(dataDir);
     const t0 = 300_000;
 
     // 1. Pi cross-topic `/new` race: Topic B writes `/new`, Topic A sends bare `/import` while flushing.
@@ -1776,8 +1770,7 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         turnId: 'om_rp_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, 'om_rp_a'))?.phase).toBe('ambiguous');
+      await waitForCardPhase(ds, 'om_rp_a', 'ambiguous');
       expect(postedReplies.find(r => r.turnId === 'om_rp_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_rp_a' });
     }
 
@@ -1822,19 +1815,18 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
       expect(wh.emittedTerminals[0]?.errorCode).toBe('antigravity_conversation_retired');
       expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByLocal: true });
 
-      await drainAsync();
+      await waitForStartupReply('om_ra_a');
       postedReplies = [];
       worker.emit('message', {
         type: 'turn_terminal', sessionId: ds.session.sessionId,
         turnId: 'om_ra_a', status: 'ambiguous', errorCode: 'antigravity_conversation_retired',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
+      await waitForTurnOutcome(ds, 'om_ra_a', 'interrupted');
 
       const posts = postedReplies.filter(r => r.turnId === 'om_ra_a' && r.msgType === 'interactive');
       expect(posts).toHaveLength(1);
       expect(posts[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_ra_a' });
-      expect(ds.session.lastTurn?.outcome).toBe('interrupted');
     }
   });
 
@@ -1982,7 +1974,6 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
   });
 
   it('Positive & negative controls: pre-start command still notifies; genuine same-topic Pi (/new, /clone, /import <path>) and Antigravity /new stay legitimately silent', async () => {
-    const store = new TurnReplyCardStore(dataDir);
     const t0 = 500_000;
 
     // Control 1: Pre-start historical command (`armedAtMs < turnA.markTimeMs`) still settles Topic A as ambiguous.
@@ -2008,8 +1999,7 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         turnId: 'om_pre_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, 'om_pre_a'))?.phase).toBe('ambiguous');
+      await waitForCardPhase(ds, 'om_pre_a', 'ambiguous');
       expect(postedReplies.find(r => r.turnId === 'om_pre_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_pre' });
     }
 
@@ -2040,14 +2030,16 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
       wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 1_500, reason });
       expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByTurnId: cmdTurn });
 
+      // Drain startup POSTs before resetting so a slow send cannot be counted as a terminal notice.
+      await pendingStartingCardPublication(ds, { waitForSettlement: true });
       postedReplies = [];
       worker.emit('message', {
         type: 'turn_terminal', sessionId: ds.session.sessionId,
         turnId: turnA, status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, turnA))?.phase).toBe('superseded');
+      // Check silence only once this turn has actually settled.
+      await waitForCardPhase(ds, turnA, 'superseded');
       expect(postedReplies.filter(r => r.turnId === turnA)).toHaveLength(0);
     }
 
@@ -2070,14 +2062,14 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
       wh.retireAntigravityBridgeTurn();
       expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByTurnId: 'om_ga_new' });
 
-      await drainAsync();
+      await waitForStartupReply('om_ga_a');
       postedReplies = [];
       worker.emit('message', {
         type: 'turn_terminal', sessionId: ds.session.sessionId,
         turnId: 'om_ga_a', status: 'ambiguous', errorCode: 'antigravity_conversation_retired',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
+      await waitForTurnOutcome(ds, 'om_ga_a', 'no_output');
       expect(postedReplies.filter(r => r.turnId === 'om_ga_a')).toHaveLength(0);
     }
   });
@@ -2615,7 +2607,7 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
     expect(sendWorkerInput(ds, 'same-topic B initial attempt', 'om_s5_b')).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_b' });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_s5_b' });
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_s5_b', 'working');
     worker.emit('message', {
       type: 'turn_terminal',
       sessionId: ds.session.sessionId,
@@ -2623,12 +2615,12 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
       status: 'failed',
       errorCode: 'grok_turn_failed',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_s5_b', 'failed');
 
     expect(sendWorkerInput(ds, 'same-topic B attempt 1', 'om_s5_b', { dispatchAttempt: 1 })).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_b', dispatchAttempt: 1 });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_s5_b', dispatchAttempt: 1 });
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_s5_b', 'working', 1);
     worker.emit('message', {
       type: 'turn_terminal',
       sessionId: ds.session.sessionId,
@@ -2637,11 +2629,8 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
       status: 'failed',
       errorCode: 'grok_turn_failed',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
-
-    const store = new TurnReplyCardStore(dataDir);
-    expect(store.read(replyCardKey(ds, 'om_s5_b'))?.phase).toBe('failed');
-    expect(store.read(replyCardKey(ds, 'om_s5_b', 1))?.phase).toBe('failed');
+    await waitForCardPhase(ds, 'om_s5_b', 'failed', 1);
+    expect(new TurnReplyCardStore(dataDir).read(replyCardKey(ds, 'om_s5_b'))?.phase).toBe('failed');
     // Production daemon's onTurnTerminal records lastFailedTurn and intentionally keeps it across
     // subsequent turn injections until another turn fails.
     ds.session.lastFailedTurn = {
@@ -2660,7 +2649,7 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
     expect(sendWorkerInput(ds, 'same-topic B attempt 2', 'om_s5_b', { dispatchAttempt: 2 })).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_s5_b', dispatchAttempt: 2 });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_s5_b', dispatchAttempt: 2 });
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_s5_b', 'working', 2);
 
     // All three lookup modes see live attempt 2 as a valid same-topic follow-up.
     expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_s5_a')).toBe(true);
@@ -2687,8 +2676,7 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
       status: 'ambiguous',
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
-    expect(store.read(replyCardKey(ds, 'om_s5_a'))?.phase).toBe('superseded');
+    await waitForCardPhase(ds, 'om_s5_a', 'superseded');
     expect(postedReplies.filter(r => r.turnId === 'om_s5_a')).toHaveLength(0);
 
     // Negative control 2: once attempt 2 ITSELF also fails (no live attempt remains),
@@ -2703,7 +2691,7 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
       status: 'failed',
       errorCode: 'grok_turn_failed',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_s5_b', 'failed', 2);
 
     expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'om_s5_a2')).toBe(false);
     postedReplies = [];
@@ -2714,8 +2702,7 @@ describe('shared-session review regressions (S1-S5: private-reply quotes, legacy
       status: 'ambiguous',
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
-    await drainAsync();
-    expect(store.read(replyCardKey(ds, 'om_s5_a2'))?.phase).toBe('ambiguous');
+    await waitForCardPhase(ds, 'om_s5_a2', 'ambiguous');
     expect(postedReplies.find(r => r.turnId === 'om_s5_a2')?.target).toEqual({
       mode: 'thread',
       rootMessageId: 'om_s5_root_a',

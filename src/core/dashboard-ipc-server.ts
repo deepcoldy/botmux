@@ -675,6 +675,7 @@ import { buildTerminalUrl } from './terminal-url.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { validateWorkingDir } from './working-dir.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from './cli-config-dir.js';
+import { codexAdoptHistoryHome } from '../services/codex-adopt-history.js';
 import {
   getDocSubscription,
   listAllDocSubscriptions,
@@ -18849,9 +18850,6 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     ...(rec.ownerSendSignature !== undefined ? { ownerSendSignature: rec.ownerSendSignature } : {}),
     ...(chats.length ? { chats } : {}),
     ...(excludedChats.length ? { excludedChats } : {}),
-    // 话题群开关：显式 false 才关（旧客户端不带字段 → normalize 缺省开）。
-    topicGroups: rec.topicGroups,
-    topicActiveSessionTrigger: rec.topicActiveSessionTrigger,
     // 两项可选路由能力随替身配置一起保存；缺省/空值由 store 清回默认。
     substituteIntentPlugin: rec.substituteIntentPlugin,
     substituteTopicSessions: rec.substituteTopicSessions,
@@ -19244,6 +19242,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     dshProfile?: unknown;
     qoderPermissionMode?: unknown;
     cliConfigDir?: unknown;
+    codexAdoptHistoryDir?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
 
@@ -19417,6 +19416,22 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       if (!check.ok) return jsonRes(res, 400, { ok: false, error: 'invalid_cli_config_dir', message: check.error });
     }
   }
+  // Older clients omit this field; only an explicit empty value clears it.
+  const adoptDirPresent = Object.prototype.hasOwnProperty.call(body, 'codexAdoptHistoryDir');
+  let nextAdoptDir: string | undefined;
+  if (adoptDirPresent) {
+    try {
+      nextAdoptDir = normalizeCliConfigDir(body.codexAdoptHistoryDir);
+      if (nextAdoptDir) {
+        if (selected.cliId !== 'codex') throw new Error('This option requires Codex CLI.');
+        // Never create a directory for a typo, or accept sessions/ itself as the home.
+        const check = validateWorkingDir(join(nextAdoptDir, 'sessions'));
+        if (!check.ok) throw new Error(check.error);
+      }
+    } catch (err) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_codex_adopt_history_dir', message: ipcErrorText(err) });
+    }
+  }
   let nextRuntime: CliRuntimeConfig | undefined;
   let nextLegacyPath: string | undefined;
   let availability!: CliAvailabilityProbe;
@@ -19518,6 +19533,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     // covering cross-process disk changes to disableCliBypass as well.
     let committedQoderPermissionMode: QoderPermissionMode | undefined;
     let committedDisableCliBypass = false;
+    let committedAdoptDir: string | undefined;
     let qoderBypassMemoryPublish = false;
     // Authoritative committed model/effort/variant for ordered in-lock memory
     // publication. The post-rmw mirror must not reassign these after unlock,
@@ -19977,6 +19993,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (nextCliConfigDir !== undefined) entry.cliConfigDir = nextCliConfigDir;
         else delete entry.cliConfigDir;
       }
+      if (selected.cliId !== 'codex' || (adoptDirPresent && !nextAdoptDir)) delete entry.codexAdoptHistoryDir;
+      else if (adoptDirPresent) entry.codexAdoptHistoryDir = nextAdoptDir;
+      committedAdoptDir = entry.codexAdoptHistoryDir;
       // 远端 CLI（riff / mojo）→ backendType 自动设为同名后端（否则 spawn 走 pty 后端，
       // 而它们的 resolvedBin 是空串）。mojo 加入后这里必须按「是否远端」判断，不能再
       // 硬编码 riff。
@@ -19990,6 +20009,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       }
       // Capture the authoritative committed qoder/bypass state for ordered
       // memory publication under the lock.
+      if (adoptDirPresent && nextAdoptDir) {
+        try { codexAdoptHistoryHome(entry as BotConfig); } catch (err) {
+          return { write: false, result: { error: 'invalid_codex_adopt_history_dir', message: ipcErrorText(err) } };
+        }
+      }
       committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
       committedDisableCliBypass = entry.disableCliBypass === true;
       qoderBypassMemoryPublish = true;
@@ -20008,6 +20032,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         // only after rmw resolves, so referencing it would hit the TDZ.
         const committedBot = getBot(larkAppId);
         committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
+        committedBot.config.codexAdoptHistoryDir = committedAdoptDir;
         committedBot.config.disableCliBypass = committedDisableCliBypass;
         // Model/effort/variant are published under the lock in commit order too,
         // so a delayed Dashboard mirror cannot invert a concurrent /config commit.
@@ -20122,6 +20147,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       qoderPermissionMode: supportsQoderPermissionMode ? bot.config.qoderPermissionMode ?? null : null,
       disableCliBypass: bot.config.disableCliBypass === true,
       cliConfigDir: supportsCliConfigDir ? bot.config.cliConfigDir ?? null : null,
+      codexAdoptHistoryDir: bot.config.codexAdoptHistoryDir ?? null,
       selectionKey,
       // Number kept for compatibility with an older dashboard bundle; the residual
       // count rides alongside so a hot CLI switch cannot silently strand a remote

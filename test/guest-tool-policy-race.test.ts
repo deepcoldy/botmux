@@ -54,6 +54,9 @@ it('revalidates a Bot policy write against an AI Twin enabled before its atomic 
   await vi.waitFor(() => { if (gate.armed) throw new Error('Bot write did not reach pre-commit gate'); });
   const settingsResult = await applySettingsWrite({ personalSubstitute: {
     enabled: true, targetBotAppId: 'cli_race', targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
+    // Enabling all-human DMs is an explicit audience expansion. Supply its
+    // required consent so this test reaches the Bot-write revalidation race.
+    confirmAccessExpansion: true,
   } }, deps);
   gate.wait!();
   const botResult = await botWrite;

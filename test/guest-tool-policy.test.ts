@@ -24,7 +24,7 @@ afterEach(() => __testOnly_resetBotRegistry());
 const legacy = { enabled: true, targets: [owner], replyAsOwner: true };
 
 function personal(patch: Partial<PersonalSubstituteGlobalConfig> = {}): PersonalSubstituteGlobalConfig {
-  return { enabled: true, targetBotAppId: appId, targets: [owner], allowExternal: true, ...patch };
+  return { enabled: true, targetBotAppId: appId, targets: [owner], allowExternal: true, enableDm: false, ...patch };
 }
 
 function bot(policy?: GuestToolPolicy, sandbox: BotConfig['sandbox'] = false) {
@@ -47,11 +47,13 @@ describe('Bot guest tool policy compatibility', () => {
     expect(() => parseBotConfigsFromText(JSON.stringify([{ ...entry, guestToolPolicy: 'unrestricted' }]))).toThrow('guestToolPolicy');
   });
 
-  it('keeps legacy tiered, default-on read-only and Bot sandbox restrictions without a migration write', () => {
+  it('keeps legacy tiered, DM tiered, default-on read-only and Bot sandbox restrictions without a migration write', () => {
     expect(resolveGuestToolPolicy(bot(), personal({ tieredAccessEnabled: true })))
       .toEqual({ mode: 'tiered', source: 'legacy-substitute' });
-    expect(resolveGuestToolPolicy(bot(), personal({ dmScope: 'all_internal_human' })))
-      .toEqual({ mode: 'tiered', source: 'legacy-substitute' });
+    for (const enableDm of [true, undefined]) {
+      expect(resolveGuestToolPolicy(bot(), personal({ enableDm })))
+        .toEqual({ mode: 'tiered', source: 'legacy-substitute' });
+    }
     expect(resolveGuestToolPolicy(bot(), personal()))
       .toEqual({ mode: 'readonly', source: 'legacy-substitute' });
     expect(resolveGuestToolPolicy(bot(), personal({ readOnlyTools: false })))
@@ -122,8 +124,8 @@ describe('AI Twin inheritance of the Bot policy', () => {
     expect(composeEffectiveSubstituteMode('cli_other', legacy, personal(), bot(mode))).toMatchObject({ replyAsOwner: false });
   });
 
-  it('does not let the former DM-only tiered rule override an explicit off/readonly Bot policy', () => {
-    const original = personal({ dmScope: 'all_internal_human', enableDm: true });
+  it('does not let enabled-DM tiered access override an explicit off/readonly Bot policy', () => {
+    const original = personal({ enableDm: true });
     expect(tieredForScene(applyGuestToolPolicyToPersonalSubstitute(original, bot('off')), 'p2p')).toBe(false);
     expect(tieredForScene(applyGuestToolPolicyToPersonalSubstitute(original, bot('readonly')), 'p2p')).toBe(false);
     expect(tieredForScene(applyGuestToolPolicyToPersonalSubstitute(original, bot('tiered')), 'p2p')).toBe(true);

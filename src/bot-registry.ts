@@ -1528,13 +1528,6 @@ export interface SubstituteModeConfig {
    *  - 'quote': quote-reply the trigger message without creating a new topic.
    */
   replyMode?: 'thread' | 'quote';
-  /** 话题群支持：在话题群（chat_mode=topic）里也响应替身触发。替身回合沿话题
-   *  路由进该话题自己的会话（无会话则新开），与普通群「进群 chat-scope 会话」
-   *  同构。缺省 true；显式 false 关闭。 */
-  topicGroups?: boolean;
-  /** 话题里已有本 bot 活跃会话时是否仍触发替身（替身回合注入该会话）。false 时
-   *  回落到原让路行为（@别人=转交别人，保持沉默）。仅话题群路径生效，缺省 true。 */
-  topicActiveSessionTrigger?: boolean;
 }
 
 export interface VcMeetingAgentConfig {
@@ -1804,6 +1797,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
+  /** Optional Codex home for /adopt history; never used to configure a worker. */
+  codexAdoptHistoryDir?: string;
   /**
    * 通用启动前缀（按空格拆 token）：worker spawn 时把启动命令拼成
    * `<wrapperCli> <CLI 参数>`（首 token 当 bin 走 PATH 解析），无需 wrapper 脚本、跨系统。
@@ -6010,6 +6005,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // loader requires an exact match so every accepted config is rollback-safe.
       cliPathOverride: entry.cliPathOverride,
       cliConfigDir,
+      codexAdoptHistoryDir: entryCliId === 'codex' ? normalizeCliConfigDir(entry.codexAdoptHistoryDir) : undefined,
       wrapperCli: typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()
         ? entry.wrapperCli.trim()
         : undefined,

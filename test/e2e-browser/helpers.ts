@@ -2945,15 +2945,23 @@ export async function waitForReplyLine(
       (await anyVisible(page.getByText(DIRECT_START_LABEL)))
     ) {
       visionClicked = true;
+      const visionAbort = new AbortController();
+      const visionTimer = setTimeout(() => {
+        visionAbort.abort(new Error('Vision click reached the shared reply deadline'));
+      }, Math.max(0, deadline - Date.now()));
       try {
         await opts.agent.aiAct(
           '点击当前打开的话题（或会话）里「项目仓库管理」卡片上的"▶️ 直接开启会话"按钮；只点这一张卡片上的按钮',
+          { abortSignal: visionAbort.signal },
         );
         clicks += 1;
         lastClick = Date.now();
       } catch (error) {
-        // The DOM loop keeps trying.
+        // The DOM loop keeps trying. Midscene's planning fallback otherwise has
+        // no deadline of its own and can outlive this wait by several minutes.
         console.warn(`[e2e] Vision click on 直接开启会话 failed: ${(error as Error).message.split('\n')[0]}`);
+      } finally {
+        clearTimeout(visionTimer);
       }
     }
     // A click that did not register leaves the button in place; a started

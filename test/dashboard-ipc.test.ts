@@ -10857,6 +10857,8 @@ describe('PUT /api/bot-substitute-mode', () => {
           replyMode: 'quote',
           replyAsOwner: true,
           readOnlyTools: true,
+          topicGroups: false,
+          topicActiveSessionTrigger: false,
           ownerSendSignature: '— owner',
           excludedChats: ['oc_x', ' oc_y ', '', 'oc_x'],
           keywords: [' incident ', 'Oncall', '', 'incident'],
@@ -10881,6 +10883,8 @@ describe('PUT /api/bot-substitute-mode', () => {
         excludedChats: ['oc_x', 'oc_y'],
         keywords: ['incident', 'Oncall'],
       });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('topicGroups');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('topicActiveSessionTrigger');
       const cleared = await fetch(`http://127.0.0.1:${handle.port}/api/bot-substitute-mode`, {
         method: 'PUT', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ enabled: true, targets: [{ userId: 'u_alice' }], keywords: [] }),

@@ -511,6 +511,7 @@ import {
   frozenReplyContextForTurnOrigin,
   frozenReplyTargetForTurnOrigin,
   hasSupersededSameConversationFollowUpWithStores,
+  isNonImFailureCardTurnId,
   isSupersededFinalDeliveryEligible,
   scopeCodexAppSteerPolicyForSession,
   turnHasOwnDurableFinal,
@@ -606,6 +607,7 @@ import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
+import { canImportCodexAdoptHistory } from '../services/codex-adopt-history.js';
 import { CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL, normalizeClaudeAdvisorButtonModel, resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
 import { CLAUDE_ADVISOR_DISABLE_ENV_KEY, claudeAdvisorLaunchKey, claudeAdvisorLaunchOf, claudeAdvisorVersionSupported, type ClaudeAdvisorChoice, type ClaudeAdvisorLaunch } from '../services/claude-advisor-session.js';
 import { readLatestClaudeAdvisorReceipt, type ClaudeAdvisorNote, type ClaudeAdvisorReceipt } from '../services/claude-advisor-note.js';
@@ -31873,7 +31875,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
     ds.hasHistory = hasHistory;
     Object.assign(ds.session, importedSession);
   };
-  const { hasHistory: previousHasHistory, ...previousSession } = previous;
+  const { hasHistory: previousHasHistory, selectedCodexHistoryHome: _sourceOnly, ...previousSession } = previous;
   const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(previous, imported);
   ds.workingDir = previous.workingDir;
   ds.adoptedFrom = previous.adoptedFrom
@@ -31949,6 +31951,8 @@ function settleResumeImportWithoutCallback(
 function pendingResumeImportTargetUnavailable(ds: DaemonSession, botCfg: BotConfig): boolean {
   const cliSessionId = ds.session.pendingSharedResumeImport;
   if (!cliSessionId) return false;
+  const source = ds.session.pendingSharedResumeImportPrevious?.selectedCodexHistoryHome;
+  if (source !== undefined && !canImportCodexAdoptHistory(source, botCfg, ds)) return true;
   return isIsolatedResumeImportTargetUnavailable({
     larkAppId: ds.larkAppId,
     session: ds.session,
@@ -32106,6 +32110,23 @@ export function internalTaskWorkerBotConfig<T extends { triggerUserAuth?: import
   // host checks deny; native machine credentials are never a fallback.
   return { ...cfg, larkToolBinding: true, triggerUserAuth: { ...cfg.triggerUserAuth,
     enabled: true, tools: ['lark-cli', 'bytedcli'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
+}
+
+export function nativeGroupReadContext(ds: DaemonSession): { ownerOpenId: string; threadId?: string } {
+  const latestPolicy = Object.values(ds.session.replyTargets ?? {})
+    .filter(entry => entry.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true)
+    .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt))
+    .at(-1)?.substituteOwnerPolicy;
+  const pendingOwner = ds.pendingSubstituteTrigger?.personalEvidence?.bridge?.nativeGroup === true
+    ? ds.pendingSubstituteTrigger.target.openId : undefined;
+  const scope = ds.scope ?? ds.session.scope;
+  return {
+    // Empty owner/topic values are deliberate fail-closed evidence: the worker
+    // must not widen a malformed native thread into a chat read or Bot fallback.
+    ownerOpenId: pendingOwner ?? latestPolicy?.personalOwner?.openId
+      ?? ds.session.nativeGroupOwnerOpenId ?? '',
+    ...(scope === 'chat' ? {} : { threadId: ds.session.larkThreadId ?? '' }),
+  };
 }
 
 export function internalTaskWorkerInitFlags(ds: Pick<DaemonSession, 'session' | 'larkAppId'>): { internalTaskExecution?: true } {
@@ -34000,6 +34021,7 @@ function forkWorkerPrepared(
     structuredNoticeAck: true as const,
     chatId: ds.chatId,
     chatType: ds.chatType,
+    ...(ds.session.nativeGroupSubstitute ? { nativeGroupSubstitute: nativeGroupReadContext(ds) } : {}),
     rootMessageId: sessionAnchorId(ds),
     workingDir: cwd,
     ...(followsDefault ? { resumeInWorkingDir: true as const } : {}),
@@ -38130,7 +38152,7 @@ function setupWorkerHandlers(
                 }),
                 ownsLifecycleMutation,
               ).catch(error => logger.warn(`[${t}] reply-card interrupted HOL drop: ${error.message}`));
-            } else {
+            } else if (!isNonImFailureCardTurnId(msg.turnId)) {
               const releaseClaim = claimSupersededLegacyFailureCard(ds, msg.turnId);
               if (releaseClaim) {
                 void deliverTurnFailureCard(
@@ -41447,7 +41469,7 @@ function setupWorkerHandlers(
                 ...(supersededOriginReplyTarget ? { replyTarget: supersededOriginReplyTarget } : {}),
               }),
               ownsLifecycleMutation).catch(error => logger.warn(`[${t}] reply-card interrupted supersede: ${error.message}`));
-          } else {
+          } else if (!isNonImFailureCardTurnId(msg.turnId)) {
             const releaseClaim = claimSupersededLegacyFailureCard(ds, msg.turnId);
             if (releaseClaim) {
               void deliverTurnFailureCard(
@@ -44727,7 +44749,7 @@ function setupWorkerHandlers(
           const turnId = msg.turnId;
           const noticeId = msg.noticeId;
           if (!ownsLifecycleMutation()) break;
-          if (managedAuxUiSuppressed(turnId, msg.dispatchAttempt)) {
+          if (managedAuxUiSuppressed(turnId, msg.dispatchAttempt) || turnId.startsWith('board:')) {
             // Intentional suppression is terminal; unlike ownership loss it must
             // ACK without UI so the worker can clear its pendingNotice.
             worker.send({ type: 'structured_turn_not_collected_ack', turnId, noticeId });
@@ -44754,6 +44776,7 @@ function setupWorkerHandlers(
           }
           break;
         }
+        if (msg.kind === 'structured_turn_not_collected' && msg.turnId?.startsWith('board:')) break;
         if (msg.kind === 'queued_behind_other_sender') {
           // Good news for the person waiting, not an attention event: no hook.
           if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
@@ -45975,6 +45998,7 @@ function setupWorkerHandlers(
           && !structuredFailedOwnsNotice
           && !nonLarkFailureHandled
           && !recoveryHandled
+          && !isNonImFailureCardTurnId(msg.turnId)
           && replyCardModeFor(ds, msg.turnId) === 'legacy'
           && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
         if (shouldPostFailureCard) {
@@ -48944,6 +48968,7 @@ function setupWorkerHandlers(
               : settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay);
           await historicalSettlement.catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
           if (historicalLegacy
+            && !isNonImFailureCardTurnId(turnId)
             && historicalSupersededCode
             && historicalSupersededFollowUpActive === false
             && !historicalOwnFinal
@@ -49856,8 +49881,12 @@ async function sendSubstituteOwnerFailureNotice(
   target: FrozenSessionReplyTarget | undefined,
   reply: WorkerPoolCallbacks['sessionReply'],
 ): Promise<void> {
-  // No auxiliary Bot message may expose delivery state in a personal DM.
-  if (ds.chatType === 'p2p' && ds.session.substitutePersonalBridge) return;
+  // No auxiliary Bot message may expose delivery state in a personal DM or in
+  // a native group where this Bot is deliberately absent.
+  const nativeGroup = ds.session.nativeGroupSubstitute === true
+    || ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]
+      ?.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true;
+  if (ds.session.substitutePersonalBridge && (ds.chatType === 'p2p' || nativeGroup)) return;
   const noticeUuid = `so_${createHash('sha256')
     .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
     .digest('hex').slice(0, 47)}`;
@@ -53573,6 +53602,7 @@ function forkAdoptWorkerUnmetered(
     sessionId: ds.session.sessionId,
     chatId: ds.chatId,
     chatType: ds.chatType,
+    ...(ds.session.nativeGroupSubstitute ? { nativeGroupSubstitute: nativeGroupReadContext(ds) } : {}),
     rootMessageId: sessionAnchorId(ds),
     structuredNoticeAck: true as const,
     terminalCardEpoch: ds.session.terminalCardEpoch,
