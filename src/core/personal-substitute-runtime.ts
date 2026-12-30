@@ -553,11 +553,18 @@ export function evaluatePersonalSubstituteGate(
   if ((selfChat || humanDm || nativeOwnerDm) && !bare && !configuredPrefix?.text) return denied('prefix_required');
   // Plugin bare admission never weakens native peer proof. Keep the native check
   // after prefix handling so ordinary owner speech still counts as presence.
+  // A user/union-only owner may recover open_id only from the canonical owner
+  // target that matches every supplied sender ID and the provider-verified peer.
+  // Never copy peer.openId directly: guests and contradictory aliases stay closed.
+  const matchedNativeOwner = nativeDirectP2p && !senderOpenId
+    ? personalSubstituteOwnerTargetMatch(mode.targets, sender) : undefined;
+  const nativePeerSenderOpenId = senderOpenId ?? (matchedNativeOwner?.openId
+    && matchedNativeOwner.openId === peer?.peerOpenId ? matchedNativeOwner.openId : undefined);
   if (nativeDirectP2p && (input.bridge?.external !== false || input.bridge.forwarded
       || input.bridge.leadingMention || input.hasAttachments || sender.senderType !== 'user'
       || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
-      || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== senderOpenId))
-      || !matchesPersonalPeer(peer, input.chatId, senderOpenId, boundOwner(mode.targets), !!selfChat))) {
+      || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== nativePeerSenderOpenId))
+      || !matchesPersonalPeer(peer, input.chatId, nativePeerSenderOpenId, boundOwner(mode.targets), !!selfChat))) {
     return denied('sender_ignored');
   }
   if (input.chatType === 'group' && input.bridge && (usesAllInternalGroups(config) || bare)) {

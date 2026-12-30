@@ -18,6 +18,7 @@ import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-subst
 import { personalOwnerDeliveryRequestId, sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
 import { hasNativeP2pSettlement } from '../src/services/session-store.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { freezePersonalSubstituteOwnerDmCardContext } from '../src/core/personal-substitute-owner-dm-card.js';
 import { PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
@@ -48,6 +49,7 @@ const prepare = loadDaemonFunction('prepareSubstituteModeAdmission', {
   ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForReadOnly,
   legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config, resolveBotCodexRpcInput,
   substituteReadOnlySupportReason,
+  freezePersonalSubstituteOwnerDmCardContext,
   isSubstituteEnabledForChat: () => true,
 });
 let directory: string;
