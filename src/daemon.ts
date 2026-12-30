@@ -38122,17 +38122,12 @@ async function handlePrincipalLaneLiveMessage(
     ...(preResolved?.status === 'ready' ? { callerLaneId: preResolved.laneId } : {}),
     ...(parsed.parentId ? { parentId: parsed.parentId } : {}),
   });
+  // Match the in-queue decision below. Only a suggestion targets another
+  // principal's runtime FIFO. Ordinary turns must join their source's pending
+  // key directly: a reused chat anchor can still alias the previous source.
   const referencedRuntimeAnchor = preReference.decision.kind === 'suggestion'
     ? preReference.target?.runtimeRoutingAnchor
-    : preReference.decision.kind === 'route_lane'
-      ? (preReference.provenance?.laneId === preReference.decision.laneId
-          ? sessionStore.getSession(preReference.provenance.sessionId)
-            ?.principalLane?.routingAnchor
-          : preResolved?.status === 'ready'
-            && preResolved.laneId === preReference.decision.laneId
-            ? preResolved.routingAnchor
-            : undefined)
-      : undefined;
+    : undefined;
   const admissionKey = referencedRuntimeAnchor
     ? principalLaneRuntimeAdmissionKey({
         larkAppId: ctx.larkAppId,
