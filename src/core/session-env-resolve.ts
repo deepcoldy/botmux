@@ -5,6 +5,7 @@
  * one-shot CLI process on a bot's behalf, so every path composes the same
  * layers with the same lock context.
  */
+import { resolveSessionCliConfigDir } from './cli-config-dir.js';
 import { validateCodexConfigHome } from '../services/codex-config-home.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import { readRawGlobalSessionEnv } from '../global-config.js';
@@ -164,6 +165,35 @@ export function botOneShotProbeEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotIn
 
 export function botOneShotEnv(base: NodeJS.ProcessEnv, bot: SessionEnvBotInput): NodeJS.ProcessEnv {
   return botOneShotProbeEnv(base, bot).env;
+}
+
+/**
+ * Disk history must follow the managed launch identity at initial discovery,
+ * page refresh and confirmation. Live pane adoption is a separate path.
+ */
+export function resolveAdoptDiscoveryEnv(
+  base: NodeJS.ProcessEnv,
+  bot: SessionEnvBotInput | undefined,
+  session?: Session,
+): NodeJS.ProcessEnv | undefined {
+  if (bot?.cliId === 'atomcode' || bot?.cliId === 'qodercli') {
+    return resolveAtomcodeAdoptEnv(base, bot, session);
+  }
+  if (bot?.cliId !== 'codex') return undefined;
+  // A frozen directory for another CLI cannot name a Codex store.
+  const cli = session?.cliLaunchSnapshot?.cliId ?? session?.cliId;
+  const current = cli && cli !== 'codex' ? undefined : session;
+  const home = resolveSessionCliConfigDir({
+    cliId: 'codex',
+    agentFrozen: current?.agentFrozen,
+    sessionCliConfigDir: current?.cliConfigDir,
+    codexProfileHome: current?.codexProfileHome,
+    botCliConfigDir: bot.cliConfigDir,
+    adoptedFrom: current?.adoptedFrom,
+    cliLaunchSnapshot: current?.cliLaunchSnapshot,
+    cliInstanceBinding: current?.cliInstanceBinding,
+  });
+  return home ? { CODEX_HOME: home } : undefined;
 }
 
 /**

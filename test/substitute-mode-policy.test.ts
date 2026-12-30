@@ -14,14 +14,14 @@ import type { PluginRegistryFile } from '../src/core/plugins/types.js';
 const base = { enabled: true, targets: [{ openId: 'ou_owner' }] };
 
 describe('substitute mode security configuration', () => {
-  it('keeps legacy defaults unchanged and persists only explicit opt-ins', () => {
+  it('keeps default disclosure and persists only explicit opt-ins', () => {
     expect(normalizeSubstituteMode(base)).toEqual({
       enabled: true,
       targets: [{ openId: 'ou_owner' }],
       disclosure: 'prefix',
-      topicGroups: true,
-      topicActiveSessionTrigger: true,
     });
+    expect(normalizeSubstituteMode({ ...base, topicGroups: false, topicActiveSessionTrigger: false }))
+      .toEqual(normalizeSubstituteMode(base));
     expect(normalizeSubstituteMode({
       ...base,
       replyAsOwner: true,

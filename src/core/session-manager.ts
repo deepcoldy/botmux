@@ -1,3 +1,4 @@
+import { usesRoutedConversation, separateSchedule, scheduleRoute } from './codex-model-route.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
@@ -48,12 +49,14 @@ import {
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import {
+  ResourceAppTokenPermissionError,
   ResourceDownloadRefusedError,
   cloneSanitizedAttachmentRefusals,
   type LarkResourceRefusalReason,
   type ResourceDownloadRefusal,
 } from '../im/lark/lark-errors.js';
 import { logger } from '../utils/logger.js';
+import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
@@ -73,6 +76,7 @@ import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
 import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
+import { adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend, type PromptHintFeatureOverrides } from '../adapters/cli/shared-hints.js';
 export { needsFollowUpSessionIdMarker };
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
@@ -141,7 +145,7 @@ import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons }
 import { messageMentionsBot, type MessageResource } from '../im/lark/message-parser.js';
 import { getIdentity, type ResolvedSender } from '../im/lark/identity-cache.js';
 import { capabilityOn } from '../services/trigger-user-auth.js';
-import { isSerialGroupInput } from './trusted-session-controller.js';
+import { isOtherSenderSerialGroupInput, isSerialGroupInput } from './trusted-session-controller.js';
 import {
   activeSessionKey,
   sessionKey,
@@ -911,6 +915,19 @@ export interface DownloadResourcesResult {
   refusals?: ResourceDownloadRefusal[];
 }
 
+export interface DownloadResourcesOptions {
+  /**
+   * Whether the sender's OAuth token may be used after the app token fails.
+   * Defaults to true for human callers. Bot/app senders are forced to false
+   * even if a caller explicitly passes true.
+   */
+  allowUserTokenFallback?: boolean;
+  /** Raw Lark sender_type from the triggering event. */
+  senderType?: string;
+  /** Positive bot classification, including a known peer mislabeled as user. */
+  senderIsBot?: boolean;
+}
+
 export async function downloadResources(
   larkAppId: string,
   messageId: string,
@@ -918,6 +935,7 @@ export async function downloadResources(
   senderOpenId?: string,
   assistantOwnerOpenId?: string,
   storage: 'host' | 'shared' = 'host',
+  options: DownloadResourcesOptions = {},
 ): Promise<DownloadResourcesResult> {
   if (resources.length === 0) return { attachments: [], needLogin: false };
 
@@ -940,6 +958,11 @@ export async function downloadResources(
   }
   let needLogin = false;
   const refusals: ResourceDownloadRefusal[] = [];
+  const senderIsBot = isNonHumanLarkSender({
+    senderType: options.senderType,
+    senderIsBot: options.senderIsBot,
+  });
+  const allowUserTokenFallback = options.allowUserTokenFallback !== false && !senderIsBot;
   let imgIndex = 0, fileIndex = 0, videoIndex = 0;
 
   for (const res of resources) {
@@ -952,6 +975,8 @@ export async function downloadResources(
       // attributed to them rather than to whoever happens to be logged in.
       await downloadMessageResource(larkAppId, resMessageId, res.key, res.type, savePath, senderOpenId,
         { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
+          allowUserTokenFallback,
+          ...(senderIsBot ? { classifyPermissionDenied: true } : {}),
           ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
           ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
       const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key, index };
@@ -963,8 +988,20 @@ export async function downloadResources(
         attachments.push(attachment);
       }
     } catch (err: any) {
-      // Per-failure log stays at info to aid retries.
-      logger.info(`Failed to download ${res.type} ${res.key}: ${err.message}`);
+      // Per-failure log stays at info to aid retries. Bot/app senders can own
+      // card images or cross-app resources that the receiving app token cannot
+      // read; never borrow a human token or flag this as a human /login task.
+      logger.info('resource_download_failed', {
+        event: 'resource_download_failed',
+        appId: larkAppId,
+        messageId,
+        resourceType: res.type,
+        resourceKey: res.key,
+        senderType: options.senderType ?? null,
+        senderIsBot,
+        allowUserTokenFallback,
+        error: err instanceof Error ? err.message : String(err),
+      });
       // A strict substitute root is a security boundary, not an optional
       // best-effort bucket: containment/symlink/provider failures must reach the
       // structured MCP error path instead of looking like "no attachments".
@@ -972,18 +1009,30 @@ export async function downloadResources(
       // (234009 external group / 234038 restricted mode) retain their
       // structured DTO fields (`needLogin` / `refusals`) below so readable text
       // and available sibling attachments stay intact.
-      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
+      // A strict substitute root is a security boundary, not an optional
+      // best-effort bucket: containment/symlink/provider failures must reach the
+      // structured MCP error path instead of looking like "no attachments".
+      // Missing user authorization and deterministic policy refusals retain
+      // their structured DTOs below. For non-human senders the App-Token-only
+      // download is denied by the provider (classified permission error): skip
+      // just that resource and keep siblings/text, matching the human
+      // UserTokenMissingError exemption. Local/containment errors and
+      // transient/ownership failures (503, 234003) are not this error type.
+      const strictRootFailure = process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
         && !(err instanceof UserTokenMissingError)
-        && !(err instanceof ResourceDownloadRefusedError)) {
+        && !(err instanceof ResourceDownloadRefusedError)
+        && !(senderIsBot && err instanceof ResourceAppTokenPermissionError);
+      if (strictRootFailure) {
         throw err;
       }
       // Only prompt /login when the token is genuinely missing or rejected
-      // (UserTokenMissingError). A plain download failure — cross-tenant /
-      // card-image / withdrawn resource that 4xx/5xx's even WITH a valid token
-      // — must NOT be misreported as "missing User Token". (Previously this was
-      // a substring match on the error message, which caught downloadWithUserToken's
-      // own "User Token download failed" text and produced a false /login prompt.)
-      if (err instanceof UserTokenMissingError) {
+      // (UserTokenMissingError) and a human sender may authorize it. A plain
+      // download failure — cross-tenant / card-image / withdrawn resource that
+      // 4xx/5xx's even WITH a valid token — must NOT be misreported as "missing
+      // User Token". (Previously this was a substring match on the error
+      // message, which caught downloadWithUserToken's own "User Token download
+      // failed" text and produced a false /login prompt.)
+      if (err instanceof UserTokenMissingError && allowUserTokenFallback) {
         needLogin = true;
       } else if (err instanceof ResourceDownloadRefusedError) {
         refusals.push({ type: res.type, index, reason: err.reason, code: err.code });
@@ -1886,10 +1935,17 @@ function sessionIsNoTransport(larkAppId?: string, chatId?: string): boolean {
  *  gates the rest of the Botmux-owned envelope copy honours. */
 function renderResponseStyleBlock(
   locale: Locale | undefined,
-  state: { noTransport: boolean; zeroInjection: boolean },
+  state: { noTransport: boolean; zeroInjection: boolean; larkAppId?: string; chatId?: string },
 ): string {
   if (state.noTransport || state.zeroInjection) return '';
-  const contract = resolveResponseStyleContract(locale ?? getDefaultLocale());
+  let contract = resolveResponseStyleContract(locale ?? getDefaultLocale());
+  if (state.larkAppId && state.chatId?.startsWith('oc_')) {
+    try {
+      if (adaptiveRepliesEnabled(getBot(state.larkAppId).config)) {
+        contract = [contract, t('ai.adaptive_replies', undefined, locale)].filter(Boolean).join('\n');
+      }
+    } catch { /* unregistered preview bot */ }
+  }
   // The contract is operator free text rendered into an XML-like envelope.
   // Escape tag-like content so a rule that quotes <user_message> or a closing
   // envelope tag cannot be parsed as envelope structure by Mir's extractor,
@@ -1964,8 +2020,12 @@ export function turnSpeakersForPrompt(
       || !(capabilityOn(policy, 'lark-user') || capabilityOn(policy, 'bytecloud'))) return undefined;
     ds = findActiveBySessionId(sessionId);
     if (!ds || identityStorageModelForDaemonSession(ds) !== 'proven') return undefined;
-    // A serial group queues each message as its own turn: nobody merges into someone else's turn.
-    if (isSerialGroupInput(ds, { requestLarkAppId: larkAppId, senderType: 'user' })) return undefined;
+    // Neither serial mode creates a new multi-person turn: the all-group lane
+    // separates every message, and the other-sender lane only merges follow-ups
+    // from the same person. Never carry another sender's credential guidance
+    // into an input that will run as its own turn.
+    if (isSerialGroupInput(ds, { requestLarkAppId: larkAppId, senderType: 'user' })
+      || isOtherSenderSerialGroupInput(ds, { requestLarkAppId: larkAppId, senderType: 'user' })) return undefined;
   } catch { return undefined; }
   const openIds = (ds.managedTurnOrigin?.speakers ?? []).map(s => s.openId);
   if (sender?.type === 'user' && sender.openId) openIds.push(sender.openId);
@@ -2384,6 +2444,7 @@ export function buildNewTopicBlocks(
   const noTransportOpening = opts?.preview?.noTransport ?? sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const zeroInjectionOpening = zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection);
   const responseStyleBlock = renderResponseStyleBlock(locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport: noTransportOpening,
     zeroInjection: zeroInjectionOpening,
   });
@@ -2891,6 +2952,7 @@ export function buildNewTopicCliInput(
   // Codex App clean sidecar: carry the optional response-style contract under
   // the same noTransport / zero-injection gates as the block envelope above.
   const responseStyleBlock = renderResponseStyleBlock(locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport,
     zeroInjection,
   });
@@ -3200,6 +3262,7 @@ function buildFollowUpBlocksResult(
   // zero-injection rules as the opening turn) so the same text reaches the
   // model on every turn without the caller having to repeat it.
   const responseStyleBlock = renderResponseStyleBlock(opts?.locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport,
     zeroInjection: zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection),
   });
@@ -3399,6 +3462,7 @@ function buildFollowUpContentResult(
     return { content: buildServiceUserPrompt(
       [opts?.sharedGroupContext, content].filter(Boolean).join('\n\n'),
       renderResponseStyleBlock(opts.locale, {
+        larkAppId: opts?.larkAppId, chatId: opts?.chatId,
         noTransport,
         zeroInjection: zeroPromptInjectionForBot(opts.larkAppId, opts.cliId, opts.promptInjection),
       }),
@@ -4069,6 +4133,7 @@ function buildFollowUpCliInputUnmarked(
   // Codex App carries the response-style contract in its clean sidecar, not the
   // visible text, so it rides the same noTransport / zero-injection gates.
   const responseStyleBlock = renderResponseStyleBlock(opts.locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
     zeroInjection,
   });
@@ -5609,6 +5674,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
             queuedActivationTurnId: session.queuedActivationTurnId,
             queuedActivationDispatchAttempt: session.queuedActivationDispatchAttempt,
             queuedActivationResume: session.queuedActivationResume,
+            queuedActivationLocalRejection: session.queuedActivationLocalRejection
+              ? { ...session.queuedActivationLocalRejection }
+              : undefined,
             queuedPrompt: session.queuedPrompt,
             queuedCodexAppText: session.queuedCodexAppText,
             queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
@@ -5627,6 +5695,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           session.queuedActivationTurnId = undefined;
           session.queuedActivationDispatchAttempt = undefined;
           session.queuedActivationResume = undefined;
+          session.queuedActivationLocalRejection = undefined;
           session.queuedPrompt = undefined;
           session.queuedCodexAppText = undefined;
           session.queuedCodexAppMessageContext = undefined;
@@ -5799,6 +5868,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       session.queuedActivationTurnId = undefined;
       session.queuedActivationDispatchAttempt = undefined;
       session.queuedActivationResume = undefined;
+      session.queuedActivationLocalRejection = undefined;
       session.queuedPrompt = undefined;
       session.queuedCodexAppText = undefined;
       session.queuedCodexAppMessageContext = undefined;
@@ -7495,6 +7565,18 @@ export async function executeScheduledTask(
     throw new Error(workingDirSwap);
   }
 
+  // A Bash precondition may provide per-fire context. Keep the durable task and
+  // Dashboard-facing lastUserPrompt unchanged; lastCliInput still records the
+  // exact input sent to the model through the ordinary session lifecycle.
+  const effectivePrompt = additionalPrompt === undefined
+    ? task.prompt
+    : `${task.prompt}\n\n${additionalPrompt}`;
+  // Recheck the current policy after admission waits. A previous run of
+  // this task may have used a different per-fire prompt or exclusion list.
+  const routeForFire = () => scheduleRoute(larkAppId, task.id, task.name + '\n' + effectivePrompt);
+  const incompatible = (target?: DaemonSession) =>
+    !privateDelivery && !!target && usesRoutedConversation(larkAppId, routeForFire(), target);
+
   // --follow-active: keep the last landing point while a human holds it open;
   // otherwise re-target to where a human spoke most recently (persisting the
   // new landing point); with no human-active topic, stay in the landing point
@@ -7514,9 +7596,13 @@ export async function executeScheduledTask(
     // durable after-root instead of interpreting "nothing open" as permission
     // to publish another fresh topic.
     ? { ...task, rootMessageId: awaitingFollowActiveRoot, executionPosition: 'topic', scope: 'thread' }
-    : applyFollowActive(task, { persist: persistLanding, persistRequired: true });
-  const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive, task);
-  const followActiveSessionPending = followActiveFreshTopic || awaitingFollowActiveRoot !== undefined;
+    : applyFollowActive(task, {
+      persist: persistLanding, persistRequired: true,
+      // A routed human topic is not an eligible landing point. Filter before
+      // resolution so the next fire keeps a bot-only isolated topic.
+      listCandidates: chatId => [...sessionStore.findActiveThreadSessionsByChat(chatId)].filter(candidate =>
+        !incompatible(activeSessions.get(sessionKey(candidate.rootMessageId, larkAppId)))),
+    });
 
   const larkClient = await import('../im/lark/client.js');
   const { getChatMode, sendMessage, replyMessage } = larkClient;
@@ -7581,9 +7667,18 @@ export async function executeScheduledTask(
 
   // Prefer the explicit three-state position, with scope/deliver fallbacks for
   // schedules persisted by older versions.
-  const executionPosition = privateDelivery
+  const requestedPosition = privateDelivery
     ? task.executionPosition ?? task.resultDelivery?.position ?? 'top-level'
     : resolveScheduledTaskExecutionPosition(task);
+  // Keep scheduled work out of a manually selected group provider.
+  const isolateSchedule = requestedPosition === 'top-level'
+    ? separateSchedule(larkAppId, task.chatId, routeForFire(), activeSessions.get(sessionKey(task.chatId, larkAppId)))
+    : requestedPosition === 'topic' && !!task.rootMessageId
+      && incompatible(activeSessions.get(sessionKey(task.rootMessageId, larkAppId)));
+  const executionPosition = !privateDelivery && isolateSchedule ? 'new-topic' : requestedPosition;
+  const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive,
+    executionPosition === 'new-topic' && isolateSchedule ? { ...task, executionPosition } : task);
+  const followActiveSessionPending = followActiveFreshTopic || awaitingFollowActiveRoot !== undefined;
   const scope = privateDelivery ? 'chat' : resolveScheduledTaskScope(task);
 
   // Silent execution posts no "🕐 task started" banner / creator notice.
@@ -7616,6 +7711,8 @@ export async function executeScheduledTask(
   // Only park before ownership transfer. Never reinterpret recovery, opening
   // reservations or a possibly accepted copy of this very turn as retryable.
   const busyOwner = (ds: DaemonSession | undefined): boolean => {
+    // A model switch during chat lookup or identity preparation needs fresh routing.
+    if (incompatible(ds)) return true;
     if (!ds?.worker || ds.worker.killed || ds.session.status !== 'active'
       || !runtime?.runId || runtime.trigger !== 'scheduler') return false;
     const reasons = protectedSessionMutationReasons(ds);
@@ -8079,12 +8176,6 @@ export async function executeScheduledTask(
 
   refreshCliVersion(bot.config);
 
-  // A Bash precondition may provide per-fire context. Keep the durable task and
-  // Dashboard-facing lastUserPrompt unchanged; lastCliInput still records the
-  // exact input sent to the model through the ordinary session lifecycle.
-  const effectivePrompt = additionalPrompt === undefined
-    ? task.prompt
-    : `${task.prompt}\n\n${additionalPrompt}`;
   const firePrompt = silent
     ? `${buildSilentScheduleHint(task.name, localeForBot(larkAppId))}\n\n${effectivePrompt}`
     : effectivePrompt;
@@ -8279,6 +8370,15 @@ export async function executeScheduledTask(
           if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
           return 'deferred';
         }
+        if (incompatible(existing)) {
+          // No IPC has happened. Release only this exact admission so restart
+          // recovery cannot classify a known-unsent turn as ambiguous.
+          if (runtime?.runId && runtime.onBeforeDispatch) {
+            releaseUnsentDeferredTarget(task.id, runtime.runId, task.chatId, scheduledTurnId, larkAppId);
+          }
+          if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
+          return 'deferred';
+        }
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
@@ -8384,6 +8484,8 @@ export async function executeScheduledTask(
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
+    const route = routeForFire();
+    if (route) session.codexRouteTaskId = route;
     if (runtime?.runId) {
       const authority = getScheduleAuthorityRecord(task.id, larkAppId);
       applyProgressPolicy(session);
@@ -9758,6 +9860,7 @@ export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: bo
     ds.session.queuedActivationTurnId = undefined;
     ds.session.queuedActivationDispatchAttempt = undefined;
     ds.session.queuedActivationResume = undefined;
+    ds.session.queuedActivationLocalRejection = undefined;
     ds.session.pendingRepoSetup = undefined;
     sessionStore.updateSession(ds.session);
     dashboardEventBus.publish({

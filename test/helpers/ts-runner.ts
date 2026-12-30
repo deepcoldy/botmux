@@ -31,7 +31,7 @@
 
 import { spawn, spawnSync, type ChildProcess, type SpawnOptions, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
 import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 
 /** PATH can contain a DIRECTORY named `node` (mise/n layout). Directories are
  *  X_OK on Unix ("searchable"), so accessSync alone would return them and
@@ -257,7 +257,18 @@ export function spawnSyncNodeJsScript(
   return spawnSync(nodeBin, [script, ...args], options);
 }
 
-/** Spawn a TS/JS script under Node+tsx regardless of the parent runtime. */
+const WORKER_SOURCE = resolve(import.meta.dirname, '../../src/worker.ts');
+/** Loads the production IPC preload and the full worker, then sends `worker_ipc_ready`. */
+export const SOURCE_WORKER_BOOTSTRAP = resolve(import.meta.dirname, 'source-worker-bootstrap.ts');
+const COMPILED_WORKER_BOOTSTRAP = resolve(import.meta.dirname, 'compiled-worker-bootstrap.mjs');
+
+/**
+ * Spawn a TS/JS script under Node+tsx regardless of the parent runtime.
+ *
+ * A full Bun-leg run emits src once up front (scripts/run-bun-tests.mjs) and names
+ * the result here; src/worker.ts and its bootstrap then run from it, the form the
+ * npm package ships, instead of paying seconds of tsx loading on every start.
+ */
 export function spawnNodeTsScript(
   script: string,
   args: readonly string[] = [],
@@ -265,7 +276,15 @@ export function spawnNodeTsScript(
 ): ChildProcess {
   const { autoAcknowledgePersistentTarget = true, ...spawnOptions } = options;
   const { command, prefixArgs } = nodeTsRunnerPrefix();
-  const child = spawn(command, [...prefixArgs, script, ...args], spawnOptions);
+  const compiledWorker = process.env.BOTMUX_TEST_COMPILED_WORKER;
+  const source = resolve(String(spawnOptions.cwd ?? '.'), script);
+  let entry = [...prefixArgs, script];
+  if (compiledWorker && source === WORKER_SOURCE) entry = [compiledWorker];
+  if (compiledWorker && source === SOURCE_WORKER_BOOTSTRAP) {
+    entry = [COMPILED_WORKER_BOOTSTRAP];
+    spawnOptions.env = { ...(spawnOptions.env ?? process.env), BOTMUX_TEST_COMPILED_WORKER: compiledWorker };
+  }
+  const child = spawn(command, [...entry, ...args], spawnOptions);
   attachTargetAckByDefault(child, autoAcknowledgePersistentTarget);
   return child;
 }

@@ -1,3 +1,4 @@
+import { routeModel } from './codex-model-route.js';
 import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
 import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
@@ -180,7 +181,9 @@ export function resolveSessionLaunchModelChoice(
   }
 
   if (cliId !== 'traex' || logicalModel?.trim().toLowerCase() !== TRAEX_AUTO_MODEL_ID) {
-    return { model: logicalModel };
+    const route = cliId === 'codex' && !ds.session.dispatchLaunchSpec && !ds.spawnModelOverride
+      && ds.session.quotaFallback?.cliId !== cliId && !isPinSuspendedForAdopt(ds);
+    return { model: route ? routeModel(ds.session, logicalModel, resolveSessionGroupSettings(ds, cliId).model ?? botCfg?.model) : logicalModel };
   }
   const auto = botCfg?.traexAutoModel;
   if (!auto?.enabled) return {};

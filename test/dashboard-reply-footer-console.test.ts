@@ -9,6 +9,38 @@ import { botProfileCapabilities } from '../src/dashboard/web/providers/profile.j
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe('reply footer controls', () => {
+  it('previews independent detail and total preferences, rolling back an unsuccessful save', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: {} }));
+    const bot: BotDefaultsRow = { larkAppId: 'app_example', cliId: 'pi', replyFooterCostSupported: true };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(CardBehaviorSection, { bot, putCardPref })); });
+    const toggle = (name: string) => renderer.root.findByProps({ 'data-action': 'toggle-' + name });
+    const check = (name: string) => act(async () => toggle(name).props.onChange({ currentTarget: { checked: true } }));
+    const preview = () => renderer.root.findByType('output').children.join('');
+    try {
+      expect(toggle('replyFooterCost').props.checked).toBe(false);
+      await check('replyFooterCost');
+      const compact = { enabled: true, mode: 'compact', currency: 'usd', showSessionTotal: false } as const;
+      expect(putCardPref).toHaveBeenLastCalledWith({ replyFooterCost: compact });
+      expect(preview().match(/\$/g)).toHaveLength(1);
+      expect(preview()).not.toContain('%');
+      await check('turn-total');
+      expect(preview().match(/\$/g)).toHaveLength(2);
+      const select = (field: string, value: string) => act(async () => renderer.root
+        .findByProps({ 'data-input': field }).props.onChange({ currentTarget: { value } }));
+      await select('turn-mode', 'detailed');
+      expect(preview()).toContain('75%');
+      expect(preview().match(/\$/g)).toHaveLength(2);
+      putCardPref.mockResolvedValueOnce({ ok: false, status: 503, body: {} });
+      await select('turn-currency', 'cny');
+      expect(preview()).not.toContain('¥');
+      expect(patchCardPrefsFromBody({ ...bot, replyFooterCost: compact }, {}, { replyFooterBrand: true })
+        .replyFooterCost).toEqual(compact);
+    } finally {
+      await act(async () => renderer.unmount());
+    }
+  });
+
   it('saves independently, rolls back failures and reflects refreshed preferences', async () => {
     let fail = false;
     const putCardPref = vi.fn(async () => ({ ok: !fail, status: fail ? 503 : 200, body: {} }));

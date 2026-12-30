@@ -1,3 +1,7 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { hasSharedCodexEndpoint, sharedCodexCatalogue } from './shared-codex-models.js';
+import { routeMenu, canPickDormantRoute } from '../../core/codex-model-route.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../../core/session-model.js';
 import { modelPinText } from '../../core/model-pin.js';
@@ -329,7 +333,17 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   const configDir = session.cliConfigDir ?? (inheritsLaunchShape ? bot.cliConfigDir : undefined);
   const adopted = !!(ds.adoptedFrom || session.adoptedFrom || ds.initConfig?.adoptMode);
   const key = selectionKeyForBot(cliId, wrapper, launchMode);
-  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
+  // A migrated global Codex session still uses the host's original home.
+  // Honour explicit custom-only choices there, without probing a bound account
+  // or inheriting the bot catalogue across instance/profile boundaries.
+  const binding = session.cliInstanceBinding;
+  const legacyGlobal = bot.customModelsOnly === true && cliId === 'codex'
+    && binding?.source === 'legacy' && binding.cliId === 'codex' && binding.authMode === 'global'
+    && binding.instanceId === null && binding.codexHome === join(homedir(), '.codex')
+    && !configDir && !session.codexProfileHome && !session.codexProfile && !wrapper
+    && !bot.env?.CODEX_HOME && bot.codexAuthSync !== 'isolated';
+  const matchesBot = !adopted && !snapshot && (!binding || legacyGlobal)
+    && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
     && (wrapper?.trim() || '') === (bot.wrapperCli?.trim() || '') && launchMode === bot.cliLaunchMode
     && (!!wrapper || executable === botExecutable) && configDir === bot.cliConfigDir
     && (session.codexProfile ?? undefined) === bot.codexProfile;
@@ -473,6 +487,8 @@ export function resolveEmptyModelHintKey(ds: DaemonSession): string {
 async function resolvedPickerCatalogue(
   appId: string, session?: DaemonSession,
 ): Promise<ResolvedPickerCatalogue> {
+  const local = routeMenu(appId, session?.session);
+  if (local) return local;
   const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
@@ -632,6 +648,7 @@ function pickerModels(
 }
 
 export interface ResolvedPickerData extends ResolvedPickerCatalogue {
+  sharedCodex?: { binding: string; current: string };
   load: ModelPickerLoad;
   customModelsOnly: boolean;
   cliConfigDir: string;
@@ -644,6 +661,22 @@ export interface ResolvedPickerData extends ResolvedPickerCatalogue {
 async function resolvePickerData(
   appId: string, session: DaemonSession | undefined, includeLoad: boolean,
 ): Promise<ResolvedPickerData> {
+  if (session && hasSharedCodexEndpoint(session)) {
+    const live = await sharedCodexCatalogue(session);
+    return {
+      models: live?.models ?? [], replaceBuiltIn: false, load: unknownLoad,
+      customModelsOnly: false, cliConfigDir: '',
+      sharedCodex: live && { binding: live.binding, current: live.current },
+      isCurrent: live?.isCurrent ?? (() => hasSharedCodexEndpoint(session)),
+      canApply: live?.isCurrent ?? (() => false),
+    };
+  }
+  const local = routeMenu(appId, session?.session);
+  if (local) {
+    const isCurrent = () => JSON.stringify(local) === JSON.stringify(routeMenu(appId, session?.session));
+    return { ...local, customModelsOnly: true, cliConfigDir: getBot(appId).config.cliConfigDir ?? '',
+      load: unknownLoad, isCurrent, canApply: isCurrent };
+  }
   let source = pickerSource(appId, session, includeLoad);
   let live: {
     models: readonly string[] | null;
@@ -674,7 +707,8 @@ async function resolvePickerData(
   // After repeated changes display only the current configured/static choices.
   // A card callback can wait for the bot mutation gate after this read.
   const choiceKey = source.choiceKey;
-  const isCurrent = () => pickerSource(appId, session, includeLoad).choiceKey === choiceKey;
+  const isCurrent = () => !(session && hasSharedCodexEndpoint(session))
+    && pickerSource(appId, session, includeLoad).choiceKey === choiceKey;
   const catalogue = pickerModels(source, stable ? live : null, session);
   return {
     models: catalogue.models,
@@ -709,6 +743,8 @@ export function sessionModelChoices(ds: DaemonSession): Promise<readonly string[
  * 非 replace / 不可探测 / 任何异常均返回 null（调用方回退既有校验）。
  */
 export function readSessionStrictModels(ds: DaemonSession): readonly string[] | null {
+  const local = routeMenu(ds.larkAppId, ds.session);
+  if (local) return local.models;
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
@@ -751,6 +787,8 @@ export function authorizeSessionPinModel(
   ds: DaemonSession,
   model: string,
 ): { reason: 'model_not_in_custom_picker' | 'config_selection_changed' } | null {
+  const local = routeMenu(ds.larkAppId, ds.session);
+  if (local) return local.models.includes(model) ? null : { reason: 'model_not_in_custom_picker' };
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
@@ -796,14 +834,16 @@ export function buildSessionModelPickerCard(
   load?: ModelPickerLoad,
   privateRecipient?: string,
   modelLabels?: Readonly<Record<string, string>>,
+  sharedBinding?: string,
 ): string {
+  const shared = hasSharedCodexEndpoint(ds);
   // Only render slugs the inject path would accept: a live-detected catalogue
   // entry with exotic characters must not render into a dead option.
   const cliId = sessionCliId(ds);
   const claude = sessionUsesClaudeCode(ds);
   const claudeEffort = claude ? sessionReasoningControl(ds) : undefined;
   const botConfig = claude || ds.session.modelPin ? getBot(ds.larkAppId).config : undefined;
-  const pin = ds.session.modelPin;
+  const pin = shared ? undefined : ds.session.modelPin;
   const pinView = pin ? resolveSessionModelPinView(ds, botConfig) : undefined;
   const selection = claude ? pin?.model ?? resolveSessionLaunchModel(ds, botConfig) : currentModel;
   const observedModel = claude ? ds.activeModel : currentModel;
@@ -817,7 +857,7 @@ export function buildSessionModelPickerCard(
   const labelScope = selection && !safeModels.includes(selection) ? [selection, ...safeModels] : safeModels;
   const resolvedLabels = resolveModelChoiceLabels(cliId, labelScope, modelLabels);
   const labels = disambiguateCardModelLabels(labelScope, resolvedLabels) ?? resolvedLabels;
-  const effort = !claude && action === 'session_model_pick' ? topicReasoningControl(ds) : undefined;
+  const effort = !shared && !claude && action === 'session_model_pick' ? topicReasoningControl(ds) : undefined;
   // 最终文案（含「当前」标记）再做一轮唯一性保证，避免装饰后缀与某个原始名相撞。
   const currentSuffix = observationIsCurrent ? ` ${t('card.reply_actions.model_current', undefined, loc)}` : '';
   const sessionOptions = uniquifyOptionTexts(safeModels.map(model => ({
@@ -826,6 +866,7 @@ export function buildSessionModelPickerCard(
   })));
   const binding = {
     session_id: ds.session.sessionId, root_id: rootId, lark_app_id: ds.larkAppId, chat_id: ds.chatId,
+    ...(sharedBinding ? { shared_codex_binding: sharedBinding } : {}),
     ...(claude ? { claude_settings_version: claudeSettingsPickerVersion(ds), picker_action: action,
       ...(privateRecipient ? { private_recipient: privateRecipient } : {}) } : {}),
   };
@@ -865,7 +906,8 @@ export function buildSessionModelPickerCard(
         }, loc) } },
         { tag: 'div', text: { tag: 'plain_text', content: t('card.session_settings.scope', undefined, loc) } },
         { tag: 'div', text: { tag: 'plain_text', content: t('card.session_settings.model', undefined, loc) } },
-      ] : [{ tag: 'div', text: { tag: 'plain_text', content: loc === 'en'
+      ] : shared ? [{ tag: 'div', text: { tag: 'plain_text', content: t('card.models.shared_codex', undefined, loc) } }]
+        : [{ tag: 'div', text: { tag: 'plain_text', content: loc === 'en'
         ? 'Choosing a model saves a topic pin. Higher-priority launch overrides remain in effect; otherwise the CLI restarts with conversation history and background terminal tasks stop.'
         : '选择模型会保存话题固定；存在更高优先级覆盖时保留覆盖，否则重启 CLI 并保留对话上下文，后台终端任务会停止。' } }]),
       ...(safeModels.length ? [{
@@ -877,7 +919,7 @@ export function buildSessionModelPickerCard(
           options: sessionOptions.map(option => ({ text: { tag: 'plain_text', content: option.text }, value: option.value })),
           value: { action, ...binding },
         }],
-      }] : [{ tag: 'markdown', content: t(resolveEmptyModelHintKey(ds), undefined, loc) }]),
+      }] : [{ tag: 'markdown', content: t(shared ? 'card.models.shared_unavailable' : resolveEmptyModelHintKey(ds), undefined, loc) }]),
       ...(startupModelOverride ? [{ tag: 'div', text: { tag: 'plain_text',
         content: t('card.session_settings.startup_model_override', undefined, loc) } }] : []),
       ...(pin ? [
@@ -911,7 +953,8 @@ export async function deliverSessionModelPicker(
   reply: (rootId: string, content: string, msgType?: string) => Promise<string>,
 ): Promise<void> {
   const render = (recipient?: string) => buildSessionModelPickerCard(ds, rootId, data.models,
-    ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, action, data.load, recipient, data.modelLabels);
+    data.sharedCodex ? data.sharedCodex.current : ds.activeModel?.trim() || ds.session.model?.trim() || undefined,
+    loc, action, hasSharedCodexEndpoint(ds) ? undefined : data.load, recipient, data.modelLabels, data.sharedCodex?.binding);
   const changed = () => reply(rootId, t('card.models.changed', undefined, loc));
   if (!data.isCurrent()) { await changed(); return; }
   const privateRecipient = sessionUsesClaudeCode(ds) && ds.scope === 'chat' && ds.chatType !== 'p2p'
@@ -938,7 +981,7 @@ export async function showSessionModelPicker(
     notice = t('cmd.session.transfer_in_progress', undefined, loc);
   } else if (sessionUsesClaudeCode(ds) && (!supportsClaudeSessionSettings(ds) || ds.session.principalLane)) {
     notice = t('card.session_settings.unsupported', undefined, loc);
-  } else if ((!ds.worker || ds.worker.killed) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
+  } else if ((!ds.worker || ds.worker.killed) && !canPickDormantRoute(ds) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
     notice = t('daemon.cmd_needs_active_cli', { cmd: '/models' }, loc);
   } else if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
     notice = t('card.reply_actions.model_unsupported', undefined, loc);

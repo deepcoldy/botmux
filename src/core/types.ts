@@ -335,6 +335,10 @@ export interface DaemonSession {
    *  across parked prompt_ready recovery; only an untouched receipt may restore
    *  the previous state. A worker exit/refork makes this generation stale. */
   inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
+  /** 当前会话进程还没报 ready 时，先记下这期间的重启和停止。 */
+  startingWorker?: import('./starting-worker-controls.js').StartingWorkerControls;
+  /** 会话进程新起的 CLI 还没画出第一个输入框（接回还活着的、接管外面在跑的都不算）。 */
+  firstPromptPending?: boolean;
   /** Last confirmed TraeX home of the running CLI generation (memory-only,
    *  never persisted). Updated only on confirmed spawn (`ready`) or correlated
    *  `restart_result: succeeded`, never optimistically on restart IPC send. */
@@ -899,6 +903,17 @@ export interface DaemonSession {
    *  streamCardLabel) and a suspend guard (idle-worker-sweeper: the tasks die
    *  with the CLI). In-memory only. */
   backgroundTaskCount?: number;
+  /** Live Antigravity one-shot `schedule(DurationSeconds)` timer count reported
+   *  by `antigravity_oneshot_timers_sync`. Strictly display-only for the idle
+   *  streaming card header (see streamCardLabel); never blocks execution
+   *  capacity, idle suspend, or close-busy checks. In-memory only. */
+  activeOneShotTimerCount?: number;
+  /** In-memory latch set while a one-shot timer count is live and the card may
+   *  show the timer-wait header. Survives settleBackgroundStateOnCliLoss
+   *  clearing the count during a clean claude_exit, so the worker-exit /
+   *  retirement generation that follows can still repaint the card. Cleared
+   *  on a zero-count sync or after the teardown repaint is scheduled. */
+  oneShotTimerLossPaintPending?: boolean;
   /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
   backgroundOnly?: boolean;
   /** In-memory timestamp (ms) of the latest meaningful execution activity

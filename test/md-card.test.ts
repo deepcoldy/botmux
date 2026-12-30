@@ -313,6 +313,40 @@ describe('buildCardBodyElements', () => {
     ]);
   });
 
+  it.each([
+    ['1.', '   ', '2. next'],
+    ['1. 2.', '      ', '2. next'],
+    ['1) 3. +', '        ', '2) next'],
+    ['- 2.', '     ', '- next'],
+    ['1.\t2.', '       ', '2. next'],
+  ])('keeps same-line numbering %s before a lifted code fence', (markers, indent, next) => {
+    const input = [markers + ' ```js', indent + '  run();', indent + '```', next].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([
+      { tag: 'markdown', content: markers },
+      { tag: 'markdown', content: '```js\n  run();\n```' },
+      { tag: 'markdown', content: next },
+    ]);
+  });
+
+  it('keeps same-line numbering on consecutive nested fences, including an empty one', () => {
+    const input = ['1. 2. ~~~js', '      run();', '      ~~~', '   3. ```', '      ```', '2. next'].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([
+      { tag: 'markdown', content: '1. 2.' },
+      { tag: 'markdown', content: '~~~js\nrun();\n~~~' },
+      { tag: 'markdown', content: '3.' },
+      { tag: 'markdown', content: '```\n```' },
+      { tag: 'markdown', content: '2. next' },
+    ]);
+  });
+
+  it('keeps same-line numbering before indented code without copying a marker from the code', () => {
+    expect(buildCardBodyElements('1. 2.     3. literal\n2. next')).toEqual([
+      { tag: 'markdown', content: '1. 2.' },
+      { tag: 'markdown', content: '```\n3. literal\n```' },
+      { tag: 'markdown', content: '2. next' },
+    ]);
+  });
+
   it('keeps code-only list items and empty code fences', () => {
     expect(buildCardBodyElements('- ```js\n  run();\n  ```\n- ```\n  ```')).toEqual([
       { tag: 'markdown', content: '```js\nrun();\n```' },
@@ -562,6 +596,58 @@ describe('buildCardBodyElements', () => {
         '> Quote B',
       ]);
       expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it.each([
+      ['1. 2.', '2. next'],
+      ['1) 3. +', '2) next'],
+      ['1.\t2.', '2. next'],
+    ])('preserves compact nested list markers before a lifted quote (%s)', (markers, next) => {
+      const out = buildCardBodyElements(`${markers} > quote\n\n${next}`);
+      expect(markdownContents(out)).toEqual([markers, '> quote', next]);
+    });
+
+    it('preserves compact nested list markers before a lifted table', () => {
+      const out = buildCardBodyElements([
+        '1. 2. | A |',
+        '      | - |',
+        '      | x |',
+        '2. next',
+      ].join('\n'));
+      expect(out).toMatchObject([
+        { tag: 'markdown', content: '1. 2.' },
+        { tag: 'table', rows: [{ c0: 'x' }] },
+        { tag: 'markdown', content: '2. next' },
+      ]);
+    });
+
+    it.each([
+      ['-', '1. A'],
+      ['1.', '2. A'],
+    ])('does not copy marker-like table headers after %s into the list prefix', (marker, header) => {
+      const out = buildCardBodyElements([
+        `${marker} ${header} | B`,
+        '    --- | ---',
+        '    x | y',
+      ].join('\n'));
+      expect(out).toMatchObject([
+        { tag: 'markdown', content: marker },
+        { tag: 'table', columns: [{ display_name: header }, { display_name: 'B' }], rows: [{ c0: 'x', c1: 'y' }] },
+      ]);
+    });
+
+    it.each(['- - -', '* * *', '- - - -'])('keeps lifted markers %s from becoming a thematic break', markers => {
+      const indent = ' '.repeat(markers.length + 1);
+      for (const block of ['> quote', `| A |\n${indent}| - |\n${indent}| x |`]) {
+        const out = buildCardBodyElements(`${markers} ${block}`);
+        const prefix = markdownContents(out)[0]!;
+        const tokens = parser.parse(prefix, {});
+        expect(tokens.some(token => token.type === 'hr')).toBe(false);
+        expect(tokens.find(token => token.type === 'inline')?.children?.map(token => token.content).join('')).toBe(markers);
+        expect(out[1]).toMatchObject(block.startsWith('>')
+          ? { tag: 'markdown', content: '> quote' }
+          : { tag: 'table', rows: [{ c0: 'x' }] });
+      }
     });
 
     it('keeps a nested list when a tab crosses the dedent boundary', () => {

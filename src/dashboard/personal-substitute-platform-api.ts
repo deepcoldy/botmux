@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { BotConfig } from '../bot-registry.js';
-import { isPersonalSubstituteDmScope, type PersonalSubstituteGlobalConfig } from '../core/personal-substitute-config.js';
+import type { PersonalSubstituteGlobalConfig } from '../core/personal-substitute-config.js';
 import { PlatformReadInboundSource } from '../core/personal-substitute-inbound-source.js';
 import type { PlatformBinding } from '../platform/binding.js';
 import {
@@ -37,9 +37,6 @@ export async function validatePersonalSubstitutePlatformConfig(
   config: PersonalSubstituteGlobalConfig,
   deps: PersonalSubstitutePlatformApiDeps,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (config.dmScope !== undefined && !isPersonalSubstituteDmScope(config.dmScope)) {
-    return { ok: false, error: 'invalid_personalSubstitute_dmScope' };
-  }
   if (config.enabled !== true || config.transport !== 'platform') return { ok: true };
   const result = await queryPersonalSubstitutePlatformStatus(config, {}, deps);
   if (!result.ok) return result;

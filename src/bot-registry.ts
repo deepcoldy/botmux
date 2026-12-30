@@ -1,4 +1,6 @@
+import { adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
+import { normalizeGuestToolPolicy } from './core/guest-tool-policy.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -22,6 +24,7 @@ import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig 
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
 import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
+import { parseCodexModelRoute, type CodexModelRoute } from './core/codex-route-config.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
@@ -34,6 +37,7 @@ import {
 } from './services/precheck-runner.js';
 import { normalizeLongTaskReminderConfig, type LongTaskReminderConfig } from './services/long-task-reminder-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
+import { normalizeVcMeetingListenerChatPolicy, type VcMeetingListenerChatPolicy } from './services/vc-meeting-listener-chat-policy.js';
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
 import { parseGroupCreationDefaults, type GroupCreationDefaults } from './services/group-creation-options.js';
 import { parseInviteConfig, type InviteConfig } from './services/invite-config.js';
@@ -95,7 +99,7 @@ import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncal
 import { normalizeTraceGroupSettings, type TraceScope } from './utils/trace-group-regex.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
-import { normalizeGroupSerialInput } from './core/group-serial-input.js';
+import { normalizeGroupSerialInput, type GroupSerialInput } from './core/group-serial-input.js';
 import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
@@ -222,6 +226,10 @@ import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from 
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBoardCardConfig } from './core/decision-board/task-board-config.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
+import {
+  normalizeReactionEventTriggerConfig,
+  type ReactionEventTriggerConfig,
+} from './im/lark/reaction-event.js';
 import type {
   VcMeetingConsumerAgentConfig,
   VcMeetingConsumerConfig,
@@ -598,6 +606,8 @@ function normalizeVcMeetingAgentConfig(raw: unknown): VcMeetingAgentConfig | und
   const out: VcMeetingAgentConfig = {};
   const listenerPolicy = normalizeVcMeetingListenerPolicy(entry.listenerPolicy);
   if (listenerPolicy) out.listenerPolicy = listenerPolicy;
+  const listenerChatPolicy = normalizeVcMeetingListenerChatPolicy(entry.listenerChatPolicy);
+  if (listenerChatPolicy) out.listenerChatPolicy = listenerChatPolicy;
   // VC 默认对每个连着飞书的 bot 生效(vcMeetingAgentConfigActive:enabled!==false),
   // 所以 enabled:false 是**显式退出**,必须原样保留——只留 true 会把 false round-trip
   // 成 undefined(=默认开),让"关掉这个 bot 的会议"重载即失效。
@@ -1518,17 +1528,12 @@ export interface SubstituteModeConfig {
    *  - 'quote': quote-reply the trigger message without creating a new topic.
    */
   replyMode?: 'thread' | 'quote';
-  /** 话题群支持：在话题群（chat_mode=topic）里也响应替身触发。替身回合沿话题
-   *  路由进该话题自己的会话（无会话则新开），与普通群「进群 chat-scope 会话」
-   *  同构。缺省 true；显式 false 关闭。 */
-  topicGroups?: boolean;
-  /** 话题里已有本 bot 活跃会话时是否仍触发替身（替身回合注入该会话）。false 时
-   *  回落到原让路行为（@别人=转交别人，保持沉默）。仅话题群路径生效，缺省 true。 */
-  topicActiveSessionTrigger?: boolean;
 }
 
 export interface VcMeetingAgentConfig {
   listenerPolicy?: Partial<VcMeetingListenerPolicy>;
+  /** Controls who is invited to a newly created `会议监听-*` group and who receives group ownership. */
+  listenerChatPolicy?: Partial<VcMeetingListenerChatPolicy>;
   /** Owner opt-in: verified inviters may manage only the invited meeting. Default false. */
   inviterManagementEnabled?: boolean;
   inviterManagementEnabledAt?: number;
@@ -1792,6 +1797,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
+  /** Optional Codex home for /adopt history; never used to configure a worker. */
+  codexAdoptHistoryDir?: string;
   /**
    * 通用启动前缀（按空格拆 token）：worker spawn 时把启动命令拼成
    * `<wrapperCli> <CLI 参数>`（首 token 当 bin 走 PATH 解析），无需 wrapper 脚本、跨系统。
@@ -1833,6 +1840,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   modelDisplayNames?: ModelDisplayNames;
   /** Limit Feishu's model pickers for the configured runtime to customModels. */
   customModelsOnly?: boolean;
+  /** Optional session-only alternate provider for managed Codex terminals. */
+  codexModelRoute?: CodexModelRoute;
   /** Experimental TraeX-only ordered model allowlist used when model=`auto`.
    * The first entry is the core model; later entries are capacity fallbacks.
    * Missing keeps the feature off. */
@@ -1840,7 +1849,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Per-chat defaults captured only by newly created topics. */
   groupDefaultModels?: Record<string, GroupDefaultModels>;
   /** Explicit per-group FIFO for authenticated managed-session IM inputs. Default off; independent of Oncall. */
-  groupSerialInput?: Record<string, boolean>;
+  groupSerialInput?: Record<string, GroupSerialInput>;
   /** Per-group inactivity auto-close; absent entries are disabled. */
   groupIdleClose?: Record<string, GroupIdleCloseSettings>;
   /** Optional TraeX backend variant. Missing inherits TraeX global config. */
@@ -2144,6 +2153,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (see resolveSandboxMode).
    */
   sandbox?: boolean | 'readonly' | 'oncall' | 'scratch' | 'off';
+  /** Authoritative visitor tool policy once explicitly configured. Missing keeps
+   * legacy sandbox/personal-substitute semantics; see core/guest-tool-policy.ts. */
+  guestToolPolicy?: import('./core/guest-tool-policy.js').GuestToolPolicy;
   /** Six flat read-only tool categories. Missing/partial objects default each
    * category to true; explicit false values are preserved. Kept when the mode
    * changes so returning to readonly does not erase the administrator's choices. */
@@ -2727,6 +2739,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterTokens?: boolean;
   /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
   replyFooterTemplate?: string;
+  replyFooterCost?: import('./services/reply-turn-cost.js').ReplyFooterCost;
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
@@ -2744,6 +2757,15 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (undefined) keeps the streaming card. For users who find the live card noisy.
    */
   disableStreamingCard?: boolean;
+  /**
+   * When false, a turn that was explicitly @-mentioned but ended with
+   * BOTMUX_NOTHING_TO_SEND posts no 「已处理完毕」 auto receipt in the chat.
+   * Default (undefined/true) keeps the receipt: it closes the loop for human
+   * mentions so the sender can tell silence apart from a dead bot. Fleets with
+   * heavy bot-to-bot traffic usually turn this off — those receipts are noise.
+   * The required-reply-missing warning is NOT affected by this flag.
+   */
+  silentTurnReceipt?: boolean;
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /** Main controls omitted from live streaming cards. Missing means show all. */
@@ -2848,6 +2870,13 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    */
   doneReactionEmoji?: string;
   /**
+   * Opt-in subscription consumer for Feishu `im.message.reaction.created_v1`.
+   * Off by default (`undefined`). When enabled (`true` or `{ enabled: true, emojis?: string[] }`),
+   * human emoji reactions added to messages authored by this bot wake the
+   * owning active session in the same chat after reusing standard talk auth.
+   */
+  reactionEventTrigger?: ReactionEventTriggerConfig;
+  /**
    * Conversation mode for 1:1 private chats (DMs) with the bot:
    *   - 'thread' (default, stored as undefined): every top-level DM message
    *     starts a fresh thread-scoped session — the official/legacy behavior,
@@ -2925,6 +2954,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * `/card` group-visible & live.
    */
   privateCard?: boolean;
+  /** Opt in to model-selected Feishu bubbles for ordinary replies. */
+  adaptiveReplies?: boolean;
   /**
    * Per-bot opt-in for the compact overflow action menu (open terminal /
    * switch model / close session) on ordinary reply cards. Default
@@ -5326,7 +5357,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
     let readOnlyTools: ReadOnlyToolOptions | undefined;
     let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
+    let guestToolPolicy: BotConfig['guestToolPolicy'];
     try {
+      guestToolPolicy = normalizeGuestToolPolicy(entry.guestToolPolicy);
       readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
       readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
     } catch (e) {
@@ -5972,6 +6005,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // loader requires an exact match so every accepted config is rollback-safe.
       cliPathOverride: entry.cliPathOverride,
       cliConfigDir,
+      codexAdoptHistoryDir: entryCliId === 'codex' ? normalizeCliConfigDir(entry.codexAdoptHistoryDir) : undefined,
       wrapperCli: typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()
         ? entry.wrapperCli.trim()
         : undefined,
@@ -5983,6 +6017,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       customModels: normalizeCustomModels(entry.customModels),
       modelDisplayNames: normalizeModelDisplayNames(entry.modelDisplayNames),
       customModelsOnly: entry.customModelsOnly === true || undefined,
+      codexModelRoute: parseCodexModelRoute(entry.codexModelRoute),
       traexAutoModel,
       groupDefaultModels: normalizeGroupDefaultModels(entry.groupDefaultModels),
       groupSerialInput: normalizeGroupSerialInput(entry.groupSerialInput),
@@ -6068,6 +6103,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // readonly/scratch use their explicit strings; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
+      guestToolPolicy,
       readOnlyTools,
       readOnlyExtensions,
       scratchStorage,
@@ -6242,6 +6278,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
+      // Default ON: only an explicit false silences the explicit-@ no-reply auto receipt.
+      silentTurnReceipt: entry.silentTurnReceipt === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
@@ -6259,7 +6297,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
-      cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
+      cotEnabled: resolveCotConfig(entry),
       cotShowThinking: entry.cotShowThinking === false ? false : undefined,
       // Default ON, same convention as cotEnabled: an absent key means the
       // <sender> tag is injected, so existing prompts are unchanged.
@@ -6286,6 +6324,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
         ? entry.doneReactionEmoji.trim() : undefined,
+      reactionEventTrigger: normalizeReactionEventTriggerConfig(entry.reactionEventTrigger),
       // Default is now 'chat' (flat continuous DM session). Only 'thread' and
       // 'group' are meaningful and persist; 'chat' (and anything else)
       // normalizes to undefined so bots.json stays clean.
@@ -6339,6 +6378,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
+      adaptiveReplies: entry.adaptiveReplies === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
@@ -6538,8 +6578,18 @@ export function readBotSkillPolicy(raw: unknown): BotSkillPolicy | undefined {
  * this compat ships). Removing it restores default-on for any un-migrated
  * key, so bump the floor release if old keys still show up in support.
  */
-export function normalizeCotEnabled(entry?: { cotEnabled?: unknown; thinkingCard?: unknown }): boolean {
-  return typeof entry?.cotEnabled === 'boolean' ? entry.cotEnabled : entry?.thinkingCard !== false;
+type CotSettings = { cotEnabled?: unknown; thinkingCard?: unknown; adaptiveReplies?: boolean; replyCardMode?: string; apiOnly?: boolean };
+export function normalizeCotEnabled(entry?: CotSettings): boolean {
+  if (typeof entry?.cotEnabled === 'boolean') return entry.cotEnabled;
+  if (typeof entry?.thinkingCard === 'boolean') return entry.thinkingCard;
+  return !entry || !adaptiveRepliesEnabled(entry);
+}
+
+// Runtime consumers treat undefined as on. Preserve explicit true when it
+// overrides the adaptive default, including a second dashboard projection.
+export function resolveCotConfig(entry: CotSettings): boolean | undefined {
+  if (!normalizeCotEnabled(entry)) return false;
+  return adaptiveRepliesEnabled(entry) ? true : undefined;
 }
 
 /** Live registry first, disk second, own-bot spawn snapshot for isolated sends. */

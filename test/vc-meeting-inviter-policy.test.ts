@@ -25,7 +25,7 @@ describe('meeting inviter authority', () => {
     expect(createVcMeetingInviterGrant(next, invitation, now + 2)).toBeUndefined();
   });
   it.each([
-    { openId: 'on_union' }, { openId: 'ou_bad_id' }, { eventId: undefined },
+    { openId: 'on_union' }, { openId: 'ou_bad!id' }, { eventId: undefined },
     { invitedAt: undefined }, { invitedAt: now - 2000 }, { invitedAt: now + 120000 },
   ])('rejects unverified/old invitation %j', patch => {
     expect(createVcMeetingInviterGrant(policy, { ...invitation, ...patch }, now)).toBeUndefined();
@@ -72,7 +72,7 @@ describe('native invitation identity extraction', () => {
     { id: { user_id: 'ou_other', union_id: 'on_other' }, user_type: 1 },
     { id: { open_id: 'on_other' }, user_type: 1 },
     { id: { open_id: 123 }, user_type: 1 },
-    { id: { open_id: 'ou_bad_id' }, user_type: 1 },
+    { id: { open_id: 'ou_bad!id' }, user_type: 1 },
     { id: { open_id: ' ou_other ' }, user_type: 1 },
     { id: { open_id: 'ou_other' }, user_type: '1' },
     { id: { open_id: 'ou_other' }, user_type: 10 },

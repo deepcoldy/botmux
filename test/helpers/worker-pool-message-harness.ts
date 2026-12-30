@@ -34,6 +34,7 @@ import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigra
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
 import { getBotBrand } from '../../src/bot-registry.js';
+import { nativeP2pAdmissionWrite } from '../../src/core/personal-substitute-native-p2p-admission.js';
 
 /**
  * Partial `vi.mock('../src/bot-registry.js')` factories omit getBotBrand;
@@ -108,6 +109,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // paths executable. The real flush is covered by the PR's lifecycle/integration
   // tests against the full handler.
   if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
+  // The crash-parked input clause resets the startup-notice latch through this
+  // module-level WeakMap; sliced message clauses cannot see it. An empty map
+  // keeps the optional reset a no-op (the real reset is covered by the full
+  // worker-pool integration test).
+  if (!('parkedWorkerStartupNoticeReset' in scope)) scope.parkedWorkerStartupNoticeReset = new WeakMap();
   // The native_input_consumed clause checks sessionWaiting(ds) to decide
   // whether to run publishWaitingStateChange (when a live working-host
   // previous_turn wait just cleared) or the Dashboard-only publishWaitingPatch.
@@ -119,6 +125,23 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionWaiting' in scope)) scope.sessionWaiting = () => undefined;
   if (!('publishWaitingStateChange' in scope)) scope.publishWaitingStateChange = () => {};
   if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
+  // The startup-failure clauses (claude_exit startup_failure / error /
+  // pre-ready exit) append sandbox guidance through this module-local helper.
+  // Sliced clauses run outside the module scope; these IPC fixtures exercise
+  // their own branch logic, so keep the reason byte-identical. The real
+  // guidance is covered by cli-startup-bwrap-sandbox-hint against the full
+  // worker pool.
+  if (!('withStartupSandboxGuidance' in scope)) {
+    scope.withStartupSandboxGuidance = (
+      _ds: unknown,
+      _botCfg: unknown,
+      reason: string,
+    ) => reason;
+  }
+  // The startup-failure clauses pass the closure-local bot config as an
+  // argument; sliced clauses cannot see it. The default guidance passthrough
+  // ignores it, and tests exercising these clauses normally do not inject it.
+  if (!('botCfg' in scope)) scope.botCfg = {};
   if (!('observeDelivery' in scope)) scope.observeDelivery = observeDelivery;
   if (!('deliveryAttemptCurrent' in scope)) scope.deliveryAttemptCurrent = deliveryAttemptCurrent;
   // The turn_input_rejected sliced branch rolls back the admission identity via
@@ -127,6 +150,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // clause, so wire the real implementations like deliveryAttemptCurrent.
   if (!('rollbackDeliveryAdmissionAttempt' in scope)) scope.rollbackDeliveryAdmissionAttempt = rollbackDeliveryAdmissionAttempt;
   if (!('noteDeliveryAdmissionAttempt' in scope)) scope.noteDeliveryAdmissionAttempt = noteDeliveryAdmissionAttempt;
+  // turn_input_committed evaluates the native-P2P admission predicate; sliced
+  // clauses cannot see worker-pool's import. Reply-card fixtures have no native
+  // policy, so the real pure predicate returns undefined without writing state.
+  if (!('nativeP2pAdmissionWrite' in scope)) scope.nativeP2pAdmissionWrite = nativeP2pAdmissionWrite;
   if (!('confirmDeliveryAdmission' in scope)) scope.confirmDeliveryAdmission = confirmDeliveryAdmission;
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal

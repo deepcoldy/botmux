@@ -16,6 +16,7 @@ import type { CodexAppSteerPolicy } from '../utils/codex-app-steerable.js';
 import { TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { TurnSendLedger } from '../services/turn-send-ledger.js';
 import { privateReplyEnabled } from './private-reply.js';
+import { parseHintTurnId } from './decision-board/hint-turn-id.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { replyTargetKey } from './reply-target.js';
 import { sameChatReplyDestination, samePrivateReplySender } from './turn-absorption.js';
@@ -26,8 +27,8 @@ const ROTATION_SUPERSEDED_ERROR_CODES: ReadonlySet<string> = new Set([
   'pi_session_rotated',
 ]);
 
-/** Local terminal, scheduled, workflow, or maintenance turn IDs never represent
- *  an interactive IM conversation follow-up. */
+/** Local terminal, scheduled, workflow, board-hint, or maintenance turn IDs
+ *  never represent an interactive IM conversation follow-up. */
 export function isLocalOrMaintenanceTurnId(turnId: string | undefined): boolean {
   if (!turnId) return true;
   return turnId.startsWith('local-')
@@ -35,7 +36,20 @@ export function isLocalOrMaintenanceTurnId(turnId: string | undefined): boolean 
     || turnId.startsWith('scheduled-')
     || turnId.startsWith('schedule:')
     || turnId.startsWith('auto-compact:')
-    || turnId.startsWith('wf:');
+    || turnId.startsWith('wf:')
+    || parseHintTurnId(turnId) !== null;
+}
+
+/** Synthetic or Decision Board turn IDs never correspond to a retryable inbound
+ *  IM user message and must not spawn standalone Lark turn-failure cards.
+ *  Non-silent `schedule:` and `wf:` turns still own their own failure notices. */
+export function isNonImFailureCardTurnId(turnId: string | undefined): boolean {
+  if (!turnId) return true;
+  return turnId.startsWith('local-')
+    || turnId.startsWith('codex-local-')
+    || turnId.startsWith('scheduled-')
+    || turnId.startsWith('auto-compact:')
+    || turnId.startsWith('board:');
 }
 
 type CrossChatOrigin = NonNullable<CodexAppDispatchLedgerEntry['crossChatOrigin']>;

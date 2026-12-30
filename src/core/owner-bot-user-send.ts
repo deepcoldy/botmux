@@ -9,10 +9,12 @@
  * 安全边界：
  * - 缺 `im:message.send_as_user`（或表情写权限）时 fail-closed 返回
  *   `missing_bot_user_scope`，**绝不**退化为 Bot 应用身份发送；
+ * - 原生回合的精确回声证据必须在 journal claim 和 POST 前落盘，否则返回
+ *   `echo_evidence_unavailable`，防止回复被轮询器重新识别为问题；
  * - 任何结果/日志都不携带 token、密钥或提供商响应正文。
  */
 import type { BotConfig } from '../bot-registry.js';
-import { logger } from '../utils/logger.js';
+import { createHash } from 'node:crypto';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { isUsableOpenId } from '../utils/open-id.js';
 import {
@@ -30,6 +32,7 @@ import {
   buildOwnerTextPayloadWithSignature,
 } from './owner-send-payload.js';
 import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 
 export type OwnerBotUserBot = Pick<
   BotConfig,
@@ -60,12 +63,17 @@ export interface SendOwnerTextViaPrivateBotInput {
   target: OwnerBotUserSendTarget;
   /** Unsigned body, or a body already carrying the configured signature. */
   text: string;
-  /** Configured signature; non-empty values switch to a rich-post quote block. */
+  /** Configured signature; non-empty values add a final Markdown quote block. */
   ownerSendSignature?: string;
   /** Stable per logical request; hashed into the provider uuid. */
   clientRequestId: string;
   /** Register outbound echo evidence before the POST (personal-substitute guard). */
   echo?: OwnerBotUserEchoRegistration;
+  /** Revalidate local turn authority before persisting echo evidence. No journal
+   * claim or provider effect belongs to this read-only checkpoint. */
+  beforeEcho?(): void;
+  /** Final authority + durable provider-attempt fence, after token resolution. */
+  beforeSend?(identity: OutputProviderRequestIdentity): void;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -80,9 +88,11 @@ export type OwnerBotUserSendErrorCode =
   | 'missing_bot_user_scope'
   | 'request_cancelled'
   | 'bot_user_token_unavailable'
+  | 'echo_evidence_unavailable'
   | 'lark_send_network'
   | `lark_send_http_${number}`
   | 'lark_send_rejected'
+  | 'session_not_current'
   | 'lark_invalid_response';
 
 export type OwnerBotUserAuthErrorCode =
@@ -292,7 +302,7 @@ function responseRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** Send one text or signed rich-post message as the authorizing user. */
+/** Send Markdown as the authorizing user, with deterministic text fallback. */
 export async function sendOwnerTextViaPrivateBot(
   input: SendOwnerTextViaPrivateBotInput,
   overrides: OwnerBotUserDeps = {},
@@ -360,44 +370,53 @@ export async function sendOwnerTextViaPrivateBot(
     return { ok: false, code: 'request_cancelled', providerAttempted: false };
   }
 
-  // Register the exact provider body before the POST, mirroring the platform
-  // sender: a timeout after the provider received the request must still close
-  // the receive-event-beats-receipt window. Persistence failure never changes
-  // delivery semantics. The outbox entry needs a routable chat and an owner
-  // bound to the token holder; otherwise skip the best-effort evidence rather
-  // than writing a record the store would reject on its next cold read.
+  // Register the exact provider body before the journal claim and POST, mirroring
+  // the platform sender. Native polling can beat the receipt alias, so an echo
+  // registration supplied by the personal substitute is mandatory, not advisory.
   if (input.echo) {
+    try { input.beforeEcho?.(); }
+    catch { return { ok: false, code: 'session_not_current', providerAttempted: false }; }
     const echoChatIds = [...new Set(
       (input.echo.chatIds ?? (chatId ? [chatId] : []))
         .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
         .map(id => id.trim()),
     )];
     if (echoChatIds.length === 0) {
-      logger.warn('[owner-bot-user-send] skip echo evidence: no chat id for the outbound message');
-    } else {
-      // The token's authorizing open_id is authoritative; a caller-supplied
-      // different id must not weaken or break sender matching.
-      const registeredOwner = {
-        openId: input.openId,
-        ...(typeof input.echo.owner?.unionId === 'string' && input.echo.owner.unionId
-          ? { unionId: input.echo.owner.unionId }
-          : {}),
-      };
-      try {
-        deps.noteOutbound(
-          input.bot.larkAppId,
-          input.clientRequestId,
-          payload.msg_type,
-          payload.content,
-          echoChatIds,
-          registeredOwner,
-          Date.now(),
-        );
-      } catch (error) {
-        logger.warn(`[owner-bot-user-send] failed to persist outbound echo evidence: ${
-          error instanceof Error ? error.message : String(error)}`);
-      }
+      return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
     }
+    // The token's authorizing open_id is authoritative; a caller-supplied
+    // different id must not weaken or break sender matching.
+    const registeredOwner = {
+      openId: input.openId,
+      ...(typeof input.echo.owner?.unionId === 'string' && input.echo.owner.unionId
+        ? { unionId: input.echo.owner.unionId }
+        : {}),
+    };
+    try {
+      deps.noteOutbound(
+        input.bot.larkAppId,
+        input.clientRequestId,
+        payload.msg_type,
+        payload.content,
+        echoChatIds,
+        registeredOwner,
+        Date.now(),
+      );
+    } catch {
+      return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+    }
+  }
+
+  const requestIdentity: OutputProviderRequestIdentity = {
+    provider: 'lark-send-as-user',
+    providerUuid: uuid,
+    requestFingerprint: createHash('sha256').update(JSON.stringify([url, requestBody])).digest('hex'),
+  };
+  try {
+    input.beforeSend?.(requestIdentity);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
+    return { ok: false, code: 'session_not_current', providerAttempted: false };
   }
 
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;

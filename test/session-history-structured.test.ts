@@ -1,5 +1,7 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decideDashboardAuth, decideWorkbenchH5Auth } from '../src/dashboard/auth.js';
 import { ResourceTooLargeError } from '../src/im/lark/resource-range-download.js';
@@ -11,7 +13,7 @@ import {
   getCardSnapshotEntry,
   recordCardSnapshot,
 } from '../src/dashboard/session-history-card-cache.js';
-import { getDaemonSessionHistoryCache } from '../src/dashboard/session-history-cache.js';
+import { DaemonSessionHistoryCache, getDaemonSessionHistoryCache } from '../src/dashboard/session-history-cache.js';
 import { config } from '../src/config.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 import {
@@ -21,6 +23,7 @@ import {
   buildMediaResponseHeaders,
   buildStructuredHistoryMessage,
   detectMediaMime,
+  enrichStructuredMessages,
   extractHistoryMentions,
   fetchReactionsBatch,
   handleSessionHistoryCardsGet,
@@ -78,6 +81,7 @@ const VALID_PNG = Buffer.from([
 
 afterEach(() => {
   resetSessionHistoryMediaCache();
+  vi.useRealTimers();
 });
 
 describe('session history structured AST & mention parsing', () => {
@@ -756,6 +760,61 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(listSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('bounds concurrent sender enrichment and falls back to known local identities', async () => {
+    vi.useFakeTimers();
+    const rawMessages = [
+      {
+        message_id: 'om_fast_profile', msg_type: 'text', create_time: '1000',
+        sender: { id: 'ou_fast', sender_type: 'user', sender_name: 'Fast Server Name' },
+        body: { content: JSON.stringify({ text: 'fast' }) },
+      },
+      {
+        message_id: 'om_slow_profile', msg_type: 'text', create_time: '1001',
+        sender: { id: 'ou_slow', sender_type: 'user', sender_name: 'Slow Server Name' },
+        body: { content: JSON.stringify({ text: 'slow' }) },
+      },
+      {
+        message_id: 'om_observed_bot', msg_type: 'text', create_time: '1002',
+        sender: { id: 'ou_observed', sender_type: 'app', sender_name: 'Observed Server Name' },
+        body: { content: JSON.stringify({ text: 'bot' }) },
+      },
+    ];
+    const messages = rawMessages.map(raw => buildStructuredHistoryMessage(raw));
+    const getUserProfile = vi.fn(async (_appId: string, userId: string) => {
+      if (userId === 'ou_slow') return new Promise<never>(() => {});
+      return { name: 'Fast Local Profile', avatarUrl: 'https://img/fast' };
+    });
+    const listChatBotMembers = vi.fn(() => new Promise<never>(() => {}));
+    const listObservedBots = vi.fn(() => [{
+      openId: 'ou_observed', name: 'Observed Local Bot', source: 'introduce' as const,
+      firstSeenAt: 1, lastSeenAt: 2,
+    }]);
+
+    let settled = false;
+    const pending = enrichStructuredMessages(messages, {
+      appId: 'cli_history', chatId: 'oc_history',
+      botInfosRaw: [],
+      getUserProfile: getUserProfile as any,
+      listChatBotMembers: listChatBotMembers as any,
+      listObservedBots,
+    });
+    void pending.then(() => { settled = true; });
+    await Promise.resolve();
+
+    expect(getUserProfile).toHaveBeenCalledTimes(2);
+    expect(listChatBotMembers).toHaveBeenCalledWith('cli_history', 'oc_history', { cache: true });
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(settled).toBe(true);
+
+    const enriched = await pending;
+    expect(enriched[0]).toMatchObject({
+      senderName: 'Fast Local Profile', senderAvatar: 'https://img/fast', avatarUrl: 'https://img/fast',
+    });
+    expect(enriched[1]?.senderName).toBe('Slow Server Name');
+    expect(enriched[2]?.senderName).toBe('Observed Local Bot');
+    expect(listObservedBots).toHaveBeenCalledTimes(1);
+  });
+
   it('preserves backwards-compatible response fields, apiOnly hint, pagination cursor, and reaction degradation', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-h1',
@@ -1150,6 +1209,270 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     const textRow = data.messages.find((m: any) => m.messageId === 'om_late_text');
     expect(textRow.content).toBe(PROTECTED_RESULT_PLACEHOLDER);
     expect(textRow.reactions).toEqual([]);
+  });
+
+  it('drops a pre-fence preload projection when the fence starts after the response', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-preload-fence-race', chatId: 'oc_preload_fence_race', scope: 'chat', larkAppId: 'cli_preload_fence',
+    };
+    const raw = {
+      message_id: 'om_preload_fence_race', chat_id: session.chatId, msg_type: 'text', create_time: '1000',
+      sender: { id: 'ou_sender', sender_type: 'user', sender_name: 'Sender' },
+      body: { content: JSON.stringify({ text: 'PRE_FENCE_PRELOAD_SECRET' }) },
+    };
+    let fenceActive = false;
+    let cached: Record<string, unknown> | undefined;
+    let releaseFenceCheck = () => {};
+    const fenceCheckGate = new Promise<void>(resolve => { releaseFenceCheck = resolve; });
+    let markFenceCheckStarted = () => {};
+    const fenceCheckStarted = new Promise<void>(resolve => { markFenceCheckStarted = resolve; });
+    const chatFenceActive = vi.fn(async () => {
+      markFenceCheckStarted();
+      await fenceCheckGate;
+      return fenceActive;
+    });
+    const storeRemote = vi.fn(async (_session: unknown, _appId: string, body: Record<string, unknown>) => {
+      cached = body;
+      return true;
+    });
+    const listSessionMessagesPage = vi.fn(async () => ({ messages: [raw], hasMore: false }));
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+      listSessionMessagesPage: listSessionMessagesPage as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      redactMessage: ((message: any) => {
+        if (!fenceActive) return message;
+        return {
+          message_id: message.message_id, chat_id: message.chat_id, msg_type: 'text',
+          body: { content: JSON.stringify({ text: PROTECTED_RESULT_PLACEHOLDER }) },
+          __protectionFence: true,
+        };
+      }) as any,
+      chatFenceActive,
+      historyCache: { read: vi.fn(async () => cached), storeRemote } as any,
+    };
+
+    const first = makeMockRes();
+    // A raw page cached before the fence must also be ineligible when the next
+    // cache-preferred read arrives; merely skipping the later write is not enough.
+    cached = {
+      ok: true, scope: 'chat', cacheHit: true, hasMore: false,
+      messages: [{
+        messageId: raw.message_id, senderId: 'ou_sender', senderType: 'user', msgType: 'text',
+        content: 'PRE_FENCE_PRELOAD_SECRET', createTime: 1000,
+        parts: [{ type: 'text', text: 'PRE_FENCE_PRELOAD_SECRET' }],
+      }],
+    };
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-preload-fence-race/history?preload=1'),
+      first.res, session.sessionId, deps,
+    );
+    expect(first.json().messages[0].content).toBe('PRE_FENCE_PRELOAD_SECRET');
+    await fenceCheckStarted;
+
+    // The first response is already sent. A fence beginning in this later cache
+    // window must make the whole raw projection ineligible for reuse.
+    fenceActive = true;
+    releaseFenceCheck();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(storeRemote).not.toHaveBeenCalled();
+
+    const second = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-preload-fence-race/history?cache=prefer&preload=1'),
+      second.res, session.sessionId, deps,
+    );
+    expect(JSON.stringify(second.json())).not.toContain('PRE_FENCE_PRELOAD_SECRET');
+    expect(second.json().messages[0]).toMatchObject({
+      content: PROTECTED_RESULT_PLACEHOLDER, protectionFence: true,
+    });
+    expect(listSessionMessagesPage).toHaveBeenCalledTimes(2);
+    expect(storeRemote).not.toHaveBeenCalled();
+
+    const localOnly = makeMockRes();
+    await handleSessionHistoryGet(
+      makeMockReq('/api/sessions/sess-preload-fence-race/history?cache=only&preload=1'),
+      localOnly.res, session.sessionId, deps,
+    );
+    expect(localOnly.json()).toMatchObject({ ok: true, cacheMiss: true, messages: [] });
+    expect(JSON.stringify(localOnly.json())).not.toContain('PRE_FENCE_PRELOAD_SECRET');
+    expect(listSessionMessagesPage).toHaveBeenCalledTimes(2);
+    expect(storeRemote).not.toHaveBeenCalled();
+  });
+
+  it('revalidates memory cache hits after a real protection delivery completes between reads', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-history-delivered-cache-'));
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const protection = new ProtectedResultStore(config.session.dataDir);
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-real-delivered-cache', chatId: 'oc_real_delivered_cache', scope: 'chat', larkAppId: 'cli_real_delivered',
+    };
+    const secret = 'REAL_DELIVERED_PRE_FENCE_RAW';
+    const raw = {
+      message_id: 'om_real_delivered_secret', chat_id: session.chatId, msg_type: 'text', create_time: '1000',
+      sender: { id: 'ou_sender', sender_type: 'user', sender_name: 'Sender' },
+      body: { content: JSON.stringify({ text: secret }) },
+    };
+    const context: ProtectedResultContext = {
+      appId: 'cli_real_delivered', pluginId: 'test-plugin', sessionId: session.sessionId,
+      turnId: 'om_real_delivered_turn', ownerUnionId: 'on_owner', chatId: session.chatId,
+    };
+    const listPage = vi.fn(async () => ({ messages: [raw], hasMore: false }));
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+      listSessionMessagesPage: listPage as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      redactMessage: (message, chatId) => protection.redactMessage(message, chatId),
+      chatFenceActive: chatId => protection.hasActiveChatFence(chatId),
+      historyCache: cache,
+    };
+    const get = async (query: string) => {
+      const out = makeMockRes();
+      await handleSessionHistoryGet(
+        makeMockReq(`/api/sessions/${session.sessionId}/history?${query}`), out.res, session.sessionId, deps,
+      );
+      return out;
+    };
+    try {
+      const warm = await get('preload=1');
+      expect(warm.json().messages[0].content).toBe(secret);
+      await vi.waitFor(async () => {
+        expect(JSON.stringify(await cache.read(session, session.larkAppId!))).toContain(secret);
+      });
+
+      protection.begin(context, 'receipt_real_delivered', 'd'.repeat(64));
+      protection.update(context, 'receipt_real_delivered', {
+        message: { messageId: raw.message_id, kind: 'primary' },
+      });
+      const pendingPrefer = await get('cache=prefer&preload=1');
+      expect(pendingPrefer.json().messages[0].content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+      expect(JSON.stringify(pendingPrefer.json())).not.toContain(secret);
+      const pendingOnly = await get('cache=only&preload=1');
+      expect(pendingOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(pendingOnly.json())).not.toContain(secret);
+
+      // No write race is needed: the whole delivery completes between reads.
+      // A current-fence-only boolean now reads false, but the durable message
+      // record must still prevent the pre-fence memory page from being served.
+      protection.update(context, 'receipt_real_delivered', { status: 'delivered' });
+      const deliveredPrefer = await get('cache=prefer&preload=1');
+      expect(deliveredPrefer.json().messages[0]).toMatchObject({
+        content: PROTECTED_RESULT_PLACEHOLDER, protectedRedacted: true,
+      });
+      expect(JSON.stringify(deliveredPrefer.json())).not.toContain(secret);
+      const deliveredOnly = await get('cache=only&preload=1');
+      expect(deliveredOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(deliveredOnly.json())).not.toContain(secret);
+      expect(listPage).toHaveBeenCalledTimes(3);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('rechecks the durable ledger inside storeRemote after its last awaited read', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-history-store-fence-'));
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const protection = new ProtectedResultStore(config.session.dataDir);
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-real-store-fence', chatId: 'oc_real_store_fence', scope: 'chat', larkAppId: 'cli_real_store',
+    };
+    const secret = 'REAL_STORE_WINDOW_PRE_FENCE_RAW';
+    const raw = {
+      message_id: 'om_real_store_window_secret', chat_id: session.chatId, msg_type: 'text', create_time: '1000',
+      sender: { id: 'ou_sender', sender_type: 'user', sender_name: 'Sender' },
+      body: { content: JSON.stringify({ text: secret }) },
+    };
+    const context: ProtectedResultContext = {
+      appId: 'cli_real_store', pluginId: 'test-plugin', sessionId: session.sessionId,
+      turnId: 'om_real_store_turn', ownerUnionId: 'on_owner', chatId: session.chatId,
+    };
+    const originalRead = cache.read.bind(cache);
+    const originalStoreRemote = cache.storeRemote.bind(cache);
+    let readCalls = 0;
+    let releaseSecondRead = () => {};
+    const secondReadGate = new Promise<void>(resolve => { releaseSecondRead = resolve; });
+    let markSecondReadStarted = () => {};
+    const secondReadStarted = new Promise<void>(resolve => { markSecondReadStarted = resolve; });
+    cache.read = (async (...args: Parameters<typeof cache.read>) => {
+      readCalls += 1;
+      if (readCalls === 2) {
+        markSecondReadStarted();
+        await secondReadGate;
+      }
+      return originalRead(...args);
+    }) as typeof cache.read;
+    let firstStoreResult: boolean | undefined;
+    let storeCalls = 0;
+    let markFirstStoreDone = () => {};
+    const firstStoreDone = new Promise<void>(resolve => { markFirstStoreDone = resolve; });
+    cache.storeRemote = (async (...args: Parameters<typeof cache.storeRemote>) => {
+      const result = await originalStoreRemote(...args);
+      storeCalls += 1;
+      if (storeCalls === 1) {
+        firstStoreResult = result;
+        markFirstStoreDone();
+      }
+      return result;
+    }) as typeof cache.storeRemote;
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+      listSessionMessagesPage: vi.fn(async () => ({ messages: [raw], hasMore: false })) as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      redactMessage: (message, chatId) => protection.redactMessage(message, chatId),
+      chatFenceActive: chatId => protection.hasActiveChatFence(chatId),
+      historyCache: cache,
+    };
+    const get = async (query: string) => {
+      const out = makeMockRes();
+      await handleSessionHistoryGet(
+        makeMockReq(`/api/sessions/${session.sessionId}/history?${query}`), out.res, session.sessionId, deps,
+      );
+      return out;
+    };
+    try {
+      const warm = await get('preload=1');
+      expect(warm.json().messages[0].content).toBe(secret);
+      await secondReadStarted;
+
+      // The response and its fence preflight have completed. Open the durable
+      // fence while the serialized store is paused at its final awaited read.
+      protection.begin(context, 'receipt_real_store_window', 'e'.repeat(64));
+      protection.update(context, 'receipt_real_store_window', {
+        message: { messageId: raw.message_id, kind: 'primary' },
+      });
+      releaseSecondRead();
+      await firstStoreDone;
+      expect(firstStoreResult).toBe(false);
+
+      const pendingPrefer = await get('cache=prefer&preload=1');
+      expect(pendingPrefer.json().messages[0].content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+      expect(JSON.stringify(pendingPrefer.json())).not.toContain(secret);
+      const pendingOnly = await get('cache=only&preload=1');
+      expect(pendingOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(pendingOnly.json())).not.toContain(secret);
+
+      protection.update(context, 'receipt_real_store_window', { status: 'delivered' });
+      const deliveredPrefer = await get('cache=prefer&preload=1');
+      expect(deliveredPrefer.json().messages[0].content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+      expect(JSON.stringify(deliveredPrefer.json())).not.toContain(secret);
+      const deliveredOnly = await get('cache=only&preload=1');
+      expect(deliveredOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(deliveredOnly.json())).not.toContain(secret);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('covers the resolver A-side text with the redactor when B-side is an upgrade fallback', async () => {
@@ -1726,6 +2049,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       expect(preload.status).toBe(200);
       expect(resolvedIds).toEqual([]);
       expect(preload.json().deferredCardCount).toBe(10);
+      expect(historyCache.storeRemote).toHaveBeenCalledTimes(2);
     } finally {
       for (let index = 0; index < 10; index += 1) deleteCardSnapshot(`om_first_cold_${index}`);
     }
@@ -2156,7 +2480,53 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(store).not.toHaveBeenCalled();
   });
 
-  it('serves a bound cached page without Feishu reads and keeps reaction authorization', async () => {
+  it.each(['refresh=1&preload=1', 'preload=1'])('writes a live preload projection back to the daemon cache: %s', async query => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-preload-write', chatId: 'oc_preload_write', scope: 'chat', larkAppId: 'cli_preload_write',
+    };
+    const read = vi.fn(async () => ({
+      ok: true, scope: 'chat', cacheHit: true, hasMore: false,
+      messages: [{ messageId: 'om_cached', msgType: 'text', content: 'cached', parts: [{ type: 'text', text: 'cached' }] }],
+    }));
+    const storeRemote = vi.fn(async () => true);
+    const listSessionMessagesPage = vi.fn(async () => ({
+      messages: [{
+        message_id: 'om_live_preload', msg_type: 'text', create_time: '1000', chat_id: session.chatId,
+        sender: { id: 'ou_sender', sender_type: 'user', sender_name: 'Sender' },
+        body: { content: JSON.stringify({ text: 'live preload' }) },
+      }],
+      hasMore: false,
+    }));
+    const res = makeMockRes();
+
+    await handleSessionHistoryGet(
+      makeMockReq(`/api/sessions/${session.sessionId}/history?limit=25&${query}`),
+      res.res, session.sessionId,
+      {
+        findSessionRecord: () => session,
+        resolveAppId: () => session.larkAppId,
+        isTransportEnabled: () => true,
+        readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+        listSessionMessagesPage: listSessionMessagesPage as any,
+        getUserProfile: vi.fn(async () => null) as any,
+        listChatBotMembers: vi.fn(async () => []) as any,
+        accessRegistry: new SessionHistoryAccessRegistry(),
+        historyCache: { read, storeRemote } as any,
+      },
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.json().messages[0].content).toBe('live preload');
+    expect(res.json().cacheHit).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    expect(listSessionMessagesPage).toHaveBeenCalledTimes(1);
+    expect(storeRemote).toHaveBeenCalledTimes(1);
+    expect(storeRemote.mock.calls[0]?.[2]).toMatchObject({
+      messages: [expect.objectContaining({ messageId: 'om_live_preload', content: 'live preload' })],
+    });
+  });
+
+  it('serves a bound cache-preferred preload without Feishu reads and keeps reaction authorization', async () => {
     const session: SessionHistorySessionRecord = {
       sessionId: 'sess-cache-hit', chatId: 'oc_cache_hit', rootMessageId: 'om_root_cache_hit',
       scope: 'thread', ownerOpenId: 'ou_owner', larkAppId: 'cli_cache_hit',
@@ -2182,7 +2552,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     };
     const cached = makeMockRes();
     await handleSessionHistoryGet(
-      makeMockReq('/api/sessions/sess-cache-hit/history?limit=25&cache=prefer'),
+      makeMockReq('/api/sessions/sess-cache-hit/history?limit=25&cache=prefer&preload=1'),
       cached.res, session.sessionId, deps,
     );
     expect(cached.status).toBe(200);

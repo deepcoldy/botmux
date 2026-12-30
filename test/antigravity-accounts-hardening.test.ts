@@ -19,6 +19,7 @@ import {
   inspectAntigravityAccounts,
   parseAntigravityTokenRaw,
   reconcileActiveAntigravityToken,
+  removeAntigravityAccount,
   rotateAntigravityAccountOnQuotaLimit,
   saveAntigravityAccount,
   setAntigravityAutoRotate,
@@ -444,6 +445,8 @@ describe('antigravity-accounts security & reconcile hardening', () => {
       }));
       expect(() => saveAntigravityAccount('acc2', { ...storeOpts, sourceTokenPath: aliceSource }))
         .toThrow(/已托管在账号 "noemail"/);
+      expect(existsSync(join(vaultDir, 'recovery', 'acc2.json'))).toBe(false);
+      expect(existsSync(aliceSource)).toBe(true);
 
       // No duplicate alias was created, and state.json durably persisted noemail's synced email.
       const persistedState = JSON.parse(readFileSync(statePath, 'utf8'));
@@ -472,12 +475,14 @@ describe('antigravity-accounts security & reconcile hardening', () => {
       writeToken(bobSource, makeTokenJson({ email: 'bob@example.com' }));
       expect(() => saveAntigravityAccount('noemail', { ...storeOpts, sourceTokenPath: bobSource }))
         .toThrow(/--force/);
+      expect(existsSync(join(vaultDir, 'recovery', 'noemail.json'))).toBe(false);
 
       // Attempting to overwrite alias "noemail" with an email-less token WITHOUT --force must also fail.
       const anonSource = join(root, 'anon-isolated.json');
       writeToken(anonSource, makeTokenJson({ accessToken: 'ANON_A', refreshToken: 'ANON_R' }));
       expect(() => saveAntigravityAccount('noemail', { ...storeOpts, sourceTokenPath: anonSource }))
         .toThrow(/--force/);
+      expect(existsSync(join(vaultDir, 'recovery', 'noemail.json'))).toBe(false);
 
       // Synced email metadata was persisted to state.json and vault token remains alice@example.com.
       const persistedState = JSON.parse(readFileSync(statePath, 'utf8'));
@@ -487,7 +492,163 @@ describe('antigravity-accounts security & reconcile hardening', () => {
     });
   });
 
+  describe('recovery cleanup', () => {
+    it('only removes an orphan recovery file for the exact alias spelling', () => {
+      const recovery = join(vaultDir, 'recovery', 'Foo.json');
+      writeToken(recovery, makeTokenJson({ email: 'a@example.com' }));
+      expect(() => removeAntigravityAccount('foo', storeOpts)).toThrow(/尚未托管/);
+      expect(existsSync(recovery)).toBe(true);
+      expect(removeAntigravityAccount('Foo', storeOpts)).toEqual({ removedId: 'Foo', newActiveId: null, wasActive: false });
+      expect(existsSync(recovery)).toBe(false);
+    });
+
+    it('keeps the only copy when a rejected import uses the recovery file itself', () => {
+      writeToken(liveTokenPath, makeTokenJson({ email: 'a@example.com' }));
+      saveAntigravityAccount('acc1', storeOpts);
+      const recovery = join(vaultDir, 'recovery', 'acc2.json');
+      writeToken(recovery, makeTokenJson({ email: 'a@example.com' }));
+      expect(() => saveAntigravityAccount('acc2', { ...storeOpts, sourceTokenPath: recovery })).toThrow(/已托管/);
+      expect(existsSync(recovery)).toBe(true);
+    });
+
+    it('removes recovery with or without an account, keeping missing-account errors after cleanup', () => {
+      const recovery = join(vaultDir, 'recovery', 'acc1.json');
+      writeToken(recovery, makeTokenJson({ email: 'a@example.com' }));
+      expect(removeAntigravityAccount('acc1', storeOpts)).toEqual({ removedId: 'acc1', newActiveId: null, wasActive: false });
+      expect(existsSync(recovery)).toBe(false);
+      expect(existsSync(statePath)).toBe(false);
+      expect(() => removeAntigravityAccount('acc1', storeOpts)).toThrow(/尚未托管/);
+
+      writeToken(liveTokenPath, makeTokenJson({ email: 'a@example.com' }));
+      saveAntigravityAccount('acc1', storeOpts);
+      const orphan = join(vaultDir, 'recovery', 'other.json');
+      writeToken(orphan, makeTokenJson({ email: 'b@example.com' }));
+      expect(removeAntigravityAccount('other', storeOpts)).toEqual({ removedId: 'other', newActiveId: 'acc1', wasActive: false });
+      expect(existsSync(orphan)).toBe(false);
+      expect(() => removeAntigravityAccount('other', storeOpts)).toThrow(/账号不存在/);
+
+      writeToken(recovery, makeTokenJson({ email: 'b@example.com' }));
+      removeAntigravityAccount('acc1', storeOpts);
+      expect(existsSync(recovery)).toBe(false);
+      expect(existsSync(join(vaultDir, 'tokens', 'acc1.json'))).toBe(false);
+    });
+
+    it('never deletes external files through a symlinked recovery directory or leaf', () => {
+      if (process.platform === 'win32') return;
+      const external = join(root, 'external');
+      const target = join(external, 'acc1.json');
+      writeToken(target, makeTokenJson({ email: 'external@example.com' }));
+      const recovery = join(vaultDir, 'recovery');
+      mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+      symlinkSync(external, recovery);
+      writeToken(liveTokenPath, makeTokenJson({ email: 'a@example.com' }));
+      saveAntigravityAccount('acc1', storeOpts);
+      expect(existsSync(target)).toBe(true);
+      expect(() => removeAntigravityAccount('acc1', storeOpts)).toThrow(/凭据快照删除失败/);
+      expect(existsSync(target)).toBe(true);
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).accounts).toEqual([]);
+      rmSync(recovery);
+      mkdirSync(recovery, { mode: 0o700 });
+      symlinkSync(target, join(recovery, 'acc1.json'));
+      removeAntigravityAccount('acc1', storeOpts);
+      expect(existsSync(target)).toBe(true);
+      expect(lstatSync(join(recovery, 'acc1.json'), { throwIfNoEntry: false })).toBeUndefined();
+    });
+
+    it('keeps the recovery copy when synced metadata persistence fails after rejection', async () => {
+      const rec = await runNodeFaultScript<{ err: string; recoveryKept: boolean; sourceKept: boolean }>(root, `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const statePath = ${JSON.stringify(statePath)};
+        const recoveryPath = ${JSON.stringify(join(vaultDir, 'recovery', 'acc2.json'))};
+        const sourcePath = ${JSON.stringify(join(root, 'acc2-source.json'))};
+        const oldToken = ${JSON.stringify(makeTokenJson({ email: 'a@example.com', expiry: '2026-12-20T13:00:00Z' }))};
+        const freshToken = ${JSON.stringify(makeTokenJson({ email: 'a@example.com', accessToken: 'FRESH_A', expiry: '2026-12-20T15:00:00Z' }))};
+        const duplicateToken = ${JSON.stringify(makeTokenJson({ email: 'a@example.com', accessToken: 'ISOLATED_A', expiry: '2026-12-20T16:00:00Z' }))};
+        fs.mkdirSync(${JSON.stringify(dirname(liveTokenPath))}, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(${JSON.stringify(liveTokenPath)}, oldToken, { mode: 0o600 });
+        const svc = await import(${JSON.stringify(SERVICE_IMPORT_URL)});
+        const opts = { ...${JSON.stringify(storeOpts)}, now: () => ${nowMs} };
+        svc.saveAntigravityAccount('acc1', opts);
+        // A later live refresh is synced back before the duplicate check.
+        fs.writeFileSync(${JSON.stringify(liveTokenPath)}, freshToken, { mode: 0o600 });
+        fs.writeFileSync(sourcePath, duplicateToken, { mode: 0o600 });
+
+        const originalRename = fs.renameSync;
+        const realStatePath = fs.realpathSync(statePath);
+        fs.renameSync = function (from, to) {
+          if (String(to) === realStatePath) {
+            throw Object.assign(new Error('injected state rename EIO'), { code: 'EIO' });
+          }
+          return originalRename(from, to);
+        };
+        syncBuiltinESMExports();
+
+        let err = '';
+        try {
+          svc.saveAntigravityAccount('acc2', { ...opts, sourceTokenPath: sourcePath });
+        } catch (e) {
+          err = e instanceof Error ? e.message : String(e);
+        }
+        console.log(JSON.stringify({
+          err,
+          recoveryKept: fs.existsSync(recoveryPath),
+          sourceKept: fs.existsSync(sourcePath),
+        }));
+      `);
+      expect(rec.err).toMatch(/已托管/);
+      expect(rec.sourceKept).toBe(true);
+      // Metadata write failed: the pre-written recovery copy must survive.
+      expect(rec.recoveryKept).toBe(true);
+    });
+  });
+
   describe('reconcileActiveAntigravityToken convergence, rollback & unified self-heal', () => {
+    it.each([
+      ['active_account_identity_conflict', 'acc1', makeTokenJson({ email: 'wrong@example.com' })],
+      ['active_token_expired', 'acc1', makeTokenJson({ email: 'b@example.com', refreshToken: '', expiry: '2020-01-01T00:00:00Z' })],
+      ['active_token_missing', null, null],
+    ] as const)('reports the persisted identity after a candidate changes during selection (%s)', async (error, activeId, replacement) => {
+      writeToken(liveTokenPath, makeTokenJson({ email: 'a@example.com' }));
+      saveAntigravityAccount('acc1', storeOpts);
+      const source = join(root, 'b.json');
+      writeToken(source, makeTokenJson({ email: 'b@example.com' }));
+      saveAntigravityAccount('acc2', { ...storeOpts, sourceTokenPath: source });
+      const before = JSON.parse(readFileSync(statePath, 'utf8'));
+      before.activeId = activeId;
+      before.accounts[0].cooldownUntilMs = nowMs + 60_000;
+      before.accounts[1].cooldownUntilMs = nowMs - 1;
+      writeFileSync(statePath, JSON.stringify(before));
+
+      // 候选通过健康检查后、最终读取前，模拟外部进程替换或移除凭据。
+      const rec = await runNodeFaultScript<{ activeId?: string; email?: string; error?: string }>(root, `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const path = ${JSON.stringify(join(vaultDir, 'tokens', 'acc2.json'))};
+        const replacement = ${JSON.stringify(replacement)};
+        const open = fs.openSync;
+        let reads = 0;
+        fs.openSync = function (file, ...args) {
+          if (file === path && ++reads === 2) {
+            if (replacement === null) fs.unlinkSync(path);
+            else fs.writeFileSync(path, replacement);
+          }
+          return open(file, ...args);
+        };
+        syncBuiltinESMExports();
+        const svc = await import(${JSON.stringify(SERVICE_IMPORT_URL)});
+        const opts = { ...${JSON.stringify(storeOpts)}, now: () => ${nowMs} };
+        console.log(JSON.stringify(svc.reconcileActiveAntigravityToken(opts)));
+      `);
+      const after = JSON.parse(readFileSync(statePath, 'utf8'));
+      expect(after.activeId).toBe(activeId);
+      expect(after.accounts[1].lastUsedAt).toBeUndefined();
+      expect(after.accounts[1].cooldownUntilMs).toBeUndefined();
+      expect(rec.error).toBe(error);
+      expect(rec.activeId).toBe(after.activeId ?? undefined);
+      expect(rec.email).toBe(after.accounts.find((a: { id: string }) => a.id === after.activeId)?.email);
+    });
+
     it('converges corrupt state.json and writeStateLocked failures into { managed: true, error } instead of throwing', async () => {
       writeToken(liveTokenPath, makeTokenJson({ email: 'a@example.com' }));
       saveAntigravityAccount('acc1', storeOpts);

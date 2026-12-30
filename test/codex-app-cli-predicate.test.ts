@@ -52,9 +52,10 @@ describe('codex-app judgement lives behind the predicate in daemon / worker-pool
     const sink = read('src/core/dispatch-output-sink.ts');
     expect(sink.match(/isCodexAppCliId\(ds\.initConfig\?\.cliId\) \|\| isCodexAppCliId\(ds\.session\.cliId\)/g) ?? [])
       .toHaveLength(1);
-    // dispatch 投递路由 + secretary nudge 路由 + 共享工作话题路由 + secretary
-    // 公开回信 reply.public 的回合存活复核（同一条写飞书 output-sink 规则）。
-    expect(daemon.match(/isolatedDispatchOutputSinkAllowed\(ds\)/g) ?? []).toHaveLength(5);
+    // dispatch 投递路由 + 直连派单来源路由入口与其回合围栏 + secretary nudge 路由
+    // + 共享工作话题路由 + secretary 公开回信 reply.public 的回合存活复核
+    // （同一条写飞书 output-sink 规则）。
+    expect(daemon.match(/isolatedDispatchOutputSinkAllowed\(ds\)/g) ?? []).toHaveLength(7);
     expect(daemon.match(/withIsolatedDispatchSinkFence\(/g) ?? []).toHaveLength(3);
     expect(read('src/core/dashboard-ipc-server.ts')).toContain('isolatedDispatchOutputSinkAllowed(ds)');
   });

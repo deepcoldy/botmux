@@ -280,6 +280,33 @@ describe('antigravity-accounts vault & rotation', () => {
     expect(r5).toMatchObject({ outcome: 'rotated', fromId: 'acc3', toId: 'acc1' });
   });
 
+  it('distinguishes keeping the active account from switching to the same survivor on remove', async () => {
+    writeToken(liveTokenPath, makeTokenJson({ email: 'a@example.com' }));
+    saveAntigravityAccount('acc1', storeOpts);
+    const sourceTokenPath = join(root, 'acc2.json');
+    writeToken(sourceTokenPath, makeTokenJson({ email: 'b@example.com' }));
+
+    // Same command and same final state. Only the previously active alias differs.
+    const removeSecond = async () => {
+      const lines: string[] = [];
+      await runAntigravityAccountsCommand(['remove', 'acc2'], {
+        storeOptions: storeOpts, writeOut: line => lines.push(line),
+      });
+      expect(inspectAntigravityAccounts(storeOpts).activeId).toBe('acc1');
+      expect(lines).toHaveLength(1);
+      return lines[0];
+    };
+    saveAntigravityAccount('acc2', { ...storeOpts, sourceTokenPath });
+    const unchanged = await removeSecond();
+    writeToken(join(botmuxDir, 'antigravity-accounts', 'recovery', 'acc2.json'), makeTokenJson({ email: 'b@example.com' }));
+    expect(await removeSecond()).toBe(unchanged);
+
+    saveAntigravityAccount('acc2', { ...storeOpts, sourceTokenPath });
+    useAntigravityAccount('acc2', storeOpts);
+    const switched = await removeSecond();
+    expect(switched).not.toBe(unchanged);
+  });
+
   it('does not blame current activeId when failedAccountId was already removed from vault', () => {
     writeToken(liveTokenPath, makeTokenJson({ email: 'a@example.com' }));
     saveAntigravityAccount('acc1', storeOpts);
@@ -289,7 +316,7 @@ describe('antigravity-accounts vault & rotation', () => {
 
     // Remove acc1 while an old session still remembers failedAccountId='acc1'.
     const rem = removeAntigravityAccount('acc1', storeOpts);
-    expect(rem).toEqual({ removedId: 'acc1', newActiveId: 'acc2' });
+    expect(rem).toEqual({ removedId: 'acc1', newActiveId: 'acc2', wasActive: true });
 
     const rot = rotateAntigravityAccountOnQuotaLimit({
       failedAccountId: 'acc1',

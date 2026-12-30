@@ -420,7 +420,7 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
 });
 
 describe('durablePrimaryActiveTurnSteerCaller — Remote Runner bot lane', () => {
-  function greenRemoteDs(options: { steer?: boolean; activeCaller?: TrustedCaller } = {}): {
+  function greenRemoteDs(options: { steer?: boolean; activeCaller?: TrustedCaller; activeController?: TrustedCaller } = {}): {
     ds: any;
     botCaller: TrustedCaller;
   } {
@@ -445,7 +445,10 @@ describe('durablePrimaryActiveTurnSteerCaller — Remote Runner bot lane', () =>
       initConfig: { backendType: 'remote-runner' },
       worker,
       activeTurnControls: { worker, steer: options.steer ?? true },
-      activeInteractiveTurn: { turnId: 'om_active_b2b', caller: activeCaller, controller: activeCaller },
+      activeInteractiveTurn: {
+        turnId: 'om_active_b2b', caller: activeCaller,
+        controller: options.activeController ?? activeCaller,
+      },
     };
     return { ds, botCaller };
   }
@@ -500,6 +503,64 @@ describe('durablePrimaryActiveTurnSteerCaller — Remote Runner bot lane', () =>
     const human: TrustedCaller = { requestUserOpenId: 'ou_b2b_owner', requestLarkAppId: APP, senderType: 'user', source: 'interactive' };
     const { ds } = greenRemoteDs({ activeCaller: human });
     expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, human)).toBe(human);
+  });
+
+  it('keeps a different human queued instead of substituting the active owner in other-sender mode', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
+    __testOnly_resetBotRegistry();
+    try {
+      parseBotConfigsFromText(JSON.stringify([botEntry({
+        groupSerialInput: { [GROUP_CHAT]: 'others' },
+      })])).forEach(registerBot);
+      const owner: TrustedCaller = {
+        requestUserOpenId: 'ou_b2b_owner', requestLarkAppId: APP,
+        senderType: 'user', source: 'interactive',
+      };
+      const other: TrustedCaller = {
+        requestUserOpenId: 'ou_b2b_other', requestLarkAppId: APP,
+        senderType: 'user', source: 'interactive',
+      };
+      const { ds } = greenRemoteDs({ activeCaller: owner });
+      ds.chatId = GROUP_CHAT;
+      ds.chatType = 'group';
+      expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, other)).toBeUndefined();
+      // The exact active caller keeps the native steer lane.
+      expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, owner)).toBe(owner);
+    } finally {
+      __testOnly_resetBotRegistry();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not let the session controller steer a different active caller in other-sender mode', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
+    __testOnly_resetBotRegistry();
+    try {
+      parseBotConfigsFromText(JSON.stringify([botEntry({
+        groupSerialInput: { [GROUP_CHAT]: 'others' },
+      })])).forEach(registerBot);
+      const active: TrustedCaller = {
+        requestUserOpenId: 'ou_b2b_active', requestLarkAppId: APP,
+        senderType: 'user', source: 'interactive',
+      };
+      const controller: TrustedCaller = {
+        requestUserOpenId: 'ou_b2b_controller', requestLarkAppId: APP,
+        senderType: 'user', source: 'interactive',
+      };
+      const other: TrustedCaller = {
+        requestUserOpenId: 'ou_b2b_other', requestLarkAppId: APP,
+        senderType: 'user', source: 'interactive',
+      };
+      const { ds } = greenRemoteDs({ activeCaller: active, activeController: controller });
+      ds.chatId = GROUP_CHAT;
+      ds.chatType = 'group';
+      expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, controller)).toBeUndefined();
+      expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, other)).toBeUndefined();
+      expect(__testOnly_durablePrimaryActiveTurnSteerCaller(ds, active)).toBe(active);
+    } finally {
+      __testOnly_resetBotRegistry();
+      vi.unstubAllEnvs();
+    }
   });
 });
 

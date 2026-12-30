@@ -26,6 +26,7 @@ import {
 } from '../core/session-discovery.js';
 import { discoverAdoptableZellijSessions } from '../core/zellij-adopt-discovery.js';
 import { discoverAdoptableOrcaSessions } from '../core/orca-adopt-discovery.js';
+import { codexHome } from './codex-paths.js';
 import { enrichAdoptLiveSessions } from './adopt-live-enrich.js';
 
 export type LiveAdoptableSession = AdoptableSession | ZellijAdoptableSession | OrcaAdoptableSession;
@@ -52,6 +53,8 @@ export interface CollectAdoptCandidatesOptions {
 }
 
 export interface AdoptCandidates {
+  /** Invalidate old card pages immediately when the operator sets or clears the override. */
+  codexAdoptHistoryDir?: string | null;
   sessions: LiveAdoptableSession[];
   resumable: ResumableSession[];
   /** The resume cap applied, so the card can show a truncation hint. */
@@ -144,6 +147,19 @@ export async function collectAdoptCandidates(
 }
 
 // ─── Snapshot cache (keyed by card root message id) ─────────────────────────
+
+// A visible root can host more than one session. Keep Codex history and
+// live exclusions scoped to the account whose files were actually scanned.
+// This key is daemon-local and never becomes a card action value.
+export function adoptPickerCacheKey(
+  rootId: string,
+  cliId: string | undefined,
+  ds: DaemonSession | undefined,
+  botEnv: NodeJS.ProcessEnv | undefined,
+): string {
+  if (cliId !== 'codex') return rootId;
+  return JSON.stringify([rootId, ds?.larkAppId, ds?.session.sessionId, botEnv?.CODEX_HOME ?? codexHome()]);
+}
 
 interface CacheEntry {
   at: number;

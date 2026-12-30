@@ -20,6 +20,9 @@ export const LARK_CODE_APP_SCOPE_MISSING = 99991672;
 export const LARK_CODE_USER_SCOPE_MISSING = 99991679;
 /** 通用 OpenAPI 频控（新网关 = HTTP 429，老网关 = HTTP 400）。 */
 export const LARK_CODE_FREQUENCY_LIMITED = 99991400;
+/** 企业本月开放平台 API 调用额度已耗尽（"This month's API call quota has been exceeded."）。
+ *  仅当飞书明确返回 99991403 时成立，不能从裸 HTTP 429 猜测。 */
+export const LARK_CODE_MONTHLY_QUOTA_EXCEEDED = 99991403;
 /** open_id 属于另一个飞书应用（app-scoped），换用同一应用重试永远修不好。 */
 export const LARK_CODE_CROSS_APP_OPEN_ID = 99992361;
 /** Contact API：参数非法 / 无此用户（确定性失败）。 */
@@ -58,6 +61,9 @@ export const LARK_CODE_MESSAGE_INVISIBLE = 230050;
 export const LARK_CODE_CHAT_RATE_LIMITED = 230020;
 /** 卡片内容被拒（含 ErrCode 200570 的无效图片 key 子类，见 card-image-fallback）。 */
 export const LARK_CODE_CARD_CONTENT_REJECTED = 230099;
+/** 飞书 IM 表情回应 `emoji_type` 不受支持或大小写不匹配（reaction type is invalid）。
+ *  确定性参数错误：重试无意义，也不应计入熔断。 */
+export const LARK_CODE_REACTION_TYPE_INVALID = 231001;
 /** 消息内容超出长度上限（"The length of the message content reaches its limit."），
  *  同一份内容重试永远发不出去。 */
 export const LARK_CODE_MESSAGE_CONTENT_TOO_LONG = 230025;
@@ -169,6 +175,26 @@ export class ResourceDownloadRefusedError extends Error {
   }
 }
 
+/**
+ * The receiving app token was definitively denied access to a message
+ * resource (HTTP 400/403, e.g. cross-app/card-image resources) and the caller
+ * opted out of User Token fallback (non-human senders, passive history,
+ * internal tasks). Callers may skip just this resource and keep processing
+ * siblings; this is an upstream permission failure, NOT a local containment
+ * or filesystem error, so strict attachment-root callers can continue.
+ */
+export class ResourceAppTokenPermissionError extends Error {
+  readonly code: number | undefined;
+  readonly status: number;
+
+  constructor(status: number, code?: number, options?: { cause?: unknown }) {
+    super(`App Token download denied for message resource (HTTP ${status}${code !== undefined ? `, code: ${code}` : ''})`, options);
+    this.name = 'ResourceAppTokenPermissionError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 // ─── 带结构化 code 的错误类型 ────────────────────────────────────────────────
 
 /**
@@ -206,6 +232,39 @@ export function larkApiError(
 ): LarkApiError {
   const msg = msgFallback === undefined ? res?.msg : (res?.msg ?? msgFallback);
   return new LarkApiError(`Failed to ${action}: ${msg} (code: ${res?.code})`, res?.code, res?.msg);
+}
+
+function sanitizeReactionEmojiForNotice(emojiType: string): string {
+  return emojiType.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 128) || '(empty)';
+}
+
+/**
+ * Thrown when Feishu rejects an IM reaction `emoji_type` with code `231001`
+ * ("reaction type is invalid"), such as an unsupported name or wrong casing
+ * (`THUMBSDOWN` vs `ThumbsDown`, `FIRE` vs `Fire`, `HUNDRED` vs `Hundred`).
+ * Deterministic failure: never retryable and never trips the circuit breaker.
+ */
+export class LarkInvalidReactionError extends LarkApiError {
+  readonly emojiType: string;
+  readonly httpStatus: number | undefined;
+
+  constructor(
+    emojiType: string,
+    options?: { larkMsg?: string; httpStatus?: number },
+  ) {
+    const safeEmoji = sanitizeReactionEmojiForNotice(emojiType);
+    super(
+      `Feishu rejected reaction emoji_type "${safeEmoji}" (code: ${LARK_CODE_REACTION_TYPE_INVALID}): unsupported or wrong case. `
+        + 'Feishu emoji_type names are case-sensitive (e.g. THUMBSUP, ThumbsDown, Fire, Hundred, GoGoGo, DONE).',
+      LARK_CODE_REACTION_TYPE_INVALID,
+      options?.larkMsg,
+    );
+    this.name = 'LarkInvalidReactionError';
+    this.emojiType = safeEmoji;
+    this.httpStatus = typeof options?.httpStatus === 'number' && Number.isFinite(options.httpStatus)
+      ? options.httpStatus
+      : undefined;
+  }
 }
 
 // ─── 错误码提取 ──────────────────────────────────────────────────────────────
@@ -260,6 +319,27 @@ const CHAT_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([
 export function larkChatUnavailableCode(err: unknown): number | undefined {
   const code = extractLarkBusinessCode(err);
   return code !== undefined && CHAT_UNAVAILABLE_CODES.has(code) ? code : undefined;
+}
+
+/** Whether an error carries explicit structured evidence of Feishu/Lark monthly
+ *  OpenAPI call quota exhaustion (`99991403`). Checks only structured numeric
+ *  codes (`response.data.code`, `LarkApiError.code`, or `larkCode`) so a bare
+ *  HTTP 429 or arbitrary text mentioning `99991403` can never trigger it. */
+export function isLarkMonthlyQuotaExceededError(err: unknown): boolean {
+  const structured = structuredLarkCode(err);
+  if (structured === LARK_CODE_MONTHLY_QUOTA_EXCEEDED) return true;
+  if (err && typeof err === 'object') {
+    const larkCode = (err as { larkCode?: unknown }).larkCode;
+    if (larkCode === LARK_CODE_MONTHLY_QUOTA_EXCEEDED) return true;
+  }
+  return false;
+}
+
+/** Whether a Lark error specifically reports an invalid/unsupported reaction
+ *  `emoji_type` (`231001`, "reaction type is invalid"). */
+export function isInvalidReactionLarkError(err: unknown): boolean {
+  return err instanceof LarkInvalidReactionError
+    || extractLarkBusinessCode(err) === LARK_CODE_REACTION_TYPE_INVALID;
 }
 
 /** Whether a Feishu send/reply/patch error specifically reports an invalid user

@@ -70,9 +70,6 @@ export function normalizeSubstituteMode(
     enabled,
     targets,
     disclosure: rec.disclosure === 'none' ? 'none' : 'prefix',
-    // 话题群相关开关都是「显式 false 才关」——缺省（旧配置 / 旧客户端 PUT）落在开。
-    topicGroups: rec.topicGroups !== false,
-    topicActiveSessionTrigger: rec.topicActiveSessionTrigger !== false,
   };
   if (rec.ignoreMentionsBetweenTargets === true) out.ignoreMentionsBetweenTargets = true;
   if (Array.isArray(rec.ignoredSenderOpenIds)) {
@@ -99,4 +96,34 @@ export function normalizeSubstituteMode(
     if (signature && signature.length <= OWNER_SEND_SIGNATURE_MAX) out.ownerSendSignature = signature;
   }
   return out;
+}
+
+const SUBSTITUTE_MODE_OWNED_KEYS = [
+  'enabled', 'targets', 'disclosure', 'ignoreMentionsBetweenTargets',
+  'ignoredSenderOpenIds', 'chats', 'excludedChats', 'keywords', 'replyMode',
+  'disableControlCard', 'replyAsOwner', 'readOnlyTools', 'ownerSendSignature',
+] as const;
+const SUBSTITUTE_MODE_RETIRED_KEYS = ['topicGroups', 'topicActiveSessionTrigger'] as const;
+
+/** Strip only the explicitly retired per-Bot topic switches. */
+export function stripRetiredSubstituteModeFields<T extends Record<string, unknown>>(raw: T): T {
+  const next = { ...raw };
+  for (const key of SUBSTITUTE_MODE_RETIRED_KEYS) delete next[key];
+  return next;
+}
+
+/** Replace every currently owned value inside the latest locked raw block while
+ * preserving future keys. Retired keys are deleted rather than mistaken for
+ * future fields. Returning undefined removes an otherwise empty block. */
+export function replaceSubstituteModeRawBlock(
+  raw: unknown,
+  normalized: SubstituteModeConfig | undefined,
+): Record<string, unknown> | undefined {
+  const next = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? { ...raw as Record<string, unknown> }
+    : {};
+  for (const key of SUBSTITUTE_MODE_OWNED_KEYS) delete next[key];
+  for (const key of SUBSTITUTE_MODE_RETIRED_KEYS) delete next[key];
+  if (normalized) Object.assign(next, normalized);
+  return Object.keys(next).length ? next : undefined;
 }

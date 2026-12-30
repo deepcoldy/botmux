@@ -51,6 +51,20 @@ describe('botmux steward CLI', () => {
     });
   });
 
+  it('forwards the explicit plain-text opt-out and documents the Markdown default', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', '**literal**', '--plain',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toMatchObject({ text: '**literal**', plain: true });
+
+    const help = fixture();
+    expect(await runStewardCommand(['send-as-owner', '--help'], help.deps)).toBe(0);
+    expect(help.stdout()).toContain('Markdown');
+    expect(help.stdout()).toContain('--plain');
+    expect(help.resolveSession).not.toHaveBeenCalled();
+  });
+
   it('rejects bot mentions on replies before touching IPC', async () => {
     const f = fixture();
     expect(await runStewardCommand([
@@ -132,6 +146,7 @@ describe('botmux steward CLI', () => {
     for (const argv of [
       ['unknown'], ['sessions', '--all-machines', '--machine', 'm'], ['send-as-owner', '--text', 'a', '--content-file', 'f'],
       ['session-messages', '--limit', '10'], ['send-as-owner', '--chat-id', 'oc_a', '--wat'],
+      ['send-as-owner', '--chat-id', 'oc_a', '--text', 'a', '--plain=yes'], ['sessions', '--plain'],
     ]) {
       const f = fixture();
       expect(await runStewardCommand(argv, f.deps)).toBe(2);

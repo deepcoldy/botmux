@@ -4,6 +4,7 @@ import {
   bindPrincipalLaneAdmissionKeys,
   principalLanePendingAdmissionKey,
   principalLaneRuntimeAdmissionKey,
+  samePrincipalLaneAdmissionQueue,
   withPrincipalLaneAdmission,
   withRevalidatedPrincipalLaneAdmission,
 } from '../src/core/principal-lane-admission.js';
@@ -106,6 +107,27 @@ describe('withPrincipalLaneAdmission', () => {
     release();
     await Promise.all([first, follower]);
     expect(order).toEqual(['materialize', 'published', 'follower']);
+  });
+
+  it('allows a reused anchor to move only after the last admission leaves the old FIFO', async () => {
+    const bindNext = () => bindPrincipalLaneAdmissionKeys('new-source', 'chat');
+    let follower!: Promise<void>;
+    await withPrincipalLaneAdmission('old-source', () => {
+      bindPrincipalLaneAdmissionKeys('old-source', 'chat');
+      expect(bindNext).toThrow();
+      follower = withPrincipalLaneAdmission('chat', () => {
+        // The publishing turn has left, but the queued runtime turn still
+        // owns the old FIFO. A failure must also release the last admission.
+        expect(bindNext).toThrow();
+        expect(samePrincipalLaneAdmissionQueue('chat', 'old-source')).toBe(true);
+        throw new Error('turn failed');
+      });
+    });
+    await expect(follower).rejects.toThrow('turn failed');
+
+    await withPrincipalLaneAdmission('new-source', bindNext);
+    expect(samePrincipalLaneAdmissionQueue('chat', 'new-source')).toBe(true);
+    expect(samePrincipalLaneAdmissionQueue('chat', 'old-source')).toBe(false);
   });
 
   it('releases a stale foreign key and re-enters the final lane FIFO', async () => {

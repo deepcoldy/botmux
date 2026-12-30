@@ -6,6 +6,7 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import { outputDeliveryJournal } from './output-delivery-journal.js';
 import { resolvePostBody } from '../im/lark/message-parser.js';
 import { personalCardFingerprint, storedCardFingerprint } from './personal-substitute-card-echo.js';
+import { ownerMarkdownTextPostNodes } from '../core/owner-send-markdown-post.js';
 
 type OwnerOutboundEntry = {
   chatIds: string[];
@@ -464,7 +465,14 @@ function canonicalOutboundValue(value: unknown, mentions: readonly OwnerOutbound
   if (!value || typeof value !== 'object') return value;
   let record = value as Record<string, unknown>;
   const nodeTag = record.tag;
-  if (nodeTag === 'md' && typeof record.text === 'string') {
+  if (nodeTag === 'text' && typeof record.text === 'string') {
+    // A safely neutralized literal at tag and its provider-decoded visible text
+    // are the same evidence value; neither becomes an at identity here.
+    const text = record.text
+      .replace(/&lt;(\/?at\b[^>]*?)&gt;/gi, (_match, tag) => `<${tag}>`)
+      .replace(/&lt;(?=\/?at\b)/gi, '<');
+    record = { ...record, text };
+  } else if (nodeTag === 'md' && typeof record.text === 'string') {
     // #6183 emits the signature as a quote md node. Lark GET exposes the same
     // visible text in a text node, dropping both the md tag and quote markers.
     record = { ...record, tag: 'text', text: record.text.replace(/^> ?/gm, '') };
@@ -499,12 +507,12 @@ function canonicalOutboundNode(node: unknown, mentions: readonly OwnerOutboundMe
     const id = match[1] ?? match[2];
     if (!id) continue;
     const before = visible.slice(cursor, match.index);
-    if (before) nodes.push({ tag: 'text', text: before });
+    if (before) nodes.push(...ownerMarkdownTextPostNodes(before));
     nodes.push({ tag: 'at', user_id: id });
     cursor = match.index + match[0].length;
   }
   const tail = visible.slice(cursor);
-  if (tail) nodes.push({ tag: 'text', text: tail });
+  if (tail) nodes.push(...ownerMarkdownTextPostNodes(tail));
   return nodes.length ? nodes : [{ tag: 'text', text: visible }];
 }
 

@@ -579,6 +579,39 @@ describe('createBackendGenerationFence / fenceToGeneration', () => {
     expect(handleExit).toHaveBeenCalledWith('gen-2', 1, 15);
   });
 
+  it('only forwards Riff access URLs from the current backend with the live turn identity (#6413)', () => {
+    function urlBackend() {
+      let emit: (url: string) => void;
+      return {
+        onAccessUrl(cb: (url: string) => void) { emit = cb; },
+        publish(url: string) { emit(url); },
+      };
+    }
+    const first = urlBackend(), second = urlBackend();
+    const scope = {
+      backend: first as ReturnType<typeof urlBackend> | null,
+      send: vi.fn(),
+      bindSessionRuntimeCallback: (callback: (url: string) => void) => callback,
+      currentBotmuxTurnId: 'first',
+      currentBotmuxDispatchAttempt: 1,
+    };
+    const wire = loadWorkerFunction<(backend: typeof first) => void>('wireBackendAccessUrl', scope);
+    wire(first);
+    first.publish('https://example.com/first');
+    scope.backend = null;
+    first.publish('https://example.com/after-kill');
+    scope.backend = second;
+    wire(second);
+    scope.currentBotmuxTurnId = 'replacement';
+    scope.currentBotmuxDispatchAttempt = 2;
+    second.publish('https://example.com/second');
+    first.publish('https://example.com/stale');
+    expect(scope.send.mock.calls).toEqual([
+      [{ type: 'riff_access_url', accessUrl: 'https://example.com/first', turnId: 'first', dispatchAttempt: 1 }],
+      [{ type: 'riff_access_url', accessUrl: 'https://example.com/second', turnId: 'replacement', dispatchAttempt: 2 }],
+    ]);
+  });
+
   it('fenceToGeneration returns the wrapped return value when current and undefined when stale', () => {
     const a = { id: 'a' };
     const b = { id: 'b' };
