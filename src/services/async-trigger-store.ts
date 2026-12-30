@@ -141,8 +141,10 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
   const status = value.status;
   if (status !== 'pending' && status !== 'completed' && status !== 'failed' && status !== 'interrupted') return false;
   if (!isFiniteNumber(value.createdAt)) return false;
+  if ((status === 'completed' || value.completedAt !== undefined) && !isFiniteNumber(value.completedAt)) return false;
+  if ((status === 'interrupted' || value.interruptedAt !== undefined) && !isFiniteNumber(value.interruptedAt)) return false;
+  if ((status === 'failed' || value.failedAt !== undefined) && !isFiniteNumber(value.failedAt)) return false;
   if (status === 'failed') {
-    if (!isFiniteNumber(value.failedAt)) return false;
     if (value.reason === 'dispatch_unknown') {
       if (value.errorCode !== 'no_output') return false;
       if (value.terminalErrorCode !== undefined) return false;
@@ -153,8 +155,6 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
       return false;
     }
   }
-  if (status === 'completed' && !isFiniteNumber(value.completedAt)) return false;
-  if (status === 'interrupted' && !isFiniteNumber(value.interruptedAt)) return false;
   // steerParkedBy only makes sense on a parked-pending steer member; a present
   // non-string/empty value is a corrupt marker (fail-closed, like the fields
   // above), and it must never ride a terminal record.
@@ -212,10 +212,21 @@ function assertWritableEntry(sessionId: string, triggerId: string, prev: unknown
   }
 }
 
+// Writes replace every entry, including siblings and owner-only backfills. Refuse to
+// turn a non-finite number into null, but leave unrelated, round-trippable records alone.
+function serializeFile(file: AsyncTriggerFile): string {
+  return JSON.stringify(file, (_key, value: unknown) => {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new Error('corrupt async-trigger file (non-finite number)');
+    }
+    return value;
+  }, 2);
+}
+
 function save(sessionId: string, file: AsyncTriggerFile): boolean {
   ensureDir();
   try {
-    atomicWriteFileSync(getFilePath(sessionId), JSON.stringify(file, null, 2), { followTargetSymlink: false });
+    atomicWriteFileSync(getFilePath(sessionId), serializeFile(file), { followTargetSymlink: false });
     return true;
   } catch (err) {
     logger.debug(`Failed to persist async trigger results for ${sessionId}: ${err}`);
@@ -228,7 +239,7 @@ function save(sessionId: string, file: AsyncTriggerFile): boolean {
  *  a lost dispatch_unknown record as a hard error. */
 function saveStrict(sessionId: string, file: AsyncTriggerFile): void {
   ensureDir();
-  atomicWriteFileSync(getFilePath(sessionId), JSON.stringify(file, null, 2), {
+  atomicWriteFileSync(getFilePath(sessionId), serializeFile(file), {
     durable: true,
     followTargetSymlink: false,
   });
@@ -256,6 +267,7 @@ export function recordPending(sessionId: string, triggerId: string, createdAt: n
         // Ownerless legacy file with an existing trigger: backfill ownership
         // without overwriting the existing result or moving latestTriggerId.
         if (!file.ownerLarkAppId && ownerLarkAppId) {
+          assertWritableEntry(sessionId, triggerId, file.results[triggerId]);
           file.ownerLarkAppId = ownerLarkAppId;
           save(sessionId, file);
         }
