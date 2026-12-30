@@ -1,0 +1,141 @@
+import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
+import { expect, it, vi } from 'vitest';
+import { publicConversation } from '../src/im/lark/public-conversation.js';
+import { buildNewTopicCliInput, buildFollowUpCliInput } from '../src/core/session-manager.js';
+import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+
+const turn = { app: 'cli_app', chat: 'oc_chat', id: 'om_now', time: 60, thread: 'omt_here', root: 'om_root', parent: 'om_parent' };
+function row(name: string, time: number, extra = {}) {
+  return { chat_id: turn.chat, message_id: 'om_' + name, create_time: String(time),
+    sender: { sender_type: 'user', sender_name: 'A' }, msg_type: 'text',
+    body: { content: JSON.stringify({ text: name }) }, ...extra };
+}
+const root = row('root', 30, { thread_id: turn.thread, msg_type: 'image', body: { content: '{"image_key":"img_root"}' } });
+const parent = row('parent', 50, { thread_id: turn.thread, root_id: turn.root,
+  msg_type: 'post', body: { content: JSON.stringify({ title: '', content: [[
+    { tag: 'text', text: 'Traceback' + 'x'.repeat(5200) + 'ConnectError' }, { tag: 'img', image_key: 'img_post' },
+  ]] }) } });
+function fixtures() {
+  const answer = buildTurnReplyCard({
+    larkAppId: turn.app, sessionId: 's', turnId: 't', mode: 'unified',
+    chatId: turn.chat, rootId: turn.root, version: 1, phase: 'working', createdAtMs: 1,
+    progress: ['private-progress'], tools: [{ id: 't', name: 'Read', result: 'private-result' }],
+    finalCard: buildCanonicalFinalReplyCard({ markdown: 'visible-answer' }),
+  }, { showProcess: true, showToolResults: true, canStop: true, showLiveUsage: true });
+  const bot = row('bot', 34, { thread_id: turn.thread, sender: { sender_type: 'app', id: turn.app },
+    msg_type: 'interactive', body: { content: answer } });
+  return {
+    detail: vi.fn(async (id: string) => [root, parent, bot].find(m => m.message_id === id)),
+    group: vi.fn(async (_before: number) => [row('background', 15), row('other-topic', 16, { thread_id: 'omt_else' }),
+      row('deleted', 18, { deleted: true }), row('late', 31)]),
+    thread: vi.fn(async () => [root, bot, row('owner-reply', 37, { thread_id: turn.thread }), parent,
+      ...[{ is_recalled: true }, { visible_to: ['ou_one'] }, { chat_id: 'oc_other' },
+        { root_id: 'om_another' }, { sender: { sender_type: 'app', id: 'other' } },
+        { message_id: turn.id }, { create_time: '70' }].map((extra, i) =>
+        row('private-' + i, 54, { thread_id: turn.thread, ...extra }))]),
+    image: vi.fn(async (_id: string, key: string) => ({ type: 'image' as const, path: '/' + key, name: key })),
+  };
+}
+
+it('joins pre-topic, root, direct quote, public answer and images for both Codex entry points', async () => {
+  const api = fixtures();
+  const memory = await publicConversation(turn, async () => true, () => api);
+  expect(api.group).toHaveBeenCalledWith(30);
+  expect(api.image.mock.calls).toEqual([['om_parent', 'img_post'], ['om_root', 'img_root']]);
+  const opening = buildNewTopicCliInput('question', 's', 'codex-app', undefined, memory.images,
+    undefined, undefined, undefined, undefined, 'zh', undefined, { codexAppMessageContext: memory.body });
+  const follow = buildFollowUpCliInput('follow-up', 's2', {
+    cliId: 'codex-app', attachments: memory.images, codexAppMessageContext: memory.body,
+    substituteTrigger: { target: { openId: 'ou_owner' }, personalSubstitute: true, customPrompt: 'owner-only' },
+  });
+  for (const payload of [opening, follow]) {
+    const ctx = payload.codexAppInput!;
+    expect(ctx.localImages?.map(i => i.path)).toEqual(['/img_post', '/img_root']);
+    const chunks = Object.entries(ctx.additionalContext!).filter(([key]) => key.startsWith('botmux_message_context'));
+    expect(chunks.every(([, c]) => c.kind === 'untrusted')).toBe(true);
+    const text = chunks.map(([, c]) => c.value).join('');
+    expect(text).toMatch(/background.*visible-answer.*owner-reply.*Traceback.*ConnectError/s);
+    expect(text.match(/ConnectError/g)).toHaveLength(1);
+    expect(text).not.toMatch(/private-|late|deleted|other-topic|owner-only/);
+  }
+  expect(JSON.stringify(opening)).not.toContain('owner-only');
+});
+
+it('keeps group and topic windows independent and falls back on missing images', async () => {
+  const api = fixtures();
+  api.image.mockRejectedValue(new Error('unavailable'));
+  const topic = await publicConversation(turn, async () => true, () => api);
+  expect(topic.body).toContain('ConnectError');
+  expect(topic.images).toEqual([]);
+  const group = await publicConversation({ ...turn, root: undefined, thread: undefined, parent: undefined },
+    async () => true, () => api);
+  expect(api.group).toHaveBeenLastCalledWith(60);
+  expect(group.body).toContain('late');
+  expect(group.body).not.toMatch(/owner-reply|other-topic|Traceback/);
+  expect(api.thread).toHaveBeenCalledOnce();
+});
+
+it('does not read on denial and drops the whole result if access changes', async () => {
+  const api = fixtures();
+  const allowed = vi.fn(async () => false);
+  await publicConversation(turn, allowed, () => api);
+  expect(api.thread).not.toHaveBeenCalled();
+  expect(api.detail).not.toHaveBeenCalled();
+  allowed.mockResolvedValueOnce(true);
+  expect(await publicConversation(turn, allowed, () => api)).toEqual({ body: '', images: [] });
+  expect(api.image).toHaveBeenCalled();
+});
+
+it('uses verified root metadata if the delivery has lost its thread id', async () => {
+  const api = fixtures();
+  const memory = await publicConversation({ ...turn, thread: undefined }, async () => true, () => api);
+  expect(api.thread).toHaveBeenCalledWith(turn.thread);
+  expect(memory.body).toContain('visible-answer');
+  expect(memory.body).not.toContain('late');
+});
+
+it('does not substitute unrelated current group traffic for a withdrawn topic root', async () => {
+  const api = fixtures();
+  api.detail.mockResolvedValue(undefined);
+  api.thread.mockResolvedValue([parent]);
+  const memory = await publicConversation(turn, async () => true, () => api);
+  expect(api.group).not.toHaveBeenCalled();
+  expect(memory.body).toContain('ConnectError');
+});
+
+
+it('only admits opted-in internal platform turns and honors the group read policy', async () => {
+  const api = fixtures();
+  const config = { env: { BOTMUX_PUBLIC_CONVERSATION: '1' } };
+  const scope = {
+    getBot: () => ({ config }),
+    normalizeBrand: () => 'feishu',
+    groupContextReadPolicy: vi.fn(() => 'normal'),
+    getChatRoutingFacts: vi.fn(async () => ({ mode: 'group', external: false })),
+    resolveEffectiveSubstituteMode: () => ({ personalSubstitute: { transport: 'platform', sharedGroupReads: true } }),
+    publicConversation: (t: Parameters<typeof publicConversation>[0], allowed: () => Promise<boolean>) =>
+      publicConversation(t, allowed, () => api),
+  };
+  const run = loadDaemonFunction('readPublicConversation', scope);
+  const event = { sender: { sender_type: 'user' }, message: {
+    chat_id: turn.chat, message_id: turn.id, create_time: '60', thread_id: turn.thread, root_id: turn.root,
+  } };
+  const ctx = { larkAppId: turn.app, chatId: turn.chat, chatType: 'group', messageId: turn.id };
+  const personal = { ...ctx, substituteTrigger: { personalSubstitute: true } };
+  await run(event, ctx, 'claude-code');
+  await run(event, { ...personal, personalBridgeInbound: true }, 'codex-app');
+  await run(event, { ...ctx, chatType: 'p2p' }, 'codex-app');
+  scope.groupContextReadPolicy.mockReturnValueOnce('strict');
+  await run(event, ctx, 'codex-app');
+  expect(scope.getChatRoutingFacts).not.toHaveBeenCalled();
+  scope.getChatRoutingFacts.mockResolvedValueOnce({ mode: 'group', external: true });
+  await run(event, personal, 'codex-app');
+  expect(api.thread).not.toHaveBeenCalled();
+  config.env.BOTMUX_PUBLIC_CONVERSATION = '0';
+  expect((await run(event, ctx, "codex-app")).body).toBe('');
+  config.env.BOTMUX_PUBLIC_CONVERSATION = '1';
+  const direct = await run(event, ctx, 'codex-app');
+  expect(direct.body).toContain('visible-answer');
+  expect(await run(event, personal, 'codex-app')).toEqual(direct);
+});

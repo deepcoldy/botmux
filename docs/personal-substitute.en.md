@@ -230,3 +230,11 @@ The effective precedence is: **deny-list/authorization/safety â†’ manual pause â
 - With a valid active global target, that Bot uses the global policy. Other Bots lose only owner-identity delivery; Bot-identity substitute replies remain.
 - Existing global-config snapshots and BotRegistry hot reload apply changes without a restart. If a frozen owner turn no longer satisfies the global target, delivery fails closed rather than silently changing identity.
 - Historical `nativeP2pEnabled`, split prefixes, and reaction settings remain readable and writable. Platform mode uses only `enabled` and `enableDm` to activate native intake, so a historical `nativeP2pEnabled: false` no longer hides a second required switch. Plugin mode retains that field as an explicit switch; omission preserves plugin bridging. Each native turn freezes its intake source separately from its final owner-delivery channel, so later configuration or group-transport changes cannot change its identity or destination.
+
+## Public conversation context for the target bot (optional)
+
+Set `BOTMUX_PUBLIC_CONVERSATION=1` in the target bot's environment and restart. Remove it and restart to disable. This is off by default. It applies to Codex App in internal Feishu groups with platform delivery enabled. Existing group context policies take precedence.
+
+Both entry points use the direct quote, original question, up to 30 recent topic messages, and up to 20 main timeline messages before the question. Text may be shortened. Up to three historical images (5 MiB each) are downloaded with bot permissions and attached to the model input. The current request can proceed if history is unavailable.
+
+Recalled messages, restricted messages, and other topics are excluded. Execution sessions, tool access, and identities remain separate. The bot and substitute do not exchange private prompts, profiles, or tool traces.
