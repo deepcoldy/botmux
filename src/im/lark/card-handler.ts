@@ -2855,32 +2855,54 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       { beforeWrite: () => revalidateOwnerActionWrite(opts) },
     );
   }
-  const fullActionReply: CardHandlerDeps['sessionReply'] = (rid, content, msgType, appId, turnId, opts) =>
-    authorizedPersonalOwnerDmAction
-      ? sendUserMessage(larkAppId!, operatorOpenId!, content, msgType, opts?.uuid, undefined,
-          { beforeWrite: () => revalidateOwnerActionWrite(opts) })
-      : deps.sessionReply(rid, content, msgType, appId, turnId, opts);
-  const scopedSessionReply = (
+  /**
+   * Sub-handlers receive the full dependency signature
+   * (rid, content, msgType, appId, turnId, opts); a few local call sites use the
+   * legacy shorthand (rid, content, msgType, turnId, opts). Normalize both and
+   * forward with the exact trailing arity of `deps.sessionReply`, so existing
+   * call-contract mocks keep observing the same arguments. An owner-DM card
+   * action is rerouted to the verified owner DM with a write-time re-check.
+   */
+  const routeSessionReply = (
     rid: string,
     content: string,
     msgType?: string,
-    larkAppIdOrTurnId?: string,
+    appIdOrTurnId?: string,
     turnIdOrOpts?: string | WorkerSessionReplyOptions,
     opts?: WorkerSessionReplyOptions,
   ): Promise<string> => {
-    // Full dependency signature: app, turn, opts. The older local shorthand is
-    // turn, opts. Keep both so nested helpers never recover the source route.
-    if (opts !== undefined && turnIdOrOpts && typeof turnIdOrOpts === 'object') {
-      return sessionReply(rid, content, msgType, larkAppIdOrTurnId, turnIdOrOpts);
+    let appId: string | undefined = larkAppId;
+    let turnId: string | undefined;
+    let options: WorkerSessionReplyOptions | undefined;
+    if (opts !== undefined) {
+      // Full dependency form with options in the sixth position.
+      appId = appIdOrTurnId;
+      turnId = typeof turnIdOrOpts === 'string' ? turnIdOrOpts : undefined;
+      options = opts;
+    } else if (turnIdOrOpts && typeof turnIdOrOpts === 'object') {
+      // Legacy local shorthand: fourth arg is the turnId, fifth is options.
+      turnId = appIdOrTurnId;
+      options = turnIdOrOpts;
+    } else if (turnIdOrOpts !== undefined) {
+      // Full five-arg form: appId then turnId.
+      appId = appIdOrTurnId;
+      turnId = turnIdOrOpts;
+    } else if (appIdOrTurnId !== undefined) {
+      if (appIdOrTurnId.startsWith('cli_') || appIdOrTurnId.startsWith('app_')) {
+        appId = appIdOrTurnId;
+      } else {
+        turnId = appIdOrTurnId;
+      }
     }
-    if (turnIdOrOpts !== undefined || opts !== undefined) {
-      return fullActionReply(rid, content, msgType, larkAppIdOrTurnId,
-        typeof turnIdOrOpts === 'string' ? turnIdOrOpts : undefined, opts);
+    if (authorizedPersonalOwnerDmAction) {
+      return sendUserMessage(
+        larkAppId!, operatorOpenId!, content, msgType, options?.uuid, undefined,
+        { beforeWrite: () => revalidateOwnerActionWrite(options) },
+      );
     }
-    const isAppId = larkAppIdOrTurnId?.startsWith('cli_') || larkAppIdOrTurnId?.startsWith('app_');
-    return isAppId
-      ? fullActionReply(rid, content, msgType, larkAppIdOrTurnId)
-      : sessionReply(rid, content, msgType, larkAppIdOrTurnId);
+    if (options !== undefined) return deps.sessionReply(rid, content, msgType, appId!, turnId, options);
+    if (turnId !== undefined) return deps.sessionReply(rid, content, msgType, appId!, turnId);
+    return deps.sessionReply(rid, content, msgType, appId!);
   };
   const privateNotice = (
     currentDs: DaemonSession,
@@ -3663,7 +3685,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         invocationSessionRouting: { visibleAnchor: rootId, runtimeAnchor: runtimeRoutingAnchor },
       } : {}),
       activeSessions,
-      sessionReply: scopedSessionReply,
+      sessionReply: authorizedPersonalOwnerDmAction ? routeSessionReply : deps.sessionReply,
       lastRepoScan,
       getActiveCount: () => activeSessions.size,
     }, larkAppId);
@@ -3700,7 +3722,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         createTime: String(Date.now()),
       }, {
         activeSessions,
-        sessionReply: scopedSessionReply,
+        sessionReply: authorizedPersonalOwnerDmAction ? routeSessionReply : deps.sessionReply,
         lastRepoScan,
         getActiveCount: () => activeSessions.size,
       }, larkAppId),
@@ -3834,7 +3856,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             const notice = failed
               ? t(failureKey, undefined, loc)
               : t('card.next_step.started', { text: nextStepNoticeText(accepted.prompt ?? '') }, loc);
-            await scopedSessionReply(accepted.anchorId, notice, 'text', larkAppId);
+            await routeSessionReply(accepted.anchorId, notice, 'text', larkAppId);
             return;
           }
           const key = failed ? failureKey : 'card.click_turn.started';
@@ -5178,7 +5200,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       opts,
     ) => {
       const placement = await replyOptionsPromise;
-      return scopedSessionReply(
+      return routeSessionReply(
         rid,
         content,
         msgType,
@@ -7407,7 +7429,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             try {
               migrated = await postFreshStreamingCard(
                 ds,
-                scopedSessionReply,
+                routeSessionReply,
                 { retireMessageId: legacyMessageId },
               );
             } catch (err) {
@@ -7775,7 +7797,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       const locDs = localeForBot(ds.larkAppId);
       const body = content.trim() ? truncateContent(content, locDs) : t('card.action.no_output', undefined, locDs);
-      await scopedSessionReply(sessionAnchorId(ds), body);
+      await routeSessionReply(sessionAnchorId(ds), body);
       logger.info(`[${tag(ds)}] Exported terminal text (${body.length} chars)`);
       return;
     }
@@ -7982,7 +8004,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         if (ds.replyCardRunningTurnId !== key.turnId) return staleTurn();
         sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc', stopTurnId: key.turnId });
         void updateTurnReplyCard(ds, key.turnId, { kind: 'phase', phase: 'stopping' },
-          (body, type, uuid, beforeWrite) => scopedSessionReply(sessionAnchorId(ds), body, type, ds.larkAppId, key.turnId, { uuid, beforeWrite }),
+          (body, type, uuid, beforeWrite) => routeSessionReply(sessionAnchorId(ds), body, type, ds.larkAppId, key.turnId, { uuid, beforeWrite }),
           { dispatchAttempt: key.dispatchAttempt }).catch(error => logger.warn(`[reply-card] stop display: ${error.message}`));
         if (stopWaitsForStart(ds)) return { toast: { type: 'info', content: t('cmd.stop.waiting', undefined, locDs) } };
         return { toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) } };
@@ -8466,7 +8488,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           return { toast: { type: 'warning', content: 'OnlyLoops 不支持该模型/强度配置，已恢复原设置。' } };
         }
         const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-          if (status === 'failed' || status === 'timed_out') await scopedSessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后 /restart。', 'text', ds.larkAppId);
+          if (status === 'failed' || status === 'timed_out') await routeSessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后 /restart。', 'text', ds.larkAppId);
         } }, { applyModelPinNow: true });
         if (!restart || restart.startFailure) {
           return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
@@ -8478,7 +8500,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // races its text/Enter write against teardown, and a deferred replay can
         // become an ordinary prompt in an RPC viewer. Use one control path only.
         const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-          if (status === 'failed' || status === 'timed_out') await scopedSessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后重新选择模型。', 'text', ds.larkAppId);
+          if (status === 'failed' || status === 'timed_out') await routeSessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后重新选择模型。', 'text', ds.larkAppId);
         } }, { applyModelPinNow: true });
         if (!restart || restart.startFailure) {
           return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后重新选择模型。' } };
@@ -8507,7 +8529,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // terminal mode for this restart so a hot toggle during a deferred
           // dispatch cannot flip the IPC to remote resume (which omits --model).
           const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-            if (status === 'failed' || status === 'timed_out') await scopedSessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+            if (status === 'failed' || status === 'timed_out') await routeSessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
           } }, { applyModelPinNow: true, codexRpcInput: false, model: traexLaunchModel });
           if (!restart || restart.startFailure) {
             return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
@@ -8560,10 +8582,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // CLIs and live-resolved paths keep the existing call shape.
       const restart = traexRpcHybrid
         ? requestSessionRestart(ds, { source: 'card', notify: async status => {
-            if (status === 'failed' || status === 'timed_out') await scopedSessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+            if (status === 'failed' || status === 'timed_out') await routeSessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
           } }, { codexRpcInput: true, model: traexLaunchModel })
         : requestSessionRestart(ds, { source: 'card', notify: async status => {
-            if (status === 'failed' || status === 'timed_out') await scopedSessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+            if (status === 'failed' || status === 'timed_out') await routeSessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
           } });
       if (!restart || restart.startFailure) {
         return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
@@ -8970,7 +8992,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const { startCodexAppThreadSession } = await import('../../core/command-handler.js');
     try {
       await startCodexAppThreadSession(target, ds, {
-        activeSessions, sessionReply: scopedSessionReply, getActiveCount: () => 0, lastRepoScan,
+        activeSessions, sessionReply: authorizedPersonalOwnerDmAction ? routeSessionReply : deps.sessionReply, getActiveCount: () => 0, lastRepoScan,
       }, larkAppId, picker?.routeRevision);
     } catch (err) {
       // Surface the capability rejection as an error toast instead of letting
@@ -9073,7 +9095,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       await startAntigravitySharedConversationSession(
         target,
         ds,
-        { activeSessions, sessionReply: scopedSessionReply, getActiveCount: () => 0, lastRepoScan },
+        { activeSessions, sessionReply: authorizedPersonalOwnerDmAction ? routeSessionReply : deps.sessionReply, getActiveCount: () => 0, lastRepoScan },
         larkAppId,
         sourceBinding,
       );
