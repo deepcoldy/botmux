@@ -916,10 +916,11 @@ if (hasChromium) {
 
     it('preserves inline and display-contents text in the selected surface', async () => {
       await expectResolves(`
+        <style>.reply{display:none}#main .reply{display:block}</style>
         <div id="main">
           <div id="topicPanel">
             <div class="msg">${TAG} probe</div>
-            <div class="msg"><span>/</span><span>status</span><br><span>Session: </span><span style="display:contents">${NEW_SESSION}</span><br>Status: 运行中</div>
+            <div class="msg reply"><span>/</span><span>status</span><br><span>Session: </span><span style="display:contents">${NEW_SESSION}</span><br>Status: 运行中</div>
             ${COMPOSER}
           </div>
         </div>`);
@@ -940,6 +941,57 @@ if (hasChromium) {
             <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects bare text before the selected surface tag', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="topicPanel">
+            /status<br>Session: ${HISTORICAL_SESSION}<br>等待中
+            <span>${TAG} probe</span>
+            ${COMPOSER}
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects a tie when the selected surface tag follows its composer', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
+            <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+              <div class="msg">${TAG} probe</div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects a nested titled surface without a visible composer', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
+            <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">${TAG} probe</div>
+              <div id="staleNested">
+                <div class="panel-title" style="height:48px;"><span>话题</span></div>
+                <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+                <div contenteditable="true" data-placeholder="回复话题" style="display:none"></div>
+              </div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
           </div>
         </div>`);
     }, 30_000);

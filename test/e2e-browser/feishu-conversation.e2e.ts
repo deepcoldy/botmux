@@ -304,39 +304,60 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   const titlePanel = active.panel;
   const composer = active.composer;
   const nestedPanels = [];
-  for (const candidate of candidates) {
-    if (candidate.panel && candidate.panel !== titlePanel
-      && titlePanel.contains(candidate.panel) && !nestedPanels.includes(candidate.panel)) {
-      nestedPanels.push(candidate.panel);
+  const addExcluded = (panel, list) => {
+    if (panel && panel !== titlePanel && titlePanel.contains(panel) && !list.includes(panel)) {
+      list.push(panel);
+    }
+  };
+  for (const candidate of candidates) addExcluded(candidate.panel, nestedPanels);
+  // A titled descendant owns its replies even when its composer is hidden or
+  // unmounted. Find the nearest titled surface that also contains /status.
+  for (const titleEl of titles) {
+    let surface = titleEl;
+    while (surface && surface !== titlePanel) {
+      if (surface.innerText && surface.innerText.indexOf('/status') !== -1) {
+        addExcluded(surface, nestedPanels);
+        break;
+      }
+      surface = surface.parentElement;
     }
   }
   const inNestedSurface = (el) => nestedPanels.some((panel) => panel.contains(el));
   const panelTagNodes = tagNodes.filter((node) => titlePanel.contains(node)
     && !inNestedSurface(node) && (composer.compareDocumentPosition(node) & PRECEDING));
   const panelTagNode = panelTagNodes[panelTagNodes.length - 1] || null;
+  if (tied.length > 1 && !panelTagNode) return '';
 
-  // Use the browser's rendered text, not per-node joins: inline elements and
-  // display:contents must preserve their actual /status and UUID formatting.
-  const scoped = titlePanel.cloneNode(true);
-  const originalNodes = [titlePanel, ...titlePanel.querySelectorAll('*')];
-  const scopedNodes = [scoped, ...scoped.querySelectorAll('*')];
-  for (let i = originalNodes.length - 1; i >= 0; i -= 1) {
-    const original = originalNodes[i];
-    const cloned = scopedNodes[i];
-    if (nestedPanels.includes(original) || original === composer
-      || (composer.compareDocumentPosition(original) & FOLLOWING)) {
-      cloned.remove();
-      continue;
-    }
-    if (panelTagNode && (panelTagNode.compareDocumentPosition(original) & PRECEDING)
-      && !original.contains(panelTagNode)) cloned.remove();
+  // Also exclude hidden status containers while preserving zero-box inline and
+  // display:contents text. Only the rendered status container needs this check.
+  const excluded = nestedPanels
+    .filter((panel) => !nestedPanels.some((other) => other !== panel && other.contains(panel)))
+    .sort((a, b) => a.compareDocumentPosition(b) & FOLLOWING ? 1 : -1);
+
+  // Clone only bounded ranges into the ORIGINAL panel, preserving ancestor
+  // selectors and rendered inline text without moving the panel out of context.
+  const wrapper = document.createElement('div');
+  wrapper.style.position = 'absolute';
+  wrapper.style.left = '-10000px';
+  wrapper.style.top = '0';
+  const appendRange = (start, end) => {
+    const range = document.createRange();
+    if (start === titlePanel) range.setStart(titlePanel, 0);
+    else range.setStartAfter(start);
+    range.setEndBefore(end);
+    wrapper.appendChild(range.cloneContents());
+  };
+  let start = panelTagNode || titlePanel;
+  for (const excludedPanel of excluded) {
+    if (panelTagNode && !(panelTagNode.compareDocumentPosition(excludedPanel) & FOLLOWING)) continue;
+    if (!(composer.compareDocumentPosition(excludedPanel) & PRECEDING)) continue;
+    appendRange(start, excludedPanel);
+    start = excludedPanel;
   }
-  scoped.style.position = 'fixed';
-  scoped.style.left = '-10000px';
-  scoped.style.top = '0';
-  document.body.appendChild(scoped);
-  const text = scoped.innerText || '';
-  scoped.remove();
+  appendRange(start, composer);
+  titlePanel.appendChild(wrapper);
+  const text = wrapper.innerText || '';
+  wrapper.remove();
   if (text.indexOf('/status') === -1) return '';
   return text;
 })`;
