@@ -656,6 +656,65 @@ describe('native group adaptive polling', () => {
     }
   });
 
+  it('does not replay a Bot-first WS session after the Bot leaves', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    let roster = ['oc_group'];
+    let discoveryCalls = 0;
+    const delivered: string[] = [];
+    const nativeAdmitted = new Set<string>();
+    const membership = new PersonalSubstituteNativeGroupMembership({
+      larkAppId: APP,
+      get: async () => ({ code: 0, data: { items: roster.map(chat_id => ({ chat_id })), has_more: false } }),
+      now: () => NOW,
+      log: { warn: vi.fn() },
+    });
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        discoveryCalls += 1;
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
+        } } };
+      }
+      return { status: 200, json: { code: 0, data: { items: [
+        rawMessage('om_ws_first', '/ai handled by Bot', 'oc_group', { createdAtMs: NOW + 1 }),
+      ], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async message => {
+      delivered.push(message.openMessageId!);
+    }, {
+      membership,
+      hasPersistedAdmission: (_chat: string, message: string) => nativeAdmitted.has(message),
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(discoveryCalls).toBeGreaterThan(0));
+      // The owner baseline exists, but membership exclusion has not registered
+      // a chat cursor that a later native pass could advance on its own.
+      expect(store.cursor(APP, OWNER.openId, 'oc_group')).toBeUndefined();
+      const wsSession = {
+        chatType: 'group' as const,
+        replyTargets: {
+          om_ws_first: {
+            substituteOwnerDelivery: true,
+            substituteOwnerPolicy: { personal: true, transport: 'platform' as const },
+          },
+        },
+      };
+      const admission = nativeP2pAdmissionWrite(wsSession, 'om_ws_first');
+      expect(admission).toEqual({ nativeP2pAdmission: { messageId: 'om_ws_first' } });
+      nativeAdmitted.add(admission!.nativeP2pAdmission.messageId);
+      roster = [];
+      membership.noteBotRemoved('oc_group');
+      await eventually(() => expect(
+        store.cursor(APP, OWNER.openId, 'oc_group')?.settledMessageIds.has('om_ws_first'),
+      ).toBe(true));
+      expect(delivered).toEqual([]);
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('does not replay a settled message after its cursor is capacity-evicted and rediscovered', async () => {
     const dataDir = directory();
     const store = new PersonalSubstituteNativeP2pStore(dataDir, 'group');
@@ -815,5 +874,87 @@ describe('native group reply anchors', () => {
     expect(contexts).toHaveLength(1);
     expect(contexts[0].nativeGroupSubstituteInbound).not.toBe(true);
     expect(contexts[0].substituteTrigger.personalEvidence.bridge.nativeGroup).not.toBe(true);
+  });
+
+  it('does not replay an auto-plugin first turn after an in-memory dedup restart', async () => {
+    const original = {
+      ...inbound('group'),
+      eventId: 'native-group:om_plugin_first',
+      providerMessageId: 'om_plugin_first',
+      openMessageId: 'om_plugin_first',
+      createdAtMs: NOW + 1,
+    };
+    const nativeAdmitted = new Set<string>();
+    const pluginHandled: string[] = [];
+    const pluginDelivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: APP,
+      resolveMode: () => nativeMode({ inboundTransport: 'auto' }),
+      ownsSession: () => false,
+      handleNewTopic: async (_data, ctx) => {
+        pluginHandled.push(ctx.messageId);
+        ctx.ingressAdmission.admitted = true;
+        const session = {
+          chatType: 'group' as const,
+          replyTargets: {
+            [ctx.messageId]: {
+              substituteOwnerDelivery: true,
+              substituteOwnerPolicy: ctx.substituteTrigger.ownerPolicy,
+            },
+          },
+        };
+        const admission = nativeP2pAdmissionWrite(session, ctx.messageId);
+        expect(admission).toEqual({ nativeP2pAdmission: { messageId: 'om_plugin_first' } });
+        nativeAdmitted.add(admission!.nativeP2pAdmission.messageId);
+      },
+      handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+      },
+    });
+    await pluginDelivery(original, { self: OWNER, pluginId: 'reader' });
+    expect(pluginHandled).toEqual(['om_plugin_first']);
+
+    // Restart clears the in-memory lease. The native tick wins before the
+    // plugin long-poll rebuilds its cursor, with the previous session restored.
+    const nativeFollowups: string[] = [];
+    const restartedDelivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: APP,
+      resolveMode: () => nativeMode({ inboundTransport: 'auto' }),
+      ownsSession: () => true,
+      handleNewTopic: vi.fn(),
+      handleThreadReply: async (_data, ctx) => {
+        nativeFollowups.push(ctx.messageId);
+        ctx.ingressAdmission.admitted = true;
+      },
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW + 20,
+      },
+    });
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
+        } } }
+        : { status: 200, json: { code: 0, data: { items: [{
+          ...rawMessage('om_plugin_first', '/ai handled by plugin', 'oc_group', { createdAtMs: NOW + 1 }),
+          mentions: [{ key: '@_user_1', name: 'Owner', id: { open_id: OWNER.openId, union_id: OWNER.unionId } }],
+        }], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, restartedDelivery, {
+      hasPersistedAdmission: (_chat: string, message: string) => nativeAdmitted.has(message),
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(
+        store.cursor(APP, OWNER.openId, 'oc_group')?.settledMessageIds.has('om_plugin_first'),
+      ).toBe(true));
+      expect(nativeFollowups).toEqual([]);
+    } finally {
+      await poller.stop();
+    }
   });
 });

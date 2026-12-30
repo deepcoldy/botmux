@@ -1,18 +1,20 @@
 import type { Session } from '../types.js';
 
-/** A native admission write is valid for an exact native intake turn, or for a
- * Bot-WS owner-delivery turn admitted into a durable native-group session. The
- * latter closes the WS → membership change → native replay gap. Callers still
- * must explicitly pass the returned option at the REAL acceptance write. */
+/** A native admission write covers exact native intake and every personal
+ * platform GROUP owner-delivery turn that a later native poller could replay.
+ * The route that happened to win first (Bot WS, auto/plugin or native) must not
+ * change the durable proof. Callers still pass the option at REAL acceptance. */
 export function nativeP2pAdmissionWrite(
-  session: Pick<Session, 'replyTargets' | 'nativeGroupSubstitute'>,
+  session: Pick<Session, 'replyTargets' | 'nativeGroupSubstitute' | 'chatType'>,
   turnId: string | undefined,
 ): { nativeP2pAdmission: { messageId: string } } | undefined {
   if (!turnId) return undefined;
   const entry = session.replyTargets?.[turnId];
   const policy = entry?.substituteOwnerPolicy;
+  const platformGroup = policy?.personal === true && policy.transport === 'platform'
+    && (session.chatType === 'group' || policy.personalBridge?.source?.chatType === 'group');
   return entry?.substituteOwnerDelivery === true
-    && (session.nativeGroupSubstitute === true || policy?.transport === 'private-bot'
+    && (platformGroup || session.nativeGroupSubstitute === true || policy?.transport === 'private-bot'
       || policy?.personalBridge?.source?.nativeP2p === true
       || policy?.personalBridge?.source?.nativeGroup === true)
     ? { nativeP2pAdmission: { messageId: turnId } }

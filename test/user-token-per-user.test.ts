@@ -576,8 +576,8 @@ describe('handleCallbackUrl — attribution must be proven, never assumed', () =
         expires_in: 7200, refresh_token_expires_in: 604800, scope: requested,
       }) }
       : { ok: true, status: 200, json: async () => ({ code: 0, data: { open_id: BOB } }) }));
-    const msg = await mod.handleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
-    expect(msg).toContain('避免覆盖后降权');
+    const outcome = await mod.tryHandleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
+    expect(outcome).toMatchObject({ matched: true, ok: false });
     expect(files.get(perUserPath(APP, BOB))).toBe(original);
   });
 
@@ -601,8 +601,8 @@ describe('handleCallbackUrl — attribution must be proven, never assumed', () =
         expires_in: 7200, refresh_token_expires_in: 604800, scope: requested,
       }) }
       : { ok: true, status: 200, json: async () => ({ code: 0, data: { open_id: ALICE } }) }));
-    const msg = await mod.handleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
-    expect(msg).toContain('避免覆盖后降权');
+    const outcome = await mod.tryHandleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
+    expect(outcome).toMatchObject({ matched: true, ok: false });
     expect(files.get(perUserPath(APP, ALICE))).toBe(original);
   });
 
