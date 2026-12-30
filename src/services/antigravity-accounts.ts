@@ -27,6 +27,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   unlinkSync,
 } from 'node:fs';
@@ -1146,13 +1147,17 @@ export function saveAntigravityAccount(
     const synced = sourcePath !== paths.liveTokenPath
       ? syncLiveTokenBackLocked(paths, state)
       : undefined;
-    const persistSyncedMetadataBestEffort = (): void => {
-      if (!synced?.syncedBackId) return;
-      try {
-        writeStateLocked(paths, state);
-      } catch {
-        /* preserve the validation error */
+    const onValidationFailure = (): void => {
+      // 先尽力落盘已回存的元数据；落盘失败时保留本次 recovery 副本，
+      // 原始校验错误照常抛出。状态损坏、写入或回滚失败同样不会走到清理。
+      if (synced?.syncedBackId) {
+        try {
+          writeStateLocked(paths, state);
+        } catch {
+          return;
+        }
       }
+      if (synced) clearIndependentSourceRecoveryBestEffort(paths, id, sourcePath);
     };
 
     const existingVaultToken = existingById
@@ -1174,21 +1179,21 @@ export function saveAntigravityAccount(
         return vault.ok && vault.token.normalizedEmail === parsed.token.normalizedEmail;
       });
       if (duplicate) {
-        persistSyncedMetadataBestEffort();
+        onValidationFailure();
         throw new Error(
           `该邮箱（${parsed.token.email}）已托管在账号 "${duplicate.id}" 下。`
           + `若要更新它请运行 save ${duplicate.id}；若要登录新账号请运行 login ${id}。`,
         );
       }
       if (!opts.force && existingById && existingEmail && existingNormalizedEmail !== parsed.token.normalizedEmail) {
-        persistSyncedMetadataBestEffort();
+        onValidationFailure();
         throw new Error(
           `账号 "${id}" 当前绑定的是 ${existingEmail}，与新凭据邮箱（${parsed.token.email}）不同；`
           + '若确认覆盖请加 --force，或换用新别名。',
         );
       }
     } else if (!opts.force && existingById && existingEmail) {
-      persistSyncedMetadataBestEffort();
+      onValidationFailure();
       throw new Error(
         `账号 "${id}" 当前绑定的是 ${existingEmail}，新凭据缺少邮箱字段；若确认覆盖请加 --force。`,
       );
@@ -1286,8 +1291,17 @@ function preserveIndependentSourceSnapshotLocked(paths: ResolvedPaths, id: strin
   }
 }
 
-function clearIndependentSourceRecoveryBestEffort(paths: ResolvedPaths, id: string): void {
-  try { unlinkSync(recoveryPathFor(paths, id)); } catch { /* a committed save needs no recovery copy */ }
+function clearIndependentSourceRecoveryBestEffort(paths: ResolvedPaths, id: string, sourcePath?: string): void {
+  try {
+    const recovery = recoveryPathFor(paths, id);
+    if (sourcePath) {
+      // 从 recovery 本身重试导入时，校验失败不能删掉唯一的源文件。
+      const source = lstatSync(sourcePath);
+      const copy = lstatSync(recovery);
+      if (!source.isFile() || (source.dev === copy.dev && source.ino === copy.ino)) return;
+    }
+    unlinkVaultSnapshot(paths, recovery);
+  } catch { /* 不覆盖保存结果或原始校验错误，残留可用 remove 清理 */ }
 }
 
 /** Preserve an independent-source login before rolling back any part of a
@@ -1443,27 +1457,50 @@ export function setAntigravityAccountEnabled(
   });
 }
 
-function deleteAntigravityTokenSnapshotOrThrow(paths: ResolvedPaths, id: string): void {
+function unlinkVaultSnapshot(paths: ResolvedPaths, path: string): boolean {
+  // unlink 不跟随末级软链接，但必须拒绝被替换的父目录。Linux 用目录 fd 固定删除位置。
+  let vaultFd: number | undefined;
+  let fd: number | undefined;
   try {
-    unlinkSync(tokenPathFor(paths, id));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      throw new Error(`账号 "${id}" 已从 state 移除，但凭据快照删除失败；请检查 ${tokenPathFor(paths, id)}`, { cause: err });
+    let dir = dirname(path);
+    if (process.platform === 'linux' && existsSync('/proc/self/fd')) {
+      const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+      vaultFd = openSync(paths.vaultDir, flags);
+      fd = openSync(join('/proc/self/fd', String(vaultFd), basename(dir)), flags);
+      dir = join('/proc/self/fd', String(fd));
+    } else if (!lstatSync(paths.vaultDir).isDirectory() || !lstatSync(dir).isDirectory()) {
+      throw new Error('Antigravity 凭据目录不是普通目录或为软链接');
     }
+    // 别名区分大小写，即使文件系统把 foo.json 和 Foo.json 解析为同一文件。
+    const name = basename(path);
+    if (!readdirSync(dir).includes(name)) return false;
+    unlinkSync(join(dir, name));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    if (vaultFd !== undefined) closeSync(vaultFd);
   }
 }
 
-function antigravityTokenSnapshotExists(paths: ResolvedPaths, id: string): boolean {
-  try { lstatSync(tokenPathFor(paths, id)); return true; } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
-    throw err;
+function deleteAntigravitySnapshotsOrThrow(paths: ResolvedPaths, id: string): boolean {
+  let removed = false;
+  for (const path of [tokenPathFor(paths, id), recoveryPathFor(paths, id)]) {
+    try {
+      if (unlinkVaultSnapshot(paths, path)) removed = true;
+    } catch (err) {
+      throw new Error(`账号 "${id}" 的凭据快照删除失败；请检查 ${path}`, { cause: err });
+    }
   }
+  return removed;
 }
 
 export function removeAntigravityAccount(
   id: string,
   opts: AntigravityAccountStoreOptions = {},
-): { removedId: string; newActiveId: string | null } {
+): { removedId: string; newActiveId: string | null; wasActive: boolean } {
   assertValidAccountId(id);
   const paths = resolvePaths(opts);
   const nowMs = (opts.now ?? Date.now)();
@@ -1472,11 +1509,9 @@ export function removeAntigravityAccount(
     const state = readStateUnlocked(paths.statePath);
     const idx = state?.accounts.findIndex(a => a.id === id) ?? -1;
     if (!state || idx < 0) {
-      // A previous remove may have committed state and crashed/failed before
-      // unlink. Make the same command an idempotent cleanup retry.
-      if (antigravityTokenSnapshotExists(paths, id)) {
-        deleteAntigravityTokenSnapshotOrThrow(paths, id);
-        return { removedId: id, newActiveId: state?.activeId ?? null };
+      // 上次移除可能只提交了 state，失败导入也可能只留下 recovery。
+      if (deleteAntigravitySnapshotsOrThrow(paths, id)) {
+        return { removedId: id, newActiveId: state?.activeId ?? null, wasActive: false };
       }
       if (!state) throw new Error('尚未托管任何 Antigravity 账号');
       throw new Error(`账号不存在: ${id}`);
@@ -1508,8 +1543,8 @@ export function removeAntigravityAccount(
     }
 
     if (!wasActive || !newActiveId) writeStateLocked(paths, state);
-    deleteAntigravityTokenSnapshotOrThrow(paths, id);
-    return { removedId: id, newActiveId };
+    deleteAntigravitySnapshotsOrThrow(paths, id);
+    return { removedId: id, newActiveId, wasActive };
   });
 }
 
@@ -1598,17 +1633,24 @@ export function reconcileActiveAntigravityToken(
       const previousLastUsedAt = new Map<string, string | undefined>(
         state.accounts.map(a => [a.id, a.lastUsedAt]),
       );
-      const rollbackActiveSelectionInMemory = (): void => {
+      const persistedActive = state.accounts.find(a => a.id === persistedActiveId);
+      const rollbackActiveSelectionInMemory = () => {
         state.activeId = persistedActiveId;
         for (const acc of state.accounts) {
           const prev = previousLastUsedAt.get(acc.id);
           if (prev === undefined) delete acc.lastUsedAt;
           else acc.lastUsedAt = prev;
         }
+        return {
+          managed: true,
+          ...(persistedActiveId ? { activeId: persistedActiveId } : {}),
+          ...(persistedActive?.email ? { email: persistedActive.email } : {}),
+          ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
+        };
       };
 
       let stateDirty = metadataDirty;
-      let active = state.activeId ? state.accounts.find(a => a.id === state.activeId) : undefined;
+      let active = persistedActive;
       let advancedFrom: string | undefined;
 
       // A disabled active account must NEVER be silently restored or booted,
@@ -1664,26 +1706,14 @@ export function reconcileActiveAntigravityToken(
       }
 
       const activeToken = readValidatedTokenFile(tokenPathFor(paths, active.id));
-      if (activeToken.ok && accountIdentityConflicts(active, activeToken.token)) {
-        rollbackActiveSelectionInMemory();
+      const conflict = activeToken.ok && accountIdentityConflicts(active, activeToken.token);
+      if (!activeToken.ok || conflict || !tokenCanAuthenticateAt(activeToken.token, nowMs)) {
+        const rolledBack = rollbackActiveSelectionInMemory();
         if (metadataDirty) writeStateLocked(paths, state);
         return {
-          managed: true,
-          activeId: active.id,
-          email: active.email,
-          ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
-          error: 'active_account_identity_conflict',
-        };
-      }
-      if (!activeToken.ok || !tokenCanAuthenticateAt(activeToken.token, nowMs)) {
-        rollbackActiveSelectionInMemory();
-        if (metadataDirty) writeStateLocked(paths, state);
-        return {
-          managed: true,
-          activeId: active.id,
-          email: active.email,
-          ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
-          error: activeToken.ok ? 'active_token_expired' : `active_token_${activeToken.reason}`,
+          ...rolledBack,
+          error: conflict ? 'active_account_identity_conflict'
+            : activeToken.ok ? 'active_token_expired' : `active_token_${activeToken.reason}`,
         };
       }
 
@@ -1695,20 +1725,11 @@ export function reconcileActiveAntigravityToken(
           writeLiveThenStateLocked(paths, state, activeToken.token.rawJson);
           restored = true;
         } catch (err) {
-          rollbackActiveSelectionInMemory();
+          const rolledBack = rollbackActiveSelectionInMemory();
           if (metadataDirty) {
             try { writeStateLocked(paths, state); } catch { /* preserve original failure */ }
           }
-          const persistedActive = persistedActiveId
-            ? state.accounts.find(a => a.id === persistedActiveId)
-            : undefined;
-          return {
-            managed: true,
-            ...(persistedActiveId ? { activeId: persistedActiveId } : {}),
-            ...(persistedActive?.email ? { email: persistedActive.email } : {}),
-            ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
-            error: err instanceof Error ? err.message : String(err),
-          };
+          return { ...rolledBack, error: err instanceof Error ? err.message : String(err) };
         }
       } else {
         if (stateDirty) writeStateLocked(paths, state);

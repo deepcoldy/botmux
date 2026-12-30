@@ -15,6 +15,7 @@ import {
 import {
   isActivePersonalSubstitute,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerSender,
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
   personalSubstituteTargetMatchesSender,
@@ -26,7 +27,10 @@ import {
 } from './personal-substitute-runtime.js';
 import {
   effectivePersonalSubstituteSceneTriggerPrefixes,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
+  personalSubstituteNativeP2pOwnerTransport,
+  personalSubstituteNativeGroupActive,
   personalSubstituteTransport,
   requiresPersonalSubstitutePrefix,
   tieredForScene,
@@ -34,11 +38,16 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 import { planPersonalReplyForAdmission, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
+import { isNativeTopicId } from './native-topic-id.js';
 import { personalSubstituteInboundRoute, pluginInboundPolicy, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
+import {
+  botReadOnlySessionRoutingAnchor,
+} from './bot-read-only-admission.js';
 import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
+import { resolveRoutingBotReadOnly } from './bot-read-only-routing.js';
 import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
@@ -155,6 +164,7 @@ function sanitizeInboundSenderForMode(
 function isVerifiedOwnerSender(
   mode: EffectivePersonalSubstituteMode,
   sender: ImUserBridgeInboundSender,
+  nativeP2p = false,
 ): boolean {
   if (sender.senderType !== undefined && sender.senderType !== 'user') return false;
   const normalized = normalizeIdentity(sender);
@@ -164,7 +174,9 @@ function isVerifiedOwnerSender(
     senderType: sender.senderType,
     isSelf: sender.isSelf === true,
   };
-  return isPersonalSubstituteOwnerSender(mode, sanitized);
+  return nativeP2p
+    ? isPersonalSubstituteNativeOwnerSender(mode, sanitized)
+    : isPersonalSubstituteOwnerSender(mode, sanitized);
 }
 
 function isVerifiedTargetMention(
@@ -209,7 +221,11 @@ function skipLeadingWhitespace(text: string, offset: number): number {
 
 type DedupSource = 'bot-ws' | 'user-bridge';
 type DedupSettlement = 'delivered' | 'ignored';
-type DedupEntry = { expiresAt: number; sources: number; eventId?: string; owner?: symbol; settlement?: DedupSettlement };
+type NativeDmPresence = { at: number; previous?: number };
+type DedupEntry = {
+  expiresAt: number; sources: number; eventId?: string; owner?: symbol; settlement?: DedupSettlement;
+  presence?: NativeDmPresence;
+};
 type DedupInput = {
   larkAppId: string;
   source: DedupSource;
@@ -244,6 +260,19 @@ export class PersonalSubstituteMessageDedupLedger {
     this.maxEntries = Number.isFinite(maxEntries) && maxEntries >= 1
       ? Math.floor(maxEntries)
       : DEDUP_MAX_ENTRIES;
+  }
+
+  // Native DMs lack self-chat evidence. Keep their presence window for
+  // ordinary conversations, but remember its prior value for this exact ID.
+  noteNativePresence(chatId: string, messageId: string, at: number, previous: number | undefined, now: number): void {
+    const key = 'presence\0' + chatId + '\0' + messageId;
+    if (previous === undefined || at > previous) {
+      this.set(key, { expiresAt: now + DEDUP_TTL_MS, sources: 2, presence: { at, previous } });
+    }
+  }
+
+  nativePresence(chatId: string, messageId: string): NativeDmPresence | undefined {
+    return this.entries.get('presence\0' + chatId + '\0' + messageId)?.presence;
   }
 
   claim(input: DedupInput, now = Date.now()): boolean {
@@ -461,11 +490,12 @@ export interface PersonalSubstituteInboundAdmissionDeps {
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'invalid_identity' | 'outbound_echo' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'unverified_thread' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'invalid_identity' | 'outbound_echo' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'unverified_thread' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
       gate: PersonalSubstituteGateResult;
+      selfPresence?: NativeDmPresence;
       promptText: string;
       customPrompt?: string;
       readOnly: boolean;
@@ -519,6 +549,8 @@ export function admitPersonalSubstituteInboundMessage(input: {
   nativeP2p?: true;
   /** Host-only evidence from the authenticated poll, never a message field. */
   unprefixedRequest?: true;
+  /** Internal direct user-token group; never accepted from generic bridge wire. */
+  nativeGroup?: true;
   deps?: PersonalSubstituteInboundAdmissionDeps;
 }): PersonalSubstituteInboundAdmission {
   const { message, mode, larkAppId } = input;
@@ -533,6 +565,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
   const resolvedMessageId = openMessageId ?? providerMessageId;
   if (!resolvedChatId || !resolvedMessageId) {
     return { ok: false, reason: 'invalid_identity' };
+  }
+  // Native topic reads require a provider-native omt_ container. Root/parent
+  // evidence alone can route a reply, but it must never widen later tools to chat.
+  if (input.nativeGroup === true && message.chatMode === 'topic' && !isNativeTopicId(message.threadId)) {
+    return { ok: false, reason: 'unverified_thread' };
   }
 
   const chatIds = [...new Set([openChatId, providerChatId, preferredChatId]
@@ -553,7 +590,8 @@ export function admitPersonalSubstituteInboundMessage(input: {
   const senderId = sanitizedSender.openId ?? sanitizedSender.userId ?? sanitizedSender.unionId
     ?? (sanitizedSender.isSelf ? 'self' : sanitizedSender.name ?? 'unknown');
   const stripped = stripLeadingMentionNames(message.text, message.mentions);
-  const claim = (deps.dedup ?? personalSubstituteMessageDedup(larkAppId)).claimWithLease({
+  const dedup = deps.dedup ?? personalSubstituteMessageDedup(larkAppId);
+  const claim = dedup.claimWithLease({
     larkAppId,
     source: 'user-bridge',
     chatId: resolvedChatId,
@@ -569,12 +607,16 @@ export function admitPersonalSubstituteInboundMessage(input: {
   let handedOff = false;
 
   try {
-    const ownerSender = isVerifiedOwnerSender(mode, message.sender);
+    const ownerSender = isVerifiedOwnerSender(mode, message.sender, input.nativeP2p === true);
     const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
     // A simultaneous verified target remains an explicit hand-off even when the
     // Bot is named first. Without a direct Bot mention, retain the stricter
     // leading-owner rule for unified internal groups.
     const targetMentioned = mentionsBridgeTarget(mode, message, directBotMention, input.unprefixedRequest);
+    const ownerSpokeAt = deps.ownerSpokeAt
+      ? deps.ownerSpokeAt(chatIds) : resolveLatestOwnerSpokeAt(larkAppId, chatIds);
+    const selfPresence = input.unprefixedRequest && message.ownerSelfChat
+      ? dedup.nativePresence(resolvedChatId, resolvedMessageId) : undefined;
     const gate = evaluatePersonalSubstituteGate({
       mode,
       chatType: message.chatType,
@@ -585,19 +627,21 @@ export function admitPersonalSubstituteInboundMessage(input: {
       keywordText: stripped,
       targetMentioned,
       manualPaused: deps.isPaused?.(chatIds) ?? chatIds.some(chatId => isPersonalSubstituteChatPaused(larkAppId, chatId)),
-      ownerSpokeAt: deps.ownerSpokeAt
-        ? deps.ownerSpokeAt(chatIds)
-        : resolveLatestOwnerSpokeAt(larkAppId, chatIds),
+      ownerSpokeAt,
       now,
       bridge: {
         ...bridgeGateEvidence(message, stripped),
         ...(input.unprefixedRequest ? { unprefixedRequest: true as const } : {}),
+        ...(selfPresence ? { selfPresence } : {}),
         ...(input.nativeP2p === true ? { nativeP2p: true as const } : {}),
+        ...(input.nativeGroup === true ? { nativeGroup: true as const } : {}),
       },
       hasAttachments: message.hasAttachments,
     });
-    // A rejected self DM is neither owner presence nor a pause/resume command.
-    if (!gate.ok && message.chatType === 'p2p' && (message.ownerSelfChat
+    // Generic self-chat rejection is not owner presence. Native direct P2P is
+    // different: an authenticated owner message to a colleague still opens the
+    // presence window even when its missing prefix prevents execution.
+    if (!gate.ok && input.nativeP2p !== true && message.chatType === 'p2p' && (message.ownerSelfChat
         || (ownerSender && mode.personalSubstitute.transport === 'platform'))) {
       return { ok: false, reason: gate.reason, gate };
     }
@@ -639,12 +683,20 @@ export function admitPersonalSubstituteInboundMessage(input: {
       return { ok: false, reason: 'ordinary_bot_mention', gate };
     }
     if (!gate.ok) {
-      claim.complete('ignored');
+      // Native polling can observe the same bare message before the plugin.
+      // A missing prefix on that copy must not consume the plugin's only try.
+      if ((input.nativeP2p || input.nativeGroup) && gate.reason === 'prefix_required'
+          && mode.personalSubstitute.transport === 'platform' && !mode.personalSubstitute.allowExternal
+          && personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) === 'plugin'
+          && !requiresPersonalSubstitutePrefix(mode.personalSubstitute, message.chatType)) {
+        if (input.nativeP2p && ownerSender) {
+          dedup.noteNativePresence(resolvedChatId, resolvedMessageId, message.createdAtMs, ownerSpokeAt, now);
+        }
+        claim.release();
+      } else {
+        claim.complete('ignored');
+      }
       return { ok: false, reason: gate.reason, gate };
-    }
-    if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
-      claim.complete('ignored');
-      return { ok: false, reason: 'topic_disabled', gate };
     }
     const trust = personalSubstituteTrustAdmission(
       mode.personalSubstitute,
@@ -668,6 +720,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
     return {
       ok: true,
       gate,
+      ...(selfPresence ? { selfPresence } : {}),
       promptText: gate.promptText!,
       ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
       readOnly: trust.readOnly,
@@ -782,6 +835,8 @@ export interface PersonalSubstituteInboundDeliveryContext {
   hasSelfChat?: boolean;
   /** Internal-only native user-token P2P evidence; never parsed from plugin wire. */
   nativeP2p?: true;
+  /** Internal-only native user-token group evidence; never parsed from plugin wire. */
+  nativeGroup?: true;
   /** Exact pre-POST outbound body matched by the native poller. */
   ownerOutboundEcho?: boolean;
   /** Native-P2P internal-only unsupported media marker. The admission gate still
@@ -807,21 +862,35 @@ export function createPersonalSubstituteInboundDelivery(
   return async (message, context) => {
     const mode = options.resolveMode();
     const nativeP2p = context?.nativeP2p === true;
-    if (!mode?.personalSubstitute) return;
+    const nativeGroup = context?.nativeGroup === true;
+    const nativeDirect = nativeP2p || nativeGroup;
+    const peerAttestedExternalDm = !nativeP2p && message.chatType === 'p2p' && !message.ownerSelfChat
+      && message.isExternal === true && message.p2pPeer?.isExternal === true;
+    if (!mode?.personalSubstitute || (nativeP2p && nativeGroup)) return;
     if (nativeP2p) {
       if (message.chatType !== 'p2p' || message.chatMode !== 'direct'
-          || mode.personalSubstitute.nativeP2pEnabled !== true || mode.personalSubstitute.enableDm === false
+          || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
           || !personalSubstituteNativeP2pOwner({ targets: mode.targets })) return;
+    } else if (nativeGroup) {
+      if (message.chatType !== 'group' || (message.chatMode !== 'group' && message.chatMode !== 'topic')
+          || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
+          || !personalSubstituteNativeP2pOwner({ targets: mode.targets })
+          || message.sender.senderType !== 'user') return;
     } else if (personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) !== 'plugin') return;
-    // Native P2P owns the DM lane when enabled. The generic bridge poller also
-    // reports direct messages; letting it claim first would send through the
-    // plugin identity/transport instead of the user-token native channel.
-    if (!nativeP2p && message.chatType === 'p2p'
-        && mode.personalSubstitute.nativeP2pEnabled === true
-        && mode.personalSubstitute.enableDm !== false) {
-      return;
-    }
-    const target = nativeP2p
+    const gateText = stripLeadingMentionNames(message.text, message.mentions);
+    const prefix = matchPersonalSubstitutePrefix(gateText,
+      effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, message.chatType));
+    const policy = context?.effectivePolicy;
+    const unprefixedRequest = !nativeDirect && !prefix && mode.personalSubstitute.transport === 'platform'
+      && !!context?.pluginId?.trim() && !!context.self?.openId && context.self.openId === boundOwner(mode.targets)
+      && !!policy && !requiresPersonalSubstitutePrefix(mode.personalSubstitute, message.chatType)
+      && isDeepStrictEqual(policy, pluginInboundPolicy(mode.personalSubstitute))
+      && (message.ownerSelfChat ? context.hasSelfChat === true : !message.sender.isSelf);
+    // Native P2P owns prefixed internal DMs. It never runs bare text, so
+    // only a synchronized plugin can present that question for peer checks.
+    if (!nativeP2p && message.chatType === 'p2p' && message.isExternal !== true
+        && personalSubstituteNativeP2pActive(mode.personalSubstitute) && !unprefixedRequest) return;
+    const target = nativeDirect
       ? personalSubstituteNativeP2pOwner({ targets: mode.targets })
       : mode.targets.find(
         item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)),
@@ -837,9 +906,12 @@ export function createPersonalSubstituteInboundDelivery(
     if (message.p2pPeer && (!context?.self?.openId || context.self.openId !== boundOwner(mode.targets))) return;
     const tiered = tieredForScene(mode.personalSubstitute, message.chatType);
     if (tiered) {
-      if (message.forwarded || message.isExternal !== false || message.sender.senderType !== 'user' || !message.sender.openId) return;
+      if (message.forwarded || (message.isExternal !== false && message.isExternal !== true)
+          || (message.isExternal === true
+            && (!peerAttestedExternalDm || mode.personalSubstitute.allowExternal !== true))
+          || message.sender.senderType !== 'user' || !message.sender.openId) return;
       if (personalSubstituteScopeRejection(mode.personalSubstitute, message.chatType, message.openChatId ?? message.providerChatId,
-        [message.chatId, message.providerChatId], !!message.ownerSelfChat)) return;
+        [message.chatId, message.providerChatId])) return;
       const reply = topicDecision(options.larkAppId, personalSubstituteInboundLarkEvent(message));
       if (reply) {
         const owner = message.sender.isSelf && isVerifiedOwnerSender(mode, message.sender);
@@ -848,21 +920,13 @@ export function createPersonalSubstituteInboundDelivery(
         if (await options.handleGuestDecision?.(reply.id, reply.input) || !owner) return;
       }
     }
-    const gateText = stripLeadingMentionNames(message.text, message.mentions);
-    const prefix = matchPersonalSubstitutePrefix(gateText,
-      effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, message.chatType));
-    const policy = context?.effectivePolicy;
-    const unprefixedRequest = !nativeP2p && !prefix && mode.personalSubstitute.transport === 'platform'
-      && !!context?.pluginId && !!context.self?.openId && context.self.openId === boundOwner(mode.targets)
-      && !!policy && !requiresPersonalSubstitutePrefix(mode.personalSubstitute, message.chatType)
-      && isDeepStrictEqual(policy, pluginInboundPolicy(mode.personalSubstitute))
-      && (message.ownerSelfChat ? context.hasSelfChat === true : !message.sender.isSelf);
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: options.larkAppId,
       message,
       mode,
       ...(nativeP2p ? { nativeP2p: true as const } : {}),
       ...(unprefixedRequest ? { unprefixedRequest: true as const } : {}),
+      ...(nativeGroup ? { nativeGroup: true as const } : {}),
       deps: {
         ...options.admissionDeps,
         isKnownOwnerEcho: (chatIds, messageIds) => context?.ownerOutboundEcho === true
@@ -881,7 +945,14 @@ export function createPersonalSubstituteInboundDelivery(
       return;
     }
 
-    if (nativeP2p && context?.unsupported === true) {
+    if (nativeGroup && message.sender.isSelf) {
+      // Echo, owner presence and pause/resume have already been evaluated above.
+      // Owner speech is observation only in a native group, never an execution.
+      admission.completeClaim('ignored');
+      return;
+    }
+
+    if (nativeDirect && context?.unsupported === true) {
       // The gate above has already applied echo suppression, owner presence,
       // pause and sender policy. Only execution is unsupported for native media.
       admission.completeClaim('ignored');
@@ -905,11 +976,13 @@ export function createPersonalSubstituteInboundDelivery(
       const preferredChatId = nonEmptyId(message.chatId) ?? chatId;
       // Keep literal prefix evidence separate from authorized bare requests.
       // Neither sender exemptions nor a format preference confer eligibility.
-      const prefixedRequest = !nativeP2p && mode.personalSubstitute.transport === 'platform'
+      const prefixedRequest = mode.personalSubstitute.transport === 'platform'
         && admission.gate.explicitPrefix && !!prefix?.text
-        && message.isExternal === false && !message.forwarded && !message.hasAttachments
+        && (message.isExternal === false
+          || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true))
+        && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
-        && (message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
+        && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
       const verifiedRequest = prefixedRequest || unprefixedRequest;
       const reactionPluginId = verifiedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
@@ -918,12 +991,31 @@ export function createPersonalSubstituteInboundDelivery(
       const { scope, anchor } = admission.replyPlan;
       const topic = scope === 'thread';
       const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, tiered || !!message.ownerSelfChat);
-      const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
+      const personalRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
       const targetOpenId = nonEmptyId(target.openId);
       const targetUserId = nonEmptyId(target.userId);
       const targetUnionId = nonEmptyId(target.unionId);
       const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
+      // Freeze the same Bot read-only evidence the WS ingress fills. Daemon
+      // admission recomputes the live decision and rejects any drift; omitting
+      // these fields made legacy sandbox:"readonly" Bots look policy-changed on
+      // every personal-bridge/native-P2P turn. `admission.readOnly` is the
+      // ingress trust result that prepareSubstituteModeAdmission revalidates
+      // before the gate runs, so the frozen lane matches post-admission state.
+      const botReadOnly = resolveRoutingBotReadOnly(
+        options.larkAppId,
+        sanitizedSender.openId,
+        sanitizedSender.senderType,
+        admission.readOnly,
+        true,
+      );
+      // Session restore derives the active key from persisted readOnlySessionLane
+      // before the personal-substitute lane. Use the same anchor here so a
+      // restarted session is owned by the continuation path, not born again.
+      const runtimeRoutingAnchor = botReadOnly
+        ? botReadOnlySessionRoutingAnchor(anchor, botReadOnly.lane)
+        : personalRoutingAnchor;
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
           ...(targetName ? { name: targetName } : {}),
@@ -954,6 +1046,7 @@ export function createPersonalSubstituteInboundDelivery(
             ...bridgeGateEvidence(message, gateText),
             ...(prefixedRequest ? { prefixedRequest: true as const } : {}),
             ...(unprefixedRequest ? { unprefixedRequest: true as const } : {}),
+            ...(admission.selfPresence ? { selfPresence: admission.selfPresence } : {}),
             ...(reactionPluginId ? { reactionPluginId } : {}),
             ...(message.chatName ? { chatName: message.chatName } : {}),
             providerMessageId: providerMessageId ?? messageId,
@@ -966,12 +1059,16 @@ export function createPersonalSubstituteInboundDelivery(
             ...(openChatId ? { openChatId } : {}),
             chatId: preferredChatId,
             ...(nativeP2p ? { nativeP2p: true as const } : {}),
+            ...(nativeGroup ? { nativeGroup: true as const } : {}),
           },
         },
         ownerPolicy: {
           personal: true,
-          transport: nativeP2p ? 'private-bot' : mode.personalSubstitute.transport ?? 'plugin',
-          ...(verifiedRequest && mode.personalSubstitute.replyFormat ? { replyFormat: mode.personalSubstitute.replyFormat } : {}),
+          transport: nativeDirect
+            ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
+            : mode.personalSubstitute.transport ?? 'plugin',
+          ...((verifiedRequest || nativeDirect) && mode.personalSubstitute.replyFormat
+            ? { replyFormat: mode.personalSubstitute.replyFormat } : {}),
           personalOwner: {
             ...(targetOpenId ? { openId: targetOpenId } : {}),
             ...(targetUnionId ? { unionId: targetUnionId } : {}),
@@ -990,18 +1087,24 @@ export function createPersonalSubstituteInboundDelivery(
         substituteTrigger,
         personalBridgeInbound: true,
         ...(nativeP2p ? { nativeP2pSubstituteInbound: true as const } : {}),
+        ...(nativeGroup ? { nativeGroupSubstituteInbound: true as const } : {}),
         ...(tiered ? { tieredSubstitute: true as const } : {}),
         ...(tiered || message.ownerSelfChat ? { personalSubstituteSessionLane: sessionLane } : {}),
+        ...(botReadOnly
+          ? {
+              botReadOnly,
+              botReadOnlySender: {
+                openId: sanitizedSender.openId,
+                senderType: sanitizedSender.senderType,
+              },
+            }
+          : {}),
         ingressAdmission: { admitted: false },
         ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),
         ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId
           ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
       };
       const ownsSession = options.ownsSession(runtimeRoutingAnchor);
-      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) {
-        admission.completeClaim('ignored');
-        return;
-      }
       if (ownsSession) await options.handleThreadReply(data, ctx);
       else await options.handleNewTopic(data, ctx);
     } catch (error) {

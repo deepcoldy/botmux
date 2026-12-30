@@ -306,6 +306,19 @@ describe('personal substitute admission source freeze', () => {
     expect(accepted.trigger).toMatchObject({ sessionLane: 'owner', ownerPolicy: { transport: 'platform', personalBridge: {
       providerChatId: 'oc_chat', source: { chatType: 'p2p', messageId: 'om_source', ownerSelfChat: true },
     } } });
+    const bare = makeTrigger();
+    bare.ownerPolicy!.ownerSendSignature = 'fixed';
+    bare.personalEvidence!.gateText = 'answer';
+    Object.assign(bare.personalEvidence!.bridge!, {
+      unprefixedRequest: true, reactionPluginId: 'reader',
+      replyPlan: { scope: 'chat', anchor: 'oc_chat', target: { mode: 'plain', chatId: 'oc_chat' } },
+    });
+    const allowed = { ...settings, dmRequirePrefix: false, ownerSendSignature: 'fixed' };
+    expect((await admit(structuredClone(bare), mode(true, allowed), opts)).rejection).toBeUndefined();
+    expect((await admit(structuredClone(bare), mode(true, { ...allowed, ownerSendSignature: 'changed' }), opts)).rejection)
+      .toBe('personal_inbound_changed');
+    delete bare.personalEvidence!.bridge!.replyPlan;
+    expect((await admit(bare, mode(true, allowed), opts)).rejection).toBe('personal_inbound_changed');
     for (const edit of [{ enableDm: false }, { chats: ['oc_colleague'] }, { triggerPrefixes: ['other'] },
       { targets: [{ openId: 'ou_changed' }] }]) {
       let calls = 0;

@@ -111,16 +111,16 @@ review 类子话题会带「［审查］」标记。卡片头部还可以显示�
 | 命令 | 作用 |
 |---|---|
 | `botmux dispatch --title "<标题>" --bot-app <应用ID[:角色]> --brief-file <文件>` | 新开一条子项目话题，把 bot 派进去；`--bot-app` 可重复写多个 |
-| `botmux dispatch ... --repo <目录>` | 给子 bot 预设工作目录 |
+| `botmux dispatch ... --repo <目录>` | 新话题单 `--bot-app` 由目标 daemon 校验并锁定绝对目录，可同时指定 `--model`。经典 `--bot` 使用话题内的 `/repo` |
 | `botmux dispatch ... --repo <目录> --standby` | 只把 bot 拉起来、定好目录待命，不派具体任务 |
 | `botmux dispatch --into <话题根消息ID> --bot-app <应用ID> --brief "<内容>"` | 往已有子话题追加一条（追问、补任务、激活待命的 bot） |
 | `botmux dispatch ... --kind review` | 在任务树里把这个子话题标成「审查」（默认是任务） |
 | `botmux dispatch ... --task-id <需求ID> --task-url <https 链接>` | 把需求 ID / 链接显示在任务树卡片头部 |
-| `botmux dispatch ... --model <模型> --reasoning-effort <强度>` | 为新子话题指定模型和推理强度（只支持单个 bot 的新话题，且目标 bot 的 CLI 要支持指定模型） |
+| `botmux dispatch ... --model <模型> --reasoning-effort <强度>` | 为单个 `--bot-app` 的新话题指定模型和推理强度。双方 daemon 需支持三阶段直连；目标 CLI 需支持所选规格 |
 | `botmux dispatch tree [--root <派发根消息ID>] [--json]` | 手动刷新任务树卡片，并打印文字版；`--json` 输出结构化任务树（节点、状态汇总、需求）；`--root` 只看一个子任务，文字版与 `--json` 都适用——卡片开关关闭时文字版也只读过滤并在末尾附开启提示，派发根不存在时非 0 退出；不带 `--root` 的纯文字命令在功能没开时只提示开关位置，`--json` 任何时候都可只读查看任务树 |
 | `botmux report --status <状态> "<进展>"` | 子 bot 把进展发回主 bot；状态可选 `pending` `in_progress` `blocked` `completed` `failed` |
 
-完整参数用 `botmux dispatch --help` 查看。
+直连派单的根消息同时是首轮 kickoff。Worker 启动后，CLI 用目标 Bot 查询一次话题 ID。普通群中根消息尚无话题回复时，回执可以返回 `success: true` 和 `threadId: null`。无 `--repo` 的模型派单支持默认的 relay 投递及任务树参数；带 `--repo` 时使用默认任务树设置。完整参数用 `botmux dispatch --help` 查看。
 
 `botmux dispatch tree --json` 向 `stdout` 输出脚本可直接消费的结构化任务树：
 

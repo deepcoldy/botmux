@@ -55,6 +55,7 @@ describe('/dismiss confirmation copy', () => {
           chatId: CHAT,
           invokerOpenId: OWNER,
           confirmationState: STATE,
+          keepChatConfirmationState: 'c'.repeat(64),
           rows: sessionRows,
           loc,
         }));

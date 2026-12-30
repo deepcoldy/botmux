@@ -19,6 +19,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
+import { isNonHumanLarkSender } from '../../utils/lark-sender.js';
 import { deleteMessage, downloadMessageResource, UserTokenMissingError } from './client.js';
 import { ResourceDownloadRefusedError } from './lark-errors.js';
 import { localeForBot, t } from '../../i18n/index.js';
@@ -71,6 +72,10 @@ export async function resolveInboundAudio(
    *  just did. */
   senderOpenId?: string,
   options?: {
+    /** Raw Lark sender_type of the message carrying the audio. */
+    senderType?: string;
+    /** Positive bot classification, including known peer bots mislabeled as user. */
+    senderIsBot?: boolean;
     /** Delivered/throttled/cancelled all suppress the legacy text for this turn. */
     requestAuthorization?: () => Promise<ResourceDownloadAuthorizationStatus>;
   },
@@ -113,13 +118,28 @@ export async function resolveInboundAudio(
     return { kind: 'failed', userMessage };
   }
 
+  const senderIsBot = isNonHumanLarkSender({
+    senderType: options?.senderType,
+    senderIsBot: options?.senderIsBot,
+  });
+
   const dir = mkdtempSync(join(tmpdir(), 'botmux-asr-'));
   const audioPath = join(dir, 'voice.ogg');
   try {
     try {
       // 飞书语音是 ogg/opus；type='file' 走 im.v1.message.resource 下载。
-      await downloadMessageResource(larkAppId, messageId, meta.fileKey, 'file', audioPath, senderOpenId);
+      await downloadMessageResource(larkAppId, messageId, meta.fileKey, 'file', audioPath, senderOpenId, {
+        allowUserTokenFallback: !senderIsBot,
+      });
     } catch (err) {
+      logger.info('audio_download_failed', {
+        event: 'audio_download_failed',
+        appId: larkAppId,
+        messageId,
+        senderType: options?.senderType ?? null,
+        senderIsBot,
+        error: errMsg(err),
+      });
       const userMessage = err instanceof ResourceDownloadRefusedError
         ? t(
             err.reason === 'external_group'
@@ -128,10 +148,12 @@ export async function resolveInboundAudio(
             undefined,
             localeForBot(larkAppId),
           )
-        : `语音下载失败：${errMsg(err)}`;
+        : senderIsBot
+          ? '语音下载失败：发送方为机器人或应用，接收方应用无法访问该语音资源。'
+          : `语音下载失败：${errMsg(err)}`;
       await clearPlaceholder();
       let authorizationHandled = false;
-      if (err instanceof UserTokenMissingError && options?.requestAuthorization) {
+      if (!senderIsBot && err instanceof UserTokenMissingError && options?.requestAuthorization) {
         try {
           authorizationHandled = await options.requestAuthorization() !== 'unavailable';
         } catch (authErr) {

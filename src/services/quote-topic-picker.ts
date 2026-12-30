@@ -34,6 +34,7 @@
  */
 import { listChatMessages } from '../im/lark/client.js';
 import { parseApiMessage } from '../im/lark/message-parser.js';
+import { buildHistoryMentionNames } from '../im/lark/history-mention-names.js';
 
 export interface QuoteTopicEntry {
   /** Container id to read the 话题 with. `omt_…` for a real 话题 (thread
@@ -82,6 +83,7 @@ function firstLine(text: string): string {
 export function groupChatMessagesIntoTopics(
   rawMessages: any[],
   excludeContainerIds: readonly (string | undefined)[] = [],
+  larkAppId?: string,
 ): QuoteTopicEntry[] {
   const excluded = new Set(excludeContainerIds.filter((id): id is string => !!id));
   interface Bucket {
@@ -154,6 +156,7 @@ export function groupChatMessagesIntoTopics(
     if (b) b.rootMsg = m;
   }
 
+  const mentionNames = buildHistoryMentionNames(larkAppId, rawMessages);
   const entries: QuoteTopicEntry[] = [];
   for (const b of buckets.values()) {
     // Drop pure bot-card chains. botmux's own streaming cards reply to each
@@ -173,7 +176,11 @@ export function groupChatMessagesIntoTopics(
     const titleMsg = (rootIsBotCard ? b.oldestHumanMsg ?? b.oldestMsg : b.rootMsg)
       ?? b.rootMsg ?? b.oldestHumanMsg ?? b.oldestMsg;
     if (!titleMsg) continue;
-    const parsed = parseApiMessage(titleMsg);
+    const parsed = parseApiMessage(titleMsg, undefined, {
+      resolveMentions: true,
+      ...(larkAppId ? { larkAppId } : {}),
+      mentionNames,
+    });
     entries.push({
       containerId: b.containerId,
       containerKind: b.containerKind,
@@ -205,7 +212,7 @@ export async function collectQuoteTopics(
   scanLimit: number = QUOTE_TOPIC_SCAN_LIMIT,
 ): Promise<QuoteTopicEntry[]> {
   const raw = await listChatMessages(larkAppId, chatId, scanLimit);
-  return groupChatMessagesIntoTopics(raw, excludeContainerIds);
+  return groupChatMessagesIntoTopics(raw, excludeContainerIds, larkAppId);
 }
 
 // ─── Pending follow-up instructions (`/quote <指令>`) ────────────────────────

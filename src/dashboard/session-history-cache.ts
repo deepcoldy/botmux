@@ -561,28 +561,25 @@ export class DaemonSessionHistoryCache {
   }
 
   /**
-   * Cross-process fail-closed check for a disk snapshot: re-run the full
-   * authoritative redaction decision over each message's secret-bearing content.
-   * This covers registered message ids, chat-wide fences, and resource carriers
-   * (an unregistered carrier id whose card/parts embed a protected resource key).
-   * Any checker error is treated as protected so a restart never serves
-   * unverified raw content.
+   * Run a whole page against ONE durable ledger snapshot. The default redactor
+   * loads the ledger once per page, not once per message; injected legacy
+   * redactors keep their existing behavior. Any error fails the whole page
+   * closed, including resource-carrier and cross-chat identity checks.
    */
-  private async diskSnapshotIsProtected(snapshot: DaemonHistorySnapshot): Promise<boolean> {
-    if (snapshot.messages.length === 0) return false;
+  private messagesAreProtected(messages: readonly StructuredHistoryMessage[], chatId: string): boolean {
+    if (messages.length === 0) return false;
     try {
-      const redact = this.redactDiskMessageAuthority
-        ?? ((raw: any, chatId?: string) => {
-          this.defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
-          return this.defaultProtectionStore.redactMessage(raw, chatId);
-        });
-      for (const message of snapshot.messages) {
+      const redact = this.redactDiskMessageAuthority ?? (() => {
+        this.defaultProtectionStore ??= new ProtectedResultStore(config.session.dataDir);
+        return this.defaultProtectionStore.messageRedactorSnapshot();
+      })();
+      for (const message of messages) {
         if (!message?.messageId) continue;
         // Serialize every content-bearing field so resource keys nested in
         // cards/parts/children are visible to the resource-carrier scan.
         const probe = {
           message_id: message.messageId,
-          chat_id: snapshot.binding.chatId,
+          chat_id: chatId,
           msg_type: message.msgType ?? 'text',
           body: {
             content: JSON.stringify({
@@ -593,13 +590,26 @@ export class DaemonSessionHistoryCache {
             }),
           },
         };
-        const result = redact(probe, snapshot.binding.chatId);
-        if (result !== probe) return true; // redactor returned a masked projection
+        if (redact(probe, chatId) !== probe) return true;
       }
       return false;
     } catch {
       return true;
     }
+  }
+
+  /**
+   * Synchronous final authority check for a cached response or a remote page
+   * about to enter the cache. There must be no await between a false result and
+   * the caller's send/store, mirroring the live response's send-time redactor.
+   */
+  isProtectedProjection(session: SessionHistorySessionRecord, body: { messages?: unknown }): boolean {
+    if (!Array.isArray(body.messages)) return true;
+    return this.messagesAreProtected(body.messages as StructuredHistoryMessage[], session.chatId);
+  }
+
+  private diskSnapshotIsProtected(snapshot: DaemonHistorySnapshot): boolean {
+    return this.messagesAreProtected(snapshot.messages, snapshot.binding.chatId);
   }
 
   get memoryEntryCount(): number {
@@ -655,7 +665,7 @@ export class DaemonSessionHistoryCache {
       // Independent authoritative protection ledger: even when every cache-dir
       // mutation (write/unlink/marker) failed and the raw file survived, a restart
       // must not serve a snapshot containing a currently-protected message.
-      if (await this.diskSnapshotIsProtected(snapshot)) return undefined;
+      if (this.diskSnapshotIsProtected(snapshot)) return undefined;
       this.promoteDisk(session.sessionId);
       const currentVersion = this.writeVersions.get(session.sessionId);
       if (currentVersion !== versionRecord || currentVersion.value !== versionAtStart) {
@@ -781,13 +791,20 @@ export class DaemonSessionHistoryCache {
           ...cachedDeferredIds(existing?.deferredCardIds),
           ...cachedDeferredIds(body.deferredCardIds),
         ])].filter(id => visibleIds.has(id));
-        return this.store(session, larkAppId, {
+        const nextBody = {
           ...body,
           ownerOpenId: typeof body.ownerOpenId === 'string' ? body.ownerOpenId : existing?.ownerOpenId,
           deferredCardCount: deferredCardIds.length,
           deferredCardIds,
           messages,
-        });
+        };
+        // This runs inside mutationChain after the last await. Recheck the FULL
+        // durable ledger (including delivered records and resource carriers),
+        // then enter remember/persist in the same synchronous turn. A fence or
+        // durable protection that appeared since the route's preflight therefore
+        // drops the whole projection instead of leaving a servable raw page.
+        if (this.isProtectedProjection(session, nextBody)) return false;
+        return this.store(session, larkAppId, nextBody);
       }
       return false;
     };

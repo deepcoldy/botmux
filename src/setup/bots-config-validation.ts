@@ -166,6 +166,7 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
 
       if (cliSupportsConfigDir(entryCliId)) {
         normalizeCliConfigDir(entry.cliConfigDir);
+        if (entryCliId === 'codex') normalizeCliConfigDir(entry.codexAdoptHistoryDir);
       }
       const credentialsSourceDir = normalizeCredentialsSourceDir(entry.credentialsSourceDir);
       if (credentialsSourceDir && entry.codexAuthSync === 'isolated') {

@@ -40,6 +40,8 @@ import { join } from 'node:path';
  *   progressive     - tool progress outlasts the idle watchdog, then completes
  *   endless-progress - tool progress never completes (exercises the hard limit)
  *   unclaimed-progress - tool notifications without a matching inbox receipt
+ *   subagent-yield  - parallel children yield Turn 1; session/wait joins Turn 2
+ *   autonomous-goal - an autonomous native turn starts after Turn 1 settles
  */
 
 const scenario = process.env.FAKE_DSH_SCENARIO ?? 'happy';
@@ -99,8 +101,16 @@ let promptCount = 0;
 let initializeCount = 0;
 let lastPrompt;
 
+let outputBatch;
 function send(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  const line = JSON.stringify(obj) + '\n';
+  if (outputBatch) outputBatch.push(line);
+  else process.stdout.write(line);
+}
+function flushOutputBatch() {
+  const lines = outputBatch;
+  outputBatch = undefined;
+  process.stdout.write(lines.join(''));
 }
 
 function notify(method, params) {
@@ -228,6 +238,462 @@ function runMultiStepTurn(sessionId, messageId) {
     },
   });
   notify('session.status', { sessionId, status: 'idle' });
+}
+
+function assistantText(sessionId, turn, text, usage) {
+  sessionEvent(sessionId, {
+    type: 'assistant/message',
+    data: {
+      turn, step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+      ...(usage ? { usage } : {}),
+    },
+  });
+}
+
+function nativeTurnStart(sessionId, turn) {
+  sessionEvent(sessionId, { type: 'turn/start', data: { turn } });
+}
+
+function nativeTurnEnd(sessionId, turn, reason = { kind: 'completed' }) {
+  sessionEvent(sessionId, { type: 'turn/end', data: { turn, reason } });
+}
+
+function userMessage(sessionId, id, source = { kind: 'user' }) {
+  sessionEvent(sessionId, { type: 'user/message', data: { id, source } });
+}
+
+function waitForGate(path, callback) {
+  if (!path) {
+    setTimeout(callback, 50);
+    return;
+  }
+  const poll = setInterval(() => {
+    if (!existsSync(path)) return;
+    clearInterval(poll);
+    callback();
+  }, 20);
+}
+
+let subagentWaitRequest;
+let subagentFinalized = false;
+const runtimeChildren = new Set();
+
+function maybeCompleteSubagentWait(msg, sessionId) {
+  if (!subagentWaitRequest || !subagentFinalized || runtimeChildren.size > 0) return;
+  const request = subagentWaitRequest;
+  subagentWaitRequest = undefined;
+  if (logPath) appendFileSync(logPath, JSON.stringify({ waitCompleted: sessionId }) + '\n');
+  send({ jsonrpc: '2.0', id: request.id, result: {} });
+}
+
+function runSubagentYieldTurn(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  for (const childSessionId of ['child-a', 'child-b']) {
+    runtimeChildren.add(childSessionId);
+    notify('subagent.started', { parentSessionId: sessionId, childSessionId });
+  }
+  notify('subagent.started', { parentSessionId: 'session-other', childSessionId: 'child-foreign' });
+  assistantText(sessionId, 1, '正在等待两个子任务完成后汇总', {
+    inputTokens: 10, outputTokens: 5, cacheReadTokens: 1, cacheWriteTokens: 2,
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+  if (logPath) appendFileSync(logPath, JSON.stringify({ subagentYielded: sessionId }) + '\n');
+  if (process.env.FAKE_DSH_SUBAGENT_STALL === '1') {
+    let count = 0;
+    setInterval(() => {
+      notify('subagent.started', { parentSessionId: sessionId, childSessionId: `child-stall-${++count}` });
+    }, 90);
+    return;
+  }
+
+  waitForGate(process.env.FAKE_DSH_SUBAGENT_RELEASE, () => {
+    runtimeChildren.delete('child-a');
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'child-a', parentSessionId: sessionId, childSessionId: 'child-a',
+      status: 'ok', stopReason: 'completed',
+    });
+    // Duplicate and orphan completions must not create a negative count or
+    // settle the root before its actual final turn.
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'child-a', parentSessionId: sessionId, childSessionId: 'child-a',
+      status: 'ok', stopReason: 'completed',
+    });
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'orphan', parentSessionId: sessionId, childSessionId: 'orphan',
+      status: 'error', stopReason: 'error',
+    });
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'foreign', parentSessionId: 'session-other', childSessionId: 'child-b',
+      status: 'error', stopReason: 'error',
+    });
+    runtimeChildren.delete('child-b');
+    if (process.env.FAKE_DSH_OMIT_FINISHED !== '1') {
+      notify('subagent.finished', {
+        provider: 'spawn', agentId: 'child-b', parentSessionId: sessionId, childSessionId: 'child-b',
+        status: process.env.FAKE_DSH_SUBAGENT_SECOND_STATUS ?? 'ok',
+        stopReason: process.env.FAKE_DSH_SUBAGENT_SECOND_STATUS === 'error' ? 'error' : 'completed',
+      });
+    }
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 2);
+    if (process.env.FAKE_DSH_SUBAGENT_NO_ROOT_TEXT !== '1') {
+      assistantText(sessionId, 2, '两个子任务已结束，这是最终汇总。', {
+        inputTokens: 20, outputTokens: 7, cacheReadTokens: 3, cacheWriteTokens: 4,
+      });
+    }
+    nativeTurnEnd(sessionId, 2);
+    notify('session.status', { sessionId, status: 'idle' });
+    subagentFinalized = true;
+    if (logPath) appendFileSync(logPath, JSON.stringify({ subagentFinalized: sessionId }) + '\n');
+    for (const request of pendingNativeWaits) maybeCompleteSubagentWait(request, sessionId);
+  });
+}
+
+const pendingNativeWaits = new Set();
+let goalAutonomousFinished = false;
+let deferredGoalUser;
+
+function emitUserNativeTurn(sessionId, messageId, turn = 3) {
+  notify('session.status', { sessionId, status: 'running' });
+  nativeTurnStart(sessionId, turn);
+  userMessage(sessionId, messageId);
+  assistantText(sessionId, turn, finalText, {
+    inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, reasoningTokens: 8,
+  });
+  nativeTurnEnd(sessionId, turn);
+  notify('session.status', { sessionId, status: 'idle' });
+}
+
+function runGoalUserTurn(sessionId, messageId, turn = 3) {
+  sendInboxReceipt(sessionId, messageId);
+  const run = () => emitUserNativeTurn(sessionId, messageId, turn);
+  if (goalAutonomousFinished) run();
+  else deferredGoalUser = run;
+}
+
+function runImmediateUserTurn(sessionId, messageId, turn = 3) {
+  sendInboxReceipt(sessionId, messageId);
+  emitUserNativeTurn(sessionId, messageId, turn);
+}
+
+function runGoalRaceInitial(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  userMessage(sessionId, messageId);
+  assistantText(sessionId, 1, '首轮 Goal 过渡答复', {
+    inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, cacheWriteTokens: 1,
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+}
+
+function runGoalUserRace(sessionId, messageId) {
+  // The user's durable inbox receipt precedes an older, already-scheduled Goal
+  // turn. Only the later user/message identifies the user's actual native turn.
+  sendInboxReceipt(sessionId, messageId);
+  notify('session.status', { sessionId, status: 'running' });
+  nativeTurnStart(sessionId, 2);
+  userMessage(sessionId, 'goal-round-2', { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 });
+  assistantText(sessionId, 2, '旧 Goal 的最终答复', {
+    inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+  });
+  nativeTurnEnd(sessionId, 2);
+  notify('session.status', { sessionId, status: 'idle' });
+  nativeTurnStart(sessionId, 3);
+  userMessage(sessionId, messageId);
+  // A stale idle before the user's own terminal must not settle Turn 3.
+  notify('session.status', { sessionId, status: 'idle' });
+  assistantText(sessionId, 3, '新用户自己的最终答复', {
+    inputTokens: 30, outputTokens: 8, cacheReadTokens: 4, cacheWriteTokens: 1,
+  });
+  // Nor may a late assistant from the already-finished Goal replace that text.
+  assistantText(sessionId, 2, 'LATE_OLD_ASSISTANT', {
+    inputTokens: 999, outputTokens: 999,
+  });
+  nativeTurnEnd(sessionId, 3);
+  notify('session.status', { sessionId, status: 'idle' });
+  if (logPath) appendFileSync(logPath, JSON.stringify({ raceCompleted: true }) + '\n');
+}
+
+function runAutonomousGoalTurn(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  assistantText(sessionId, 1, '首轮 Goal 过渡答复', {
+    inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, cacheWriteTokens: 1,
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+  if (logPath) appendFileSync(logPath, JSON.stringify({ goalInitialIdle: sessionId }) + '\n');
+
+  waitForGate(process.env.FAKE_DSH_AUTONOMOUS_RELEASE, () => {
+    // A same-named turn on another session is never this runner's continuation.
+    nativeTurnStart('session-other', 2);
+    assistantText('session-other', 2, 'FOREIGN_AUTONOMOUS_OUTPUT');
+    notify('session.status', { sessionId: 'session-other', status: 'idle' });
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 2);
+    nativeTurnStart(sessionId, 2); // duplicate start is idempotent
+    assistantText(sessionId, 2, process.env.FAKE_DSH_AUTONOMOUS_HANG === '1'
+      ? '自主轮次尚未完成的残片' : 'Goal 自主续跑最终答复', {
+      inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+    });
+    if (logPath) appendFileSync(logPath, JSON.stringify({ autonomousStarted: sessionId }) + '\n');
+    if (process.env.FAKE_DSH_AUTONOMOUS_HANG === '1') return;
+    waitForGate(process.env.FAKE_DSH_AUTONOMOUS_FINISH, () => {
+      nativeTurnEnd(sessionId, 2, process.env.FAKE_DSH_AUTONOMOUS_ABORT === '1'
+        ? { kind: 'aborted', reason: { kind: 'user' } } : { kind: 'completed' });
+      notify('session.status', { sessionId, status: 'idle' });
+      if (logPath) appendFileSync(logPath, JSON.stringify({ autonomousEnded: sessionId }) + '\n');
+      if (process.env.FAKE_DSH_AUTONOMOUS_ABORT !== '1') {
+        nativeTurnStart(sessionId, 1);
+        assistantText(sessionId, 1, 'LATE_OLD_OUTPUT');
+        nativeTurnEnd(sessionId, 1);
+        notify('session.status', { sessionId, status: 'idle' });
+      }
+      goalAutonomousFinished = true;
+      const deferred = deferredGoalUser;
+      deferredGoalUser = undefined;
+      deferred?.();
+    });
+  });
+}
+
+function runPersistentGoalInitial(sessionId, messageId) {
+  runGoalRaceInitial(sessionId, messageId);
+  setTimeout(() => {
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 2);
+    userMessage(sessionId, 'goal-round-2', { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 });
+    assistantText(sessionId, 2, 'GOAL_ROUND_2', {
+      inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+    });
+    nativeTurnEnd(sessionId, 2);
+    notify('session.status', { sessionId, status: 'idle' });
+  }, 50);
+}
+
+function runPersistentGoalUserTurn(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  emitUserNativeTurn(sessionId, messageId, 3);
+  setTimeout(() => {
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 4);
+    userMessage(sessionId, 'goal-round-4', { kind: 'goal', goalId: 'goal-1', revision: 1, round: 4 });
+    assistantText(sessionId, 4, 'GOAL_ROUND_4', {
+      inputTokens: 30, outputTokens: 9, cacheReadTokens: 4, cacheWriteTokens: 1,
+    });
+    nativeTurnEnd(sessionId, 4);
+    notify('session.status', { sessionId, status: 'idle' });
+    if (logPath) appendFileSync(logPath, JSON.stringify({ persistentGoalRoundFour: sessionId }) + '\n');
+  }, 50);
+}
+
+function runLateGoalInitial(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  userMessage(sessionId, messageId);
+  assistantText(sessionId, 1, '首轮 Goal 过渡答复', {
+    inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, cacheWriteTokens: 1,
+  });
+  sessionEvent(sessionId, {
+    type: 'goal/change',
+    data: {
+      operation: 'create',
+      goal: { id: 'goal-1', revision: 1, objective: 'persist across users', phase: 'active', maxGoalRounds: 8 },
+      roundsStarted: 0,
+    },
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+}
+
+function runLateGoalUserTurn(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  emitUserNativeTurn(sessionId, messageId, 2);
+  setTimeout(() => {
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 3);
+    userMessage(sessionId, 'goal-round-2', { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 });
+    assistantText(sessionId, 3, 'LATE_GOAL_ROUND_2', {
+      inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+    });
+    nativeTurnEnd(sessionId, 3);
+    notify('session.status', { sessionId, status: 'idle' });
+  }, 50);
+}
+
+function runAutonomousSubagentInitial(sessionId, messageId) {
+  runGoalRaceInitial(sessionId, messageId);
+  setTimeout(() => {
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 2);
+    userMessage(sessionId, 'goal-round-2', { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 });
+    for (const childSessionId of ['child-a', 'child-b']) {
+      notify('subagent.started', { parentSessionId: sessionId, childSessionId });
+    }
+    assistantText(sessionId, 2, '自主 Goal 正在等待子任务', {
+      inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+    });
+    nativeTurnEnd(sessionId, 2);
+    notify('session.status', { sessionId, status: 'idle' });
+    if (logPath) appendFileSync(logPath, JSON.stringify({ autonomousSubagentYielded: sessionId }) + '\n');
+    waitForGate(process.env.FAKE_DSH_AUTONOMOUS_SUBAGENT_RELEASE, () => {
+      for (const childSessionId of ['child-a', 'child-b']) {
+        notify('subagent.finished', { parentSessionId: sessionId, childSessionId, status: 'ok' });
+      }
+      notify('session.status', { sessionId, status: 'running' });
+      nativeTurnStart(sessionId, 3);
+      userMessage(sessionId, 'goal-round-3', { kind: 'goal', goalId: 'goal-1', revision: 1, round: 3 });
+      assistantText(sessionId, 3, '自主 Goal 子任务最终汇总', {
+        inputTokens: 30, outputTokens: 9, cacheReadTokens: 4, cacheWriteTokens: 1,
+      });
+      nativeTurnEnd(sessionId, 3);
+      notify('session.status', { sessionId, status: 'idle' });
+      if (logPath) appendFileSync(logPath, JSON.stringify({ autonomousSubagentFinalized: sessionId }) + '\n');
+      for (const request of pendingNativeWaits) {
+        send({ jsonrpc: '2.0', id: request.id, result: {} });
+        pendingNativeWaits.delete(request);
+      }
+    });
+  }, 50);
+}
+
+let deferredAdversarialUser;
+
+function runAdversarialInterveneInitial(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  userMessage(sessionId, messageId);
+  assistantText(sessionId, 1, 'ADV_ORIGIN_FINAL', {
+    inputTokens: 5, outputTokens: 2, cacheReadTokens: 1, cacheWriteTokens: 1,
+  });
+  sessionEvent(sessionId, {
+    type: 'goal/change', data: { operation: 'create', goal: { id: 'adv-goal', revision: 1 } },
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+  setTimeout(() => {
+    const timed = process.env.FAKE_DSH_ADV_TIMER_CHAIN === '1';
+    if (timed) outputBatch = [];
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 2);
+    userMessage(sessionId, 'adv-goal-round-2', { kind: 'goal', goalId: 'adv-goal', round: 2 });
+    notify('subagent.started', { parentSessionId: sessionId, childSessionId: 'adv-child' });
+    assistantText(sessionId, 2, 'ADV_GOAL_TRANSITION', {
+      inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+    });
+    nativeTurnEnd(sessionId, 2);
+    notify('session.status', { sessionId, status: 'idle' });
+    if (logPath) appendFileSync(logPath, JSON.stringify({ advAutonomousYielded: true }) + '\n');
+    if (timed) {
+      const emitSummary = turn => {
+        notify('session.status', { sessionId, status: 'running' });
+        nativeTurnStart(sessionId, turn);
+        userMessage(sessionId, `adv-timer-goal-${turn}`, {
+          kind: 'goal', goalId: 'adv-goal', round: turn,
+        });
+        assistantText(sessionId, turn, `ADV_TIMER_SUMMARY_${turn}`, {
+          inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0,
+        });
+        nativeTurnEnd(sessionId, turn);
+        notify('session.status', { sessionId, status: 'idle' });
+      };
+      // End the control stream exactly at the deadline. In the merge case
+      // also send late frames to expose a runner that resets its budget.
+      const merge = process.env.FAKE_DSH_ADV_TIMER_NO_MERGE !== '1';
+      for (let at = 100; at <= 2_200; at += 100) {
+        if (at === 800) notify('fixture/clock', { at: 799 });
+        notify('fixture/clock', { at });
+        if (!merge && at === 800) break;
+        notify('subagent.started', {
+          parentSessionId: sessionId, childSessionId: 'adv-keepalive-' + at,
+        });
+        if (merge && at === 600) emitSummary(3);
+        if (merge && at === 1_200) emitSummary(4);
+      }
+      flushOutputBatch();
+      return;
+    }
+    waitForGate(process.env.FAKE_DSH_ADV_RELEASE, () => {
+      notify('subagent.finished', {
+        parentSessionId: sessionId, childSessionId: 'adv-child', status: 'ok', stopReason: 'completed',
+      });
+      notify('session.status', { sessionId, status: 'running' });
+      const goalSummaryTurn = process.env.FAKE_DSH_ADV_SUMMARY_BEFORE_USER === '1' ? 3 : 4;
+      nativeTurnStart(sessionId, goalSummaryTurn);
+      userMessage(sessionId, `adv-goal-round-${goalSummaryTurn}`, {
+        kind: 'goal', goalId: 'adv-goal', round: goalSummaryTurn,
+      });
+      assistantText(sessionId, goalSummaryTurn, 'ADV_GOAL_SUMMARY', {
+        inputTokens: 30, outputTokens: 9, cacheReadTokens: 4, cacheWriteTokens: 1,
+      });
+      nativeTurnEnd(sessionId, goalSummaryTurn);
+      notify('session.status', { sessionId, status: 'idle' });
+      const deferredUser = deferredAdversarialUser;
+      deferredAdversarialUser = undefined;
+      deferredUser?.();
+      for (const request of pendingNativeWaits) {
+        send({ jsonrpc: '2.0', id: request.id, result: {} });
+        pendingNativeWaits.delete(request);
+      }
+      if (logPath) appendFileSync(logPath, JSON.stringify({ advSummaryReleased: true }) + '\n');
+    });
+  }, 50);
+}
+
+function runAdversarialInterveneUser(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  if (process.env.FAKE_DSH_ADV_SUMMARY_BEFORE_USER === '1') {
+    deferredAdversarialUser = () => emitUserNativeTurn(sessionId, messageId, 4);
+    return;
+  }
+  emitUserNativeTurn(sessionId, messageId, 3);
+}
+
+function runAdversarialResumeOrigin(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  userMessage(sessionId, messageId);
+  assistantText(sessionId, 1, 'ADV_RESUME_ORIGIN', {
+    inputTokens: 5, outputTokens: 2, cacheReadTokens: 1, cacheWriteTokens: 1,
+  });
+  sessionEvent(sessionId, {
+    type: 'goal/change', data: { operation: 'create', goal: { id: 'adv-resume-goal', revision: 1 } },
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+}
+
+function runAdversarialResumeUserThenGoal(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  emitUserNativeTurn(sessionId, messageId, 2);
+  setTimeout(() => {
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 3);
+    userMessage(sessionId, 'adv-resume-goal-round', { kind: 'goal', goalId: 'adv-resume-goal', round: 2 });
+    assistantText(sessionId, 3, 'ADV_RESUMED_GOAL_FINAL', {
+      inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+    });
+    nativeTurnEnd(sessionId, 3);
+    notify('session.status', { sessionId, status: 'idle' });
+    if (logPath) appendFileSync(logPath, JSON.stringify({ advResumedGoalCompleted: true }) + '\n');
+    if (process.env.FAKE_DSH_ADV_EXTRA_B_FOLLOWUP === '1') {
+      setTimeout(() => {
+        notify('session.status', { sessionId, status: 'running' });
+        nativeTurnStart(sessionId, 4);
+        userMessage(sessionId, 'adv-user-b-native-continuation');
+        assistantText(sessionId, 4, 'ADV_VALID_B_CONTINUATION', {
+          inputTokens: 2, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0,
+        });
+        nativeTurnEnd(sessionId, 4);
+        notify('session.status', { sessionId, status: 'idle' });
+        if (logPath) appendFileSync(logPath, JSON.stringify({ advValidBContinuationCompleted: true }) + '\n');
+      }, 100);
+    }
+  }, 50);
 }
 
 /** Stale notifications from a previous turn arrive BEFORE this turn's
@@ -380,6 +846,22 @@ function handleLine(line) {
           message: { content: [{ type: 'text', text: 'STALE RESUME OUTPUT' }] },
         } });
         notify('session.status', { sessionId: msg.params.sessionId, status: 'idle' });
+        if (process.env.FAKE_DSH_ADV_GOAL_ON_RESUME === '1') {
+          setTimeout(() => {
+            const sessionId = msg.params.sessionId;
+            notify('session.status', { sessionId, status: 'running' });
+            nativeTurnStart(sessionId, 3);
+            userMessage(sessionId, 'adv-goal-resume-without-user', {
+              kind: 'goal', goalId: 'adv-resume-goal', round: 2,
+            });
+            assistantText(sessionId, 3, 'ADV_GOAL_AFTER_RESUME_WITHOUT_USER', {
+              inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+            });
+            nativeTurnEnd(sessionId, 3);
+            notify('session.status', { sessionId, status: 'idle' });
+            if (logPath) appendFileSync(logPath, JSON.stringify({ advGoalAfterResumeWithoutUserCompleted: true }) + '\n');
+          }, 100);
+        }
       };
       const delay = Number(process.env.FAKE_DSH_RESUME_DELAY_MS ?? 0);
       if (delay) setTimeout(reply, delay); else reply();
@@ -409,6 +891,34 @@ function handleLine(line) {
       writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), cwd: activeCwd }));
       send({ jsonrpc: '2.0', id: msg.id, result: { cwd: activeCwd } });
     }
+    return;
+  }
+  if (msg.method === 'session/wait') {
+    if (logPath) appendFileSync(logPath, JSON.stringify({ wait: msg.params }) + '\n');
+    if (process.env.FAKE_DSH_ADV_EXIT_ON_WAIT === '1') {
+      setTimeout(() => process.exit(0), 20);
+      return;
+    }
+    if (process.env.FAKE_DSH_WAIT_HANG === '1') {
+      // Hold the RPC without producing periodic subagent events: this isolates
+      // the intervention path rather than re-arming the next turn's wait.
+      return;
+    }
+    if (process.env.FAKE_DSH_WAIT_UNSUPPORTED === '1') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+      return;
+    }
+    if (scenario === 'autonomous-subagent' || scenario === 'adv-intervene') {
+      pendingNativeWaits.add(msg);
+      return;
+    }
+    if (scenario !== 'subagent-yield') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      return;
+    }
+    pendingNativeWaits.add(msg);
+    subagentWaitRequest = msg;
+    maybeCompleteSubagentWait(msg, msg.params.sessionId);
     return;
   }
   if (msg.method === 'botmux/test-barrier' && process.env.BOTMUX_TEST_READY_FLUSH_BARRIER === '1') {
@@ -486,6 +996,26 @@ function handleLine(line) {
 }
 
 function acceptPrompt(msg, sessionId, messageId) {
+  if (scenario === 'adv-foreign-overflow') {
+    for (let i = 0; i < 1001; i++) {
+      sessionEvent('session-foreign', { type: 'goal/change', data: { operation: 'update', index: i } });
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: { messageId } });
+    setImmediate(() => runHappyTurn(sessionId, messageId));
+    return;
+  }
+  if (process.env.FAKE_DSH_COALESCE_EVENTS === '1' && promptCount > 1) {
+    // ACK is first on the wire, but every notification shares the same stdout
+    // write. This deterministically exercises the kernel-coalescing boundary.
+    outputBatch = [];
+    send({ jsonrpc: '2.0', id: msg.id, result: { messageId } });
+    if (scenario === 'goal-user-race') runGoalUserRace(sessionId, messageId);
+    else if (scenario === 'autonomous-goal') runGoalUserTurn(sessionId, messageId);
+    else if (scenario === 'subagent-yield') runImmediateUserTurn(sessionId, messageId);
+    else runHappyTurn(sessionId, messageId);
+    flushOutputBatch();
+    return;
+  }
   send({ jsonrpc: '2.0', id: msg.id, result: { messageId } });
   if (scenario === 'hang') return;
   // Notifications land after the enqueue receipt, like the real server.
@@ -499,6 +1029,21 @@ function acceptPrompt(msg, sessionId, messageId) {
       runProgressiveTurn(sessionId, messageId, scenario === 'endless-progress');
     }
     else if (scenario === 'unclaimed-progress') runUnclaimedProgress(sessionId);
+    else if (scenario === 'subagent-yield' && promptCount === 1) runSubagentYieldTurn(sessionId, messageId);
+    else if (scenario === 'subagent-yield') runImmediateUserTurn(sessionId, messageId);
+    else if (scenario === 'autonomous-goal' && promptCount === 1) runAutonomousGoalTurn(sessionId, messageId);
+    else if (scenario === 'autonomous-goal') runGoalUserTurn(sessionId, messageId);
+    else if (scenario === 'persistent-goal' && promptCount === 1) runPersistentGoalInitial(sessionId, messageId);
+    else if (scenario === 'persistent-goal') runPersistentGoalUserTurn(sessionId, messageId);
+    else if (scenario === 'late-goal' && promptCount === 1) runLateGoalInitial(sessionId, messageId);
+    else if (scenario === 'late-goal') runLateGoalUserTurn(sessionId, messageId);
+    else if (scenario === 'autonomous-subagent') runAutonomousSubagentInitial(sessionId, messageId);
+    else if (scenario === 'adv-intervene' && promptCount === 1) runAdversarialInterveneInitial(sessionId, messageId);
+    else if (scenario === 'adv-intervene') runAdversarialInterveneUser(sessionId, messageId);
+    else if (scenario === 'adv-resume' && process.env.FAKE_DSH_ADV_RESUMED === '1') runAdversarialResumeUserThenGoal(sessionId, messageId);
+    else if (scenario === 'adv-resume') runAdversarialResumeOrigin(sessionId, messageId);
+    else if (scenario === 'goal-user-race' && promptCount === 1) runGoalRaceInitial(sessionId, messageId);
+    else if (scenario === 'goal-user-race') runGoalUserRace(sessionId, messageId);
     else runHappyTurn(sessionId, messageId);
   });
 }

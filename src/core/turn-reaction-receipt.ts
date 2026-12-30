@@ -63,7 +63,10 @@ export function privateBotP2pReactionPolicy(
   turnId: string,
 ): { openId: string; unionId?: string; emojiType: string } | undefined {
   const policy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy;
-  if (policy?.transport !== 'private-bot' || !policy.personalOwner?.openId || !policy.privateBotReactionEmoji) {
+  const nativeSource = policy?.personalBridge?.source?.nativeP2p === true
+    || policy?.personalBridge?.source?.nativeGroup === true;
+  if ((policy?.transport !== 'private-bot' && !nativeSource)
+      || !policy?.personalOwner?.openId || !policy.privateBotReactionEmoji) {
     return undefined;
   }
   return {
@@ -276,10 +279,11 @@ export function startTurnReceivedReaction(
   messageId: string,
   turnId: string,
   fallbackEmoji?: string,
+  privateBotDeps: OwnerBotUserDeps = {},
 ): Promise<string | undefined> | undefined {
-  if (ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy?.transport === 'private-bot') {
+  if (privateBotP2pReactionPolicy(ds, turnId)) {
     if (silentTurnReactionsFor(ds)) return undefined;
-    return startPrivateBotP2pReaction(ds, messageId, turnId);
+    return startPrivateBotP2pReaction(ds, messageId, turnId, privateBotDeps);
   }
   if (ds.session.substitutePersonalBridge === true || !messageId.startsWith('om_')
     || (ds.session.vcMeetingReceiver && resolveVcMeetingImTurnOrigin(ds.session, messageId))

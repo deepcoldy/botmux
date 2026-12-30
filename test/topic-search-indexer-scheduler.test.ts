@@ -164,6 +164,7 @@ describe('topic indexer scheduling', () => {
     const current = sync.mock.calls[0][0]; expect(current.shouldStop()).toBe(false);
     const stopped = f.scheduler.stop(); expect(current.shouldStop()).toBe(true);
     f.changes.get('queues')?.('om_late.jsonl'); release?.(); await stopped;
+    expect(f.successes).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(120_000);
     expect(sync).toHaveBeenCalledTimes(1); expect(f.closed).toEqual(f.available);
     expect(vi.getTimerCount()).toBe(0);
@@ -350,6 +351,37 @@ describe('topic indexer failure backoff', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(sync).toHaveBeenCalledTimes(3);
     await f.scheduler.stop();
+  });
+
+  it('does not report recovery when a retry stops at a shutdown checkpoint', async () => {
+    const info = vi.fn();
+    const error = vi.fn();
+    const handlers = createTopicIndexSyncLogHandlers({ error, info });
+    let release!: () => void;
+    const checkpoint = new Promise<void>(resolve => { release = resolve; });
+    const sync = vi.fn<IndexerSchedulerOptions['sync']>()
+      .mockRejectedValueOnce(new Error('unable to open database file'))
+      .mockRejectedValueOnce(new Error('unable to open database file'))
+      .mockImplementationOnce(async ({ shouldStop }) => {
+        await checkpoint;
+        return { stopped: shouldStop() };
+      });
+    const f = fixture(sync, handlers);
+    f.scheduler.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(error).toHaveBeenCalledOnce();
+    f.changes.get('queues')?.('om_retry.jsonl');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sync).toHaveBeenCalledTimes(2);
+    f.changes.get('queues')?.('om_retry_again.jsonl');
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(sync).toHaveBeenCalledTimes(3);
+    expect(error).toHaveBeenCalledOnce(); // second failure was suppressed
+    const stopped = f.scheduler.stop();
+    release();
+    await stopped;
+    expect(info).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('throttles repeated sync failure logs end-to-end when wired with createTopicIndexSyncLogHandlers', async () => {

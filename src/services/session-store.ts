@@ -107,6 +107,7 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import type { HolderReason } from './session-store-copy.js';
 import { knownBotAppIds } from './known-bot-app-ids.js';
 import { nativeStatusRelayWitnessMatchesTarget } from '../core/native-status-relay-witness.js';
+import { reapplyRetainedRecoveryCancellation } from './ordinary-turn-recovery.js';
 import { reapplySilentNextStepRevocation, retireSilentNextStep } from '../core/silent-schedule-turns.js';
 export type { HolderReason } from './session-store-copy.js';
 
@@ -201,6 +202,26 @@ CREATE TABLE IF NOT EXISTS native_p2p_admissions (
   chat_id TEXT NOT NULL,
   session_id TEXT NOT NULL,
   created_at INTEGER NOT NULL
+);
+`;
+
+const NATIVE_P2P_SETTLEMENTS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS native_p2p_settlements (
+  message_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  settled_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS native_p2p_chat_watermarks (
+  owner_open_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  reset_generation INTEGER NOT NULL,
+  chat_id TEXT NOT NULL,
+  watermark_ms INTEGER NOT NULL,
+  PRIMARY KEY(owner_open_id, epoch, reset_generation, chat_id)
+);
+CREATE TABLE IF NOT EXISTS native_p2p_reset_generations (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  generation INTEGER NOT NULL
 );
 `;
 
@@ -554,6 +575,7 @@ function openDbForOwnStore(path: string): SqliteDatabaseLike {
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec(SESSIONS_SCHEMA_SQL);
   db.exec(NATIVE_P2P_ADMISSIONS_SCHEMA_SQL);
+  db.exec(NATIVE_P2P_SETTLEMENTS_SCHEMA_SQL);
   db.exec(PRINCIPAL_LANE_SCHEMA_SQL);
   ensurePrincipalLaneWorktreeCommonDirColumns(db);
   ensureMessageProvenanceTrustFenceIdentityColumns(db);
@@ -2490,6 +2512,172 @@ export function hasNativeP2pAdmission(
   }
 }
 
+/** Persist every conclusive non-admission outcome before the JSON cursor can
+ * settle. Unlike a per-chat tombstone, this indexed row does not make the JSON
+ * state file or its whole-file rewrite cost grow with historical contacts. */
+export function recordNativeP2pSettlement(
+  appId: string,
+  chatId: string,
+  messageId: string,
+  dataDir = config.session.dataDir,
+): void {
+  let db: SqliteDatabaseLike | undefined;
+  const dbPath = storeDbPath(appId, dataDir);
+  const borrowed = currentAppId === appId && ownStore && dbPath === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    if (!borrowed) mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    db = borrowed ?? openDbForOwnStore(dbPath);
+    db.prepare(`INSERT OR IGNORE INTO native_p2p_settlements(message_id, chat_id, settled_at)
+      VALUES(?, ?, ?)`).run(messageId, chatId, Date.now());
+    const row = db.prepare('SELECT chat_id FROM native_p2p_settlements WHERE message_id=?')
+      .get(messageId) as { chat_id: string } | undefined;
+    if (!row || row.chat_id !== chatId) throw new Error('native_p2p_settlement_chat_mismatch');
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
+/** Exact durable settlement lookup used after capacity eviction. Read errors
+ * fail closed; an id settled for another chat is never accepted as proof. */
+export function hasNativeP2pSettlement(
+  appId: string,
+  chatId: string,
+  messageId: string,
+  dataDir = config.session.dataDir,
+): boolean {
+  if (classifyStorePresence(appId, dataDir) === 'absent') return false;
+  let db: SqliteDatabaseLike | undefined;
+  const borrowed = currentAppId === appId && ownStore && storeDbPath(appId, dataDir) === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    db = borrowed ?? openDbForRead(storeDbPath(appId, dataDir));
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='native_p2p_settlements'").get();
+    if (!table) return false;
+    const row = db.prepare('SELECT chat_id FROM native_p2p_settlements WHERE message_id=?')
+      .get(messageId) as { chat_id: string } | undefined;
+    if (!row) return false;
+    if (row.chat_id !== chatId) throw new Error('native_p2p_settlement_chat_mismatch');
+    return true;
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
+function currentNativeP2pResetGeneration(db: SqliteDatabaseLike): number {
+  const row = db.prepare('SELECT generation FROM native_p2p_reset_generations WHERE id=1')
+    .get() as { generation: number } | undefined;
+  return row?.generation ?? 0;
+}
+
+/** Confirmed-disable/owner-reset authority. Called under the JSON store lock so
+ * an old pruning batch cannot re-tag its archive with the new generation. */
+export function advanceNativeP2pResetGeneration(appId: string, dataDir = config.session.dataDir): void {
+  let db: SqliteDatabaseLike | undefined;
+  const dbPath = storeDbPath(appId, dataDir);
+  const borrowed = currentAppId === appId && ownStore && dbPath === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    if (!borrowed) mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    db = borrowed ?? openDbForOwnStore(dbPath);
+    db.prepare(`INSERT INTO native_p2p_reset_generations(id, generation) VALUES(1, 1)
+      ON CONFLICT(id) DO UPDATE SET generation=generation+1`).run();
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
+export function readNativeP2pResetGeneration(appId: string, dataDir = config.session.dataDir): number {
+  if (classifyStorePresence(appId, dataDir) === 'absent') return 0;
+  let db: SqliteDatabaseLike | undefined;
+  const borrowed = currentAppId === appId && ownStore && storeDbPath(appId, dataDir) === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    db = borrowed ?? openDbForRead(storeDbPath(appId, dataDir));
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='native_p2p_reset_generations'").get();
+    return table ? currentNativeP2pResetGeneration(db) : 0;
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
+export type NativeP2pEvictedChatArchive = {
+  chatId: string;
+  watermarkMs: number;
+  settled: readonly { id: string }[];
+};
+
+/** Archive legacy/current JSON cursors BEFORE capacity deletion. Each write is
+ * idempotent, so a crash halfway through a batch is retried without losing the
+ * still-untouched JSON. The watermark covers settled ids that already aged out. */
+export function archiveNativeP2pEvictedChats(
+  appId: string,
+  ownerOpenId: string,
+  epoch: number,
+  resetGeneration: number,
+  dataDir: string,
+  chats: readonly NativeP2pEvictedChatArchive[],
+): void {
+  if (chats.length === 0) return;
+  let db: SqliteDatabaseLike | undefined;
+  const dbPath = storeDbPath(appId, dataDir);
+  const borrowed = currentAppId === appId && ownStore && dbPath === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    if (!borrowed) mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    db = borrowed ?? openDbForOwnStore(dbPath);
+    const upsertWatermark = db.prepare(`INSERT INTO native_p2p_chat_watermarks(
+        owner_open_id, epoch, reset_generation, chat_id, watermark_ms)
+      VALUES(?, ?, ?, ?, ?)
+      ON CONFLICT(owner_open_id, epoch, reset_generation, chat_id) DO UPDATE SET
+        watermark_ms=MAX(watermark_ms, excluded.watermark_ms)`);
+    const insertSettlement = db.prepare(`INSERT OR IGNORE INTO native_p2p_settlements(
+        message_id, chat_id, settled_at) VALUES(?, ?, ?)`);
+    const selectSettlement = db.prepare('SELECT chat_id FROM native_p2p_settlements WHERE message_id=?');
+    const settledAt = Date.now();
+    for (const chat of chats) {
+      upsertWatermark.run(ownerOpenId, epoch, resetGeneration, chat.chatId, chat.watermarkMs);
+      for (const message of chat.settled) {
+        insertSettlement.run(message.id, chat.chatId, settledAt);
+        const row = selectSettlement.get(message.id) as { chat_id: string } | undefined;
+        if (!row || row.chat_id !== chat.chatId) throw new Error('native_p2p_settlement_chat_mismatch');
+      }
+    }
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
+/** Read only the current owner/epoch archives needed by one discovery page. */
+export function readNativeP2pChatWatermarks(
+  appId: string,
+  ownerOpenId: string,
+  epoch: number,
+  resetGeneration: number,
+  chatIds: readonly string[],
+  dataDir = config.session.dataDir,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (chatIds.length === 0 || classifyStorePresence(appId, dataDir) === 'absent') return result;
+  let db: SqliteDatabaseLike | undefined;
+  const borrowed = currentAppId === appId && ownStore && storeDbPath(appId, dataDir) === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    db = borrowed ?? openDbForRead(storeDbPath(appId, dataDir));
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='native_p2p_chat_watermarks'").get();
+    if (!table) return result;
+    const select = db.prepare(`SELECT watermark_ms FROM native_p2p_chat_watermarks
+      WHERE owner_open_id=? AND epoch=? AND reset_generation=? AND chat_id=?`);
+    for (const chatId of chatIds) {
+      const row = select.get(ownerOpenId, epoch, resetGeneration, chatId) as { watermark_ms: number } | undefined;
+      if (row) result.set(chatId, row.watermark_ms);
+    }
+    return result;
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
@@ -2580,6 +2768,12 @@ function persistRowInner(session: Session, options: {
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
     if (durable.triggerEnvDigest) session = { ...session, triggerEnvDigest: durable.triggerEnvDigest };
+    // A metadata snapshot taken before dispatch admission cannot erase the
+    // only durable proof of ownership if the binding file rename was interrupted.
+    if (durable.dispatchLaunchSpec && !session.dispatchLaunchSpec) {
+      session.dispatchLaunchSpec = durable.dispatchLaunchSpec;
+      session.reasoningEffort = durable.reasoningEffort;
+    }
     // A worker may have allocated the trace after another writer read this row.
     if (durable.oncallTraceDir) {
       session = {
@@ -2847,6 +3041,8 @@ export interface SessionBirthIntent extends SessionCreationIntent {
   /** Substitute launch/delivery authority frozen in the same transaction as the
    * initial row; a later updateSession is not part of the safety boundary. */
   substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner' | 'ownerPolicy'>;
+  /** Authenticated personal-substitute lane selected before session birth. */
+  personalSubstituteSessionLane?: import('../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
   /** Generic Bot read-only launch authority. Missing while sandbox=readonly
    * deliberately means restricted, so an unannotated cold start cannot run unrestricted. */
   botReadOnly?: import('../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
@@ -3133,13 +3329,25 @@ function buildNewSession(
       ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
     session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
   } else {
-    const botReadOnly = intent.botReadOnly ?? (bot?.sandbox === 'readonly'
-      ? { active: true as const, readOnly: true, lane: 'read-only' as const }
-      : undefined);
+    const personalLane = intent.personalSubstituteSessionLane;
+    if (personalLane) session.personalSubstituteSessionLane = personalLane;
+    const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
+      && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
+    const personalReadOnly = personalLane === 'read-only';
+    // Explicit Bot policy owns personal lanes. Ordinary traffic always keeps
+    // the legacy floor; personal lanes keep it only until that explicit policy exists.
+    const legacyReadOnlyFloor = bot?.sandbox === 'readonly'
+      && (!personalLane || bot?.guestToolPolicy === undefined);
+    const botReadOnly = intent.botReadOnly
+      ?? (personalReadOnly
+        ? { active: true as const, readOnly: true, lane: 'read-only' as const }
+        : ((legacyReadOnlyFloor || ordinaryGuestPolicyRestricted)
+          ? { active: true as const, readOnly: true, lane: 'read-only' as const }
+          : undefined));
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly && bot?.sandbox === 'readonly') {
-      session.readOnlyTools = effectiveReadOnlyToolOptions(bot.readOnlyTools);
-      session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions ?? []);
+    if (botReadOnly || intent.substituteTrigger?.readOnly) {
+      session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
+      session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);
     }
   }
   freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
@@ -3302,13 +3510,17 @@ export function createDispatchLaunchSession(input: {
   workingDir: string;
   larkAppId: string;
   sandbox: import('../bot-registry.js').BotConfig['sandbox'];
+  promptInjection?: Session['promptInjection'];
+  guestToolPolicy?: import('../core/guest-tool-policy.js').GuestToolPolicy;
   requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
   effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
   expiresAt: string;
 }): Session {
-  if (input.sandbox === 'readonly') {
-    throw new Error('dispatch launch does not support readonly sandbox sessions');
+  if (input.sandbox === 'readonly'
+      || input.guestToolPolicy === 'readonly'
+      || input.guestToolPolicy === 'tiered') {
+    throw new Error('dispatch launch does not support readonly or tiered guest tool policy sessions');
   }
   loadForWrite();
   const session: Session = {
@@ -3316,6 +3528,7 @@ export function createDispatchLaunchSession(input: {
     chatType: input.chatType, rootMessageId: input.rootMessageId, scope: 'thread',
     title: input.title, status: 'active', createdAt: new Date().toISOString(),
     workingDir: input.workingDir, larkAppId: input.larkAppId,
+    ...(input.promptInjection ? { promptInjection: input.promptInjection } : {}),
   };
   if (input.effectiveOverride && input.requestedOverride) {
     session.reasoningEffort = input.effectiveOverride.reasoningEffort;
@@ -3329,6 +3542,37 @@ export function createDispatchLaunchSession(input: {
   sessions.set(session.sessionId, session);
   logger.info(`Created dispatch launch session ${session.sessionId} (thread: ${input.rootMessageId})`);
   return session;
+}
+
+/** Called under the dispatch binding lock. A crash after the SQLite commit but
+ *  before the JSON rename leaves the session row as the only ownership proof.
+ *  Include closed rows: closing the first session must not re-arm its launch. */
+export function persistDispatchLaunchBinding(session: Session): boolean {
+  const spec = session.dispatchLaunchSpec;
+  if (!spec || currentAppId !== spec.targetLarkAppId || session.status !== 'active'
+      || session.chatId !== spec.chatId || session.rootMessageId !== spec.rootMessageId) return false;
+  const matches = (prior: Session['dispatchLaunchSpec']) =>
+    prior?.targetLarkAppId === spec.targetLarkAppId && prior.chatId === spec.chatId
+    && prior.rootMessageId === spec.rootMessageId && prior.createdAt === spec.createdAt
+    && prior.expiresAt === spec.expiresAt;
+  const { result, rows } = mutateOwnedSessionsAtomically([session.sessionId], fresh => {
+    const row = fresh.get(session.sessionId)!;
+    if (row.status !== 'active' || row.chatId !== spec.chatId || row.rootMessageId !== spec.rootMessageId) return false;
+    if (row.dispatchLaunchSpec) return matches(row.dispatchLaunchSpec);
+    const others = ownStore!.db.prepare(
+      'SELECT row FROM sessions WHERE root_message_id = ? AND chat_id = ? AND session_id <> ?',
+    ).all(spec.rootMessageId, spec.chatId, session.sessionId) as { row: string }[];
+    if (others.some(other => matches(parseSessionRow(other.row).dispatchLaunchSpec))) return false;
+    // The daemon has already staged the creator, scope and launch settings.
+    Object.assign(row, session);
+    return true;
+  });
+  if (result) {
+    const committed = rows.get(session.sessionId)!;
+    session.dispatchLaunchSpec = committed.dispatchLaunchSpec;
+    session.reasoningEffort = committed.reasoningEffort;
+  }
+  return result;
 }
 
 export function getSession(sessionId: string): Session | undefined {
@@ -5352,7 +5596,9 @@ export function ensurePrincipalLaneSource(args: {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
     const sourceSession = parseSessionRow(hit.row);
-    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId)?.nextStepRevocations);
+    const cachedSource = sessions.get(args.sourceSessionId);
+    reapplyRetainedRecoveryCancellation(sourceSession, cachedSource);
+    reapplySilentNextStepRevocation(sourceSession, cachedSource?.nextStepRevocations);
     if (sourceSession.status !== 'active') throw new Error('principal-lane source session is not active');
     if (sourceSession.principalLaneDisabledReason) {
       return { status: 'disabled', reason: sourceSession.principalLaneDisabledReason };
@@ -5847,7 +6093,7 @@ const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
   'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'qoderMode', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
-  'sandbox', 'sandboxPaths', 'sandboxHidePaths',
+  'sandbox', 'guestToolPolicy', 'sandboxPaths', 'sandboxHidePaths',
   'readOnlyTools', 'readOnlyExtensions',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',
   'protectedHttpEgressPolicy', 'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
@@ -5864,6 +6110,7 @@ function copyPrincipalLaneRuntimeConfig(source: Session, target: Session): void 
 function principalLaneReadOnlyDecision(source: Session, targetOpenId: string | undefined) {
   return botReadOnlyTurnDecision({
     sandbox: source.sandbox,
+    guestToolPolicy: source.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(source.larkAppId ?? currentAppId!),
     senderOpenId: targetOpenId,
     senderType: 'user',
@@ -7895,6 +8142,36 @@ export function findActiveSessionsByChatStrict(chatId: string): Session[] {
         const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
         matches.set(keyOf(stamped.larkAppId, session.sessionId), stamped);
       }
+    }
+  }
+  return [...matches.values()];
+}
+
+/** Durable closed rows in one chat across every local Bot store. This is a
+ * destructive-cleanup inventory, so unreadable and known-unmigrated stores fail
+ * closed rather than silently narrowing the candidates. Only fresh disk rows
+ * count: an in-memory closed projection is not deletion authority. */
+export function findClosedSessionsByChatStrict(chatId: string): Session[] {
+  load();
+  if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
+  const dataDir = config.session.dataDir;
+  const pending = listUnmigratedAppIds(dataDir).filter(id => id && id !== currentAppId);
+  if (pending.length > 0) {
+    const known = knownBotAppIds({ dataDir, strict: true });
+    const unmigrated = pending.filter(id => known.has(id));
+    if (unmigrated.length > 0) {
+      throw new SessionStoreUnmigratedError(
+        `会话库尚未迁移到 SQLite（${unmigrated.map(id => storeJsonFileName(id)).join('、')} 仍在，对应 sessions.db 不存在）`,
+      );
+    }
+  }
+  const matches = new Map<string, Session>();
+  for (const ref of listStoreRefs(dataDir, { strict: true })) {
+    for (const [, session] of readStoreEntries(ref, true)) {
+      if (session.chatId !== chatId || session.status !== 'closed') continue;
+      // The store directory owns rows written before larkAppId persistence.
+      const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
+      matches.set(`${stamped.larkAppId ?? ''}\0${session.sessionId}`, stamped);
     }
   }
   return [...matches.values()];

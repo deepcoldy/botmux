@@ -139,20 +139,25 @@ describe('durable internal protocol inbox', () => {
       const lockedPath = join(dir, 'reader-locked');
       const failedPath = join(dir, 'reader-failed');
       const readerSource = `
-        import { writeFileSync } from 'node:fs';
+        import { renameSync, writeFileSync } from 'node:fs';
         import { openDatabaseSyncOrThrow } from './src/services/sqlite-compat.js';
+        // The parent reads as soon as a marker exists. Publish only complete results.
+        function publish(file, message) {
+          writeFileSync(file + '.tmp', message);
+          renameSync(file + '.tmp', file);
+        }
         const db = openDatabaseSyncOrThrow(process.env.INBOX_READER_DB);
         try {
           db.exec('PRAGMA busy_timeout=0; BEGIN');
           db.prepare('SELECT count(*) AS n FROM internal_inbox').get();
-          writeFileSync(process.env.INBOX_READER_READY, 'shared');
+          publish(process.env.INBOX_READER_READY, 'shared');
           setTimeout(() => {
             db.exec('ROLLBACK');
             db.close();
           }, ${JSON.stringify(holdMs)});
         } catch (error) {
           const message = String(error);
-          writeFileSync(message.includes('database is locked')
+          publish(message.includes('database is locked')
             ? process.env.INBOX_READER_LOCKED : process.env.INBOX_READER_FAILED, message);
           try { db.exec('ROLLBACK'); } catch {}
           try { db.close(); } catch {}

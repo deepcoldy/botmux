@@ -1,7 +1,6 @@
 import { larkThreadReply } from '../im/lark/thread-placement.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
-import { tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
-import type { ImUserBridgeInboundMessage } from './plugins/im-user-bridge/protocol.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 
 export interface PersonalReplyPosition {
   chatId: string;
@@ -20,12 +19,36 @@ export interface PersonalReplyPlan {
   target: FrozenSessionReplyTarget;
 }
 
-/** A format preference alone never upgrades a legacy turn or a Bot answer. */
+type PersonalPeer = {
+  chatId: string;
+  peerOpenId: string;
+  isOwnerSelfChat: boolean;
+  isExternal: boolean;
+};
+type PersonalBridgeSource = Omit<NonNullable<NonNullable<SubstituteOwnerTurnPolicy['personalBridge']>['source']>, 'p2pPeer'> & {
+  p2pPeer?: PersonalPeer;
+};
+
+/** Distinguish authenticated external evidence from absence or contradiction.
+ * External applies only to a peer-attested DM, never to a group or self chat. */
+export function personalBridgeAudience(
+  source: NonNullable<PersonalBridgeSource>, allowExternal = false,
+): 'internal' | 'external' | undefined {
+  if (source.internal === true) return source.p2pPeer?.isExternal === true ? undefined : 'internal';
+  return allowExternal === true && source.chatType === 'p2p' && source.p2pPeer?.isExternal === true
+    ? 'external' : undefined;
+}
+
+/** A format preference alone never upgrades a legacy turn or a Bot answer.
+ * Missing replyFormat on an eligible turn defaults to the shared Markdown post. */
 export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' | 'post' | undefined {
   const source = policy?.personalBridge?.source;
-  if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId
-      || !(source?.prefixedRequest || source?.unprefixedRequest) || !source.internal || !source.replyTarget) return;
-  return policy.replyFormat === 'card' || policy.replyFormat === 'post' ? policy.replyFormat : undefined;
+  if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId || !source
+      || !personalBridgeAudience(source, true) || !source.replyTarget
+      || (source.nativeP2p !== true && source.nativeGroup !== true && !source.prefixedRequest
+        && !(source.unprefixedRequest && source.internal))) return;
+  if (policy.replyFormat === 'legacy') return undefined;
+  return policy.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT;
 }
 
 /** Keep the CLI isolation key independent of the Lark reply operation. Only a
@@ -33,7 +56,9 @@ export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' 
 export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
   const { chatId, messageId, chatType, chatMode, rootMessageId, parentMessageId, threadId } = source;
   const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
-  if (threadId !== undefined && (!native || !threadId.trim() || native.rootMessageId === messageId
+  const topicOpening = chatMode === 'topic' && typeof threadId === 'string' && !!threadId.trim()
+    && rootMessageId === undefined && parentMessageId === undefined && /^om_[\w-]+$/.test(messageId);
+  if (threadId !== undefined && !topicOpening && (!native || !threadId.trim() || native.rootMessageId === messageId
       || parentMessageId === messageId || (config.transport === 'platform' && !/^om_[\w-]+$/.test(native.rootMessageId)))) return;
   // Older topic-group readers may only supply a parent. Keep that anchor
   // local to topic groups so a timeline quote never becomes a thread.
@@ -55,9 +80,12 @@ export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source
 
 /** Reused at admission, in a persisted approval, at reaction selection and at
  * the grant/POST boundary. An owner-authored message to a colleague is never inbound. */
-export function matchesPersonalPeer(peer: ImUserBridgeInboundMessage['p2pPeer'], chatId: string,
-  sender: string | undefined, owner: string | undefined, self: boolean): boolean {
-  return !!peer && peer.chatId === chatId && peer.isExternal === false && !!owner
+export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: string,
+  sender: string | undefined, owner: string | undefined, self: boolean,
+  audience: { external: boolean; allowExternal?: boolean } = { external: false },
+): boolean {
+  return !!peer && peer.chatId === chatId && peer.isExternal === audience.external
+    && (!audience.external || audience.allowExternal === true) && !!owner
     && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId === sender
     && peer.isOwnerSelfChat === self && self === (owner === sender);
 }
@@ -73,8 +101,9 @@ export function planPersonalReplyForAdmission(
 ): PersonalReplyPlan | undefined {
   if (options.nativeP2p !== true) return planPersonalReply(config, source);
   const { chatId, messageId, chatMode, rootMessageId, parentMessageId } = source;
-  const tiered = tieredForScene(config, source.chatType);
-  const topic = chatMode === 'topic' || tiered;
+  // Tiering changes tool authority, not native direct-P2P session identity.
+  // Only an actual topic is message-scoped; direct follow-ups stay chat-wide.
+  const topic = chatMode === 'topic';
   const target: FrozenSessionReplyTarget = chatMode === 'topic'
     ? { mode: 'thread', rootMessageId: rootMessageId ?? parentMessageId ?? messageId }
     : config.replyMode === 'thread'
@@ -82,9 +111,7 @@ export function planPersonalReplyForAdmission(
       : { mode: 'quote', rootMessageId: messageId };
   return {
     scope: topic ? 'thread' : 'chat',
-    anchor: tiered
-      ? rootMessageId ?? parentMessageId ?? messageId
-      : topic ? target.mode === 'thread' ? target.rootMessageId : messageId : chatId,
+    anchor: topic ? rootMessageId ?? parentMessageId ?? messageId : chatId,
     target,
   };
 }

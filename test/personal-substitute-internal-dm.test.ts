@@ -21,7 +21,7 @@ const peer = 'ou_colleague';
 const policy: PersonalSubstituteGlobalConfig = {
   enabled: true, targetBotAppId: app, tieredAccessEnabled: true, targets: [owner],
   enableDm: true, transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
-  chatScope: 'all', dmScope: 'all_internal_human', dmReplyMode: 'thread', chats: [],
+  chatScope: 'all', dmReplyMode: 'thread', chats: [],
 };
 const journal = () => outputDeliveryJournal(config.session.dataDir, app);
 let sequence = 0;
@@ -202,6 +202,17 @@ describe.each([
   });
 });
 
+it('renders Markdown by default through the real eligible final-reply path', async () => {
+  const { input, post } = sendInput(message(false));
+  await sendSubstituteOwnerFinal({ ...input, text: '# 结论\n\n**正文**' });
+  const body = post.mock.calls[0]![1] as { msg_type: string; content: string };
+  expect(body.msg_type).toBe('post');
+  expect(JSON.parse(body.content).zh_cn.content).toEqual([
+    [{ tag: 'md', text: '**结论**\n\n**正文**' }],
+    [{ tag: 'md', text: `> ${DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE}` }],
+  ]);
+});
+
 it('projects only authenticated leading self placeholders without changing the admitted event', async () => {
   const handler = vi.fn();
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, ownsSession: () => true,
@@ -216,12 +227,12 @@ it('projects only authenticated leading self placeholders without changing the a
   ] as const) {
     const m = { ...message(true), text, mentions: mention ? [mention] : [], rootMessageId: 'om_self_root', threadId: 'omt_self' };
     const parsed = parseImUserBridgeInboundPollResponse({ ok: true, cursor: 'v1', self: owner, messages: [m] }, 'lark');
-    await deliver(parsed.messages[0], { pluginId: 'fixture', self: owner });
+    await deliver(parsed.messages[0], { pluginId: 'fixture', self: owner, nativeP2p: true, ownerOutboundEcho: false });
     const [event, ctx] = handler.mock.calls.at(-1)!;
     expect(ctx.substituteTrigger.promptText).toBe(expected);
     expect(ctx.substituteTrigger.personalEvidence.gateText).toBe(text);
     expect(JSON.parse(event.message.content).text).toBe(text);
-    expect(ctx.anchor).toBe('om_self_root');
+    expect(ctx.anchor).toBe(m.chatId);
   }
   expect(admit({ ...message(true), mentions: [self], text: 'ask @自己' })).toMatchObject({ ok: false, reason: 'empty_prompt' });
   expect(admit({ ...message(false), mentions: [self], text: 'ask @自己 你好' })).toMatchObject({ promptText: '@自己 你好' });
@@ -275,6 +286,11 @@ describe('one-shot personal platform execution notices', () => {
     await sendSubstituteOwnerFinal(h.input);
     expect(h.post.mock.calls.map(([, body]) => (body as any).msg_type)).toEqual(['interactive', 'interactive']);
     expect(isPersonalSubstituteOwnerMessage(app, h.input.chatId, 'om_result')).toBe(true);
+    if (scene === 'self') {
+      h.input.global.personalSubstitute!.ownerSendSignature = 'new marker';
+      await expect(sendSubstituteOwnerFinal(h.input)).rejects.toMatchObject({ code: 'inbound_changed' });
+      delete h.input.global.personalSubstitute!.ownerSendSignature;
+    }
     Object.assign(h.input.global.personalSubstitute!, { dmRequirePrefix: true, groupRequirePrefix: true });
     await expect(sendSubstituteOwnerFinal(h.input)).rejects.toMatchObject({ code: 'inbound_changed' });
     expect(h.post).toHaveBeenCalledTimes(2);
@@ -573,7 +589,7 @@ it('keeps valid prefix intake alive next to a legacy approval-command prefix', a
 
 it.each(['all', 'allowlist'] as const)('keeps identity, scope and echo checks for bare questions in %s', async chatScope => {
   const handler = vi.fn();
-  const current = mode({ chatScope, chats: ['oc_group'], requireMention: false, triggerPrefixes: [],
+  const current = mode({ chatScope, chats: ['oc_group', 'oc_peer', 'oc_me'], requireMention: false, triggerPrefixes: [],
     ownerSendSignature: 'AI reply', ownerPresencePauseMinutes: 5 });
   const noteOwnerSpoke = vi.fn();
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => current,
@@ -595,7 +611,7 @@ it.each(['all', 'allowlist'] as const)('keeps identity, scope and echo checks fo
     { ownerSelfChat: undefined }, { forwarded: true }, { hasAttachments: true }]) await deliver({ ...dm(true), ...patch }, context);
   await deliver(dm(true), { ...context, hasSelfChat: false });
   await deliver(dm(), { ...context, effectivePolicy: inboundPolicy({ triggerPrefixes: ['ask'] }) });
-  await deliver(dm(), { ...context, effectivePolicy: { ...context.effectivePolicy, dmScope: 'disabled' } });
+  await deliver(dm(), { ...context, effectivePolicy: inboundPolicy({ ...current.personalSubstitute, enableDm: false }) });
   await deliver(dm(), { ...context, effectivePolicy: { ...context.effectivePolicy, allowChatIds: undefined } as never });
   await deliver(group(), { ...context, self: undefined });
   expect(handler).not.toHaveBeenCalled();
@@ -620,20 +636,79 @@ it('checks body keywords independently of both scene prefixes and the optional s
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => current,
     ownsSession: () => false, handleNewTopic: handler, handleThreadReply: handler });
   const context = { pluginId: 'reader', self: owner, effectivePolicy: inboundPolicy(current.personalSubstitute) };
+  // A synchronized plugin cannot take over a prefixed internal DM.
   for (const text of ['lookup question', 'another question', 'please LOOKUP', 'lookup please lookup']) {
     await deliver({ ...message(false), text }, context);
   }
-  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.promptText)).toEqual(['please LOOKUP', 'please lookup']);
+  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.promptText)).toEqual(['please LOOKUP']);
+  current.personalSubstitute.keywords = ['query'];
+  for (const text of ['@Owner query question', '@Owner query please query']) {
+    await deliver({ ...message(false, false), text }, context);
+  }
+  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.promptText)).toEqual(['please LOOKUP', 'please query']);
 });
 
-it('isolates DM roots and author lanes, carries the exact peer into the queue and drops wrong-direction messages', async () => {
+it.each(['native-first', 'plugin-first'])('admits a bare internal question exactly once with %s delivery', async order => {
+  for (const scene of ['peer', 'self', 'group']) {
+    const current = mode({ inboundTransport: 'auto', dmRequirePrefix: false, groupRequirePrefix: false,
+      ownerPresencePauseMinutes: 5 });
+    const handle = vi.fn();
+    let spokeAt: number | undefined;
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: app, resolveMode: () => current, ownsSession: () => false,
+      handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isPaused: () => false,
+        ownerSpokeAt: () => spokeAt, noteOwnerSpoke: (_ids, at) => { spokeAt = at; } },
+    });
+    const question = { ...message(scene === 'self', scene !== 'group'),
+      text: scene === 'group' ? '@Owner question' : 'question' };
+    const plugin = () => deliver(question, { pluginId: 'reader', self: owner, hasSelfChat: true,
+      effectivePolicy: inboundPolicy(current.personalSubstitute) });
+    const native = () => deliver({ ...question, ownerSelfChat: undefined, p2pPeer: undefined },
+      scene === 'group' ? { nativeGroup: true, self: owner } : { nativeP2p: true, self: owner });
+    if (order === 'native-first') {
+      await native();
+      expect(handle).not.toHaveBeenCalled();
+      await plugin();
+    } else {
+      await plugin();
+      await native();
+    }
+    await plugin();
+    expect(handle, scene).toHaveBeenCalledOnce();
+    expect(handle.mock.calls[0][1].substituteTrigger.personalEvidence.bridge)
+      .toMatchObject({ unprefixedRequest: true, reactionPluginId: 'reader' });
+  }
+});
+
+it.each(['prior', 'later', 'manual'])('keeps a %s pause when native polling already saw a bare self chat', async kind => {
+  const current = mode({ inboundTransport: 'auto', dmRequirePrefix: false, ownerPresencePauseMinutes: 5 });
+  const question = { ...message(true), text: 'question', createdAtMs: Date.now() - 100 };
+  const handle = vi.fn();
+  let spokeAt = kind === 'prior' ? question.createdAtMs - 100 : undefined;
+  const deliver = createPersonalSubstituteInboundDelivery({
+    larkAppId: app, resolveMode: () => current, ownsSession: () => false,
+    handleNewTopic: handle, handleThreadReply: handle,
+    admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isPaused: () => kind === 'manual',
+      ownerSpokeAt: () => spokeAt, noteOwnerSpoke: (_ids, at) => { spokeAt = at; } },
+  });
+  await deliver({ ...question, ownerSelfChat: undefined, p2pPeer: undefined }, { nativeP2p: true, self: owner });
+  expect(spokeAt).toBe(question.createdAtMs);
+  if (kind === 'later') spokeAt = question.createdAtMs + 50;
+  await deliver(question, { pluginId: 'reader', self: owner, hasSelfChat: true,
+    effectivePolicy: inboundPolicy(current.personalSubstitute) });
+  expect(handle).not.toHaveBeenCalled();
+});
+
+it('keeps native direct DMs chat-scoped, carries the exact peer into the queue and drops wrong-direction messages', async () => {
   const handler = vi.fn();
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => mode(), ownsSession: () => false,
     handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
   const context = { pluginId: 'fixture', self: owner };
+  const nativeContext = { ...context, nativeP2p: true as const, ownerOutboundEcho: false };
   const inputs = [message(true), message(false), message(false), message(true)];
-  for (const m of inputs) await deliver(m, context);
-  expect(new Set(handler.mock.calls.map(([, ctx]) => ctx.runtimeRoutingAnchor)).size).toBe(4);
+  for (const m of inputs) await deliver(m, nativeContext);
+  expect(new Set(handler.mock.calls.map(([, ctx]) => ctx.runtimeRoutingAnchor)).size).toBe(2);
   expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.sessionLane)).toEqual(['owner', 'read-only', 'read-only', 'owner']);
   const guest = inputs[1];
   expect(handler.mock.calls[1][1].substituteTrigger.personalEvidence.bridge.p2pPeer).toEqual(guest.p2pPeer);
@@ -651,6 +726,30 @@ it('isolates DM roots and author lanes, carries the exact peer into the queue an
   expect(admit({ ...message(false, false), mentions: [], text: 'ask question' }).ok).toBe(false);
   expect(parseImUserBridgeInboundPollResponse({ ok: true, cursor: 'v1', self: { openId: peer }, messages: [guest] }, 'lark'))
     .toMatchObject({ messages: [], droppedCount: 1 });
+});
+
+it('admits an authenticated external human DM only with allowExternal and keeps it hard read-only', () => {
+  const base = message(false);
+  const external = { ...base, isExternal: true, p2pPeer: { ...base.p2pPeer!, isExternal: true } };
+  expect(admit(external)).toMatchObject({ ok: false, reason: 'chat_not_allowed' });
+  expect(admit(external, { allowExternal: true, readOnlyTools: false, tieredAccessEnabled: false }))
+    .toMatchObject({ ok: true, readOnly: true, promptText: 'question' });
+
+  for (const patch of [
+    { isExternal: undefined },
+    { isExternal: false },
+    { p2pPeer: undefined },
+    { p2pPeer: { ...external.p2pPeer, isExternal: false } },
+    { p2pPeer: { ...external.p2pPeer, peerOpenId: 'ou_other' } },
+    { forwarded: true },
+    { hasAttachments: true },
+    { text: 'hello' },
+  ]) {
+    expect(admit({ ...external, ...patch }, { allowExternal: true }).ok).toBe(false);
+  }
+  expect(admit(external, { allowExternal: true, chatScope: 'allowlist', chats: ['oc_other'] }).reason)
+    .toBe('chat_not_allowed');
+  expect(admit(external, { allowExternal: true, excludedChats: [external.chatId] }).reason).toBe('chat_blocked');
 });
 
 it('recognizes a provider-bound rich post before taking an inbound lease even with no receipt', () => {
@@ -776,16 +875,16 @@ it('rechecks platform capability for DM-only tiered access before final delivery
   expect(post).toHaveBeenCalledOnce();
 });
 
-it('keeps a verified self chat sendable when enableDm uses the documented default', async () => {
+it('keeps a verified self chat sendable under the unified allowlist when enableDm uses the documented default', async () => {
   const { input, post } = sendInput(message(true), {
-    dmScope: 'owner_self_only', chats: ['oc_me'], enableDm: undefined,
+    chatScope: 'allowlist', chats: ['oc_me'], enableDm: undefined,
   });
   await sendSubstituteOwnerFinal(input);
   expect(post).toHaveBeenCalledOnce();
 });
 
-it.each([undefined, 'inherit'] as const)('keeps an admitted colleague DM sendable when dmScope=%s', async dmScope => {
-  const { input, post } = sendInput(message(false), { dmScope });
+it('keeps an admitted colleague DM sendable when enableDm uses the documented default', async () => {
+  const { input, post } = sendInput(message(false), { enableDm: undefined });
   await sendSubstituteOwnerFinal(input);
   expect(post).toHaveBeenCalledOnce();
 });

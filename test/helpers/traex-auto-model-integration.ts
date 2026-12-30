@@ -212,7 +212,8 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
     catalogAfterStart?: string[] },
   restoreInterruptedStructuredTurn = false, restoreExhaustedOnLast = false, withContract = false,
   resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string },
-  nativeStatus: 'normal' | 'legacy' | 'off' | 'delayed' | 'missing' | 'early' = 'normal') {
+  nativeStatus: 'normal' | 'legacy' | 'off' | 'delayed' | 'missing' | 'early' = 'normal',
+  continuationGrantHold = false) {
   const scope = sharedScope;
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
   // Private tmux starts the user's shell in this empty HOME. Suppress zsh's
@@ -236,6 +237,8 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
   const release = join(root, 'release');
   const secondModelOrderNoticeRelease = join(root, 'second-model-order-notice.release');
   const terminalFenceRelease = join(root, 'terminal-fence-release');
+  const continuationGrantHoldFile = join(root, 'continuation-grant-hold');
+  if (continuationGrantHold) writeFileSync(continuationGrantHoldFile, 'hold');
   const capacityPaint = join(root, 'capacity-paint');
   const dequeued = join(root, 'dequeued.jsonl');
   const crash = join(root, 'crash');
@@ -594,9 +597,15 @@ setInterval(() => {
   };
   const options = {
     cwd: resolve('.'),
-    env: { ...baseEnv, ...fastTimingEnv, HOME: root, TRAE_HOME: traeHome, BOTMUX_TIME_SCALE: '0.01',
+    env: { ...baseEnv, ...fastTimingEnv, HOME: root, TRAE_HOME: traeHome,
+      // This scenario delays the rollout, not submit confirmation. At 0.01x
+      // the three 800 ms receipt polls take only 24 ms in total. On a loaded
+      // PTY the history line can arrive later, when the still-unowned draft
+      // must remain quarantined until the very rollout the test holds back.
+      BOTMUX_TIME_SCALE: activityMode === 'delayed-first-rollout' ? '0.25' : '0.01',
       ...(activityMode === 'delayed-first-rollout' ? { BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: nativeStatus === 'early' ? '4000' : '1500' } : {}),
-      CLI_EXTRA_ARGS: startupExtraArgs ?? '', SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' },
+      CLI_EXTRA_ARGS: startupExtraArgs ?? '', SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
+      ...(continuationGrantHold ? { BOTMUX_TEST_TRAEX_CONTINUATION_GRANT_HOLD_FILE: continuationGrantHoldFile } : {}) },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any,
   };
   let entry = modules.path('worker.ts');
@@ -802,6 +811,7 @@ if (__realSend) process.send = function (msg, callback) {
     child.send(message);
   };
   return { child, spawnWorker, messages, wait, submissions, launches, release, terminalFenceRelease, capacityPaint, dequeued, nativeId, logs, rpcRequests, init, measurements, crash, fake, removeCliAfterCatalog,
+    releaseContinuationGrantHold: () => { try { unlinkSync(continuationGrantHoldFile); } catch { /* already released */ } },
     releaseSecondModelOrderNotice: () => writeFileSync(secondModelOrderNoticeRelease, 'go'),
     sendInput, controller, hostErrors, terminalDeliveries, noticeDeliveries, options, entry, ds, poolConfigPath, dataDir, root };
 }

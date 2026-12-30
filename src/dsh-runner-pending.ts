@@ -10,10 +10,19 @@
  *  would otherwise buffer for the whole unbounded turn. */
 export const MAX_PENDING_NOTIFICATIONS = 1000;
 
-/** Append a pre-receipt notification, dropping the oldest one once the buffer
- *  is full. The oldest entries can never be replayed (they precede the still
- *  missing receipt), so dropping them loses nothing the turn could consume. */
-export function appendPendingNotification<T>(pending: T[], item: T): void {
-  if (pending.length >= MAX_PENDING_NOTIFICATIONS) pending.shift();
+/** Append a pre-receipt notification. By default, drop the oldest entry once
+ *  the buffer is full. Lossless callers (notably the shorter pre-ACK boundary)
+ *  can reject the append instead: no existing receipt is silently discarded.
+ *  Returns false only when a lossless append would exceed the cap. */
+export function appendPendingNotification<T>(
+  pending: T[],
+  item: T,
+  options: { dropOldest?: boolean } = {},
+): boolean {
+  if (pending.length >= MAX_PENDING_NOTIFICATIONS) {
+    if (options.dropOldest === false) return false;
+    pending.shift();
+  }
   pending.push(item);
+  return true;
 }

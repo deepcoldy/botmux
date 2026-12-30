@@ -294,12 +294,13 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
 
   /** A claim the daemon answered, but whose answer the hook never got. */
   const LOST = Symbol('lost');
+  type HookReport = { codexSubmissionId?: string; codexExtraCopy?: boolean };
 
   /** Codex as a botmux session runs it: the real installer and the real hook command, with
    *  `claim` standing in for the daemon's route. `ownHome`: a bot with a CODEX_HOME of its
    *  own whose working directory is `~`, next to one that uses `~/.codex`. */
   const botmuxSession = async (
-    sessionId: string, claim: () => string | undefined | typeof LOST | Promise<string | undefined>,
+    sessionId: string, claim: (report: HookReport) => string | undefined | typeof LOST | Promise<string | undefined>,
     { command, ownHome = false }: { command?: (body: any) => string | undefined; ownHome?: boolean } = {},
   ) => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-real-codex-opening-'));
@@ -318,9 +319,10 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
     const rules = `<botmux_routing>\n${'固定规则。'.repeat(500)}\n</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
     expect(keepSessionRules(sessionId, rules, dataDir)).toBe(true);
     const daemon = createServer(async (req, res) => {
-      req.resume();
-      if (!req.url?.endsWith('/prompt-ctx/claim')) { res.writeHead(404).end(); return; }
-      const envelope = await claim();
+      if (!req.url?.endsWith('/prompt-ctx/claim')) { req.resume(); res.writeHead(404).end(); return; }
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const envelope = await claim(JSON.parse(body));
       if (envelope === LOST) { req.socket.destroy(); return; }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ ok: true, envelope }));
@@ -488,15 +490,22 @@ process.stdin.on('end', () => process.stdout.write(JSON.stringify({ hookSpecific
   it('a Codex that runs the hook of its CODEX_HOME and of ~ is told the declarations once, whichever claims what', async () => {
     const sessionId = 'real-codex-two-hooks';
     const claims: Array<string | typeof LOST | undefined> = [];
-    let claimed = 0;
-    const codex = await botmuxSession(sessionId, () => { claimed++; return claims.shift(); }, { ownHome: true });
+    const reports: HookReport[] = [];
+    const codex = await botmuxSession(sessionId, report => {
+      reports.push(report);
+      return claims.shift();
+    }, { ownHome: true });
     const opening = `${codex.rules}\n\n<sender name="Sender" />`;
     /** Both hooks have to have asked, or the case is not the one it is about. */
     const ask = async (text: string, ...answers: typeof claims) => {
-      claimed = 0;
+      reports.length = 0;
       claims.splice(0, claims.length, ...answers);
       await codex.ask(text);
-      expect(claimed).toBe(2);
+      expect(reports.map(report => report.codexExtraCopy).sort()).toEqual([false, true]);
+      const ids = reports[0]!.codexSubmissionId?.split(':');
+      expect(ids).toHaveLength(2);
+      for (const id of ids!) expect(id).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+      expect(reports[1]!.codexSubmissionId).toBe(reports[0]!.codexSubmissionId);
       return codex.copies(codex.requestFor(text), '<sender name="Sender" />');
     };
     try {

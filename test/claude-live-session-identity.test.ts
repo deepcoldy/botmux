@@ -149,54 +149,6 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     }
   });
 
-  it.skipIf(process.platform !== 'linux')('rechecks liveness after the open-file probe', async () => {
-    const parent = spawn('sh', ['-c', 'sleep 30 & echo $!; exec sleep 60'], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const parentExited = new Promise<void>(resolve => parent.once('exit', () => resolve()));
-    let childPid = 0;
-    try {
-      const output = await new Promise<string>((resolve, reject) => {
-        let text = '';
-        parent.stdout!.on('data', chunk => {
-          text += chunk;
-          if (text.trim()) resolve(text.trim());
-        });
-        parent.once('error', reject);
-      });
-      childPid = Number(output);
-      expect(childPid).toBeGreaterThan(0);
-      const procStart = readProcessStartIdentity(childPid);
-      expect(procStart).toMatch(/^\d+$/);
-      const path = claudePidStatePath(childPid, dataDir);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify({ pid: childPid, sessionId: sid, cwd: root, kind: 'interactive', procStart }));
-
-      let sawZombie = false;
-      expect(readClaudeLiveSessionId(childPid, dataDir, {
-        listOpenFilePaths: () => {
-          process.kill(childPid, 'SIGKILL');
-          const deadline = Date.now() + 5_000;
-          for (;;) {
-            const stat = readFileSync(`/proc/${childPid}/stat`, 'utf8');
-            if (stat.slice(stat.lastIndexOf(')') + 2).trimStart().startsWith('Z ')) {
-              sawZombie = true;
-              break;
-            }
-            if (Date.now() >= deadline) throw new Error('target did not become a zombie');
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-          }
-          return [];
-        },
-      })).toBeUndefined();
-      expect(sawZombie).toBe(true);
-    } finally {
-      try { if (childPid > 0) process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
-      parent.kill('SIGKILL');
-      await parentExited;
-    }
-  });
-
   it('is unknown when the process holds another conversation open (a record that kept its spawn-time id)', () => {
     writeRecord({});
     holdTasksLock(randomUUID());
@@ -231,6 +183,25 @@ describe('readClaudeLiveSessionId platform provider corroboration', () => {
       ...base,
       listOpenFilePaths: () => openPathsFor(randomUUID(), kind),
     })).toBeUndefined();
+  });
+
+  // A real child may already be reaped before /proc can report Z. The real
+  // zombie test above covers the OS read. Here only liveness changes during
+  // enumeration, so a failed start-token check cannot mask a missing recheck.
+  it.each(['live', 'zombie', 'gone'] as const)('rechecks liveness after the open-file probe (%s)', after => {
+    writeRecord({ procStart: 'start-token' });
+    let probed = false;
+    const result = readClaudeLiveSessionId(pid, dataDir, {
+      platform: 'linux',
+      processState: () => probed ? after : 'live',
+      readStartToken: () => 'start-token',
+      listOpenFilePaths: () => {
+        probed = true;
+        return openPathsFor(sid, 'tasks');
+      },
+    });
+    expect(probed).toBe(true);
+    expect(result).toBe(after === 'live' ? sid : undefined);
   });
 
   it('rechecks the process start token after the open-file probe', () => {

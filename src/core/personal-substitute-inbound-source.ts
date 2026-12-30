@@ -53,19 +53,19 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
 }
 
 type InboundPolicyConfig = Pick<PersonalSubstituteGlobalConfig,
-  'chatScope' | 'enableGroup' | 'enableDm' | 'dmScope' | 'chats' | 'excludedChats' | 'allowExternal'
+  'chatScope' | 'enableGroup' | 'enableDm' | 'chats' | 'excludedChats' | 'allowExternal'
   | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'groupRequirePrefix' | 'dmRequirePrefix'>;
 
 export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectivePolicy {
   const openIds = (ids: string[] = []) => ids.filter(id => /^oc_[\w-]{1,251}$/.test(id));
   const groupScope = config.chatScope === 'allowlist' ? 'allowlist' : 'all_internal';
-  const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false ? 'disabled'
-    : (!config.dmScope || config.dmScope === 'inherit') && groupScope === 'allowlist' ? 'allowlist'
-      : config.dmScope ?? 'inherit';
-  // Both v1 readers consult this list only for restricted scenes. Always
-  // include the array, even when the other scene is open or disabled.
-  const needsList = (config.enableGroup !== false && groupScope === 'allowlist')
-    || dmScope === 'allowlist' || dmScope === 'owner_self_only';
+  const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false
+    ? 'disabled' : 'all_internal_human';
+  // An open DM audience must not be narrowed by the shared group allowlist in
+  // the plugin. Host admission applies that same list to both scenes.
+  const allowChatIds = groupScope === 'allowlist' && dmScope === 'disabled'
+    ? openIds(config.chats)
+    : [];
   // Historical strict-saved configs may contain the approval commands
   // (/ok, /reject, /cancel) or other tokens the v1 wire parser rejects.
   // Drop them at the policy boundary so one legacy value cannot make the
@@ -80,12 +80,12 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
     groupScope: config.enableGroup === false ? 'disabled' : groupScope,
     dmScope,
     excludeChatIds: openIds(config.excludedChats),
-    allowChatIds: needsList ? openIds(config.chats) : [],
+    allowChatIds,
     // Older readers intersect their local list with this union. Send both
     // overrides together so the other scene never inherits the union.
     triggerPrefixes: [...new Set([
       ...(config.enableGroup === false ? [] : group),
-      ...(dmScope === 'disabled' ? [] : dm),
+      ...(config.enableDm === false ? [] : dm),
     ])],
     ...(split ? { groupTriggerPrefixes: group, dmTriggerPrefixes: dm } : {}),
     groupRequirePrefix: group.length > 0 && config.groupRequirePrefix !== false,

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
+import { createPiAdapter } from '../src/adapters/cli/pi.js';
 import { createDoubaoAdapter } from '../src/adapters/cli/doubao.js';
 import { createCodebuddyAdapter } from '../src/adapters/cli/codebuddy.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
@@ -41,6 +43,39 @@ function decisionAfter(bytes: number) {
   if (hasAcceptedFrozenWriteEvidence(false, bytes)) tracker.recordInputWrite(1, 0);
   return { decision: tracker.escalationDecision(1, 0), armed: tracker.hasArmedEpisode() };
 }
+
+describe('bracketed paste without native submit receipts', () => {
+  const adapters = [
+    createHermesAdapter('/bin/hermes'), createPiAdapter('/bin/pi'),
+  ];
+  for (const adapter of adapters) {
+    describe.each(['keyed', 'raw'] as const)(adapter.id + ' %s', mode => {
+      for (const rejected of ['paste', 'enter', 'neither'] as const) {
+        it('handles backend acknowledgement for ' + rejected, async () => {
+          vi.stubEnv('BOTMUX_TIME_SCALE', '0.01');
+          const calls: string[] = [];
+          const record = (step: 'paste' | 'enter') => {
+            calls.push(step);
+            return rejected !== step;
+          };
+          const pty: PtyHandle = mode === 'keyed'
+            ? {
+                write: () => { throw new Error('must not resend via raw PTY'); },
+                pasteText: () => record('paste'),
+                sendSpecialKeys: () => record('enter'),
+              }
+            : { write: data => record(data === '\r' ? 'enter' : 'paste') };
+          const { result, bytes } = await settle(adapter, pty, 'line one\nline two');
+          expect(calls).toEqual(rejected === 'paste' ? ['paste'] : ['paste', 'enter']);
+          if (rejected === 'neither') expect(result).toBeUndefined();
+          else expect(result).toEqual({ submitted: false });
+          if (rejected === 'paste') expect(bytes).toBe(0);
+          else expect(bytes).toBeGreaterThan(0);
+        });
+      }
+    });
+  }
+});
 
 describe('frozen escalation uses explicit accepted-write evidence', () => {
   it('does not count Doubao submit-guard refusal with a recheck closure', async () => {

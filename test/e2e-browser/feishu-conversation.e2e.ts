@@ -19,10 +19,12 @@ import {
   awaitCommandReply,
   followUpMessage,
   expectedRecallMarker,
+  messageTag,
   sendMessage,
   typeThreadReply,
   openChat,
   openThreadForMessage,
+  openNativeTopicForMessage,
   waitForReplyLine,
   reopenTopic,
   recordTextEvidence,
@@ -48,6 +50,34 @@ async function releaseBrowser(session: Partial<BrowserSession>): Promise<void> {
 }
 
 /**
+ * Try the established topic-list path first. If its virtualized list stays
+ * stale, open the exact root message already visible in the main conversation
+ * through its native topic toolbar instead of declaring the topic missing.
+ */
+export async function openTopicForConversation(
+  agent: PlaywrightAgent,
+  page: Page,
+  msg: string,
+  ops: { openFromList?: () => Promise<void>; openNative?: () => Promise<void> } = {},
+): Promise<void> {
+  const openFromList = ops.openFromList
+    ?? (() => openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page }));
+  const openNative = ops.openNative ?? (() => openNativeTopicForMessage(agent, page, msg));
+  try {
+    await openFromList();
+  } catch (listError) {
+    try {
+      await openNative();
+    } catch (nativeError) {
+      throw new AggregateError(
+        [listError, nativeError],
+        `Could not open topic ${messageTag(msg)} from the list or its root message`,
+      );
+    }
+  }
+}
+
+/**
  * Open a new topic with a recall probe and wait for its reply. The reply line
  * (`ACK-<tag> RECALL ACK-<tag>`) exists only in the bot's answer — counting a
  * bare ACK marker is not enough, because the topic list previews the prompt.
@@ -55,7 +85,7 @@ async function releaseBrowser(session: Partial<BrowserSession>): Promise<void> {
  */
 async function startTopic({ agent, page }: BrowserSession, msg: string): Promise<void> {
   await sendMessage(agent, msg, page);
-  await openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page });
+  await openTopicForConversation(agent, page, msg);
   await waitForReplyLine(page, expectedRecallMarker(msg, msg), { agent, reopen: reopenTopic(agent, page, msg) });
 }
 
@@ -70,21 +100,153 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
 }
 
 /**
+ * Self-contained in-page walker as a raw string. Playwright only serializes
+ * evaluate callbacks, and tsx/esbuild keepNames wraps nested named helpers with
+ * __name, which is undefined in the page (same failure mode as FIND_EDITOR in
+ * helpers.ts); a raw string cannot be transformed and is evaluated as-is.
+ *
+ * Ownership is established from the live topic panel, not the probe root
+ * (whose messages Feishu virtualizes away):
+ *  1. pick the unique visible topic composer (hidden stale composers ignored);
+ *  2. find the top 「话题」 header and take its deepest common ancestor with
+ *     the composer as the topic panel (this separates a native side panel from
+ *     the background main conversation, which shares main-area geometry);
+ *  3. only accept visible `/status` echoes inside that panel.
+ * If the header/panel cannot be established (or no panel echo is mounted),
+ * return '' and fail closed; there is deliberately no global echo fallback
+ * that could read a background or left-list conversation's UUID.
+ */
+const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
+  const width = document.documentElement.clientWidth || 1920;
+  const edge = width * 0.3;
+  const TOPIC_RE = /回复话题|Reply to topic|同时发送到|Also send to/i;
+  const PRECEDING = Node.DOCUMENT_POSITION_PRECEDING;
+  const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
+
+  const visibleMain = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    return rect.left >= edge;
+  };
+
+  const editors = Array.from(document.querySelectorAll('[contenteditable="true"], textarea'));
+  const composers = [];
+  for (const ed of editors) {
+    const attrs = ['placeholder', 'data-placeholder', 'aria-placeholder', 'aria-label']
+      .map((name) => ed.getAttribute(name) || '').join(' ');
+    let isTopic = /回复话题|Reply to topic/i.test(attrs);
+    if (!isTopic) {
+      let node = ed;
+      for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+        const rect = node.getBoundingClientRect();
+        if (rect.height > 260) break;
+        if (TOPIC_RE.test(node.innerText || '')) { isTopic = true; break; }
+      }
+    }
+    if (isTopic && visibleMain(ed)) composers.push(ed);
+  }
+  if (composers.length === 0) return '';
+  composers.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+  if (composers.length > 1) {
+    const top = composers[0].getBoundingClientRect().bottom;
+    if (Math.abs(composers[1].getBoundingClientRect().bottom - top) < 4) return '';
+  }
+  const composer = composers[0];
+
+  // Optional lower bound: when the probe tag is still rendered in the main
+  // area, only accept echoes after it. Virtualized-away tags simply drop it.
+  let tagNode = null;
+  const tagWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let tagText;
+  while ((tagText = tagWalker.nextNode())) {
+    if (tagText.nodeValue && tagText.nodeValue.indexOf(tag) !== -1 && visibleMain(tagText.parentElement)) {
+      tagNode = tagText;
+      break;
+    }
+  }
+
+  // The open topic has a 「话题」 header. Its LCA with the composer is the
+  // topic panel. In native side-panel mode the background conversation is a
+  // sibling outside that panel, so geometry (both are in the main area) cannot
+  // separate them; title containment does.
+  const height = document.documentElement.clientHeight || 1080;
+  const titles = [];
+  const titleWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let titleText;
+  while ((titleText = titleWalker.nextNode())) {
+    const value = (titleText.nodeValue || '').trim();
+    if (!/^(话题|Topic)$/.test(value)) continue;
+    const titleEl = titleText.parentElement;
+    if (!titleEl) continue;
+    const rect = titleEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    if (rect.top > height * 0.15) continue; // left-nav 「话题」 section header
+    if (rect.left < width * 0.25) continue;
+    if (titles.indexOf(titleEl) === -1) titles.push(titleEl);
+  }
+
+  let titlePanel = null;
+  for (const titleEl of titles) {
+    let candidate = composer;
+    while (candidate && !candidate.contains(titleEl)) candidate = candidate.parentElement;
+    if (!candidate || candidate === document.body || candidate === document.documentElement) continue;
+    if (candidate.getBoundingClientRect().left < width * 0.28) continue;
+    if (!titlePanel || titlePanel.contains(candidate)) titlePanel = candidate;
+  }
+
+  if (!titlePanel) return '';
+
+  const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const echoes = [];
+  let echoText;
+  while ((echoText = echoWalker.nextNode())) {
+    if (!echoText.nodeValue || echoText.nodeValue.indexOf('/status') === -1) continue;
+    const el = echoText.parentElement;
+    if (!visibleMain(el)) continue;
+    if (!titlePanel.contains(el)) continue;
+    // The echo must precede the composer in document order.
+    if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
+    if (tagNode && !(tagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
+    echoes.push(echoText);
+  }
+  if (echoes.length === 0) return '';
+  return titlePanel.innerText || '';
+})`;
+
+async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
+  const tag = messageTag(rootMessage);
+  try {
+    const text = await page.evaluate(`${STATUS_TOPIC_PANEL_TEXT}(${JSON.stringify(tag)})`);
+    return typeof text === 'string' ? text : '';
+  } catch {
+    // The walker is self-contained, but a detached/closed page must read as
+    // empty so the caller keeps its reopen and fail-closed behavior.
+    return '';
+  }
+}
+
+/**
  * Wait for a `/status` reply naming a session id not in `seen`, and return it.
  * Reads the DOM: the id is an opaque string that must be compared exactly,
  * which a vision model may misread. Comparing against ids already on the page
  * keeps older `/status` replies and topic-list previews from matching. A stale
  * view reopens through awaitCommandReply without relaxing that exact-id rule.
+ * When rootMessage is present, the echo and UUID must also belong to that
+ * probe's own topic, not a hidden or unrelated /status conversation.
  */
 export async function waitForNewStatusSession(
   page: Page,
   seen: Set<string>,
   timeoutMs = 60_000,
   reopen?: () => Promise<void>,
+  rootMessage?: string,
 ): Promise<string> {
   const match = await awaitCommandReply(
     {
-      read: () => page.locator('body').innerText(),
+      read: () => rootMessage ? readStatusTopicText(page, rootMessage) : page.locator('body').innerText(),
       nudge: () => scrollConversation(page),
       reopen,
       isPageClosed: () => page.isClosed(),
@@ -176,7 +338,7 @@ export function registerMidsceneSuites(): void {
 
       const seen = await visibleStatusSessions(page);
       await typeThreadReply(agent, page, '/status');
-      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen);
+      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen, first);
       // An idle CLI may be suspended between turns, so a live session reports
       // either state; what /close must change is the session id.
       await expectStatusLine(page, liveSession, ['运行中', '等待中']);
@@ -194,7 +356,7 @@ export function registerMidsceneSuites(): void {
       // started a CLI: a different id, and 「等待中」 instead of 「运行中」.
       await typeThreadReply(agent, page, '/status');
       // A new id alone proves the closed session no longer owns the topic.
-      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen);
+      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen, first);
       await expectStatusLine(page, placeholder, ['等待中']);
 
       // Close the placeholder too so the topic leaves no session behind.

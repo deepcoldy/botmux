@@ -284,6 +284,8 @@ import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '..
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
+import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
+import { supportsGuestLaunch } from './guest-governance/capabilities.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -292,7 +294,7 @@ import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
 import { setGroupSerialInput } from '../services/group-serial-input-store.js';
 import { setCardMode } from '../services/card-mode-store.js';
-import { parseGroupSerialInput } from './group-serial-input.js';
+import { parseGroupSerialInput, groupSerialInputOrOff, type GroupSerialInput } from './group-serial-input.js';
 import { setGroupDefaultModels } from '../services/group-default-models-store.js';
 import { parseGroupDefaultModels } from './group-default-models.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
@@ -303,6 +305,7 @@ import type { BackendType } from '../adapters/backend/types.js';
 import * as persistentBackend from './persistent-backend.js';
 import { mermaidPatch, mermaidSettings, type MermaidInput, type MermaidSettings } from '../services/reply-mermaid-settings.js';
 import { checkMermaidDependencies } from '../im/lark/reply-mermaid.js';
+import { normalizeReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import * as cardPrefsStore from '../services/card-prefs-store.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji } from './reaction-emoji.js';
 import {
@@ -502,11 +505,12 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, hasHeldStartingRestart, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
 import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
+import { cleanupClosedSessionTemp } from './closed-session-temp.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
@@ -670,6 +674,7 @@ import { buildTerminalUrl } from './terminal-url.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { validateWorkingDir } from './working-dir.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from './cli-config-dir.js';
+import { codexAdoptHistoryHome } from '../services/codex-adopt-history.js';
 import {
   getDocSubscription,
   listAllDocSubscriptions,
@@ -975,7 +980,7 @@ import { readPlatformOwnerSessionMessages, readPlatformOwnerSessions } from '../
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
-import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
+import { getIdentity, resolveVerifiedUserIdentity, searchIdentityCache } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
@@ -1923,7 +1928,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // Let those handlers authenticate it instead of requiring the unrelated
   // dashboard trusted-host envelope first.
   const dispatchMatch = pathname.match(new RegExp(
-    `^${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/(dl_[0-9a-f]{32})(?:/(prepare|start|cancel))?$`,
+    `^${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/(dl_[0-9a-f]{32})(?:/(prepare|reserve-root|start|cancel))?$`,
   ));
   if (dispatchMatch) {
     const action = dispatchMatch[2];
@@ -4533,6 +4538,29 @@ ipcRoute('POST', `/api/sessions/:sessionId/${DEFERRED_TOPIC_CLAIM_ROUTE}`, async
   }
 });
 
+/** Host-only cleanup of scratch left by an already-closed historical session.
+ *  Unlike the close route this can never close an active replacement. The
+ *  owning daemon checks its live registry, retiring workers and fresh durable
+ *  row while holding the same admission gate as close. */
+ipcRoute('POST', '/api/sessions/:sessionId/cleanup-closed-temp', requireBoundBot(async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (coordinationModeIsPrimary()) {
+    return jsonRes(res, 409, { ok: false, error: 'durable_primary_unsupported' });
+  }
+  try {
+    const cleaned = await withBotTurnMutation(cachedLarkAppId,
+      () => cleanupClosedSessionTemp(params.sessionId));
+    return jsonRes(res, cleaned ? 200 : 409, cleaned
+      ? { ok: true }
+      : { ok: false, error: 'session_not_closed_or_busy' });
+  } catch (error) {
+    return jsonRes(res, 503, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}));
+
 /** Canonical daemon-side close used by the dashboard and `botmux delete`.
  *  Host callers authenticate with HMAC; a read-isolated CLI may close only its
  *  exact live session with the rotating per-turn capability. */
@@ -5063,6 +5091,12 @@ function parsePromptKeyCandidates(
   return out;
 }
 
+// One Codex input may run both the CODEX_HOME and working-directory hooks.
+// Only pair opposite copies after a successful worker send. Never infer a
+// duplicate from prompt text, timing, or the mere presence of a second hook.
+const codexPromptReports = new WeakMap<NonNullable<DaemonSession['worker']>, Map<string, boolean>>();
+const CODEX_SUBMISSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -5087,6 +5121,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
@@ -5095,6 +5131,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
@@ -5245,23 +5283,39 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // submission once: it takes a second report for a prompt typed in the terminal.
   let submissionReported = body.submissionReported === true;
   if (!submissionReported && ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
-    try {
-      w.send({
-        type: 'prompt_submitted', at,
-        fingerprint,
-        ...(prefix ? { prefix } : {}),
-        // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
-        // 单候选保持旧消息形状。
-        ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
-      } satisfies DaemonToWorker, () => {
-        /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
-      });
+    const extraCopy = body.codexExtraCopy;
+    const key = (ds.initConfig?.cliId ?? ds.session.cliId) === 'codex' && typeof extraCopy === 'boolean'
+      && typeof body.codexSubmissionId === 'string' && CODEX_SUBMISSION_ID.test(body.codexSubmissionId)
+      ? `${params.sessionId}:${body.codexSubmissionId}:${fingerprint}` : undefined;
+    const reports = codexPromptReports.get(w);
+    if (key && reports?.has(key) && reports.get(key) !== extraCopy) {
+      reports.delete(key);
       submissionReported = true;
-    } catch { /* IPC gone */ }
+    } else {
+      try {
+        w.send({
+          type: 'prompt_submitted', at,
+          fingerprint,
+          ...(prefix ? { prefix } : {}),
+          // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
+          // 单候选保持旧消息形状。
+          ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
+        } satisfies DaemonToWorker, () => {
+          /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
+        });
+        submissionReported = true;
+        if (key && typeof extraCopy === 'boolean') {
+          const pending = reports ?? new Map<string, boolean>();
+          if (!reports) codexPromptReports.set(w, pending);
+          pending.set(key, extraCopy);
+          if (pending.size > 64) pending.delete(pending.keys().next().value!);
+        }
+      } catch { /* IPC gone */ }
+    }
   }
   const notFound = (error: string): void =>
     jsonRes(res, 404, { ok: false, error, ...(submissionReported ? { submissionReported } : {}) });
-  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 turnId，因此
+  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 Botmux turnId，因此
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
   if (!turnId) return notFound('no_active_turn');
@@ -11349,8 +11403,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/cd', async (req, res, params) => {
   // A correlated restart is already in flight: its respawn was requested on the
   // OLD cwd, and joining it would not deliver the new one. Refuse BEFORE the
   // repin below so the record never points at a directory the CLI is not
-  // moving to; the caller retries once the restart settles.
-  if (isSessionRestartInFlight(ds)) {
+  // moving to; the caller retries once the restart settles. A restart held
+  // before the worker's first ready is not in the coordinator yet, but it
+  // carries the same hazard (the held request may not carry updateWorkingDir),
+  // so treat it identically.
+  if (isSessionRestartInFlight(ds) || hasHeldStartingRestart(ds)) {
     return jsonRes(res, 409, {
       ok: false,
       error: 'restart_in_progress',
@@ -15785,9 +15842,12 @@ ipcRoute('PUT', '/api/group-chat-policy/:chatId', requireBoundBot(async (req, re
   return jsonRes(res, 200, { ok: true, ...result.state });
 }, NOT_BOUND_BODY.okFalse));
 
-// Per-chat @ policy companion to /api/group-reply-mode. Host clients and local
-// E2E teardown can restore a baseline without another fragile round of browser
-// commands. Same HMAC, topology and hot-write path as /mention-mode.
+// Per-chat @ policy companion to the regular-group reply-mode route. Host
+// clients and local E2E teardown can restore a baseline without another
+// fragile round of browser commands. Same HMAC and hot-write path as
+// /mention-mode; regular groups and topic groups both read this per-chat policy
+// (topic groups use it for no-@ continuation/ambient rules), while DMs and
+// unconfirmed topology stay rejected.
 ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
@@ -15797,7 +15857,7 @@ ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!mode) return jsonRes(res, 400, { ok: false, error: 'invalid_mode' });
   const chatMode = await getChatModeStrict(cachedLarkAppId, p.chatId);
   if (chatMode === 'unknown') return jsonRes(res, 503, { ok: false, error: 'chat_mode_unconfirmed' });
-  if (chatMode !== 'group') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
+  if (chatMode !== 'group' && chatMode !== 'topic') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
   if (isSessionGroup(p.chatId)) return jsonRes(res, 409, { ok: false, error: 'session_group_not_configurable' });
   const result = await setChatMentionMode(cachedLarkAppId, p.chatId, mode);
   if (!result.ok) return jsonRes(res, 500, { ok: false, error: result.reason });
@@ -15815,7 +15875,7 @@ ipcRoute('PUT', '/api/group-idle-close/:chatId', requireBoundBot(async (req, res
 
 ipcRoute('PUT', '/api/group-serial-input/:chatId', requireBoundBot(async (req, res, p) => {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  let enabled: boolean;
+  let enabled: GroupSerialInput;
   try { enabled = parseGroupSerialInput(await readJsonBody(req)); }
   catch (e) { return jsonRes(res, 400, { ok: false, error: e instanceof Error ? e.message : 'bad_json' }); }
   const result = await setGroupSerialInput(cachedLarkAppId, p.chatId, enabled);
@@ -15914,7 +15974,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
     let botConfig: BotConfig | undefined;
     let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string; agentServiceTier?: string } = {};
     let groupDefaultModels: Record<string, import('./group-default-models.js').GroupDefaultModels> = {};
-    let groupSerialInput: Record<string, boolean> = {};
+    let groupSerialInput: Record<string, GroupSerialInput> = {};
     let groupIdleClose: Record<string, GroupIdleCloseSettings> = {};
     let pinStreamingCardMasterEnabled = false;
     let noPinStreamingCardChats = new Set<string>();
@@ -15970,7 +16030,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
         ...c,
         oncallChat: oncall ?? null,
         ...agentDefaults,
-        serialInput: groupSerialInput[c.chatId] === true,
+        serialInput: groupSerialInputOrOff(groupSerialInput[c.chatId]),
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeStateFromConfig(botConfig, c.chatId),
         groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId, {
@@ -17868,6 +17928,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     askOptionLayout,
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
+    guestLaunchSupported: (() => { try { return supportsGuestLaunch(getBot(cachedLarkAppId).config); } catch { return false; } })(),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -17962,6 +18024,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     followUpReply: cardPrefs.followUpReply,
     foldBackgroundUpdates: cardPrefs.foldBackgroundUpdates,
     privateCard: cardPrefs.privateCard,
+    adaptiveReplies: cardPrefs.adaptiveReplies,
     replyCardActions: cardPrefs.replyCardActions,
     replyCardNextStep: cardPrefs.replyCardNextStep,
     replyCardRecap: cardPrefs.replyCardRecap,
@@ -18269,7 +18332,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: unknown;
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    reactionEventTrigger?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; adaptiveReplies?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; topicStartConfirm?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
@@ -18301,7 +18365,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: import('../services/turn-reply-card.js').ReplyCardMode;
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    reactionEventTrigger?: import('../im/lark/reaction-event.js').ReactionEventTriggerConfig | null;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; adaptiveReplies?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; topicStartConfirm?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
@@ -18392,6 +18457,17 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     if (!parsed.ok) return jsonRes(res, 400, { ok: false, error: `invalid_${key}` });
     patch[key] = parsed.value;
   }
+  if (body.reactionEventTrigger !== undefined) {
+    if (body.reactionEventTrigger === null) {
+      patch.reactionEventTrigger = null;
+    } else {
+      const reactionTrigger = normalizeReactionEventTriggerConfig(body.reactionEventTrigger);
+      if (!reactionTrigger) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_reaction_event_trigger' });
+      }
+      patch.reactionEventTrigger = reactionTrigger;
+    }
+  }
   if (body.hideClosedCardWorkingDir !== undefined) {
     if (typeof body.hideClosedCardWorkingDir !== 'boolean') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_closed_card_working_dir_visibility' });
@@ -18449,6 +18525,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     patch.foldBackgroundUpdates = body.foldBackgroundUpdates;
   }
   if (typeof body.privateCard === 'boolean') patch.privateCard = body.privateCard;
+  if (typeof body.adaptiveReplies === 'boolean') patch.adaptiveReplies = body.adaptiveReplies;
   if (typeof body.replyCardActions === 'boolean') patch.replyCardActions = body.replyCardActions;
   if (typeof body.replyCardNextStep === 'boolean') patch.replyCardNextStep = body.replyCardNextStep;
   if (typeof body.replyCardRecap === 'boolean') patch.replyCardRecap = body.replyCardRecap;
@@ -18562,7 +18639,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
   const { targets, resolution, invalidAppId } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     rec.targets,
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   if (invalidAppId) return jsonRes(res, 400, { ok: false, error: 'invalid_app_id', resolution });
   const chats = Array.isArray(rec.chats)
@@ -18600,9 +18677,6 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     ...(rec.ownerSendSignature !== undefined ? { ownerSendSignature: rec.ownerSendSignature } : {}),
     ...(chats.length ? { chats } : {}),
     ...(excludedChats.length ? { excludedChats } : {}),
-    // 话题群开关：显式 false 才关（旧客户端不带字段 → normalize 缺省开）。
-    topicGroups: rec.topicGroups,
-    topicActiveSessionTrigger: rec.topicActiveSessionTrigger,
     // 两项可选路由能力随替身配置一起保存；缺省/空值由 store 清回默认。
     substituteIntentPlugin: rec.substituteIntentPlugin,
     substituteTopicSessions: rec.substituteTopicSessions,
@@ -18623,7 +18697,7 @@ ipcRoute('POST', '/api/bot-substitute-targets/resolve', requireBoundBot(async (r
   const { resolution } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     [target],
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   jsonRes(res, 200, { ok: true, resolution: resolution[0] ?? null });
 }));
@@ -18995,6 +19069,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     dshProfile?: unknown;
     qoderPermissionMode?: unknown;
     cliConfigDir?: unknown;
+    codexAdoptHistoryDir?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
 
@@ -19168,6 +19243,22 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       if (!check.ok) return jsonRes(res, 400, { ok: false, error: 'invalid_cli_config_dir', message: check.error });
     }
   }
+  // Older clients omit this field; only an explicit empty value clears it.
+  const adoptDirPresent = Object.prototype.hasOwnProperty.call(body, 'codexAdoptHistoryDir');
+  let nextAdoptDir: string | undefined;
+  if (adoptDirPresent) {
+    try {
+      nextAdoptDir = normalizeCliConfigDir(body.codexAdoptHistoryDir);
+      if (nextAdoptDir) {
+        if (selected.cliId !== 'codex') throw new Error('This option requires Codex CLI.');
+        // Never create a directory for a typo, or accept sessions/ itself as the home.
+        const check = validateWorkingDir(join(nextAdoptDir, 'sessions'));
+        if (!check.ok) throw new Error(check.error);
+      }
+    } catch (err) {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_codex_adopt_history_dir', message: ipcErrorText(err) });
+    }
+  }
   let nextRuntime: CliRuntimeConfig | undefined;
   let nextLegacyPath: string | undefined;
   let availability!: CliAvailabilityProbe;
@@ -19269,6 +19360,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
     // covering cross-process disk changes to disableCliBypass as well.
     let committedQoderPermissionMode: QoderPermissionMode | undefined;
     let committedDisableCliBypass = false;
+    let committedAdoptDir: string | undefined;
     let qoderBypassMemoryPublish = false;
     // Authoritative committed model/effort/variant for ordered in-lock memory
     // publication. The post-rmw mirror must not reassign these after unlock,
@@ -19728,6 +19820,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         if (nextCliConfigDir !== undefined) entry.cliConfigDir = nextCliConfigDir;
         else delete entry.cliConfigDir;
       }
+      if (selected.cliId !== 'codex' || (adoptDirPresent && !nextAdoptDir)) delete entry.codexAdoptHistoryDir;
+      else if (adoptDirPresent) entry.codexAdoptHistoryDir = nextAdoptDir;
+      committedAdoptDir = entry.codexAdoptHistoryDir;
       // 远端 CLI（riff / mojo）→ backendType 自动设为同名后端（否则 spawn 走 pty 后端，
       // 而它们的 resolvedBin 是空串）。mojo 加入后这里必须按「是否远端」判断，不能再
       // 硬编码 riff。
@@ -19741,6 +19836,11 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       }
       // Capture the authoritative committed qoder/bypass state for ordered
       // memory publication under the lock.
+      if (adoptDirPresent && nextAdoptDir) {
+        try { codexAdoptHistoryHome(entry as BotConfig); } catch (err) {
+          return { write: false, result: { error: 'invalid_codex_adopt_history_dir', message: ipcErrorText(err) } };
+        }
+      }
       committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
       committedDisableCliBypass = entry.disableCliBypass === true;
       qoderBypassMemoryPublish = true;
@@ -19759,6 +19859,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         // only after rmw resolves, so referencing it would hit the TDZ.
         const committedBot = getBot(larkAppId);
         committedBot.config.qoderPermissionMode = committedQoderPermissionMode;
+        committedBot.config.codexAdoptHistoryDir = committedAdoptDir;
         committedBot.config.disableCliBypass = committedDisableCliBypass;
         // Model/effort/variant are published under the lock in commit order too,
         // so a delayed Dashboard mirror cannot invert a concurrent /config commit.
@@ -19873,6 +19974,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       qoderPermissionMode: supportsQoderPermissionMode ? bot.config.qoderPermissionMode ?? null : null,
       disableCliBypass: bot.config.disableCliBypass === true,
       cliConfigDir: supportsCliConfigDir ? bot.config.cliConfigDir ?? null : null,
+      codexAdoptHistoryDir: bot.config.codexAdoptHistoryDir ?? null,
       selectionKey,
       // Number kept for compatibility with an older dashboard bundle; the residual
       // count rides alongside so a hot CLI switch cannot silently strand a remote
@@ -21885,7 +21987,7 @@ botConfigPutRoute('/api/bot-skills', 'skills', {
 // readonly = host-mediated read-only tools for non-owner sessions; oncall =
 // per-session bwrap/Seatbelt whitelist; scratch = full-root COW throwaway sandbox.
 ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown; confirmAccessExpansion?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
   let mode: SandboxMode;
@@ -21949,9 +22051,12 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
   // File-sandbox policy is frozen onto each Session at creation and reused on
   // restore; this selection is intentionally next-session-only and cannot
   // mutate a live pane's profile.
-  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch, readOnlyTools);
+  const r = await sandboxStore.updateBotSandboxMode(
+    cachedLarkAppId, mode, scratch, readOnlyTools, body.confirmAccessExpansion === true,
+  );
   if (!r.ok) {
-    const status = r.reason === 'codex_browser_config_conflict'
+    const status = r.reason === 'guest_tool_policy_confirm_access_expansion'
+      || r.reason === 'codex_browser_config_conflict'
       || r.reason === 'existing_app_server_sandbox_conflict' ? 409 : 400;
     return jsonRes(res, status, { ok: false, error: r.reason });
   }
@@ -21959,7 +22064,45 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
     ok: true,
     sandbox: r.sandbox !== 'off',
     mode: r.sandbox,
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
     readOnlyTools: r.readOnlyTools ?? sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
+  });
+}));
+
+// Unified per-Bot visitor tool policy. Body:
+//   { mode: 'off'|'readonly'|'tiered', readOnlyTools?, confirmAccessExpansion? }
+// The writer re-resolves legacy policy under the bots.json lock and never treats
+// an absent legacy field as permission to disable the old default-on protection.
+ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{
+    mode?: unknown;
+    readOnlyTools?: unknown;
+    confirmAccessExpansion?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  let mode: ReturnType<typeof normalizeGuestToolPolicy>;
+  let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
+  try {
+    mode = normalizeGuestToolPolicy(body.mode);
+    readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
+  } catch {
+    return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  }
+  if (!mode) return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  const result = await sandboxStore.updateBotGuestToolPolicy(
+    cachedLarkAppId, mode, readOnlyTools, body.confirmAccessExpansion === true,
+  );
+  if (!result.ok) {
+    return jsonRes(res, result.reason === 'guest_tool_policy_confirm_access_expansion' ? 409 : 400, {
+      ok: false, error: result.reason,
+    });
+  }
+  jsonRes(res, 200, {
+    ok: true,
+    guestToolPolicy: result.policy,
+    sandbox: result.sandbox !== 'off',
+    sandboxMode: result.sandbox,
+    readOnlyTools: result.readOnlyTools,
   });
 }));
 

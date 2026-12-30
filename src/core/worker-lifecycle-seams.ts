@@ -60,6 +60,7 @@ export interface RestartLaunchSettingsIpcMessage {
   envUnset?: string[] | null;
   envFingerprint?: string;
   model?: string | null;
+  codexModelRoute?: import('./codex-route-config.js').CodexGateway | null;
   reasoningEffort?: CodexReasoningEffort | null;
   qoderReasoningEffort?: QoderReasoningEffort | null;
   codexAppResumePin?: 'model' | 'model-effort' | null;
@@ -80,6 +81,7 @@ export interface RestartLaunchSettingsIpcMessage {
 export interface MessageLaunchSettingsIpcMessage {
   type: 'message';
   model?: string | null;
+  codexModelRoute?: import('./codex-route-config.js').CodexGateway | null;
   reasoningEffort?: CodexReasoningEffort | null;
   qoderReasoningEffort?: QoderReasoningEffort | null;
   codexAppResumePin?: 'model' | 'model-effort' | null;
@@ -132,6 +134,7 @@ export function applyLaunchSettingsFromIpc(
     envUnset: msg.envUnset,
     envFingerprint: msg.envFingerprint,
     model: msg.model,
+    codexModelRoute: msg.codexModelRoute,
     codexRpcInput: msg.codexRpcInput,
     traexAutoModel: msg.traexAutoModel,
     larkToolBinding: msg.larkToolBinding,

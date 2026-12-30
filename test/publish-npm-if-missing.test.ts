@@ -57,7 +57,11 @@ if (args[0] === 'pack') {
     console.error('npm error code E500');
     process.exit(1);
   }
-  console.log(JSON.stringify(process.env.LOOKUP_RESULT));
+  if (process.env.LOOKUP_STDOUT !== undefined) {
+    console.log(process.env.LOOKUP_STDOUT);
+  } else {
+    console.log(JSON.stringify(process.env.LOOKUP_RESULT));
+  }
 } else if (args[0] === 'publish') {
   console.log('+ test-idempotent-package@1.2.3');
 } else {
@@ -69,7 +73,7 @@ if (args[0] === 'pack') {
   return { binDir, logPath, packageDir };
 }
 
-function runFixture(lookupResult: string) {
+function runFixture(lookupResult: string, rawStdout?: string) {
   const test = fixture();
   const result = spawnSync(
     process.execPath,
@@ -83,6 +87,7 @@ function runFixture(lookupResult: string) {
         FAKE_NPM_LOG: test.logPath,
         LOCAL_INTEGRITY: 'sha512-local',
         LOOKUP_RESULT: lookupResult,
+        ...(rawStdout !== undefined ? { LOOKUP_STDOUT: rawStdout } : {}),
       },
     },
   );
@@ -114,6 +119,30 @@ describe('publish-npm-if-missing', () => {
     expect(result.status).not.toBe(0);
     expect(calls.map((args) => args[0])).toEqual(['pack', 'view']);
     expect(result.stderr).toContain('already exists with different content');
+  });
+
+  it('accepts the npm 12 single-element array integrity shape', () => {
+    const { calls, result } = runFixture('ignored', JSON.stringify(['sha512-local']));
+    expect(result.status).toBe(0);
+    expect(calls.map((args) => args[0])).toEqual(['pack', 'view']);
+    expect(result.stdout).toContain('already published with matching integrity');
+  });
+
+  it('fails closed when the npm 12 array reports different content', () => {
+    const { result } = runFixture('ignored', JSON.stringify(['sha512-other']));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('already exists with different content');
+  });
+
+  it.each([
+    ['an empty array', '[]'],
+    ['a multi-element array', JSON.stringify(['sha512-local', 'sha512-other'])],
+    ['an object', JSON.stringify({ 'dist.integrity': 'sha512-local' })],
+    ['invalid JSON', 'not-json'],
+  ])('rejects %s from npm view', (_label, stdout) => {
+    const { result } = runFixture('ignored', stdout);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/unexpected integrity shape|invalid JSON/);
   });
 
   it('does not publish when the registry lookup fails unexpectedly', () => {

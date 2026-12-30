@@ -142,6 +142,20 @@ describe('response-style contract store', () => {
 });
 
 describe('response-style contract in built prompts', () => {
+  it('teaches only opted-in Feishu turns to choose a format', () => {
+    const bot = getBotMock();
+    getBotMock.mockReturnValue({ config: { ...bot.config, adaptiveReplies: true } });
+    try {
+      for (const cliId of ['claude-code', 'codex', 'codex-app'] as const) {
+        const opts = { larkAppId: 'app_style', chatId: 'oc_plain' };
+        const opening = buildNewTopicCliInput('hello', 'sess-auto', cliId, undefined, undefined, undefined,
+          undefined, undefined, undefined, 'en', undefined, opts);
+        const follow = buildFollowUpCliInput('continue', 'sess-auto', { ...opts, cliId, locale: 'en' });
+        for (const payload of [opening, follow]) expect(JSON.stringify(payload)).toContain('--reply-format');
+      }
+    } finally { getBotMock.mockReturnValue(bot); }
+  });
+
   it('injects nothing when unset, for opening and follow-up of every CLI family', () => {
     for (const cliId of ['claude-code', 'codex', 'codex-app', 'traex'] as const) {
       const opening = buildNewTopicCliInput(

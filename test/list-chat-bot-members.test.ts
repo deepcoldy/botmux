@@ -53,6 +53,7 @@ describe('listChatBotMembers', () => {
     state.listBotsApiTimeoutMs = 3000;
     state.listBotsApiItems = undefined;
     state.listBotsApiError = undefined;
+    state.listBotsApiPending = false;
     state.listBotsApiCode = 0;
     state.listBotsApiCalls = 0;
     state.botConfigs = [
@@ -61,6 +62,7 @@ describe('listChatBotMembers', () => {
     ];
     state.inChatByAppId = {};
     state.inChatErrorByAppId = {};
+    state.inChatPendingByAppId = {};
     state.inChatCodeByAppId = {};
     state.inChatCalls = [];
     const { __testOnly_resetAllBotClients } = await import('../src/im/lark/client.js');
@@ -287,6 +289,26 @@ describe('listChatBotMembers', () => {
     });
   });
 
+  it('retains cliId binding when members/bots succeeds without a registry display name', async () => {
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.listBotsApiEnabled = true;
+    state.botConfigs = [
+      { larkAppId: 'cli_peer', larkAppSecret: 's2', cliId: 'BotPeer' },
+    ];
+    state.listBotsApiItems = [{ bot_id: 'ou_peer_live', bot_name: 'BotPeer' }];
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_peer', botOpenId: null, botName: null },
+    ]));
+
+    const { listChatBotMembers } = await import('../src/im/lark/client.js');
+    const bots = await listChatBotMembers('cli_self', 'oc_cli_id_binding');
+
+    expect(bots).toEqual([expect.objectContaining({
+      openId: 'ou_peer_live', larkAppId: 'cli_peer', name: 'BotPeer', source: 'configured',
+    })]);
+    expect(state.inChatCalls).toEqual(['cli_peer']);
+  });
+
   it('marks the members/bots snapshot unreliable when any raw row is malformed (R10 finding #5)', async () => {
     state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
     state.listBotsApiEnabled = true;
@@ -404,6 +426,115 @@ describe('listChatBotMembers', () => {
 
     expect(state.listBotsApiCalls).toBe(1);
     expect(bots).toEqual([]);
+  });
+
+  it('bounds a hung legacy is_in_chat probe and keeps healthy local rows', async () => {
+    vi.useFakeTimers();
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.inChatPendingByAppId.cli_peer = true;
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_self', botOpenId: 'ou_self', botName: 'BotSelf' },
+      { larkAppId: 'cli_peer', botOpenId: 'ou_peer', botName: 'BotPeer' },
+    ]));
+
+    const { listChatBotMembersWithStatus } = await import('../src/im/lark/client.js');
+    let settled = false;
+    const pending = listChatBotMembersWithStatus('cli_self', 'oc_slow_peer');
+    void pending.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(settled).toBe(true);
+    await expect(pending).resolves.toMatchObject({
+      reliable: false,
+      members: [expect.objectContaining({ larkAppId: 'cli_self', displayName: 'BotSelf' })],
+    });
+    expect(state.inChatCalls.sort()).toEqual(['cli_peer', 'cli_self']);
+  });
+
+  it('reserves a bounded legacy fallback window when members/bots hangs', async () => {
+    vi.useFakeTimers();
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.listBotsApiEnabled = true;
+    state.listBotsApiPending = true;
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_self', botOpenId: 'ou_self', botName: 'BotSelf' },
+      { larkAppId: 'cli_peer', botOpenId: 'ou_peer', botName: 'BotPeer' },
+    ]));
+
+    const { listChatBotMembersWithStatus } = await import('../src/im/lark/client.js');
+    let settled = false;
+    const pending = listChatBotMembersWithStatus('cli_self', 'oc_primary_timeout');
+    void pending.then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(settled).toBe(true);
+    const snapshot = await pending;
+    expect(snapshot.members.map(member => member.larkAppId).sort()).toEqual(['cli_peer', 'cli_self']);
+    expect(state.inChatCalls.sort()).toEqual(['cli_peer', 'cli_self']);
+    expect(state.listBotsApiCalls).toBe(1);
+  });
+
+  it('prefers members/bots, probes only bindable bots, and shares display reads', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-01T00:00:00Z'));
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.listBotsApiEnabled = true;
+    state.botConfigs = [
+      { larkAppId: 'cli_self', larkAppSecret: 's1', cliId: 'codex' },
+      { larkAppId: 'cli_peer', larkAppSecret: 's2', cliId: 'codex' },
+      { larkAppId: 'cli_unrelated', larkAppSecret: 's3', cliId: 'other' },
+    ];
+    state.listBotsApiItems = [{ bot_id: 'ou_peer_live', bot_name: 'BotPeer' }];
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_self', botOpenId: 'ou_self', botName: 'BotSelf' },
+      { larkAppId: 'cli_peer', botOpenId: 'ou_peer_self', botName: 'BotPeer' },
+      { larkAppId: 'cli_unrelated', botOpenId: 'ou_unrelated', botName: 'Unrelated' },
+    ]));
+
+    const { listChatBotMembersWithStatus } = await import('../src/im/lark/client.js');
+    const read = () => listChatBotMembersWithStatus('cli_self', 'oc_display_cache', { cache: true });
+    const [first, second] = await Promise.all([read(), read()]);
+
+    expect(first.members).toEqual([expect.objectContaining({ openId: 'ou_peer_live', larkAppId: 'cli_peer' })]);
+    expect(second).toEqual(first);
+    expect(state.listBotsApiCalls).toBe(1);
+    expect(state.inChatCalls).toEqual(['cli_peer']);
+
+    await read();
+    expect(state.listBotsApiCalls).toBe(1);
+    expect(state.inChatCalls).toEqual(['cli_peer']);
+
+    vi.setSystemTime(new Date('2026-07-01T00:00:16Z'));
+    await read();
+    expect(state.listBotsApiCalls).toBe(2);
+    expect(state.inChatCalls).toEqual(['cli_peer', 'cli_peer']);
+  });
+
+  it('keeps strict lookups live and fail-closed when a display cache exists', async () => {
+    state.dataDir = mkdtempSync(join(tmpdir(), 'botmux-list-chat-bots-'));
+    state.listBotsApiEnabled = true;
+    state.listBotsApiItems = [{ bot_id: 'ou_cached', bot_name: 'BotPeer' }];
+    writeFileSync(join(state.dataDir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: 'cli_peer', botOpenId: 'ou_peer_self', botName: 'BotPeer' },
+    ]));
+
+    const { listChatBotMembersWithStatus } = await import('../src/im/lark/client.js');
+    await listChatBotMembersWithStatus('cli_self', 'oc_strict_live', { cache: true });
+    state.listBotsApiItems = [{ bot_id: 'ou_strict_live', bot_name: 'BotPeer' }];
+
+    const strict = await listChatBotMembersWithStatus('cli_self', 'oc_strict_live', {
+      strict: true,
+      cache: true,
+    });
+    expect(strict.members.map(member => member.openId)).toEqual(['ou_strict_live']);
+    expect(state.listBotsApiCalls).toBe(2);
+
+    state.listBotsApiError = new Error('live lookup unavailable');
+    await expect(listChatBotMembersWithStatus('cli_self', 'oc_strict_live', {
+      strict: true,
+      cache: true,
+    })).rejects.toThrow('live members/bots lookup failed');
+    expect(state.listBotsApiCalls).toBe(3);
   });
 
   it('caches /members/bots failures for 3 minutes before retrying and falls back to legacy discovery', async () => {
@@ -717,6 +848,7 @@ describe('resolveSiblingBotBySenderOpenId', () => {
     }
     state.listBotsApiItems = undefined;
     state.listBotsApiError = undefined;
+    state.listBotsApiPending = false;
     state.listBotsApiCode = 0;
     state.listBotsApiCalls = 0;
     state.botConfigs = [
@@ -725,6 +857,7 @@ describe('resolveSiblingBotBySenderOpenId', () => {
     ];
     state.inChatByAppId = {};
     state.inChatErrorByAppId = {};
+    state.inChatPendingByAppId = {};
     state.inChatCodeByAppId = {};
     state.inChatCalls = [];
     const { __testOnly_resetAllBotClients } = await import('../src/im/lark/client.js');

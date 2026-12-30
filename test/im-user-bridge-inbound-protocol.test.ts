@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PluginRegistryFile } from '../src/core/plugins/types.js';
+import { inboundPolicy } from '../src/core/personal-substitute-inbound-source.js';
 import { PersonalSubstituteInboundPoller } from '../src/core/personal-substitute-inbound.js';
 import {
   createImUserBridgeGateway,
@@ -97,8 +98,9 @@ function inboundResponse(messages: unknown[]): Record<string, unknown> {
 
 describe('generic imUserBridge inbound protocol', () => {
   it('round-trips both v1 policies through the gateway and rejects malformed policies before dispatch', async () => {
-    const legacy = { version: 1, groupScope: 'all_internal', dmScope: 'all_internal_human',
-      allowChatIds: [], excludeChatIds: [], triggerPrefixes: ['ask'] } as const;
+    const legacy = inboundPolicy({ triggerPrefixes: ['ask'] });
+    delete legacy.groupRequirePrefix;
+    delete legacy.dmRequirePrefix;
     const split = { ...legacy, groupTriggerPrefixes: [], dmTriggerPrefixes: ['ask'],
       groupRequirePrefix: true, dmRequirePrefix: false };
     const sent: unknown[] = [];
@@ -183,6 +185,40 @@ describe('generic imUserBridge inbound protocol', () => {
       { ownerSelfChat: true }, { ownerSelfChat: { ...ownerSelfChat, chatId: 'oc_elsewhere' } },
       { ownerSelfChat: { ...ownerSelfChat, peerOpenId: 'ou_elsewhere' } }, { chatType: 'group', chatMode: 'group' },
     ]) expect(() => parseImUserBridgeInboundMessage({ ...dm, ...patch })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
+  });
+
+  it('accepts aligned internal and external peer evidence while rejecting contradictions', () => {
+    const internalPeer: ImUserBridgeInboundMessage = {
+      ...inboundMessage,
+      eventId: 'peer-internal', chatId: 'oc_dm', providerChatId: 'oc_dm', openChatId: 'oc_dm',
+      chatType: 'p2p', chatMode: 'direct', isExternal: false,
+      sender: { openId: 'ou_guest', senderType: 'user', isSelf: false }, mentions: [],
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_guest', isOwnerSelfChat: false, isExternal: false },
+    };
+    const externalPeer: ImUserBridgeInboundMessage = {
+      ...internalPeer, eventId: 'peer-external', isExternal: true,
+      p2pPeer: { ...internalPeer.p2pPeer!, isExternal: true },
+    };
+    expect(parseImUserBridgeInboundMessage(internalPeer)).toEqual(internalPeer);
+    expect(parseImUserBridgeInboundMessage(externalPeer)).toEqual(externalPeer);
+
+    for (const patch of [
+      { isExternal: false },
+      { p2pPeer: { ...externalPeer.p2pPeer!, isExternal: false } },
+      { p2pPeer: { ...externalPeer.p2pPeer!, isExternal: 'true' } },
+      { p2pPeer: { ...externalPeer.p2pPeer!, peerOpenId: 'ou_other' } },
+      { providerChatId: 'oc_other' },
+      { openChatId: 'oc_other' },
+      { chatType: 'group', chatMode: 'group' },
+      {
+        ownerSelfChat: { chatId: 'oc_dm', peerOpenId: 'ou_guest' },
+        sender: { ...externalPeer.sender, isSelf: true },
+        p2pPeer: { ...externalPeer.p2pPeer!, isOwnerSelfChat: true },
+      },
+    ]) {
+      expect(() => parseImUserBridgeInboundMessage({ ...externalPeer, ...patch }))
+        .toThrow('invalid_plugin_im_user_bridge_inbound_message');
+    }
   });
 
   it('isolates malformed entries while preserving valid messages and the batch cursor', () => {
