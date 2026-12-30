@@ -249,7 +249,8 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
 
   const visibleTied = tied.filter((candidate) => inViewport(candidate.composer));
   if (visibleTied.length === 0) return '';
-  let active = visibleTied[0];  if (visibleTied.length > 1) {
+  let active = visibleTied[0];
+  if (visibleTied.length > 1) {
     // Same-bottom layout (background conversation + current topic side panel).
     // Absolute DOM depth is only meaningful between NESTED panels of one
     // anchored surface (the shared outer area vs the topic side panel).
