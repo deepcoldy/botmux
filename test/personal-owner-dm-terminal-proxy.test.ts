@@ -1,10 +1,21 @@
 import { createServer, type Server } from 'node:http';
+import { connect, type Socket } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createTerminalFrontProxy } from '../src/dashboard/terminal-front-proxy.js';
+import { createTerminalFrontProxy, TERMINAL_CONTROL_HEADER, TERMINAL_ROUTE_HOP_HEADER } from '../src/dashboard/terminal-front-proxy.js';
+import {
+  issueTerminalControlGrant,
+  signPersonalOwnerDmProof,
+  verifyPersonalOwnerDmProof,
+  verifyTerminalControlGrant,
+  TERMINAL_OWNER_DM_PROOF_HEADER,
+} from '../src/core/terminal-control-grant.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 
 const servers: Server[] = [];
+const sockets = new Set<Socket>();
 afterEach(async () => {
+  for (const socket of sockets) socket.destroy();
+  sockets.clear();
   for (const server of servers.splice(0)) {
     server.closeAllConnections?.();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -12,10 +23,123 @@ afterEach(async () => {
 });
 
 function listen(server: Server): Promise<number> {
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => {
     const address = server.address();
     resolve(typeof address === 'object' && address ? address.port : 0);
   }));
+}
+
+const PEER_SECRET = 'owner-dm-peer-secret';
+const EDGE_SECRET = 'owner-dm-edge-secret';
+const OWNER_SECRET = 'owner-dm-owner-secret';
+
+function grantManager(secret: string) {
+  return {
+    grantForProxy: (actor: any, sessionId: string) => ({
+      scope: actor.terminalCapability === 'owner' ? 'write' : 'read',
+      token: issueTerminalControlGrant(secret, {
+        scope: actor.terminalCapability === 'owner' ? 'write' : 'read',
+        sessionId,
+        userId: actor.userId,
+        authSessionId: actor.authSessionId,
+        issuedAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
+    }),
+    registerReadSocket: () => undefined,
+  } as any;
+}
+
+async function remoteOwnerFixture(protocol: 'http' | 'upgrade', invalidProof = false) {
+  const ownerFrontSeen: Array<Record<string, unknown>> = [];
+  const workerSeen: Array<Record<string, unknown>> = [];
+  const ownerFront = createServer((req, res) => {
+    ownerFrontSeen.push(req.headers);
+    ownerProxy.handleHttp(req, res, new URL(req.url ?? '/', 'http://owner-front'));
+  });
+  ownerFront.on('upgrade', (req, socket, head) => {
+    ownerFrontSeen.push(req.headers);
+    ownerProxy.handleUpgrade(req, socket, head);
+  });
+  const ownerProxy = createTerminalFrontProxy({
+    resolvePort: () => workerPort,
+    resolveActor: () => null,
+    personalOwnerDmUnionId: (sessionId, turnId) =>
+      sessionId === 'sess-owner' && turnId === 'om_personal_turn' ? 'on_owner' : undefined,
+    ownerDmProof: (sessionId, turnId, capability) => signPersonalOwnerDmProof(PEER_SECRET, {
+      sessionId, turnId, ownerUnionId: 'on_owner', capability: capability ?? 'controlled',
+    }),
+    verifyOwnerDmProof: (sessionId, turnId, capability, proof) => verifyPersonalOwnerDmProof(PEER_SECRET, {
+      sessionId, turnId, ownerUnionId: 'on_owner', capability,
+    }, proof),
+    control: grantManager(OWNER_SECRET),
+    isAuthSessionLive: () => false,
+    revalidateAuthSession: async () => false,
+  });
+  servers.push(ownerFront);
+  const ownerFrontPort = await listen(ownerFront);
+
+  const worker = createServer((req, res) => {
+    workerSeen.push(req.headers);
+    const grant = req.headers[TERMINAL_CONTROL_HEADER];
+    const verified = typeof grant === 'string'
+      ? verifyTerminalControlGrant(OWNER_SECRET, grant, 'sess-owner')
+      : { ok: false };
+    if (verified.ok !== true) {
+      res.writeHead(403).end('forbidden');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ headers: req.headers, url: req.url }));
+  });
+  worker.on('upgrade', (req, socket) => {
+    workerSeen.push(req.headers);
+    const grant = req.headers[TERMINAL_CONTROL_HEADER];
+    const verified = typeof grant === 'string'
+      ? verifyTerminalControlGrant(OWNER_SECRET, grant, 'sess-owner')
+      : { ok: false };
+    if (verified.ok !== true) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n');
+      return;
+    }
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n');
+  });
+  servers.push(worker);
+  const workerPort = await listen(worker);
+
+  const edgeProxy = createTerminalFrontProxy({
+    resolvePort: () => undefined,
+    resolveRemoteTarget: async () => ({ host: '127.0.0.1', port: ownerFrontPort }),
+    resolveActor: () => ({
+      userId: 'edge-owner',
+      authSessionId: 'edge-auth',
+      expiresAt: Date.now() + 60_000,
+      terminalCapability: 'owner',
+      principalUnionId: 'on_owner',
+    }),
+    personalOwnerDmUnionId: (sessionId, turnId) =>
+      sessionId === 'sess-owner' && turnId === 'om_personal_turn' ? 'on_owner' : undefined,
+    ownerDmProof: (sessionId, turnId, capability) => invalidProof ? 'invalid-peer-proof' : signPersonalOwnerDmProof(PEER_SECRET, {
+      sessionId, turnId, ownerUnionId: 'on_owner', capability: capability ?? 'controlled',
+    }),
+    verifyOwnerDmProof: (sessionId, turnId, capability, proof) => verifyPersonalOwnerDmProof(PEER_SECRET, {
+      sessionId, turnId, ownerUnionId: 'on_owner', capability,
+    }, proof),
+    control: grantManager(EDGE_SECRET),
+    isAuthSessionLive: authSessionId => authSessionId === 'edge-auth',
+    revalidateAuthSession: async authSessionId => authSessionId === 'edge-auth',
+  });
+  const edge = createServer((req, res) => {
+    edgeProxy.handleHttp(req, res, new URL(req.url ?? '/', 'http://edge'));
+  });
+  edge.on('upgrade', (req, socket, head) => edgeProxy.handleUpgrade(req, socket, head));
+  servers.push(edge);
+  const edgePort = await listen(edge);
+  return { edgePort, ownerFrontSeen, workerSeen };
 }
 
 describe('personal-substitute owner-DM terminal links', () => {
@@ -104,5 +228,100 @@ describe('personal-substitute owner-DM terminal links', () => {
     expect((await fetch(`http://127.0.0.1:${frontPort}/s/sess-owner?twinTurn=om_personal_turn`)).status).toBe(403);
     expect(upstreamHits).toBe(1);
     expect(grantCalls).toBe(1);
+  });
+
+  it('re-mints an owner-local grant across replicas without forwarding browser or edge credentials', async () => {
+    const { edgePort, ownerFrontSeen, workerSeen } = await remoteOwnerFixture('http');
+    const response = await fetch(`http://127.0.0.1:${edgePort}/s/sess-owner/?twinTurn=om_personal_turn`, {
+      headers: {
+        cookie: 'botmux_session=browser-secret',
+        authorization: 'Bearer browser-secret',
+        referer: 'https://example.com/private',
+        'x-botmux-role': 'owner',
+        'x-botmux-actor': 'on_attacker',
+        'x-botmux-owner-dm-proof': 'forged-browser-proof',
+      },
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { headers: Record<string, unknown>; url: string };
+    const delegated = ownerFrontSeen[0]!;
+    expect(delegated[TERMINAL_ROUTE_HOP_HEADER]).toBe('1');
+    expect(verifyPersonalOwnerDmProof(PEER_SECRET, {
+      sessionId: 'sess-owner', turnId: 'om_personal_turn', ownerUnionId: 'on_owner', capability: 'owner',
+    }, delegated[TERMINAL_OWNER_DM_PROOF_HEADER] as string)).toBe('owner');
+    for (const name of ['cookie', 'authorization', 'referer', 'x-botmux-role', 'x-botmux-actor']) {
+      expect(delegated[name]).toBeUndefined();
+    }
+
+    const workerHeaders = workerSeen[0]!;
+    const grant = workerHeaders[TERMINAL_CONTROL_HEADER];
+    expect(typeof grant).toBe('string');
+    expect(verifyTerminalControlGrant(OWNER_SECRET, grant as string, 'sess-owner').ok).toBe(true);
+    expect(verifyTerminalControlGrant(EDGE_SECRET, grant as string, 'sess-owner').ok).not.toBe(true);
+    expect(workerHeaders[TERMINAL_OWNER_DM_PROOF_HEADER]).toBeUndefined();
+    expect(workerHeaders.cookie).toBeUndefined();
+    expect(workerHeaders.authorization).toBeUndefined();
+    expect(body.url).toContain('twinTurn=om_personal_turn');
+    expect(body.url).not.toContain('token=');
+    expect(body.url).not.toContain('viewToken=');
+  });
+
+  it('re-mints the same owner-local grant for a remote WebSocket upgrade', async () => {
+    const { edgePort, ownerFrontSeen, workerSeen } = await remoteOwnerFixture('upgrade');
+    const socket = connect(edgePort, '127.0.0.1');
+    let raw = '';
+    socket.on('data', chunk => {
+      raw += chunk.toString();
+      if (raw.includes('101 Switching Protocols')) socket.destroy();
+    });
+    const closed = new Promise<void>((resolve, reject) => {
+      socket.on('close', resolve);
+      socket.on('error', reject);
+    });
+    socket.write(
+      'GET /s/sess-owner/?twinTurn=om_personal_turn HTTP/1.1\r\nHost: edge\r\n'
+      + 'cookie: botmux_session=browser-secret\r\n'
+      + 'x-botmux-owner-dm-proof: forged-browser-proof\r\n'
+      + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    );
+    await closed;
+    expect(raw).toContain('HTTP/1.1 101 Switching Protocols');
+    const delegated = ownerFrontSeen[0]!;
+    expect(delegated[TERMINAL_ROUTE_HOP_HEADER]).toBe('1');
+    expect(verifyPersonalOwnerDmProof(PEER_SECRET, {
+      sessionId: 'sess-owner', turnId: 'om_personal_turn', ownerUnionId: 'on_owner', capability: 'owner',
+    }, delegated[TERMINAL_OWNER_DM_PROOF_HEADER] as string)).toBe('owner');
+    const workerHeaders = workerSeen[0]!;
+    const grant = workerHeaders[TERMINAL_CONTROL_HEADER];
+    expect(verifyTerminalControlGrant(OWNER_SECRET, grant as string, 'sess-owner').ok).toBe(true);
+    expect(verifyTerminalControlGrant(EDGE_SECRET, grant as string, 'sess-owner').ok).not.toBe(true);
+    expect(workerHeaders[TERMINAL_OWNER_DM_PROOF_HEADER]).toBeUndefined();
+    expect(workerHeaders.cookie).toBeUndefined();
+  });
+
+  it.each(['http', 'upgrade'] as const)('fails closed for an invalid peer proof: %s', async protocol => {
+    const { edgePort, workerSeen } = await remoteOwnerFixture(protocol, true);
+    let status: number | string;
+    if (protocol === 'http') {
+      status = (await fetch(`http://127.0.0.1:${edgePort}/s/sess-owner/?twinTurn=om_personal_turn`)).status;
+    } else {
+      const socket = connect(edgePort, '127.0.0.1');
+      let raw = '';
+      socket.on('data', chunk => { raw += chunk.toString(); });
+      const closed = new Promise<void>((resolve, reject) => {
+        socket.on('close', resolve);
+        socket.on('error', reject);
+      });
+      socket.write(
+        'GET /s/sess-owner/?twinTurn=om_personal_turn HTTP/1.1\r\nHost: edge\r\n'
+        + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+        + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+      );
+      await closed;
+      status = raw.includes('403') ? 403 : raw.slice(0, 30);
+    }
+    expect(status).toBe(403);
+    expect(workerSeen).toHaveLength(0);
   });
 });

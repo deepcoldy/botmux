@@ -4265,7 +4265,7 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
   const deliveries = rows && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)
     && !silentTurnReactions(ds) && !isSessionTransferring(ds) ? rows : undefined;
   const ownerDelivery = ds.personalOwnerDmDelivery;
-  if (ownerDelivery && ds.lastScreenStatus === 'idle' && ownerDelivery.turnId === ds.currentTurnId) {
+  if (ownerDelivery && ownerDelivery.turnId === ds.currentTurnId) {
     return {
       ownerDelivery: { status: ownerDelivery.status, ...(ownerDelivery.reason ? { reason: ownerDelivery.reason } : {}) },
       ...(todos ? { todos } : {}),
@@ -9655,20 +9655,28 @@ export async function recallFrozenCards(ds: DaemonSession): Promise<string[]> {
   for (const messageId of targets) {
     if (!ownsRecall(messageId)) continue;
     try {
-      await updateMessage(larkAppId, messageId, buildStreamingCardJson(ds, 'idle'), {
-        beforeWrite: () => {
-          if (!ownsRecall(messageId)) {
-            throw new Error('Recalled card no longer belongs to this frozen set');
-          }
-        },
-      });
+      // A current owner-DM publication makes current-ds rendering private by
+      // construction. Never repaint a predecessor with it: withdrawal may fail
+      // and notification previews can preserve that private frame forever.
+      if (!ds.session.ownerDmStreamCard && !isPersonalSubstituteTurn(ds)) {
+        await updateMessage(larkAppId, messageId, buildStreamingCardJson(ds, 'idle'), {
+          beforeWrite: () => {
+            if (!ownsRecall(messageId)) {
+              throw new Error('Recalled card no longer belongs to this frozen set');
+            }
+          },
+        });
+      }
     } catch { /* expired/withdrawn: still retire, but only while ownership survives */ }
     if (!ownsRecall(messageId)) continue;
-    await deleteMessage(larkAppId, messageId, {
+    const retired = await deleteMessage(larkAppId, messageId, {
       beforeWrite: () => {
         if (!ownsRecall(messageId)) throw new Error('Recalled card became live before withdrawal');
       },
-    }).catch(() => { /* best-effort */ });
+      acceptWithdrawn: true,
+      onRecallExpired: async () => { /* no further PATCH can settle an expired card */ },
+    }).catch(() => false);
+    if (retired) retireWithdrawnOwnerDmCard(ds, messageId);
   }
   logger.info(`[${tag(ds)}] Recalled ${targets.length} previous streaming card(s)`);
   return targets;
@@ -9936,12 +9944,21 @@ export function rememberPublishedStreamingCardIdentity(
   if (!isRealStreamingCardId(messageId) || ds.streamCardId !== messageId || !ds.streamCardNonce) return;
   const ownerPublication = ownerDmCardPublications.get(ds);
   if (ownerPublication?.messageId === messageId) {
-    ds.session.ownerDmStreamCard = {
+    const publication = {
       messageId,
       turnId: ownerPublication.turnId,
       ownerOpenId: ownerPublication.ownerOpenId,
       nonce: ds.streamCardNonce,
     };
+    ds.session.ownerDmStreamCard = publication;
+    const entry = ds.session.replyTargets?.[ownerPublication.turnId];
+    if (entry) {
+      entry.ownerDmCardPublication = {
+        messageId,
+        ownerOpenId: ownerPublication.ownerOpenId,
+        nonce: ds.streamCardNonce,
+      };
+    }
     ownerDmCardPublications.delete(ds);
   } else if (ds.session.ownerDmStreamCard?.messageId !== messageId) {
     // A fresh ordinary publication or a different restored card is not an
@@ -11099,7 +11116,8 @@ export async function reconcileRestoredStreamingCardStatus(larkAppId: string): P
   if (!activeSessionsRegistry) return;
   const candidates = [...new Set(activeSessionsRegistry.values())].filter(ds =>
     ds.larkAppId === larkAppId
-    && (isRealStreamingCardId(ds.streamCardId) || ds.session.pendingGroupJoinStatusCard));
+    && (isRealStreamingCardId(ds.streamCardId) || ds.session.pendingGroupJoinStatusCard
+      || Object.values(ds.session.replyTargets ?? {}).some(entry => entry.ownerDmCardSettlement)));
   const ownsWithoutWorker = (ds: DaemonSession): boolean =>
     ds.session.status === 'active'
     && !ds.worker
@@ -13340,6 +13358,7 @@ export async function deliverEphemeralOrReply(
 
 const pendingStreamingCardPatchFence = new WeakMap<DaemonSession, () => boolean>();
 const pendingStreamingCardPatchSettlement = new WeakMap<DaemonSession, (delivered: boolean) => void>();
+const pendingOwnerDmSettlementCard = new WeakMap<DaemonSession, { cardId: string }>();
 
 /** A starting publication can straddle the first numeric attempt announced for
  * its own turn. Exactly one high-water replacement after capture completes the
@@ -13473,6 +13492,10 @@ export function scheduleCardPatch(
   if (!userOnSettled && !dedupRetry) postTerminalCardSettles.delete(ds);
   pendingStreamingCardPatchSettlement.get(ds)?.(false);
   pendingStreamingCardPatchSettlement.delete(ds);
+  pendingOwnerDmSettlementCard.delete(ds);
+  if (opts?.allowSuppressedSettlement && opts.detachedCard) {
+    pendingOwnerDmSettlementCard.set(ds, { cardId });
+  }
   if (userOnSettled || dedupRetry) {
     pendingStreamingCardPatchSettlement.set(ds, delivered => {
       userOnSettled?.(delivered);
@@ -13561,6 +13584,8 @@ function flushCardPatch(ds: DaemonSession): void {
   pendingStreamingCardPatchFence.delete(ds);
   const onSettled = pendingStreamingCardPatchSettlement.get(ds);
   pendingStreamingCardPatchSettlement.delete(ds);
+  const ownerDmSettlement = pendingOwnerDmSettlementCard.get(ds);
+  pendingOwnerDmSettlementCard.delete(ds);
   const pendingVisibleEntry = pendingStreamingCardPatchVisibleStatus.get(ds);
   pendingStreamingCardPatchVisibleStatus.delete(ds);
   const patchVisibleStatus = pendingVisibleEntry && pendingVisibleEntry.cardId === cardId
@@ -13614,8 +13639,13 @@ function flushCardPatch(ds: DaemonSession): void {
         const reason = err instanceof MessageUpdateExpiredError
           ? 'expired'
           : (err instanceof MessageWithdrawnError ? 'withdrawn' : 'topic-blocked');
+        // A detached owner-DM terminal settlement can never succeed after this
+        // provider verdict. Retire its durable pin instead of retrying forever.
+        if (ownerDmSettlement?.cardId === cardId
+          && (err instanceof MessageWithdrawnError || err instanceof MessageUpdateExpiredError)) {
+          retireWithdrawnOwnerDmCard(ds, cardId);
+        }
         // The message can no longer be updated; it must never be restored as
-        // the current card from the publication proof.
         forgetPublishedStreamingCardIdentity(ds, cardId);
         forgetStreamCardDisplayTarget(ds, cardId);
         if (confirmedDetailsButton.get(ds)?.cardId === cardId) confirmedDetailsButton.delete(ds);
@@ -51065,73 +51095,205 @@ function markTurnReplyDelivered(
   if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
 }
 
-type PersonalOwnerDmDelivery = NonNullable<DaemonSession['personalOwnerDmDelivery']>;
-const personalOwnerDmDeliveryRetries = new WeakMap<DaemonSession, { timer: ReturnType<typeof setTimeout> }>();
+type PersonalOwnerDmDelivery = NonNullable<DaemonSession['personalOwnerDmDelivery']> & {
+  /** Exact terminal frame captured before a newer turn can mutate the live ds. */
+  cardJson?: string;
+};
+const personalOwnerDmDeliveryAttempts = new WeakMap<DaemonSession, Map<string, PersonalOwnerDmDelivery>>();
+const personalOwnerDmDeliveryRetries = new WeakMap<DaemonSession, Map<string, { timer: ReturnType<typeof setTimeout> }>>();
 
-function clearPersonalOwnerDmDeliveryRetry(ds: DaemonSession): void {
-  const active = personalOwnerDmDeliveryRetries.get(ds);
+function ownerDmAttempts(ds: DaemonSession, create = false): Map<string, PersonalOwnerDmDelivery> | undefined {
+  let attempts = personalOwnerDmDeliveryAttempts.get(ds);
+  if (!attempts && create) {
+    attempts = new Map();
+    personalOwnerDmDeliveryAttempts.set(ds, attempts);
+  }
+  return attempts;
+}
+
+function clearPersonalOwnerDmDeliveryRetry(ds: DaemonSession, turnId: string): void {
+  const retries = personalOwnerDmDeliveryRetries.get(ds);
+  const active = retries?.get(turnId);
   if (active) clearTimeout(active.timer);
-  personalOwnerDmDeliveryRetries.delete(ds);
+  retries?.delete(turnId);
+  if (retries?.size === 0) personalOwnerDmDeliveryRetries.delete(ds);
+}
+
+function clearPersonalOwnerDmDeliveryAttempt(ds: DaemonSession, delivery: PersonalOwnerDmDelivery): void {
+  const attempts = ownerDmAttempts(ds);
+  if (attempts?.get(delivery.turnId) !== delivery) return;
+  clearPersonalOwnerDmDeliveryRetry(ds, delivery.turnId);
+  attempts.delete(delivery.turnId);
+  if (attempts.size === 0) personalOwnerDmDeliveryAttempts.delete(ds);
+}
+
+function registerPersonalOwnerDmDeliveryAttempt(ds: DaemonSession, delivery: PersonalOwnerDmDelivery): void {
+  clearPersonalOwnerDmDeliveryRetry(ds, delivery.turnId);
+  ownerDmAttempts(ds, true)!.set(delivery.turnId, delivery);
+}
+
+function ownerDmPublicationForTurn(ds: DaemonSession, turnId: string): import('../types.js').ReplyTargetEntry['ownerDmCardPublication'] {
+  const publication = ds.session.replyTargets?.[turnId]?.ownerDmCardPublication;
+  if (publication) return publication;
+  const current = ds.session.ownerDmStreamCard;
+  return current?.turnId === turnId ? current : undefined;
+}
+
+function ownerDmCardWithdrawn(ds: DaemonSession, turnId: string, cardId: string): boolean {
+  const publication = ds.session.replyTargets?.[turnId]?.ownerDmCardPublication;
+  return publication?.messageId === cardId && publication.withdrawn === true;
+}
+
+function sameOwnerDmSettlement(
+  pending: NonNullable<import('../types.js').ReplyTargetEntry['ownerDmCardSettlement']>,
+  delivery: PersonalOwnerDmDelivery,
+): boolean {
+  return pending.cardId === delivery.cardId
+    && pending.status === delivery.status
+    && pending.ownerOpenId === delivery.ownerOpenId
+    && (pending.cardNonce ?? undefined) === (delivery.cardNonce ?? undefined)
+    && (pending.reason ?? undefined) === (delivery.reason ?? undefined);
 }
 
 function acknowledgePersonalOwnerDmDelivery(ds: DaemonSession, delivery: PersonalOwnerDmDelivery): void {
+  if (ownerDmAttempts(ds)?.get(delivery.turnId) !== delivery) return;
   const entry = ds.session.replyTargets?.[delivery.turnId];
   const pending = entry?.ownerDmCardSettlement;
-  if (!entry || !pending || pending.cardId !== delivery.cardId || pending.status !== delivery.status) return;
-  const previous = entry.ownerDmCardSettlement;
-  entry.ownerDmCardSettlement = undefined;
+  if (entry && pending) {
+    if (!sameOwnerDmSettlement(pending, delivery)) {
+      // The visible frame and durable receipt must not diverge silently. Drop
+      // this attempt and let the persisted outcome become the next render.
+      clearPersonalOwnerDmDeliveryAttempt(ds, delivery);
+      const timer = setTimeout(() => restorePersonalSubstituteOwnerDmDeliverySettlement(ds), 0);
+      timer.unref?.();
+      return;
+    }
+    entry.ownerDmCardSettlement = undefined;
+    try { sessionStore.updateSession(ds.session); }
+    catch (error) {
+      // The provider already accepted the PATCH. Keeping the pending receipt can
+      // only cause a harmless idempotent repeat after restart, never a new answer.
+      entry.ownerDmCardSettlement = pending;
+      logger.warn(`[${tag(ds)}] Could not clear owner-DM card settlement receipt: ${String(error)}`);
+      return;
+    }
+  }
+  clearPersonalOwnerDmDeliveryAttempt(ds, delivery);
+}
+
+/** A withdrawn/expired card has no visible terminal state left to settle. Mark
+ * its per-turn publication tombstone and release the durable pin atomically. */
+function retireWithdrawnOwnerDmCard(ds: DaemonSession, messageId: string): void {
+  const changes: Array<{
+    entry: import('../types.js').ReplyTargetEntry;
+    publication: import('../types.js').ReplyTargetEntry['ownerDmCardPublication'];
+    settlement: import('../types.js').ReplyTargetEntry['ownerDmCardSettlement'];
+  }> = [];
+  for (const entry of Object.values(ds.session.replyTargets ?? {})) {
+    const publication = entry.ownerDmCardPublication;
+    const settlement = entry.ownerDmCardSettlement;
+    if (publication?.messageId !== messageId && settlement?.cardId !== messageId) continue;
+    changes.push({ entry, publication, settlement });
+    if (!publication || publication.messageId === messageId) {
+      entry.ownerDmCardPublication = {
+        messageId,
+        ownerOpenId: publication?.ownerOpenId ?? settlement!.ownerOpenId,
+        ...(publication?.nonce ?? settlement?.cardNonce
+          ? { nonce: publication?.nonce ?? settlement?.cardNonce } : {}),
+        withdrawn: true,
+      };
+    }
+    if (settlement?.cardId === messageId) entry.ownerDmCardSettlement = undefined;
+  }
+  if (changes.length === 0) return;
   try { sessionStore.updateSession(ds.session); }
   catch (error) {
-    // The provider already accepted the PATCH. Keeping the pending receipt can
-    // only cause a harmless idempotent repeat after restart, never a new answer.
-    entry.ownerDmCardSettlement = previous;
-    logger.warn(`[${tag(ds)}] Could not clear owner-DM card settlement receipt: ${String(error)}`);
+    for (const { entry, publication, settlement } of changes) {
+      entry.ownerDmCardPublication = publication;
+      entry.ownerDmCardSettlement = settlement;
+    }
+    logger.warn(`[${tag(ds)}] Could not retire withdrawn owner-DM card receipt: ${String(error)}`);
+    return;
+  }
+  for (const [turnId, delivery] of ownerDmAttempts(ds) ?? []) {
+    if (delivery.cardId === messageId && delivery.turnId === turnId) {
+      clearPersonalOwnerDmDeliveryAttempt(ds, delivery);
+    }
   }
 }
 
+function withOwnerDmDeliveryCardJson(
+  ds: DaemonSession,
+  delivery: PersonalOwnerDmDelivery,
+): PersonalOwnerDmDelivery {
+  const cardId = delivery.cardId;
+  if (!cardId) return delivery;
+  const current = ds.currentTurnId === delivery.turnId && ds.streamCardId === cardId;
+  const frozen = personalSubstituteOwnerDmFrozenCard(ds, delivery.turnId);
+  const renderDs = {
+    ...ds,
+    currentTurnId: delivery.turnId,
+    currentTurnTitle: current ? ds.currentTurnTitle : frozen?.context.questionSummary ?? '',
+    lastScreenContent: current ? ds.lastScreenContent : '',
+    lastScreenStatus: 'idle' as const,
+    streamCardId: cardId,
+    streamCardNonce: delivery.cardNonce,
+    displayMode: current ? ds.displayMode : 'hidden' as const,
+    currentImageKey: current ? ds.currentImageKey : undefined,
+    personalOwnerDmDelivery: delivery,
+    cliStartupFailureReason: current ? ds.cliStartupFailureReason : undefined,
+  } satisfies DaemonSession;
+  return {
+    ...delivery,
+    cardJson: buildStreamingCardJson(renderDs, 'idle', undefined, {
+      turnId: delivery.turnId,
+      existingOwnerDmCard: true,
+    }),
+  };
+}
+
 /** Close the exact already-published owner-DM card with the authoritative final
- * outcome. This is deliberately independent of the CURRENT new-card config:
- * disabling the feature or changing owners cannot erase an existing receipt. */
+ * outcome. The durable settlement is self-authenticating after it has been
+ * written; current card/config/display state is never an authorization input. */
 function settlePersonalOwnerDmDelivery(ds: DaemonSession, delivery: PersonalOwnerDmDelivery, retryIndex = 0): void {
   const cardId = delivery.cardId;
   if (!cardId) return;
-  clearPersonalOwnerDmDeliveryRetry(ds);
-  const owns = () => ds.personalOwnerDmDelivery === delivery
+  clearPersonalOwnerDmDeliveryRetry(ds, delivery.turnId);
+  const owns = () => ownerDmAttempts(ds)?.get(delivery.turnId) === delivery
     && ds.session.status === 'active'
-    && ds.streamCardId === cardId
-    && ds.session.ownerDmStreamCard?.messageId === cardId
-    && ds.session.ownerDmStreamCard.turnId === delivery.turnId
-    && ds.session.ownerDmStreamCard.ownerOpenId === delivery.ownerOpenId
-    && (delivery.cardNonce === undefined || ds.streamCardNonce === delivery.cardNonce)
+    && !ownerDmCardWithdrawn(ds, delivery.turnId, cardId)
     && (!activeSessionsRegistry || activeSessionsRegistry.get(activeSessionKey(ds)) === ds);
-  const cardJson = buildStreamingCardJson(ds, 'idle', undefined, {
-    turnId: delivery.turnId,
-    existingOwnerDmCard: true,
-  });
+  if (!owns()) return;
+  const cardJson = delivery.cardJson ?? withOwnerDmDeliveryCardJson(ds, delivery).cardJson!;
   const retry = () => {
-    if (!owns() || retryIndex >= DEDUP_RECONCILE_RETRY_DELAYS_MS.length) return;
+    if (!owns()) return;
+    if (retryIndex >= DEDUP_RECONCILE_RETRY_DELAYS_MS.length) {
+      clearPersonalOwnerDmDeliveryAttempt(ds, delivery);
+      return;
+    }
     const timer = setTimeout(() => {
-      if (personalOwnerDmDeliveryRetries.get(ds)?.timer === timer) personalOwnerDmDeliveryRetries.delete(ds);
+      const retries = personalOwnerDmDeliveryRetries.get(ds);
+      if (retries?.get(delivery.turnId)?.timer === timer) retries.delete(delivery.turnId);
       settlePersonalOwnerDmDelivery(ds, delivery, retryIndex + 1);
     }, DEDUP_RECONCILE_RETRY_DELAYS_MS[retryIndex]);
     timer.unref?.();
-    personalOwnerDmDeliveryRetries.set(ds, { timer });
+    const retries = personalOwnerDmDeliveryRetries.get(ds) ?? new Map<string, { timer: ReturnType<typeof setTimeout> }>();
+    retries.set(delivery.turnId, { timer });
+    personalOwnerDmDeliveryRetries.set(ds, retries);
   };
   const accepted = scheduleCardPatch(ds, cardJson, delivery.turnId, {
     detachedCard: { cardId, owns },
     allowSuppressedSettlement: true,
     onSettled: delivered => {
-      if (delivered) {
-        clearPersonalOwnerDmDeliveryRetry(ds);
-        acknowledgePersonalOwnerDmDelivery(ds, delivery);
-      } else retry();
+      if (delivered) acknowledgePersonalOwnerDmDelivery(ds, delivery);
+      else retry();
     },
   });
   if (!accepted) retry();
 }
 
 /** Record only the authoritative owner-authored final delivery outcome. A late
- * result from an older turn must never relabel the current live card. */
+ * result patches its own detached card and never relabels the current live one. */
 export function markPersonalSubstituteOwnerDmDelivery(
   ds: DaemonSession,
   turnId: string,
@@ -51139,70 +51301,87 @@ export function markPersonalSubstituteOwnerDmDelivery(
   reason?: string,
 ): void {
   const frozen = personalSubstituteOwnerDmFrozenCard(ds, turnId);
-  if ((ds.currentTurnId && ds.currentTurnId !== turnId) || !frozen) return;
-  clearPersonalOwnerDmDeliveryRetry(ds);
+  if (!frozen) return;
   const safeReason = reason?.replace(/[\r\n\t]+/gu, ' ').trim().slice(0, 80) || undefined;
-  const publication = ds.session.ownerDmStreamCard;
-  const cardId = publication?.turnId === turnId
-    && publication.ownerOpenId === frozen.openId
+  const publication = ownerDmPublicationForTurn(ds, turnId);
+  const cardId = publication?.withdrawn !== true
+    && publication?.ownerOpenId === frozen.openId
     && isRealStreamingCardId(publication.messageId)
-    && ds.streamCardId === publication.messageId
     ? publication.messageId
     : undefined;
-  const delivery: PersonalOwnerDmDelivery = {
+  const base: PersonalOwnerDmDelivery = {
     turnId,
     status,
     ownerOpenId: frozen.openId,
     ...(safeReason ? { reason: safeReason } : {}),
     ...(cardId ? { cardId } : {}),
-    ...(cardId && (publication?.nonce ?? ds.streamCardNonce)
-      ? { cardNonce: publication?.nonce ?? ds.streamCardNonce } : {}),
+    ...(cardId && (publication?.nonce ?? (ds.streamCardId === cardId ? ds.streamCardNonce : undefined))
+      ? { cardNonce: publication?.nonce ?? (ds.streamCardId === cardId ? ds.streamCardNonce : undefined) } : {}),
   };
-  ds.personalOwnerDmDelivery = delivery;
-  if (cardId) {
-    const entry = ds.session.replyTargets?.[turnId];
-    if (entry) {
-      const previous = entry.ownerDmCardSettlement;
-      entry.ownerDmCardSettlement = {
-        status,
-        cardId,
-        ownerOpenId: delivery.ownerOpenId,
-        ...(delivery.cardNonce ? { cardNonce: delivery.cardNonce } : {}),
-        ...(safeReason ? { reason: safeReason } : {}),
-      };
-      try { sessionStore.updateSession(ds.session); }
-      catch (error) {
-        entry.ownerDmCardSettlement = previous;
-        logger.warn(`[${tag(ds)}] Could not persist owner-DM card settlement; in-memory retry remains active: ${String(error)}`);
+  if (!cardId) {
+    if (!ds.currentTurnId || ds.currentTurnId === turnId) ds.personalOwnerDmDelivery = base;
+    return;
+  }
+  const delivery = withOwnerDmDeliveryCardJson(ds, base);
+  const entry = ds.session.replyTargets?.[turnId];
+  const previousAttempt = ownerDmAttempts(ds)?.get(turnId);
+  if (entry) {
+    const previous = entry.ownerDmCardSettlement;
+    entry.ownerDmCardSettlement = {
+      status,
+      cardId,
+      ownerOpenId: delivery.ownerOpenId,
+      ...(delivery.cardNonce ? { cardNonce: delivery.cardNonce } : {}),
+      ...(safeReason ? { reason: safeReason } : {}),
+    };
+    try { sessionStore.updateSession(ds.session); }
+    catch (error) {
+      entry.ownerDmCardSettlement = previous;
+      logger.warn(`[${tag(ds)}] Could not persist owner-DM card settlement: ${String(error)}`);
+      if (previous || previousAttempt) {
+        // Do not replace the old attempt or emit a frame that durable state
+        // cannot represent. If the old timer already exhausted, resume its
+        // still-authentic receipt instead of leaving it orphaned.
+        if (!previousAttempt && previous) restorePersonalSubstituteOwnerDmDeliverySettlement(ds);
+        return;
       }
+      // No earlier outcome exists: preserve the historical best-effort
+      // in-memory retry, while restart recovery remains necessarily unavailable.
     }
   }
+  registerPersonalOwnerDmDeliveryAttempt(ds, delivery);
+  if (!ds.currentTurnId || ds.currentTurnId === turnId) ds.personalOwnerDmDelivery = delivery;
   settlePersonalOwnerDmDelivery(ds, delivery);
 }
 
-/** Rehydrate a pending exact-card close after daemon restart. Pending receipts
- * are intentionally retained after live retry exhaustion; only an identical
- * publication proof may resume them, and no new card or owner answer is sent. */
+/** Rehydrate every pending exact-card close after daemon restart. A receipt is
+ * sufficient proof even when a newer publication replaced ownerDmStreamCard. */
 export function restorePersonalSubstituteOwnerDmDeliverySettlement(ds: DaemonSession): void {
-  if (ds.personalOwnerDmDelivery) return;
-  const publication = ds.session.ownerDmStreamCard;
-  if (!publication) return;
-  const settlement = ds.session.replyTargets?.[publication.turnId]?.ownerDmCardSettlement;
-  if (!settlement || settlement.cardId !== publication.messageId
-    || settlement.ownerOpenId !== publication.ownerOpenId
-    || (publication.nonce && settlement.cardNonce && publication.nonce !== settlement.cardNonce)) return;
-  if (ds.currentTurnId && ds.currentTurnId !== publication.turnId) return;
-  ds.currentTurnId ??= publication.turnId;
-  const delivery: PersonalOwnerDmDelivery = {
-    turnId: publication.turnId,
-    status: settlement.status,
-    ownerOpenId: settlement.ownerOpenId,
-    cardId: settlement.cardId,
-    ...(settlement.cardNonce ? { cardNonce: settlement.cardNonce } : {}),
-    ...(settlement.reason ? { reason: settlement.reason } : {}),
-  };
-  ds.personalOwnerDmDelivery = delivery;
-  settlePersonalOwnerDmDelivery(ds, delivery);
+  for (const [turnId, entry] of Object.entries(ds.session.replyTargets ?? {})) {
+    const settlement = entry.ownerDmCardSettlement;
+    if (!settlement || !isRealStreamingCardId(settlement.cardId)) continue;
+    if (ownerDmCardWithdrawn(ds, turnId, settlement.cardId)) {
+      retireWithdrawnOwnerDmCard(ds, settlement.cardId);
+      continue;
+    }
+    if (ownerDmAttempts(ds)?.has(turnId)) continue;
+    const base: PersonalOwnerDmDelivery = {
+      turnId,
+      status: settlement.status,
+      ownerOpenId: settlement.ownerOpenId,
+      cardId: settlement.cardId,
+      ...(settlement.cardNonce ? { cardNonce: settlement.cardNonce } : {}),
+      ...(settlement.reason ? { reason: settlement.reason } : {}),
+    };
+    const delivery = withOwnerDmDeliveryCardJson(ds, base);
+    registerPersonalOwnerDmDeliveryAttempt(ds, delivery);
+    if (!ds.currentTurnId && ds.session.ownerDmStreamCard?.turnId === turnId
+      && ds.streamCardId === settlement.cardId) {
+      ds.currentTurnId = turnId;
+    }
+    if (ds.currentTurnId === turnId) ds.personalOwnerDmDelivery = delivery;
+    settlePersonalOwnerDmDelivery(ds, delivery);
+  }
 }
 
 function rememberHttpTerminal(ds: DaemonSession, turnId: string): void {
@@ -53275,7 +53454,7 @@ function deliverFinalOutput(
       }
       ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
       markTurnReplyDelivered(ds, msg, effectiveCliId);
-      if (substituteOwnerDelivery) markPersonalSubstituteOwnerDmDelivery(ds, msg.turnId, 'delivered');
+      if (substituteOwnerDelivery) markPersonalSubstituteOwnerDmDelivery(ds, replyTurnId, 'delivered');
       logger.info(`[${t}] Bridge final_output forwarded (turn ${msg.turnId.substring(0, 8)}, ${msg.content.length} chars, kind=${msg.kind ?? 'bridge'}, attempt ${attempt + 1})`);
       if (messageId && !managedReceiver) {
         // Normal fallback final only; managed VC receivers have their own
@@ -53470,7 +53649,7 @@ function deliverFinalOutput(
           }
         }
         const reason = 'substitute_owner_send_failed';
-        markPersonalSubstituteOwnerDmDelivery(ds, msg.turnId, 'failed', err.code);
+        markPersonalSubstituteOwnerDmDelivery(ds, replyTurnId, 'failed', err.code);
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
           resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
         settleScheduledWaitOrigin(false);

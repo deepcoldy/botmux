@@ -9829,7 +9829,7 @@ function runIdleAutoCompact(): void {
  */
 // The re-fork branches cannot call this (no live card to freeze) and share
 // core/refork-turn-start.ts instead: keep worker-independent steps in both.
-function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { unattended?: boolean; preserveIdleCompactRetry?: boolean } = {}): void {
+export function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { unattended?: boolean; preserveIdleCompactRetry?: boolean } = {}): void {
   noteTurnStarted(ds, turnId);
   // The previous turn's「下一步」row stops being the last card's.
   noteReplyCardTurnStarted(ds, turnId);

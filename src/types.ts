@@ -373,6 +373,16 @@ export interface ReplyTargetEntry {
   /** Owner identity and signature authority captured for this exact turn. */
   substituteOwnerPolicy?: SubstituteOwnerTurnPolicy;
   senderOpenId?: string;
+  /** Actual owner-DM publication for this exact turn. Retained after a newer
+   * card becomes live so a late owner-send outcome can still close this card. */
+  ownerDmCardPublication?: {
+    messageId: string;
+    ownerOpenId: string;
+    nonce?: string;
+    /** The card is already withdrawn or no longer editable; do not leave a
+     * permanently pending settlement for a result nobody can display. */
+    withdrawn?: true;
+  };
   /** Authoritative owner-authored final outcome for an existing owner-DM card.
    * Used only to close that exact card, never to authorize a new recipient. */
   ownerDmCardSettlement?: {

@@ -6302,6 +6302,29 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           && cardMessageId === current.streamCardId
           && (authorizedPersonalOwnerDmAction || (value?.visibility !== 'private' && !botCfg.privateCard));
         let closeResult;
+        const onArchiveError = (error: unknown) => {
+          if (!authorizedPersonalOwnerDmAction) {
+            return sessionReply(rootId, `⚠️ Botmux 会话已关闭，Codex 归档失败：${error}`);
+          }
+          const publication = ds.session.ownerDmStreamCard;
+          if (!publication || publication.messageId !== cardMessageId
+            || publication.ownerOpenId !== operatorOpenId
+            || (publication.nonce && publication.nonce !== value?.card_nonce)) {
+            return Promise.reject(new Error('personal substitute owner archive notice publication mismatch'));
+          }
+          // This is a close-derived notification only, not another card action.
+          // Re-prove the exact closed row at write time without requiring active.
+          return sendUserMessage(ds.larkAppId, operatorOpenId!,
+            `⚠️ Botmux 会话已关闭，Codex 归档失败：${error}`, 'text', undefined, undefined, {
+              beforeWrite: () => {
+                const stored = sessionStore.getSession(targetSessionId);
+                if (!stored || stored.status !== 'closed' || stored.larkAppId !== ds.larkAppId
+                  || (stored.ownerDmStreamCard && stored.ownerDmStreamCard.messageId !== publication.messageId)) {
+                  throw new Error('personal substitute owner archive notice closed-session mismatch');
+                }
+              },
+            });
+        };
         try {
           // Don't await the worker exiting — a busy CLI only dies at the ~7s
           // SIGKILL backstop, which blows past Lark's ~3s card-ACK window and
@@ -6311,7 +6334,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             awaitWorkerExit: false,
             cardVisibility: authorizedPersonalOwnerDmAction ? 'public' : value?.visibility === 'private' ? 'private' : 'public',
             explicitClose: true,
-            onArchiveError: error => sessionReply(rootId, `⚠️ Botmux 会话已关闭，Codex 归档失败：${error}`),
+            onArchiveError,
           });
         } catch (err) {
           logger.error(`[${tag(current)}] Refused close because backing teardown was not verified: ${err}`);

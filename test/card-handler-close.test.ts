@@ -186,6 +186,7 @@ import { sendWorkerSessionInput } from '../src/core/worker-pool.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { createSessionRotation } from '../src/core/session-rotate.js';
+import * as sessionStore from '../src/services/session-store.js';
 import { legacyTMatesResidualClause } from '../src/core/legacy-tmates.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import type { Session } from '../src/types.js';
@@ -884,6 +885,40 @@ describe('personal substitute owner-DM streaming card actions', () => {
     expect(closeSessionMock).toHaveBeenCalledTimes(1);
     expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
     expect(sendEphemeralCard).not.toHaveBeenCalled();
+  });
+
+  it('delivers close-derived archive notices only after the exact closed row is proven', async () => {
+    const allowed = clickOwnerCard('close', OWNER, ds => {
+      ds.session.ownerDmStreamCard = {
+        messageId: ds.streamCardId,
+        turnId,
+        ownerOpenId: OWNER,
+        nonce,
+      };
+    });
+    await allowed.result;
+    const options = closeSessionMock.mock.calls[0][1];
+    allowed.ds.session.status = 'closed';
+    vi.mocked(sessionStore.getSession).mockReturnValue(allowed.ds.session);
+    await options.onArchiveError('fixture archive failure');
+    expect(sendUserMessage).toHaveBeenCalledWith(
+      LARK_APP_ID,
+      OWNER,
+      expect.stringContaining('fixture archive failure'),
+      'text',
+      undefined,
+      undefined,
+      { beforeWrite: expect.any(Function) },
+    );
+    const beforeWrite = vi.mocked(sendUserMessage).mock.calls[0][6]!.beforeWrite!;
+    await beforeWrite();
+    expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
+
+    allowed.ds.session.status = 'active';
+    await options.onArchiveError('must not leak');
+    const staleBeforeWrite = vi.mocked(sendUserMessage).mock.calls[1][6]!.beforeWrite!;
+    await expect(() => staleBeforeWrite()).toThrow('closed-session mismatch');
+    expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
   });
 
   it('checks the same owner boundary for stop and toggle actions', async () => {
