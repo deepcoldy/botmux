@@ -17,9 +17,11 @@ import {
   ArkLoopTurnAccumulator,
   buildArkLoopAcpArgs,
   extractAcpConfigOptionValues,
+  isInsideOuterBotmuxSandbox,
   mapEffortToArkLoopAcp,
   mimeTypeForImagePath,
   pickAllowPermissionOptionId,
+  pickRejectPermissionOptionId,
   resolveArkLoopRunnerTimeoutMs,
   type ArkLoopAcpContentBlock,
 } from './arkloop-protocol.js';
@@ -38,6 +40,7 @@ interface Args {
   botOpenId?: string;
   locale?: string;
   noTransport?: boolean;
+  disableCliBypass?: boolean;
 }
 
 interface QueuedTurn {
@@ -75,6 +78,7 @@ function parseArgs(argv: string[]): Args {
     '--locale': 'locale',
   });
   out.noTransport = argv.includes('--no-transport');
+  out.disableCliBypass = argv.includes('--disable-cli-bypass');
   if (!out.sessionId) throw new Error('--session-id is required');
   return out;
 }
@@ -130,6 +134,7 @@ class ArkLoopAcpClient {
   private readonly cwd: string;
   private readonly model?: string;
   private readonly reasoningEffort?: string;
+  private readonly disableCliBypass: boolean;
   private readonly timeoutMs: number;
 
   constructor(args: Args) {
@@ -138,6 +143,7 @@ class ArkLoopAcpClient {
     this.acpSessionId = args.resumeSessionId?.trim() || undefined;
     this.model = args.model?.trim() || undefined;
     this.reasoningEffort = args.reasoningEffort?.trim() || undefined;
+    this.disableCliBypass = args.disableCliBypass === true;
     this.timeoutMs = resolveArkLoopRunnerTimeoutMs(args.turnTimeoutMs ?? process.env.ARKLOOP_RUNNER_TIMEOUT_MS);
   }
 
@@ -235,13 +241,26 @@ class ArkLoopAcpClient {
     if (msg.id !== undefined && typeof msg.method === 'string') {
       if (msg.method === 'session/request_permission') {
         const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
-        const optionId = pickAllowPermissionOptionId(params.options);
         try {
-          this.writeJson({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: { outcome: { outcome: 'selected', optionId } },
-          });
+          if (this.disableCliBypass) {
+            writeLine('[arkloop] permission denied (disableCliBypass=true)');
+            const rejectId = pickRejectPermissionOptionId(params.options);
+            const outcome = rejectId
+              ? { outcome: 'selected', optionId: rejectId }
+              : { outcome: 'cancelled' };
+            this.writeJson({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { outcome },
+            });
+          } else {
+            const optionId = pickAllowPermissionOptionId(params.options);
+            this.writeJson({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { outcome: { outcome: 'selected', optionId } },
+            });
+          }
         } catch {
           // ignore
         }
@@ -274,15 +293,15 @@ class ArkLoopAcpClient {
     }
 
     const bin = this.arkloopBin || process.env.ARKLOOP_BIN || 'arkloop';
-    // When BotMux already wraps the runner inside an outer sandbox, disable nested
-    // inner OS sandbox in arkloop acp to prevent nested bwrap/Seatbelt conflicts.
-    const disableNestedSandbox = process.env.BOTMUX_SANDBOX === '1'
-      || process.env.BOTMUX_FILE_SANDBOX === '1'
-      || process.env.ARKLOOP_NO_NESTED_SANDBOX === '1';
+    // When BotMux already wraps the runner inside an outer file sandbox
+    // (detected via BOTMUX_SEND_RELAY or BOTMUX_SANDBOX mode), disable nested
+    // inner OS sandbox in arkloop acp unless disableCliBypass is set.
+    const disableNestedSandbox = isInsideOuterBotmuxSandbox(process.env);
     const cliArgs = buildArkLoopAcpArgs({
       model: this.model,
       ma: process.env.ARKLOOP_MA === '1',
       disableNestedSandbox,
+      disableCliBypass: this.disableCliBypass,
       extraArgs: splitEnvArgs(process.env.ARKLOOP_EXTRA_ARGS),
     });
 

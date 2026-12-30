@@ -18,9 +18,11 @@ import {
   ArkLoopTurnAccumulator,
   buildArkLoopAcpArgs,
   extractAcpConfigOptionValues,
+  isInsideOuterBotmuxSandbox,
   mapEffortToArkLoopAcp,
   parseArkLoopModelsCatalog,
   pickAllowPermissionOptionId,
+  pickRejectPermissionOptionId,
   resolveArkLoopRunnerTimeoutMs,
 } from '../src/arkloop-protocol.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -62,6 +64,8 @@ if (args[0] === 'acp' || args[0] === 'ma-acp') {
   let currentModel = 'doubao-seed-evolving';
   let currentEffort = 'high';
   let activePromptId = null;
+  let activeSessionId = 'sesn-fake-1';
+  let pendingPermPromptId = null;
 
   function send(obj) {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -72,19 +76,40 @@ if (args[0] === 'acp' || args[0] === 'ma-acp') {
     if (!trimmed) return;
     const msg = JSON.parse(trimmed);
 
+    // Handle response to server->client session/request_permission
+    if (msg.id === 9001 && msg.method === undefined && pendingPermPromptId !== null) {
+      const pid = pendingPermPromptId;
+      pendingPermPromptId = null;
+      const outcome = msg.result?.outcome || {};
+      const decision = outcome.outcome === 'selected' ? outcome.optionId : outcome.outcome;
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: activeSessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: \`perm=\${decision};args=\${args.join(',')}\` },
+          },
+        },
+      });
+      send({ id: pid, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
     if (msg.method === 'initialize') {
       send({ id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'arkloop-fake', version: '0.9.1' } } });
       return;
     }
     if (msg.method === 'session/new' || msg.method === 'session/resume') {
       const sessionId = msg.params?.sessionId || 'sesn-fake-1';
+      activeSessionId = sessionId;
       send({
         id: msg.id,
         result: {
           sessionId,
           configOptions: [
             { id: 'model', category: 'model', currentValue: currentModel, options: [{ value: 'doubao-seed-evolving' }, { value: 'gpt-6.2-astra' }] },
-            { id: 'reasoning_effort', category: 'thought_level', currentValue: currentEffort, options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+            { id: 'reasoning_effort', category: 'thought_level', currentValue: currentEffort, options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }, { value: 'max' }] },
           ],
         },
       });
@@ -100,6 +125,16 @@ if (args[0] === 'acp' || args[0] === 'ma-acp') {
       if (activePromptId !== null) {
         const pid = activePromptId;
         activePromptId = null;
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: activeSessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'CANCEL_ACK_VIA_ACP' },
+            },
+          },
+        });
         send({ id: pid, result: { stopReason: 'cancelled' } });
       }
       return;
@@ -110,6 +145,21 @@ if (args[0] === 'acp' || args[0] === 'ma-acp') {
       const imgCount = blocks.filter(b => b.type === 'image').length;
       if (text.includes('SLOW_CANCEL')) {
         activePromptId = msg.id;
+        return;
+      }
+      if (text.includes('ASK_PERMISSION')) {
+        pendingPermPromptId = msg.id;
+        send({
+          id: 9001,
+          method: 'session/request_permission',
+          params: {
+            sessionId: msg.params.sessionId,
+            options: [
+              { kind: 'allow_once', optionId: 'allow_once', name: 'Allow once' },
+              { kind: 'reject_once', optionId: 'reject_once', name: 'Reject once' },
+            ],
+          },
+        });
         return;
       }
       send({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'read_file' } } });
@@ -151,16 +201,17 @@ describe('arkloop-protocol pure helpers', () => {
       id: 'gpt-6.2-astra',
       label: 'GPT 6.2 Astra',
       family: 'codex_gpt',
-      reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
       defaultReasoningEffort: 'medium',
     });
-    expect(parsed[1].reasoningEfforts).toEqual(['low', 'high', 'xhigh', 'none']);
+    expect(parsed[1].reasoningEfforts).toEqual(['low', 'high', 'max', 'none']);
 
     const caps = toArkLoopModelCapabilities(parsed);
     expect(caps[0].slug).toBe('gpt-6.2-astra');
     expect(caps[0].displayName).toBe('GPT 6.2 Astra');
-    expect(caps[0].reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(caps[0].reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
     expect(caps[0].defaultReasoningEffort).toBe('medium');
+    expect(caps[1].reasoningEfforts).toEqual(['low', 'high', 'max']);
   });
 
   it('maps BotMux reasoning efforts against offered ACP values', () => {
@@ -171,13 +222,36 @@ describe('arkloop-protocol pure helpers', () => {
     expect(mapEffortToArkLoopAcp('minimal', ['low', 'high'])).toBe('low');
   });
 
-  it('builds arkloop acp launch args cleanly for local, MA, and nested-sandbox modes', () => {
+  it('builds arkloop acp launch args cleanly for local, MA, nested-sandbox, and disableCliBypass modes', () => {
     expect(buildArkLoopAcpArgs({ model: 'gpt-6.2-astra' })).toEqual(['acp', '-m', 'gpt-6.2-astra', '--yolo']);
     expect(buildArkLoopAcpArgs({ model: 'auto', disableNestedSandbox: true })).toEqual([
       'acp',
       '--dangerously-bypass-approvals-and-sandbox',
     ]);
+    expect(buildArkLoopAcpArgs({ model: 'gpt-6.2-astra', disableCliBypass: true })).toEqual([
+      'acp',
+      '-m',
+      'gpt-6.2-astra',
+    ]);
+    expect(buildArkLoopAcpArgs({ model: 'gpt-6.2-astra', disableNestedSandbox: true, disableCliBypass: true })).toEqual([
+      'acp',
+      '-m',
+      'gpt-6.2-astra',
+    ]);
     expect(buildArkLoopAcpArgs({ ma: true, extraArgs: ['--safe'] })).toEqual(['ma-acp', '--yolo', '--safe']);
+  });
+
+  it('detects outer BotMux file sandbox across per-bot relay and mode env vars', () => {
+    expect(isInsideOuterBotmuxSandbox({})).toBe(false);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: '0' })).toBe(false);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'off' })).toBe(false);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'false' })).toBe(false);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'none' })).toBe(false);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SEND_RELAY: '/tmp/botmux-relay-outbox' })).toBe(true);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'oncall' })).toBe(true);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'scratch' })).toBe(true);
+    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: '1' })).toBe(true);
+    expect(isInsideOuterBotmuxSandbox({ ARKLOOP_NO_NESTED_SANDBOX: '1' })).toBe(true);
   });
 
   it('clamps runner timeout and extracts ACP config options & permission choices', () => {
@@ -185,6 +259,8 @@ describe('arkloop-protocol pure helpers', () => {
     expect(resolveArkLoopRunnerTimeoutMs('100')).toBe(5_000);
     expect(resolveArkLoopRunnerTimeoutMs(9_999_999)).toBe(3_600_000);
     expect(pickAllowPermissionOptionId([{ kind: 'reject_once', optionId: 'no' }, { kind: 'allow_once', optionId: 'yes' }])).toBe('yes');
+    expect(pickRejectPermissionOptionId([{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }])).toBe('no');
+    expect(pickRejectPermissionOptionId([{ kind: 'allow_once', optionId: 'yes' }])).toBeNull();
     const opt = extractAcpConfigOptionValues(
       [{ id: 'model', currentValue: 'gpt-6.2-astra', options: [{ value: 'gpt-6.2-astra' }] }],
       'model',
@@ -230,8 +306,24 @@ describe('arkloop CLI adapter registration & contract', () => {
     const adapter = createCliAdapterSync('arkloop', '/opt/bin/arkloop');
     expect(adapter.id).toBe('arkloop');
     expect(adapter.resolvedBin).toBe(process.execPath);
+    expect(adapter.allowExtraArgs).toBe(false);
+    expect(adapter.runnerFramedInput).toBe(true);
+    expect(adapter.reliableTurnTerminal).toBe(true);
+    expect(adapter.supportsProgramStatus).toBe(true);
+    expect(adapter.resumeRequiresCliSessionId).toBe(true);
     expect(adapter.authPaths).toEqual(['~/.ark-agent-loop', '~/.arkcli-bytecloud']);
     expect(adapter.buildResumeCommand?.({ cliSessionId: "sesn-abc'1", workingDir: '/tmp' })).toBe("arkloop resume 'sesn-abc'\\''1'");
+
+    const builtArgs = adapter.buildArgs({
+      sessionId: 'sess-1',
+      resume: false,
+      model: 'doubao-seed-evolving',
+      reasoningEffort: 'max',
+      disableCliBypass: true,
+    });
+    expect(builtArgs).toContain('--reasoning-effort');
+    expect(builtArgs[builtArgs.indexOf('--reasoning-effort') + 1]).toBe('max');
+    expect(builtArgs).toContain('--disable-cli-bypass');
   });
 
   it('detects live model capabilities via `arkloop models --json`', async () => {
@@ -242,7 +334,7 @@ describe('arkloop CLI adapter registration & contract', () => {
     expect(caps).toBeTruthy();
     expect(caps?.map(c => c.slug)).toEqual(['doubao-seed-evolving', 'gpt-6.2-astra']);
     expect(caps?.[1].defaultReasoningEffort).toBe('medium');
-    expect(caps?.[1].reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(caps?.[1].reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
   });
 });
 
@@ -323,7 +415,7 @@ describe('arkloop-runner end-to-end ACP stdio execution', () => {
       expect(final1?.payload.content).toBe('reply(gpt-6.2-astra/medium/img=1): hello arkloop');
       expect(final1?.payload.errorCode).toBeUndefined();
 
-      // Now verify Ctrl-C sends ACP session/cancel and settles with errorCode: 'cancelled'
+      // Now verify Ctrl-C sends ACP session/cancel and fake server acknowledges it
       const frame2 = Buffer.from(JSON.stringify({
         type: 'message',
         content: 'SLOW_CANCEL task',
@@ -331,13 +423,103 @@ describe('arkloop-runner end-to-end ACP stdio execution', () => {
       })).toString('base64');
       child.stdin.write(`::botmux-arkloop:${frame2}\n`);
       await new Promise(r => setTimeout(r, 120));
+      const cancelSentAt = Date.now();
       child.stdin.write('\x03');
 
       await waitFor(() => markers.some(m => m.kind === 'final' && m.payload.turnId === 'turn-2'));
       const final2 = markers.find(m => m.kind === 'final' && m.payload.turnId === 'turn-2');
       expect(final2?.payload.errorCode).toBe('cancelled');
+      // Proves ACP session/cancel was transmitted and answered (not 5s SIGTERM fallback).
+      expect(final2?.payload.content).toBe('CANCEL_ACK_VIA_ACP');
+      expect(Date.now() - cancelSentAt).toBeLessThan(3_000);
     } finally {
       child.kill('SIGTERM');
     }
+  });
+
+  it('honors --disable-cli-bypass (no bypass flags, fail-closed permission) and BOTMUX_SEND_RELAY nested-sandbox detection', async () => {
+    const dir = makeTempDir('botmux-arkloop-bypass-');
+    const fakeBin = createFakeArkLoopBin(dir);
+    const { command, prefixArgs } = tsRunnerPrefix();
+    const runnerPath = resolve(REPO_ROOT, 'src/arkloop-runner.ts');
+
+    const runPermissionProbe = async (extraArgs: string[], extraEnv: Record<string, string | undefined>) => {
+      const env = { ...process.env };
+      delete env.BOTMUX_SEND_RELAY;
+      delete env.BOTMUX_SANDBOX;
+      delete env.ARKLOOP_NO_NESTED_SANDBOX;
+      for (const [k, v] of Object.entries(extraEnv)) {
+        if (v === undefined) delete env[k];
+        else env[k] = v;
+      }
+
+      const child = spawn(command, [
+        ...prefixArgs,
+        runnerPath,
+        '--session-id', 'sess-perm-1',
+        '--arkloop-bin', fakeBin,
+        '--cwd', dir,
+        '--no-transport',
+        ...extraArgs,
+      ], {
+        cwd: REPO_ROOT,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const markers: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+      let rawStdout = '';
+      const oscRe = /\x1b\]777;botmux:([a-z0-9_-]+):([A-Za-z0-9+/=]+)\x07/g;
+      child.stdout.on('data', (chunk: Buffer) => {
+        rawStdout += chunk.toString('utf8');
+        let match: RegExpExecArray | null;
+        while ((match = oscRe.exec(rawStdout)) !== null) {
+          try {
+            markers.push({
+              kind: match[1],
+              payload: JSON.parse(Buffer.from(match[2], 'base64').toString('utf8')) as Record<string, unknown>,
+            });
+          } catch {
+            // ignore
+          }
+        }
+        const lastBell = rawStdout.lastIndexOf('\x07');
+        if (lastBell >= 0) {
+          rawStdout = rawStdout.slice(lastBell + 1);
+          oscRe.lastIndex = 0;
+        }
+      });
+
+      try {
+        const frame = Buffer.from(JSON.stringify({
+          type: 'message',
+          content: 'ASK_PERMISSION',
+          replyTurnId: 'turn-perm',
+        })).toString('base64');
+        child.stdin.write(`::botmux-arkloop:${frame}\n`);
+
+        const deadline = Date.now() + 8_000;
+        while (Date.now() < deadline) {
+          const hit = markers.find(m => m.kind === 'final' && m.payload.turnId === 'turn-perm');
+          if (hit) return String(hit.payload.content ?? '');
+          await new Promise(r => setTimeout(r, 25));
+        }
+        throw new Error(`Timed out waiting for permission probe; markers=${JSON.stringify(markers)}`);
+      } finally {
+        child.kill('SIGTERM');
+      }
+    };
+
+    // Case 1: disableCliBypass + outer sandbox relay -> no --yolo / --dangerously-*, permission rejected
+    const restricted = await runPermissionProbe(['--disable-cli-bypass'], {
+      BOTMUX_SEND_RELAY: '/tmp/botmux-relay-outbox',
+    });
+    expect(restricted).toBe('perm=reject_once;args=acp');
+
+    // Case 2: default (bypass enabled) + outer sandbox relay -> disables nested inner sandbox & allows permission
+    const sandboxedDefault = await runPermissionProbe([], {
+      BOTMUX_SEND_RELAY: '/tmp/botmux-relay-outbox',
+    });
+    expect(sandboxedDefault).toBe('perm=allow_once;args=acp,--dangerously-bypass-approvals-and-sandbox');
   });
 });

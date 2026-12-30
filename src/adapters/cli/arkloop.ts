@@ -106,6 +106,11 @@ export function createArkLoopAdapter(pathOverride?: string): CliAdapter {
   return {
     id: 'arkloop',
     resolvedBin: process.execPath,
+    allowExtraArgs: false,
+    runnerFramedInput: true,
+    reliableTurnTerminal: true,
+    supportsProgramStatus: true,
+    resumeRequiresCliSessionId: true,
     modelChoices: CLI_MODEL_CHOICES.arkloop,
     // Keep ArkLoop's SQLite state/config dir and ByteCloud SSO credential dir
     // bound real under BotMux file sandbox so login state & sessions persist.
@@ -123,6 +128,7 @@ export function createArkLoopAdapter(pathOverride?: string): CliAdapter {
       workingDir,
       model,
       reasoningEffort,
+      disableCliBypass,
       turnTimeoutMs,
       botName,
       botOpenId,
@@ -149,6 +155,7 @@ export function createArkLoopAdapter(pathOverride?: string): CliAdapter {
       if (selectedEffort && isArkLoopReasoningEffort(selectedEffort)) {
         args.push('--reasoning-effort', selectedEffort);
       }
+      if (disableCliBypass) args.push('--disable-cli-bypass');
       if (turnTimeoutMs && turnTimeoutMs > 0) {
         args.push('--turn-timeout-ms', String(turnTimeoutMs));
       }

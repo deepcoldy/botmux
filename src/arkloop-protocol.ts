@@ -10,7 +10,7 @@ export const ARKLOOP_DEFAULT_TIMEOUT_MS = 600_000;
 export const ARKLOOP_MIN_TIMEOUT_MS = 5_000;
 export const ARKLOOP_MAX_TIMEOUT_MS = 3_600_000;
 
-export const ARKLOOP_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
+export const ARKLOOP_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ArkLoopReasoningEffort = (typeof ARKLOOP_REASONING_EFFORTS)[number];
 
 export interface ArkLoopParsedModelEntry {
@@ -96,15 +96,13 @@ export function parseArkLoopModelsCatalog(stdout: string): ArkLoopParsedModelEnt
           new Set(
             rawEfforts
               .filter((e): e is string => typeof e === 'string')
-              .map(e => (e.trim().toLowerCase() === 'max' ? 'xhigh' : e.trim().toLowerCase()))
+              .map(e => e.trim().toLowerCase())
               .filter(e => isArkLoopReasoningEffort(e)),
           ),
         )
       : undefined;
     const rawDefault = typeof rec.defaultReasoningEffort === 'string'
-      ? (rec.defaultReasoningEffort.trim().toLowerCase() === 'max'
-          ? 'xhigh'
-          : rec.defaultReasoningEffort.trim().toLowerCase())
+      ? rec.defaultReasoningEffort.trim().toLowerCase()
       : undefined;
     const defaultReasoningEffort = rawDefault && isArkLoopReasoningEffort(rawDefault)
       ? rawDefault
@@ -121,10 +119,39 @@ export function parseArkLoopModelsCatalog(stdout: string): ArkLoopParsedModelEnt
   return out;
 }
 
+/**
+ * Detect whether the runner is already executing inside an outer BotMux file
+ * sandbox (Linux bwrap or macOS Seatbelt).
+ *
+ * BotMux injects `BOTMUX_SEND_RELAY` deterministically into every confined
+ * child (per-bot oncall/scratch and global sandboxes). `BOTMUX_SANDBOX` may
+ * also carry mode strings such as `oncall`, `scratch`, or `1`.
+ */
+export function isInsideOuterBotmuxSandbox(
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (env.ARKLOOP_NO_NESTED_SANDBOX === '1') return true;
+  if (typeof env.BOTMUX_SEND_RELAY === 'string' && env.BOTMUX_SEND_RELAY.trim().length > 0) {
+    return true;
+  }
+  const sandboxVal = env.BOTMUX_SANDBOX?.trim().toLowerCase();
+  if (
+    sandboxVal
+    && sandboxVal !== '0'
+    && sandboxVal !== 'false'
+    && sandboxVal !== 'off'
+    && sandboxVal !== 'none'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function buildArkLoopAcpArgs(opts: {
   model?: string;
   ma?: boolean;
   disableNestedSandbox?: boolean;
+  disableCliBypass?: boolean;
   extraArgs?: readonly string[];
 } = {}): string[] {
   const args: string[] = [opts.ma ? 'ma-acp' : 'acp'];
@@ -132,10 +159,12 @@ export function buildArkLoopAcpArgs(opts: {
   if (model && model.toLowerCase() !== 'auto') {
     args.push('-m', model);
   }
-  if (opts.disableNestedSandbox) {
-    args.push('--dangerously-bypass-approvals-and-sandbox');
-  } else {
-    args.push('--yolo');
+  if (!opts.disableCliBypass) {
+    if (opts.disableNestedSandbox) {
+      args.push('--dangerously-bypass-approvals-and-sandbox');
+    } else {
+      args.push('--yolo');
+    }
   }
   if (opts.extraArgs && opts.extraArgs.length > 0) {
     args.push(...opts.extraArgs);
@@ -183,6 +212,26 @@ export function pickAllowPermissionOptionId(options: unknown): string {
   if (allowAlways && typeof allowAlways.optionId === 'string') return allowAlways.optionId;
   const first = list[0];
   return first && typeof first.optionId === 'string' ? first.optionId : 'allow_once';
+}
+
+/**
+ * Pick a fail-closed rejection option when `disableCliBypass` is enabled.
+ * Returns `null` when the server did not advertise a reject/deny option so the
+ * caller can respond with ACP `{ outcome: 'cancelled' }`.
+ */
+export function pickRejectPermissionOptionId(options: unknown): string | null {
+  if (!Array.isArray(options)) return null;
+  const list = options.filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'));
+  const rejectOnce = list.find(o => o.kind === 'reject_once' || o.optionId === 'reject_once');
+  if (rejectOnce && typeof rejectOnce.optionId === 'string') return rejectOnce.optionId;
+  const rejectAlways = list.find(o => o.kind === 'reject_always' || o.optionId === 'reject_always');
+  if (rejectAlways && typeof rejectAlways.optionId === 'string') return rejectAlways.optionId;
+  const deny = list.find(o => {
+    const kind = typeof o.kind === 'string' ? o.kind.toLowerCase() : '';
+    const id = typeof o.optionId === 'string' ? o.optionId.toLowerCase() : '';
+    return kind.includes('reject') || kind.includes('deny') || id.includes('reject') || id.includes('deny');
+  });
+  return deny && typeof deny.optionId === 'string' ? deny.optionId : null;
 }
 
 export interface ArkLoopTurnCallbacks {
