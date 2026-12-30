@@ -544,7 +544,23 @@ import { createDispatchTaskTreeCards, isTaskTreeCardGone, type TaskTreeOrchestra
 import { isBotTaskProgressEnabled } from './task-progress-display.js';
 import { listDispatchTreeSessionRows } from '../services/dispatch-task-tree-sessions.js';
 import { knownBotAppIds } from '../services/known-bot-app-ids.js';
-import { deleteMessage, urgentMessage, getChatMode, getChatModeStrict, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, resolveTargetAppOpenIdWithConfig, listChatMessagesUntil, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail } from '../im/lark/client.js';
+import { deleteMessage, urgentMessage, getChatMode, getChatModeStrict, getChatName, replyMessage, sendMessage, resolveUnionIdFromOpenId, resolveTargetAppOpenId, resolveTargetAppOpenIdWithConfig, listChatMessagesUntil, getUserProfile, getUserProfileStrict, resolveAllowedUsersWithMap, getMessageThreadId, getMessageDetail } from '../im/lark/client.js';
+import { createLarkRequestExecutor, larkRequestIdentityFromBot } from '../im/lark/hosted/request-executor.js';
+import { SEND_AS_USER_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
+import {
+  getBotNativeOwnerSendEnabled,
+  setBotNativeOwnerSendEnabled,
+} from '../services/native-owner-send-store.js';
+import { isValidNativeOwnerSendSessionId } from '../services/native-owner-send-ledger.js';
+import { extractAuthUrlScopes, parseNativeOwnerSendToggleBody } from './native-owner-send-policy.js';
+import {
+  NativeOwnerSendProbeCoordinator,
+  type NativeOwnerProbeIdentity,
+} from './native-owner-send-probe.js';
+import {
+  NativeOwnerSendError,
+  NativeOwnerSendService,
+} from './native-owner-send.js';
 import { fillNativeTopicId, isNativeTopicId } from './native-topic-id.js';
 import { parseProjectCoordinatorAction } from '../services/project-coordinator.js';
 import { createGroupMessageRecallService } from '../services/group-message-recall-lark.js';
@@ -12994,6 +13010,283 @@ ipcRoute('POST', '/api/sessions/:sessionId/react-as-user', async (req, res, para
   });
 });
 
+let nativeOwnerSendProbeCoordinator: NativeOwnerSendProbeCoordinator | undefined;
+let nativeOwnerSendServiceInstance: NativeOwnerSendService | undefined;
+
+function resolveNativeOwnerProbeIdentity(appId: string): NativeOwnerProbeIdentity {
+  let botState: ReturnType<typeof getBot>;
+  try {
+    botState = getBot(appId);
+  } catch {
+    return { state: 'unresolved' };
+  }
+  const strictOpenId = getStrictOwnerOpenId(appId);
+  if (strictOpenId) {
+    const unionId = readBotAdminUnions(config.session.dataDir, appId, botState.config.allowedUsers, {
+      ownerConfig: botState.config,
+      currentOwnerOpenId: strictOpenId,
+      requireCurrentOwnerOpenId: true,
+    })?.owner;
+    return {
+      state: 'resolved',
+      openId: strictOpenId,
+      ...(unionId ? { unionId } : {}),
+    };
+  }
+  const people = new Set(botState.resolvedAllowedUsers.filter(entry => entry.startsWith('ou_')));
+  if (people.size > 1) return { state: 'ambiguous' };
+  return { state: 'unresolved' };
+}
+
+function getNativeOwnerSendService(): NativeOwnerSendService {
+  nativeOwnerSendProbeCoordinator ??= new NativeOwnerSendProbeCoordinator({
+    readGlobalConfig: () => readGlobalConfig({ fresh: true }),
+  });
+  nativeOwnerSendServiceInstance ??= new NativeOwnerSendService({
+    readBot: () => {
+      try { return cachedLarkAppId ? getBot(cachedLarkAppId).config : undefined; }
+      catch { return undefined; }
+    },
+    readBotName: () => {
+      try {
+        if (!cachedLarkAppId) return undefined;
+        const botState = getBot(cachedLarkAppId);
+        return botState.botName?.trim() || botState.config.name?.trim() || undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    readBotOpenId: () => (cachedLarkAppId ? getBotOpenId(cachedLarkAppId) : undefined),
+    readOwner: () => (cachedLarkAppId ? resolveNativeOwnerProbeIdentity(cachedLarkAppId) : { state: 'unresolved' }),
+    findSession: findOwnedSessionRecord,
+    isSessionGroup,
+    resolveChatMode: async (chatId) => {
+      if (!cachedLarkAppId) return 'unknown';
+      return getChatModeStrict(cachedLarkAppId, chatId).catch(() => 'unknown');
+    },
+    resolveChatName: async (chatId) => {
+      if (!cachedLarkAppId) return undefined;
+      return (await getChatName(cachedLarkAppId, chatId).catch(() => undefined)) ?? undefined;
+    },
+    fetchChatBotRosterPage: async (chatId, pageToken, signal) => {
+      if (!cachedLarkAppId) return { ok: false, reason: 'larkAppId_not_set' };
+      try {
+        const bot = getBot(cachedLarkAppId).config;
+        const executor = createLarkRequestExecutor(larkRequestIdentityFromBot(bot), { inheritRegisteredTransport: true });
+        const prepared = await executor.prepare({ signal, timeoutMs: 5_000 });
+        if (!prepared.ok) return { ok: false, reason: 'tenant_token_unavailable' };
+        const resp = await executor.requestJson<any>({
+          path: `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/bots`,
+          ...(pageToken ? { params: { page_token: pageToken } } : {}),
+          signal,
+          timeoutMs: 5_000,
+        });
+        if (!resp || resp.code !== 0 || !resp.data || !Array.isArray(resp.data.items)) {
+          return { ok: false, reason: 'target_bot_roster_unavailable' };
+        }
+        if (resp.data.has_more !== undefined && typeof resp.data.has_more !== 'boolean') {
+          return { ok: false, reason: 'target_bot_roster_malformed' };
+        }
+        const rawNext = resp.data.page_token;
+        if (resp.data.has_more !== true && rawNext !== undefined && rawNext !== null && rawNext !== '') {
+          return { ok: false, reason: 'target_bot_roster_incomplete' };
+        }
+        const items: Array<{ botId: string; botName: string }> = [];
+        for (const raw of resp.data.items as any[]) {
+          if (!raw || typeof raw.bot_id !== 'string' || typeof raw.bot_name !== 'string') {
+            return { ok: false, reason: 'target_bot_roster_malformed' };
+          }
+          items.push({ botId: raw.bot_id, botName: raw.bot_name });
+        }
+        return {
+          ok: true,
+          page: {
+            items,
+            hasMore: resp.data.has_more === true,
+            ...(typeof rawNext === 'string' && rawNext ? { pageToken: rawNext } : {}),
+          },
+        };
+      } catch {
+        return { ok: false, reason: 'target_bot_roster_unavailable' };
+      }
+    },
+    probeCoordinator: nativeOwnerSendProbeCoordinator,
+    ledgerDataDir: config.session.dataDir,
+    listLocalDaemons: listStewardLocalDaemons,
+    readDaemonOwner: readStewardDaemonOwnerIdentity,
+    queryDaemonAck: queryStewardDaemonMessageAck,
+  });
+  return nativeOwnerSendServiceInstance;
+}
+
+ipcRoute('GET', '/api/bot-native-owner-send/status', requireBoundBot(async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const refresh = url.searchParams.get('refresh') === '1';
+  const bot = getBot(cachedLarkAppId).config;
+  if (bot.apiOnly === true) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
+  const owner = resolveNativeOwnerProbeIdentity(cachedLarkAppId);
+  const service = getNativeOwnerSendService();
+  if (refresh) service.invalidateProbeCache(cachedLarkAppId);
+  const probe = await nativeOwnerSendProbeCoordinator!.probe({ bot, owner, refresh });
+  return jsonRes(res, 200, { ok: true, probe });
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('PUT', '/api/bot-native-owner-send', requireBoundBot(async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const bot = getBot(cachedLarkAppId).config;
+  if (bot.apiOnly === true) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
+  let body: unknown;
+  try { body = await readJsonBody(req, 8 * 1024); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  const parsed = parseNativeOwnerSendToggleBody(body);
+  if (!parsed.ok) return jsonRes(res, 400, { ok: false, error: parsed.error });
+  const result = await setBotNativeOwnerSendEnabled(cachedLarkAppId, parsed.enabled);
+  if (!result.ok) {
+    const status = result.reason === 'bot_not_in_config' || result.reason === 'bot_not_registered'
+      ? 404
+      : result.reason === 'config_persist_failed'
+        ? 500
+        : 400;
+    return jsonRes(res, status, { ok: false, error: result.reason });
+  }
+  nativeOwnerSendProbeCoordinator?.invalidate(cachedLarkAppId);
+  return jsonRes(res, 200, { ok: true, nativeOwnerSendEnabled: result.nativeOwnerSendEnabled });
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('POST', '/api/bot-native-owner-send/authorize', requireBoundBot(async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const bot = getBot(cachedLarkAppId).config;
+  if (bot.apiOnly === true) return jsonRes(res, 404, { ok: false, error: 'bot_not_found' });
+  const owner = resolveNativeOwnerProbeIdentity(cachedLarkAppId);
+  if (owner.state !== 'resolved' || !owner.openId) {
+    return jsonRes(res, 400, {
+      ok: false,
+      error: owner.state === 'ambiguous' ? 'owner_ambiguous' : 'owner_unresolved',
+    });
+  }
+  try {
+    syncHostedOAuthTransport(bot);
+    const authorization = generateAuthUrl(
+      bot.larkAppId,
+      bot.larkAppSecret,
+      normalizeBrand(bot.brand),
+      [...SEND_AS_USER_OAUTH_SCOPES],
+      owner.openId,
+      bot.openApiBaseUrl,
+      bot.clientAssertion,
+      { includeDefaultScopes: false },
+    );
+    return jsonRes(res, 200, {
+      ok: true,
+      authUrl: authorization.authUrl,
+      expiresAt: authorization.expiresAt,
+      requestedScopes: extractAuthUrlScopes(authorization.authUrl, SEND_AS_USER_OAUTH_SCOPES),
+    });
+  } catch {
+    return jsonRes(res, 502, { ok: false, error: 'native_owner_send_authorization_unavailable' });
+  }
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('GET', '/api/sessions/:sessionId/native-owner-send/context', requireBoundBot(async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const refresh = url.searchParams.get('refresh') === '1';
+  const abortController = new AbortController();
+  const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+  req.once('aborted', onClose);
+  res.once('close', onClose);
+  try {
+    const context = await getNativeOwnerSendService().getSessionContext(params.sessionId, {
+      refresh,
+      signal: abortController.signal,
+    });
+    return jsonRes(res, 200, { ok: true, context });
+  } catch (error) {
+    if (error instanceof NativeOwnerSendError) {
+      return jsonRes(res, error.status, { ok: false, error: error.code, ...error.details });
+    }
+    return jsonRes(res, 500, { ok: false, error: 'native_owner_send_context_failed' });
+  } finally {
+    req.off('aborted', onClose);
+    res.off('close', onClose);
+  }
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/preview', requireBoundBot(async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
+  let body: unknown;
+  try { body = await readJsonBody(req, 96 * 1024); }
+  catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  const abortController = new AbortController();
+  const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+  req.once('aborted', onClose);
+  res.once('close', onClose);
+  try {
+    const preview = await getNativeOwnerSendService().createPreview(params.sessionId, body, {
+      signal: abortController.signal,
+    });
+    return jsonRes(res, 200, { ok: true, preview });
+  } catch (error) {
+    if (error instanceof NativeOwnerSendError) {
+      return jsonRes(res, error.status, { ok: false, error: error.code, ...error.details });
+    }
+    return jsonRes(res, 500, { ok: false, error: 'native_owner_send_preview_failed' });
+  } finally {
+    req.off('aborted', onClose);
+    res.off('close', onClose);
+  }
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/confirm', requireBoundBot(async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
+  let body: unknown;
+  try { body = await readJsonBody(req, 96 * 1024); }
+  catch (err) {
+    return jsonRes(res, err instanceof JsonBodyTooLargeError ? 413 : 400, {
+      ok: false,
+      error: err instanceof JsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
+    });
+  }
+  const abortController = new AbortController();
+  const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+  req.once('aborted', onClose);
+  res.once('close', onClose);
+  try {
+    const result = await getNativeOwnerSendService().confirmSend(params.sessionId, body, {
+      signal: abortController.signal,
+    });
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    if (error instanceof NativeOwnerSendError) {
+      return jsonRes(res, error.status, { ok: false, error: error.code, ...error.details });
+    }
+    return jsonRes(res, 500, { ok: false, error: 'native_owner_send_confirm_failed' });
+  } finally {
+    req.off('aborted', onClose);
+    res.off('close', onClose);
+  }
+}, NOT_BOUND_BODY.okFalse));
+
+ipcRoute('GET', '/api/sessions/:sessionId/native-owner-send/ack', requireBoundBot(async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const messageId = url.searchParams.get('messageId') ?? '';
+  try {
+    const result = await getNativeOwnerSendService().queryMessageAck(params.sessionId, messageId);
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    if (error instanceof NativeOwnerSendError) {
+      return jsonRes(res, error.status, { ok: false, error: error.code, ...error.details });
+    }
+    return jsonRes(res, 500, { ok: false, error: 'native_owner_send_ack_failed' });
+  }
+}, NOT_BOUND_BODY.okFalse));
+
 // A lost HTTP response does not authorize another trigger. Only the original
 // gateway can locate its still-live disposable session on this same core boot.
 ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.scheduleRegistration, async (_req, res, params) => {
@@ -18105,6 +18398,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     messageQuotaDefaultLimit: grantPrefs.messageQuotaDefaultLimit,
     grantDefaultDurationMs: grantPrefs.grantDefaultDurationMs,
     groupChatPolicy: getBotGroupChatPolicy(cachedLarkAppId),
+    nativeOwnerSendEnabled: getBotNativeOwnerSendEnabled(cachedLarkAppId) ?? null,
     p2pMode,
     // Read-only compatibility field for stale Dashboard chunks: hook injection is now default-on.
     envelopeInjection: 'auto',
@@ -22365,6 +22659,8 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
     botCfg.codexAppMixedSubstituteSteer = latest.codexAppMixedSubstituteSteer;
     botCfg.executionConcurrency = latest.executionConcurrency;
     botCfg.maxLiveWorkers = latest.maxLiveWorkers;
+    botCfg.nativeOwnerSendEnabled = latest.nativeOwnerSendEnabled;
+    nativeOwnerSendProbeCoordinator?.invalidate(cachedLarkAppId);
     const executionConcurrencyChanged = JSON.stringify(latest.executionConcurrency ?? null) !== prevExecutionConcurrency;
     const maxLiveWorkersChanged = latest.maxLiveWorkers !== prevMaxLiveWorkers;
     if (executionConcurrencyChanged) {

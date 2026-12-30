@@ -49954,6 +49954,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const ownerSendPlatformGate = createOwnerSendPlatformGate({
     readOwner: () => {
       try {
+        const bot = getBot(cfg.larkAppId).config;
+        if (bot.nativeOwnerSendEnabled === false) return undefined;
         const openId = getOwnerOpenId(cfg.larkAppId);
         return openId ? { openId } : undefined;
       } catch {
@@ -49964,6 +49966,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     probe: async unionId => {
       try {
         const bot = getBot(cfg.larkAppId).config;
+        if (bot.nativeOwnerSendEnabled === false) return undefined;
         const platformUrl = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
         const binding = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
         return binding ? await probeLarkCapabilities({ unionId }, { binding, timeoutMs: 5_000 }) : undefined;
