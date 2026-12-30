@@ -975,7 +975,13 @@ export function sanitizeCotText(text: string, stripSentinels = true): string {
 
 function hasVisibleCotEntries(entries: readonly CotEntry[], showThinking: boolean, stripSentinels = true): boolean {
   return entries.some(entry => {
-    if (entry.kind === 'thinking') return showThinking;
+    if (entry.kind === 'thinking') {
+      // The terminal cap ellipsis is a size-limit notice rather than private
+      // reasoning: admit it even when thinking is hidden, otherwise a cap-only
+      // snapshot creates no bubble and the renderer's visible-text fallback is
+      // unreachable (old workers / a live `/cot thinking off`).
+      return showThinking || entry.text === '…';
+    }
     if (entry.kind === 'text') return sanitizeCotText(entry.text, stripSentinels).length > 0;
     return true;
   });

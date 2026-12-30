@@ -2814,5 +2814,18 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     // The ellipsis must not reopen a reasoning node.
     expect(events.slice(ellipsisContent).some(e => e.type.startsWith('REASONING_'))).toBe(false);
   });
+
+  it('admits a cap-only hidden-thinking snapshot so the ellipsis notice is not dropped before create', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    const accepted = handleCotThinkingUpdate(ds, upd([think('hidden reasoning'), think('…')]));
+    expect(accepted).toBe(true);
+    await flush();
+    const creates = request.mock.calls.filter(([req]) => req.method === 'POST').length;
+    expect(creates).toBe(1);
+    const events = pushedEvents();
+    expect(events.some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['…']);
+  });
 });
 
