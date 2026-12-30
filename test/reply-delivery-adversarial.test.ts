@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ChildProcess } from 'node:child_process';
-import { ReplyDeliveryStore } from '../src/services/reply-delivery-store.js';
+import { ReplyDeliveryStore, type ReplyAttachmentOutcome } from '../src/services/reply-delivery-store.js';
 import { sendFileAttachments, sendVideoAttachments } from '../src/cli/send-dispatch.js';
 import { renderQuotedMessage } from '../src/cli/quoted-render.js';
 import * as atomicWrite from '../src/utils/atomic-write.js';
@@ -115,7 +115,7 @@ describe('reply delivery persistence under interference', () => {
       actualWrite(...args);
       throw new Error('post-rename EIO');
     });
-    const onResult = (index: number, outcome: { messageId: string } | { failed: true }) => store.record(APP, MAIN, CHAT, id, index, outcome);
+    const onResult = (index: number, outcome: ReplyAttachmentOutcome) => store.record(APP, MAIN, CHAT, id, index, outcome);
     const dispatch = vi.fn(async () => `om_${type}`);
     const result = type === 'file'
       ? await sendFileAttachments({ uploadFile: async () => 'file_key', dispatch, onResult }, APP, ['data.csv'])

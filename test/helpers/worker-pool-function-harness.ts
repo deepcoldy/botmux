@@ -38,6 +38,7 @@ import { isStructuredNoticeProtocolMessage } from '../../src/services/structured
 import { hasProvenHandoffActor, resolveFinalOutputHandoffActor } from '../../src/services/final-output-handoff-store.js';
 import { nativeFinalPublicationContent } from '../../src/services/output-delivery-journal.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
+import { isLarkOutboundCancelledError, LarkOutboundCancelledError } from '../../src/im/lark/outbound-cancel.js';
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
 import {
@@ -349,6 +350,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'checkFinalOnlyRouterDelivery') return checkFinalOnlyRouterDelivery;
   if (key === 'nativeFinalPublicationContent') return nativeFinalPublicationContent;
   if (key === 'ProtectedResultStore') return ProtectedResultStore;
+  if (key === 'LarkOutboundCancelledError') return LarkOutboundCancelledError;
+  if (key === 'isLarkOutboundCancelledError') return isLarkOutboundCancelledError;
   // #5563: the plugin_result_delivery slice computes host readProtection via
   // these policy helpers; source slicing erases the module import, so wire the
   // real bindings instead of falling back to globalThis (undefined call hung

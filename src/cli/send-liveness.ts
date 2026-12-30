@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import {
   BotConfigLoadError,
   BotConfigNotFoundError,
+  canRegisterBotConfig,
   getLoadedConfigPath,
   loadBotConfigs,
   type BotConfig,
@@ -23,6 +24,7 @@ export interface CliSendActiveSessionTarget {
 
 export interface CliSendLivenessDeps {
   loadConfigs?: () => BotConfig[];
+  canRegister?: (cfg: BotConfig) => boolean;
   readRawBotEntries?: (configPath: string) => unknown[] | undefined;
   resolveSession?: (sessionId: string, deps: ResolveSessionByIdDeps) => Promise<ResolveSessionByIdResult>;
 }
@@ -62,25 +64,43 @@ export function captureCliSendBotSnapshot(
   appId: string,
   opts: {
     skip?: boolean;
+    registeredConfig?: BotConfig;
     loadConfigs?: () => BotConfig[];
+    canRegister?: (cfg: BotConfig) => boolean;
     getConfigPath?: () => string | undefined;
   } = {},
 ): CliSendBotSnapshot | undefined {
   if (opts.skip || !appId) return undefined;
+  if (opts.registeredConfig) {
+    if (
+      opts.registeredConfig.larkAppId !== appId
+      || isBotEntryDisabled(opts.registeredConfig)
+      || opts.registeredConfig.apiOnly === true
+    ) {
+      return undefined;
+    }
+    return {
+      appId,
+      registeredIdentityKey: botTransportIdentityKey(opts.registeredConfig),
+      configPath: (opts.getConfigPath ?? getLoadedConfigPath)(),
+    };
+  }
   const load = opts.loadConfigs ?? loadBotConfigs;
+  const canRegister = opts.canRegister ?? canRegisterBotConfig;
   let configs: BotConfig[];
   try {
     configs = load();
   } catch {
     return undefined;
   }
-  const liveRows = configs.filter(
-    cfg => cfg.larkAppId === appId && !isBotEntryDisabled(cfg),
+  // `cmdSend` iterates `loadBotConfigs()`, skips disabled rows, and skips rows
+  // whose `registerBot(cfg)` throws — so the last registrable entry for `appId`
+  // owns the active client.
+  const registrableRows = configs.filter(
+    cfg => cfg.larkAppId === appId && !isBotEntryDisabled(cfg) && canRegister(cfg),
   );
-  if (liveRows.length === 0) return undefined;
-  // `cmdSend` iterates `loadBotConfigs()` and calls `registerBot(cfg)` in order,
-  // so the last non-disabled entry for `appId` owns the active client.
-  const effective = liveRows[liveRows.length - 1]!;
+  if (registrableRows.length === 0) return undefined;
+  const effective = registrableRows[registrableRows.length - 1]!;
   if (effective.apiOnly === true) return undefined;
   return {
     appId,
@@ -98,17 +118,38 @@ function defaultReadRawBotEntries(configPath: string): unknown[] | undefined {
   }
 }
 
+function isInvalidJsonConfigError(err: unknown): boolean {
+  if (err instanceof BotConfigLoadError && err.reason === 'invalid_json') return true;
+  if (err instanceof SyntaxError) return true;
+  if (err instanceof Error) {
+    let cause: unknown = err.cause;
+    for (let depth = 0; depth < 4 && cause !== undefined; depth++) {
+      if (cause instanceof SyntaxError) return true;
+      if (cause instanceof BotConfigLoadError && cause.reason === 'invalid_json') return true;
+      cause = cause instanceof Error ? cause.cause : undefined;
+    }
+    if (/^Invalid JSON in bot config file\b/i.test(err.message)) return true;
+  }
+  return false;
+}
+
+const TRANSIENT_JSON_RETRY_DELAYS_MS = [15, 30] as const;
+
 async function loadConfigsWithBriefJsonRetry(
   load: () => BotConfig[],
 ): Promise<BotConfig[]> {
-  try {
-    return load();
-  } catch (err) {
-    if (err instanceof BotConfigLoadError && err.reason === 'invalid_json') {
-      await new Promise(resolve => setTimeout(resolve, 15));
+  let attempt = 0;
+  for (;;) {
+    try {
       return load();
+    } catch (err) {
+      if (attempt < TRANSIENT_JSON_RETRY_DELAYS_MS.length && isInvalidJsonConfigError(err)) {
+        const delayMs = TRANSIENT_JSON_RETRY_DELAYS_MS[attempt++]!;
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -141,6 +182,7 @@ export function createCliSendLivenessGuard(input: {
   }
 
   const load = deps?.loadConfigs ?? loadBotConfigs;
+  const canRegister = deps?.canRegister ?? canRegisterBotConfig;
   const readRawEntries = deps?.readRawBotEntries ?? defaultReadRawBotEntries;
   const resolveSess = deps?.resolveSession ?? resolveSessionById;
 
@@ -171,7 +213,8 @@ export function createCliSendLivenessGuard(input: {
       const liveRows = configs.filter(
         cfg => cfg.larkAppId === botSnapshot.appId && !isBotEntryDisabled(cfg),
       );
-      if (liveRows.length === 0) {
+      const registrableRows = liveRows.filter(cfg => canRegister(cfg));
+      if (registrableRows.length === 0) {
         const hasDisabledInLoaded = configs.some(
           cfg => cfg.larkAppId === botSnapshot.appId && isBotEntryDisabled(cfg),
         );
@@ -193,15 +236,21 @@ export function createCliSendLivenessGuard(input: {
             `Bot ${botSnapshot.appId} 已在 bots.json 中停用，停止后续附件或消息投递`,
           );
         }
+        if (liveRows.length > 0) {
+          throw new LarkOutboundCancelledError(
+            'bot_identity_changed',
+            `Bot ${botSnapshot.appId} 已无有效可注册配置，停止后续附件或消息投递`,
+          );
+        }
         throw new LarkOutboundCancelledError(
           'bot_removed',
           `Bot ${botSnapshot.appId} 已从 bots.json 中移除，停止后续附件或消息投递`,
         );
       }
-      // Match `cmdSend`'s last-row-wins registration semantics: a newly appended
-      // active row with rotated credentials or `apiOnly: true` overrides any
-      // earlier row for the same App ID.
-      const effective = liveRows[liveRows.length - 1]!;
+      // Match `cmdSend`'s last-registrable-row-wins semantics: ignore trailing
+      // rows that fail `registerBot`, while letting any valid appended/rotated
+      // row or `apiOnly: true` override earlier rows for the same App ID.
+      const effective = registrableRows[registrableRows.length - 1]!;
       if (effective.apiOnly === true) {
         throw new LarkOutboundCancelledError(
           'bot_api_only',

@@ -201,7 +201,7 @@ export function replyCardAskSnapshotMatches(
 export type TurnReplyCardEvent =
   | { kind: 'start' }
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
-  | { kind: 'ask'; entry: ReplyCardAsk }
+  | { kind: 'ask'; entry: ReplyCardAsk; existingOnly?: boolean }
   | { kind: 'progress'; text: string; requireMessageId?: boolean }
   | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string; /** The final is a failure diagnostic (e.g. a turnFailed card that precedes its failed terminal). It must not eagerly settle the phase to completed; the authoritative terminal owns the outcome. */ failure?: boolean }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping'; existingOnly?: boolean }
@@ -632,6 +632,13 @@ export class TurnReplyCardStore {
       if (event.kind === 'next_step_sent' && (record.messageId !== event.messageId
         || record.nextStep?.payload !== event.payload || record.nextStep?.sig !== event.sig)) {
         return { messageId: record.messageId, delivered: false, record };
+      }
+      // Settlement of an Ask may only repaint a confirmed card or reconcile an
+      // unresolved pendingCreate whose prior wire POST may have committed —
+      // never mint a brand-new card after a pre-wire cancel rolled back
+      // pendingCreate while holding this same lock.
+      if (event.kind === 'ask' && event.existingOnly && !record.messageId && !record.pendingCreate) {
+        return { messageId: undefined, delivered: false, record };
       }
       // Quiet-window ticks may only repaint an existing live message. Check
       // inside the writer lock so a racing terminal or Ask always wins.

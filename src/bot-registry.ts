@@ -122,7 +122,7 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, clearClientAssertionCache, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertLarkClientAssertionConfig, clearClientAssertionCache, larkCredentialParams, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import { clearClientAssertionRegistry, clearTenantAccessTokenCache, syncClientAssertionApp } from './im/lark/lark-auth.js';
 import {
   createDirectLarkClient,
@@ -132,9 +132,11 @@ import {
 } from './im/lark/hosted/hosted-client-factory.js';
 import {
   hostedLoopbackHttpAllowed,
+  normalizeHostedPlatformUrl,
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
+import { assertHostedCredentialRef } from './im/lark/hosted/hosted-credential.js';
 import { syncHostedOAuthTransport, __testOnly_resetHostedOAuthClient } from './im/lark/hosted/hosted-oauth-client.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
@@ -3574,6 +3576,47 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
   return { client, uploadClient };
 }
 
+/**
+ * Side-effect-free predicate mirroring {@link registerBot}'s registration
+ * validation (disabled check, clientAssertion/domain combo, hosted transport
+ * requirements, and direct credential validation) without mutating global
+ * registries or allocating SDK clients.
+ */
+export function canRegisterBotConfig(cfg: BotConfig): boolean {
+  if (!cfg || isBotEntryDisabled(cfg)) return false;
+  try {
+    const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+      ? undefined
+      : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
+    assertEffectiveClientAssertionCombo(
+      normalizeBrand(cfg.brand),
+      cfg.openApiBaseUrl,
+      !!normalizedAssertion,
+      Boolean(normalizedAssertion?.oauthBaseUrl),
+    );
+    if (cfg.apiOnly === true) return true;
+    if (cfg.larkTransport?.mode === 'hosted') {
+      if (!cfg.larkTransport.credentialRef) return false;
+      assertHostedCredentialRef(cfg.larkTransport.credentialRef);
+      normalizeHostedPlatformUrl(cfg.larkTransport.platformUrl, {
+        allowLoopbackHttp: hostedLoopbackHttpAllowed(),
+      });
+      return true;
+    }
+    const directCreds = larkCredentialParams({
+      appId: cfg.larkAppId,
+      larkAppSecret: cfg.larkAppSecret,
+      clientAssertion: normalizedAssertion,
+    });
+    if (!normalizedAssertion && (!directCreds.appSecret || !directCreds.appSecret.trim())) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function registerBot(cfg: BotConfig): BotState {
   if (cfg.turnResults?.enabled !== true || cfg.apiOnly || cfg.readIsolation) {
     getTurnResultRuntime()?.clearBot(cfg.larkAppId);
@@ -5134,8 +5177,11 @@ function parseBotConfigFile(filePath: string): BotConfig[] {
   try {
     return parseBotConfigsFromText(raw);
   } catch (err: any) {
-    // Preserve the file path in JSON-parse / shape errors for easier debugging.
-    throw new Error(`${err?.message ?? err} (file: ${filePath})`);
+    // Preserve the file path in JSON-parse / shape errors for easier debugging,
+    // keeping any underlying SyntaxError cause intact for callers that retry
+    // transient truncated-JSON reads.
+    const cause = err instanceof Error && err.cause !== undefined ? err.cause : err;
+    throw new Error(`${err?.message ?? err} (file: ${filePath})`, { cause });
   }
 }
 
@@ -5204,8 +5250,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
-  } catch {
-    throw new Error(`Invalid JSON in bot config file`);
+  } catch (err) {
+    throw new Error(`Invalid JSON in bot config file`, { cause: err });
   }
 
   if (!Array.isArray(parsed)) {

@@ -31,7 +31,9 @@ Lark.defaultHttpInstance.interceptors.request.use((cfg: any) => {
 
 import {
   __testOnly_resetBotRegistry,
+  canRegisterBotConfig,
   getBot,
+  loadBotConfigs,
   registerBot,
   reloadBotOpenApiBaseUrl,
 } from '../src/bot-registry.js';
@@ -48,6 +50,9 @@ import {
   captureCliSendBotSnapshot,
   createCliSendLivenessGuard,
 } from '../src/cli/send-liveness.js';
+import { sendFileAttachments, sendVideoAttachments } from '../src/cli/send-dispatch.js';
+import { ReplyDeliveryStore, attachmentDispatchUuid } from '../src/services/reply-delivery-store.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { rememberVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
 import { createLarkAskCardDispatcher } from '../src/im/lark/ask-card.js';
 import {
@@ -1848,4 +1853,1020 @@ describe('send-liveness guard unit behavior', () => {
     await expect(writing).rejects.toBeInstanceOf(LarkTransportDisabledError);
     expect(messagePosts()).toHaveLength(0);
   });
+});
+
+describe('PR #6990 follow-up review regressions (all six leads)', () => {
+  it('Lead 1: duplicate App-ID rows with trailing unregistrable hosted row binds liveness to the actually registered direct row', async () => {
+    const f = createCliSendFixture('cli_lead1_dup_rows');
+    const docPath = join(f.root, 'doc.pdf');
+    writeFileSync(docPath, 'lead1-payload');
+
+    const unregistrableTrailingHostedRow = {
+      larkAppId: f.appId,
+      larkAppSecret: '',
+      cliId: 'codex',
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test' },
+    };
+    writeFileSync(f.botsFile, JSON.stringify([
+      {
+        larkAppId: f.appId,
+        larkAppSecret: 'sec_effective_direct',
+        cliId: 'codex',
+        openApiBaseUrl: FAKE_ORIGIN,
+      },
+      unregistrableTrailingHostedRow,
+    ]));
+
+    // Positive: rotating the effective direct row mid-upload while the
+    // unregistrable trailing hosted row stays MUST block the file POST.
+    let uploadArrived = createDeferred<void>();
+    let releaseUpload = createDeferred<void>();
+    customHandler = async (req, res, record) => {
+      if (record.path === '/open-apis/im/v1/files') {
+        uploadArrived.resolve();
+        await releaseUpload.promise;
+        sendJson(res, 200, { code: 0, data: { file_key: 'file_dup_rot' } });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    const rotatedRun = f.runAsync(['--files', docPath, '--no-mention', '正文先到']);
+    await uploadArrived.promise;
+    writeFileSync(f.botsFile, JSON.stringify([
+      {
+        larkAppId: f.appId,
+        larkAppSecret: 'sec_rotated_direct',
+        cliId: 'codex',
+        openApiBaseUrl: FAKE_ORIGIN,
+      },
+      unregistrableTrailingHostedRow,
+    ]));
+    releaseUpload.resolve();
+
+    const rotatedResult = await rotatedRun.done;
+    expect(rotatedResult.code, rotatedResult.stderr).toBe(0);
+    expect(messagePosts().map(p => p.msgType)).toEqual(['interactive']);
+    const rotatedReceipt = JSON.parse(rotatedResult.stdout.trim().split('\n').at(-1)!);
+    expect(rotatedReceipt.failedAttachments).toEqual([docPath]);
+
+    // Positive: removing the effective direct row mid-upload while only the
+    // unregistrable trailing row remains MUST also block the file POST.
+    requests.length = 0;
+    uploadArrived = createDeferred<void>();
+    releaseUpload = createDeferred<void>();
+    writeFileSync(f.botsFile, JSON.stringify([
+      {
+        larkAppId: f.appId,
+        larkAppSecret: 'sec_effective_direct',
+        cliId: 'codex',
+        openApiBaseUrl: FAKE_ORIGIN,
+      },
+      unregistrableTrailingHostedRow,
+    ]));
+
+    const removedRun = f.runAsync(['--files', docPath, '--no-mention', '移除有效行']);
+    await uploadArrived.promise;
+    writeFileSync(f.botsFile, JSON.stringify([unregistrableTrailingHostedRow]));
+    releaseUpload.resolve();
+
+    const removedResult = await removedRun.done;
+    expect(removedResult.code, removedResult.stderr).toBe(0);
+    expect(messagePosts().map(p => p.msgType)).toEqual(['interactive']);
+    const removedReceipt = JSON.parse(removedResult.stdout.trim().split('\n').at(-1)!);
+    expect(removedReceipt.failedAttachments).toEqual([docPath]);
+
+    // Negative: when the effective direct row is unchanged and the trailing
+    // unregistrable row stays, the attachment MUST send without false positive.
+    requests.length = 0;
+    uploadArrived = createDeferred<void>();
+    releaseUpload = createDeferred<void>();
+    writeFileSync(f.botsFile, JSON.stringify([
+      {
+        larkAppId: f.appId,
+        larkAppSecret: 'sec_effective_direct',
+        cliId: 'codex',
+        openApiBaseUrl: FAKE_ORIGIN,
+      },
+      unregistrableTrailingHostedRow,
+    ]));
+
+    const okRun = f.runAsync(['--files', docPath, '--no-mention', '未改动有效行']);
+    await uploadArrived.promise;
+    releaseUpload.resolve();
+
+    const okResult = await okRun.done;
+    expect(okResult.code, okResult.stderr).toBe(0);
+    expect(messagePosts().map(p => p.msgType)).toEqual(['interactive', 'file']);
+    const okReceipt = JSON.parse(okResult.stdout.trim().split('\n').at(-1)!);
+    expect(okReceipt.failedAttachments).toBeUndefined();
+    expect(okReceipt.attachmentMessageIds).toHaveLength(1);
+  }, 30_000);
+
+  it('Lead 2 (CLI files): commit-unknown 500 + bot disable records uncertain with UUID, keeps it out of failedAttachments, and skips unattempted items', async () => {
+    const f = createCliSendFixture('cli_lead2_files_uncertain');
+    const fileA = join(f.root, 'a.txt');
+    const fileB = join(f.root, 'b.txt');
+    const fileC = join(f.root, 'c.txt');
+    writeFileSync(fileA, 'file-a');
+    writeFileSync(fileB, 'file-b');
+    writeFileSync(fileC, 'file-c');
+
+    let filePostCalls = 0;
+    const secondFilePostFailed = createDeferred<void>();
+    const capturedFileUuids: string[] = [];
+    customHandler = async (req, res, record) => {
+      if (record.path === '/open-apis/im/v1/files') {
+        sendJson(res, 200, { code: 0, data: { file_key: `file_k_${uploadCalls('files').length}` } });
+        return;
+      }
+      if (record.method === 'POST' && record.path.startsWith('/open-apis/im/v1/messages') && record.bodyJson?.msg_type === 'file') {
+        filePostCalls += 1;
+        if (typeof record.bodyJson.uuid === 'string') capturedFileUuids.push(record.bodyJson.uuid);
+        if (filePostCalls === 2) {
+          // Commit-unknown HTTP 500 code=2200 on file B Attempt #0.
+          secondFilePostFailed.resolve();
+          sendJson(res, 500, { code: 2200, msg: 'internal server error' });
+          return;
+        }
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    const run = f.runAsync(['--files', fileA, '--files', fileB, '--files', fileC, '--no-mention', '三份文件']);
+    await secondFilePostFailed.promise;
+
+    // Disable bot while file B is in gate retry backoff after commit-unknown 500.
+    writeFileSync(f.botsFile, JSON.stringify([{
+      larkAppId: f.appId,
+      larkAppSecret: 'sec_initial',
+      cliId: 'codex',
+      openApiBaseUrl: FAKE_ORIGIN,
+      disabled: true,
+    }]));
+
+    const result = await run.done;
+    expect(result.code, result.stderr).toBe(0);
+    // File C must NEVER upload or post after cancellation.
+    expect(uploadCalls('files')).toHaveLength(2);
+    expect(filePostCalls).toBe(2);
+
+    const receipt = JSON.parse(result.stdout.trim().split('\n').at(-1)!);
+    expect(receipt.success).toBe(true);
+    expect(receipt.attachmentMessageIds).toHaveLength(1);
+    // File B is UNCERTAIN (with its exact wire UUID) and MUST NOT be in failedAttachments.
+    expect(receipt.uncertainAttachments).toEqual([{ path: fileB, uuid: capturedFileUuids[1] }]);
+    expect(receipt.failedAttachments).toEqual([fileC]);
+    expect(receipt.notAttemptedAttachments).toEqual([fileC]);
+    expect(receipt.replyDeliveryId).toBeDefined();
+
+    // Persistent ReplyDeliveryStore preserves unknown + UUID on B and failed on C,
+    // and never lets a late { failed: true } downgrade B from unknown to failed.
+    const deliveryStore = new ReplyDeliveryStore(f.dataDir);
+    const deliveryChatId = receipt.targetChatId ?? 'oc_test';
+    const delivery = deliveryStore.read(f.appId, receipt.messageId, deliveryChatId);
+    expect(delivery?.attachments).toMatchObject([
+      { name: 'a.txt', status: 'sent', messageId: receipt.attachmentMessageIds[0] },
+      { name: 'b.txt', status: 'unknown', errorCode: 'attachment_delivery_unknown', uuid: capturedFileUuids[1] },
+      { name: 'c.txt', status: 'failed', errorCode: 'attachment_delivery_failed' },
+    ]);
+    expect(capturedFileUuids[1]).toBe(attachmentDispatchUuid(receipt.replyDeliveryId, 1));
+    deliveryStore.record(f.appId, receipt.messageId, deliveryChatId, receipt.replyDeliveryId, 1, { failed: true });
+    expect(deliveryStore.read(f.appId, receipt.messageId, deliveryChatId)?.attachments[1]).toMatchObject({
+      status: 'unknown',
+      errorCode: 'attachment_delivery_unknown',
+      uuid: capturedFileUuids[1],
+    });
+  }, 30_000);
+
+  it('Lead 2 (videos + 429 negative): video commit-unknown 500 + cancel marks uncertain with UUID, while deterministic 429 + cancel stays definitely failed', async () => {
+    const appId = 'cli_lead2_videos_and_429';
+    registerTestBot(appId);
+    const dir = mkdtempSync(join(tmpdir(), 'lead2-video-'));
+    const store = new ReplyDeliveryStore(dir);
+    try {
+      const videoA = join(dir, 'v1.mp4');
+      const coverA = join(dir, 'v1.png');
+      const videoB = join(dir, 'v2.mp4');
+      const coverB = join(dir, 'v2.png');
+      writeFileSync(videoA, 'mp4-a');
+      writeFileSync(coverA, 'png-a');
+      writeFileSync(videoB, 'mp4-b');
+      writeFileSync(coverB, 'png-b');
+
+      // Case A: video 1 wire POST returns 500 code=2200, then bot is disabled
+      // before Attempt #1 → video 1 is uncertain (with UUID), video 2 is unattempted.
+      const deliveryId = store.begin(appId, 'om_main_v', 'oc_chat_v', [
+        { path: videoA, type: 'media' },
+        { path: videoB, type: 'media' },
+      ]);
+      let mediaPostCalls = 0;
+      const media500 = createDeferred<void>();
+      let capturedVideoUuid: string | undefined;
+      customHandler = async (req, res, record) => {
+        if (record.path === '/open-apis/im/v1/files') {
+          sendJson(res, 200, { code: 0, data: { file_key: 'fk_v1' } });
+          return;
+        }
+        if (record.path === '/open-apis/im/v1/images') {
+          sendJson(res, 200, { code: 0, data: { image_key: 'ik_v1' } });
+          return;
+        }
+        if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages' && record.bodyJson?.msg_type === 'media') {
+          mediaPostCalls += 1;
+          capturedVideoUuid = record.bodyJson.uuid as string | undefined;
+          media500.resolve();
+          sendJson(res, 500, { code: 2200, msg: 'internal error' });
+          return;
+        }
+        defaultRouteHandler(req, res, record);
+      };
+
+      let disabled = false;
+      const videoPromise = sendVideoAttachments(
+        {
+          uploadFile,
+          uploadImage,
+          beforeEffect: () => {
+            if (disabled) throw new LarkOutboundCancelledError('bot_disabled', 'bot disabled');
+          },
+          uuidForIndex: index => attachmentDispatchUuid(deliveryId, index),
+          dispatch: (content, msgType, meta) => sendMessage(
+            appId,
+            'oc_chat_v',
+            content,
+            msgType,
+            meta?.uuid,
+            undefined,
+            {
+              beforeWrite: () => {
+                if (disabled) throw new LarkOutboundCancelledError('bot_disabled', 'bot disabled');
+              },
+              onPossibleCommit: meta?.onPossibleCommit,
+            },
+          ),
+          onResult: (index, outcome) => store.record(appId, 'om_main_v', 'oc_chat_v', deliveryId, index, outcome),
+        },
+        appId,
+        [
+          { videoPath: videoA, coverPath: coverA, durationMs: 0 },
+          { videoPath: videoB, coverPath: coverB, durationMs: 0 },
+        ],
+      );
+      await media500.promise;
+      disabled = true;
+      const videoResult = await videoPromise;
+
+      expect(mediaPostCalls).toBe(1);
+      expect(uploadCalls('files')).toHaveLength(1);
+      expect(uploadCalls('images')).toHaveLength(1);
+      expect(videoResult.sent).toEqual([]);
+      expect(videoResult.uncertain).toEqual([
+        expect.objectContaining({ path: videoA, coverPath: coverA, uuid: capturedVideoUuid }),
+      ]);
+      expect(videoResult.failed).toEqual([
+        expect.objectContaining({ path: videoB, coverPath: coverB, notAttempted: true }),
+      ]);
+      expect(store.read(appId, 'om_main_v', 'oc_chat_v')?.attachments).toMatchObject([
+        { name: 'v1.mp4', status: 'unknown', errorCode: 'attachment_delivery_unknown', uuid: capturedVideoUuid },
+        { name: 'v2.mp4', status: 'failed', errorCode: 'attachment_delivery_failed' },
+      ]);
+
+      // Case B (Negative): deterministic HTTP 429 on Attempt #0 followed by
+      // cancel during backoff MUST classify file A as definitely failed (NOT uncertain).
+      requests.length = 0;
+      __testOnly_resetLarkGate();
+      const fileA = join(dir, 'f1.txt');
+      const fileB = join(dir, 'f2.txt');
+      writeFileSync(fileA, 'f1');
+      writeFileSync(fileB, 'f2');
+      const delivery429 = store.begin(appId, 'om_main_429', 'oc_chat_v', [
+        { path: fileA, type: 'file' },
+        { path: fileB, type: 'file' },
+      ]);
+      const hit429 = createDeferred<void>();
+      customHandler = async (req, res, record) => {
+        if (record.path === '/open-apis/im/v1/files') {
+          sendJson(res, 200, { code: 0, data: { file_key: 'fk_429' } });
+          return;
+        }
+        if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages') {
+          hit429.resolve();
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+          res.end(JSON.stringify({ code: 99991400, msg: 'rate limited' }));
+          return;
+        }
+        defaultRouteHandler(req, res, record);
+      };
+      let cancelled429 = false;
+      const file429Promise = sendFileAttachments(
+        {
+          uploadFile,
+          beforeEffect: () => {
+            if (cancelled429) throw new LarkOutboundCancelledError('bot_disabled', 'bot disabled');
+          },
+          uuidForIndex: index => attachmentDispatchUuid(delivery429, index),
+          dispatch: (content, msgType, meta) => sendMessage(
+            appId,
+            'oc_chat_v',
+            content,
+            msgType,
+            meta?.uuid,
+            undefined,
+            {
+              beforeWrite: () => {
+                if (cancelled429) throw new LarkOutboundCancelledError('bot_disabled', 'bot disabled');
+              },
+              onPossibleCommit: meta?.onPossibleCommit,
+            },
+          ),
+          onResult: (index, outcome) => store.record(appId, 'om_main_429', 'oc_chat_v', delivery429, index, outcome),
+        },
+        appId,
+        [fileA, fileB],
+      );
+      await hit429.promise;
+      cancelled429 = true;
+      const file429Result = await file429Promise;
+
+      expect(uploadCalls('files')).toHaveLength(1);
+      expect(file429Result.uncertain).toBeUndefined();
+      expect(file429Result.failed).toEqual([
+        expect.objectContaining({ path: fileA }),
+        expect.objectContaining({ path: fileB, notAttempted: true }),
+      ]);
+      expect(store.read(appId, 'om_main_429', 'oc_chat_v')?.attachments).toMatchObject([
+        { name: 'f1.txt', status: 'failed', errorCode: 'attachment_delivery_failed' },
+        { name: 'f2.txt', status: 'failed', errorCode: 'attachment_delivery_failed' },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('Lead 3: standalone ask card reconciles with the SAME dispatchUuid and PATCHes terminal state after commit-unknown 500 + cancel, without resending on 429 or replaced bot', async () => {
+    const appId = 'cli_lead3_standalone';
+    registerTestBot(appId);
+    setCardDispatcher(createLarkAskCardDispatcher());
+
+    // Positive: Attempt #0 hits 500 code=2200 after server-side commit, then
+    // caller cancels during gate backoff → onSettle reconciles with EXACT SAME
+    // dispatchUuid (returns deduped om_committed_3) and PATCHes terminal card.
+    const postUuids: string[] = [];
+    const patchIds: string[] = [];
+    const firstPost500 = createDeferred<void>();
+    const settledPatchDone = createDeferred<void>();
+    customHandler = async (req, res, record) => {
+      if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_root_3/reply') {
+        const uuid = String(record.bodyJson?.uuid ?? '');
+        postUuids.push(uuid);
+        if (postUuids.length === 1) {
+          firstPost500.resolve();
+          sendJson(res, 500, { code: 2200, msg: 'internal error after commit' });
+          return;
+        }
+        // Feishu UUID dedupe returns the originally committed message_id.
+        sendJson(res, 200, { code: 0, data: { message_id: 'om_committed_3', chat_id: 'oc_chat_3' } });
+        return;
+      }
+      if (record.method === 'PATCH' && record.path.startsWith('/open-apis/im/v1/messages/')) {
+        patchIds.push(record.path.split('/').pop()!);
+        settledPatchDone.resolve();
+        sendJson(res, 200, { code: 0, data: {} });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    const askPromise = registerAsk({
+      larkAppId: appId,
+      sessionId: 'sess_lead3_pos',
+      chatId: 'oc_chat_3',
+      rootMessageId: 'om_root_3',
+      originKind: 'explicit',
+      requestId: 'req-lead3-pos',
+      questions: [{ prompt: 'Confirm?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+      timeoutMs: 60_000,
+    });
+    await firstPost500.promise;
+    invalidateAll('caller cancelled during backoff');
+    const result = await askPromise;
+    expect(result.kind).toBe('invalidated');
+    await settledPatchDone.promise;
+
+    expect(postUuids).toHaveLength(2);
+    expect(postUuids[1]).toBe(postUuids[0]);
+    expect(postUuids[0]).toMatch(/^ask-/);
+    expect(patchIds).toEqual(['om_committed_3']);
+
+    // Negative A: deterministic HTTP 429 + cancel MUST NOT reconcile or PATCH.
+    resetAskBroker();
+    __testOnly_resetLarkGate();
+    setCardDispatcher(createLarkAskCardDispatcher());
+    const posts429: string[] = [];
+    const patches429: string[] = [];
+    const first429 = createDeferred<void>();
+    customHandler = async (req, res, record) => {
+      if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_root_3b/reply') {
+        posts429.push(String(record.bodyJson?.uuid ?? ''));
+        first429.resolve();
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+        res.end(JSON.stringify({ code: 99991400, msg: 'rate limited' }));
+        return;
+      }
+      if (record.method === 'PATCH') {
+        patches429.push(record.path);
+        sendJson(res, 200, { code: 0, data: {} });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    const ask429 = registerAsk({
+      larkAppId: appId,
+      sessionId: 'sess_lead3_429',
+      chatId: 'oc_chat_3',
+      rootMessageId: 'om_root_3b',
+      originKind: 'explicit',
+      requestId: 'req-lead3-429',
+      questions: [{ prompt: 'Rate limited?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+      timeoutMs: 60_000,
+    });
+    await first429.promise;
+    invalidateAll('cancelled during 429');
+    expect((await ask429).kind).toBe('invalidated');
+    await new Promise(r => setTimeout(r, 80));
+    expect(posts429).toHaveLength(1);
+    expect(patches429).toEqual([]);
+
+    // Negative B: commit-unknown 500 followed by bot client replacement + cancel
+    // MUST NOT reconcile through the replaced bot client.
+    resetAskBroker();
+    __testOnly_resetLarkGate();
+    setCardDispatcher(createLarkAskCardDispatcher());
+    let postsReplaced = 0;
+    const hit500Replaced = createDeferred<void>();
+    customHandler = async (req, res, record) => {
+      if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_root_3c/reply') {
+        postsReplaced += 1;
+        hit500Replaced.resolve();
+        sendJson(res, 500, { code: 2200, msg: 'internal error' });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    const askReplaced = registerAsk({
+      larkAppId: appId,
+      sessionId: 'sess_lead3_replaced',
+      chatId: 'oc_chat_3',
+      rootMessageId: 'om_root_3c',
+      originKind: 'explicit',
+      requestId: 'req-lead3-replaced',
+      questions: [{ prompt: 'Replaced bot?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+      timeoutMs: 60_000,
+    });
+    await hit500Replaced.promise;
+    registerTestBot(appId, { larkAppSecret: 'sec_rotated_lead3' });
+    invalidateAll('cancelled after bot client replaced');
+    expect((await askReplaced).kind).toBe('invalidated');
+    await new Promise(r => setTimeout(r, 80));
+    expect(postsReplaced).toBe(1);
+  }, 30_000);
+
+  it('Lead 4: unified reply-card ask reconciles pendingCreate under the same brc_ UUID and PATCHes terminal state after 500 + cancel, while 429 + cancel stays uncreated', async () => {
+    const appId = 'cli_lead4_unified';
+    registerTestBot(appId);
+    setCardDispatcher(createLarkAskCardDispatcher());
+    const dataDir = mkdtempSync(join(tmpdir(), 'lead4-unified-'));
+    const prevDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    try {
+      const store = new TurnReplyCardStore(dataDir);
+      // Positive: initial create returns 500 code=2200 → pendingCreate stays on
+      // disk → caller cancels during backoff → onSettle replays pendingCreate
+      // with the EXACT SAME brc_ UUID and PATCHes the settled ask result.
+      const key500 = { larkAppId: appId, sessionId: 'sess_lead4_500', turnId: 'om_turn_lead4_500' };
+      await store.prepare(key500, { chatId: 'oc_chat_4', rootId: 'om_root_4', mode: 'unified' });
+
+      const postUuids500: string[] = [];
+      const patchIds500: string[] = [];
+      const hit500 = createDeferred<void>();
+      const patchDone500 = createDeferred<void>();
+      customHandler = async (req, res, record) => {
+        if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_root_4/reply') {
+          postUuids500.push(String(record.bodyJson?.uuid ?? ''));
+          if (postUuids500.length === 1) {
+            hit500.resolve();
+            sendJson(res, 500, { code: 2200, msg: 'internal error after commit' });
+            return;
+          }
+          sendJson(res, 200, { code: 0, data: { message_id: 'om_rc_committed_4', chat_id: 'oc_chat_4' } });
+          return;
+        }
+        if (record.method === 'PATCH' && record.path.startsWith('/open-apis/im/v1/messages/')) {
+          patchIds500.push(record.path.split('/').pop()!);
+          patchDone500.resolve();
+          sendJson(res, 200, { code: 0, data: {} });
+          return;
+        }
+        defaultRouteHandler(req, res, record);
+      };
+
+      const ask500 = registerAsk({
+        larkAppId: appId,
+        sessionId: 'sess_lead4_500',
+        chatId: 'oc_chat_4',
+        rootMessageId: 'om_root_4',
+        originKind: 'explicit',
+        requestId: 'req-lead4-500',
+        replyCardTarget: { turnId: 'om_turn_lead4_500' },
+        questions: [{ prompt: 'Approve unified?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+        timeoutMs: 60_000,
+      });
+      await hit500.promise;
+      invalidateAll('caller cancelled after commit-unknown 500');
+      expect((await ask500).kind).toBe('invalidated');
+      await patchDone500.promise;
+
+      expect(postUuids500).toHaveLength(2);
+      expect(postUuids500[1]).toBe(postUuids500[0]);
+      expect(postUuids500[0]).toMatch(/^brc_/);
+      expect(patchIds500).toEqual(['om_rc_committed_4']);
+      const settledRec = store.read(key500);
+      expect(settledRec?.messageId).toBe('om_rc_committed_4');
+      expect(settledRec?.pendingCreate).toBeUndefined();
+      expect(settledRec?.asks?.map(a => a.result?.kind)).toEqual(['invalidated']);
+
+      // Negative: deterministic HTTP 429 on initial create + synchronous cancel
+      // during backoff MUST roll back pendingCreate and send 0 reconcile POSTs / 0 PATCHes.
+      resetAskBroker();
+      __testOnly_resetLarkGate();
+      setCardDispatcher(createLarkAskCardDispatcher());
+      const key429 = { larkAppId: appId, sessionId: 'sess_lead4_429', turnId: 'om_turn_lead4_429' };
+      await store.prepare(key429, { chatId: 'oc_chat_4', rootId: 'om_root_4b', mode: 'unified' });
+      let posts429 = 0;
+      let patches429 = 0;
+      const hit429 = createDeferred<void>();
+      customHandler = async (req, res, record) => {
+        if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_root_4b/reply') {
+          posts429 += 1;
+          hit429.resolve();
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+          res.end(JSON.stringify({ code: 99991400, msg: 'rate limited' }));
+          return;
+        }
+        if (record.method === 'PATCH') {
+          patches429 += 1;
+          sendJson(res, 200, { code: 0, data: {} });
+          return;
+        }
+        defaultRouteHandler(req, res, record);
+      };
+
+      const ask429 = registerAsk({
+        larkAppId: appId,
+        sessionId: 'sess_lead4_429',
+        chatId: 'oc_chat_4',
+        rootMessageId: 'om_root_4b',
+        originKind: 'explicit',
+        requestId: 'req-lead4-429',
+        replyCardTarget: { turnId: 'om_turn_lead4_429' },
+        questions: [{ prompt: 'Rate limited unified?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+        timeoutMs: 60_000,
+      });
+      await hit429.promise;
+      invalidateAll('caller cancelled during 429 backoff');
+      expect((await ask429).kind).toBe('invalidated');
+      await new Promise(r => setTimeout(r, 120));
+      expect(posts429).toBe(1);
+      expect(patches429).toBe(0);
+      const rec429 = store.read(key429);
+      expect(rec429?.messageId).toBeUndefined();
+      expect(rec429?.pendingCreate).toBeUndefined();
+    } finally {
+      config.session.dataDir = prevDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('Lead 5: protectedFinalReceipt returns completed local receipts after abort/client swap/apiOnly and never masks uncertain state behind abort or client_replaced', async () => {
+    const appId = 'cli_lead5_protected';
+    registerTestBot(appId);
+    const dataDir = mkdtempSync(join(tmpdir(), 'lead5-protected-'));
+    const prevDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    try {
+      const store = new ProtectedResultStore(dataDir);
+      const completedCtx = {
+        appId,
+        pluginId: 'ref-plugin',
+        sessionId: 'sess_lead5',
+        turnId: 'om_turn_completed',
+        ownerUnionId: 'on_owner',
+        chatId: 'oc_chat_5',
+      };
+      store.begin(completedCtx, 'del_completed', 'a'.repeat(64));
+      store.update(completedCtx, 'del_completed', {
+        status: 'delivered',
+        message: { messageId: 'om_completed_local', kind: 'primary' },
+      });
+      const completedHookCtx = { sessionId: 'sess_lead5', turnId: 'om_turn_completed', protectedFinal: true };
+
+      const abortedCtrl = new AbortController();
+      abortedCtrl.abort(new Error('caller cancelled'));
+
+      // 1. Pre-aborted signal on sendMessage & replyMessage returns local receipt with 0 wire calls.
+      expect(await sendMessage(appId, 'oc_chat_5', 'body', 'text', 'u1', completedHookCtx, { signal: abortedCtrl.signal }))
+        .toBe('om_completed_local');
+      expect(await replyMessage(appId, 'om_root_5', 'body', 'text', true, 'u2', completedHookCtx, { signal: abortedCtrl.signal }))
+        .toBe('om_completed_local');
+
+      // 2. Client replaced during beforeWrite (when completed in beforeWrite or already completed) still returns receipt.
+      const swapCtx = { ...completedCtx, turnId: 'om_turn_swap_before_write' };
+      store.begin(swapCtx, 'del_swap', 'b'.repeat(64));
+      const swapHookCtx = { sessionId: 'sess_lead5', turnId: 'om_turn_swap_before_write', protectedFinal: true };
+      const sendAfterSwap = await sendMessage(appId, 'oc_chat_5', 'body', 'text', 'u3', swapHookCtx, {
+        beforeWrite: () => {
+          store.update(swapCtx, 'del_swap', {
+            status: 'delivered',
+            message: { messageId: 'om_completed_in_before_write', kind: 'primary' },
+          });
+          registerTestBot(appId, { larkAppSecret: 'sec_swapped_5' });
+        },
+      });
+      expect(sendAfterSwap).toBe('om_completed_in_before_write');
+
+      const replyAfterSwap = await replyMessage(appId, 'om_root_5', 'body', 'text', true, 'u4', completedHookCtx, {
+        beforeWrite: () => {
+          registerTestBot(appId, { larkAppSecret: 'sec_swapped_5b' });
+        },
+      });
+      expect(replyAfterSwap).toBe('om_completed_local');
+
+      // 3. Already-completed receipt returns even if bot flipped apiOnly.
+      getBot(appId).config.apiOnly = true;
+      expect(await sendMessage(appId, 'oc_chat_5', 'body', 'text', 'u5', completedHookCtx)).toBe('om_completed_local');
+      getBot(appId).config.apiOnly = false;
+
+      // 4. Negative: UNCERTAIN protected final MUST surface 'protected_final_delivery_uncertain'
+      //    instead of being masked by AbortError or client_replaced.
+      const uncertainCtx = { ...completedCtx, turnId: 'om_turn_uncertain' };
+      store.begin(uncertainCtx, 'del_uncertain', 'c'.repeat(64));
+      store.update(uncertainCtx, 'del_uncertain', { status: 'unknown' });
+      const uncertainHookCtx = { sessionId: 'sess_lead5', turnId: 'om_turn_uncertain', protectedFinal: true };
+
+      await expect(sendMessage(appId, 'oc_chat_5', 'body', 'text', 'u6', uncertainHookCtx, { signal: abortedCtrl.signal }))
+        .rejects.toThrow('protected_final_delivery_uncertain');
+      await expect(replyMessage(appId, 'om_root_5', 'body', 'text', true, 'u7', uncertainHookCtx, { signal: abortedCtrl.signal }))
+        .rejects.toThrow('protected_final_delivery_uncertain');
+      await expect(sendMessage(appId, 'oc_chat_5', 'body', 'text', 'u8', uncertainHookCtx, {
+        beforeWrite: () => { registerTestBot(appId, { larkAppSecret: 'sec_swapped_uncertain' }); },
+      })).rejects.toThrow('protected_final_delivery_uncertain');
+      await expect(replyMessage(appId, 'om_root_5', 'body', 'text', true, 'u9', uncertainHookCtx, {
+        beforeWrite: () => { registerTestBot(appId, { larkAppSecret: 'sec_swapped_uncertain_reply' }); },
+      })).rejects.toThrow('protected_final_delivery_uncertain');
+
+      // 5. Negative: fresh non-completed protected final STILL cancels on aborted signal / client swap.
+      const freshHookCtx = { sessionId: 'sess_lead5', turnId: 'om_turn_fresh', protectedFinal: true };
+      await expect(sendMessage(appId, 'oc_chat_5', 'body', 'text', 'u10', freshHookCtx, { signal: abortedCtrl.signal }))
+        .rejects.toThrow('caller cancelled');
+      await expect(sendMessage(appId, 'oc_chat_5', 'body', 'text', 'u11', freshHookCtx, {
+        beforeWrite: () => { registerTestBot(appId, { larkAppSecret: 'sec_swapped_fresh' }); },
+      })).rejects.toMatchObject({ name: 'LarkOutboundCancelledError', code: 'client_replaced' });
+
+      expect(requests).toHaveLength(0);
+    } finally {
+      config.session.dataDir = prevDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Lead 6: real loadBotConfigs() transient JSON parse failure retries briefly and recovers, while persistent JSON corruption or invalid schema fails closed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lead6-json-retry-'));
+    const botsFile = join(dir, 'bots.json');
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsFile;
+    try {
+      const validPayload = JSON.stringify([{
+        larkAppId: 'cli_lead6_real_loader',
+        larkAppSecret: 'sec_lead6',
+        cliId: 'codex',
+        openApiBaseUrl: FAKE_ORIGIN,
+      }]);
+      writeFileSync(botsFile, validPayload);
+
+      const snapshot = captureCliSendBotSnapshot('cli_lead6_real_loader', { loadConfigs: loadBotConfigs });
+      expect(snapshot).toBeDefined();
+
+      // Positive: transient truncated JSON on read #1, valid JSON restored before retry #2.
+      writeFileSync(botsFile, '[{"larkAppId": "cli_lead6_real_loader",');
+      let transientCalls = 0;
+      const transientGuard = createCliSendLivenessGuard({
+        botSnapshot: snapshot,
+        deps: {
+          loadConfigs: () => {
+            transientCalls += 1;
+            try {
+              return loadBotConfigs();
+            } catch (err) {
+              if (transientCalls === 1) writeFileSync(botsFile, validPayload);
+              throw err;
+            }
+          },
+        },
+      });
+      await expect(transientGuard()).resolves.toBeUndefined();
+      expect(transientCalls).toBe(2);
+
+      // Negative A: persistent invalid JSON across all bounded retries fails closed.
+      writeFileSync(botsFile, '{"broken":');
+      let persistentCalls = 0;
+      const persistentGuard = createCliSendLivenessGuard({
+        botSnapshot: snapshot,
+        deps: {
+          loadConfigs: () => {
+            persistentCalls += 1;
+            return loadBotConfigs();
+          },
+        },
+      });
+      await expect(persistentGuard()).rejects.toMatchObject({
+        name: 'LarkOutboundCancelledError',
+        code: 'bot_identity_changed',
+      });
+      expect(persistentCalls).toBe(3);
+
+      // Negative B: valid JSON with invalid schema fails closed immediately (0 retries).
+      writeFileSync(botsFile, JSON.stringify([{ badField: true }]));
+      let schemaCalls = 0;
+      const schemaGuard = createCliSendLivenessGuard({
+        botSnapshot: snapshot,
+        deps: {
+          loadConfigs: () => {
+            schemaCalls += 1;
+            return loadBotConfigs();
+          },
+        },
+      });
+      await expect(schemaGuard()).rejects.toMatchObject({
+        name: 'LarkOutboundCancelledError',
+        code: 'bot_identity_changed',
+      });
+      expect(schemaCalls).toBe(1);
+    } finally {
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Adversarial hardening: pure-video primary preserves TurnSendLedger bts_ UUID across retries and stops multi-video send on commit-unknown primary', async () => {
+    const f = createCliSendFixture('cli_adv_pure_video');
+    const v0 = join(f.root, 'v0.mp4');
+    const c0 = join(f.root, 'c0.png');
+    const v1 = join(f.root, 'v1.mp4');
+    const c1 = join(f.root, 'c1.png');
+    writeFileSync(v0, 'mp4-0');
+    writeFileSync(c0, 'png-0');
+    writeFileSync(v1, 'mp4-1');
+    writeFileSync(c1, 'png-1');
+
+    const ledger = new TurnSendLedger(f.dataDir);
+    ledger.enableHandoffFence({ larkAppId: f.appId, sessionId: f.sessionId, turnId: f.turnId }, false);
+
+    const mediaUuids: string[] = [];
+    let mediaPosts = 0;
+    customHandler = async (req, res, record) => {
+      if (record.path === '/open-apis/im/v1/files') {
+        sendJson(res, 200, { code: 0, data: { file_key: `fk_${uploadCalls('files').length}` } });
+        return;
+      }
+      if (record.path === '/open-apis/im/v1/images') {
+        sendJson(res, 200, { code: 0, data: { image_key: `ik_${uploadCalls('images').length}` } });
+        return;
+      }
+      if (record.method === 'POST' && record.path.startsWith('/open-apis/im/v1/messages') && record.bodyJson?.msg_type === 'media') {
+        mediaPosts += 1;
+        mediaUuids.push(String(record.bodyJson.uuid ?? ''));
+        if (mediaPosts === 1) {
+          sendJson(res, 500, { code: 2200, msg: 'internal server error' });
+          return;
+        }
+        sendJson(res, 200, { code: 0, data: { message_id: `om_vid_${mediaPosts}`, chat_id: 'oc_test' } });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    // Run 1: multi-video pure-video final where v0 hits commit-unknown 500 with
+    // gate retries disabled → must exit non-zero, NEVER dispatch v1 or promote v1.
+    const run1 = await f.runAsync(
+      ['--response-kind', 'final', '--videos', v0, '--video-covers', c0, '--videos', v1, '--video-covers', c1, '--no-mention'],
+      { BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS: '0' },
+    ).done;
+    expect(run1.code).not.toBe(0);
+    expect(mediaPosts).toBe(1);
+    expect(uploadCalls('files')).toHaveLength(1);
+    expect(mediaUuids[0]).toMatch(/^bts_/);
+
+    // Run 2: retrying the exact same pure-video final command MUST reuse the exact same TurnSendLedger bts_ UUID!
+    const run2 = await f.runAsync(
+      ['--response-kind', 'final', '--videos', v0, '--video-covers', c0, '--videos', v1, '--video-covers', c1, '--no-mention'],
+      { BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS: '0' },
+    ).done;
+    expect(run2.code, run2.stderr).toBe(0);
+    expect(mediaPosts).toBe(3);
+    expect(mediaUuids[1]).toBe(mediaUuids[0]);
+    expect(mediaUuids[2]).toMatch(/^bra_/);
+  }, 30_000);
+
+  it('Adversarial hardening: standalone ask does not duplicate reconcile POST/PATCH when a slow in-flight Attempt #2 returns 500 after onSettle #1', async () => {
+    const appId = 'cli_adv_dup_reconcile';
+    registerTestBot(appId);
+    setCardDispatcher(createLarkAskCardDispatcher());
+
+    let replyCount = 0;
+    let patchCount = 0;
+    const secondAttemptInFlight = createDeferred<void>();
+    const releaseSecondAttempt = createDeferred<void>();
+    const firstPatchDone = createDeferred<void>();
+
+    customHandler = async (req, res, record) => {
+      if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_root_adv3/reply') {
+        replyCount += 1;
+        if (replyCount === 1) {
+          sendJson(res, 500, { code: 2200, msg: 'attempt 1 unknown' });
+          return;
+        }
+        if (replyCount === 2) {
+          secondAttemptInFlight.resolve();
+          await releaseSecondAttempt.promise;
+          sendJson(res, 500, { code: 2200, msg: 'late attempt 2 500' });
+          return;
+        }
+        sendJson(res, 200, { code: 0, data: { message_id: 'om_adv3_committed', chat_id: 'oc_adv3' } });
+        return;
+      }
+      if (record.method === 'PATCH' && record.path === '/open-apis/im/v1/messages/om_adv3_committed') {
+        patchCount += 1;
+        firstPatchDone.resolve();
+        sendJson(res, 200, { code: 0, data: {} });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    const askPromise = registerAsk({
+      larkAppId: appId,
+      sessionId: 'sess_adv3',
+      chatId: 'oc_adv3',
+      rootMessageId: 'om_root_adv3',
+      originKind: 'explicit',
+      requestId: 'req-adv3-dup',
+      questions: [{ prompt: 'Confirm?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+      timeoutMs: 60_000,
+    });
+
+    await secondAttemptInFlight.promise;
+    invalidateAll('cancelled while attempt 2 in flight');
+    expect((await askPromise).kind).toBe('invalidated');
+    await firstPatchDone.promise;
+    expect(replyCount).toBe(3);
+    expect(patchCount).toBe(1);
+
+    // Now release the slow Attempt #2 HTTP 500: must NOT trigger a duplicate reconcile POST or PATCH!
+    releaseSecondAttempt.resolve();
+    await new Promise(r => setTimeout(r, 100));
+    expect(replyCount).toBe(3);
+    expect(patchCount).toBe(1);
+  }, 30_000);
+
+  it('Adversarial hardening: GET 500 during invisible-root fallback never counts as a committed POST, apiOnly surfaces uncertain protected final, unified ask rolls back on apiOnly, and canRegisterBotConfig matches registerBot', async () => {
+    const appId = 'cli_adv_misc';
+    registerTestBot(appId);
+    rememberVisibleThreadMessage(appId, 'om_invis_root', 'om_visible_child');
+
+    // 1. 230050 invisible-root POST + GET 500 fallback + cancel: NOT uncertain, NO spurious reconcile POST.
+    let postHits = 0;
+    let getHits = 0;
+    const get500Arrived = createDeferred<void>();
+    customHandler = async (req, res, record) => {
+      if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_invis_root/reply') {
+        postHits += 1;
+        sendJson(res, 400, { code: 230050, msg: 'invisible root' });
+        return;
+      }
+      if (record.method === 'GET' && record.path === '/open-apis/im/v1/messages/om_visible_child') {
+        getHits += 1;
+        get500Arrived.resolve();
+        sendJson(res, 500, { code: 2200, msg: 'get lookup 500' });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    setCardDispatcher(createLarkAskCardDispatcher());
+    const invisAsk = registerAsk({
+      larkAppId: appId,
+      sessionId: 'sess_invis',
+      chatId: 'oc_invis',
+      rootMessageId: 'om_invis_root',
+      originKind: 'explicit',
+      requestId: 'req-invis-get500',
+      questions: [{ prompt: 'Invisible root?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+      timeoutMs: 60_000,
+    });
+    await get500Arrived.promise;
+    invalidateAll('cancelled during fallback GET backoff');
+    expect((await invisAsk).kind).toBe('invalidated');
+    await new Promise(r => setTimeout(r, 80));
+    expect(postHits).toBe(1);
+    expect(getHits).toBe(1);
+
+    // 2. apiOnly: true + uncertain ProtectedResultStore surfaces protected_final_delivery_uncertain (not LarkTransportDisabledError).
+    const dataDir = mkdtempSync(join(tmpdir(), 'adv-misc-'));
+    const prevDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    try {
+      const store = new ProtectedResultStore(dataDir);
+      const ctx = {
+        appId,
+        pluginId: 'ref-plugin',
+        sessionId: 'sess_adv_api_only',
+        turnId: 'om_turn_adv_uncertain',
+        ownerUnionId: 'on_owner',
+        chatId: 'oc_adv',
+      };
+      store.begin(ctx, 'del_adv_u', 'd'.repeat(64));
+      store.update(ctx, 'del_adv_u', { status: 'unknown' });
+      const hookCtx = { sessionId: 'sess_adv_api_only', turnId: 'om_turn_adv_uncertain', protectedFinal: true };
+      getBot(appId).config.apiOnly = true;
+      await expect(sendMessage(appId, 'oc_adv', 'body', 'text', 'u_adv1', hookCtx))
+        .rejects.toThrow('protected_final_delivery_uncertain');
+      await expect(replyMessage(appId, 'om_root_adv', 'body', 'text', true, 'u_adv2', hookCtx))
+        .rejects.toThrow('protected_final_delivery_uncertain');
+      getBot(appId).config.apiOnly = false;
+
+      // 3. Unified reply-card Ask flips apiOnly=true during 429 backoff → rolls back pendingCreate quickly with 0 retry waste.
+      __testOnly_resetLarkGate();
+      const rcStore = new TurnReplyCardStore(dataDir);
+      const rcKey = { larkAppId: appId, sessionId: 'sess_adv_rc', turnId: 'om_turn_adv_rc' };
+      await rcStore.prepare(rcKey, { chatId: 'oc_adv', rootId: 'om_root_adv_rc', mode: 'unified' });
+      const rc429 = createDeferred<void>();
+      customHandler = async (req, res, record) => {
+        if (record.method === 'POST' && record.path === '/open-apis/im/v1/messages/om_root_adv_rc/reply') {
+          rc429.resolve();
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+          res.end(JSON.stringify({ code: 99991400, msg: 'rate limited' }));
+          return;
+        }
+        defaultRouteHandler(req, res, record);
+      };
+      const startMs = Date.now();
+      const pubPromise = publishReplyCardAsk({
+        askId: 'ask-adv-apionly',
+        nonce: 'nonce-adv',
+        larkAppId: appId,
+        chatId: 'oc_adv',
+        rootMessageId: 'om_root_adv_rc',
+        sessionId: 'sess_adv_rc',
+        originKind: 'explicit',
+        requestId: 'req-adv-apionly',
+        createdAt: Date.now(),
+        deadlineAt: Date.now() + 60_000,
+        settled: false,
+        selections: [[]],
+        replyCardTarget: { turnId: 'om_turn_adv_rc' },
+        questions: [{ prompt: 'apiOnly test?', options: [{ key: 'y', label: 'Yes' }], multiSelect: false }],
+      });
+      await rc429.promise;
+      getBot(appId).config.apiOnly = true;
+      await expect(pubPromise).rejects.toMatchObject({ name: 'AskDispatchError', retryable: false });
+      expect(Date.now() - startMs).toBeLessThan(2_500);
+      expect(rcStore.read(rcKey)?.pendingCreate).toBeUndefined();
+      getBot(appId).config.apiOnly = false;
+    } finally {
+      config.session.dataDir = prevDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+
+    // 4. canRegisterBotConfig rejects empty direct secret and relative hosted credentialRef just like registerBot.
+    expect(canRegisterBotConfig({
+      larkAppId: 'cli_empty_sec',
+      larkAppSecret: '',
+      cliId: 'codex',
+    })).toBe(false);
+    expect(canRegisterBotConfig({
+      larkAppId: 'cli_rel_hosted',
+      larkAppSecret: '',
+      cliId: 'codex',
+      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef: 'relative/cred.json' },
+    })).toBe(false);
+    expect(canRegisterBotConfig({
+      larkAppId: 'cli_valid_direct',
+      larkAppSecret: 'sec_ok',
+      cliId: 'codex',
+    })).toBe(true);
+  }, 30_000);
 });

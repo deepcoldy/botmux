@@ -758,7 +758,14 @@ function sendCardForAsk(ask: InternalPending): void {
         const msg = err instanceof Error ? err.message : String(err);
         if (err instanceof AskDispatchError && err.releasedBySettle) {
           // The dispatcher released this send because the ask settled; nothing
-          // is waiting on this card, so it is not a delivery failure.
+          // is waiting on this card, so it is not a delivery failure. If a wire
+          // card POST may already have committed before release, re-trigger
+          // onSettle so the IM layer can reconcile the same dispatchUuid and
+          // PATCH any committed card to its terminal state.
+          const cur = pending.get(ask.askId);
+          if (err.mayHaveCommitted && cur?.settled && cur.terminalResult && !cur.cardMessageId) {
+            notifyOnSettle(cur, cur.terminalResult);
+          }
           logger.debug(`ask-broker: ${ask.askId} card dispatch released after the ask settled: ${msg}`);
           return;
         }

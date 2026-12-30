@@ -516,19 +516,23 @@ export class AskDispatchError extends Error {
   readonly code?: string;
   /** The dispatcher released this pending send because the broker settled the
    *  ask (its `onSettle` ran). Nothing is waiting on the card any more, so the
-   *  broker does not record it as a delivery failure. Only the native gateway
-   *  dispatcher sets this; every other failure is reported as before. */
+   *  broker does not record it as a delivery failure. */
   readonly releasedBySettle: boolean;
+  /** True when the card POST itself hit the wire with a commit-unknown outcome
+   *  (5xx / timeout / 2200 / 230049) before releasing or failing. Never set for
+   *  pre-wire cancels, attachment uploads, or deterministic 4xx/429 rejections. */
+  readonly mayHaveCommitted: boolean;
   constructor(
     message: string,
     retryable: boolean,
-    options: { releasedBySettle?: boolean; code?: string } = {},
+    options: { releasedBySettle?: boolean; code?: string; mayHaveCommitted?: boolean } = {},
   ) {
     super(message);
     this.name = 'AskDispatchError';
     this.retryable = retryable;
     this.code = options.code;
     this.releasedBySettle = options.releasedBySettle === true;
+    this.mayHaveCommitted = options.mayHaveCommitted === true;
   }
 }
 

@@ -80,16 +80,44 @@ export function replyCardAskCanAct(ask: PendingAsk, messageId: string | undefine
     && record.asks?.some(entry => entry.ask.askId === ask.askId && entry.ask.nonce === ask.nonce) === true;
 }
 
-/** True when the ask's target unified reply card already has a confirmed Feishu message_id. */
-export function hasPublishedReplyCardForAsk(ask: PendingAsk): boolean {
-  if (!ask.replyCardTarget) return false;
+/** Classify the ask's target unified reply card state for settlement:
+ *  - `'published'`: confirmed Feishu `messageId` exists
+ *  - `'pending_create'`: no `messageId` yet, but an unresolved `pendingCreate`
+ *    whose prior wire POST may have committed exists on disk
+ *  - `'none'`: neither exists (e.g. rolled back on pre-wire cancel or never sent). */
+export function replyCardAskSettlementState(ask: PendingAsk): 'published' | 'pending_create' | 'none' {
+  if (!ask.replyCardTarget) return 'none';
   try {
     const store = new TurnReplyCardStore(config.session.dataDir);
     const key = { larkAppId: ask.larkAppId, sessionId: ask.sessionId, ...ask.replyCardTarget };
-    return Boolean(store.read(key)?.messageId);
+    const record = store.read(key);
+    if (record?.messageId) return 'published';
+    if (record?.pendingCreate) return 'pending_create';
+    return 'none';
   } catch {
-    return false;
+    return 'none';
   }
+}
+
+/** Settle a unified reply-card Ask ONLY if the card already has a confirmed
+ *  `messageId` or an unresolved `pendingCreate` (checked under the store's
+ *  write lock so a concurrent pre-wire cancellation rollback never creates a
+ *  brand-new card). */
+export async function settleReplyCardAsk(
+  ask: PendingAsk,
+  result: AskResult,
+): Promise<string | undefined> {
+  if (!ask.replyCardTarget) return undefined;
+  const messageId = await publishReplyCardAsk(
+    ask,
+    result,
+    false,
+    false,
+    undefined,
+    undefined,
+    { existingOnly: true },
+  );
+  return messageId || undefined;
 }
 
 /** Re-read broker state inside the same lock used by CLI/worker publishers.
@@ -101,6 +129,7 @@ export async function publishReplyCardAsk(
   forcePatch = false,
   isLive?: () => boolean,
   signal?: AbortSignal,
+  options?: { existingOnly?: boolean },
 ): Promise<string> {
   if (!ask.replyCardTarget) throw new Error('Missing reply-card Ask target');
   const store = new TurnReplyCardStore(config.session.dataDir);
@@ -126,7 +155,10 @@ export async function publishReplyCardAsk(
     }
     const record = store.read(key);
     const bot = getBot(ask.larkAppId);
-    if (!record || record.chatId !== ask.chatId || bot.config.apiOnly) {
+    if (bot.config.apiOnly) {
+      throw new AskDispatchError('Ask bot transport disabled', false);
+    }
+    if (!record || record.chatId !== ask.chatId) {
       throw new Error('Ask reply-card destination unavailable');
     }
     if (hasRegisteredBot && (bot.client !== expectedBotClient || bot.uploadClient !== expectedBotUploadClient)) {
@@ -247,22 +279,36 @@ export async function publishReplyCardAsk(
         groupContextAuthorOrigin = !latest.cardMessageId && !latest.settled && !latest.result && !result
           && !confirmEmptyArmed && !forcePatch && record && !record.finalCard && !replyCardIsTerminal(record)
           ? latest.replyCardTarget?.groupContextAuthorOrigin : undefined;
-        return { kind: 'ask', entry: { ask: latest, result: latest.result ?? result,
-          confirmEmptyArmed: confirmEmptyArmed && !!latest.selections?.every(keys => keys.length === 0) } };
+        return {
+          kind: 'ask',
+          entry: {
+            ask: latest,
+            result: latest.result ?? result,
+            confirmEmptyArmed: confirmEmptyArmed && !!latest.selections?.every(keys => keys.length === 0),
+          },
+          ...(options?.existingOnly ? { existingOnly: true } : {}),
+        };
       }, transport);
+      if (options?.existingOnly && !delivered.delivered && !delivered.messageId) return '';
       if (!delivered.messageId) throw new Error('Ask reply card was not delivered');
       return delivered.messageId;
     } catch (error) {
       if (isCancelError(error)) {
         if ((isLive && !isLive()) || signal?.aborted) {
-          throw new AskDispatchError('Ask no longer pending', false, { releasedBySettle: true });
+          throw new AskDispatchError('Ask no longer pending', false, {
+            releasedBySettle: true,
+            ...(writeMayHaveCommitted ? { mayHaveCommitted: true } : {}),
+          });
         }
         throw error;
       }
       if (attempt >= 2 || store.read(key)?.withdrawn) throw error;
       await sleepAbortable(attempt === 0 ? 800 : 2000);
       if ((isLive && !isLive()) || signal?.aborted) {
-        throw new AskDispatchError('Ask no longer pending', false, { releasedBySettle: true });
+        throw new AskDispatchError('Ask no longer pending', false, {
+          releasedBySettle: true,
+          ...(writeMayHaveCommitted ? { mayHaveCommitted: true } : {}),
+        });
       }
     }
   }

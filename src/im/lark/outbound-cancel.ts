@@ -59,6 +59,13 @@ export function isLarkTransportDisabledError(err: unknown): boolean {
  */
 export function wireRejectionMayHaveCommitted(err: unknown): boolean {
   if (!err || typeof err !== 'object') return true;
+  // A read-only HTTP GET (e.g. topic availability or invisible-root fallback
+  // lookup) can never create or patch a message on Feishu, even if it fails
+  // with HTTP 5xx or a network timeout.
+  const method = (err as { config?: { method?: unknown } }).config?.method;
+  if (typeof method === 'string' && method.toUpperCase() === 'GET') {
+    return false;
+  }
   const code = extractLarkBusinessCode(err);
   if (code === LARK_CODE_MESSAGE_INTERNAL_ERROR || code === LARK_CODE_MESSAGE_BEING_SENT) {
     return true;

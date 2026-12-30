@@ -496,6 +496,28 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
 
+/** Pure local pre-gate lookup for an ALREADY completed protected final receipt.
+ *  Returns the messageId when a completed final exists with no uncertain record;
+ *  leaves pending/unknown records to be evaluated after `beforeWrite` (or
+ *  immediately if `signal` is already aborted, so cancel/client-replace checks
+ *  never mask either a completed local receipt or an uncertain final state). */
+function protectedCompletedFinalReceiptBeforeGate(
+  larkAppId: string,
+  hookContext: Record<string, unknown> | undefined,
+  signal?: AbortSignal,
+): string | undefined {
+  if (hookContext?.protectedFinal !== true || typeof hookContext.sessionId !== 'string'
+    || typeof hookContext.turnId !== 'string') return undefined;
+  const store = new ProtectedResultStore(config.session.dataDir);
+  if (store.hasUncertainFinal(larkAppId, hookContext.sessionId, hookContext.turnId)) {
+    let transportDisabled = false;
+    try { transportDisabled = getBot(larkAppId).config.apiOnly === true; } catch { /* unregistered */ }
+    if (signal?.aborted || transportDisabled) throw new Error('protected_final_delivery_uncertain');
+    return undefined;
+  }
+  return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
+}
+
 // First request body + delivery identity/binding observed per wire idempotency
 // UUID. On an idempotent UUID replay the provider may return only the original
 // message id (no body); the current attempt's body can differ and was never
@@ -766,6 +788,8 @@ export async function sendMessage(
   hookContext?: Record<string, unknown>,
   options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void; requireExactText?: boolean },
 ): Promise<string> {
+  const preCompleted = protectedCompletedFinalReceiptBeforeGate(larkAppId, hookContext, options?.signal);
+  if (preCompleted) return preCompleted;
   assertLarkTransport(larkAppId, 'sendMessage');
   const expectedClient = snapshotBotClient(larkAppId, 'client');
   const approvedText = content;
@@ -775,26 +799,30 @@ export async function sendMessage(
   if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
-  return executeWithLarkGate(larkAppId, 'sendMessage', async (gateCtx) => {
-    // A retry gets a new cache after the gate wait, never a previous attempt's
-    // available result. Destination and source checks may share this lookup.
-    const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
-    if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
-    if (options?.signal?.aborted) {
-      gateCtx.skipQuotaRecovery();
-      throw new LarkOutboundCancelledError('aborted', 'Outbound message send aborted before dispatch', { cause: options.signal.reason });
-    }
-    try {
-      assertBotClientCurrent(larkAppId, 'client', expectedClient, 'sendMessage');
-    } catch (err) {
-      gateCtx.skipQuotaRecovery();
-      throw err;
-    }
-    const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) {
-      gateCtx.skipQuotaRecovery();
-      return completed;
-    }
+  try {
+    return await executeWithLarkGate(larkAppId, 'sendMessage', async (gateCtx) => {
+      // A retry gets a new cache after the gate wait, never a previous attempt's
+      // available result. Destination and source checks may share this lookup.
+      const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
+      if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
+      // Local protected-final receipt/uncertainty takes precedence over cancel
+      // or client-replacement checks: never mask an already-completed receipt
+      // or an uncertain protected-final state behind AbortError / client_replaced.
+      const completed = protectedFinalReceipt(larkAppId, hookContext);
+      if (completed) {
+        gateCtx.skipQuotaRecovery();
+        return completed;
+      }
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound message send aborted before dispatch', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'sendMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -889,6 +917,14 @@ export async function sendMessage(
     ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
   });
+  } catch (err) {
+    // If aborted during token-bucket / backoff wait after a protected final
+    // completed or entered uncertain state locally, surface that local truth
+    // instead of masking it behind AbortError.
+    const lateReceipt = protectedFinalReceipt(larkAppId, hookContext);
+    if (lateReceipt) return lateReceipt;
+    throw err;
+  }
 }
 
 /**
@@ -908,6 +944,8 @@ export async function replyMessage(
   hookContext?: Record<string, unknown>,
   options?: OutboundMessageOptions & { onAttemptStart?: () => void; requireExactText?: boolean },
 ): Promise<string> {
+  const preCompleted = protectedCompletedFinalReceiptBeforeGate(larkAppId, hookContext, options?.signal);
+  if (preCompleted) return preCompleted;
   assertLarkTransport(larkAppId, 'replyMessage');
   const expectedClient = snapshotBotClient(larkAppId, 'client');
   const approvedText = content;
@@ -925,27 +963,31 @@ export async function replyMessage(
       throw new Error('reply rejection callback failed', { cause: error });
     }
   };
-  return executeWithLarkGate(larkAppId, 'replyMessage', async (gateCtx) => {
-    options?.onAttemptStart?.();
-    const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
-    await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
-    // The source/authority fence follows the awaited destination lookup.
-    if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
-    if (options?.signal?.aborted) {
-      gateCtx.skipQuotaRecovery();
-      throw new LarkOutboundCancelledError('aborted', 'Outbound reply aborted before dispatch', { cause: options.signal.reason });
-    }
-    try {
-      assertBotClientCurrent(larkAppId, 'client', expectedClient, 'replyMessage');
-    } catch (err) {
-      gateCtx.skipQuotaRecovery();
-      throw err;
-    }
-    const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) {
-      gateCtx.skipQuotaRecovery();
-      return completed;
-    }
+  try {
+    return await executeWithLarkGate(larkAppId, 'replyMessage', async (gateCtx) => {
+      options?.onAttemptStart?.();
+      const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
+      await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
+      // The source/authority fence follows the awaited destination lookup.
+      if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
+      // Local protected-final receipt/uncertainty takes precedence over cancel
+      // or client-replacement checks: never mask an already-completed receipt
+      // or an uncertain protected-final state behind AbortError / client_replaced.
+      const completed = protectedFinalReceipt(larkAppId, hookContext);
+      if (completed) {
+        gateCtx.skipQuotaRecovery();
+        return completed;
+      }
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound reply aborted before dispatch', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'replyMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -1142,6 +1184,13 @@ export async function replyMessage(
   }).catch(error => {
     throw callbackFailure ? callbackFailure.error : error;
   });
+  } catch (err) {
+    if (!callbackFailure) {
+      const lateReceipt = protectedFinalReceipt(larkAppId, hookContext);
+      if (lateReceipt) return lateReceipt;
+    }
+    throw err;
+  }
 }
 
 export type MessageUrgentMode = 'app' | 'sms' | 'phone';
