@@ -5100,6 +5100,7 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
               chatId: cfg.chatId,
               larkAppId: cfg.larkAppId,
               dataDir: config.session.dataDir,
+              ...(cfg.nativeGroupSubstitute ? { nativeGroup: cfg.nativeGroupSubstitute } : {}),
             },
             deps: {
               assertCurrent,

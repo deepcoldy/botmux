@@ -22,6 +22,7 @@ import {
   MAX_PROGRESS_REMINDER_SEC,
   validProgressReminderSec,
   parsePersonalSubstitutePrefixText,
+  personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   validatePersonalSubstituteCommandConflicts,
@@ -65,7 +66,7 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'inboundTransport' | 'dmReplyMode' | 'effectiveGuestToolPolicy'
+  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'nativeGroupEpoch' | 'inboundTransport' | 'dmReplyMode' | 'effectiveGuestToolPolicy'
 >> & {
   dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
   inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'];
@@ -110,13 +111,17 @@ type PlatformStatus = {
   probe?: LarkCapabilitiesProbe;
 };
 
-type NativeP2pStatus = {
-  kind: 'idle' | 'checking' | 'ready' | 'unavailable';
-  key?: string;
+type NativeOAuthScopeStatus = {
   state?: string;
   requiredScopes: string[];
   grantedScopes: string[];
   missingScopes: string[];
+};
+
+type NativeP2pStatus = NativeOAuthScopeStatus & {
+  kind: 'idle' | 'checking' | 'ready' | 'unavailable';
+  key?: string;
+  group?: NativeOAuthScopeStatus;
 };
 
 type NativeP2pAuthorization = { authUrl: string; expiresAt?: number } | null;
@@ -603,6 +608,8 @@ export function PersonalSubstituteSettingsEditor(props: {
   });
   const nativeP2pOwnerOpenId = nativeP2pOwner?.openId ?? '';
   const nativeP2pActive = personalSubstituteNativeP2pActive(draft);
+  const nativeGroupActive = personalSubstituteNativeGroupActive(draft);
+  const nativeOAuthActive = nativeP2pActive || nativeGroupActive;
   const baseDefaultOwner = defaultOwnerFor(base);
   const baseNativeOwner = personalSubstituteNativeP2pOwner({
     targets: base.targets.length ? base.targets : baseDefaultOwner ? [baseDefaultOwner.target] : [],
@@ -723,11 +730,11 @@ export function PersonalSubstituteSettingsEditor(props: {
   useEffect(() => {
     setNativeAuthorization(null);
     setNativeAuthorizationPending(false);
-  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeP2pActive, draft.transport, nativeOAuthContextDirty]);
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeOAuthActive, draft.transport, nativeOAuthContextDirty]);
 
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
-    if (!nativeP2pActive || nativeOAuthContextDirty || !targetBotAppId || !nativeP2pOwnerOpenId) {
+    if (!nativeOAuthActive || nativeOAuthContextDirty || !targetBotAppId || !nativeP2pOwnerOpenId) {
       setNativeP2p({ kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] });
       return;
     }
@@ -744,15 +751,27 @@ export function PersonalSubstituteSettingsEditor(props: {
         if (controller.signal.aborted) return;
         const list = (value: unknown) => Array.isArray(value)
           ? value.filter((item): item is string => typeof item === 'string') : [];
-        const ready = response.ok && body?.ok === true && body.ready === true;
+        const rawGroup = body?.group;
+        const group = rawGroup && typeof rawGroup === 'object' && !Array.isArray(rawGroup)
+          ? rawGroup as Record<string, unknown> : null;
+        const p2pReady = body?.ready === true;
+        const groupReady = group?.ready === true;
+        const authorizationReady = response.ok && body?.ok === true
+          && (!nativeP2pActive || p2pReady) && (!nativeGroupActive || groupReady);
         setNativeP2p(response.ok && body?.ok === true ? {
           kind: 'ready', key,
           ...(typeof body.state === 'string' ? { state: body.state } : {}),
           requiredScopes: list(body.requiredScopes),
           grantedScopes: list(body.grantedScopes),
           missingScopes: list(body.missingScopes),
+          ...(group ? { group: {
+            ...(typeof group.state === 'string' ? { state: group.state } : {}),
+            requiredScopes: list(group.requiredScopes),
+            grantedScopes: list(group.grantedScopes),
+            missingScopes: list(group.missingScopes),
+          } } : {}),
         } : { kind: 'unavailable', key, requiredScopes: [], grantedScopes: [], missingScopes: [] });
-        if (ready) setNativeAuthorizationPending(false);
+        if (authorizationReady) setNativeAuthorizationPending(false);
       } catch {
         if (!controller.signal.aborted) {
           setNativeP2p({ kind: 'unavailable', key, requiredScopes: [], grantedScopes: [], missingScopes: [] });
@@ -760,10 +779,10 @@ export function PersonalSubstituteSettingsEditor(props: {
       }
     })();
     return () => controller.abort();
-  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeP2pActive, draft.transport, nativeOAuthContextDirty, nativeP2pRefreshToken]);
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeOAuthActive, nativeP2pActive, nativeGroupActive, draft.transport, nativeOAuthContextDirty, nativeP2pRefreshToken]);
 
   useEffect(() => {
-    if (!nativeAuthorizationPending || !nativeP2pActive || nativeOAuthContextDirty) return;
+    if (!nativeAuthorizationPending || !nativeOAuthActive || nativeOAuthContextDirty) return;
     const recheck = () => setNativeP2pRefreshToken(token => token + 1);
     const timer = globalThis.setInterval(recheck, 1500);
     window.addEventListener('focus', recheck);
@@ -773,7 +792,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       window.removeEventListener('focus', recheck);
       document.removeEventListener('visibilitychange', recheck);
     };
-  }, [nativeAuthorizationPending, nativeP2pActive, nativeOAuthContextDirty]);
+  }, [nativeAuthorizationPending, nativeOAuthActive, nativeOAuthContextDirty]);
 
   useEffect(() => {
     if (!authorizationReturnPending || typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -915,9 +934,24 @@ export function PersonalSubstituteSettingsEditor(props: {
             ? 'platformAuthorization'
             : null;
   const nativeP2pKey = `${draft.targetBotAppId ?? ''}\0${nativeP2pOwnerOpenId}\0${draft.transport}`;
-  const currentNativeP2p: NativeP2pStatus = nativeP2pActive && !nativeOAuthContextDirty && draft.targetBotAppId && nativeP2pOwnerOpenId
+  const nativeOAuthContextReady = nativeOAuthActive && !nativeOAuthContextDirty
+    && !!draft.targetBotAppId && !!nativeP2pOwnerOpenId;
+  const currentNativeOAuth: NativeP2pStatus = nativeOAuthContextReady
     ? nativeP2p.key === nativeP2pKey ? nativeP2p : { kind: 'checking', key: nativeP2pKey, requiredScopes: [], grantedScopes: [], missingScopes: [] }
     : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
+  const currentNativeP2p: NativeP2pStatus = nativeP2pActive
+    ? currentNativeOAuth
+    : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
+  const groupStatus = currentNativeOAuth.group;
+  const currentNativeGroup: NativeP2pStatus = nativeGroupActive ? {
+    kind: currentNativeOAuth.kind === 'ready' && !groupStatus ? 'unavailable' : currentNativeOAuth.kind,
+    ...(currentNativeOAuth.key ? { key: currentNativeOAuth.key } : {}),
+    ...(groupStatus?.state ? { state: groupStatus.state } : {}),
+    requiredScopes: groupStatus?.requiredScopes ?? [],
+    grantedScopes: groupStatus?.grantedScopes ?? [],
+    missingScopes: groupStatus?.missingScopes ?? [],
+  } : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
+  const nativeGroupVisible = nativeGroupActive && nativeOAuthContextReady;
   const nativeP2pEmojiInvalid = draft.nativeP2pReactionReceipts
     && !/^[A-Za-z0-9_]{1,128}$/u.test(draft.nativeP2pReactionEmoji.trim());
   const hours = draft.activeHours ?? { enabled: false, start: '21:00', end: '10:00' };
@@ -1754,6 +1788,61 @@ export function PersonalSubstituteSettingsEditor(props: {
             dataAction="personal-substitute-group-prefix"
             onChange={groupRequirePrefix => patch({ groupRequirePrefix })}
           />
+          {nativeGroupVisible ? (
+            <div
+              className={`personal-substitute-native-p2p-status is-${currentNativeGroup.kind}`}
+              data-testid="personal-substitute-native-group-status"
+              data-native-group-state={currentNativeGroup.kind === 'ready' ? currentNativeGroup.state ?? 'unknown' : currentNativeGroup.kind}
+              role="status"
+            >
+              <strong>{tr('settings.personalSubstituteNativeGroupScopes')}</strong>
+              <p className="settings-help">{tr('settings.personalSubstituteNativeGroupScopesHelp')}</p>
+              {currentNativeGroup.kind === 'ready' ? (
+                <p className={currentNativeGroup.state === 'ready' ? 'hint-ok' : 'hint-warn-inline'}>
+                  {tr(currentNativeGroup.state === 'ready'
+                    ? 'settings.personalSubstituteNativeGroupReady'
+                    : 'settings.personalSubstituteNativeGroupMissing')}
+                </p>
+              ) : null}
+              {currentNativeGroup.kind === 'checking' ? <p>{tr('settings.personalSubstituteNativeP2pChecking')}</p> : null}
+              {currentNativeGroup.kind === 'unavailable' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pUnavailable')}</p> : null}
+              {currentNativeGroup.requiredScopes.length ? (
+                <ul className="personal-substitute-native-p2p-scope-list">
+                  {currentNativeGroup.requiredScopes.map(scope => {
+                    const granted = currentNativeGroup.grantedScopes.includes(scope);
+                    return <li key={scope} className={granted ? 'is-ready' : 'is-unavailable'} data-scope={scope}>
+                      <code>{scope}</code>
+                      <span>{tr(granted ? 'settings.personalSubstituteNativeP2pScopeReady' : 'settings.personalSubstituteNativeP2pScopeMissing')}</span>
+                    </li>;
+                  })}
+                </ul>
+              ) : null}
+              <div className="personal-substitute-platform-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid="personal-substitute-native-group-authorize"
+                  disabled={controlsDisabled}
+                  onClick={() => void authorizeNativeP2p()}
+                >{tr('settings.personalSubstituteNativeP2pAuthorize')}</button>
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid="personal-substitute-native-group-recheck"
+                  disabled={controlsDisabled}
+                  onClick={() => setNativeP2pRefreshToken(token => token + 1)}
+                >{tr('settings.personalSubstituteNativeP2pRecheck')}</button>
+              </div>
+              {nativeAuthorization ? (
+                <a className="btn-link" data-testid="personal-substitute-native-group-authorization-link" href={nativeAuthorization.authUrl} target="_blank" rel="noopener noreferrer">
+                  {tr('settings.personalSubstituteNativeP2pAuthorizationOpen')}
+                </a>
+              ) : null}
+              {nativeAuthorizationPending && currentNativeGroup.state !== 'ready' ? (
+                <p className="settings-help">{tr('settings.personalSubstituteNativeP2pAuthorizationPending')}</p>
+              ) : null}
+            </div>
+          ) : null}
         </fieldset>
 
         <fieldset className="personal-substitute-group personal-substitute-group-dm" data-group="dm">
