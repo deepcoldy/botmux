@@ -5809,6 +5809,8 @@ interface PendingForwardTopicPayload {
   ctx: RoutingContext;
   ownsSession: boolean;
   beforeDispatch?: () => void;
+  /** Runtime-only, attached after a forward leaves the persistent buffer. */
+  seedOrder?: { previous?: Promise<void>; release(): void };
   ensurePrimaryOwner?: () => Promise<'none' | 'owned' | 'retry'>;
   /** Seed auto-started by `autoStartOnNewTopic` (no @). Held under every
    *  mention mode so a root-linked clarification ("forward + comment") that
@@ -7678,6 +7680,10 @@ async function dispatchHumanMessageViaHandlersInner(
       && typeof precheckCfg.command[0] === 'string'
       && precheckCfg.command[0].trim().length > 0,
     );
+    // Hooks may finish out of order. Join the canonical FIFO in arrival
+    // order without holding it during authorization or plugin handling.
+    if (payload.seedOrder?.previous) await payload.seedOrder.previous;
+    payload.seedOrder?.release();
     await serializeByAnchor(payload.ctx.anchor, async () => {
       if (!claimScreenedDispatch()) { stale = true; return; }
       if (payload.ctx.oncallPrivateIntake) {
@@ -9812,13 +9818,41 @@ export function createLarkEventDispatcherRuntime(
   });
   if (sessionsRestored) resolveSessionsReady();
   sessionsReadyBarriers.set(larkAppId, { promise: sessionsReady, resolve: resolveSessionsReady });
-  const dispatchHumanMessage = async (payload: PendingForwardTopicPayload): Promise<void> => {
+  const seedEnqueueTails = new Map<string, Promise<void>>();
+  const dispatchHumanMessage = async (
+    payload: PendingForwardTopicPayload,
+    flushingSeed = false,
+    previousBirth?: Promise<void>,
+  ): Promise<void> => {
     // capMs=0: forward-followup dispatch serializes STRICTLY per anchor (wait for
     // prior same-anchor work to fully settle, no 5s cap fallback to concurrent),
     // so a follow-up never races the seed's in-flight session spawn (PR #597
     // durable turn ownership/ordering). The shared helper's other caller (polled
     // message-listener) keeps serializeByAnchor's default cap.
-    await dispatchHumanMessageViaHandlers(larkAppId, handlers, payload, 0);
+    const anchor = payload.ctx.anchor;
+    const previous = seedEnqueueTails.get(anchor);
+    if ((!flushingSeed && !previous) || payload.ctx.messageListener?.preflight || payload.ctx.crossChatThreadFollowUp) {
+      return dispatchHumanMessageViaHandlers(larkAppId, handlers, payload, 0);
+    }
+
+    // Reserve a place before any hook can yield. A parked or consumed
+    // message can finish early, but must not let a third message pass a
+    // still-pending seed. Only the existing serializer waits for handlers.
+    let release!: () => void;
+    const joined = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous ? previous.then(() => joined) : joined;
+    seedEnqueueTails.set(anchor, tail);
+    void tail.then(() => {
+      if (seedEnqueueTails.get(anchor) === tail) seedEnqueueTails.delete(anchor);
+    });
+    try {
+      // Persisted flushes keep their original birth-to-birth sequencing,
+      // but reserve their position *before* waiting on the older birth.
+      if (previousBirth) await previousBirth;
+      await dispatchHumanMessageViaHandlers(larkAppId, handlers, { ...payload, seedOrder: { previous, release } }, 0);
+    } finally {
+      release();
+    }
   };
   const queueStartupDeferredAnchor = (anchor: string, task: () => Promise<void>): Promise<void> => {
     const previous = startupDeferredAnchors.get(anchor) ?? Promise.resolve();
@@ -9842,12 +9876,6 @@ export function createLarkEventDispatcherRuntime(
    * isSessionOwner before the @ gate decides.
    */
   const seedBirthTails = new Map<string, Promise<void>>();
-  const trackSeedBirth = (anchor: string, task: () => Promise<void>): Promise<void> => {
-    const previous = seedBirthTails.get(anchor) ?? Promise.resolve();
-    return trackSeedBirthRun(anchor, previous.then(task));
-  };
-  // Track an already-started dispatch (appended synchronously to the canonical
-  // FIFO, so ordering vs. the current message is preserved) under its anchor.
   const trackSeedBirthRun = (anchor: string, run: Promise<void>): Promise<void> => {
     const previous = seedBirthTails.get(anchor) ?? Promise.resolve();
     const tail = Promise.all([previous, run.then(() => undefined, () => undefined)]).then(() => undefined);
@@ -9864,13 +9892,13 @@ export function createLarkEventDispatcherRuntime(
     const anchor = payload.ctx.anchor;
     // Track the whole birth under the canonical anchor synchronously so the
     // marker exists by the time a same-root reply reaches the @ gate (#6123).
-    return trackSeedBirth(anchor, async () => {
+    const previousBirth = seedBirthTails.get(anchor);
     // Wait for activeSessions to be rehydrated before checking ownership, so a
     // thread reply isn't misrouted to handleNewTopic during daemon startup.
     const dispatch = async () => {
-      await sessionsReady;
+      if (!sessionsRestored) await sessionsReady;
       try {
-        await dispatchHumanMessage(payload);
+        await dispatchHumanMessage(payload, true, previousBirth);
       } catch (err) {
         // A missing-directory refusal is terminal for this delivery, but the
         // recovery card/notice is asynchronous. Retire the durable seed only
@@ -9892,11 +9920,10 @@ export function createLarkEventDispatcherRuntime(
     };
     // Register synchronously, before the first await. Join an existing tail even
     // when readiness was published while this message was crossing other awaits.
-    if (!sessionsRestored || startupDeferredAnchors.has(anchor)) {
-      return queueStartupDeferredAnchor(anchor, dispatch);
-    }
-    return dispatch();
-    });
+    const run = !sessionsRestored || startupDeferredAnchors.has(anchor)
+      ? queueStartupDeferredAnchor(anchor, dispatch)
+      : dispatch();
+    return trackSeedBirthRun(anchor, run);
   };
   // Load persisted seeds into the buffer immediately so root-linked
   // clarifications can pair with them while the WS is already receiving
@@ -13390,7 +13417,7 @@ export function createLarkEventDispatcherRuntime(
         stalePendingSeedDispatched = true;
         const enqueuePendingThenCurrent = () => {
           for (const pendingSeed of pendingSeedsToFlush) {
-            void trackSeedBirthRun(pendingSeed.payload.ctx.anchor, dispatchHumanMessage(pendingSeed.payload))
+            void trackSeedBirthRun(pendingSeed.payload.ctx.anchor, dispatchHumanMessage(pendingSeed.payload, true))
               .then(() => removeForwardFollowup(larkAppId, pendingSeed.messageId))
               .catch(err => logger.warn(
                 `[forward-followup] failed to flush pending seed=${pendingSeed.messageId.substring(0, 12)}; `
@@ -13402,8 +13429,8 @@ export function createLarkEventDispatcherRuntime(
         };
         // Release the raw chat ingress lane immediately, but enqueue earlier
         // pending seeds ahead of the current message once session restoration
-        // is complete. All calls append synchronously to the same canonical
-        // FIFO; their handler completion is deliberately not awaited by the raw lane.
+        // is complete. Reserve each position synchronously, without waiting
+        // for hooks or handlers in the raw lane.
         if (!sessionsRestored || startupDeferredAnchors.has(ctx.anchor)) {
           void queueStartupDeferredAnchor(ctx.anchor, async () => {
             await sessionsReady;
