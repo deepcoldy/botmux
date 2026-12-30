@@ -287,6 +287,30 @@ describe('personal substitute trigger gate', () => {
     expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
   });
 
+  it('accepts a native-group userId alias in all-internal group scope', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'u_owner' },
+        ],
+        transport: 'platform',
+        inboundTransport: 'auto',
+        chatScope: 'all',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'u_owner', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: true });
+  });
+
   it('recognizes a consistent userId alias when mutual-target suppression is enabled', () => {
     const result = gate({
       mode: mode({

@@ -22,6 +22,10 @@ import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gat
 import { parseEventMessage } from '../src/im/lark/message-parser.js';
 import { classifySlash } from '../src/core/command-router.js';
 import { parseWorkflowGrillTrigger } from '../src/im/lark/workflow-slash-command.js';
+import {
+  commitPersonalSubstituteOwnerOutbound,
+  notePersonalSubstituteOwnerOutbound,
+} from '../src/services/personal-substitute-state-store.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const legacy = {
@@ -473,6 +477,49 @@ describe('personal bridge admission without a Bot in chat', () => {
       chats: ['oc_group'],
     });
     expect(result).toMatchObject({ ok: true, readOnly: true });
+  });
+
+  it('recognizes a userId-only native owner copy of a committed outbox echo', () => {
+    const content = JSON.stringify({ text: '/bot answer' });
+    const handle = notePersonalSubstituteOwnerOutbound(
+      'cli_target',
+      'native-user-id-echo',
+      'text',
+      content,
+      ['oc_group'],
+      { openId: 'ou_owner', unionId: 'on_owner' },
+      NOW,
+    );
+    expect(commitPersonalSubstituteOwnerOutbound(handle)).toBe(true);
+
+    const result = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_target',
+      message: message({
+        eventId: 'native-user-id-echo',
+        providerMessageId: '81005',
+        openMessageId: 'om_native_user_id_echo',
+        text: '/bot answer',
+        sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+      }),
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'owner-user' },
+        ],
+        transport: 'platform',
+        inboundTransport: 'auto',
+        triggerPrefixes: ['/bot'],
+      }),
+      nativeGroup: true,
+      deps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(),
+        now: () => NOW,
+        isKnownOwnerEcho: () => false,
+        isPaused: () => false,
+        ownerSpokeAt: () => undefined,
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'outbound_echo' });
   });
 
   it('enables human DM by default but requires its trigger prefix', () => {
