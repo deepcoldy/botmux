@@ -2,6 +2,7 @@ import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.
 import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
 import { normalizeBackendType } from '../../src/core/backend-type.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
+import { CodexRunnerFreshnessInputQueue } from '../../src/services/codex-runner-freshness.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
 import { ActiveTurnAuthority, hasQueuedOtherSenderAhead, waitsBehindOtherSender } from '../../src/core/active-turn-authority.js';
 import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from '../../src/core/execution-capacity-observation-gate.js';
@@ -478,6 +479,16 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'isUnsentInputReplayable') return isUnsentInputReplayable;
   if (key === 'removeTakenUnsentInputs') return removeTakenUnsentInputs;
   if (key === 'pendingMessages') return (scope.pendingMessages ??= []);
+  // Init cases reach the stale-runner deferred-prompt tail; give scopes that do
+  // not model Codex freshness a real queue in the current state so the seam
+  // behaves like production instead of reading undefined.
+  if (key === 'freshnessInputQueue') {
+    return (scope.freshnessInputQueue ??= new CodexRunnerFreshnessInputQueue(
+      () => ((scope.codexRunnerFreshness as string | undefined) ?? 'current') as any,
+      state => { scope.codexRunnerFreshness = state; },
+      () => (scope.initPromptMaterialized ? undefined : scope.cliSpawnGeneration) as number | undefined,
+    ));
+  }
   if (key === 'pluginSkillCatalogWriteSequence' || key === 'deliveredPluginSkillCatalogWriteSequence') {
     return (scope[key] ??= 0);
   }

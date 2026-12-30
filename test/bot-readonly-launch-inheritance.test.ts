@@ -29,4 +29,29 @@ describe('readonly launch inheritance', () => {
     expect(target.readOnlyTools!.workspaceCode).toBe(false);
     expect(target.readOnlyExtensions![0]!.commands.lookup).toEqual(['lookup']);
   });
+
+  it('does not let an absent source lane wipe a birth-normalized child lane', () => {
+    // Legacy rows may carry only the marker; child birth normalizes the Bot
+    // lane to read-only. The launch-config copy must not erase it with undefined.
+    const source = {
+      substituteReadOnly: { schemaVersion: 1 as const, external: true, trust: 'unknown' as const },
+      substituteTranscriptDelivery: true,
+    } as Session;
+    const target = { readOnlySessionLane: 'read-only' } as Session;
+    inheritSessionLaunchConfiguration(source, target);
+    expect(target.readOnlySessionLane).toBe('read-only');
+    expect(target.substituteReadOnly).toMatchObject({ external: true, trust: 'unknown' });
+  });
+
+  it('carries the personal-substitute lane into a fork child anchor', () => {
+    const source = {
+      personalSubstituteSessionLane: 'read-only',
+      substituteReadOnly: { schemaVersion: 1 as const, external: false, trust: 'internal' as const },
+    } as Session;
+    const target = {} as Session;
+    inheritSessionLaunchConfiguration(source, target);
+    expect(target.personalSubstituteSessionLane).toBe('read-only');
+    expect(sessionRuntimeAnchorForVisibleTarget(target, 'om_child'))
+      .toBe('om_child::personal-substitute:read-only');
+  });
 });

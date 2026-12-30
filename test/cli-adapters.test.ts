@@ -1519,6 +1519,8 @@ describe('codex-app buildArgs', () => {
   it('passes the opt-in browser bridge only to the Codex App runner', () => {
     const disabled = adapter.buildArgs({ sessionId: 'sess-app', resume: false });
     expect(disabled).not.toContain('--browser-family');
+    expect(disabled).not.toContain('--browser-extensions');
+    const extensions = [{ id: 'preview', description: 'Preview', origin: 'https://example.test', executable: '/opt/preview' }];
 
     const enabled = adapter.buildArgs({
       sessionId: 'sess-app',
@@ -1527,12 +1529,14 @@ describe('codex-app buildArgs', () => {
         enabled: true,
         family: 'edge',
         pluginRoot: '/opt/codex/chrome-plugin',
+        extensions,
         autoApproveOrigins: true,
       },
     });
     expect(enabled).toEqual(expect.arrayContaining([
       '--browser-family', 'edge',
       '--browser-plugin-root', '/opt/codex/chrome-plugin',
+      '--browser-extensions', JSON.stringify(extensions),
       '--browser-auto-approve-origins',
     ]));
   });
