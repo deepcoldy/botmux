@@ -93,6 +93,8 @@ describe('native skill discovery reaches every CLI that ships skills', () => {
       onlyloops: 'none',
       // Linbo is driven via print/json runner without a Botmux-managed global skills dir.
       linbo: 'none',
+      // ArkLoop is driven via ACP v1 (`arkloop acp`) without a Botmux-managed global skills dir.
+      arkloop: 'none',
     };
     // Two-way key equality. `Record<CliId, …>` looks like tsc enforces
     // exhaustiveness, but this file lives in test/ and tsconfig only includes

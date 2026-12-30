@@ -243,7 +243,7 @@ export function isConfigurableReasoningCliId(cliId: string | undefined): boolean
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
     // whole vocabulary is offered here instead of a per-model subset.
-    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi' || cliId === 'onlyloops' || cliId === 'linbo';
+    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi' || cliId === 'onlyloops' || cliId === 'linbo' || cliId === 'arkloop';
 }
 
 export function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
@@ -379,6 +379,7 @@ export function cliModelMayKeepReasoningEffort(
   catalog?: ReasoningCatalog | null,
 ): boolean {
   if (cliId === 'linbo') return (LINBO_REASONING_EFFORTS as readonly string[]).includes(effort);
+  if (cliId === 'arkloop') return isCodexReasoningEffort(effort);
   if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort, catalog);
   const verdict = codexStaticTableVerdict(model);
   if (verdict?.direct) return verdict.levels.includes(effort);
@@ -572,6 +573,7 @@ export function reasoningEffortsForCliModel(
   }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;
+  if (cliId === 'arkloop') return CODEX_REASONING_EFFORTS;
   if (cliId === 'linbo') return linboReasoningEffortsForModel(model, catalog);
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);

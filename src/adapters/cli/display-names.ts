@@ -48,6 +48,7 @@ export const CLI_DISPLAY_NAMES: Readonly<Record<CliId, string>> = {
   qodercli: 'Qoder CLI',
   onlyloops: 'OnlyLoops',
   linbo: 'Linbo',
+  arkloop: 'ArkLoop',
 };
 
 /** Display name for a possibly-unknown id (persisted / runtime-supplied). */
