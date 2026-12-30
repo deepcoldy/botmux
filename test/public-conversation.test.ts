@@ -1,3 +1,4 @@
+import { larkApiError } from '../src/im/lark/lark-errors.js';
 import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
 import { expect, it, vi } from 'vitest';
 import { publicConversation } from '../src/im/lark/public-conversation.js';
@@ -100,7 +101,7 @@ it('uses verified root metadata if the delivery has lost its thread id', async (
 
 it('does not substitute unrelated current group traffic for a withdrawn topic root', async () => {
   const api = fixtures();
-  api.detail.mockResolvedValue(undefined);
+  api.detail.mockResolvedValueOnce(undefined);
   api.thread.mockResolvedValue([parent]);
   const memory = await publicConversation(turn, async () => true, () => api);
   expect(api.group).not.toHaveBeenCalled();
@@ -164,4 +165,46 @@ it('retries a transient failure in the same topic', async () => {
   const memory = await publicConversation(turn, async () => true, () => api);
   expect(api.thread.mock.calls).toEqual([[turn.thread], [turn.thread]]);
   expect(memory.body).toContain('visible-answer');
+});
+
+it('excludes private roots and recalled quotes even when the topic lists their text and images', async () => {
+  const api = fixtures();
+  api.detail.mockResolvedValueOnce({ ...root, is_private: true })
+    .mockResolvedValueOnce({ ...parent, is_recalled: true });
+  const memory = await publicConversation(turn, async () => true, () => api);
+  expect(memory.body).toContain('owner-reply');
+  expect(memory.body).not.toContain('Traceback');
+  expect(api.image).not.toHaveBeenCalled();
+  expect(api.group).not.toHaveBeenCalled();
+});
+
+it('uses main timeline quotes but excludes topic replies and rejected direct quotes', async () => {
+  const api = fixtures();
+  api.detail.mockResolvedValueOnce({ ...parent, chat_id: 'other' });
+  const quote = { root_id: 'om_first', parent_id: 'om_first' };
+  api.group.mockResolvedValue([row('ordinary', 20, quote), row('topic-only', 21, { ...quote, thread_id: 'omt_else' }),
+    row('parent', 22)]);
+  const memory = await publicConversation({ ...turn, root: undefined, thread: undefined }, async () => true, () => api);
+  expect(memory.body).toContain('ordinary');
+  expect(memory.body).not.toMatch(/topic-only|parent/);
+});
+
+it('still uses topic copies on transport failure', async () => {
+  const api = fixtures();
+  api.detail.mockRejectedValue(new Error('offline'));
+  const memory = await publicConversation(turn, async () => true, () => api);
+  expect(memory.body).toContain('ConnectError');
+  expect(memory.images.map(i => i.name)).toContain('img_root');
+});
+
+it.each([230011, 230050, 230110])('respects provider denial %i in both history windows', async code => {
+  const api = fixtures();
+  api.detail.mockRejectedValue(larkApiError('get message', { code }));
+  const topic = await publicConversation(turn, async () => true, () => api);
+  expect(topic.body).not.toContain('Traceback');
+  expect(api.image).not.toHaveBeenCalled();
+  api.group.mockResolvedValue([row('parent', 20, { parent_id: 'om_old' }), row('ordinary', 21)]);
+  const group = await publicConversation({ ...turn, root: undefined, thread: undefined }, async () => true, () => api);
+  expect(group.body).toContain('ordinary');
+  expect(group.body).not.toContain('parent');
 });

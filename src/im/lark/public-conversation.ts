@@ -1,3 +1,4 @@
+import { extractLarkBusinessCode } from './lark-errors.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { LarkAttachment } from '../../types.js';
@@ -85,7 +86,13 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
     const api = makeReads(reads.signal);
     const details = new Map<string, Promise<any>>();
     const detail = (id: string) => {
-      if (!details.has(id)) details.set(id, bounded(() => api.detail(id)));
+      if (!details.has(id)) details.set(id, bounded(async () => {
+        try { return await api.detail(id) ?? null; }
+        catch (error) {
+          if (extractLarkBusinessCode(error) !== undefined) return null;
+          throw error;
+        }
+      }));
       return details.get(id)!;
     };
     const [root, parent, initialReplies] = await Promise.all([
@@ -103,7 +110,12 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
     const history = replies ?? (thread ? await bounded(() => api.thread(thread)) : undefined) ?? [];
     const sameThread = (m: any) => visible(m, turn) && (!thread || !m.thread_id || m.thread_id === thread)
       && (!turn.root || !m.root_id || m.root_id === turn.root);
-    const topic = history.filter(m => sameThread(m) && (m.thread_id === thread || (turn.root && m.root_id === turn.root)));
+    // A successful detail lookup is authoritative, including a missing or
+    // rejected item. Only a failed or timed-out read may use a list copy.
+    const authoritative = new Set<string>();
+    if (turn.root && root !== undefined) authoritative.add(turn.root);
+    if (turn.parent && parent !== undefined) authoritative.add(turn.parent);
+    const topic = history.filter(m => sameThread(m) && !authoritative.has(m.message_id) && (m.thread_id === thread || (turn.root && m.root_id === turn.root)));
     const origin = [root, ...topic].find(m => sameThread(m) && (m.message_id === turn.root
       || (!turn.root && !m.root_id && !m.parent_id)));
     // A missing topic root must not move the ambient window to the current time.
@@ -155,7 +167,7 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
     budget = 4000;
     const ambient = before ? await bounded(() => api.group(before)) ?? [] : [];
     const main = ambient.filter(m => visible(m, turn) && before && Number(m.create_time) < before
-      && !m.thread_id && !m.root_id && !m.parent_id);
+      && !m.thread_id && !authoritative.has(m.message_id));
     for (const item of main.slice(-20).reverse()) await add(item, 'group', 500);
     // Images are optional. A stalled download must not discard the text.
     for (const { id, key, refs } of pending) {
