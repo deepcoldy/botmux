@@ -95,11 +95,48 @@ export function isPersonalSubstituteDmReplyMode(value: unknown): value is Person
 }
 
 /** A single human owner is the only identity allowed to exempt itself from
- * guest read-only restrictions. App targets and ambiguous owner lists never
- * establish owner authority. */
+ * guest read-only restrictions. App targets and distinct owner open_ids never
+ * establish owner authority. Multiple records for the same open_id are alias
+ * records, not multiple owners. */
 export function boundOwner(targets: readonly SubstituteTriggerIdentity[]): string | undefined {
-  const [only] = targets;
-  return targets.length === 1 && !only.appId && /^ou_[a-zA-Z0-9_-]+$/.test(only.openId ?? '') ? only.openId : undefined;
+  return personalSubstituteUniqueOwnerTarget(targets)?.openId;
+}
+
+type UniqueOwnerTargetIdentity = {
+  appId?: string;
+  name?: string;
+  openId?: string;
+  userId?: string;
+  unionId?: string;
+};
+
+/** Alias records for one human are merged into one canonical owner. Distinct
+ * open_ids, conflicting shared aliases, malformed ids and mixed app targets
+ * remain ambiguous and fail closed. */
+export function personalSubstituteUniqueOwnerTarget<T extends UniqueOwnerTargetIdentity>(
+  targets: readonly T[],
+): T | undefined {
+  if (targets.length === 0 || targets.some(target => target.appId?.trim())) return undefined;
+  for (const target of targets) {
+    const openId = target.openId?.trim();
+    if (!isUsableOpenId(openId) || !openId.startsWith('ou_')) return undefined;
+  }
+  const openIds = new Set(targets.map(target => target.openId!.trim()));
+  if (openIds.size !== 1) return undefined;
+
+  const canonical: T = { ...targets[0] };
+  for (const field of ['userId', 'unionId'] as const) {
+    const values = new Set(
+      targets
+        .map(target => target[field]?.trim())
+        .filter((value): value is string => !!value),
+    );
+    if (values.size > 1) return undefined;
+    if (values.size === 1) canonical[field] = [...values][0] as T[typeof field];
+  }
+  const name = targets.map(target => target.name?.trim()).find(Boolean);
+  if (name) canonical.name = name as T['name'];
+  return canonical;
 }
 
 /** Shared by admission, queued work and the final send. One chat policy applies
@@ -210,6 +247,9 @@ export interface PersonalSubstituteGlobalConfig {
   /** One notice per verified platform turn. Zero disables it. */
   progressReminderSec?: number;
   dmReplyMode?: PersonalSubstituteDmReplyMode;
+  /** Send the turn's live streaming card only to the unique configured owner DM.
+   * Missing means ON. The legacy negative switch remains an explicit OFF. */
+  ownerDmStreamingCard?: boolean;
   disableControlCard?: boolean;
   requireMention?: boolean;
   triggerPrefixes?: string[];
@@ -247,12 +287,20 @@ export interface PersonalSubstituteGlobalConfig {
   effectiveGuestToolPolicy?: import('./guest-tool-policy.js').GuestToolPolicy;
 }
 
+/** Default ON. Both the new explicit OFF and the legacy control-card OFF keep
+ * every personal-substitute progress card disabled; there is only one UI toggle. */
+export function personalSubstituteOwnerDmStreamingCardEnabled(
+  config: Pick<PersonalSubstituteGlobalConfig, 'ownerDmStreamingCard' | 'disableControlCard'> | undefined,
+): boolean {
+  return config?.ownerDmStreamingCard !== false && config?.disableControlCard !== true;
+}
+
 /** Current fields plus retired keys that the raw-document writer must strip.
  * Normalization never reads the retired suffix; no legacy semantics remain. */
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats', 'ownerBangChats',
   'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode',
-  'replyFormat', 'progressReminderSec', 'disableControlCard', 'requireMention',
+  'replyFormat', 'progressReminderSec', 'ownerDmStreamingCard', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix',
   'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
@@ -351,7 +399,7 @@ export function normalizePersonalSubstituteConfig(
     ? input.targetBotAppId.trim() : undefined, value => { out.targetBotAppId = value; });
   for (const key of [
     'enableGroup', 'enableDm', 'allowExternal',
-    'disableControlCard', 'requireMention',
+    'ownerDmStreamingCard', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
     'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'legacyUniqueOwnerRequired',
     'nativeP2pEnabled', 'nativeP2pReactionReceipts',
@@ -501,10 +549,7 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
 export function personalSubstituteNativeP2pOwner(
   config: Pick<PersonalSubstituteGlobalConfig, 'targets'> | undefined,
 ): SubstituteTarget | undefined {
-  const humans = (config?.targets ?? []).filter(target => !target.appId);
-  if (humans.length === 0 || humans.some(target => !isUsableOpenId(target.openId))) return undefined;
-  const openIds = new Set(humans.map(target => target.openId));
-  return openIds.size === 1 ? humans[0] : undefined;
+  return personalSubstituteUniqueOwnerTarget(config?.targets ?? []);
 }
 
 function nextNativeEpoch(current: unknown, error: string): number {

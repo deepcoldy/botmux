@@ -276,6 +276,16 @@ export interface TurnParticipant {
   isBot?: boolean;
 }
 
+/** Display-only source context frozen with a personal-substitute turn. It never
+ * selects a recipient: owner identity remains in `personalOwner`. */
+export interface PersonalSubstituteOwnerDmCardContext {
+  chatType: 'group' | 'p2p';
+  chatName?: string;
+  senderName?: string;
+  /** Sanitized first-line question summary, bounded at admission. */
+  questionSummary?: string;
+}
+
 /** Reply context bound to one exact inbound turn. `rootMessageId` is absent
  * for thread-scope and rootless chat turns, which still need an immutable
  * sender for `--mention-back`. `senderOpenId` is per-turn sender attribution
@@ -300,6 +310,8 @@ export interface SubstituteOwnerTurnPolicy {
   personalOwner?: { openId?: string; unionId?: string };
   /** Native P2P only: absent disables the receipt; present is the frozen emoji. */
   privateBotReactionEmoji?: string;
+  /** Source label and bounded question summary for the owner-only live card. */
+  ownerDmCard?: PersonalSubstituteOwnerDmCardContext;
   /** Provider/open chat aliases persisted for owner-echo evidence. */
   personalBridge?: {
     providerChatId: string;
@@ -343,6 +355,16 @@ export interface ReplyTargetsPrunedRecord {
   evictedAt?: Record<string, string>;
 }
 
+export type SharedTopicTitleSource = 'manual' | 'cli' | 'ai' | 'request';
+
+export interface SharedTopicTitleEntry {
+  title: string;
+  source: SharedTopicTitleSource;
+  /** Native CLI episode that produced a `cli` title; ignored after /clear, /resume, or fork. */
+  nativeSessionId?: string;
+  updatedAt: string;
+}
+
 export interface ReplyTargetEntry {
   rootMessageId?: string;
   updatedAt: string;
@@ -355,6 +377,25 @@ export interface ReplyTargetEntry {
   /** Owner identity and signature authority captured for this exact turn. */
   substituteOwnerPolicy?: SubstituteOwnerTurnPolicy;
   senderOpenId?: string;
+  /** Actual owner-DM publication for this exact turn. Retained after a newer
+   * card becomes live so a late owner-send outcome can still close this card. */
+  ownerDmCardPublication?: {
+    messageId: string;
+    ownerOpenId: string;
+    nonce?: string;
+    /** The card is already withdrawn or no longer editable; do not leave a
+     * permanently pending settlement for a result nobody can display. */
+    withdrawn?: true;
+  };
+  /** Authoritative owner-authored final outcome for an existing owner-DM card.
+   * Used only to close that exact card, never to authorize a new recipient. */
+  ownerDmCardSettlement?: {
+    status: 'delivered' | 'failed';
+    reason?: string;
+    cardId: string;
+    cardNonce?: string;
+    ownerOpenId: string;
+  };
   /** Turn-window counterparts (sender + @-mentions, self bot excluded, deduped
    *  by open_id) accumulated across every message folded into this turn,
    *  type-ahead follow-ups included. `botmux send` reads it to decide whether
@@ -935,6 +976,10 @@ export interface Session {
    *  Card rendering must not promote those titles after /clear, /resume or a
    *  native fork; the canonical session.title itself remains untouched. */
   cliTitleNativeSessionId?: string;
+  /** Per-topic card titles for chat-scoped shared sessions (`regularGroupReplyMode: 'shared'`),
+   *  keyed by Feishu topic `rootMessageId` (`om_...`). Bounded (oldest pruned). Keeps distinct
+   *  topics inside one shared session from leaking an earlier topic's session-level title. */
+  sharedTopicTitles?: Record<string, SharedTopicTitleEntry>;
   /** Lower bound for Dashboard request previews after a native /clear or /resume.
    * The routing queue itself spans native conversations. */
   dashboardTaskSinceMs?: number;
@@ -1591,6 +1636,14 @@ export interface Session {
     outcome?: 'completed' | 'incomplete';
   };
   streamCardNonce?: string;
+  /** Provenance that the committed live card was published only to this
+   * personal-substitute owner DM, never inferred from the current turn alone. */
+  ownerDmStreamCard?: {
+    messageId: string;
+    turnId: string;
+    ownerOpenId: string;
+    nonce?: string;
+  };
   /** Stable visible destination of the persisted live streaming card. */
   streamCardReplyTargetKey?: string;
   /** Legacy field kept for migrating sessions persisted before displayMode was added. */
@@ -1928,6 +1981,23 @@ export interface Session {
    *  are the persisted idle-stretch bookkeeping that lets the timer survive a
    *  daemon restart; only written while the feature is on. */
   idleAutoCompact?: import('./core/idle-auto-compact.js').IdleAutoCompactSetting;
+  /** A compaction status card this daemon posted and has not settled yet
+   *  (core/compact-status.ts). Persisted on purpose: the card lives in the IM
+   *  topic, so a daemon that restarts mid-compaction must still be able to
+   *  close it instead of leaving it on "compacting" forever. The message id
+   *  is filled in once the post resolves. */
+  pendingCompactStatus?: {
+    /** The topic the status card belongs to. */
+    anchor: string;
+    larkAppId: string;
+    /** The passthrough turn that carried the `/compact`, when there was one. */
+    turnId?: string;
+    startedAtMs: number;
+    /** Absolute deadline after which the status must be closed as interrupted. */
+    deadlineMs: number;
+    /** The IM message id of the posted card, once it is known. */
+    messageId?: string;
+  };
   /** Per-session opt-in 缓存过期自动压缩 (Kimi Code only): when Kimi's "cache
    *  expired" menu parks a turn, press "Compact and continue" instead of
    *  raising the stuck card. Absent = off. See core/kimi-cache-expiry.ts. */
@@ -3354,7 +3424,7 @@ type DaemonToWorkerBase =
    *  raw_input branch awaits 200ms between sendText and Enter, a window where
    *  a separate `message` IPC could write into the PTY first. */
   | { type: 'terminal_effort_writeback_ack'; nonce: string; preference: string }
-  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpDisplayText?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number }
+  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpDisplayText?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number ; compactCardAction?: true }
   | { type: 'antigravity_btw'; question: string; messageId: string; nativeSessionId: string }
   | { type: 'codex_app_btw'; question: string; messageId: string; nativeSessionId: string }
   /** Rename the current CLI-native interactive session. The worker queues this

@@ -5,6 +5,8 @@ import {
   personalSubstituteInboundTransport,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwnerTransport,
+  personalSubstituteUniqueOwnerTarget,
+  personalSubstituteOwnerDmStreamingCardEnabled,
   parsePersonalSubstitutePrefixText,
   personalSubstituteScopeRejection,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
@@ -28,6 +30,19 @@ describe('personalSubstitute config', () => {
         enabled: false, chatScope: 'all', chats: ['oc_allowed'],
       });
     }
+  });
+
+  it('defaults owner-DM streaming cards on and preserves explicit and legacy opt-outs', () => {
+    expect(personalSubstituteOwnerDmStreamingCardEnabled(undefined)).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({})).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: true })).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: false })).toBe(false);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ disableControlCard: true })).toBe(false);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: true, disableControlCard: true })).toBe(false);
+    expect(normalizePersonalSubstituteConfig({ enabled: false, ownerDmStreamingCard: false }, { strict: true }))
+      .toEqual({ enabled: false, ownerDmStreamingCard: false });
+    expect(() => normalizePersonalSubstituteConfig({ enabled: false, ownerDmStreamingCard: 'yes' }, { strict: true }))
+      .toThrow('invalid_personalSubstitute_ownerDmStreamingCard');
   });
 
   it('applies one allowlist and blocklist to both groups and human DMs', () => {
@@ -248,6 +263,41 @@ describe('personalSubstitute config', () => {
     expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'platform' })).toBe('platform');
     expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'plugin' })).toBe('private-bot');
     expect(personalSubstituteNativeP2pOwnerTransport(undefined)).toBe('private-bot');
+  });
+
+  it('canonicalizes alias records only when every owner identity agrees', () => {
+    const openId = 'ou_owner';
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, unionId: 'on_owner' },
+      { openId, userId: 'owner-user' },
+    ])).toMatchObject({
+      openId, unionId: 'on_owner', userId: 'owner-user',
+    });
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, userId: 'owner-user' },
+      { openId, unionId: 'on_owner' },
+    ])).toMatchObject({
+      openId, unionId: 'on_owner', userId: 'owner-user',
+    });
+
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, unionId: 'on_owner' },
+      { openId, appId: 'cli_other' },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, userId: 'owner-user' },
+      { openId, userId: 'other-user' },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId: 'ou_first' },
+      { openId: 'ou_second' },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId: 'ou_' + 'a'.repeat(121) },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId: 'ou_' + 'a'.repeat(117) },
+    ])).toMatchObject({ openId: 'ou_' + 'a'.repeat(117) });
   });
 
   it('normalizes independent native P2P rules without enabling them by default', () => {

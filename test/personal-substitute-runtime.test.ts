@@ -3,9 +3,15 @@ import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteDutyActive,
+  isPersonalSubstituteOwnerIdentityMatchesAnyTarget,
+  isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
+  matchOwnerBang,
   matchPersonalSubstitutePrefix,
+  matchUnifiedOwnerGroupQuestion,
   personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
+  personalSubstituteOwnerTargetMatch,
   personalSubstituteTrustAdmission,
   personalSubstituteTargetIsCurrent,
   type EffectivePersonalSubstituteMode,
@@ -70,13 +76,65 @@ function dmGate(patch: Partial<PersonalSubstituteGateInput> = {}) {
   });
 }
 
+describe('personal substitute owner identity aliases', () => {
+  const targets = [
+    { openId: 'ou_owner' },
+    { openId: 'ou_owner', userId: 'owner-user' },
+  ];
+
+  it('recognizes owner bang and unified group prefix with same-open_id alias records', () => {
+    const bangMode = mode({
+      transport: 'platform',
+      ownerBangChats: ['all-internal'],
+      targets,
+    });
+    expect(matchOwnerBang(bangMode, 'oc_group', {
+      senderType: 'user', openId: 'ou_owner',
+    }, '!hello')).toMatchObject({ prefix: '!', text: 'hello' });
+
+    const unifiedMode = mode({
+      transport: 'platform',
+      inboundTransport: 'plugin',
+      chatScope: 'all',
+      triggerPrefixes: ['/bot'],
+      targets,
+    });
+    expect(matchUnifiedOwnerGroupQuestion(unifiedMode, 'oc_group', {
+      senderType: 'user', openId: 'ou_owner',
+    }, '/bot hello')).toBeTruthy();
+  });
+});
+
 describe('personal substitute target identity revalidation', () => {
+  const aliasTarget = [{ openId: 'ou_owner', userId: 'u_owner' }];
+
   it('requires a current stable identifier and never matches by display name', () => {
     const targets = [{ openId: 'ou_new', name: 'Owner' }, { unionId: 'on_union' }];
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_new', name: 'Old label' }, targets)).toBe(true);
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_old', name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ unionId: 'on_union' }, targets)).toBe(true);
+  });
+  it('applies ignored sender IDs to an alias-only owner identity', () => {
+    const ignoredMode = mode({ targets: aliasTarget, ignoredSenderOpenIds: ['ou_owner'] });
+    expect(evaluatePersonalSubstituteGate({
+      mode: ignoredMode,
+      chatType: 'group',
+      chatId: 'oc_group',
+      sender: { senderType: 'user', userId: 'u_owner' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: { nativeGroup: true, external: false, chatMode: 'group' },
+    })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
+  it('recognizes owner send signatures for an alias-only identity', () => {
+    const signedMode = mode({ targets: aliasTarget, ownerSendSignature: 'AI signature' });
+    expect(isSignedPersonalSubstituteMessage(
+      signedMode,
+      { senderType: 'user', userId: 'u_owner' },
+      'answer\n\nAI signature',
+    )).toBe(true);
   });
 });
 
@@ -262,6 +320,54 @@ describe('personal substitute trigger gate', () => {
     expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
   });
 
+  it('accepts a native-group userId alias in all-internal group scope', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'u_owner' },
+        ],
+        transport: 'platform',
+        inboundTransport: 'auto',
+        chatScope: 'all',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'u_owner', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: true });
+  });
+
+  it('recognizes a consistent userId alias when mutual-target suppression is enabled', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'owner-user' },
+        ],
+        ignoreMentionsBetweenTargets: true,
+        transport: 'platform',
+        inboundTransport: 'auto',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'owner-user', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
   it('does not make target conflict detection depend on target order', () => {
     const identity = { openId: 'ou_owner', userId: 'wrong-user' };
     expect(personalSubstituteOwnerIdentityConflict([
@@ -275,7 +381,33 @@ describe('personal substitute trigger gate', () => {
     expect(personalSubstituteOwnerIdentityConflict([
       { openId: 'ou_owner', userId: 'owner-user' },
       { openId: 'ou_owner' },
-    ], identity)).toBe(false);
+    ], identity)).toBe(true);
+  });
+
+  it('does not let a clean alias mask a conflicting union/user id', () => {
+    const targets = [
+      { openId: 'ou_owner', unionId: 'on_owner' },
+      { openId: 'ou_owner', userId: 'owner-user' },
+    ];
+    const sender = { unionId: 'on_owner', userId: 'wrong-user', senderType: 'user' };
+    expect(personalSubstituteOwnerIdentityConflict(targets, sender)).toBe(true);
+    expect(personalSubstituteOwnerTargetMatch(targets, sender)).toBeUndefined();
+    expect(personalSubstituteOwnerIdentityMatchesAnyTarget(targets, sender)).toBe(false);
+
+    const result = gate({
+      mode: mode({
+        transport: 'platform',
+        inboundTransport: 'auto',
+        chatScope: 'all',
+        triggerPrefixes: ['/bot'],
+        targets,
+      }),
+      sender: { ...sender, senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: { nativeGroup: true, external: false, chatMode: 'group' },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'sender_ignored' });
   });
 
   it('does not retrigger from the signed owner-bridge answer', () => {

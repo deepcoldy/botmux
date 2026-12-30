@@ -23,6 +23,7 @@ import {
 } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
+import * as sessionStore from './services/session-store.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
 import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
 import { groupSerialInputOrOff } from './core/group-serial-input.js';
@@ -273,7 +274,7 @@ import {
 } from './dashboard/workbench-ticket.js';
 import { handleWorkbenchStandingLink } from './dashboard/standing-link.js';
 import { createTerminalFrontProxy, parseTerminalFrontPath } from './dashboard/terminal-front-proxy.js';
-import { signTerminalWakeProof } from './core/terminal-control-grant.js';
+import { signPersonalOwnerDmProof, signTerminalWakeProof, verifyPersonalOwnerDmProof } from './core/terminal-control-grant.js';
 import {
   centralViewLinkPath,
   mintTerminalViewCapability,
@@ -1544,6 +1545,10 @@ durableApiTokenStore?.startPolling({
   },
   onInactive: tokenId => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
 });
+const personalOwnerDmUnionIdForTurn = (sessionId: string, turnId: string): string | undefined => {
+  const policy = sessionStore.getSession(sessionId)?.replyTargets?.[turnId]?.substituteOwnerPolicy;
+  return policy?.personal === true ? policy.personalOwner?.unionId : undefined;
+};
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -1560,6 +1565,21 @@ const terminalFrontProxy = createTerminalFrontProxy({
       }
     : {}),
   resolveActor: dashboardRequestIdentity,
+  personalOwnerDmUnionId: personalOwnerDmUnionIdForTurn,
+  ownerDmProof: (sessionId, turnId, capability) => {
+    const ownerUnionId = personalOwnerDmUnionIdForTurn(sessionId, turnId);
+    if (!ownerUnionId || !peerForwardConfig.secret) return null;
+    return signPersonalOwnerDmProof(peerForwardConfig.secret, {
+      sessionId, turnId, ownerUnionId, capability: capability ?? 'controlled',
+    });
+  },
+  verifyOwnerDmProof: (sessionId, turnId, capability, proof) => {
+    const ownerUnionId = personalOwnerDmUnionIdForTurn(sessionId, turnId);
+    if (!ownerUnionId || !peerForwardConfig.secret) return false;
+    return verifyPersonalOwnerDmProof(peerForwardConfig.secret, {
+      sessionId, turnId, ownerUnionId, capability,
+    }, proof);
+  },
   control: terminalControl,
   // P1-5: bound `?viewToken=` capabilities are refused once the auth session
   // they were minted under ended, and their bridged sockets are indexed so
@@ -2802,6 +2822,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       // Leave the field absent for existing installations with legacy DM behavior.
       dmReplyMode: personalSubstitute?.dmReplyMode,
       disableControlCard: personalSubstitute?.disableControlCard === true,
+      ownerDmStreamingCard: personalSubstitute?.ownerDmStreamingCard !== false
+        && personalSubstitute?.disableControlCard !== true,
       requireMention: personalSubstitute?.requireMention !== false,
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,

@@ -154,7 +154,7 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { personalSubstituteInboundRoute, usesAllInternalGroups } from '../../core/personal-substitute-inbound-source.js';
-import { boundOwner } from '../../core/personal-substitute-config.js';
+import { boundOwner, personalSubstituteUniqueOwnerTarget } from '../../core/personal-substitute-config.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
@@ -2806,9 +2806,8 @@ export function resolveSiblingBotNameByUnionId(
  * 平台 roster 是按**机器**下发的（owner 所在的全部团队），所以那条腿必须按接收 bot
  * 收窄：同队或同机才算，详见 isPlatformTeamBotTrustedBy。
  *
- * 调用方只剩 {@link evaluateBotTalk} 一个（bot 闸门的唯一入口）；(1) 的两条腿与
- * evaluateTalk 的 teamBot 腿重合，真正额外放行的是 (2)。保留本谓词是因为它是
- * 「bot 团队信任」的定义所在，且有专属单测（team-peer-trust / platform-team-trust）。
+ * {@link evaluateBotTalk} 用它判定发送方；委托授权也用它跳过已互信的点名对象。
+ * 后者仅在确认目标是 Bot 时传 chatId，避免团队群里的真人被一并跳过。
  */
 export function isTrustedTeamBotSender(
   dataDir: string,
@@ -3437,7 +3436,12 @@ export function resolveSubstituteTrigger(
 
   // DM and explicitly mentionless prefix routes use the sole configured human
   // target as canonical policy. App targets never become a DM owner identity.
-  const target = cfg.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId));
+  const canonicalTarget = personalSubstituteUniqueOwnerTarget(cfg.targets);
+  const hasAppTarget = cfg.targets.some(target => target.appId?.trim());
+  const target = canonicalTarget
+    ?? (hasAppTarget
+      ? undefined
+      : cfg.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId)));
   if (!target) return undefined;
   const synthetic = (): import('../../types.js').SubstituteTrigger => ({
     target: {

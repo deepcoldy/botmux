@@ -41,6 +41,11 @@ describe('schedule IPC error text for sandboxed sessions', () => {
     expect(text).not.toContain(code);
   });
 
+  it('names the topic a card-answer turn may use', () => {
+    expect(scheduleIpcErrorMessage('schedule_ask_answer_scope_invalid', 'om_card')).toContain('--topic --root-msg-id om_card');
+    expect(scheduleIpcErrorMessage('schedule_ask_answer_scope_invalid')).not.toContain('--root-msg-id');
+  });
+
   it('leaves unknown codes to the caller', () => {
     expect(scheduleIpcErrorMessage('schedule_delegation_origin_unproven')).toBeUndefined();
     expect(scheduleIpcErrorMessage(undefined)).toBeUndefined();

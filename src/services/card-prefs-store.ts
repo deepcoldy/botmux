@@ -112,6 +112,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   claudeAdvisorButton: boolean;
   /** Prefer manual or CLI auto-summarized session title in streaming card headers. Default false; only true persists. */
   streamingCardAutoTitle: boolean;
+  /** Opt-in: asynchronously summarize each new topic in shared sessions via one-shot CLI call. Default false; only true persists. */
+  streamingCardSharedTopicAiTitle: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
   /** Explicit-@ turns ending with BOTMUX_NOTHING_TO_SEND still post the
@@ -260,6 +262,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeEffortApplyNow: c.claudeEffortApplyNow === true,
       claudeAdvisorButton: c.claudeAdvisorButton === true,
       streamingCardAutoTitle: c.streamingCardAutoTitle === true,
+      streamingCardSharedTopicAiTitle: c.streamingCardSharedTopicAiTitle === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
       silentTurnReceipt: c.silentTurnReceipt !== false,
@@ -336,6 +339,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeEffortApplyNow: false,
       claudeAdvisorButton: false,
       streamingCardAutoTitle: false,
+      streamingCardSharedTopicAiTitle: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
       silentTurnReceipt: true,
@@ -567,6 +571,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'claudeEffortApplyNow', patch.claudeEffortApplyNow);
     apply(entry, 'claudeAdvisorButton', patch.claudeAdvisorButton);
     apply(entry, 'streamingCardAutoTitle', patch.streamingCardAutoTitle);
+    apply(entry, 'streamingCardSharedTopicAiTitle', patch.streamingCardSharedTopicAiTitle);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
     applyDefaultTrue(entry, 'silentTurnReceipt', patch.silentTurnReceipt);
@@ -705,6 +710,7 @@ async function updateBotCardPrefsInternal(
         claudeEffortApplyNow: entry.claudeEffortApplyNow === true,
         claudeAdvisorButton: entry.claudeAdvisorButton === true,
         streamingCardAutoTitle: entry.streamingCardAutoTitle === true,
+        streamingCardSharedTopicAiTitle: entry.streamingCardSharedTopicAiTitle === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
         silentTurnReceipt: entry.silentTurnReceipt !== false,
@@ -837,6 +843,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.streamingCardAutoTitle !== undefined) {
     bot.config.streamingCardAutoTitle = patch.streamingCardAutoTitle || undefined;
+  }
+  if (patch.streamingCardSharedTopicAiTitle !== undefined) {
+    bot.config.streamingCardSharedTopicAiTitle = patch.streamingCardSharedTopicAiTitle || undefined;
   }
   if (patch.pinStreamingCard !== undefined) {
     bot.config.pinStreamingCard = patch.pinStreamingCard || undefined;
@@ -1013,6 +1022,7 @@ async function updateBotCardPrefsInternal(
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
     `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
+    `streamingCardSharedTopicAiTitle=${r.result.streamingCardSharedTopicAiTitle} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
     `silentTurnReceipt=${r.result.silentTurnReceipt} ` +

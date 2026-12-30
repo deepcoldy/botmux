@@ -72,7 +72,8 @@
 - 话题群与已有活跃会话的话题续聊始终开启。
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
 - `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
-- `disableControlCard`：是否关闭既有替身控制卡。
+- `ownerDmStreamingCard`：是否向「目标 Bot ↔ 机主私聊」推送实时流式进度卡，默认 `true`。Dashboard 只显示这一个正向开关；旧配置 `disableControlCard: true` 同样表示关闭。关闭新开关会同时停用旧静态控制卡，不会再退回旧卡片。
+- `disableControlCard`：旧版负向兼容字段。读取时与 `ownerDmStreamingCard: false` 等效；在 Dashboard 切换新开关会同步更新这两个字段，不会出现两个互相冲突的开关。
 
 ## 有 Bot 群实时接收与无 Bot 群增量轮询
 
@@ -137,7 +138,8 @@
 - 正常轮询间隔默认为 1–15 秒，空闲时逐渐拉长。限流、服务端错误和网络故障使用带抖动的指数退避，默认上限 60 秒。普通单聊请求失败或入站失败只影响该会话。全局限流、撤权、配置异常和停止会中止本轮，关闭时取消定时器和在途请求。
 - 缺少私有 Bot 的读取/表情权限时不解析 token、不请求 OpenAPI；平台模式缺少中心平台 `send_as_user` 授权时，最终发送同样 fail-closed。供应商明确拒绝或撤权后停止供应商轮询，直到本机授权状态变化。不会静默形成重试风暴，也不会退化为 Bot 或其他用户身份。
 - 复用 `ownerPresencePauseMinutes`、手动暂停、只读策略与独立会话 lane。中心平台或私有 Bot 代发前都会按目标私有 Bot 的 `larkAppId`、会话、正文指纹与机主身份登记回声证据；证据无法持久化时，原生回合在任何 payload 类型下都于 provider POST 前失败，绝不带着回声回环风险继续发送。轮询器读回时在触发前拦截，本人亲自发言仍按原规则形成避让窗口。
-- 不发送 Bot 流式卡、进度状态卡或替身控制卡。`nativeP2pReactionReceipts !== false` 时，开始处理会继续使用私有 Bot 的本人 token 贴 `nativeP2pReactionEmoji`（默认 `Get`），完成后仅撤掉处理中表情；即使最终答复改走平台也不会误用插件反应网关。贴/撤失败只记录日志，不阻断正文。最终答复默认按 Markdown 富文本 `post` 以本人身份引用回复，平台模式由 `owner-platform-send.ts` 发送，插件原生模式由 `owner-bot-user-send.ts` 发送。标题、表格与中文标点邻接的加粗先转换为飞书可渲染形式，配置签名时末尾附独立引用块；裸 `<at>` 文本会被中和。超出 post 限制时复用既有 text 降级，并登记与实际请求体一致的持久回声证据，不会转成当前原生链路不支持的 `reply.md` 附件。
+- 源会话仍不发送 Bot 流式进度卡或旧静态替身控制卡。`ownerDmStreamingCard` 默认开启时，私聊免拉 Bot、群聊免拉 Bot（Bot 不在群）、用户桥插件收件以及 Bot 所在群的 AI 分身回合，统一由目标 Bot 通过 `sendUserMessage` 向已解析的唯一机主 `openId` 私聊发送一张实时流式卡，后续沿用 `updateMessage` PATCH。机主身份缺失、不是目标应用有效 `openId` 或不唯一时 fail-closed，绝不降级发往对方私聊、同事群或任何源会话。卡片标明「私聊 · 对方」或「群聊 · 群名（提问人）」与截断后的首行提问，复用实时工具/输出、状态、耗时和用量展示；终端、停止、关闭、折叠等回调按 `sessionId + messageId + nonce` 精确路由，并再次校验操作人就是本轮机主。终端不直出 read/write capability URL，只在平台绑定且 frozen owner union 可校验时提供 token-free SSO 链接，proxy 会拒绝其他身份的转发访问；compact、restart、model 和自定义命令不进入机主卡控件白名单。最终代答成功或失败后分别更新「已以本人身份回复」或「代发失败：简明原因」，终态与实际 DM 发布证明绑定，支持有界重试、pending 保留、ACK 清理和启动恢复。每轮保留实际 DM publication 证明；新轮在途不会丢弃旧轮迟到结果，恢复时按所有未 ACK 回执逐卡结算，替换终态先落盘再切换结算 attempt，recall 或终态 PATCH 确认撤回/过期时释放回执。既有分权审批流继续使用独立的机主审批卡与授权状态机，不重复加发普通流式卡。发卡/PATCH 异常只记录日志并降级，不阻断正文，也不向源会话补发卡片。
+- `nativeP2pReactionReceipts !== false` 时，开始处理会继续使用私有 Bot 的本人 token 贴 `nativeP2pReactionEmoji`（默认 `Get`），完成后仅撤掉处理中表情；即使最终答复改走平台也不会误用插件反应网关。贴/撤失败只记录日志，不阻断正文。最终答复默认按 Markdown 富文本 `post` 以本人身份引用回复，平台模式由 `owner-platform-send.ts` 发送，插件原生模式由 `owner-bot-user-send.ts` 发送。标题、表格与中文标点邻接的加粗先转换为飞书可渲染形式，配置签名时末尾附独立引用块；裸 `<at>` 文本会被中和。超出 post 限制时复用既有 text 降级，并登记与实际请求体一致的持久回声证据，不会转成当前原生链路不支持的 `reply.md` 附件。
 
 以下实测图使用完全虚构的 Bot、身份和授权数据，分别展示浅色/深色、桌面/窄屏与权限就绪/待授权状态：
 
@@ -212,7 +214,9 @@
 ## 自定义提示词、签名与只读安全
 
 - `customPrompt`：仅在个人替身触发回合注入，用于人设、语气、回答原则与拒答边界；最多 4000 字符。换行和 Tab 可用于排版，其它控制字符会被拒绝。Dashboard「自定义中心」的「个人替身触发回合」场景使用同一生产 prompt builder 预览已保存内容。
-- `ownerSendSignature`：代答末尾签名；留空继承管家签名。签名走既有幂等追加层，并冻结到精确回合。带本人代答署名的桥接消息不会再次触发自替身，也不会被记作本人主动发言；成功投递的桥接消息 ID 还会作为有界持久证据记录，因此后续修改签名也不会让旧答案重新触发。若独立证据写入失败，当前进程会先保留内存围栏，恢复时还会只读复用 output-delivery-journal 中已投递回执，不重发消息。
+- `personalSubstitute.ownerSendSignature` 决定全局个人分身的代答签名。未配置该字段时，使用内置签名「本条消息由AI回答」。在 Dashboard 清空并保存（或显式设置为 `""`）后，代答不附加签名。填写自定义签名后，代答使用该签名。全局个人分身不会继承 `steward.ownerSendSignature`。
+  - 使用插件收件、平台回复且允许免前缀私聊时，需要保留不含变量的固定单行签名，以便识别自聊中的代答。
+  - 签名模板按回合冻结，变量按该回合回复快照渲染；正文末尾已有相同签名时不会重复追加。带本人代答署名的桥接消息不会再次触发自替身，也不会被记作本人主动发言；成功投递的桥接消息 ID 还会作为有界持久证据记录，因此后续修改签名也不会让旧答案重新触发。若独立证据写入失败，当前进程会先保留内存围栏，恢复时还会只读复用 output-delivery-journal 中已投递回执，不重发消息。
 - `guestToolPolicy`：目标 Bot 只支持 `off | readonly` 两档。`readonly` 复用既有六类硬只读约束、owner 豁免、独立会话冻结准入与 output-delivery-journal 幂等发送。只读能力支持范围见 [本人身份代答与只读工具](./substitute-owner-read-only.md)。普通历史会话不会被回溯降格为个人替身会话；旧 `personalSubstitute.readOnlyTools` 与旧分权标记仅在 Bot 字段缺失时提供 fail-closed 兼容兜底。
 
 ## 外部会话

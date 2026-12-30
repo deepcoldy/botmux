@@ -37,6 +37,7 @@ import type {
   ScheduleMessageTriggerAttachment,
 } from '../types.js';
 import { parseChineseCronStep } from './schedule-cron-step.js';
+import { schedulePromptName } from './schedule-prompt.js';
 import { parseEnglishSchedule } from './schedule-english-nl.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import { assertScheduleTaskGeneration, scheduleTaskAuthorizationFingerprint } from './schedule-task-generation.js';
@@ -2053,12 +2054,12 @@ function parseTimeHM(s: string): { hour: number; minute: number; rest: string } 
   return null;
 }
 
-/** Parse Chinese NL → { parsed, rest } where rest is the remaining text after schedule. */
+/** Keep the entire /schedule body, including newlines, through every prefix match. */
 function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: string } | null {
   const s = input.trim();
 
   // 工作日每天 HH:MM
-  let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.*)/);
+  let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.*)/s);
   if (m) {
     const t = parseTimeHM(m[1]);
     if (t) {
@@ -2068,7 +2069,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 每天/每日 HH:MM
-  m = s.match(/^每[天日]\s*(.*)/);
+  m = s.match(/^每[天日]\s*(.*)/s);
   if (m) {
     const t = parseTimeHM(m[1]);
     if (t) {
@@ -2078,7 +2079,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 每周X HH:MM
-  m = s.match(/^每周([一二三四五六日天])\s*(.*)/);
+  m = s.match(/^每周([一二三四五六日天])\s*(.*)/s);
   if (m) {
     const day = WEEKDAY_MAP[m[1]] ?? 1;
     const t = parseTimeHM(m[2]);
@@ -2089,7 +2090,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 每月X号 HH:MM
-  m = s.match(/^每月(\d{1,2})[号日]\s*(.*)/);
+  m = s.match(/^每月(\d{1,2})[号日]\s*(.*)/s);
   if (m) {
     const dom = parseInt(m[1], 10);
     const t = parseTimeHM(m[2]);
@@ -2106,7 +2107,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // N分钟后
-  m = s.match(/^(\d+)\s*分钟后\s*(.*)/);
+  m = s.match(/^(\d+)\s*分钟后\s*(.*)/s);
   if (m) {
     const min = parseInt(m[1]);
     const runAt = new Date(Date.now() + min * 60_000).toISOString();
@@ -2114,7 +2115,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // N小时后
-  m = s.match(/^(\d+)\s*小时后\s*(.*)/);
+  m = s.match(/^(\d+)\s*小时后\s*(.*)/s);
   if (m) {
     const h = parseInt(m[1]);
     const runAt = new Date(Date.now() + h * 3600_000).toISOString();
@@ -2122,7 +2123,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 明天 HH:MM
-  m = s.match(/^明天\s*(.*)/);
+  m = s.match(/^明天\s*(.*)/s);
   if (m) {
     const t = parseTimeHM(m[1]);
     if (t) {
@@ -2287,8 +2288,7 @@ export function parseNaturalSchedule(input: string): ParseNLResult | null {
   prompt = prompt.replace(/^["'"「](.+?)["'"」]$/, '$1').trim();
   if (!prompt) return null;
 
-  const name = prompt.length > 20 ? prompt.substring(0, 20) + '...' : prompt;
-  return { parsed, prompt, name };
+  return { parsed, prompt, name: schedulePromptName(prompt) };
 }
 
 function extractExecutionPositionModifier(prompt: string): {

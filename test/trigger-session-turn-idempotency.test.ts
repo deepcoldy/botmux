@@ -232,6 +232,23 @@ describe('turn-level idempotency — worker LIVE (sendWorkerInput) branch', () =
     expect(mockSendWorkerInput).toHaveBeenCalledTimes(1); // still ONE send
   });
 
+  it('records who clicked the card for the accepted turn only when the daemon says so', async () => {
+    const active = activeWith(existingDs({ worker: { killed: false, send: vi.fn() } as any }));
+    const { askAnswerForTurn } = await import('../src/core/ask-answer-turn.js');
+    const clicked = await triggerSessionTurn(followUpReq('tk-click'), { larkAppId: APP, activeSessions: active },
+      { cardClick: { openId: 'ou_clicker', rootMessageId: 'om_topicA' } });
+    expect((mockSendWorkerInput.mock.calls as any[][])[0]![2]).toBe(clicked.triggerId);
+    expect(askAnswerForTurn(clicked.triggerId!, APP, SID)).toMatchObject({ openId: 'ou_clicker', rootMessageId: 'om_topicA' });
+    expect(askAnswerForTurn(clicked.triggerId!, 'cli_other', SID)).toBeUndefined();
+    expect(askAnswerForTurn(clicked.triggerId!, APP, 'another-session')).toBeUndefined();
+
+    // Not part of TriggerRequest.
+    const viaBody = await triggerSessionTurn({ ...followUpReq('tk-body'), cardClick: { openId: 'ou_clicker', rootMessageId: 'om_topicA' },
+    } as never, { larkAppId: APP, activeSessions: active });
+    expect(viaBody.ok).toBe(true);
+    expect(askAnswerForTurn(viaBody.triggerId!, APP, SID)).toBeUndefined();
+  });
+
   it('automatic report retries a lost HTTP response without dispatching a second lead turn', async () => {
     const ds = existingDs({ worker: { killed: false, send: vi.fn() } as any });
     mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: false } });

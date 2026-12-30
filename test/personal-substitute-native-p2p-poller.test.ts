@@ -518,6 +518,7 @@ describe('native private-Bot P2P adaptive polling', () => {
     const store = new PersonalSubstituteNativeP2pStore(dataDir);
     const handleNewTopic = vi.fn(async () => {});
     const noteOwnerSpoke = vi.fn();
+    const delivered: ImUserBridgeInboundMessage[] = [];
     const echoContent = JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: 'answer' }]] } });
     const { notePersonalSubstituteOwnerOutbound, commitPersonalSubstituteOwnerOutbound } = await import('../src/services/personal-substitute-state-store.js');
     const echoHandle = notePersonalSubstituteOwnerOutbound(
@@ -550,10 +551,15 @@ describe('native private-Bot P2P adaptive polling', () => {
           echo,
         ], has_more: false } } };
     });
-    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, { readMode: () => mode }));
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async (message, context) => {
+      delivered.push(message);
+      await deliver(message, context);
+    }, { readMode: () => mode }));
     poller.start();
     try {
       await eventually(() => expect(handleNewTopic).toHaveBeenCalledTimes(1));
+      const echoMessage = delivered.find(message => message.providerMessageId === 'om_rest_echo');
+      expect(echoMessage?.postContent).toBe(echoContent);
       expect(handleNewTopic.mock.calls[0][1].substituteTrigger).toMatchObject({
         sessionLane: 'read-only',
         personalEvidence: { sender: { openId: 'ou_peer' }, bridge: { nativeP2p: true } },
@@ -637,6 +643,15 @@ describe('native private-Bot P2P adaptive polling', () => {
           sender_id: { open_id: 'ou_owner' },
         },
       },
+      {
+        ...rawMessage('om_conflicting_id_type', NOW + 4, '/ai hello', 'ou_owner', true),
+        sender: {
+          id: 'ou_owner',
+          id_type: 'open_id',
+          idType: 'app_id',
+          sender_type: 'user',
+        },
+      },
     ];
     const get = vi.fn(async (urlText: string) => {
       const url = new URL(urlText);
@@ -652,11 +667,12 @@ describe('native private-Bot P2P adaptive polling', () => {
     }));
     poller.start();
     try {
-      await eventually(() => expect(delivered).toHaveLength(3));
+      await eventually(() => expect(delivered).toHaveLength(4));
       expect(delivered[0]!.sender).not.toMatchObject({ isSelf: true, openId: 'ou_owner' });
       expect(delivered[0]!.sender.senderType).toBe('unknown');
       expect(delivered[1]!.sender.senderType).toBe('unknown');
       expect(delivered[2]!.sender.senderType).toBe('unknown');
+      expect(delivered[3]!.sender.senderType).toBe('unknown');
     } finally {
       await poller.stop();
     }

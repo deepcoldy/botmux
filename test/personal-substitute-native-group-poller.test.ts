@@ -991,6 +991,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
     try {
       await eventually(() => expect(handled).toHaveLength(1));
       expect(seen[0]!.mentions).toEqual([{ openId: OWNER.openId, name: OWNER.name }]);
+      expect(seen[0]!.postContent).toBe(postContent);
       expect(seen[0]!.text).toBe(`@${OWNER.name} /bot hello`);
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
       await settled(store, ['om_post_at']);
@@ -1142,9 +1143,36 @@ describe('native group REST mention identity and owner self-trigger', () => {
       sender_type: 'user',
       sender_id: { open_id: OWNER.openId },
     };
-    const { store, handled, poller } = await startWith([raw, missingIdType]);
+    const camelIdType = restMessage('om_probe_camel_app_namespace', '@_user_1 /bot hi', {
+      mentions: [REST_OWNER_MENTION],
+    });
+    camelIdType.sender = {
+      idType: 'app_id',
+      sender_type: 'user',
+      sender_id: { open_id: OWNER.openId },
+    };
+    const conflictingIdType = restMessage('om_probe_conflicting_id_type', '@_user_1 /bot hi', {
+      mentions: [REST_OWNER_MENTION],
+    });
+    conflictingIdType.sender = {
+      id: OWNER.openId,
+      id_type: 'open_id',
+      idType: 'app_id',
+      sender_type: 'user',
+    };
+    const { store, handled, poller } = await startWith([
+      raw,
+      missingIdType,
+      camelIdType,
+      conflictingIdType,
+    ]);
     try {
-      await settled(store, ['om_probe_app_only_guest', 'om_probe_app_namespace_missing_id']);
+      await settled(store, [
+        'om_probe_app_only_guest',
+        'om_probe_app_namespace_missing_id',
+        'om_probe_camel_app_namespace',
+        'om_probe_conflicting_id_type',
+      ]);
       expect(handled).toHaveLength(0);
     } finally {
       await poller.stop();
@@ -1201,7 +1229,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       tieredAccessEnabled: true,
       targets: [
         { openId: OWNER.openId },
-        { openId: OWNER.openId, userId: 'u_b' },
+        { openId: OWNER.openId, userId: OWNER.userId },
       ],
     });
     try {
