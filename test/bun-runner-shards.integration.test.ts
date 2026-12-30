@@ -30,12 +30,14 @@ function fixture(files: Record<string, string>) {
 const passing = `import { test, expect } from 'bun:test'; test('passes', () => expect(1).toBe(1));`;
 
 function launch(dir: string, args: string[], script = 'run-bun-tests.mjs', extraEnv: Record<string, string> = {}) {
+  const env = { ...process.env };
+  delete env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES; // Each fixture uses the default or supplies its own override.
   const child = spawnTsScript(join(dir, 'scripts', script), args, {
     cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
     // This fixture has a handful of pure files. CI avoids nesting the local
     // whole-machine test slot while exercising the runner inside a unit test.
     env: {
-      ...process.env, CI: 'true', BOTMUX_BUN_TEST_CONCURRENCY: '2',
+      ...env, CI: 'true', BOTMUX_BUN_TEST_CONCURRENCY: '2',
       GITHUB_SHA: 'fixture-revision', GITHUB_RUN_ID: dir, ...extraEnv,
     },
   });
@@ -377,6 +379,19 @@ test('hangs only in its clean isolated retry', async () => {
     expect(report.files).toEqual([]);
     expect(() => mergeBunShardReports([report], 1)).toThrow(/incomplete/);
   });
+
+  it('schedules the native capacity guard after the parallel pool by default', async () => {
+    const guard = 'test/guard-adequacy-224a.test.ts';
+    const other = 'test/z.integration.test.ts';
+    const dir = fixture({ [guard]: passing, [other]: passing });
+    const output = join(dir, 'timings.json');
+    const run = await launch(dir, [`--timings-output=${output}`]).completed;
+    expect(run.code, run.output).toBe(0);
+    expect(run.output).toContain('Serial-after phase: 1 file(s)');
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.files.map((entry: { file: string }) => entry.file)).toEqual([other, guard]);
+  }, 30_000);
 
   it('runs a serial-after file once after parallel groups, across selection modes', async () => {
     const normal = (name: string) => `import { test } from 'bun:test';

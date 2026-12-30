@@ -13,7 +13,7 @@ import { getBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import {
   cotRecoveryMatches, finalizeCotMessage, handleCotThinkingUpdate, resumeCotMessage,
-  settleCotMessageForShutdown, abortCotMessage, sweepOrphanCotMessages,
+  settleCotMessageForShutdown, abortCotMessage, sweepOrphanCotMessages, setCotAppendRetryDelaysForTest,
 } from '../src/im/lark/cot-message.js';
 
 let dataDir: string;
@@ -77,7 +77,11 @@ beforeEach(() => {
   vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cliId: 'antigravity' } } as any);
   request.mockReset().mockImplementation(async req => intercept?.(req) ?? deliver(req));
 });
-afterEach(() => { vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true }); });
+afterEach(() => {
+  setCotAppendRetryDelaysForTest();
+  vi.useRealTimers();
+  rmSync(dataDir, { recursive: true, force: true });
+});
 
 async function rollToSegmentOne(ds: any): Promise<string> {
   update(ds, 'segment zero'); await flush();
@@ -591,6 +595,38 @@ describe('CoT generation-scoped segment recovery', () => {
     await settled(() => entities.get('cot3')!.status === 'done');
     expect(entities.get('cot4')!.status).toBe('open');
     expect(readMarker('cot4')).toMatchObject({ turnKey: 'om_turn|#g2', workerGeneration: 2 });
+  });
+
+  it('composes transient append retry with terminal tombstone and completion claim', async () => {
+    const ds = makeDs({ currentTurnId: 'om_turn' });
+    update(ds, 'segment zero');
+    await settled(() => deltas('cot1').includes('segment zero'));
+    let appendAttempts = 0;
+    let completeCalls = 0;
+    intercept = req => {
+      if (req.method === 'PUT' && req.data?.events?.some((event: any) =>
+        event.event_type === 'REASONING_MESSAGE_CONTENT' && JSON.parse(event.content).delta === 'retry me')) {
+        appendAttempts += 1;
+        if (appendAttempts === 1) return { code: 99991400, msg: 'frequency limit' };
+      }
+      if (req.method === 'POST' && String(req.url).includes('/complete/')) completeCalls += 1;
+      return undefined;
+    };
+    setCotAppendRetryDelaysForTest([1000]);
+    try {
+      cumulative(ds, ['segment zero', 'retry me']);
+      await flush();
+      expect(appendAttempts).toBe(1);
+      expect(finalizeCotMessage(ds, 'om_turn', 'cancelled')).toBe(true);
+      await vi.advanceTimersByTimeAsync(1001);
+      await settled(() => entities.get('cot1')!.status === 'error');
+      expect(appendAttempts).toBe(2);
+      expect(completeCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1001);
+      expect(orphanFiles()).toEqual([]);
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
   });
 
   it('rejects a replacement update after the recovered native identity changes', async () => {

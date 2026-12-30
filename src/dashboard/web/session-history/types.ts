@@ -137,9 +137,18 @@ export interface HistoryCardHeader {
   textTags?: Array<{ text: string; color?: string }>;
 }
 
+export interface HistoryLocalizedCardBlock {
+  kind: 'plain' | 'markdown';
+  text: string;
+  sourceTag?: string;
+  elementId?: string;
+}
+
 export interface HistoryLocalizedCardText {
   title?: string;
-  blocks: Array<{ kind: 'plain' | 'markdown'; text: string }>;
+  blocks: HistoryLocalizedCardBlock[];
+  /** True when the localized card contains bot-round confirmation control buttons. */
+  isBotRoundControl?: boolean;
 }
 
 export interface HistoryCardData {

@@ -613,6 +613,10 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // the serial tail; the runner integration also remains the #6225 subject.
   'test/tmux-process-reaper.test.ts',
   'test/bun-runner-process-reaper.integration.test.ts',
+  // #4937: even in a separate process the native capacity fixture timed
+  // out at durable-wait and at normal child exit under shard contention.
+  // Keep both deadlines intact and let the parallel pool drain first.
+  'test/guard-adequacy-224a.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
