@@ -263,7 +263,7 @@ import {
 import { rawCommandWriteOptionsFor } from './core/raw-command-write-options.js';
 import { classifyRawDispatchFailure, rewrapSubmissionFailure } from './core/raw-dispatch-failure.js';
 import { publishCliSessionIdToDaemon } from './core/cli-session-id-publisher.js';
-import { ActiveTurnAuthority, compatibleAuthorityPrincipal, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
+import { ActiveTurnAuthority, compatibleAuthorityPrincipal, hasQueuedOtherSenderAhead, waitsBehindOtherSender, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
 import { isValidMarkerIdentityTurnId } from './core/turn-id-shape.js';
 import {
   advanceAncestorSessionTurn,
@@ -13090,12 +13090,16 @@ function turnAuthorityIdentity(input: {
   turnId?: string;
   identityTurnId?: string;
   queueAfterActiveTurn?: true;
+  queueIfOtherSender?: true;
   dispatchAttempt?: number;
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): TurnAuthorityIdentity {
+  const queueAfterActiveTurn = input.queueAfterActiveTurn === true
+    || (input.queueIfOtherSender === true
+      && waitsBehindOtherSender(input, activeTurnAuthority.snapshot()));
   return {
-    ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
+    ...(queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
     ...(input.identityTurnId ? { identityTurnId: input.identityTurnId } : {}),
     ...(input.dispatchAttempt !== undefined
@@ -13137,13 +13141,16 @@ function privateTurnBlocksSuccessor(turnId?: string): boolean {
 function activeTurnBlocks(input: {
   turnId?: string;
   queueAfterActiveTurn?: true;
+  queueIfOtherSender?: true;
   dispatchAttempt?: number;
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): boolean {
   if (privateTurnBlocksSuccessor(input.turnId)) return true;
-  // Group FIFO is independent of the experimental cross-principal question gate.
-  if (!input.queueAfterActiveTurn && !crossPrincipalIsolationOn()) return false;
+  // Group FIFO and its conditional mode are independent of the experimental
+  // cross-principal question gate. Re-evaluate the conditional marker against
+  // the principal that owns the actual write edge (including after recovery).
+  if (!input.queueAfterActiveTurn && !input.queueIfOtherSender && !crossPrincipalIsolationOn()) return false;
   return activeTurnAuthority.blocks(turnAuthorityIdentity(input));
 }
 
@@ -50492,6 +50499,7 @@ function sendToPty(
   opts: {
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
+    queueIfOtherSender?: true;
     foreignBotInput?: true;
     steeredBotInput?: true;
     displayText?: string;
@@ -50550,6 +50558,7 @@ function sendToPty(
     ...((queueAfterActiveTurn || (traexAutoModelRuntimeEligible()
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
+    ...(opts.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
     ...(opts.foreignBotInput ? { foreignBotInput: true } : {}),
     ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
@@ -69972,10 +69981,18 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
   // than being rejected or adopted into the active turn on either IPC path.
   // Dedicated physical bindings reuse the gated branch below. Older workers
   // ignore the new type instead of mistaking an optional flag for full access.
+  const behindOtherSender = received.type === 'message'
+    && waitsBehindOtherSender(received, activeTurnAuthority.snapshot());
+  const queuedOtherSenderAhead = received.type === 'message'
+    && hasQueuedOtherSenderAhead(received, [
+      ...pendingMessages,
+      ...(cliSubmissionInFlight ? [cliSubmissionInFlight.item] : []),
+    ]);
   const msg = received.type === 'runtime_contract_physical_assigned'
     ? { ...received, type: 'runtime_contract_assigned' as const, mayExecute: true, physicalOnly: true as const }
     : received.type === 'message'
-      && inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller)
+      && (behindOtherSender || queuedOtherSenderAhead
+        || inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller))
       && !received.queueAfterActiveTurn
       ? { ...received, queueAfterActiveTurn: true as const }
       : received;
@@ -71432,6 +71449,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           break;
         }
       }
+      if (behindOtherSender) {
+        send({ type: 'user_notify', kind: 'queued_behind_other_sender', turnId: msg.turnId,
+          message: 'Queued behind another sender’s active turn' });
+      }
       if (!msg.eligibilityRecoveryOriginTurnId && typeof releaseAntigravityEligibilityRestartHold === 'function') {
         releaseAntigravityEligibilityRestartHold(true);
       }
@@ -71475,6 +71496,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           && (!crossPrincipalIsolationOn()
             || !activeTurnAuthority.blocks(turnAuthorityIdentity({
               turnId: msg.turnId,
+              queueIfOtherSender: msg.queueIfOtherSender,
               ...(msgQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
               dispatchAttempt: msg.dispatchAttempt,
               trustedCaller: msg.trustedCaller,
@@ -71489,6 +71511,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // another human can never steer the active turn directly.
       const messageActiveTurnBlocked = activeTurnBlocks({
         turnId: msg.turnId,
+        queueIfOtherSender: msg.queueIfOtherSender,
         dispatchAttempt: msg.dispatchAttempt,
         trustedCaller: msg.trustedCaller,
         trustedController: msg.trustedController,
@@ -71641,6 +71664,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             displayText: msg.displayText,
             scheduledRun: msg.scheduledRun,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
+            ...(msg.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
             ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,

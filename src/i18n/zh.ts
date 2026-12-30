@@ -2528,6 +2528,7 @@ export const messages: Record<string, string> = {
   'worker.restart_interrupted.notice': '⚠️ 会话刚刚重启（{cliName} 进程中途退出），重启前的工作被中断：{details}。已提醒 {cliName} 检查后继续。',
   'worker.restart_interrupted.notice_no_note': '⚠️ 会话刚刚重启（{cliName} 进程中途退出），重启前的工作被中断：{details}。如需继续，请在话题里明确让它接着做。',
   'worker.restart_interrupted.notice_turn': '上一轮还没做完',
+  'worker.queued_behind_other_sender': '已收到。我正在处理其他人的请求，完成后会自动处理你的，不用重发。',
   'worker.execution_capacity_queued': '执行容量排队中。入队时含本会话共有 {position} 个等待会话，按发起者公平轮转，不代表固定执行顺序。输入已持久保存，有可用名额时会自动开始。',
   'worker.inflight_requeued': '中断时还没处理完的 {count} 条消息已移入 {cliName} 的恢复队列，仍需核对是否可提交。',
   'worker.restart_interrupted.notice_tasks': '{count} 个后台任务已停止（{tasks}）',

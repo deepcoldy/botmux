@@ -346,4 +346,112 @@ describe('session-group card opening', () => {
       t.restore();
     }
   });
+
+  it('clamps the card detection interval to a sub-five-second remaining budget', async () => {
+    const t = clock();
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => t.advance(3_000)),
+      getByRole: vi.fn(() => ({
+        count: vi.fn(async () => {
+          t.advance(SESSION_GROUP_CARD_WAIT_MS - 3_875);
+          return 0;
+        }),
+        nth: () => ({ click: vi.fn(), isVisible: async () => false }),
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async () => {
+        throw new Error('waitFor timeout: vision misreads');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const [, options] = agent.aiWaitFor.mock.calls.find(([prompt]) => String(prompt).includes('专属群'))!;
+      expect(options.timeoutMs).toBe(3_875);
+      expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('clamps title confirmation intervals to the same remaining deadline', async () => {
+    const t = clock();
+    const click = vi.fn(async () => {});
+    const locator = { click, isVisible: async () => true };
+    const page = {
+      getByText: vi.fn(),
+      getByRole: vi.fn(() => ({
+        count: vi.fn(async () => {
+          t.advance(SESSION_GROUP_CARD_WAIT_MS - 2_500);
+          return 1;
+        }),
+        nth: () => locator,
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async () => {}),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const [, options] = agent.aiWaitFor.mock.calls.find(([prompt]) => String(prompt).includes(TITLE_HINT))!;
+      expect(options.timeoutMs).toBe(2_500);
+      expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
+      expect(click).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('clamps the vision-click title confirmation interval to the remaining deadline', async () => {
+    const t = clock();
+    let countCalls = 0;
+    const click = vi.fn(async () => {});
+    const locator = { click, isVisible: async () => true };
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => {}),
+      getByRole: vi.fn(() => ({
+        count: vi.fn(async () => {
+          countCalls += 1;
+          if (countCalls === 1) {
+            t.advance(SESSION_GROUP_CARD_WAIT_MS - 2_500);
+            return 0;
+          }
+          return 1;
+        }),
+        nth: () => locator,
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string) => {
+        if (String(prompt).includes(TITLE_HINT)) throw new Error('title did not switch');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const titleCalls = agent.aiWaitFor.mock.calls.filter(([prompt]) =>
+        String(prompt).includes(TITLE_HINT),
+      );
+      expect(titleCalls).toHaveLength(2);
+      const [, options] = titleCalls[1];
+      expect(options.timeoutMs).toBe(2_500);
+      expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
+      expect(agent.aiAct).toHaveBeenCalledOnce();
+      expect(click).toHaveBeenCalledOnce();
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
 });
