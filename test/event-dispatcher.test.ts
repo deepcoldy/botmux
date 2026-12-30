@@ -458,6 +458,7 @@ import {
   __testOnly_resetPersonalSubstituteMessageDedup,
 } from '../src/core/personal-substitute-inbound.js';
 import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
+import { botReadOnlySessionRoutingAnchor } from '../src/core/bot-read-only-admission.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 const MY_APP_ID = 'app-bot-a';
@@ -11156,6 +11157,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      allowExternal: true,
     };
     mockGetChatMode.mockResolvedValue('topic');
     mockResolveSubstituteChatTrust.mockResolvedValue({ external, trust: external ? 'unknown' : 'internal' });
@@ -11174,6 +11176,171 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(ctx.substituteTrigger).toBeUndefined();
     expect(ctx.personalSubstituteSessionLane).toBe(lane);
     expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, lane));
+  });
+
+  describe('WS personal substitute keeps the legacy Bot readonly floor consistent', () => {
+    const OWNER = 'ou_readonly_owner';
+    const GUEST = 'ou_readonly_guest';
+
+    function configurePersonal(patch: Record<string, unknown> = {}) {
+      setupBotState({
+        allowedUsers: [OWNER, GUEST],
+        regularGroupMentionMode: 'never',
+        sandbox: 'readonly',
+      });
+      mockGetOwnerOpenId.mockReturnValue(OWNER);
+      personalRuntimeFixture.global = {
+        enabled: true,
+        targetBotAppId: MY_APP_ID,
+        targets: [{ openId: OWNER, name: 'Owner' }],
+        transport: 'platform',
+        requireMention: true,
+        triggerPrefixes: ['/bot'],
+        readOnlyTools: true,
+        allowExternal: true,
+        ...patch,
+      };
+      mockGetChatMode.mockResolvedValue('group');
+    }
+
+    async function sendMessage(
+      label: string,
+      senderOpenId: string,
+      text: string,
+      options: { external?: boolean; mentions?: TestMention[]; expectDispatch?: boolean } = {},
+    ) {
+      const external = options.external ?? false;
+      mockResolveSubstituteChatTrust.mockResolvedValue({
+        external,
+        trust: external ? 'unknown' : 'internal',
+      });
+      const event = makeUserMessageEvent({
+        senderOpenId,
+        chatId: `oc_${label}`,
+        messageId: `om_${label}`,
+        content: JSON.stringify({ text }),
+        mentions: options.mentions ?? [{
+          key: '@_owner',
+          name: 'Owner',
+          id: { open_id: OWNER },
+        }],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+      expect(calls).toHaveLength(options.expectDispatch === false ? 0 : 1);
+      return calls[0]?.[1] as any;
+    }
+
+    it('keeps the strict owner on the unrestricted lane for an internal personal turn', async () => {
+      configurePersonal();
+      const ctx = await sendMessage('owner_internal', OWNER, '@_owner /bot hello');
+
+      expect(ctx.substituteTrigger).toMatchObject({
+        personalSubstitute: true,
+        sessionLane: 'unrestricted',
+      });
+      expect(ctx.personalSubstituteSessionLane).toBe('unrestricted');
+      expect(ctx.botReadOnly).toMatchObject({
+        active: true,
+        readOnly: false,
+        lane: 'unrestricted',
+        ownerOpenId: OWNER,
+      });
+      expect(ctx.runtimeRoutingAnchor).toBe(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, 'unrestricted'),
+      );
+      expect(handlers.isSessionOwner).toHaveBeenCalledWith(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, 'unrestricted'),
+        MY_APP_ID,
+      );
+    });
+
+    it('keeps an internal non-owner on the read-only lane', async () => {
+      configurePersonal();
+      const ctx = await sendMessage('guest_internal', GUEST, '@_owner /bot hello');
+
+      expect(ctx.substituteTrigger).toMatchObject({
+        personalSubstitute: true,
+        sessionLane: 'read-only',
+      });
+      expect(ctx.botReadOnly).toMatchObject({ readOnly: true, lane: 'read-only' });
+      expect(ctx.runtimeRoutingAnchor).toBe(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, 'read-only'),
+      );
+    });
+
+    it('keeps an external owner on the read-only lane', async () => {
+      configurePersonal();
+      const ctx = await sendMessage('owner_external', OWNER, '@_owner /bot hello', {
+        external: true,
+      });
+
+      expect(ctx.substituteTrigger).toMatchObject({
+        personalSubstitute: true,
+        sessionLane: 'read-only',
+      });
+      expect(ctx.botReadOnly).toMatchObject({ readOnly: true, lane: 'read-only' });
+    });
+
+    it('still forces read-only for a legacy per-Bot substitute trigger', async () => {
+      setupBotState({
+        allowedUsers: [OWNER, GUEST],
+        regularGroupMentionMode: 'never',
+        sandbox: 'readonly',
+      });
+      mockGetOwnerOpenId.mockReturnValue(OWNER);
+      personalRuntimeFixture.global = undefined;
+      mockGetBot().config.substituteMode = {
+        enabled: true,
+        targets: [{ openId: OWNER, name: 'Owner' }],
+        readOnlyTools: true,
+      };
+      mockGetChatMode.mockResolvedValue('group');
+
+      const ctx = await sendMessage('legacy_owner', OWNER, '@_owner please answer');
+
+      expect(ctx.substituteTrigger).toBeDefined();
+      expect(ctx.substituteTrigger?.personalSubstitute).toBeUndefined();
+      expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+      expect(ctx.botReadOnly).toMatchObject({ readOnly: true, lane: 'read-only' });
+    });
+
+    it.each([
+      { label: 'bare_owner_internal', sender: OWNER, external: false, lane: 'unrestricted', readOnly: false },
+      { label: 'bare_owner_external', sender: OWNER, external: true, lane: 'read-only', readOnly: true },
+      { label: 'bare_guest_internal', sender: GUEST, external: false, lane: 'read-only', readOnly: true },
+    ] as const)('routes the bare command lane consistently for $label', async ({ label, sender, external, lane, readOnly }) => {
+      configurePersonal();
+      handlers.isSessionOwner.mockReturnValue(true);
+      const ctx = await sendMessage(label, sender, '/status', { external, mentions: [] });
+
+      expect(ctx.substituteTrigger).toBeUndefined();
+      expect(ctx.personalSubstituteSessionLane).toBe(lane);
+      expect(ctx.personalSubstituteTrust).toEqual({
+        external,
+        trust: external ? 'unknown' : 'internal',
+      });
+      expect(ctx.botReadOnly).toMatchObject({ readOnly, lane });
+      expect(ctx.runtimeRoutingAnchor).toBe(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, lane),
+      );
+      expect(handlers.isSessionOwner).toHaveBeenCalledWith(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, lane),
+        MY_APP_ID,
+      );
+    });
+
+    it('does not dispatch an external bare command when external access is disabled', async () => {
+      configurePersonal({ allowExternal: false });
+      await sendMessage('bare_external_disabled', OWNER, '/status', {
+        external: true,
+        mentions: [],
+        expectDispatch: false,
+      });
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    });
   });
 
   it.each([

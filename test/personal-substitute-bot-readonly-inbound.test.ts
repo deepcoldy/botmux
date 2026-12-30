@@ -16,7 +16,7 @@ import {
   botReadOnlyTurnDecision,
   freezeBotReadOnlySessionPolicy,
 } from '../src/core/bot-read-only-admission.js';
-import { resolveRoutingBotReadOnly } from '../src/core/bot-read-only-routing.js';
+import { resolveRoutingBotReadOnly, substituteRoutingReadOnly } from '../src/core/bot-read-only-routing.js';
 import {
   substituteReadOnlySessionAdmission,
   substituteReadOnlySupportReason,
@@ -193,19 +193,31 @@ async function deliver(
 /** Execute the real daemon gate extracted from src/daemon.ts. The scope mirrors
  * test/guest-lark.integration.test.ts but uses the live registry. */
 function loadAdmissionGate() {
+  const trustResolver = vi.fn(async () => ({ external: false, trust: 'internal' }));
   const scope: Record<string, unknown> = {
     botReadOnlyTurnDecision,
     botReadOnlySessionLaneMatches,
     substituteReadOnlySupportReason,
     substituteReadOnlySessionAdmission,
     resolveBotCodexRpcInput,
+    resolveSubstituteChatTrust: trustResolver,
     getBot,
     getStrictOwnerOpenId,
     config: { codexRpcInputDefault: false },
   };
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
-  return { validate };
+  const validateTrust = loadDaemonFunction('validateCurrentReadOnlySessionTrust', scope);
+  return {
+    resolve: scope.resolveDaemonBotReadOnly as (
+      ctx: any,
+      substituteReadOnly: boolean,
+      trigger?: any,
+    ) => any,
+    validate,
+    validateTrust,
+    trustResolver,
+  };
 }
 
 /** Mirror prepareSubstituteModeAdmission's trigger mutation for an admitted
@@ -459,5 +471,163 @@ describe('resolveRoutingBotReadOnly parity', () => {
       senderOpenId: OWNER,
       senderType: 'app',
     })).toMatchObject({ readOnly: true, lane: 'read-only' });
+  });
+
+  it('only applies the legacy readOnlyTools default to non-personal triggers', () => {
+    const mode = { readOnlyTools: true };
+    expect(substituteRoutingReadOnly({
+      substituteTrigger: { personalSubstitute: true },
+      substituteMode: mode,
+      personalSubstituteLane: 'unrestricted',
+    })).toBe(false);
+    expect(substituteRoutingReadOnly({
+      substituteTrigger: { personalSubstitute: true },
+      substituteMode: mode,
+      personalSubstituteLane: 'read-only',
+    })).toBe(true);
+    expect(substituteRoutingReadOnly({
+      substituteTrigger: {},
+      substituteMode: mode,
+    })).toBe(true);
+    expect(substituteRoutingReadOnly({
+      substituteMode: mode,
+    })).toBe(false);
+    expect(substituteRoutingReadOnly({
+      personalSubstituteLane: 'read-only',
+    })).toBe(true);
+  });
+});
+
+describe('WS route evidence matches daemon admission', () => {
+  type Lane = 'unrestricted' | 'read-only' | 'owner';
+  type TriggerKind = 'personal' | 'legacy' | 'bare';
+
+  function routeCase(options: {
+    label: string;
+    sender?: string;
+    lane?: Lane;
+    readOnly: boolean;
+    triggerKind: TriggerKind;
+    external?: boolean;
+  }) {
+    const botReadOnly = options.readOnly
+      ? { active: true as const, readOnly: true as const, lane: 'read-only' as const }
+      : {
+          active: true as const,
+          readOnly: false as const,
+          lane: 'unrestricted' as const,
+          ownerOpenId: OWNER,
+        };
+    const ctx: any = {
+      larkAppId: APP,
+      botReadOnly,
+      botReadOnlySender: {
+        openId: options.sender ?? OWNER,
+        senderType: 'user',
+      },
+      ...(options.lane ? { personalSubstituteSessionLane: options.lane } : {}),
+      ...(options.triggerKind === 'bare' ? {
+        personalSubstituteTrust: {
+          external: options.external === true,
+          trust: options.external ? 'external' : 'internal',
+        },
+      } : {}),
+    };
+    let trigger: any;
+    if (options.triggerKind === 'personal') {
+      trigger = { personalSubstitute: true, sessionLane: options.lane };
+      if (options.readOnly) {
+        trigger.readOnly = {
+          external: options.external === true,
+          trust: options.external ? 'external' : 'internal',
+        };
+      }
+    } else if (options.triggerKind === 'legacy') {
+      trigger = {};
+      if (options.readOnly) {
+        trigger.readOnly = { external: false, trust: 'internal' };
+      }
+    }
+    return { ctx, trigger };
+  }
+
+  it.each([
+    { label: 'internal owner personal turn', triggerKind: 'personal', lane: 'unrestricted', readOnly: false },
+    { label: 'internal guest personal turn', triggerKind: 'personal', sender: COLLEAGUE, lane: 'read-only', readOnly: true },
+    { label: 'external owner personal turn', triggerKind: 'personal', lane: 'read-only', readOnly: true, external: true },
+    { label: 'legacy substitute turn', triggerKind: 'legacy', lane: undefined, readOnly: true },
+    { label: 'internal owner bare command', triggerKind: 'bare', lane: 'unrestricted', readOnly: false },
+    { label: 'internal guest bare command', triggerKind: 'bare', sender: COLLEAGUE, lane: 'read-only', readOnly: true },
+    { label: 'external owner bare command', triggerKind: 'bare', lane: 'read-only', readOnly: true, external: true },
+  ] as const)('$label recomputes the same lane and passes admission', options => {
+    const { ctx, trigger } = routeCase(options);
+    const gate = loadAdmissionGate();
+    const substituteReadOnly = trigger?.readOnly !== undefined
+      || trigger?.sessionLane === 'read-only'
+      || ctx.personalSubstituteSessionLane === 'read-only';
+    const current = gate.resolve(ctx, substituteReadOnly, trigger);
+    expect(current).toEqual(ctx.botReadOnly);
+    expect(gate.validate(ctx, undefined, trigger)).toBeUndefined();
+  });
+
+  it('accepts an internal bare command against a matching frozen session lane', () => {
+    const { ctx } = routeCase({
+      label: 'internal owner bare command',
+      triggerKind: 'bare',
+      lane: 'read-only',
+      readOnly: true,
+    });
+    const gate = loadAdmissionGate();
+    const ds = {
+      session: {
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      },
+    } as unknown as DaemonSession;
+    expect(gate.validate(ctx, ds, undefined)).toBeUndefined();
+  });
+
+  it('fails closed when an external bare command reuses an internal bridge marker', async () => {
+    const { ctx } = routeCase({
+      label: 'external owner bare command',
+      triggerKind: 'bare',
+      lane: 'read-only',
+      readOnly: true,
+      external: true,
+    });
+    const gate = loadAdmissionGate();
+    const ds = {
+      larkAppId: APP,
+      chatId: 'oc_external_owner_bare_command',
+      session: {
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: {
+          schemaVersion: 1,
+          external: false,
+          trust: 'internal',
+          source: 'im-user-bridge',
+        },
+      },
+    } as unknown as DaemonSession;
+
+    expect(gate.validate(ctx, ds, undefined)).toBe('chat_trust_changed');
+    gate.trustResolver.mockResolvedValueOnce({ external: true, trust: 'external' });
+    await expect(gate.validateTrust(ds, undefined, ctx)).resolves.toBe('chat_trust_changed');
+    expect(gate.trustResolver).toHaveBeenCalledWith(APP, 'oc_external_owner_bare_command');
+  });
+
+  it('rejects a read-only bare command aimed at an unrestricted frozen session', () => {
+    const { ctx } = routeCase({
+      label: 'external owner bare command',
+      triggerKind: 'bare',
+      lane: 'read-only',
+      readOnly: true,
+      external: true,
+    });
+    const gate = loadAdmissionGate();
+    const ds = {
+      session: { readOnlySessionLane: 'unrestricted' },
+    } as unknown as DaemonSession;
+    expect(gate.validate(ctx, ds, undefined)).toBe('bot_readonly_session_lane_mismatch');
   });
 });
