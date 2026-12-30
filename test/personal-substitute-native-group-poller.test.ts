@@ -1142,9 +1142,21 @@ describe('native group REST mention identity and owner self-trigger', () => {
       sender_type: 'user',
       sender_id: { open_id: OWNER.openId },
     };
-    const { store, handled, poller } = await startWith([raw, missingIdType]);
+    const camelIdType = restMessage('om_probe_camel_app_namespace', '@_user_1 /bot hi', {
+      mentions: [REST_OWNER_MENTION],
+    });
+    camelIdType.sender = {
+      idType: 'app_id',
+      sender_type: 'user',
+      sender_id: { open_id: OWNER.openId },
+    };
+    const { store, handled, poller } = await startWith([raw, missingIdType, camelIdType]);
     try {
-      await settled(store, ['om_probe_app_only_guest', 'om_probe_app_namespace_missing_id']);
+      await settled(store, [
+        'om_probe_app_only_guest',
+        'om_probe_app_namespace_missing_id',
+        'om_probe_camel_app_namespace',
+      ]);
       expect(handled).toHaveLength(0);
     } finally {
       await poller.stop();

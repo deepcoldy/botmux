@@ -439,7 +439,10 @@ export function evaluatePersonalSubstituteGate(
   const senderOpenId = sender.openId;
   if (sender.senderType !== undefined && sender.senderType !== 'user') return denied('sender_ignored');
   if (senderOpenId && config.ignoredSenderOpenIds?.includes(senderOpenId)) return denied('sender_ignored');
-  const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
+  const nativeGroupOwnerSender = input.bridge?.nativeGroup === true
+    && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sender);
+  const ownerSender = isPersonalSubstituteOwnerSender(mode, sender)
+    || nativeGroupOwnerSender;
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
   // An owner-authored DM may be addressed to a colleague or Bot. Require

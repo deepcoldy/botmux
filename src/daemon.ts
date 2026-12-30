@@ -6021,8 +6021,12 @@ async function prepareSubstituteModeAdmission(
     } : {}),
   } : undefined;
   if (mode?.personalSubstitute) {
+    const evidenceSender = trigger.personalEvidence?.sender;
+    const nativeGroupOwnerSender = trigger.personalEvidence?.bridge?.nativeGroup === true
+      && !!evidenceSender
+      && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender);
     const ownerSender = !!trigger.personalEvidence
-      && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
+      && (isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender) || nativeGroupOwnerSender);
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;

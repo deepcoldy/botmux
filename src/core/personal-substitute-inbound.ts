@@ -167,6 +167,7 @@ function isVerifiedOwnerSender(
   mode: EffectivePersonalSubstituteMode,
   sender: ImUserBridgeInboundSender,
   nativeP2p = false,
+  nativeGroup = false,
 ): boolean {
   if (sender.senderType !== undefined && sender.senderType !== 'user') return false;
   const normalized = normalizeIdentity(sender);
@@ -176,11 +177,12 @@ function isVerifiedOwnerSender(
     senderType: sender.senderType,
     isSelf: sender.isSelf === true,
   };
+  const nativeTargetMatch = nativeP2p || nativeGroup
+    ? personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized)
+    : false;
   return nativeP2p
-    ? isPersonalSubstituteNativeOwnerSender(mode, sanitized)
-      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized)
-    : isPersonalSubstituteOwnerSender(mode, sanitized)
-      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized);
+    ? isPersonalSubstituteNativeOwnerSender(mode, sanitized) || nativeTargetMatch
+    : isPersonalSubstituteOwnerSender(mode, sanitized) || nativeTargetMatch;
 }
 
 function isVerifiedTargetMention(
@@ -611,7 +613,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
   let handedOff = false;
 
   try {
-    const ownerSender = isVerifiedOwnerSender(mode, message.sender, input.nativeP2p === true);
+    const ownerSender = isVerifiedOwnerSender(mode, message.sender, input.nativeP2p === true, input.nativeGroup === true);
     const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
     // A simultaneous verified target remains an explicit hand-off even when the
     // Bot is named first. Without a direct Bot mention, retain the stricter
@@ -972,7 +974,7 @@ export function createPersonalSubstituteInboundDelivery(
     const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
     const nativeGroupCandidate = nativeGroup;
     const verifiedNativeGroupOwner = nativeGroupCandidate
-      && isVerifiedOwnerSender(mode, sanitizedSender, false);
+      && isVerifiedOwnerSender(mode, sanitizedSender, false, nativeGroup === true);
     if (nativeGroupCandidate
       && (message.sender.isSelf === true || verifiedNativeGroupOwner)
       && (!admission.gate.explicitPrefix || !verifiedNativeGroupOwner)) {

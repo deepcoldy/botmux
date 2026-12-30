@@ -156,6 +156,19 @@ describe('parseNativeInboundMentions', () => {
     ]);
   });
 
+  it('preserves the visible name for repeated inline placeholder nodes', () => {
+    const content = JSON.stringify({
+      content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Alice' },
+        { tag: 'at', user_id: '@_user_1' },
+      ]],
+    });
+    const mentions = parseNativeInboundMentions([], content, 'post');
+    expect(mentions).toEqual([{ key: '@_user_1', name: 'Alice' }]);
+    const text = nativeRoutingText('post', content, { content, mentions: [] }, mentions);
+    expect(text).toBe('@Alice@Alice');
+  });
+
   it('deduplicates inline at nodes already represented by top-level mentions', () => {
     const content = JSON.stringify({
       content: [[{ tag: 'at', user_id: OWNER.openId, user_name: 'Owner' }]],
