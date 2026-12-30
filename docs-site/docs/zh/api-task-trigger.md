@@ -200,7 +200,7 @@ curl "http://<daemon-host>:7891/api/sessions/2eed60c4-.../trigger-result" \
 
 `model` / `reasoningEffort` 的细节：
 
-- 只对这些 CLI 生效：Codex、Codex App、TraeX、Remote Runner、Grok、Claude Code、Kimi、ZCode。其它 CLI 会忽略这两个字段。
+- 只对这些 CLI 生效：Codex、Codex App、TraeX、Remote Runner、Grok、Claude Code、Kimi、ZCode、Antigravity。其它 CLI 会忽略这两个字段。
 - **只对新建的会话生效**：追加到已有会话的那一轮不会改模型。
 - `reasoningEffort` 会按 CLI 和模型的能力校验，明确不支持的档位返回 400。
 - `model` 只在本次运行中生效，不写进会话记录；daemon 重启后会按机器人配置的模型启动。`reasoningEffort` 会随会话保存。
