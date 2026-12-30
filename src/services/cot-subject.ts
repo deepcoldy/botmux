@@ -18,7 +18,7 @@
 export const COT_SUBJECT_FIELDS = [
   'command', 'cmd', 'CommandLine', 'file_path', 'notebook_path', 'path', 'TargetFile', 'AbsolutePath',
   'pattern', 'query', 'url', 'Url', 'skill', 'subject',
-  'toolAction', 'toolSummary', 'description', 'prompt', 'code',
+  'toolAction', 'toolSummary', 'Role', 'name', 'title', 'description', 'prompt', 'Prompt', 'brief', 'action', 'code',
 ] as const;
 
 /** Fields whose value is a filesystem path. Syntax-highlight language is derived

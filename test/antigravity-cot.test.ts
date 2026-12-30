@@ -671,4 +671,331 @@ describe('antigravity-cot', () => {
       expect(isAntigravityTranscriptBusy(file)).toBe(false);
     });
   });
+
+  describe('layered subagent and swarm CoT summaries', () => {
+    function createConvLog(brainDir: string, cid: string): string {
+      const dir = join(brainDir, cid, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'transcript_full.jsonl');
+      writeFileSync(file, '');
+      return file;
+    }
+
+    it('formats readable subjects for invoke_subagent, manage_subagents, and swarm calls', () => {
+      const pending: Array<{ id: string; name: string }> = [];
+      const entries = extractAntigravityCotEntriesFromRecord({
+        step_index: 10,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { id: 'c1', name: 'invoke_subagent', args: { Role: '代码审查员', TypeName: 'research', Prompt: '审查改动' } },
+          { id: 'c2', name: 'manage_subagents', args: { Action: 'kill', ConversationIds: ['a', 'b'] } },
+          { id: 'c3', name: 'swarm', args: { action: 'add', name: 'billing-auditor', brief: '审计引擎' } },
+          { id: 'c4', name: 'swarm', args: { action: 'add', name: 'worker', tasks: ['t1', 't2', 't3'] } },
+          { id: 'c5', name: 'swarm', args: { action: 'title', title: '计费排查' } },
+        ],
+      }, pending);
+
+      const subjects = entries.filter(e => e.kind === 'tool_call').map(e => e.subject);
+      expect(subjects).toEqual([
+        '代码审查员 (research)',
+        'kill (2)',
+        'add billing-auditor',
+        'add worker ×3',
+        'title · 计费排查',
+      ]);
+    });
+
+    it('emits aggregated progress summaries, report milestones, and heartbeats for multiple subagents', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-multi-sub';
+      const childA = 'sub-aaa-111';
+      const childB = 'sub-bbb-222';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childALog = createConvLog(tmpDir, childA);
+      const childBLog = createConvLog(tmpDir, childB);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 500,
+        childSummaryIntervalMs: 1_000,
+        childHeartbeatIntervalMs: 2_000,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start parallel check' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { id: 'sub-call-1', name: 'invoke_subagent', args: { Role: '代码检索员', TypeName: 'research', Prompt: '查代码' } },
+            { id: 'sub-call-2', name: 'invoke_subagent', args: { Role: '数仓核验员', TypeName: 'research', Prompt: '查数仓' } },
+          ],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: `Created At: 2026-12-30T10:00:00+08:00\nCompleted At: 2026-12-30T10:00:01+08:00\nCreated the following subagent:\n{\n  "conversationId": "${childA}"\n}`,
+        },
+        {
+          step_index: 3, source: 'MODEL', type: 'GENERIC',
+          content: `Created At: 2026-12-30T10:00:00+08:00\nCompleted At: 2026-12-30T10:00:01+08:00\nCreated the following subagent:\n{\n  "conversationId": "${childB}"\n}`,
+        },
+      ]));
+
+      await vi.advanceTimersByTimeAsync(150);
+
+      // Both subagents execute tools in their own transcripts (parent log stays silent).
+      appendFileSync(childALog, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          thinking: 'secret child reasoning must not leak',
+          tool_calls: [{ name: 'read_file', args: { Path: '/repo/src/services/antigravity-cot.ts' } }],
+        },
+      ]));
+      appendFileSync(childBLog, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'run_command', args: { CommandLine: 'echo 1', toolSummary: '查询数仓分区' } },
+            { name: 'run_command', args: { CommandLine: 'echo 2', toolSummary: '核对对账差异' } },
+          ],
+        },
+      ]));
+
+      // Before initialDelayMs, no child summary yet.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(received.filter(e => e.kind === 'text')).toEqual([]);
+
+      // After initialDelayMs, one aggregated summary line covers both running subagents.
+      await vi.advanceTimersByTimeAsync(400);
+      const summaries = received.filter(e => e.kind === 'text').map(e => e.text);
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]).toContain('🔄 后台并行进展（2 路运行中）');
+      expect(summaries[0]).toContain('[代码检索员] 读取文件 · antigravity-cot.ts（第 1 步）');
+      expect(summaries[0]).toContain('[数仓核验员] 执行命令 · 核对对账差异（第 2 步）');
+      expect(summaries[0]).not.toContain('secret child reasoning');
+
+      // When both stay silently thinking past childHeartbeatIntervalMs, emit heartbeat.
+      await vi.advanceTimersByTimeAsync(2_100);
+      const textsAfterHeartbeat = received.filter(e => e.kind === 'text').map(e => e.text);
+      expect(textsAfterHeartbeat.some(t => t.startsWith('⏳ 2 个子代理执行中（代码检索员、数仓核验员'))).toBe(true);
+
+      // Unrelated SYSTEM_MESSAGE must still be filtered out; child A report surfaces as milestone.
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[上下文健康提醒] internal warning must stay hidden\n</SYSTEM_MESSAGE>',
+        },
+        {
+          step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T02:01:00Z sender=${childA} priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      const textsAfterReport = received.filter(e => e.kind === 'text').map(e => e.text);
+      expect(textsAfterReport.some(t => t.includes('上下文健康提醒'))).toBe(false);
+      expect(textsAfterReport).toContain('✅ 子代理「代码检索员」已回报（1/2）');
+    });
+
+    it('tracks swarm workers, board milestones, waiting idle state, and kill cleanup', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-swarm-conv';
+      const worker1 = 'swarm-w1-aaa';
+      const worker2 = 'swarm-w2-bbb';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const worker1Log = createConvLog(tmpDir, worker1);
+      const worker2Log = createConvLog(tmpDir, worker2);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 300,
+        childSummaryIntervalMs: 1_000,
+        childHeartbeatIntervalMs: 2_000,
+        boardNotifyIntervalMs: 500,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '/swarm audit' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { id: 'sw-1', name: 'swarm', args: { action: 'add', name: 'billing-auditor', brief: 'audit' } },
+            { id: 'sw-2', name: 'swarm', args: { action: 'add', name: 'mc-verifier', brief: 'verify' } },
+          ],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: `Created At: 2026-12-30T10:00:00+08:00\nCompleted At: 2026-12-30T10:00:01+08:00\n{"status":"added","name":"billing-auditor","model":"gemini-4-neon-high","conversation_id":"${worker1}"}`,
+        },
+        {
+          step_index: 3, source: 'MODEL', type: 'GENERIC',
+          content: `Created At: 2026-12-30T10:00:00+08:00\nCompleted At: 2026-12-30T10:00:01+08:00\n{"status":"added","name":"mc-verifier","model":"gemini-4-neon-high","conversation_id":"${worker2}"}`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+
+      // Worker 1 runs tool calls; worker 2 posts to board and goes idle (waiting).
+      appendFileSync(worker1Log, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'rg fee', toolSummary: '检索计费代码' } }],
+        },
+      ]));
+      appendFileSync(worker2Log, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'post_board', args: { text: '结论已发布' } }],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          content: 'waiting on board',
+        },
+      ]));
+
+      await vi.advanceTimersByTimeAsync(350);
+      const texts1 = received.filter(e => e.kind === 'text').map(e => e.text);
+      expect(texts1).toContain('🔹 [billing-auditor] 执行命令 · 检索计费代码（第 1 步）');
+
+      // Swarm board message notification surfaces cleanly with throttling/dedup.
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T02:02:00Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #5\n</SYSTEM_MESSAGE>',
+        },
+        {
+          step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T02:02:01Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #5\n</SYSTEM_MESSAGE>',
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      const boardNotifs = received.filter(e => e.kind === 'text' && e.text.startsWith('🐝 Swarm 公告板更新')).map(e => e.text);
+      expect(boardNotifs).toEqual(['🐝 Swarm 公告板更新（#5，活跃 1/2）']);
+
+      // Killing swarm workers stops tracking and prevents further heartbeats.
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { id: 'sw-k1', name: 'swarm', args: { action: 'kill', name: 'billing-auditor' } },
+            { id: 'sw-k2', name: 'swarm', args: { action: 'kill', name: 'mc-verifier' } },
+          ],
+        },
+        { step_index: 7, source: 'MODEL', type: 'GENERIC', content: '{"status":"killed","name":"billing-auditor"}' },
+        { step_index: 8, source: 'MODEL', type: 'GENERIC', content: '{"status":"killed","name":"mc-verifier"}' },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      const countAfterKill = received.filter(e => e.kind === 'text').length;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(received.filter(e => e.kind === 'text').length).toBe(countAfterKill);
+    });
+
+    it('restores active subagents across restart without replaying historical child lines', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-restore-sub';
+      const childCid = 'sub-restore-111';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+
+      // Historical parent turn already spawned a running subagent; child already ran step 1.
+      writeFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run work' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'sub-1', name: 'invoke_subagent', args: { Role: '历史恢复子代理', TypeName: 'research' } }],
+        },
+        {
+          step_index: 2, source: 'MODEL', type: 'GENERIC',
+          content: `Created the following subagent:\n{"conversationId":"${childCid}"}`,
+        },
+      ]));
+      writeFileSync(childLog, jsonl([
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'run_command', args: { toolSummary: '历史步骤不应重放' } }],
+        },
+      ]));
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'baseline-existing',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 200,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 5_000,
+      });
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(received).toEqual([]);
+
+      // New step written after restart IS emitted.
+      appendFileSync(childLog, jsonl([
+        {
+          step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'run_command', args: { toolSummary: '恢复后的新步骤' } }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(received).toEqual([
+        { kind: 'text', text: '🔹 [历史恢复子代理] 执行命令 · 恢复后的新步骤（第 1 步）' },
+      ]);
+    });
+
+    it('reactivates a reported subagent when send_message dispatches follow-up work', async () => {
+      vi.useFakeTimers();
+      const mainCid = 'main-reactivate-sub';
+      const childCid = 'sub-reactivate-111';
+      const mainLog = createConvLog(tmpDir, mainCid);
+      const childLog = createConvLog(tmpDir, childCid);
+
+      const received: AntigravityCotEntry[] = [];
+      startAntigravityCot(mainCid, entries => received.push(...entries), {
+        brainDir: tmpDir,
+        mode: 'fresh',
+        pollIntervalMs: 100,
+        childInitialDelayMs: 200,
+        childSummaryIntervalMs: 500,
+        childHeartbeatIntervalMs: 5_000,
+      });
+
+      appendFileSync(mainLog, jsonl([
+        { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start review' },
+        {
+          step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'sub-1', name: 'invoke_subagent', args: { Role: '视觉验收官', TypeName: 'research' } }],
+        },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', content: `Created the following subagent:\n{"conversationId":"${childCid}"}` },
+        {
+          step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T02:01:00Z sender=${childCid} priority=MESSAGE_PRIORITY_HIGH content=round1 done\n</SYSTEM_MESSAGE>`,
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      expect(received.filter(e => e.kind === 'text').map(e => e.text)).toContain('✅ 子代理「视觉验收官」已回报');
+
+      // Follow-up send_message reactivates the child.
+      appendFileSync(mainLog, jsonl([
+        {
+          step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'sm-1', name: 'send_message', args: { Recipient: childCid, Message: '再复核一遍' } }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(150);
+      appendFileSync(childLog, jsonl([
+        {
+          step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/page2.png' } }],
+        },
+      ]));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(received.filter(e => e.kind === 'text').map(e => e.text)).toContain(
+        '🔹 [视觉验收官] 读取文件 · page2.png（第 1 步）',
+      );
+    });
+  });
 });

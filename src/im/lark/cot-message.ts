@@ -1258,6 +1258,8 @@ function toolMeta(name: string): { icon: string; labelKey: string } {
   if (n.includes('write') || n.includes('edit') || n.includes('patch')) return { icon: 'write', labelKey: 'cot.tool.write' };
   if (n.includes('read') || n.includes('notebook')) return { icon: 'read', labelKey: 'cot.tool.read' };
   if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('fetch')) return { icon: 'search', labelKey: 'cot.tool.search' };
+  if (n.includes('subagent')) return { icon: 'task', labelKey: 'cot.tool.subagent' };
+  if (n === 'swarm' || n.startsWith('swarm_') || n.endsWith('_swarm')) return { icon: 'task', labelKey: 'cot.tool.swarm' };
   if (n.includes('task') || n.includes('todo') || n.includes('plan')) return { icon: 'task', labelKey: 'cot.tool.task' };
   return { icon: 'default', labelKey: 'cot.tool.default' };
 }

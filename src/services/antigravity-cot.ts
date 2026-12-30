@@ -16,24 +16,46 @@
  *
  * This reader runs for the session, streaming thinking, mid-turn text, tool calls
  * and tool results into the native Feishu CoT bubble (message_cot).
+ *
+ * When the coordinator spawns background subagents (`invoke_subagent`) or Swarm
+ * workers (`swarm` with `action: "add"`), the parent transcript stays quiet
+ * while child sessions execute in sibling brain directories. The reader tracks
+ * active child sessions in-process and emits throttled, budgeted layered
+ * summaries (milestones + periodic compact progress + thinking heartbeat) so
+ * the parent CoT bubble stays alive without exhausting the 60KB turn cap.
  */
 import { closeSync, constants, existsSync, fstatSync, openSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { scanJsonlBackwardFd, scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
 import { antigravityRuntimeSignature, readLatestAntigravityRuntimeObservation } from './antigravity-usage.js';
 import {
   antigravityFullSiblingPath,
   mapAntigravityCompactOffsetToFull,
+  parseAntigravitySystemMessage,
   recordTimestampMs,
   resolveAntigravityTranscriptPath,
   unwrapAntigravityUserInput,
 } from './antigravity-transcript.js';
-import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.js';
+import { boundSubjectForTransport, collapseSubject, subjectFromInputObject } from './cot-subject.js';
 
 export const COT_TOOL_ARGS_MAX_CHARS = 600;
 export const COT_TOOL_RESULT_MAX_CHARS = 800;
 const POLL_INTERVAL_MS = 1_000;
+
+const DEFAULT_CHILD_INITIAL_DELAY_MS = 8_000;
+const DEFAULT_CHILD_SUMMARY_INTERVAL_MS = 20_000;
+const DEFAULT_CHILD_HEARTBEAT_INTERVAL_MS = 45_000;
+const DEFAULT_BOARD_NOTIFY_INTERVAL_MS = 8_000;
+const CHILD_SUMMARY_MAX_CHARS = 12_000;
+const CHILD_MILESTONE_MAX_CHARS = 14_000;
+const MAX_TRACKED_CHILDREN = 16;
+const CHILD_IDLE_EXPIRE_MS = 30 * 60_000;
+const CHILD_ACTION_SUBJECT_MAX_CHARS = 40;
+
+const CREATED_SUBAGENT_RE = /^(?:(?:Created|Completed) At: [^\r\n]+\r?\n)*Created the following subagent:\s*\{\s*"conversationId"\s*:\s*"([A-Za-z0-9._-]+)"/;
+const SWARM_BOARD_NEW_MSG_RE = /^\[swarm\]\s+new board message\s+#(\d+)/i;
+const TIMESTAMP_HEADER_RE = /^(?:(?:Created|Completed) At: [^\r\n]+\r?\n)+/;
 
 /** The native user turn an entry batch belongs to. In adopt mode a person can
  *  type in the pane while a Lark turn runs, so the worker must not attribute
@@ -68,6 +90,49 @@ type PendingAntigravityTools = Array<{ id: string; name: string }>;
 interface IdAllocation {
   used: Set<string>;
   nextSuffix: Map<string, number>;
+}
+
+interface PendingChildLaunch {
+  kind: 'subagent' | 'swarm';
+  label: string;
+  typeName?: string;
+}
+
+type TrackedChildStatus = 'running' | 'waiting' | 'reported' | 'stopped';
+
+interface TrackedChildSession {
+  conversationId: string;
+  kind: 'subagent' | 'swarm';
+  label: string;
+  typeName?: string;
+  transcriptPath?: string;
+  offset: number;
+  toolSteps: number;
+  lastAction?: string;
+  lastReportedStep: number;
+  status: TrackedChildStatus;
+  addedAtMs: number;
+  lastActivityMs: number;
+  nextEmitAtMs: number;
+}
+
+interface ChildTrackingState {
+  pendingLaunches: PendingChildLaunch[];
+  children: Map<string, TrackedChildSession>;
+  emittedChars: number;
+  lastBoardSeq?: number;
+  lastBoardNotifyMs: number;
+  lastSummaryOrHeartbeatMs: number;
+}
+
+function createChildTrackingState(): ChildTrackingState {
+  return {
+    pendingLaunches: [],
+    children: new Map(),
+    emittedChars: 0,
+    lastBoardNotifyMs: 0,
+    lastSummaryOrHeartbeatMs: 0,
+  };
 }
 
 /** Ids already used by calls in this native turn. Keeping this state separately
@@ -107,6 +172,61 @@ function toolCallId(rawId: unknown, stepIndex: unknown, index: number, pendingTo
 
 function truncateForCot(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+function parseToolArgsObject(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{')) return undefined;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch { /* ignore */ }
+  }
+  return undefined;
+}
+
+function nonEmptyString(value: unknown): string {
+  return typeof value === 'string' ? collapseSubject(value) : '';
+}
+
+function formatSpecialToolSubject(toolName: string, rawArgs: unknown): string {
+  const args = parseToolArgsObject(rawArgs);
+  if (!args) return '';
+  if (toolName === 'invoke_subagent') {
+    const role = nonEmptyString(args.Role);
+    const typeName = nonEmptyString(args.TypeName);
+    if (role && typeName) return `${role} (${typeName})`;
+    if (role) return role;
+    if (typeName) return typeName;
+    return subjectFromInputObject(args);
+  }
+  if (toolName === 'manage_subagents') {
+    const action = nonEmptyString(args.Action);
+    const ids = Array.isArray(args.ConversationIds) ? args.ConversationIds.filter(x => typeof x === 'string') : [];
+    if (action === 'kill' && ids.length > 0) return `kill (${ids.length})`;
+    return action;
+  }
+  if (toolName === 'swarm') {
+    const action = nonEmptyString(args.action);
+    const name = nonEmptyString(args.name);
+    const title = nonEmptyString(args.title);
+    const tasks = Array.isArray(args.tasks) ? args.tasks : undefined;
+    const count = typeof args.n === 'number' && Number.isInteger(args.n) && args.n > 1 ? args.n : undefined;
+    if (action === 'add') {
+      if (name && tasks && tasks.length > 0) return `add ${name} ×${tasks.length}`;
+      if (name && count) return `add ${name} ×${count}`;
+      return name ? `add ${name}` : 'add';
+    }
+    if ((action === 'kill' || action === 'model') && name) return `${action} ${name}`;
+    if (action === 'title' && title) return `title · ${title}`;
+    return action || name || title;
+  }
+  return '';
 }
 
 export function extractAntigravityCotEntriesFromRecord(
@@ -157,7 +277,8 @@ export function extractAntigravityCotEntriesFromRecord(
         } else if (tc.args !== undefined) {
           try { argsStr = JSON.stringify(tc.args); } catch { /* ignore */ }
         }
-        const rawSubject = tc.args ? subjectFromInputObject(tc.args) : '';
+        const rawSubject = formatSpecialToolSubject(toolName, tc.args)
+          || (tc.args ? subjectFromInputObject(tc.args) : '');
         const subject = rawSubject ? boundSubjectForTransport(rawSubject) : undefined;
         entries.push({
           kind: 'tool_call',
@@ -191,6 +312,505 @@ export function extractAntigravityCotEntriesFromRecord(
   return entries;
 }
 
+function stripTimestampHeaders(content: string): string {
+  return content.replace(TIMESTAMP_HEADER_RE, '').trim();
+}
+
+function tryParseJsonBody(content: string): Record<string, unknown> | undefined {
+  const body = stripTimestampHeaders(content);
+  if (!body.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(body);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractSwarmAddedWorkers(content: string): Array<{ conversationId: string; name: string; model?: string }> {
+  const obj = tryParseJsonBody(content);
+  if (!obj) return [];
+  const results: Array<{ conversationId: string; name: string; model?: string }> = [];
+  const pushItem = (item: unknown): void => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+    const rec = item as Record<string, unknown>;
+    const cid = typeof rec.conversation_id === 'string' ? rec.conversation_id.trim()
+      : typeof rec.conversationId === 'string' ? rec.conversationId.trim() : '';
+    if (!cid || !/^[a-zA-Z0-9._-]+$/.test(cid)) return;
+    const name = nonEmptyString(rec.name) || 'swarm-worker';
+    const model = nonEmptyString(rec.model_display_name) || nonEmptyString(rec.model) || undefined;
+    results.push({ conversationId: cid, name, ...(model ? { model } : {}) });
+  };
+  if (obj.status === 'added') {
+    pushItem(obj);
+  }
+  for (const key of ['workers', 'added', 'members'] as const) {
+    const list = obj[key];
+    if (Array.isArray(list) && (obj.status === 'added' || key !== 'members')) {
+      for (const item of list) pushItem(item);
+    }
+  }
+  return results;
+}
+
+function compactChildToolLabel(name: string): string {
+  const n = name.toLowerCase();
+  if (n === 'post_board') return '发布公告板';
+  if (n === 'read_board') return '读取公告板';
+  if (n === 'send_message') return '提交汇报';
+  if (n.includes('subagent')) return '派发子代理';
+  if (n === 'swarm' || n.startsWith('swarm_')) return 'Swarm 协作';
+  if (n.startsWith('dataworks_')) return '查询数仓';
+  if (n.includes('bash') || n.includes('shell') || n.includes('command') || /(^|[^a-z])exec([^a-z]|$)/.test(n)) return '执行命令';
+  if (n.includes('write') || n.includes('edit') || n.includes('patch') || n.includes('apply_edits')) return '编辑文件';
+  if (n.includes('read') || n.includes('outline') || n.includes('slice') || n.includes('notebook')) return '读取文件';
+  if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('fetch')) return '检索';
+  if (n.includes('task') || n.includes('todo') || n.includes('plan')) return '任务管理';
+  return name;
+}
+
+function compactChildActionSubject(name: string, rawArgs: unknown): string {
+  const special = formatSpecialToolSubject(name, rawArgs);
+  if (special) return truncateForCot(special, CHILD_ACTION_SUBJECT_MAX_CHARS);
+  const args = parseToolArgsObject(rawArgs);
+  if (!args) return '';
+  // Prefer human-friendly summary first when available (e.g. run_command toolSummary)
+  const summary = nonEmptyString(args.toolSummary) || nonEmptyString(args.toolAction);
+  if (summary) return truncateForCot(summary, CHILD_ACTION_SUBJECT_MAX_CHARS);
+  // For file paths, show only the basename to stay concise and avoid long local paths
+  for (const pathKey of ['Path', 'file_path', 'path', 'TargetFile', 'AbsolutePath'] as const) {
+    const p = nonEmptyString(args[pathKey]);
+    if (p) return truncateForCot(basename(p) || p, CHILD_ACTION_SUBJECT_MAX_CHARS);
+  }
+  const raw = subjectFromInputObject(args);
+  if (!raw) return '';
+  return truncateForCot(raw, CHILD_ACTION_SUBJECT_MAX_CHARS);
+}
+
+function summarizeChildToolCall(name: string, rawArgs: unknown): string {
+  const label = compactChildToolLabel(name);
+  if (name === 'send_message' || name === 'post_board' || name === 'read_board') return label;
+  const subject = compactChildActionSubject(name, rawArgs);
+  return subject ? `${label} · ${subject}` : label;
+}
+
+function formatDurationCompact(ms: number): string {
+  const totalSec = Math.max(1, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return min > 0 ? `${min}m${sec > 0 ? ` ${sec}s` : ''}` : `${sec}s`;
+}
+
+function registerTrackedChild(
+  state: ReaderState,
+  child: {
+    conversationId: string;
+    kind: 'subagent' | 'swarm';
+    label: string;
+    typeName?: string;
+  },
+  opts: { baselineToEof?: boolean } = {},
+): void {
+  const cid = child.conversationId.toLowerCase();
+  if (!cid || !/^[a-zA-Z0-9._-]+$/.test(cid) || cid === state.cliSessionId.toLowerCase()) return;
+  const tracking = state.childTracking;
+  const now = Date.now();
+  const existing = tracking.children.get(cid);
+  if (existing) {
+    existing.label = child.label || existing.label;
+    if (child.typeName) existing.typeName = child.typeName;
+    existing.status = 'running';
+    existing.lastActivityMs = now;
+    existing.nextEmitAtMs = now + state.childInitialDelayMs;
+    return;
+  }
+  // Evict oldest inactive child first if at cap, otherwise ignore overflow.
+  if (tracking.children.size >= MAX_TRACKED_CHILDREN) {
+    const inactive = Array.from(tracking.children.values())
+      .filter(c => c.status !== 'running')
+      .sort((a, b) => a.lastActivityMs - b.lastActivityMs)[0];
+    if (inactive) tracking.children.delete(inactive.conversationId);
+    else return;
+  }
+  const transcriptPath = resolveAntigravityTranscriptPath(cid, { brainDir: state.brainDir }) ?? undefined;
+  let offset = 0;
+  if (opts.baselineToEof && transcriptPath && existsSync(transcriptPath)) {
+    try { offset = statSync(transcriptPath).size; } catch { offset = 0; }
+  }
+  tracking.children.set(cid, {
+    conversationId: cid,
+    kind: child.kind,
+    label: truncateForCot(collapseSubject(child.label) || (child.kind === 'swarm' ? 'swarm-worker' : '子代理'), 36),
+    ...(child.typeName ? { typeName: child.typeName } : {}),
+    ...(transcriptPath ? { transcriptPath } : {}),
+    offset,
+    toolSteps: 0,
+    lastReportedStep: 0,
+    status: 'running',
+    addedAtMs: now,
+    lastActivityMs: now,
+    nextEmitAtMs: now + state.childInitialDelayMs,
+  });
+  if (tracking.lastSummaryOrHeartbeatMs === 0) {
+    tracking.lastSummaryOrHeartbeatMs = now;
+  }
+}
+
+function recordChildBudget(tracking: ChildTrackingState, text: string, cap: number): boolean {
+  if (tracking.emittedChars + text.length > cap) return false;
+  tracking.emittedChars += text.length;
+  return true;
+}
+
+/** Observe a main-transcript record to keep child tracking in sync and emit
+ *  whitelisted milestone summaries (subagent reports, swarm board updates).
+ *  When `emitMilestones` is false (during history restoration), state is updated
+ *  without producing any CoT entries. */
+function observeMainRecordForChildren(
+  state: ReaderState,
+  d: any,
+  emitMilestones: boolean,
+): AntigravityCotEntry[] {
+  if (!d || typeof d !== 'object') return [];
+  const tracking = state.childTracking;
+  const milestoneEntries: AntigravityCotEntry[] = [];
+  const now = Date.now();
+
+  if (d.type === 'USER_INPUT' && (d.source === undefined || d.source === 'USER_EXPLICIT')) {
+    // New explicit user turn: drop settled children from prior turns and reset
+    // per-turn summary budget while preserving still-running background children.
+    tracking.pendingLaunches.length = 0;
+    tracking.emittedChars = 0;
+    tracking.lastBoardSeq = undefined;
+    tracking.lastBoardNotifyMs = 0;
+    tracking.lastSummaryOrHeartbeatMs = now;
+    for (const [cid, child] of tracking.children) {
+      if (child.status !== 'running') tracking.children.delete(cid);
+      else child.nextEmitAtMs = now + state.childInitialDelayMs;
+    }
+    return milestoneEntries;
+  }
+
+  if (d.type === 'PLANNER_RESPONSE' && Array.isArray(d.tool_calls)) {
+    for (const tc of d.tool_calls) {
+      if (!tc || typeof tc !== 'object') continue;
+      const name = typeof tc.name === 'string' ? tc.name : '';
+      const args = parseToolArgsObject(tc.args);
+      if (name === 'invoke_subagent') {
+        const label = nonEmptyString(args?.Role) || nonEmptyString(args?.Prompt) || '子代理';
+        const typeName = nonEmptyString(args?.TypeName) || undefined;
+        tracking.pendingLaunches.push({ kind: 'subagent', label, ...(typeName ? { typeName } : {}) });
+      } else if (name === 'manage_subagents') {
+        const action = nonEmptyString(args?.Action);
+        if (action === 'kill_all') {
+          for (const child of tracking.children.values()) {
+            if (child.kind === 'subagent') child.status = 'stopped';
+          }
+        } else if (action === 'kill' && Array.isArray(args?.ConversationIds)) {
+          for (const rawId of args.ConversationIds) {
+            if (typeof rawId !== 'string') continue;
+            const child = tracking.children.get(rawId.toLowerCase());
+            if (child) child.status = 'stopped';
+          }
+        }
+      } else if (name === 'send_message') {
+        const recipient = nonEmptyString(args?.Recipient).toLowerCase();
+        const child = recipient ? tracking.children.get(recipient) : undefined;
+        if (child && child.status !== 'stopped') {
+          child.status = 'running';
+          child.lastActivityMs = now;
+          child.nextEmitAtMs = now + state.childInitialDelayMs;
+        }
+      } else if (name === 'swarm') {
+        const action = nonEmptyString(args?.action);
+        if (action === 'add') {
+          const label = nonEmptyString(args?.name) || 'swarm-worker';
+          const model = nonEmptyString(args?.model) || undefined;
+          tracking.pendingLaunches.push({ kind: 'swarm', label, ...(model ? { typeName: model } : {}) });
+        } else if (action === 'kill') {
+          const targetName = nonEmptyString(args?.name);
+          if (targetName) {
+            for (const child of tracking.children.values()) {
+              if (child.kind === 'swarm' && (child.label === targetName || child.label.startsWith(`${targetName}-`))) {
+                child.status = 'stopped';
+              }
+            }
+          }
+        }
+      }
+    }
+    return milestoneEntries;
+  }
+
+  if ((d.source === 'MODEL' || !d.source) && d.type === 'GENERIC' && typeof d.content === 'string' && d.content.length > 0) {
+    // 1. invoke_subagent result
+    const subMatch = CREATED_SUBAGENT_RE.exec(d.content);
+    if (subMatch) {
+      const idx = tracking.pendingLaunches.findIndex(p => p.kind === 'subagent');
+      const launch = idx >= 0 ? tracking.pendingLaunches.splice(idx, 1)[0] : undefined;
+      registerTrackedChild(state, {
+        conversationId: subMatch[1],
+        kind: 'subagent',
+        label: launch?.label ?? '子代理',
+        typeName: launch?.typeName,
+      }, { baselineToEof: !emitMilestones });
+      return milestoneEntries;
+    }
+
+    // 2. swarm result (add / kill / status)
+    const addedWorkers = extractSwarmAddedWorkers(d.content);
+    if (addedWorkers.length > 0) {
+      const idx = tracking.pendingLaunches.findIndex(p => p.kind === 'swarm');
+      if (idx >= 0) tracking.pendingLaunches.splice(idx, 1);
+      for (const worker of addedWorkers) {
+        registerTrackedChild(state, {
+          conversationId: worker.conversationId,
+          kind: 'swarm',
+          label: worker.name,
+          typeName: worker.model,
+        }, { baselineToEof: !emitMilestones });
+      }
+      return milestoneEntries;
+    }
+
+    const jsonBody = tryParseJsonBody(d.content);
+    if (jsonBody) {
+      if (jsonBody.status === 'killed' && typeof jsonBody.name === 'string') {
+        const killedName = nonEmptyString(jsonBody.name);
+        for (const child of tracking.children.values()) {
+          if (child.kind === 'swarm' && child.label === killedName) child.status = 'stopped';
+        }
+      } else if (Array.isArray(jsonBody.members)) {
+        // Sync live worker state from `swarm(action: "status")`
+        for (const m of jsonBody.members) {
+          if (!m || typeof m !== 'object') continue;
+          const mRec = m as Record<string, unknown>;
+          const mName = nonEmptyString(mRec.name);
+          const mState = nonEmptyString(mRec.state).toLowerCase();
+          if (!mName || !mState) continue;
+          for (const child of tracking.children.values()) {
+            if (child.kind !== 'swarm' || child.label !== mName) continue;
+            if (mState === 'killed' || mState === 'stopped') child.status = 'stopped';
+            else if (mState === 'waiting') child.status = 'waiting';
+            else if (mState === 'working') {
+              child.status = 'running';
+              child.lastActivityMs = now;
+            }
+          }
+        }
+      }
+    }
+    return milestoneEntries;
+  }
+
+  // Whitelisted SYSTEM_MESSAGE milestones (never leak arbitrary system prompts)
+  const isSystem = d.type === 'SYSTEM_MESSAGE' || (d.type === 'USER_INPUT' && d.source === 'SYSTEM');
+  if (isSystem && typeof d.content === 'string') {
+    const parsed = parseAntigravitySystemMessage(d.content);
+    if (parsed.serverRestart) {
+      const hadRunning = Array.from(tracking.children.values()).some(c => c.status === 'running');
+      for (const child of tracking.children.values()) {
+        if (child.status === 'running' || child.status === 'waiting') child.status = 'stopped';
+      }
+      if (emitMilestones && hadRunning) {
+        const text = '⚠️ 后台子代理已因服务重启中止';
+        if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS)) {
+          milestoneEntries.push({ kind: 'text', text });
+          tracking.lastSummaryOrHeartbeatMs = now;
+        }
+      }
+      return milestoneEntries;
+    }
+
+    if (parsed.sender) {
+      const child = tracking.children.get(parsed.sender.toLowerCase());
+      if (child && child.kind === 'subagent') {
+        child.status = 'reported';
+        child.lastActivityMs = now;
+        if (emitMilestones) {
+          const allSubagents = Array.from(tracking.children.values()).filter(c => c.kind === 'subagent' && c.status !== 'stopped');
+          const reportedCount = allSubagents.filter(c => c.status === 'reported').length;
+          const progressTag = allSubagents.length > 1 ? `（${reportedCount}/${allSubagents.length}）` : '';
+          const text = `✅ 子代理「${child.label}」已回报${progressTag}`;
+          if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS)) {
+            milestoneEntries.push({ kind: 'text', text });
+            tracking.lastSummaryOrHeartbeatMs = now;
+          }
+        }
+        return milestoneEntries;
+      }
+    }
+
+    if (parsed.sender === 'system' && parsed.payload) {
+      const boardMatch = SWARM_BOARD_NEW_MSG_RE.exec(parsed.payload.trim());
+      if (boardMatch) {
+        const seq = Number(boardMatch[1]);
+        const swarmWorkers = Array.from(tracking.children.values()).filter(c => c.kind === 'swarm' && c.status !== 'stopped');
+        if (Number.isSafeInteger(seq) && (tracking.lastBoardSeq === undefined || seq > tracking.lastBoardSeq)) {
+          tracking.lastBoardSeq = seq;
+          if (emitMilestones && swarmWorkers.length > 0 && now - tracking.lastBoardNotifyMs >= state.boardNotifyIntervalMs) {
+            tracking.lastBoardNotifyMs = now;
+            const runningCount = swarmWorkers.filter(c => c.status === 'running').length;
+            const statusTag = runningCount > 0
+              ? `，活跃 ${runningCount}/${swarmWorkers.length}`
+              : `，共 ${swarmWorkers.length} 路协作`;
+            const text = `🐝 Swarm 公告板更新（#${seq}${statusTag}）`;
+            if (recordChildBudget(tracking, text, CHILD_MILESTONE_MAX_CHARS)) {
+              milestoneEntries.push({ kind: 'text', text });
+              tracking.lastSummaryOrHeartbeatMs = now;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return milestoneEntries;
+}
+
+function scanChildTranscript(state: ReaderState, child: TrackedChildSession, now: number): boolean {
+  if (!child.transcriptPath) {
+    const resolved = resolveAntigravityTranscriptPath(child.conversationId, { brainDir: state.brainDir });
+    if (!resolved) return false;
+    child.transcriptPath = resolved;
+  } else {
+    const fullPath = antigravityFullSiblingPath(child.transcriptPath);
+    if (fullPath && existsSync(fullPath)) {
+      const mapped = mapAntigravityCompactOffsetToFull(child.transcriptPath, child.offset, fullPath);
+      if (mapped !== undefined) {
+        child.transcriptPath = fullPath;
+        child.offset = mapped;
+      }
+    }
+  }
+
+  let stSize = 0;
+  try {
+    stSize = statSync(child.transcriptPath).size;
+  } catch {
+    return false;
+  }
+  if (stSize <= child.offset) return false;
+
+  let sawNewActivity = false;
+  const scanned = scanJsonlFromOffset(child.transcriptPath, child.offset, {
+    onLine: (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const record = JSON.parse(trimmed);
+        if (!record || typeof record !== 'object') return;
+        if (record.type === 'PLANNER_RESPONSE') {
+          const toolCalls = Array.isArray(record.tool_calls)
+            ? record.tool_calls.filter((tc: unknown) => tc && typeof tc === 'object')
+            : [];
+          if (toolCalls.length > 0) {
+            child.toolSteps += toolCalls.length;
+            const lastCall = toolCalls[toolCalls.length - 1] as { name?: unknown; args?: unknown };
+            const toolName = typeof lastCall.name === 'string' && lastCall.name ? lastCall.name : 'tool';
+            child.lastAction = summarizeChildToolCall(toolName, lastCall.args);
+            child.lastActivityMs = now;
+            if (child.status === 'waiting') child.status = 'running';
+            sawNewActivity = true;
+          } else if (typeof record.content === 'string' && record.content.trim().length > 0) {
+            // Swarm worker finished a turn and is now idle/waiting on the board.
+            if (child.kind === 'swarm') {
+              child.status = 'waiting';
+            }
+            child.lastActivityMs = now;
+          }
+        } else if (record.type === 'SYSTEM_MESSAGE' && child.kind === 'swarm' && child.status === 'waiting') {
+          // A new board message woke up a waiting swarm worker.
+          child.status = 'running';
+          child.lastActivityMs = now;
+        }
+      } catch {
+        // Incomplete or malformed line; ignore
+      }
+    },
+  });
+  if (scanned) {
+    child.offset = scanned.newOffset;
+  }
+  return sawNewActivity;
+}
+
+function pollTrackedChildren(state: ReaderState): void {
+  const tracking = state.childTracking;
+  if (tracking.children.size === 0) return;
+
+  const now = Date.now();
+  const dueUpdates: TrackedChildSession[] = [];
+  const runningChildren: TrackedChildSession[] = [];
+
+  for (const child of tracking.children.values()) {
+    if (child.status === 'stopped' || child.status === 'reported') continue;
+    // Expire long-idle children so stale subagents cannot poll forever.
+    if (now - child.lastActivityMs > CHILD_IDLE_EXPIRE_MS) {
+      child.status = 'stopped';
+      continue;
+    }
+    scanChildTranscript(state, child, now);
+    if (child.status !== 'running') continue;
+    runningChildren.push(child);
+
+    if (
+      child.toolSteps > child.lastReportedStep &&
+      child.lastAction &&
+      now >= child.nextEmitAtMs
+    ) {
+      dueUpdates.push(child);
+    }
+  }
+
+  if (dueUpdates.length > 0) {
+    let text: string;
+    if (dueUpdates.length === 1 && runningChildren.length <= 1) {
+      const c = dueUpdates[0];
+      text = `🔹 [${c.label}] ${c.lastAction}（第 ${c.toolSteps} 步）`;
+    } else {
+      const header = `🔄 后台并行进展（${runningChildren.length} 路运行中）`;
+      const lines = dueUpdates.map(c => `· [${c.label}] ${c.lastAction}（第 ${c.toolSteps} 步）`);
+      text = `${header}\n${lines.join('\n')}`;
+    }
+    for (const c of dueUpdates) {
+      c.lastReportedStep = c.toolSteps;
+      c.nextEmitAtMs = now + state.childSummaryIntervalMs;
+    }
+    if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
+      tracking.lastSummaryOrHeartbeatMs = now;
+      state.onEntries([{ kind: 'text', text }], state.turnInput ? { ...state.turnInput } : undefined);
+    }
+    return;
+  }
+
+  // Heartbeat when all running children are silently thinking without new tool
+  // calls for an extended stretch so the CoT bubble does not look frozen.
+  if (
+    runningChildren.length > 0 &&
+    now - tracking.lastSummaryOrHeartbeatMs >= state.childHeartbeatIntervalMs
+  ) {
+    const oldestStart = Math.min(...runningChildren.map(c => c.addedAtMs));
+    const elapsed = formatDurationCompact(now - oldestStart);
+    const hasSwarm = runningChildren.some(c => c.kind === 'swarm');
+    const hasSubagent = runningChildren.some(c => c.kind === 'subagent');
+    const subject = hasSwarm && hasSubagent
+      ? `${runningChildren.length} 路后台代理`
+      : hasSwarm
+        ? `${runningChildren.length} 路 Swarm worker`
+        : `${runningChildren.length} 个子代理`;
+    const names = runningChildren.slice(0, 3).map(c => c.label).join('、')
+      + (runningChildren.length > 3 ? ` 等` : '');
+    const text = `⏳ ${subject}执行中（${names}，已耗时 ${elapsed}）`;
+    tracking.lastSummaryOrHeartbeatMs = now;
+    if (recordChildBudget(tracking, text, CHILD_SUMMARY_MAX_CHARS)) {
+      state.onEntries([{ kind: 'text', text }], state.turnInput ? { ...state.turnInput } : undefined);
+    }
+  }
+}
+
 interface ReaderState {
   cliSessionId: string;
   /** Caller-pinned transcript (opts.transcriptPath): read as-is, never moved. */
@@ -206,6 +826,11 @@ interface ReaderState {
   timer: NodeJS.Timeout;
   watcher: FSWatcher | null;
   pendingTools: PendingAntigravityTools;
+  childTracking: ChildTrackingState;
+  childInitialDelayMs: number;
+  childSummaryIntervalMs: number;
+  childHeartbeatIntervalMs: number;
+  boardNotifyIntervalMs: number;
   /** Boundary of the native user turn the currently scanned records belong
    *  to. Undefined only for lines predating the first USER_INPUT the reader
    *  has observed. */
@@ -304,40 +929,50 @@ function readNewTranscriptLines(state: ReaderState): void {
   if (!bindTranscript(state) || !state.transcriptPath) return;
   try {
     const st = statSync(state.transcriptPath);
-    if (st.size <= state.offset) return;
-
-    const scanned = scanJsonlFromOffset(state.transcriptPath, state.offset, {
-      onLine: (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        try {
-          const record = JSON.parse(trimmed);
-          // Track the same explicit-submit boundary the reply drainer uses:
-          // only agy's own USER_EXPLICIT submits start a native turn. Every
-          // following entry batch is tagged with this turn's submitted input
-          // so the worker can keep local-terminal turns off Lark cards.
-          if (record?.type === 'USER_INPUT'
-            && (record.source === undefined || record.source === 'USER_EXPLICIT')) {
-            const text = unwrapAntigravityUserInput(
-              typeof record.content === 'string' ? record.content : '',
-            );
-            state.turnInput = { text, timestampMs: recordTimestampMs(record) };
+    if (st.size > state.offset) {
+      const scanned = scanJsonlFromOffset(state.transcriptPath, state.offset, {
+        onLine: (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          try {
+            const record = JSON.parse(trimmed);
+            // Track the same explicit-submit boundary the reply drainer uses:
+            // only agy's own USER_EXPLICIT submits start a native turn. Every
+            // following entry batch is tagged with this turn's submitted input
+            // so the worker can keep local-terminal turns off Lark cards.
+            if (record?.type === 'USER_INPUT'
+              && (record.source === undefined || record.source === 'USER_EXPLICIT')) {
+              const text = unwrapAntigravityUserInput(
+                typeof record.content === 'string' ? record.content : '',
+              );
+              state.turnInput = { text, timestampMs: recordTimestampMs(record) };
+            }
+            const entries = extractAntigravityCotEntriesFromRecord(record, state.pendingTools);
+            const milestoneEntries = observeMainRecordForChildren(state, record, true);
+            if (entries.length > 0 || milestoneEntries.length > 0) {
+              state.onEntries(
+                milestoneEntries.length > 0 ? [...entries, ...milestoneEntries] : entries,
+                state.turnInput ? { ...state.turnInput } : undefined,
+              );
+            }
+          } catch {
+            // Half-written or malformed JSON line; skip
           }
-          const entries = extractAntigravityCotEntriesFromRecord(record, state.pendingTools);
-          if (entries.length > 0) {
-            state.onEntries(entries, state.turnInput ? { ...state.turnInput } : undefined);
-          }
-        } catch {
-          // Half-written or malformed JSON line; skip
-        }
-      },
-    });
+        },
+      });
 
-    if (scanned) {
-      state.offset = scanned.newOffset;
+      if (scanned) {
+        state.offset = scanned.newOffset;
+      }
     }
   } catch {
     // Ignore read / stat race
+  }
+
+  try {
+    pollTrackedChildren(state);
+  } catch {
+    // Child progress summaries are purely cosmetic; never disrupt main CoT
   }
 }
 
@@ -348,6 +983,11 @@ export interface StartAntigravityCotOptions {
   brainDir?: string;
   mode?: 'baseline-existing' | 'fresh';
   pollIntervalMs?: number;
+  /** Override child summary throttling intervals (mainly for tests). */
+  childInitialDelayMs?: number;
+  childSummaryIntervalMs?: number;
+  childHeartbeatIntervalMs?: number;
+  boardNotifyIntervalMs?: number;
   /** Observed native model, independent of the thinking-display switch. */
   onRuntime?: (runtime: { model: string }, info?: { seeded?: boolean }) => void;
 }
@@ -355,7 +995,12 @@ export interface StartAntigravityCotOptions {
 /** Pending tools reset at USER_INPUT. Locate that boundary backwards, then
  * replay only the latest turn's correlation state, not the whole conversation.
  * Use one regular-file fd for both passes and retain an incomplete EOF line. */
-function restorePendingTools(path: string, endOffset: number, pendingTools: PendingAntigravityTools): number {
+function restorePendingTools(
+  path: string,
+  endOffset: number,
+  pendingTools: PendingAntigravityTools,
+  onRestoredRecord?: (record: any) => void,
+): number {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -378,7 +1023,11 @@ function restorePendingTools(path: string, endOffset: number, pendingTools: Pend
     const primed = scanJsonlFromFd(fd, turnStart, {
       endOffset: completeEnd,
       onLine: line => {
-        try { extractAntigravityCotEntriesFromRecord(JSON.parse(line), pendingTools); } catch { /* malformed record */ }
+        try {
+          const record = JSON.parse(line);
+          extractAntigravityCotEntriesFromRecord(record, pendingTools);
+          onRestoredRecord?.(record);
+        } catch { /* malformed record */ }
       },
     });
     return primed?.newOffset ?? completeEnd;
@@ -414,13 +1063,7 @@ export function startAntigravityCot(
     }
   }
 
-  // Restore correlation for a tool that started before this reader attached,
-  // without replaying any old thinking or tool-call display entries.
   const pendingTools: PendingAntigravityTools = [];
-  if (initialOffset > 0 && transcriptPath) {
-    initialOffset = restorePendingTools(transcriptPath, initialOffset, pendingTools);
-  }
-
   const pollInterval = opts?.pollIntervalMs ?? POLL_INTERVAL_MS;
   const timer = setInterval(() => {
     const current = readers.get(cliSessionId);
@@ -437,10 +1080,23 @@ export function startAntigravityCot(
     timer,
     watcher: null,
     pendingTools,
+    childTracking: createChildTrackingState(),
+    childInitialDelayMs: opts?.childInitialDelayMs ?? DEFAULT_CHILD_INITIAL_DELAY_MS,
+    childSummaryIntervalMs: opts?.childSummaryIntervalMs ?? DEFAULT_CHILD_SUMMARY_INTERVAL_MS,
+    childHeartbeatIntervalMs: opts?.childHeartbeatIntervalMs ?? DEFAULT_CHILD_HEARTBEAT_INTERVAL_MS,
+    boardNotifyIntervalMs: opts?.boardNotifyIntervalMs ?? DEFAULT_BOARD_NOTIFY_INTERVAL_MS,
     onEntries,
     onRuntime: opts?.onRuntime,
     runtimeAwaitingLiveEvidence: opts?.mode !== 'fresh',
   };
+
+  // Restore correlation for tools and active subagents/swarm workers started
+  // before this reader attached, without replaying old display entries.
+  if (initialOffset > 0 && transcriptPath) {
+    state.offset = restorePendingTools(transcriptPath, initialOffset, pendingTools, record => {
+      observeMainRecordForChildren(state, record, false);
+    });
+  }
 
   readers.set(cliSessionId, state);
   if (transcriptPath && existsSync(transcriptPath)) watchTranscript(state);
