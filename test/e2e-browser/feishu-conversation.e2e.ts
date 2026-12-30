@@ -330,10 +330,6 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     titlePanel.contains(node) && !inNestedSurface(node));
   if (hasLocalMountedTag && !panelTagNode) return '';
 
-  // Also exclude hidden status containers while preserving zero-box inline and
-  // display:contents text. Only the rendered status container needs this check.
-  // Exclude hidden status containers while preserving zero-box inline and
-  // display:contents text. Only the rendered status container needs this check.
   // Exclude hidden status containers while preserving zero-box inline and
   // display:contents text. Only the rendered status container needs this check.
   const statusWalker = document.createTreeWalker(titlePanel, NodeFilter.SHOW_TEXT);
