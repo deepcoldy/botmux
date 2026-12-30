@@ -1282,7 +1282,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     expect(waiterSettled).toEqual([]);
   });
 
-  it('different-topic trigger targets pruned from bounded maps stay fail-closed after eviction', async () => {
+  it('different-topic trigger targets stay distinct after eviction while the live turn is pinned', async () => {
     const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_evicted_topics' });
     const worker = bootSession(ds, 'trg_a', 'codex');
     await drainAsync();
@@ -1300,9 +1300,13 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
         senderOpenId: 'ou_user', inThread: true, sourceMessageId: `trg_fill_${i}`,
       } as any);
     }
+    // The context projection still hard-caps at 256, but the live accepted
+    // host's pinnable replyTargets entry survives the 32-entry target window;
+    // the non-live successor's target is pruned with an eviction trace.
     expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
-    expect(ds.session.replyTargets?.trg_a).toBeUndefined();
-    expect(ds.session.replyTargetsEvictedAt?.trg_a).toBeTruthy();
+    expect(ds.session.replyTargets?.trg_a?.rootMessageId).toBe('om_topic_a');
+    expect(ds.session.replyTargets?.trg_b).toBeUndefined();
+    expect(ds.session.replyTargetsEvictedAt?.trg_b).toBeTruthy();
     expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
 
     worker.emit('message', {
@@ -1311,6 +1315,53 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     await drainAsync();
 
     expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('full eviction-trace rotation (600 turns) still cannot merge cross-topic live triggers', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_rotated_topics' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    const t0 = Date.now();
+    beginReplyTargetTurn(ds, 'om_topic_a', 'trg_a', new Date(t0).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_a',
+    } as any);
+    beginReplyTargetTurn(ds, 'om_topic_b', 'trg_b', new Date(t0 + 1).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_b',
+    } as any);
+    for (let i = 0; i < 600; i++) {
+      beginReplyTargetTurn(ds, `om_filler_${i}`, `trg_fill_${i}`, new Date(t0 + 1000 + i).toISOString(), {
+        senderOpenId: 'ou_user', inThread: true, sourceMessageId: `trg_fill_${i}`,
+      } as any);
+    }
+    // Context and eviction traces for the non-live successor have rotated away,
+    // but the live host's pinned replyTargets destination remains authoritative.
+    expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
+    expect(ds.session.replyTargets?.trg_a?.rootMessageId).toBe('om_topic_a');
+    expect(ds.session.replyTargetsEvictedAt?.trg_b).toBeUndefined();
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
+
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_a', successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('duty private successor without an HTTP waiter cannot swallow the public failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_duty_succ' });
+    const worker = bootSession(ds, 'trg_public', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+
+    expect(sameTurnConversation(ds, 'trg_public', 'trg_duty_restart_late')).toBe(false);
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_public', successorTurnId: 'trg_duty_restart_late',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_public' && r.msgType === 'interactive')).toHaveLength(1);
   });
 });
 

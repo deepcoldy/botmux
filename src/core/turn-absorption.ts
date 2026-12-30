@@ -11,6 +11,7 @@ import type { DaemonSession } from './types.js';
 import { isHttpVirtualSession } from './types.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { replyTargetKey, type SessionReplyTarget } from './reply-target.js';
+import { isDutyTurn, isDutyOwnerTurn } from '../utils/duty-turn.js';
 import {
   absorbedHostForTurn,
   absorbedMembersOfHost,
@@ -70,10 +71,14 @@ type TurnDestinationEvidence =
   | { kind: 'absent' };
 
 function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): boolean {
-  // Mirrors the HTTP/wait/async exclusions in `isTurnOutcomeExcluded`: these
-  // turns' final output is resolved to the program caller, never posted to the
-  // bound Lark chat.
-  return !!ds.pendingWaitPromises?.has(turnId)
+  // Mirrors the HTTP/wait/async/duty exclusions in the final-output path and
+  // `isTurnOutcomeExcluded`: these turns' output is resolved to a program caller
+  // or private guidance record, never posted to the bound public Lark chat. Duty
+  // turns are identified by stable id even after their waiter timed out or the
+  // daemon restarted (only durable late-guidance records remain).
+  return isDutyTurn(turnId)
+    || isDutyOwnerTurn(turnId)
+    || !!ds.pendingWaitPromises?.has(turnId)
     || !!ds.asyncTriggerResults?.has(turnId)
     || !!ds.settledHttpTerminalTurns?.has(turnId);
 }
