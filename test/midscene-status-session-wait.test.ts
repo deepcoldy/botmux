@@ -108,12 +108,29 @@ if (hasChromium) {
         <div class="msg">/status<br>Session: ${HISTORICAL_SESSION}<br>Status: 等待中</div>
       </div>`;
 
-    async function openPage(bodyHtml: string): Promise<Page> {
+    async function openPage(
+      bodyHtml: string,
+      { injectTitle = true }: { injectTitle?: boolean } = {},
+    ): Promise<Page> {
       const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
       await page.setContent(`<style>
         .msg { padding:8px; border-bottom:1px solid #ddd; }
         #main { position:fixed; left:610px; top:0; right:0; height:100%; }
       </style>${LEFT_LIST}${bodyHtml}`);
+      if (injectTitle) {
+        // Real topic panels carry a top 「话题」 header; mirror it so the
+        // title-anchored panel boundary is exercised.
+        await page.evaluate(() => {
+          document.querySelectorAll('#topicPanel, #sidePanel').forEach((panel) => {
+            if (panel.querySelector('.panel-title')) return;
+            const title = document.createElement('div');
+            title.className = 'panel-title';
+            title.style.height = '48px';
+            title.innerHTML = '<span>话题</span>';
+            panel.prepend(title);
+          });
+        });
+      }
       return page;
     }
 
@@ -352,6 +369,35 @@ if (hasChromium) {
         await expect(
           waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('fails closed in a native panel when the topic title is missing', async () => {
+      // Without a detectable panel header, geometry cannot separate the
+      // background conversation from the side panel; do not fall back to
+      // global echo selection (which would accept the background history).
+      const page = await openPage(`
+        <div id="main" style="position:fixed;left:610px;top:0;right:0;height:100%;">
+          <div id="background" style="position:absolute;inset:0;">
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div id="late"></div>
+            ${COMPOSER}
+          </div>
+        </div>`, { injectTitle: false });
+      try {
+        await page.evaluate((newId) => {
+          setTimeout(() => {
+            document.getElementById('late')!.innerHTML =
+              `/status<br>Session: ${newId}<br>Status: 运行中`;
+          }, 600);
+        }, NEW_SESSION);
+        await expect(
+          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+        ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
       }

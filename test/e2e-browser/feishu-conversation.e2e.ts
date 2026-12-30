@@ -105,15 +105,16 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * __name, which is undefined in the page (same failure mode as FIND_EDITOR in
  * helpers.ts); a raw string cannot be transformed and is evaluated as-is.
  *
- * Ownership is established from the live command flow, not the probe root
+ * Ownership is established from the live topic panel, not the probe root
  * (whose messages Feishu virtualizes away):
  *  1. pick the unique visible topic composer (hidden stale composers ignored);
- *  2. find the last visible `/status` echo in the main area that precedes it;
- *  3. read the deepest common ancestor of that echo and the composer.
- * The echo and composer both live in the current topic panel, so the ancestor
- * excludes the left conversation list and shared app wrappers. Missing echo or
- * an ancestor spanning the left column means ownership cannot be proven and the
- * walker returns '' (fail closed) instead of reading another topic's UUID.
+ *  2. find the top 「话题」 header and take its deepest common ancestor with
+ *     the composer as the topic panel (this separates a native side panel from
+ *     the background main conversation, which shares main-area geometry);
+ *  3. only accept visible `/status` echoes inside that panel.
+ * If the header/panel cannot be established (or no panel echo is mounted),
+ * return '' and fail closed; there is deliberately no global echo fallback
+ * that could read a background or left-list conversation's UUID.
  */
 const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   const width = document.documentElement.clientWidth || 1920;
@@ -196,6 +197,8 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (!titlePanel || titlePanel.contains(candidate)) titlePanel = candidate;
   }
 
+  if (!titlePanel) return '';
+
   const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const echoes = [];
   let echoText;
@@ -203,25 +206,14 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (!echoText.nodeValue || echoText.nodeValue.indexOf('/status') === -1) continue;
     const el = echoText.parentElement;
     if (!visibleMain(el)) continue;
-    if (titlePanel && !titlePanel.contains(el)) continue;
+    if (!titlePanel.contains(el)) continue;
     // The echo must precede the composer in document order.
     if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
     if (tagNode && !(tagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
     echoes.push(echoText);
   }
   if (echoes.length === 0) return '';
-
-  if (titlePanel) return titlePanel.innerText || '';
-
-  // Fallback for markup without a detectable 「话题」 header: deepest common
-  // ancestor of the echo and composer, rejecting shared wrappers spanning the
-  // left list.
-  const echoEl = echoes[echoes.length - 1].parentElement;
-  let panel = composer;
-  while (panel && !panel.contains(echoEl)) panel = panel.parentElement;
-  if (!panel || panel === document.body || panel === document.documentElement) return '';
-  if (panel.getBoundingClientRect().left < width * 0.28) return '';
-  return panel.innerText || '';
+  return titlePanel.innerText || '';
 })`;
 
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
