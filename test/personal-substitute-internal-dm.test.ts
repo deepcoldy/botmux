@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as stateStore from '../src/services/personal-substitute-state-store.js';
 import { PersonalSubstituteReminders } from '../src/core/personal-substitute-reminder.js';
+import { inboundPolicy } from '../src/core/personal-substitute-inbound-source.js';
 import { config } from '../src/config.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import {
@@ -10,7 +11,7 @@ import {
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { admitPersonalSubstituteInboundMessage, createPersonalSubstituteInboundDelivery,
   PersonalSubstituteMessageDedupLedger } from '../src/core/personal-substitute-inbound.js';
-import { parseImUserBridgeInboundPollResponse, type ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
+import { parseImUserBridgeInboundPollRequest, parseImUserBridgeInboundPollResponse, type ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 import { sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
 import { ownerPlatformMessageUuid } from '../src/core/owner-platform-send.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
@@ -271,6 +272,31 @@ function noticeHarness(m = message(true), options: Partial<PersonalSubstituteGlo
 }
 
 describe('one-shot personal platform execution notices', () => {
+  it.each(['self', 'peer', 'group'])('sends one reminder and one card for an admitted bare %s question', async scene => {
+    const h = noticeHarness(message(scene === 'self', scene !== 'group'), { dmRequirePrefix: false, groupRequirePrefix: false });
+    const frozen = h.input.ownerPolicy!;
+    frozen.ownerSendSignature = DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE;
+    const source = frozen.personalBridge!.source!;
+    delete source.prefixedRequest;
+    Object.assign(source, { unprefixedRequest: true, reactionPluginId: 'reader' });
+    h.start();
+    h.start();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(h.post).toHaveBeenCalledOnce();
+    await sendSubstituteOwnerFinal(h.input);
+    await sendSubstituteOwnerFinal(h.input);
+    expect(h.post.mock.calls.map(([, body]) => (body as any).msg_type)).toEqual(['interactive', 'interactive']);
+    expect(isPersonalSubstituteOwnerMessage(app, h.input.chatId, 'om_result')).toBe(true);
+    if (scene === 'self') {
+      h.input.global.personalSubstitute!.ownerSendSignature = 'new marker';
+      await expect(sendSubstituteOwnerFinal(h.input)).rejects.toMatchObject({ code: 'inbound_changed' });
+      delete h.input.global.personalSubstitute!.ownerSendSignature;
+    }
+    Object.assign(h.input.global.personalSubstitute!, { dmRequirePrefix: true, groupRequirePrefix: true });
+    await expect(sendSubstituteOwnerFinal(h.input)).rejects.toMatchObject({ code: 'inbound_changed' });
+    expect(h.post).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['post', 'legacy', 'unsigned'] as const)('keeps a plain DM reminder in the frozen %s format', async mode => {
     const h = noticeHarness(message(true), {
       dmReplyMode: 'plain', progressReminderSec: 3, replyFormat: mode === 'post' ? 'post' : 'legacy',
@@ -518,14 +544,18 @@ it('never starts a provider POST after journal work exhausts the total deadline'
   expect(journal().personalDelivery(claim.mock.calls[0][0])).toBeUndefined();
 });
 
-it('freezes the format and reaction source for every configured prefix but skips unprefixed requests', async () => {
+it('freezes the format and reaction source for matched prefixes and verified bare requests separately', async () => {
   const handler = vi.fn();
+  const current = mode({ replyFormat: 'card', triggerPrefixes: ['ask', '/ai', '助手'],
+    chatScope: 'allowlist', chats: ['oc_group'], groupRequirePrefix: false });
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, ownsSession: () => false,
-    resolveMode: () => mode({ replyFormat: 'card', triggerPrefixes: ['ask', '/ai', '助手'],
-      chatScope: 'allowlist', chats: ['oc_group'], groupRequirePrefix: false }),
+    resolveMode: () => current,
     handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
+  const context = { pluginId: 'fixture', self: owner, effectivePolicy: inboundPolicy(current.personalSubstitute) };
+  await deliver({ ...message(false, false), text: '@Owner question' }, { pluginId: 'fixture', self: owner });
+  expect(handler).not.toHaveBeenCalled();
   for (const prefix of ['AsK', '/ai', '助手', 'asking', '']) {
-    await deliver({ ...message(false, false), text: '@Owner ' + prefix + ' question' }, { pluginId: 'fixture', self: owner });
+    await deliver({ ...message(false, false), text: '@Owner ' + prefix + ' question' }, context);
   }
   expect(handler).toHaveBeenCalledTimes(5);
   for (const [, ctx] of handler.mock.calls.slice(0, 3)) {
@@ -533,10 +563,142 @@ it('freezes the format and reaction source for every configured prefix but skips
     expect(ctx.substituteTrigger.personalEvidence.bridge).toMatchObject({ prefixedRequest: true, reactionPluginId: 'fixture' });
   }
   for (const [, ctx] of handler.mock.calls.slice(3)) {
-    expect(ctx.substituteTrigger.ownerPolicy.replyFormat).toBeUndefined();
+    expect(ctx.substituteTrigger.ownerPolicy.replyFormat).toBe('card');
     expect(ctx.substituteTrigger.personalEvidence.bridge.prefixedRequest).toBeUndefined();
-    expect(ctx.substituteTrigger.personalEvidence.bridge.reactionPluginId).toBeUndefined();
+    expect(ctx.substituteTrigger.personalEvidence.bridge).toMatchObject({ unprefixedRequest: true, reactionPluginId: 'fixture' });
   }
+});
+
+it('keeps valid prefix intake alive next to a legacy approval-command prefix', async () => {
+  const handler = vi.fn();
+  const current = mode({ triggerPrefixes: ['/ok', '/ai'], groupTriggerPrefixes: ['/ok', '/ai'] });
+  const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, ownsSession: () => false,
+    resolveMode: () => current,
+    handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
+  const policy = inboundPolicy(current.personalSubstitute);
+  expect(policy.triggerPrefixes).toEqual(['/ai']);
+  expect(() => parseImUserBridgeInboundPollRequest({
+    platform: 'lark', sessionId: 's', since: 'now', waitSec: 20, effectivePolicy: policy,
+  })).not.toThrow();
+  const context = { pluginId: 'fixture', self: owner, effectivePolicy: policy };
+  await deliver({ ...message(false, false), text: '@Owner /ai 查一下' }, context);
+  expect(handler).toHaveBeenCalledOnce();
+  expect(handler.mock.calls[0][1].substituteTrigger.personalEvidence.bridge).toMatchObject({
+    prefixedRequest: true, reactionPluginId: 'fixture',
+  });
+});
+
+it.each(['all', 'allowlist'] as const)('keeps identity, scope and echo checks for bare questions in %s', async chatScope => {
+  const handler = vi.fn();
+  const current = mode({ chatScope, chats: ['oc_group', 'oc_peer', 'oc_me'], requireMention: false, triggerPrefixes: [],
+    ownerSendSignature: 'AI reply', ownerPresencePauseMinutes: 5 });
+  const noteOwnerSpoke = vi.fn();
+  const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => current,
+    ownsSession: () => false, handleNewTopic: handler, handleThreadReply: handler,
+    admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), noteOwnerSpoke, isPaused: () => false,
+      ownerSpokeAt: () => undefined, isKnownOwnerEcho: (_ids, messages) => messages.includes('om_receipt') } });
+  const context = { pluginId: 'reader', self: owner, hasSelfChat: true,
+    effectivePolicy: inboundPolicy(current.personalSubstitute) };
+  const group = () => ({ ...message(false, false), text: '@Owner question' });
+  const dm = (self = false) => ({ ...message(self), text: 'question' });
+  for (const patch of [{ mentions: [] }, { text: 'question @Owner' },
+    { mentions: [{ openId: peer, name: 'Owner', isSelf: true }] }, { text: '@Owner /ok' },
+    { isExternal: true }, { forwarded: true }, { hasAttachments: true }, { sender: message(true).sender }]) {
+    await deliver({ ...group(), ...patch }, context);
+  }
+  for (const patch of [{ p2pPeer: undefined }, { sender: message(true).sender }, { text: '/cancel' },
+    { isExternal: true }, { forwarded: true }, { hasAttachments: true }]) await deliver({ ...dm(), ...patch }, context);
+  for (const patch of [{ text: 'answer\n> AI reply' }, { openMessageId: 'om_receipt' }, { text: '/ok' },
+    { ownerSelfChat: undefined }, { forwarded: true }, { hasAttachments: true }]) await deliver({ ...dm(true), ...patch }, context);
+  await deliver(dm(true), { ...context, hasSelfChat: false });
+  await deliver(dm(), { ...context, effectivePolicy: inboundPolicy({ triggerPrefixes: ['ask'] }) });
+  await deliver(dm(), { ...context, effectivePolicy: inboundPolicy({ ...current.personalSubstitute, enableDm: false }) });
+  await deliver(dm(), { ...context, effectivePolicy: { ...context.effectivePolicy, allowChatIds: undefined } as never });
+  await deliver(group(), { ...context, self: undefined });
+  expect(handler).not.toHaveBeenCalled();
+  for (const m of [group(), dm(), dm(true)]) {
+    await deliver(m, context);
+    await deliver(m, context);
+  }
+  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.sessionLane)).toEqual(['read-only', 'read-only', 'owner']);
+  // The owner's ordinary group message is presence. A self DM must not pause itself.
+  expect(noteOwnerSpoke.mock.calls.map(([ids]) => ids)).toEqual([['oc_group']]);
+  for (const ownerSendSignature of ['', '{{model}}']) {
+    current.personalSubstitute.ownerSendSignature = ownerSendSignature;
+    await deliver(dm(true), context);
+  }
+  expect(handler).toHaveBeenCalledTimes(3);
+});
+
+it('checks body keywords independently of both scene prefixes and the optional switch', async () => {
+  const current = mode({ groupTriggerPrefixes: ['query'], dmTriggerPrefixes: ['lookup'],
+    dmRequirePrefix: false, keywords: ['lookup'] });
+  const handler = vi.fn();
+  const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => current,
+    ownsSession: () => false, handleNewTopic: handler, handleThreadReply: handler });
+  const context = { pluginId: 'reader', self: owner, effectivePolicy: inboundPolicy(current.personalSubstitute) };
+  // A synchronized plugin cannot take over a prefixed internal DM.
+  for (const text of ['lookup question', 'another question', 'please LOOKUP', 'lookup please lookup']) {
+    await deliver({ ...message(false), text }, context);
+  }
+  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.promptText)).toEqual(['please LOOKUP']);
+  current.personalSubstitute.keywords = ['query'];
+  for (const text of ['@Owner query question', '@Owner query please query']) {
+    await deliver({ ...message(false, false), text }, context);
+  }
+  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.promptText)).toEqual(['please LOOKUP', 'please query']);
+});
+
+it.each(['native-first', 'plugin-first'])('admits a bare internal question exactly once with %s delivery', async order => {
+  for (const scene of ['peer', 'self', 'group']) {
+    const current = mode({ inboundTransport: 'auto', dmRequirePrefix: false, groupRequirePrefix: false,
+      ownerPresencePauseMinutes: 5 });
+    const handle = vi.fn();
+    let spokeAt: number | undefined;
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: app, resolveMode: () => current, ownsSession: () => false,
+      handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isPaused: () => false,
+        ownerSpokeAt: () => spokeAt, noteOwnerSpoke: (_ids, at) => { spokeAt = at; } },
+    });
+    const question = { ...message(scene === 'self', scene !== 'group'),
+      text: scene === 'group' ? '@Owner question' : 'question' };
+    const plugin = () => deliver(question, { pluginId: 'reader', self: owner, hasSelfChat: true,
+      effectivePolicy: inboundPolicy(current.personalSubstitute) });
+    const native = () => deliver({ ...question, ownerSelfChat: undefined, p2pPeer: undefined },
+      scene === 'group' ? { nativeGroup: true, self: owner } : { nativeP2p: true, self: owner });
+    if (order === 'native-first') {
+      await native();
+      expect(handle).not.toHaveBeenCalled();
+      await plugin();
+    } else {
+      await plugin();
+      await native();
+    }
+    await plugin();
+    expect(handle, scene).toHaveBeenCalledOnce();
+    expect(handle.mock.calls[0][1].substituteTrigger.personalEvidence.bridge)
+      .toMatchObject({ unprefixedRequest: true, reactionPluginId: 'reader' });
+  }
+});
+
+it.each(['prior', 'later', 'manual'])('keeps a %s pause when native polling already saw a bare self chat', async kind => {
+  const current = mode({ inboundTransport: 'auto', dmRequirePrefix: false, ownerPresencePauseMinutes: 5 });
+  const question = { ...message(true), text: 'question', createdAtMs: Date.now() - 100 };
+  const handle = vi.fn();
+  let spokeAt = kind === 'prior' ? question.createdAtMs - 100 : undefined;
+  const deliver = createPersonalSubstituteInboundDelivery({
+    larkAppId: app, resolveMode: () => current, ownsSession: () => false,
+    handleNewTopic: handle, handleThreadReply: handle,
+    admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isPaused: () => kind === 'manual',
+      ownerSpokeAt: () => spokeAt, noteOwnerSpoke: (_ids, at) => { spokeAt = at; } },
+  });
+  await deliver({ ...question, ownerSelfChat: undefined, p2pPeer: undefined }, { nativeP2p: true, self: owner });
+  expect(spokeAt).toBe(question.createdAtMs);
+  if (kind === 'later') spokeAt = question.createdAtMs + 50;
+  await deliver(question, { pluginId: 'reader', self: owner, hasSelfChat: true,
+    effectivePolicy: inboundPolicy(current.personalSubstitute) });
+  expect(handle).not.toHaveBeenCalled();
 });
 
 it('keeps native direct DMs chat-scoped, carries the exact peer into the queue and drops wrong-direction messages', async () => {

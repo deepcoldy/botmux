@@ -258,8 +258,10 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
   "since": "now", "waitSec": 20, "limit": 100,
   "effectivePolicy": {
     "version": 1, "groupScope": "allowlist", "dmScope": "all_internal_human",
-    "excludeChatIds": [],
-    "triggerPrefixes": ["ask"]
+    "allowChatIds": [], "excludeChatIds": [],
+    "triggerPrefixes": ["ask"],
+    "groupTriggerPrefixes": ["ask"], "dmTriggerPrefixes": [],
+    "groupRequirePrefix": true, "dmRequirePrefix": false
   }
 }
 ```
@@ -268,10 +270,14 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 | --- | --- | --- |
 | `groupScope` | `allowlist`、`all_internal` | 另有 `disabled` |
 | `dmScope` | `allowlist`、`owner_self_only`、`all_internal_human` | 另有 `disabled`、`inherit`（仅兼容旧对端；当前宿主下发值见下） |
-| 会话限制 | `hasSelfChat`、`excludedCount` | `allowChatIds`（可选）、`excludeChatIds`，使用当前应用的会话 ID |
-| `triggerPrefixes` | 插件允许的前缀，空列表表示插件不额外限制 | 核心实际配置的完整前缀列表 |
+| 会话限制 | `hasSelfChat`、`excludedCount` | `allowChatIds`（必填数组）、`excludeChatIds`，使用当前应用的会话 ID |
+| `triggerPrefixes` | 插件允许的前缀，空列表表示插件不额外限制 | 已启用场景的有效前缀并集，供旧插件取交集 |
+| `groupTriggerPrefixes` / `dmTriggerPrefixes` | — | 任一场景配置独立列表时同时下发，未配置的一侧继承共有前缀，显式空列表保持为空 |
+| `groupRequirePrefix` / `dmRequirePrefix` | — | 该场景有有效前缀且未关闭强制开关时为 `true` |
 
-v1 保留表中的 `dmScope` 枚举仅用于协议兼容。当前宿主只下发 `all_internal_human` 或 `disabled`，不再从已删除的宿主私聊范围配置生成 `inherit`、`allowlist` 或 `owner_self_only`。插件上报的旧值只描述插件自身可见范围，不会恢复宿主旧语义。群聊与私聊统一由宿主按当前 `chatScope` / `chats` / `excludedChats` 准入；为避免 v1 误收窄私聊，DM 开启时宿主不通过 `allowChatIds` 下发共享白名单，仅在 `enableDm=false` 且群聊使用 `allowlist` 时下发该字段。
+v1 保留表中的私聊范围枚举仅用于协议兼容。当前宿主只下发 `all_internal_human` 或 `disabled`，不再从已删除的宿主私聊范围配置生成 `inherit`、`allowlist` 或 `owner_self_only`。插件上报的旧值只描述插件自身可见范围，不会恢复宿主旧语义。群聊与私聊统一由宿主按当前 `chatScope` / `chats` / `excludedChats` 准入；为避免 v1 误收窄私聊，仅在 `enableDm=false` 且群聊使用 `allowlist` 时填充 `allowChatIds`，其余情况传空数组。
+
+旧版插件只使用共有前缀。支持新字段的插件应按场景匹配，保留各自的可见范围和排除项。历史配置中的审批命令不会进入下发的前缀列表。宿主在插件收件、平台代发时，仅为已认证轮询中与当前策略逐字段相符的内部消息授予免前缀资格。群聊必须在开头真实提及本人，同事私聊必须提供对端身份证明，自聊必须已绑定且使用固定单行签名。转发、附件和身份不符一律拒绝。
 
 插件在自身可见范围内取交集，排除项优先。未知版本不得扩大范围。配置变更会中断旧轮询。宿主在准入和发送前仍会核验当前权限，插件上报的状态不能替代消息证据。
 

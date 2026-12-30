@@ -20,6 +20,8 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, t
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PROGRESS_REMINDER_SEC,
+  hasFixedSelfChatSignature,
+  requiresPersonalSubstitutePrefix,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeGroupActive,
   personalSubstituteScopeRejection,
@@ -223,6 +225,14 @@ function assertOwnerSendEnabled(
         if (!owner?.unionId || !targets.some(t => !t.appId && t.unionId === owner.unionId
             && (!owner.openId || t.openId === owner.openId))) {
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
+        }
+        if (source.unprefixedRequest && (nativeDirect || source.prefixedRequest || !source.internal || !source.replyTarget
+            || !source.reactionPluginId || !source.senderOpenId || boundOwner(targets) !== owner.openId
+            || personal.allowExternal || requiresPersonalSubstitutePrefix(personal, source.chatType)
+            || (source.ownerSelfChat ? source.senderOpenId !== owner.openId || !hasFixedSelfChatSignature(personal)
+              || input.ownerPolicy.ownerSendSignature !== (personal.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE)
+              : source.senderOpenId === owner.openId || (source.chatType === 'p2p' && !source.p2pPeer)))) {
+          throw new SubstituteOwnerSendError('inbound_changed');
         }
         if (source.replyTarget) {
           const planned = source.chatMode && planPersonalReplyForAdmission(personal, {

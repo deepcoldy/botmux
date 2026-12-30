@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PluginRegistryFile } from '../src/core/plugins/types.js';
+import { inboundPolicy } from '../src/core/personal-substitute-inbound-source.js';
 import { PersonalSubstituteInboundPoller } from '../src/core/personal-substitute-inbound.js';
 import {
   createImUserBridgeGateway,
@@ -96,6 +97,33 @@ function inboundResponse(messages: unknown[]): Record<string, unknown> {
 }
 
 describe('generic imUserBridge inbound protocol', () => {
+  it('round-trips both v1 policies through the gateway and rejects malformed policies before dispatch', async () => {
+    const legacy = inboundPolicy({ triggerPrefixes: ['ask'] });
+    delete legacy.groupRequirePrefix;
+    delete legacy.dmRequirePrefix;
+    const split = { ...legacy, groupTriggerPrefixes: [], dmTriggerPrefixes: ['ask'],
+      groupRequirePrefix: true, dmRequirePrefix: false };
+    const sent: unknown[] = [];
+    const bridge = gateway(true, async (_url, init) => {
+      sent.push(JSON.parse(String(init.body)).effectivePolicy);
+      return Response.json(inboundResponse([]));
+    });
+    const poll = (effectivePolicy: unknown) => bridge.pollInbound('lark',
+      { ...requestBody, effectivePolicy } as ImUserBridgeInboundPollRequest, { enabledPluginIds: ['bridge'], bridgePluginId: 'bridge' });
+    for (const policy of [legacy, split, { ...legacy, triggerPrefixes: [] }]) {
+      expect((await poll(policy)).ok).toBe(true);
+      expect(sent.at(-1)).toEqual(policy);
+    }
+    for (const patch of [{ version: 2 }, { allowChatIds: undefined }, { excludeChatIds: ['bad'] },
+      { triggerPrefixes: undefined }, { groupTriggerPrefixes: null }, { dmTriggerPrefixes: 'ask' },
+      { dmTriggerPrefixes: [''] }, { groupTriggerPrefixes: ['a b'] }, { triggerPrefixes: ['\u200b'] },
+      { groupTriggerPrefixes: ['/OK'] }, { dmTriggerPrefixes: ['/reject'] }, { triggerPrefixes: ['/cancel'] },
+      { groupRequirePrefix: 0 }, { dmRequirePrefix: 'false' }, { dmRequirePrefix: null }]) {
+      expect((await poll({ ...split, ...patch })).ok).toBe(false);
+    }
+    expect(sent).toHaveLength(3);
+  });
+
   it('accepts an inbound-only service but never selects it for explicit or automatic sends', async () => {
     const contribution = parsePluginImUserBridgeContribution({
       schemaVersion: 1, platforms: ['lark'], capabilities: ['status', 'inbound'],

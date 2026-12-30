@@ -21,6 +21,8 @@ import {
   DEFAULT_PROGRESS_REMINDER_SEC,
   MAX_PROGRESS_REMINDER_SEC,
   validProgressReminderSec,
+  hasFixedSelfChatSignature,
+  unprefixedPluginError,
   parsePersonalSubstitutePrefixText,
   personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pActive,
@@ -623,27 +625,37 @@ export function PersonalSubstituteSettingsEditor(props: {
     return [row.key, row.autoOwnerSource, target?.openId ?? '', target?.unionId ?? '', row.resolving === true];
   }));
 
-  const requested = inboundPolicy(draft);
   const policySummary = (p: NonNullable<PersonalSubstituteBridgeStatusEntry['policy']>) => {
-    const prefixes = requested.triggerPrefixes.filter(prefix => !p.triggerPrefixes.length || p.triggerPrefixes.includes(prefix));
-    const group = requested.groupScope === 'all_internal' ? p.groupScope : requested.groupScope;
+    if (draft.allowExternal) return tr('settings.personalSubstitutePluginPolicyUnsynced');
+    const rule = (words: string[], required?: boolean) => {
+      const shared = words.filter(word => !p.triggerPrefixes.length || p.triggerPrefixes.includes(word));
+      if (p.triggerPrefixes.length && !shared.length) return undefined;
+      if (!p.triggerPrefixes.length && !required) return [...shared, tr('settings.personalSubstitutePrefixOptional')].join(', ');
+      return shared.join(', ');
+    };
+    const groupPrefixes = rule(requested.groupTriggerPrefixes ?? requested.triggerPrefixes, requested.groupRequirePrefix);
+    const dmPrefixes = rule(requested.dmTriggerPrefixes ?? requested.triggerPrefixes, requested.dmRequirePrefix);
+    let group = requested.groupScope === 'all_internal' ? p.groupScope : requested.groupScope;
     let dm = requested.dmScope;
     if (dm === 'all_internal_human') dm = p.dmScope;
     if (dm === 'owner_self_only' && !p.hasSelfChat) dm = 'disabled';
-    const noMatch = p.triggerPrefixes.length > 0 && !prefixes.length;
+    if (!groupPrefixes) group = 'disabled';
+    if (!dmPrefixes || (dm === 'owner_self_only' && !requested.dmRequirePrefix
+        && !hasFixedSelfChatSignature(candidate))) dm = 'disabled';
     return tr('settings.personalSubstitutePluginPolicy', {
       core: [requested.groupScope, requested.dmScope].join(' / '),
       plugin: [p.groupScope, p.dmScope].join(' / '), count: p.excludedCount,
-      effective: noMatch ? 'disabled' : [group, dm].join(' / '), prefixes: prefixes.join(', ') || '—',
+      effective: [group, dm].join(' / '), groupPrefixes: groupPrefixes ?? '—', dmPrefixes: dmPrefixes ?? '—',
     });
   };
   const policyWarning = (plugin: PersonalSubstituteBridgeStatusEntry) => {
     const p = plugin.policy;
     if (!plugin.capabilities.includes('inbound')) return false;
-    if (!p) return requested.dmScope === 'all_internal_human';
+    if (!p || draft.allowExternal) return true;
     return (requested.dmScope === 'all_internal_human' && p.dmScope !== requested.dmScope)
       || (requested.groupScope === 'all_internal' && p.groupScope !== requested.groupScope)
-      || (p.triggerPrefixes.length > 0 && (!requested.triggerPrefixes.length
+      || (p.triggerPrefixes.length > 0 && ((!requested.groupRequirePrefix && requested.groupScope !== 'disabled')
+        || (!requested.dmRequirePrefix && candidate.enableDm)
         || requested.triggerPrefixes.some(prefix => !p.triggerPrefixes.includes(prefix))));
   };
   const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
@@ -832,6 +844,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     }),
   }, presenceValid ? parsedPresence : Number.NaN);
   const savedConfig = personalSubstituteConfigForSave(base);
+  const requested = inboundPolicy(candidate);
   const withTargetPolicy = (
     config: PersonalSubstituteSaveConfig,
     value: PersonalSubstituteSettingsValue,
@@ -967,7 +980,9 @@ export function PersonalSubstituteSettingsEditor(props: {
     || (!configuredGuestPolicyMode && candidate.enableDm);
   const effectiveGuestPolicy: GuestToolPolicy = configuredGuestPolicyMode
     ?? (candidateTiered ? 'tiered' : candidate.readOnlyTools !== false ? 'readonly' : 'off');
-  const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder' : invalidHours ? 'hours' : !presenceValid
+  const pluginError = unprefixedPluginError(candidate);
+  const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder'
+    : pluginError ? 'pluginError' : invalidHours ? 'hours' : !presenceValid
     ? 'presence'
     : !openIdsValid
       ? 'openIds'
@@ -1029,6 +1044,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   const hasDmTriggerPrefixes = parsePersonalSubstitutePrefixText(draft.dmTriggerPrefixes.join('\n')).length > 0;
   const groupPrefixEffective = hasGroupTriggerPrefixes && draft.groupRequirePrefix;
   const dmPrefixEffective = hasDmTriggerPrefixes && draft.dmRequirePrefix;
+  const pluginMentionRequired = independentInbound && !groupPrefixEffective;
   const advancedSummary = [
     tr(draft.replyMode === 'quote'
       ? 'settings.personalSubstituteReplyModeQuote'
@@ -1043,7 +1059,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         ? 'settings.personalSubstituteReplyModeQuote' : 'settings.personalSubstituteReplyModeThread')] : []),
     tr(draft.requireMention && groupPrefixEffective
       ? 'settings.personalSubstituteAdvancedMentionPrefix'
-      : draft.requireMention
+      : draft.requireMention || pluginMentionRequired
         ? (hasGroupTriggerPrefixes
           ? 'settings.personalSubstituteAdvancedMention'
           : 'settings.personalSubstituteAdvancedMentionOnly')
@@ -1793,7 +1809,7 @@ export function PersonalSubstituteSettingsEditor(props: {
           <legend>{tr('settings.personalSubstituteGroupRules')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteGroupRulesHelp')}</p>
           <ToggleRow title={tr('settings.personalSubstituteEnableGroup')} checked={draft.enableGroup} disabled={controlsDisabled} dataAction="personal-substitute-enable-group" onChange={enableGroup => patch({ enableGroup })} />
-          <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention} disabled={controlsDisabled} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
+          <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention || pluginMentionRequired} disabled={controlsDisabled || pluginMentionRequired} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
           {listField('groupTriggerPrefixes', tr('settings.personalSubstituteGroupPrefixes'), tr('settings.personalSubstituteGroupPrefixesHelp'), '/ai\n!ai')}
           <ToggleRow
             title={tr('settings.personalSubstituteGroupPrefix')}
@@ -1896,6 +1912,12 @@ export function PersonalSubstituteSettingsEditor(props: {
             dataAction="personal-substitute-dm-prefix"
             onChange={dmRequirePrefix => patch({ dmRequirePrefix })}
           />
+          {independentInbound && draft.enableDm && !dmPrefixEffective && (
+            <p className="settings-help" data-testid="personal-substitute-bare-self-help">
+              {tr('settings.personalSubstituteBareSelfHelp')}
+              {!hasFixedSelfChatSignature(candidate) && tr('settings.personalSubstituteBareSelfDisabled')}
+            </p>
+          )}
           {nativeP2pActive ? (
             <div className="personal-substitute-native-p2p-panel" data-testid="personal-substitute-native-p2p-panel">
               <p className="settings-help">{tr('settings.personalSubstituteNativeP2pNoCards')}</p>
@@ -2402,6 +2424,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       </ModalDialog>
 
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
+        {validation === 'pluginError' && pluginError && <p className="hint-warn-inline">{tr(`settings.saveError.${pluginError}`)}</p>}
         {validation === 'uniqueOwner' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_unique_owner_required')}</p>}
         {validation === 'guestLaunch' && <p className="hint-warn-inline">{tr('settings.guestCapability.launch')}</p>}
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
