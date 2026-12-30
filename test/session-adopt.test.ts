@@ -799,6 +799,35 @@ describe('Adopt card actions', () => {
       expect(deleteMessage).not.toHaveBeenCalled();
     });
 
+    it('blocks a confirm on a fresh snapshot whose first render could not enumerate Codex fds', async () => {
+      const { ds, deps } = setup(desktopHome);
+      const id = '019ebfca-4b59-7131-a924-000000000080';
+      const day = join(desktopHome, 'sessions', '2026', '12', '29');
+      mkdirSync(day, { recursive: true });
+      const file = join(day, `rollout-2026-12-29T10-01-00-${id}.jsonl`);
+      writeFileSync(file, [
+        { type: 'session_meta', payload: { id, cwd: desktopHome } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'fresh snapshot live check' } },
+      ].map(row => JSON.stringify(row)).join('\n') + '\n');
+      const discovery = await import('../src/core/session-discovery.js');
+      // First render lists the history (plain picker ignores the flag) but the
+      // dead pid makes live rollout enumeration fail closed.
+      vi.mocked(discovery.discoverAdoptableSessions).mockImplementationOnce(() => [{
+        source: 'tmux', tmuxTarget: 'probe:0.0', cliPid: 99_999_999,
+        cwd: desktopHome, paneCols: 80, paneRows: 24, lastOutputAt: Date.now(),
+        title: 'dead codex pane', cliId: 'codex',
+      }] as any);
+
+      // confirmButton renders /adopt, selects the row and returns the confirm click.
+      const button = await confirmButton(deps, id);
+      await handleCardAction(button, deps, APP_ID);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1])
+        .toMatch(/暂时无法确认|Unable to verify/i);
+    });
+
     it.each([false, true])('does not relabel an in-flight scan after clearing the override (callback=%s)', async callback => {
       const { deps } = setup(overrideHome);
       const started = Promise.withResolvers<void>();

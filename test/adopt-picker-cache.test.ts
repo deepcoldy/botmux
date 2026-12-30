@@ -132,6 +132,7 @@ describe('adopt-picker candidates cache', () => {
 
     expect(discoverResumable).not.toHaveBeenCalled();
     expect(result.resumable).toEqual([]);
+    expect(result.liveEnumerationFailed).toBe(true);
   });
 
   it('sorts Orca sessions by most recent output', async () => {

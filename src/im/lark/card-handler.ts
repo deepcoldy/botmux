@@ -5154,7 +5154,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       let liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      let liveEnumerationFailed = false;
+      // The flag is cached with the snapshot: a fresh card rendered while a
+      // Codex fd table was unreadable must not fail open on confirm.
+      let liveEnumerationFailed = snapshot?.liveEnumerationFailed === true;
       if (exactSupported && !snapshot && cliSessionId !== undefined) {
         const liveSessions = await collectLiveAdoptableSessions(
           botCfg.cliId, botCfg.cliRuntime?.executable, activeSessions,

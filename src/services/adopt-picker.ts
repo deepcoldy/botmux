@@ -66,6 +66,10 @@ export interface AdoptCandidates {
    *  a running pane is not re-imported as history. The adopt-confirm card
    *  re-discovery borrows the same set from the cached snapshot. */
   liveSessionIds: Set<string>;
+  /** A live Codex pid's rollout table was unreadable during collection. The
+   *  cached exclusion set is then incomplete; a fresh snapshot must still
+   *  block resume confirmations (see card-handler) rather than fail open. */
+  liveEnumerationFailed?: boolean;
 }
 
 /** Result of building the live-pane exclusion set. */
@@ -195,7 +199,7 @@ export async function collectAdoptCandidates(
         ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
         : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
     : [];
-  return { sessions: await enriched, resumable, resumeLimit, liveSessionIds };
+  return { sessions: await enriched, resumable, resumeLimit, liveSessionIds, liveEnumerationFailed: liveExclusion.codexEnumerationFailed };
 }
 
 // ─── Snapshot cache (keyed by card root message id) ─────────────────────────
