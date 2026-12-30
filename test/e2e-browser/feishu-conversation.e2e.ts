@@ -124,6 +124,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   const TOPIC_RE = /回复话题|Reply to topic|同时发送到|Also send to/i;
   const PRECEDING = Node.DOCUMENT_POSITION_PRECEDING;
   const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
+  const SESSION_RE = /Session:\\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
   const visibleMain = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
@@ -196,6 +197,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   // contains a 「话题」 header and passes the main-area geometry filter.
   const resolvePanel = (composerEl) => {
     let panel = null;
+    let title = null;
     let panelDepth = -1;
     for (const titleEl of titles) {
       let candidate = composerEl;
@@ -207,9 +209,10 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
       if (depth > panelDepth) {
         panelDepth = depth;
         panel = candidate;
+        title = titleEl;
       }
     }
-    return panel;
+    return { panel, titleEl: title };
   };
 
   const depthOf = (el) => {
@@ -221,11 +224,15 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   // Select the active composer from ALL visible composers before requiring a
   // title panel: a lower composer without a 「话题」 ancestor must fail closed,
   // never be dropped so a higher titled background becomes the fallback.
-  const candidates = composers.map((composerEl) => ({
-    composer: composerEl,
-    panel: resolvePanel(composerEl),
-    bottom: composerEl.getBoundingClientRect().bottom,
-  }));
+  const candidates = composers.map((composerEl) => {
+    const { panel, titleEl } = resolvePanel(composerEl);
+    return {
+      composer: composerEl,
+      panel,
+      titleEl,
+      bottom: composerEl.getBoundingClientRect().bottom,
+    };
+  });
   if (candidates.length === 0) return '';
   const candidatePanels = candidates.map((candidate) => candidate.panel).filter(Boolean);
 
@@ -313,6 +320,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   // A titled descendant owns its replies even when its composer is hidden or
   // unmounted. Find the nearest titled surface that also contains /status.
   for (const titleEl of titles) {
+    if (titleEl === active.titleEl) continue;
     let surface = titleEl;
     while (surface && surface !== titlePanel) {
       if (surface.innerText && surface.innerText.indexOf('/status') !== -1) {
@@ -323,60 +331,37 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     }
   }
   const inNestedSurface = (el) => nestedPanels.some((panel) => panel.contains(el));
-  const panelTagNodes = tagNodes.filter((node) => titlePanel.contains(node)
-    && !inNestedSurface(node) && (composer.compareDocumentPosition(node) & PRECEDING));
-  const panelTagNode = panelTagNodes[panelTagNodes.length - 1] || null;
+  // The first local root copy anchors the reply; a repeated preview mounted
+  // after the answer must not move the lower bound past that answer.
+  const panelTagNode = tagNodes.find((node) => titlePanel.contains(node)
+    && !inNestedSurface(node) && (composer.compareDocumentPosition(node) & PRECEDING)) || null;
   const hasLocalMountedTag = tagNodes.some((node) =>
     titlePanel.contains(node) && !inNestedSurface(node));
   if (hasLocalMountedTag && !panelTagNode) return '';
 
-  // Exclude hidden status containers while preserving zero-box inline and
-  // display:contents text. Only the rendered status container needs this check.
-  const statusWalker = document.createTreeWalker(titlePanel, NodeFilter.SHOW_TEXT);
-  let statusText;
-  while ((statusText = statusWalker.nextNode())) {
-    if (!statusText.nodeValue || statusText.nodeValue.indexOf('/status') === -1) continue;
-    let container = statusText.parentElement;
+  const renderedContainer = (el) => {
+    let container = el;
     while (container && container !== titlePanel
       && getComputedStyle(container).display === 'contents') container = container.parentElement;
-    if (container && container !== titlePanel && !visibleMain(container)) {
-      addExcluded(container, nestedPanels);
-    }
-  }
-  const excluded = nestedPanels
-    .filter((panel) => !nestedPanels.some((other) => other !== panel && other.contains(panel)))
-    .sort((a, b) => a.compareDocumentPosition(b) & FOLLOWING ? -1 : 1);
-
-  // Clone only bounded ranges into the ORIGINAL panel, preserving ancestor
-  // selectors and rendered inline text without moving the panel out of context.
-  const wrapper = document.createElement('div');
-  wrapper.style.position = 'absolute';
-  wrapper.style.left = '-10000px';
-  wrapper.style.top = '0';
-  const appendRange = (start, end) => {
-    const range = document.createRange();
-    if (start === titlePanel) range.setStart(titlePanel, 0);
-    else range.setStartAfter(start);
-    range.setEndBefore(end);
-    wrapper.appendChild(range.cloneContents());
+    return container || titlePanel;
   };
-  let start = panelTagNode || titlePanel;
-  for (const excludedPanel of excluded) {
-    if (panelTagNode && !(panelTagNode.compareDocumentPosition(excludedPanel) & FOLLOWING)) continue;
-    if (!(composer.compareDocumentPosition(excludedPanel) & PRECEDING)) continue;
-    appendRange(start, excludedPanel);
-    start = excludedPanel;
+  const matches = [];
+  for (const el of titlePanel.querySelectorAll('*')) {
+    const text = el.innerText || '';
+    if (text.indexOf('/status') === -1 || !SESSION_RE.test(text)) continue;
+    const container = renderedContainer(el);
+    if (!visibleMain(container) || !inViewport(container)) continue;
+    if (inNestedSurface(el)) continue;
+    if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
+    if (panelTagNode && !(panelTagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
+    matches.push(el);
   }
-  appendRange(start, composer);
-  let rangeContext = panelTagNode ? panelTagNode.parentElement : composer.parentElement;
-  while (rangeContext && rangeContext !== titlePanel && !rangeContext.contains(composer)) {
-    rangeContext = rangeContext.parentElement;
-  }
-  (rangeContext || titlePanel).appendChild(wrapper);
-  const text = wrapper.innerText || '';
-  wrapper.remove();
-  if (text.indexOf('/status') === -1) return '';
-  return text;
+  // Keep the deepest matching message in each branch, preserving the original
+  // rendered innerText and avoiding duplicated ancestor wrappers.
+  const replies = matches.filter((el) =>
+    !matches.some((other) => other !== el && el.contains(other)));
+  if (replies.length === 0) return '';
+  return replies[replies.length - 1].innerText || '';
 })`;
 
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
