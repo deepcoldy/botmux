@@ -2363,8 +2363,6 @@ export interface PersonalSubstituteTurnEvidence {
   };
   /** Mention-stripped authored text before prefix removal. */
   gateText: string;
-  /** Full immutable keyword projection, including post title and link text. */
-  keywordText: string;
   hasAttachments?: boolean;
   /** Authenticated personal-bridge evidence; replaces Bot chat-trust lookups. */
   bridge?: {
@@ -2374,8 +2372,6 @@ export interface PersonalSubstituteTurnEvidence {
     /** External native-group prefix evidence; external turns stay read-only. */
     externalPrefixedRequest?: true;
     unprefixedRequest?: true;
-    /** Native intake observed this exact self question before the plugin did. */
-    selfPresence?: { at: number; previous?: number };
     selfMentionAfterPrefix?: string;
     reactionPluginId?: string;
     ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
