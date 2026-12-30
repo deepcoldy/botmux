@@ -544,6 +544,9 @@ async function updateBotCardPrefsInternal(
   let committedTopicStartConfirm: boolean | undefined;
   let committedReplyCost: ReplyFooterPreferences['replyFooterCost'];
   let committedSilentTurnReceipt: boolean | undefined;
+  // Default-off opt-in: only an explicit true is persisted; publish the
+  // committed value in onCommitted for cross-entry (/botconfig) commit order.
+  let committedSilentTurnRecheck: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
     if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
@@ -576,6 +579,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
     applyDefaultTrue(entry, 'silentTurnReceipt', patch.silentTurnReceipt);
     apply(entry, 'silentTurnRecheck', patch.silentTurnRecheck);
+    committedSilentTurnRecheck = entry.silentTurnRecheck === true ? true : undefined;
     // Capture the actual committed value for ordered memory publication in
     // onCommitted; a delayed older continuation must not resurrect false.
     committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
@@ -795,6 +799,7 @@ async function updateBotCardPrefsInternal(
     currentBot.config.topicStartConfirm = committedTopicStartConfirm;
     currentBot.config.replyFooterCost = committedReplyCost;
     currentBot.config.silentTurnReceipt = committedSilentTurnReceipt;
+    currentBot.config.silentTurnRecheck = committedSilentTurnRecheck;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -851,9 +856,9 @@ async function updateBotCardPrefsInternal(
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
   }
-  if (patch.silentTurnRecheck !== undefined) {
-    bot.config.silentTurnRecheck = patch.silentTurnRecheck || undefined;
-  }
+  // silentTurnRecheck is published in onCommitted in lock/commit order (same
+  // cross-entry overlap as silentTurnReceipt); a post-lock assignment here could
+  // resurrect a value a newer /botconfig commit already removed.
   // silentTurnReceipt is published in onCommitted in lock/commit order; writing
   // it here after unlock could let a delayed older card-prefs request overwrite
   // a newer /botconfig (or card-prefs) commit (cross-entry overlap regression).

@@ -913,6 +913,9 @@ async function applyConfigFieldInternal(
   // the locked committed value in onCommitted so cross-entry commits apply in
   // order even when an older request's post-lock continuation is delayed.
   let committedSilentTurnReceipt: boolean | undefined;
+  // Same cross-entry (Dashboard card-prefs) commit-order requirement as
+  // silentTurnReceipt; default-off, only an explicit true is committed.
+  let committedSilentTurnRecheck: boolean | undefined;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
     clearedIncompatibleEffort = false;
@@ -1353,6 +1356,9 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'silentTurnReceipt') {
       committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
     }
+    if (spec.configKey === 'silentTurnRecheck') {
+      committedSilentTurnRecheck = entry.silentTurnRecheck === true ? true : undefined;
+    }
     return { write: true, result: null };
   }, {
     onCommitted: () => {
@@ -1410,6 +1416,10 @@ async function applyConfigFieldInternal(
         // committed value in commit order, never from the request after unlock.
         getBot(larkAppId).config.silentTurnReceipt = committedSilentTurnReceipt;
       }
+      if (spec.configKey === 'silentTurnRecheck') {
+        // Same cross-entry overlap with Dashboard card-prefs; commit order only.
+        getBot(larkAppId).config.silentTurnRecheck = committedSilentTurnRecheck;
+      }
       if (spec.configKey === 'autoApprovePermissionRequests') {
         // A losing card/Desktop rollback may only precede this explicit write,
         // never overwrite it. Advance the shared epoch before releasing the lock.
@@ -1436,6 +1446,8 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'silentTurnReceipt') {
     // Published in onCommitted in lock/commit order (cross-entry overlap with
     // card-prefs); a post-lock assignment here could overwrite a newer commit.
+  } else if (spec.configKey === 'silentTurnRecheck') {
+    // Published in onCommitted in lock/commit order (same Dashboard overlap).
   } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
       && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model'
       && spec.configKey !== 'modelBackendVariant') {
