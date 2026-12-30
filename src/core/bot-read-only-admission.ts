@@ -20,6 +20,8 @@ export function botReadOnlyTurnDecision(input: {
   senderOpenId?: string;
   senderType?: string;
 }): BotReadOnlyTurnDecision | undefined {
+  // Raw historical Session rows may still carry the retired value even though
+  // BotConfig itself is normalized at load. Never let that row bypass the floor.
   if (input.sandbox !== 'readonly'
       && input.guestToolPolicy !== 'readonly'
       && input.guestToolPolicy !== 'tiered') return undefined;

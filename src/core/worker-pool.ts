@@ -27138,6 +27138,7 @@ function acceptCodexAppDispatch(
     quoteTargetId?: string;
     requesterOpenId?: string;
     requesterIsBot?: boolean;
+    trustedCaller?: TrustedCaller;
     replyTargetSenderOpenId?: string;
     replyTargetSenderIsBot?: boolean;
     crossChatOrigin?: CodexAppDispatchLedgerEntry['crossChatOrigin'];
@@ -27172,6 +27173,7 @@ function acceptCodexAppDispatch(
       ...(payload.quoteTargetId ? { quoteTargetId: payload.quoteTargetId } : {}),
       ...(payload.requesterOpenId ? { requesterOpenId: payload.requesterOpenId } : {}),
       ...(payload.requesterIsBot !== undefined ? { requesterIsBot: payload.requesterIsBot } : {}),
+      ...(payload.trustedCaller ? { trustedCaller: structuredClone(payload.trustedCaller) } : {}),
       ...(payload.replyTargetSenderOpenId
         ? { replyTargetSenderOpenId: payload.replyTargetSenderOpenId }
         : {}),
@@ -29221,6 +29223,7 @@ function sendWorkerInputUnmetered(
       ...(codexAppInput ? { codexAppInput } : {}),
       ...(replyTurnId ? { replyTurnId } : {}),
       requesterOpenId: replyContext.requesterOpenId, requesterIsBot: replyContext.requesterIsBot,
+      ...(opts.trustedCaller ? { trustedCaller: opts.trustedCaller } : {}),
       replyTarget: replyContext.target,
       ...(replyContext.quoteTargetId ? { quoteTargetId: replyContext.quoteTargetId } : {}),
       ...(replyContext.replyTargetSenderOpenId
@@ -30072,6 +30075,7 @@ export function promoteQueuedActivationTail(
         ...(codexAppInput ? { codexAppInput } : {}),
         queuedActivationToken: token,
         requesterOpenId: replyContext.requesterOpenId, requesterIsBot: replyContext.requesterIsBot,
+        ...(exactInput.trustedCaller ? { trustedCaller: exactInput.trustedCaller } : {}),
         replyTarget: replyContext.target,
         ...(replyContext.quoteTargetId ? { quoteTargetId: replyContext.quoteTargetId } : {}),
         ...(replyContext.replyTargetSenderOpenId
@@ -31040,9 +31044,7 @@ export function freezeSessionSandboxDecision(
     ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
     // Grant snapshots belong to the restricted tool policy, not the OS sandbox
     // shape. oncall/readIsolation may wrap the same read-only marker.
-    if (resolved === 'readonly'
-        || botCfg.guestToolPolicy === 'readonly'
-        || botCfg.guestToolPolicy === 'tiered') {
+    if (resolved === 'readonly' || botCfg.guestToolPolicy === 'readonly') {
       ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
       ds.session.readOnlyExtensions ??= structuredClone(botCfg.readOnlyExtensions ?? []);
     }
@@ -33886,6 +33888,7 @@ function forkWorkerPrepared(
           ...(promptCodexAppInput ? { codexAppInput: promptCodexAppInput } : {}),
           ...(queuedActivationToken ? { queuedActivationToken } : {}),
           ...(initReplyTurnId ? { replyTurnId: initReplyTurnId } : {}),
+          ...(initTrustedCaller ? { trustedCaller: initTrustedCaller } : {}),
           ...(initReplyContext ? {
             requesterOpenId: initReplyContext.requesterOpenId, requesterIsBot: initReplyContext.requesterIsBot,
             replyTarget: initReplyContext.target,

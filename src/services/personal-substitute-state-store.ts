@@ -51,16 +51,30 @@ function outboundRequestIdForKey(key: string): string {
   return key.split('\0', 1)[0]!;
 }
 
+type OwnerPresenceObservation = {
+  at: number;
+  previous?: number;
+};
+
 type Store = {
   schemaVersion: 1;
   paused: Record<string, string[]>;
   ownerSpokeAt: Record<string, Record<string, number>>;
   ownerMessages: Record<string, Record<string, { chatId: string; chatIds?: string[]; sentAt: number }>>;
+  /** Durable per-message previous presence for native-group admission retries. */
+  ownerPresence: Record<string, Record<string, Record<string, OwnerPresenceObservation>>>;
   /** Exact pre-POST owner answer evidence, partitioned by Bot and request. */
   ownerOutbox: Record<string, Record<string, OwnerOutboundEntry>>;
 };
 
-const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {}, ownerOutbox: {} };
+const EMPTY: Store = {
+  schemaVersion: 1,
+  paused: {},
+  ownerSpokeAt: {},
+  ownerMessages: {},
+  ownerPresence: {},
+  ownerOutbox: {},
+};
 const MAX_PRESENCE_CHATS_PER_BOT = 2_048;
 const MAX_OWNER_MESSAGES_PER_BOT = 2_048;
 const PRESENCE_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
@@ -144,6 +158,7 @@ function normalize(raw: unknown): Store {
   const paused: Store['paused'] = {};
   const ownerSpokeAt: Store['ownerSpokeAt'] = {};
   const ownerMessages: Store['ownerMessages'] = {};
+  const ownerPresence: Store['ownerPresence'] = {};
   if (record.paused && typeof record.paused === 'object' && !Array.isArray(record.paused)) {
     for (const [appId, chats] of Object.entries(record.paused)) {
       if (!appId || !Array.isArray(chats)) continue;
@@ -180,6 +195,31 @@ function normalize(raw: unknown): Store {
         }] as const];
       });
       if (entries.length) ownerMessages[appId] = Object.fromEntries(entries);
+    }
+  }
+  if (record.ownerPresence !== undefined) {
+    if (!record.ownerPresence || typeof record.ownerPresence !== 'object' || Array.isArray(record.ownerPresence)) {
+      invalid();
+    }
+    for (const [appId, chats] of Object.entries(record.ownerPresence as Record<string, unknown>)) {
+      if (!appId || !chats || typeof chats !== 'object' || Array.isArray(chats)) continue;
+      for (const [chatId, messages] of Object.entries(chats as Record<string, unknown>)) {
+        if (!chatId || !messages || typeof messages !== 'object' || Array.isArray(messages)) continue;
+        for (const [messageId, value] of Object.entries(messages as Record<string, unknown>)) {
+          if (!messageId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+          const entry = value as Record<string, unknown>;
+          if (typeof entry.at !== 'number' || !Number.isSafeInteger(entry.at) || entry.at < 0) continue;
+          const previous = entry.previous;
+          if (previous !== undefined
+            && (typeof previous !== 'number' || !Number.isSafeInteger(previous) || previous < 0)) continue;
+          const appChat = ownerPresence[appId] ??= {};
+          const chatMessages = appChat[chatId] ??= {};
+          chatMessages[messageId] = {
+            at: entry.at,
+            ...(previous === undefined ? {} : { previous }),
+          };
+        }
+      }
     }
   }
   const ownerOutbox: Store['ownerOutbox'] = {};
@@ -243,7 +283,7 @@ function normalize(raw: unknown): Store {
       }
     }
   }
-  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages, ownerOutbox };
+  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages, ownerPresence, ownerOutbox };
 }
 
 function readStore(): Store {
@@ -306,6 +346,75 @@ export function notePersonalSubstituteOwnerSpoke(
   notePersonalSubstituteOwnerSpokeAliases(larkAppId, [chatId], eventAt, now);
 }
 
+function applyOwnerSpokeAliases(
+  store: Store,
+  larkAppId: string,
+  chatIds: readonly string[],
+  at: number,
+  now: number,
+): void {
+  const byBot = store.ownerSpokeAt[larkAppId] ?? {};
+  for (const chatId of chatIds) {
+    if ((byBot[chatId] ?? -1) < at) byBot[chatId] = at;
+  }
+  const entries = Object.entries(byBot)
+    .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
+  if (entries.length) store.ownerSpokeAt[larkAppId] = Object.fromEntries(entries);
+  else delete store.ownerSpokeAt[larkAppId];
+}
+
+function applyPresenceObservation(
+  store: Store,
+  larkAppId: string,
+  chatIds: readonly string[],
+  messageId: string,
+  at: number,
+  previous: number | undefined,
+  now: number,
+): void {
+  const cutoff = now - PRESENCE_RETENTION_MS;
+  const byApp = store.ownerPresence[larkAppId] ??= {};
+
+  // Apply TTL and per-chat message caps to every chat, not only the chat being
+  // written, so inactive chats cannot accumulate unbounded state.
+  for (const [chatId, messages] of Object.entries(byApp)) {
+    const entries = Object.entries(messages)
+      .filter(([, entry]) => entry.at >= cutoff)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
+    if (entries.length) byApp[chatId] = Object.fromEntries(entries);
+    else delete byApp[chatId];
+  }
+
+  for (const chatId of chatIds) {
+    const messages = byApp[chatId] ??= {};
+    // The first attempt owns the original previous timestamp. Retries must
+    // not replace it with the timestamp written by this message itself.
+    if (!messages[messageId]) {
+      messages[messageId] = {
+        at,
+        ...(previous === undefined ? {} : { previous }),
+      };
+    }
+    const entries = Object.entries(messages)
+      .filter(([, entry]) => entry.at >= cutoff)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
+    byApp[chatId] = Object.fromEntries(entries);
+  }
+
+  const chatRank = Object.entries(byApp)
+    .map(([chatId, messages]) => [chatId, Math.max(...Object.values(messages).map(entry => entry.at))] as const)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
+  const retainedChats = new Set(chatRank.map(([chatId]) => chatId));
+  for (const chatId of Object.keys(byApp)) {
+    if (!retainedChats.has(chatId)) delete byApp[chatId];
+  }
+}
+
 /** Freeze every alias before one store mutation. A retry must never observe the
  * current event's timestamp on only a subset of its authenticated chat aliases. */
 export function notePersonalSubstituteOwnerSpokeAliases(
@@ -317,22 +426,57 @@ export function notePersonalSubstituteOwnerSpokeAliases(
   const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
   const chats = [...new Set(chatIds.filter(Boolean))];
   if (chats.length === 0) return;
-  mutate(store => {
-    const byBot = store.ownerSpokeAt[larkAppId] ?? {};
-    for (const chatId of chats) {
-      if ((byBot[chatId] ?? -1) < at) byBot[chatId] = at;
-    }
-    const entries = Object.entries(byBot)
-      .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
-    if (entries.length) store.ownerSpokeAt[larkAppId] = Object.fromEntries(entries);
-    else delete store.ownerSpokeAt[larkAppId];
-  });
+  mutate(store => applyOwnerSpokeAliases(store, larkAppId, chats, at, now));
 }
 
 export function personalSubstituteOwnerSpokeAt(larkAppId: string, chatId: string): number | undefined {
   return readStore().ownerSpokeAt[larkAppId]?.[chatId];
+}
+
+export function getPersonalSubstituteOwnerPresenceObservation(
+  larkAppId: string,
+  chatIds: readonly string[],
+  messageId: string,
+): OwnerPresenceObservation | undefined {
+  if (!messageId) return undefined;
+  const byChat = readStore().ownerPresence[larkAppId];
+  for (const chatId of chatIds) {
+    const entry = byChat?.[chatId]?.[messageId];
+    if (entry) return { ...entry };
+  }
+  return undefined;
+}
+
+export function recordPersonalSubstituteOwnerPresenceObservation(
+  larkAppId: string,
+  chatIds: readonly string[],
+  messageId: string,
+  at: number,
+  previous?: number,
+  now: number = Date.now(),
+): void {
+  if (!larkAppId || !messageId || !Number.isSafeInteger(at) || at < 0) return;
+  const chats = [...new Set(chatIds.filter(Boolean))];
+  if (chats.length === 0) return;
+  mutate(store => applyPresenceObservation(store, larkAppId, chats, messageId, at, previous, now));
+}
+
+/** Update latest presence and the retry observation in one durable write. */
+export function notePersonalSubstituteOwnerSpokeWithPresenceObservation(
+  larkAppId: string,
+  chatIds: readonly string[],
+  messageId: string,
+  eventAt: number,
+  previous: number | undefined,
+  now: number = Date.now(),
+): void {
+  const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
+  const chats = [...new Set(chatIds.filter(Boolean))];
+  if (chats.length === 0 || !messageId) return;
+  mutate(store => {
+    applyOwnerSpokeAliases(store, larkAppId, chats, at, now);
+    applyPresenceObservation(store, larkAppId, chats, messageId, at, previous, now);
+  });
 }
 
 /** Persist the provider-returned message ID after a successful owner send. This

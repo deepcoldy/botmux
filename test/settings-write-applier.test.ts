@@ -1790,10 +1790,48 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(composedLockedBlock(reset, 'personalSubstitute')).toEqual({ ...original, nativeGroupEpoch: 1 });
   });
 
-  it('requires fresh consent on enabling tiered access and changing its single target', async () => {
-    for (const current of [{ enabled: true }, { enabled: true, targetBotAppId: 'cli_other', tieredAccessEnabled: true }]) {
+  it.each(['readonly', 'off'] as const)('ignores a forged runtime-only %s policy during expansion checks', async effectiveGuestToolPolicy => {
+    const original = {
+      enabled: true, targetBotAppId: 'cli_target', enableDm: false, readOnlyTools: true,
+    };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    expect(await applySettingsWrite({ personalSubstitute: {
+      readOnlyTools: false, effectiveGuestToolPolicy,
+    } }, deps)).toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+
+    expect((await applySettingsWrite({ personalSubstitute: {
+      readOnlyTools: false, effectiveGuestToolPolicy, confirmAccessExpansion: true,
+    } }, deps)).ok).toBe(true);
+    const saved = composedLockedBlock(deps, 'personalSubstitute') as Record<string, unknown>;
+    expect(saved).toMatchObject({ readOnlyTools: false });
+    expect(saved).not.toHaveProperty('effectiveGuestToolPolicy');
+  });
+
+  it('ignores a competing runtime-only off policy in the locked before state', async () => {
+    const initial = {
+      enabled: true, targetBotAppId: 'cli_target', enableDm: false, readOnlyTools: false,
+    };
+    let latest: Record<string, unknown> = initial;
+    const update = vi.fn((_key: keyof GlobalConfig, apply: (current: unknown) => any) => {
+      latest = { ...initial, readOnlyTools: true, effectiveGuestToolPolicy: 'off' };
+      return apply(latest);
+    });
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: initial }) as GlobalConfig),
+      updateGlobalConfigBlock: update as SettingsWriteApplierDeps['updateGlobalConfigBlock'],
+    });
+
+    expect(await applySettingsWrite({ personalSubstitute: { readOnlyTools: false } }, deps))
+      .toEqual({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect(update).toHaveBeenCalledOnce();
+    expect(latest).toMatchObject({ readOnlyTools: true, effectiveGuestToolPolicy: 'off' });
+  });
+
+  it('requires fresh consent on enabling unrestricted access and changing its target', async () => {
+    for (const current of [{ enabled: true }, { enabled: true, targetBotAppId: 'cli_other', readOnlyTools: false }]) {
       const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: current }) });
-      const patch = { enabled: true, targetBotAppId: 'cli_target', tieredAccessEnabled: true };
+      const patch = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false };
       expect(await applySettingsWrite({ personalSubstitute: patch }, deps)).toMatchObject({
         ok: false, error: 'personalSubstitute_confirm_access_expansion',
       });
@@ -1803,7 +1841,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }
   });
 
-  it('requires fresh consent when enabling DMs enters the guest workflow', async () => {
+  it('requires fresh consent when enabling DMs widens the audience', async () => {
     const original = { enabled: true, targetBotAppId: 'cli_target', enableDm: false, readOnlyTools: false };
     const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
     const patch = { enabled: true, targetBotAppId: 'cli_target', enableDm: true };
@@ -1821,23 +1859,27 @@ describe('applySettingsWrite — personalSubstitute', () => {
   it('uses the target Bot effective policy when enabling AI Twin would remove the old read-only floor', async () => {
     const original = {
       enabled: false, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
-      readOnlyTools: true,
+      readOnlyTools: true, enableDm: false,
     };
-    for (const mode of ['off', 'tiered'] as const) {
-      const deps = makeDeps({
-        readGlobalConfig: () => ({ personalSubstitute: original }),
-        resolveGuestToolPolicy: () => mode,
-      });
-      expect(await applySettingsWrite({ personalSubstitute: { enabled: true } }, deps)).toMatchObject({
-        ok: false, error: 'personalSubstitute_confirm_access_expansion',
-      });
-      expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
-      expect((await applySettingsWrite({ personalSubstitute: { enabled: true, confirmAccessExpansion: true } }, deps)).ok).toBe(true);
-      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, enabled: true });
-    }
+    const deps = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: original }),
+      resolveGuestToolPolicy: () => 'off',
+    });
+    expect(await applySettingsWrite({ personalSubstitute: { enabled: true } }, deps)).toMatchObject({
+      ok: false, error: 'personalSubstitute_confirm_access_expansion',
+    });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await applySettingsWrite({ personalSubstitute: { enabled: true, confirmAccessExpansion: true } }, deps)).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, enabled: true });
+
+    const readonly = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: original }),
+      resolveGuestToolPolicy: () => 'readonly',
+    });
+    expect((await applySettingsWrite({ personalSubstitute: { enabled: true } }, readonly)).ok).toBe(true);
   });
 
-  it('requires consent for unrestricted target switches and DM-only → group tiered expansion', async () => {
+  it('requires consent for unrestricted target switches', async () => {
     const unrestricted = {
       enabled: true, targetBotAppId: 'cli_a', targets: [{ openId: 'ou_owner' }], readOnlyTools: false,
     };
@@ -1849,24 +1891,56 @@ describe('applySettingsWrite — personalSubstitute', () => {
       .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
     expect(retarget.updateGlobalConfigBlock).not.toHaveBeenCalled();
     expect((await applySettingsWrite({ personalSubstitute: { targetBotAppId: 'cli_b', confirmAccessExpansion: true } }, retarget)).ok).toBe(true);
-
-    const dmOnly = { ...unrestricted, targetBotAppId: 'cli_target', enableDm: true };
-    const group = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: dmOnly }) });
-    expect(await applySettingsWrite({ personalSubstitute: { tieredAccessEnabled: true } }, group))
-      .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
-    expect((await applySettingsWrite({ personalSubstitute: { tieredAccessEnabled: true, confirmAccessExpansion: true } }, group)).ok).toBe(true);
   });
 
-  it('preserves the prior read-only preference and rejects stale expansion without persisting consent', async () => {
-    const original = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false, tieredAccessEnabled: true };
+  it('normalizes the retired restricted switch to readonly and strips it on an unrelated edit', async () => {
+    const original = {
+      enabled: true, targetBotAppId: 'cli_target', enableDm: false,
+      readOnlyTools: false, tieredAccessEnabled: true,
+    };
     const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
-    const update = (personalSubstitute: object) => applySettingsWrite({ personalSubstitute }, deps);
-    expect((await update({ tieredAccessEnabled: false })).ok).toBe(false);
-    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
-    expect((await update({ readOnlyTools: true })).ok).toBe(true);
-    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(original);
-    expect((await update({ tieredAccessEnabled: false, confirmAccessExpansion: true })).ok).toBe(true);
-    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, tieredAccessEnabled: false });
+    expect((await applySettingsWrite({ personalSubstitute: { customPrompt: 'Read only' } }, deps)).ok).toBe(true);
+    const saved = composedLockedBlock(deps, 'personalSubstitute') as Record<string, unknown>;
+    expect(saved).toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true, customPrompt: 'Read only' });
+    expect(saved).not.toHaveProperty('tieredAccessEnabled');
+    expect(saved).not.toHaveProperty('confirmAccessExpansion');
+  });
+
+  it.each([null, false])('keeps legacy unique-owner authority server-managed when a raw request sends %s', async value => {
+    const original = {
+      enabled: true, targetBotAppId: 'cli_target', enableDm: false, readOnlyTools: true,
+      targets: [{ openId: 'ou_a' }, { openId: 'ou_b' }], legacyUniqueOwnerRequired: true,
+    };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    expect((await applySettingsWrite({
+      personalSubstitute: { legacyUniqueOwnerRequired: value },
+    }, deps)).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject({
+      readOnlyTools: true, legacyUniqueOwnerRequired: true,
+    });
+  });
+
+  it('requires consent when a competing raw tiered block arrives before locked composition', async () => {
+    const initial = {
+      enabled: true, targetBotAppId: 'cli_target', enableDm: false, readOnlyTools: false,
+    };
+    let latest: Record<string, unknown> = initial;
+    const update = vi.fn((_key: keyof GlobalConfig, apply: (current: unknown) => any) => {
+      // The first form read saw unrestricted config. A competing writer installs
+      // the retired restricted mode before this request enters the write lock.
+      latest = { ...initial, tieredAccessEnabled: true };
+      return apply(latest);
+    });
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: initial }) as GlobalConfig),
+      updateGlobalConfigBlock: update as SettingsWriteApplierDeps['updateGlobalConfigBlock'],
+    });
+
+    expect(await applySettingsWrite({
+      personalSubstitute: { tieredAccessEnabled: false, readOnlyTools: false },
+    }, deps)).toEqual({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect(update).toHaveBeenCalledOnce();
+    expect(latest).toMatchObject({ readOnlyTools: false, tieredAccessEnabled: true });
   });
 
   it('requires an explicit switch to remove the daily restriction and keeps it on unrelated edits', async () => {

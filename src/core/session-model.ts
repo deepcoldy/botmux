@@ -48,6 +48,45 @@ export function resolveSessionGroupSettings(ds: LaunchModelSession, cliId: strin
     ? groupModelSettings(ds.session.groupDefaultModels?.[cliId]) : {};
 }
 
+export type GroupAwareDefaultModelTarget = {
+  chatId?: string;
+  scope: 'thread' | 'chat';
+  chatType: 'group' | 'p2p';
+  /** Present = use the session's immutable creation snapshot; null = it had no
+   * group defaults. Absent = resolve the current bot config for preflight. */
+  groupDefaultModelsSnapshot?: GroupDefaultModels | null;
+};
+
+export function resolveGroupAwareDefaultSettings(
+  botCfg: { groupDefaultModels?: Record<string, GroupDefaultModels> } | undefined,
+  target: GroupAwareDefaultModelTarget,
+  cliId: CliId | undefined,
+): GroupModelSettings {
+  const groupDefaultModels = target.groupDefaultModelsSnapshot !== undefined
+    ? target.groupDefaultModelsSnapshot ?? undefined
+    : target.chatId ? botCfg?.groupDefaultModels?.[target.chatId] : undefined;
+  return resolveSessionGroupSettings({
+    session: {
+      cliId,
+      scope: target.scope,
+      chatType: target.chatType,
+      groupDefaultModels,
+    },
+  }, cliId);
+}
+
+/** Resolve the default model of a NEW session from the same group snapshot and
+ * scope rules used at launch. Callers handling an entry Agent must keep that
+ * Agent's higher-precedence default instead of calling this with a bot fallback. */
+export function resolveGroupAwareDefaultModel(
+  botCfg: { groupDefaultModels?: Record<string, GroupDefaultModels> } | undefined,
+  target: GroupAwareDefaultModelTarget,
+  cliId: CliId | undefined,
+  fallbackModel: string | undefined,
+): string | undefined {
+  return resolveGroupAwareDefaultSettings(botCfg, target, cliId).model ?? fallbackModel;
+}
+
 /** Minimal shape of the live bot config needed to resolve a launch model. */
 export type LaunchModelBotConfig = {
   cliId?: CliId;

@@ -236,30 +236,32 @@ describe('AI Twin settings visual evidence', () => {
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
-      await page.goto(origin + '/?scenario=modern');
+      await page.goto(origin + '/?scenario=platform-ready');
       await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
       await card.waitFor({ state: 'visible' });
-      await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
+      await page.locator('[data-testid="personal-substitute-platform"][data-platform-state="ready"]').waitFor();
+      const ownerBangChats = page.getByTestId('personal-substitute-ownerBangChats');
+      await ownerBangChats.waitFor({ state: 'visible' });
+      await ownerBangChats.fill('all-internal');
+      expect(await ownerBangChats.inputValue()).toBe('all-internal');
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
       await expect.poll(() => page.locator('[data-action="toggle-personal-substitute"]').isChecked()).toBe(true);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-signature"]').inputValue())
         .toBe(DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE);
       expect(await page.locator('[data-testid="personal-substitute-legacy-warning"]').count()).toBe(0);
       expect(await page.locator('[data-testid="personal-substitute-custom-prompt"]').isVisible()).toBe(false);
-      expect(await page.locator('[data-action="personal-substitute-tiered"]').count()).toBe(0);
       expect(await page.locator('[data-action="personal-substitute-read-only"]').count()).toBe(0);
-      expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').count()).toBe(0);
-      const policySummary = page.locator('[data-testid="personal-substitute-guest-policy"]:visible').first();
-      await expect.poll(() => policySummary.getAttribute('data-policy')).toBe('tiered');
+      expect(await card.getByTestId('personal-substitute-main-grid').getByTestId('personal-substitute-owner-follow').count()).toBe(0);
+      const policySummary = page.getByTestId('personal-substitute-guest-policy');
+      expect(await policySummary.count()).toBe(1);
+      await expect.poll(() => policySummary.getAttribute('data-policy')).toBe('readonly');
       expect(await policySummary.locator('[data-testid="personal-substitute-guest-policy-open"]').getAttribute('href'))
         .toBe('#/bot-defaults?bot=cli_demo_target&tab=security&section=guest-tool-policy');
-      expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-count')).toBe('1');
-      expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-inbound-count')).toBe('1');
       // The summary describes the unified chat scope without a legacy DM mode.
       const summary = await page.getByTestId('personal-substitute-advanced-summary').textContent();
       for (const label of [zh['settings.personalSubstituteReplyModeQuote'], zh['settings.personalSubstituteChatScopeAllShort'],
-        zh['settings.personalSubstituteAdvancedMentionPrefix'], zh['settings.personalSubstituteGuestPolicyTiered']]) {
+        zh['settings.personalSubstituteAdvancedMentionPrefix'], zh['settings.personalSubstituteGuestPolicyReadonly']]) {
         expect(summary).toContain(label);
       }
 
@@ -307,10 +309,11 @@ describe('AI Twin settings visual evidence', () => {
         const fullHeight = await card.evaluate(element => element.getBoundingClientRect().height);
         await page.setViewportSize({ width: 1500, height: Math.ceil(fullHeight + 120) });
         await card.screenshot({ path: join(output, `ai-twin-main-${theme}.png`), animations: 'disabled' });
-        await policySummary.screenshot({ path: join(output, `ai-twin-policy-tiered-${theme}.png`) });
+        await policySummary.screenshot({ path: join(output, `ai-twin-policy-readonly-${theme}.png`) });
       }
 
       const dialog = await openAdvanced(page);
+      expect(await page.getByTestId('personal-substitute-guest-policy').count()).toBe(1);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-custom-prompt"]').inputValue())
         .toBe('仅回答已确认的事实；不确定时明确说明，不替本人作承诺。');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-duty-until"]').inputValue()).not.toBe('');
@@ -337,12 +340,19 @@ describe('AI Twin settings visual evidence', () => {
       expect(advancedAudit.internallyScrollable).toBe(true);
       expect(advancedAudit.groups).toEqual(['scopes', 'triggers', 'duty', 'safety']);
       if (output) await dialog.screenshot({ path: join(output, `ai-twin-advanced-${theme}.png`) });
-      if (output) {
-        const safety = dialog.locator('fieldset[data-group="safety"]');
-        await safety.scrollIntoViewIfNeeded();
-        await expect.poll(() => safety.locator('[data-testid="personal-substitute-guest-policy"]').isVisible()).toBe(true);
-        await safety.screenshot({ path: join(output, `ai-twin-advanced-policy-${theme}.png`) });
-      }
+      const safety = dialog.locator('fieldset[data-group="safety"]');
+      await safety.scrollIntoViewIfNeeded();
+      await expect.poll(() => safety.isVisible()).toBe(true);
+      expect(await safety.textContent()).toContain(zh['settings.personalSubstituteCustomPrompt']);
+      expect(await safety.textContent()).toContain(zh['settings.personalSubstituteExternalReadOnlyHelp']);
+      expect(await safety.getByTestId('personal-substitute-guest-policy').count()).toBe(0);
+      const safetyBox = await safety.boundingBox();
+      const advancedBodyBox = await dialog.locator('.personal-substitute-advanced-body').boundingBox();
+      expect(safetyBox).not.toBeNull();
+      expect(advancedBodyBox).not.toBeNull();
+      expect(safetyBox!.y).toBeGreaterThanOrEqual(advancedBodyBox!.y - 1);
+      expect(safetyBox!.y + safetyBox!.height).toBeLessThanOrEqual(advancedBodyBox!.y + advancedBodyBox!.height + 1);
+      if (output) await dialog.screenshot({ path: join(output, `ai-twin-safety-${theme}.png`), animations: 'disabled' });
       await page.locator('[data-action="close-personal-substitute-advanced-footer"]').click();
       await dialog.waitFor({ state: 'hidden' });
       expect(errors).toEqual([]);
@@ -465,22 +475,23 @@ describe('AI Twin settings visual evidence', () => {
     }
   });
 
-  it.each(['light', 'dark'] as const)('renders off/tiered inherited-policy summaries with contrast in %s theme', async theme => {
+  it.each(['light', 'dark'] as const)('renders off/readonly configured-policy summaries with contrast in %s theme', async theme => {
     const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
     if (output) mkdirSync(output, { recursive: true });
-    for (const policy of ['off', 'tiered'] as const) {
+    for (const policy of ['off', 'readonly'] as const) {
       const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
       const errors: string[] = [];
       page.on('pageerror', error => errors.push(error.message));
       try {
         await page.goto(`${origin}/?policy=${policy}`);
         await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        const summary = page.locator('[data-testid="personal-substitute-guest-policy"]:visible').first();
+        const summary = page.getByTestId('personal-substitute-guest-policy');
+        expect(await summary.count()).toBe(1);
         await summary.waitFor({ state: 'visible' });
         expect(await summary.getAttribute('data-policy')).toBe(policy);
         expect(await summary.getAttribute('data-policy-source')).toBe('configured');
         expect(await summary.textContent()).toContain(zh[policy === 'off'
-          ? 'settings.personalSubstituteGuestPolicyOff' : 'settings.personalSubstituteGuestPolicyTiered']);
+          ? 'settings.personalSubstituteGuestPolicyOff' : 'settings.personalSubstituteGuestPolicyReadonly']);
         const audit = await summary.evaluate(element => {
           const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
           const luminance = (rgb: number[]) => rgb.map(value => {

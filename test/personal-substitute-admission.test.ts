@@ -6,14 +6,24 @@ import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
+  personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
-import { tieredForScene, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
-import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import {
+  personalSubstituteNativeGroupActive,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteNativeP2pOwnerTransport,
+  type PersonalSubstituteGlobalConfig,
+} from '../src/core/personal-substitute-config.js';
+import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
+  personalSubstituteSessionLaneForReadOnly,
+} from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
 
 // 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
@@ -56,24 +66,31 @@ async function admit(
     paused?: () => boolean;
     chatId?: string;
     personalBridgeInbound?: true;
+    ownerSpokeAt?: number;
     trust?: () => Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>;
   } = {},
 ) {
   const gate = vi.fn(evaluatePersonalSubstituteGate);
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
-    tieredForScene, planPersonalReplyForAdmission, samePersonalTarget,
+    planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
+    personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
+    personalSubstituteNativeGroupActive,
+    personalSubstituteNativeP2pOwner,
+    personalSubstituteNativeP2pOwnerTransport,
     isPersonalSubstituteOwnerSender,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
     isPersonalSubstituteChatPaused: () => options.paused?.() ?? false,
     isSubstituteEnabledForChat: () => true,
-    personalSubstituteOwnerSpokeAt: () => undefined,
+    personalSubstituteOwnerSpokeAt: () => options.ownerSpokeAt,
     supportsSubstituteDelivery: () => true,
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
+    legacyPersonalSubstituteOwnerOnlyForScene,
     personalSubstituteSessionLaneForReadOnly,
     substituteReadOnlySupportReason: () => undefined,
     resolveBotCodexRpcInput: () => false,
@@ -215,10 +232,15 @@ describe('personal substitute admission source freeze', () => {
 
       const colleague = await admit(personalTrigger({ openId: 'ou_colleague', senderType: 'user' }), mode(true, { readOnlyTools }));
       expect(colleague.rejection).toBeUndefined();
-      expect(colleague.trigger.readOnly).toEqual(readOnlyTools
-        ? { external: false }
-        : undefined);
+      expect(colleague.trigger.readOnly).toEqual({ external: false });
     }
+
+    const unrestrictedGroup = await admit(
+      personalTrigger({ openId: 'ou_colleague', senderType: 'user' }),
+      mode(true, { readOnlyTools: false, enableDm: false }),
+    );
+    expect(unrestrictedGroup.rejection).toBeUndefined();
+    expect(unrestrictedGroup.trigger.readOnly).toBeUndefined();
   });
 
   it('forces the ownerBang command onto the read-only lane and freezes the policy flag', async () => {
@@ -304,11 +326,27 @@ describe('personal substitute admission source freeze', () => {
     expect(changedTrust.trigger.readOnly).toBeUndefined();
   });
 
+  it('keeps a migrated tiered owner on the isolated owner lane and rejects an unrestricted downgrade', async () => {
+    const settings: Partial<PersonalSubstituteGlobalConfig> = {
+      readOnlyTools: true, legacyUniqueOwnerRequired: true, enableDm: false,
+    };
+    const owner = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    owner.sessionLane = 'owner';
+    const result = await admit(owner, mode(true, settings));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.readOnly).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('owner');
+
+    const downgraded = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    downgraded.sessionLane = 'unrestricted';
+    expect((await admit(downgraded, mode(true, settings))).rejection).toBe('personal_policy_changed');
+  });
+
   it('revalidates bound owner, authored text and allowlist when admitting a bridge owner question', async () => {
     const makeTrigger = () => {
       const trigger = personalTrigger({ senderType: 'user', openId: 'ou_owner_a', isSelf: true });
       trigger.ownerPolicy = { personal: true, transport: 'platform' };
-      trigger.sessionLane = 'owner';
+      trigger.sessionLane = 'unrestricted';
       trigger.personalEvidence = {
         ...trigger.personalEvidence!, gateText: 'ask answer', targetMentioned: false,
         bridge: { external: false, chatMode: 'topic', providerChatId: 'oc_chat', providerMessageId: 'om_source',
@@ -317,12 +355,12 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
+      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'],
       chatScope: 'allowlist', chats: ['oc_chat'], ownerPresencePauseMinutes: 10,
     };
     const accepted = await admit(makeTrigger(), mode(true, settings));
     expect(accepted.rejection).toBeUndefined();
-    expect(accepted.trigger).toMatchObject({ sessionLane: 'owner', ownerPolicy: {
+    expect(accepted.trigger).toMatchObject({ sessionLane: 'unrestricted', ownerPolicy: {
       transport: 'platform', personalBridge: { source: { messageId: 'om_source', rootMessageId: 'om_original' } },
     } });
     for (const evidence of [{ forwarded: true }, { external: true }, { leadingMention: true }]) {
@@ -350,7 +388,7 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
+      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
       chatScope: 'allowlist', chats: ['oc_chat', 'oc_colleague'], enableDm: true,
     };
     const opts = { personalBridgeInbound: true as const };
@@ -385,7 +423,7 @@ describe('personal substitute admission source freeze', () => {
 
   it('freezes an authorized bare topic reply only while its live scene and plugin evidence still match', async () => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [] };
+      chatScope: 'all', readOnlyTools: true, groupTriggerPrefixes: [] };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
@@ -414,7 +452,7 @@ describe('personal substitute admission source freeze', () => {
     ['duty bypass', { dutyMode: { enabled: true, allowMentionWithoutPrefix: true } }],
   ])('does not let a %s grant a frozen bare request after prefixes are required again', async (_label, extra) => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [], ...extra };
+      chatScope: 'all', readOnlyTools: true, groupTriggerPrefixes: [], ...extra };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
@@ -519,5 +557,230 @@ describe('personal substitute admission source freeze', () => {
     expect(result.rejection).toBe('personal_owner_identity_required');
     expect(result.gate).not.toHaveBeenCalled();
     expect(result.trigger.replyAsOwner).not.toBe(true);
+  });
+});
+
+describe('native group owner self-trigger revalidation', () => {
+  const settings: Partial<PersonalSubstituteGlobalConfig> = {
+    transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['/bot'],
+    groupRequirePrefix: true, requireMention: true,
+  };
+
+  function nativeGroupTrigger(
+    sender: import('../src/types.js').PersonalSubstituteTurnEvidence['sender'],
+    bridge: Record<string, unknown> = {},
+  ): SubstituteTrigger {
+    const trigger = personalTrigger(sender);
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'group',
+      targetMentioned: true,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeGroup: true,
+        chatMode: 'group',
+        external: false,
+        openChatId: 'oc_chat',
+        providerChatId: 'oc_chat',
+        chatId: 'oc_chat',
+        ...bridge,
+      },
+    };
+    return trigger;
+  }
+
+  const owner = { senderType: 'user' as const, openId: 'ou_owner_a', isSelf: true };
+  const colleague = { senderType: 'user' as const, openId: 'ou_colleague', isSelf: false };
+  const bridgeInbound = { personalBridgeInbound: true as const };
+
+  it('accepts the owner self-trigger only with the ingress-verified explicit prefix', async () => {
+    const accepted = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(accepted.rejection).toBeUndefined();
+    expect(accepted.trigger.sessionLane).toBe('unrestricted');
+
+    const bare = await admit(nativeGroupTrigger(owner), mode(true, settings), bridgeInbound);
+    expect(bare.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('accepts a userId-only alias under multiple same-open_id targets with the native lane', async () => {
+    const sender = { senderType: 'user' as const, userId: 'owner-user', isSelf: false };
+    const result = await admit(
+      nativeGroupTrigger(sender, { prefixedRequest: true }),
+      mode(true, {
+        ...settings,
+        targets: [
+          { openId: 'ou_owner_a' },
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('unrestricted');
+  });
+
+  it('keeps generic plugin userId-only senders on the existing read-only lane', async () => {
+    const trigger = personalTrigger({
+      senderType: 'user' as const,
+      userId: 'owner-user',
+      isSelf: false,
+    });
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'group',
+      targetMentioned: true,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        external: false,
+        internal: true,
+        chatMode: 'group',
+        providerChatId: 'oc_chat',
+        chatId: 'oc_chat',
+        prefixedRequest: true,
+      },
+    };
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        inboundTransport: 'plugin',
+        targets: [
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('read-only');
+  });
+
+  it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
+    const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
+    expect(result.rejection).toBeUndefined();
+  });
+
+  it('covers a secondary owner alias when prefix policy drifts', async () => {
+    const trigger = nativeGroupTrigger(
+      { senderType: 'user' as const, openId: 'ou_owner_a', userId: 'owner-user', isSelf: false },
+      { prefixedRequest: true },
+    );
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        groupRequirePrefix: false,
+        triggerPrefixes: ['/other'],
+        targets: [
+          { openId: 'ou_owner_a' },
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBe('personal_policy_changed');
+  });
+
+  it('accepts explicitly allowed external native-group prefix evidence read-only', async () => {
+    const trigger = nativeGroupTrigger(owner, {
+      external: true,
+      externalPrefixedRequest: true,
+    });
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        allowExternal: true,
+        chatScope: 'allowlist',
+        chats: ['oc_chat'],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(trigger.sessionLane).toBe('read-only');
+  });
+
+  it('rejects native group prefixed owner requests without a verified mention', async () => {
+    const trigger = nativeGroupTrigger(owner, { prefixedRequest: true });
+    trigger.personalEvidence!.targetMentioned = false;
+    const result = await admit(trigger, mode(true, settings), bridgeInbound);
+    expect(result.rejection).toBe('personal_gate_mention_required');
+  });
+
+  it('rejects a partially matching owner identity with a conflicting secondary ID', async () => {
+    const conflictOwner = {
+      senderType: 'user' as const,
+      openId: 'ou_owner_a',
+      userId: 'wrong-user',
+      isSelf: true,
+    };
+    const result = await admit(
+      nativeGroupTrigger(conflictOwner, { prefixedRequest: true }),
+      mode(true, {
+        ...settings,
+        targets: [{ openId: 'ou_owner_a', userId: 'owner-user' }],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('discounts the current native-group presence during daemon revalidation', async () => {
+    const spokeAt = Date.now();
+    const pausedMode = {
+      ...settings,
+      ownerPresencePauseMinutes: 30,
+      explicitPrefixBypassesPresencePause: false,
+    };
+    const selfPresence = { at: spokeAt, previous: undefined };
+
+    const mentioned = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true, selfPresence }),
+      mode(true, pausedMode),
+      { ...bridgeInbound, ownerSpokeAt: spokeAt },
+    );
+    expect(mentioned.rejection).toBeUndefined();
+
+    const withoutObservation = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, pausedMode),
+      { ...bridgeInbound, ownerSpokeAt: spokeAt },
+    );
+    expect(withoutObservation.rejection).toBe('personal_gate_owner_presence_pause');
+
+    const mentionlessTrigger = nativeGroupTrigger(owner, {
+      prefixedRequest: true,
+      selfPresence,
+    });
+    mentionlessTrigger.personalEvidence!.targetMentioned = false;
+    const mentionless = await admit(
+      mentionlessTrigger,
+      mode(true, { ...pausedMode, requireMention: false }),
+      { ...bridgeInbound, ownerSpokeAt: spokeAt },
+    );
+    expect(mentionless.rejection).toBeUndefined();
+  });
+
+  it('revalidates the explicit prefix against the live policy and rejects forwards', async () => {
+    const drifted = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, { ...settings, triggerPrefixes: ['/other'] }),
+      bridgeInbound,
+    );
+    expect(drifted.rejection).toBe('personal_gate_prefix_required');
+
+    const forwarded = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true, forwarded: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(forwarded.rejection).toBe('personal_gate_chat_not_allowed');
   });
 });

@@ -507,7 +507,7 @@ describe('native private-Bot P2P adaptive polling', () => {
     expect(get).toHaveBeenCalledTimes(calls);
   });
 
-  it('preserves REST sender authority for ignored users, owner presence, tiered guests and pre-receipt echoes', async () => {
+  it('preserves REST sender authority for ignored users, owner presence, readonly guests and pre-receipt echoes', async () => {
     const dataDir = directory();
     const previousDataDir = process.env.SESSION_DATA_DIR;
     process.env.SESSION_DATA_DIR = dataDir;
@@ -525,12 +525,11 @@ describe('native private-Bot P2P adaptive polling', () => {
       msg_type: 'post', body: { content: echoContent },
     };
     const mode = nativeMode({
-      dmTriggerPrefixes: ['/ai'], ignoredSenderOpenIds: ['ou_muted'], tieredAccessEnabled: true,
+      dmTriggerPrefixes: ['/ai'], ignoredSenderOpenIds: ['ou_muted'],
     });
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native', resolveMode: () => mode,
       ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
-      handleGuestDecision: vi.fn(async () => true),
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
         isPaused: () => false, ownerSpokeAt: () => undefined, noteOwnerSpoke,
@@ -563,6 +562,109 @@ describe('native private-Bot P2P adaptive polling', () => {
       initSessionStore('cli_native_test_cleanup');
       if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
       else process.env.SESSION_DATA_DIR = previousDataDir;
+    }
+  });
+
+  it('parses REST string-id mentions without confusing app_id with a human id', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const delivered: ImUserBridgeInboundMessage[] = [];
+    const items = [
+      {
+        ...rawMessage('om_rest_mention', NOW + 1, '/ai hello', 'ou_peer', true),
+        mentions: [{
+          id: 'ou_owner', id_type: 'open_id', key: '@_user_1', name: 'Owner',
+        }],
+      },
+      {
+        ...rawMessage('om_app_mention', NOW + 2, '/ai hi', 'ou_peer', true),
+        mentions: [{
+          id: 'cli_app', id_type: 'app_id', key: '@_user_1', name: 'App',
+        }],
+      },
+    ];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false,
+        } } };
+      }
+      return { status: 200, json: { code: 0, data: { items, has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      delivered.push(message);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toHaveLength(2));
+      expect(delivered[0]!.mentions).toEqual([
+        { openId: 'ou_owner', key: '@_user_1', name: 'Owner' },
+      ]);
+      expect(delivered[1]!.mentions).toEqual([{ key: '@_user_1', name: 'App' }]);
+      expect(delivered[1]!.mentions[0]!.openId).toBeUndefined();
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not preserve a human open_id when app and human sender identities coexist', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const delivered: ImUserBridgeInboundMessage[] = [];
+    const item = {
+      ...rawMessage('om_sender_app_human', NOW + 1, '/ai hello', 'ou_owner', true),
+      sender: {
+        id: 'cli_other',
+        id_type: 'app_id',
+        sender_type: 'user',
+        sender_id: { open_id: 'ou_owner' },
+      },
+    };
+    const items = [
+      item,
+      {
+        ...rawMessage('om_app_only_sender', NOW + 2, '/ai hello', 'ou_owner', true),
+        sender: { id: 'cli_app', id_type: 'app_id', sender_type: 'user' },
+      },
+      {
+        ...rawMessage('om_app_namespace_missing_id', NOW + 3, '/ai hello', 'ou_owner', true),
+        sender: {
+          id_type: 'app_id',
+          sender_type: 'user',
+          sender_id: { open_id: 'ou_owner' },
+        },
+      },
+      {
+        ...rawMessage('om_conflicting_id_type', NOW + 4, '/ai hello', 'ou_owner', true),
+        sender: {
+          id: 'ou_owner',
+          id_type: 'open_id',
+          idType: 'app_id',
+          sender_type: 'user',
+        },
+      },
+    ];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false,
+        } } };
+      }
+      return { status: 200, json: { code: 0, data: { items, has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      delivered.push(message);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toHaveLength(4));
+      expect(delivered[0]!.sender).not.toMatchObject({ isSelf: true, openId: 'ou_owner' });
+      expect(delivered[0]!.sender.senderType).toBe('unknown');
+      expect(delivered[1]!.sender.senderType).toBe('unknown');
+      expect(delivered[2]!.sender.senderType).toBe('unknown');
+      expect(delivered[3]!.sender.senderType).toBe('unknown');
+    } finally {
+      await poller.stop();
     }
   });
 

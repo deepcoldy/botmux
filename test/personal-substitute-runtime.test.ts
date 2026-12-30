@@ -3,8 +3,11 @@ import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteDutyActive,
+  isPersonalSubstituteOwnerIdentityMatchesAnyTarget,
+  isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
+  personalSubstituteOwnerIdentityConflict,
   personalSubstituteTrustAdmission,
   personalSubstituteTargetIsCurrent,
   type EffectivePersonalSubstituteMode,
@@ -70,12 +73,35 @@ function dmGate(patch: Partial<PersonalSubstituteGateInput> = {}) {
 }
 
 describe('personal substitute target identity revalidation', () => {
+  const aliasTarget = [{ openId: 'ou_owner', userId: 'u_owner' }];
+
   it('requires a current stable identifier and never matches by display name', () => {
     const targets = [{ openId: 'ou_new', name: 'Owner' }, { unionId: 'on_union' }];
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_new', name: 'Old label' }, targets)).toBe(true);
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_old', name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ unionId: 'on_union' }, targets)).toBe(true);
+  });
+  it('applies ignored sender IDs to an alias-only owner identity', () => {
+    const ignoredMode = mode({ targets: aliasTarget, ignoredSenderOpenIds: ['ou_owner'] });
+    expect(evaluatePersonalSubstituteGate({
+      mode: ignoredMode,
+      chatType: 'group',
+      chatId: 'oc_group',
+      sender: { senderType: 'user', userId: 'u_owner' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: { nativeGroup: true, external: false, chatMode: 'group' },
+    })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
+  it('recognizes owner send signatures for an alias-only identity', () => {
+    const signedMode = mode({ targets: aliasTarget, ownerSendSignature: 'AI signature' });
+    expect(isSignedPersonalSubstituteMessage(
+      signedMode,
+      { senderType: 'user', userId: 'u_owner' },
+      'answer\n\nAI signature',
+    )).toBe(true);
   });
 });
 
@@ -217,6 +243,112 @@ describe('personal substitute trigger gate', () => {
       mode: mode({ ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false }),
       ...presence,
     }).reason).toBe('owner_presence_pause');
+  });
+
+  it('excludes the current native-group message from its own presence window on revalidation', () => {
+    const pausedMode = mode({
+      ownerPresencePauseMinutes: 30,
+      explicitPrefixBypassesPresencePause: false,
+    });
+    const bridge = {
+      nativeGroup: true as const,
+      external: false,
+      chatMode: 'group' as const,
+      selfPresence: { at: NOW, previous: undefined },
+    };
+    expect(gate({
+      mode: pausedMode,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      ownerSpokeAt: NOW,
+      bridge,
+    })).toMatchObject({ ok: true });
+
+    const olderPresence = { ...bridge, selfPresence: { at: NOW, previous: NOW - 60_000 } };
+    expect(gate({
+      mode: pausedMode,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      ownerSpokeAt: NOW,
+      bridge: olderPresence,
+    }).reason).toBe('owner_presence_pause');
+  });
+
+  it('requires a target mention for native group owner prefixes', () => {
+    const result = gate({
+      mode: mode({ requireMention: true, groupRequirePrefix: true, triggerPrefixes: ['/bot'] }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: false,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
+  });
+
+  it('accepts a native-group userId alias in all-internal group scope', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'u_owner' },
+        ],
+        transport: 'platform',
+        inboundTransport: 'auto',
+        chatScope: 'all',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'u_owner', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: true });
+  });
+
+  it('recognizes a consistent userId alias when mutual-target suppression is enabled', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'owner-user' },
+        ],
+        ignoreMentionsBetweenTargets: true,
+        transport: 'platform',
+        inboundTransport: 'auto',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'owner-user', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
+  it('does not make target conflict detection depend on target order', () => {
+    const identity = { openId: 'ou_owner', userId: 'wrong-user' };
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_owner', userId: 'owner-user' },
+      { openId: 'ou_other' },
+    ], identity)).toBe(true);
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_other' },
+      { openId: 'ou_owner', userId: 'owner-user' },
+    ], identity)).toBe(true);
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_owner', userId: 'owner-user' },
+      { openId: 'ou_owner' },
+    ], identity)).toBe(false);
   });
 
   it('does not retrigger from the signed owner-bridge answer', () => {

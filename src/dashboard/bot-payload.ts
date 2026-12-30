@@ -327,14 +327,13 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     sandboxMode: j?.sandboxMode === 'off' || j?.sandboxMode === 'readonly' || j?.sandboxMode === 'oncall' || j?.sandboxMode === 'scratch'
       ? j.sandboxMode
       : (j?.sandbox === 'scratch' ? 'scratch' : j?.sandbox === 'readonly' ? 'readonly' : j?.sandbox === true || j?.sandbox === 'oncall' ? 'oncall' : 'off'),
-    guestLaunchSupported: j?.guestLaunchSupported === true,
     guestToolPolicy: typeof j?.guestToolPolicy === 'string'
       && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy)
-      ? { mode: j.guestToolPolicy, source: 'configured' }
+      ? { mode: j.guestToolPolicy === 'tiered' ? 'readonly' : j.guestToolPolicy, source: 'configured' }
       : j?.guestToolPolicy && typeof j.guestToolPolicy === 'object'
         && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy.mode)
         ? {
-            mode: j.guestToolPolicy.mode,
+            mode: j.guestToolPolicy.mode === 'tiered' ? 'readonly' : j.guestToolPolicy.mode,
             source: ['configured', 'legacy-substitute', 'legacy-sandbox', 'default'].includes(j.guestToolPolicy.source)
               ? j.guestToolPolicy.source : 'default',
           }

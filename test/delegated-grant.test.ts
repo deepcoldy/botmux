@@ -25,8 +25,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyDelegatedGrants, resolveGrantDelegator } from '../src/im/lark/delegated-grant.js';
 import { registerBot, getBot, loadBotConfigs } from '../src/bot-registry.js';
-import { canTalk, canOperate } from '../src/im/lark/event-dispatcher.js';
+import { canTalk, canOperate, evaluateBotTalk } from '../src/im/lark/event-dispatcher.js';
+import { applyPlatformTeamSync } from '../src/services/platform-team-store.js';
+import { recordTeamGroup } from '../src/services/team-groups-store.js';
 import { DEFAULT_GRANT_QUOTA } from '../src/services/grant-policy.js';
+import * as grantStore from '../src/services/grant-store.js';
 import { computeBotAdminUnions, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { recordTeamBot } from '../src/services/team-bots-store.js';
 
@@ -184,6 +187,84 @@ describe('applyDelegatedGrants', () => {
     expect(granted).toEqual([]);
     expect(getBot(RECV).config.chatGrants?.['oc_room']).toBeUndefined();
     expect(replyMock).not.toHaveBeenCalled();
+  });
+
+  it('skips a learned teammate even when the mention has no app_id: no grant or card', async () => {
+    recordTeamBot(dir, { unionId: 'on_team_bot' });
+    const msg = kickoffCard([]);
+    const id = { open_id: 'ou_team_bot', union_id: 'on_team_bot' };
+    msg.mentions.push({ key: '@_user_2', id, name: 'Peer' });
+    expect(evaluateBotTalk(RECV, msg.chat_id, id.open_id, id.union_id).reason).toBe('teamBot');
+
+    expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB })).toEqual([]);
+    expect(canTalk(RECV, msg.chat_id, id.open_id)).toBe(false);
+    expect(replyMock).not.toHaveBeenCalled();
+  });
+
+  it('skips only the matched external roster pair, not an unverified union or a mismatched app', async () => {
+    applyPlatformTeamSync(dir, { rev: 'r1', teams: [{
+      teamId: 't1', teamName: 'Team', groupChatIds: [], memberUnionIds: [],
+      bots: [{ appId: RECV }, { appId: 'cli_ext', unionId: 'on_ext', external: true }],
+    }] });
+    const msg = kickoffCard([]);
+    const id = { open_id: 'ou_ext_bot', union_id: 'on_ext', app_id: 'cli_ext' };
+    msg.mentions.push({ key: '@_user_2', id, name: 'External' });
+    expect(evaluateBotTalk(RECV, msg.chat_id, id.open_id, id.union_id, id.app_id).reason).toBe('teamBot');
+    expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB })).toEqual([]);
+    expect(replyMock).not.toHaveBeenCalled();
+
+    const unpaired = kickoffCard([]);
+    const missing = { open_id: 'ou_unverified', union_id: 'on_ext' };
+    const mismatch = { ...id, open_id: 'ou_other_app_bot', app_id: 'cli_different' };
+    unpaired.mentions.push({ key: '@_user_2', id: missing, name: 'External' },
+      { key: '@_user_3', id: mismatch, name: 'External' });
+    expect(await applyDelegatedGrants(RECV, unpaired, { chatType: 'group', ...SIB }))
+      .toEqual([missing.open_id, mismatch.open_id]);
+  });
+
+  it('checks each mention independently, including a later complete top-level app_id', async () => {
+    applyPlatformTeamSync(dir, { rev: 'r1', teams: [{
+      teamId: 't1', teamName: 'Team', groupChatIds: [], memberUnionIds: [],
+      bots: [{ appId: RECV }, { appId: 'cli_ext', unionId: 'on_ext', external: true }],
+    }] });
+    const msg = kickoffCard([{ open_id: 'ou_ext_bot', name: 'External' }]);
+    const full = { key: '@_user_3', id: { open_id: 'ou_ext_bot', union_id: 'on_ext' }, app_id: 'cli_ext', name: 'External' };
+    const split = { key: '@_user_4', id: { open_id: 'ou_split_bot', union_id: 'on_ext' }, name: 'Other' };
+    const appOnly = { key: '@_user_5', id: { open_id: 'ou_split_bot' }, app_id: 'cli_ext', name: 'Other' };
+    msg.mentions.push(full, split, appOnly);
+    expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB })).toEqual(['ou_split_bot']);
+    expect(canTalk(RECV, msg.chat_id, 'ou_ext_bot')).toBe(false);
+  });
+
+  it('rechecks team trust when the roster changes during a multi-target grant', async () => {
+    const msg = kickoffCard();
+    const id = { open_id: 'ou_peer_bot', union_id: 'on_peer' };
+    msg.mentions.push({ key: '@_user_3', id, name: 'Peer' });
+    const add = grantStore.addChatGrant;
+    const first = vi.spyOn(grantStore, 'addChatGrant').mockImplementationOnce(async (...args) => {
+      const result = await add(...args);
+      recordTeamBot(dir, { unionId: id.union_id });
+      return result;
+    });
+    try {
+      expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB })).toEqual(['ou_req']);
+      expect(canTalk(RECV, msg.chat_id, id.open_id)).toBe(false);
+    } finally {
+      first.mockRestore();
+    }
+  });
+
+  it('team group trust skips a confirmed bot only; still grants and notifies the person', async () => {
+    const msg = kickoffCard();
+    Object.assign(msg.mentions[1]!.id, { union_id: 'on_person' });
+    recordTeamGroup(dir, 'legacy', msg.chat_id);
+    const id = { open_id: 'ou_fresh_bot', app_id: 'cli_fresh' };
+    msg.mentions.push({ key: '@_user_3', id, name: 'Fresh' });
+    expect(evaluateBotTalk(RECV, msg.chat_id, id.open_id, undefined, id.app_id).reason).toBe('teamBot');
+    expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB })).toEqual(['ou_req']);
+    expect(canTalk(RECV, msg.chat_id, id.open_id)).toBe(false);
+    expect(replyMock).toHaveBeenCalledTimes(1);
+    expect(replyMock.mock.calls[0]![2]).not.toContain('Fresh');
   });
 
   it('grants every other mentioned person in one go and replies once', async () => {

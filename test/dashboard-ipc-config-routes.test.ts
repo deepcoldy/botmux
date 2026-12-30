@@ -874,6 +874,21 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('sandbox');
   });
 
+  it('rejects a new tiered write while reading its persisted legacy value as readonly', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', guestToolPolicy: 'tiered',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    expect(persistedBot()).toMatchObject({ guestToolPolicy: 'tiered' });
+    const before = readFileSync(configPath, 'utf8');
+
+    const res = await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'tiered' }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ ok: false, error: 'guest_tool_policy_tiered_removed' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+  });
+
   it('enforces consent when the legacy sandbox route removes a read-only floor', async () => {
     writeFileSync(configPath, JSON.stringify([{
       larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', sandbox: 'readonly',

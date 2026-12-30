@@ -153,9 +153,8 @@ import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission } from '../../
 import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
-import { topicDecision } from '../../core/guest-governance/ingress.js';
 import { personalSubstituteInboundRoute, usesAllInternalGroups } from '../../core/personal-substitute-inbound-source.js';
-import { boundOwner } from '../../core/guest-governance/identity.js';
+import { boundOwner } from '../../core/personal-substitute-config.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
@@ -171,6 +170,7 @@ import {
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
 import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from '../../core/personal-substitute-session-lane.js';
@@ -2806,9 +2806,8 @@ export function resolveSiblingBotNameByUnionId(
  * 平台 roster 是按**机器**下发的（owner 所在的全部团队），所以那条腿必须按接收 bot
  * 收窄：同队或同机才算，详见 isPlatformTeamBotTrustedBy。
  *
- * 调用方只剩 {@link evaluateBotTalk} 一个（bot 闸门的唯一入口）；(1) 的两条腿与
- * evaluateTalk 的 teamBot 腿重合，真正额外放行的是 (2)。保留本谓词是因为它是
- * 「bot 团队信任」的定义所在，且有专属单测（team-peer-trust / platform-team-trust）。
+ * {@link evaluateBotTalk} 用它判定发送方；委托授权也用它跳过已互信的点名对象。
+ * 后者仅在确认目标是 Bot 时传 chatId，避免团队群里的真人被一并跳过。
  */
 export function isTrustedTeamBotSender(
   dataDir: string,
@@ -5608,8 +5607,6 @@ function hostedRoutingTurnSource(): Pick<RoutingContext, 'turnSourceRef'> {
  *  per message and hands it to the daemon's session handlers, so the
  *  daemon never has to re-derive it. */
 export interface RoutingContext {
-  /** This delivery must not downgrade to a normal CLI after a policy edit. */
-  tieredSubstitute?: true;
   secretaryOrigin?: import('../../secretary-v2/unified.js').SecretaryOrigin;
   chatId: string;
   /** message_id of the inbound message that triggered this routing. */
@@ -8256,7 +8253,6 @@ export interface RootlessTopicRoute {
 }
 
 export interface EventHandlers {
-  handleGuestDecision?: (id: string | undefined, input: import('../../core/guest-governance/ledger.js').DecisionInput) => Promise<boolean>;
   /** Program-only reserved protocol ingress, before ordinary routing and loop budgets. */
   internalTaskIngressChatId?: string;
   handleInternalTaskMessage?: InternalTaskIngressHandler;
@@ -10377,20 +10373,6 @@ export function createLarkEventDispatcherRuntime(
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
       if (isPersonalReplyEcho(larkAppId, message, sender)) return;
-      if (handlers.handleGuestDecision && chatType === 'group' && message.root_id && message.message_type === 'text') {
-        const reply = topicDecision(larkAppId, data);
-        const mode = reply && resolveEffectiveSubstituteMode(larkAppId);
-        if (reply && mode?.personalSubstitute?.tieredAccessEnabled) {
-          if (source || data.__durableRecovery || sender?.sender_type !== 'user' || reply.input.forwarded
-              || reply.input.tenantMismatch || isKnownPeerBot(config.session.dataDir, larkAppId, reply.input.openId)
-              || isPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId)) return;
-          // A requester can cancel only their own pending work. An unmatched
-          // owner command still belongs to ordinary slash-command routing.
-          const owner = isPersonalSubstituteOwnerSender(mode, reply.input);
-          if (!owner && reply.input.decision !== 'cancel') return;
-          if (await handlers.handleGuestDecision(reply.id, reply.input) || !owner) return;
-        }
-      }
       // Active Bot threads can resume before normal substitute classification.
       // Reserve plugin questions before thread continuation or any WS lease.
       if (chatType === 'group' && sender?.sender_type === 'user'
@@ -10666,7 +10648,6 @@ export function createLarkEventDispatcherRuntime(
             .catch(err => logger.error(`Error handling message event: ${err}`));
           return;
         }
-        if (appTargets?.personalSubstitute?.tieredAccessEnabled) return;
         // Learn teammate identity from LEGACY federation 拉群 groups (the trust
         // root there): a bot talking in one is a vouched teammate, so capture its
         // tenant-stable union_id — we then honour it as a teammate in ANY chat
@@ -11926,7 +11907,7 @@ export function createLarkEventDispatcherRuntime(
         }
       }
       const configuredIntentPlugin = getBot(larkAppId).config.substituteIntentPlugin;
-      const intentPlugin = !substituteCfg?.personalSubstitute?.tieredAccessEnabled && substituteMention && configuredIntentPlugin;
+      const intentPlugin = substituteMention && configuredIntentPlugin;
       const auditSubstituteRoute = (reason: SubstituteRouteReason, ignored = false) => {
         if (!intentPlugin || !isAllowed || sender?.sender_type !== 'user') return;
         logger.info(`[substitute-intent:${larkAppId}] ${ignored ? 'ignored' : 'passed'} reason=${reason} msg=${messageId.substring(0, 12)}`);
@@ -12008,8 +11989,8 @@ export function createLarkEventDispatcherRuntime(
       // substitute hand-off. Clear before creating the personal dedup claim.
       const personal = substituteCfg?.personalSubstitute;
       const unified = personal?.transport === 'platform' && personalSubstituteInboundRoute(personal, 'group') === 'plugin';
-      if (explicitlyMentionedThisBot && !substituteMention && (ownerBangCandidate || unified
-          || (personalMentionlessUnprefixedCandidate && !personal?.tieredAccessEnabled))) {
+      if (explicitlyMentionedThisBot && !substituteMention
+          && (ownerBangCandidate || unified || personalMentionlessUnprefixedCandidate)) {
         substituteTrigger = undefined;
         personalOrdinaryRouteNeedsDedup = !unified;
       }
@@ -12049,13 +12030,18 @@ export function createLarkEventDispatcherRuntime(
         // Keep an external-disabled candidate on the read-only slot; daemon
         // admission remains the authority that silently refuses the turn.
         const readOnly = evidence.ownerBang === true || !admission.allow || admission.readOnly;
-        substituteTrigger.sessionLane = personalSubstituteSessionLaneForReadOnly(readOnly, substituteCfg.personalSubstitute.tieredAccessEnabled);
+        substituteTrigger.sessionLane = personalSubstituteSessionLaneForReadOnly(
+          readOnly,
+          legacyPersonalSubstituteOwnerOnlyForScene(
+            substituteCfg.personalSubstitute,
+            evidence.chatType,
+          ),
+        );
       }
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
       let bareCommandTrust: import('../../core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy | undefined;
       let bareCommandRequestedFingerprint: string | undefined;
       const bareCommandPolicyFingerprint = (mode: typeof substituteCfg) => JSON.stringify({
-        tiered: mode?.personalSubstitute?.tieredAccessEnabled === true,
         readOnlyTools: mode?.personalSubstitute?.readOnlyTools !== false,
         allowExternal: mode?.personalSubstitute?.allowExternal === true,
         transport: mode?.personalSubstitute?.transport ?? null,
@@ -12167,19 +12153,21 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[personal-substitute:${larkAppId}] external chat disabled for bare command; dropping msg=${messageId}`);
           return;
         }
-        bareCommandSessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, currentPolicy.tieredAccessEnabled);
+        bareCommandSessionLane = personalSubstituteSessionLaneForReadOnly(
+          admission.readOnly,
+          legacyPersonalSubstituteOwnerOnlyForScene(currentPolicy, 'group'),
+        );
         bareCommandTrust = trust;
       }
       const isolateSubstituteTopics = substituteChatMode === 'group'
-        && (substituteCfg?.personalSubstitute?.tieredAccessEnabled === true
-          || getBot(larkAppId).config.substituteTopicSessions === true
+        && (getBot(larkAppId).config.substituteTopicSessions === true
           // A group may already own an unrestricted app-server. Never reuse
           // that runner or its context for a personal reply.
           || (getBot(larkAppId).config.cliId === 'codex-app' && substituteCfg?.personalSubstitute
             && substituteCfg.readOnlyTools === true));
       // A direct bot request keeps the regular-group policy even if the user
       // also mentions a configured substitute target in the same message.
-      if (isolateSubstituteTopics && explicitlyMentionedThisBot && !substituteCfg?.personalSubstitute?.tieredAccessEnabled) substituteTrigger = undefined;
+      if (isolateSubstituteTopics && explicitlyMentionedThisBot) substituteTrigger = undefined;
       const substituteTopicSession = isolateSubstituteTopics && !messageListener && !!substituteTrigger;
       if (substituteTrigger) {
         if (substituteChatMode === 'group') {
@@ -13208,7 +13196,10 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[personal-substitute:${larkAppId}] external chat disabled after bare command ownership probes; dropping msg=${messageId}`);
           return;
         }
-        const currentLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, currentPolicy.tieredAccessEnabled);
+        const currentLane = personalSubstituteSessionLaneForReadOnly(
+          admission.readOnly,
+          legacyPersonalSubstituteOwnerOnlyForScene(currentPolicy, 'group'),
+        );
         if (currentLane !== bareCommandSessionLane
             || trust.external !== bareCommandTrust.external || trust.trust !== bareCommandTrust.trust) {
           // The ownership probes already used the early lane. Do not dispatch a
@@ -13242,7 +13233,6 @@ export function createLarkEventDispatcherRuntime(
         chatType,
         larkAppId,
         ...routing,
-        ...(substituteCfg?.personalSubstitute?.tieredAccessEnabled ? { tieredSubstitute: true as const } : {}),
         ...(rootlessRecoveryCarries ? {
           recoveredThreadRootId: rootlessTopicRecovery!.messageRootId,
           ...(rootlessTopicRecovery!.runtimeRoutingAnchor
