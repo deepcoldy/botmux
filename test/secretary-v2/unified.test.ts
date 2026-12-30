@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { boardDirFor, disableBinding, enableBinding } from '../../src/secretary-v2/bindings.js';
@@ -632,6 +632,39 @@ describe('request-bound delivery', () => {
     const intent = { revision: binding.revision };
     await requests.deliver('om_dm', intent, { chat: 'oc_empty', text: '原文' }, deps, () => {});
     expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_empty' }));
+  });
+
+  it('allows a second beforeWrite attempt inside the same provider call (invisible-root fallback)', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const deps = delivery();
+    let fenceChecks = 0;
+    deps.reply = async (_origin, _body, _kind, _uuid, check) => {
+      await check();
+      fenceChecks += 1;
+      await check();
+      fenceChecks += 1;
+      return 'om_fallback_root';
+    };
+    await expect(requests.publish(origin.requestId, '进度', deps, () => true)).resolves.toBe('om_fallback_root');
+    expect(fenceChecks).toBe(2);
+  });
+
+  it('recovers a legacy draft without audience and records the current audience', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    requests.preview(origin.requestId, '旧稿');
+    const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const legacy = JSON.parse(readFileSync(path, 'utf8'));
+    delete legacy.audience;
+    writeFileSync(path, JSON.stringify(legacy));
+    const deps = delivery();
+    deps.internalGroup = async () => false;
+    const result = await requests.preparePublic(origin.requestId, '旧稿', deps, () => true, [], { reviewOnly: true });
+    expect(result).toContain('待确认');
+    expect(JSON.parse(readFileSync(path, 'utf8')).audience).toBe('external');
   });
 
   it('blocks an internal review draft when the group becomes external before approval', async () => {

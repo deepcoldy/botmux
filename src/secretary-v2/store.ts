@@ -1443,9 +1443,19 @@ export function claimNudgeSend(
     appId: input.autoMentionAppId, taskBatchId: input.expectedTaskBatchId, ref: input.ref,
     targetChatId: input.targetChatId, targetTopicId: input.targetTopicId ?? null, bodyDigest,
   })) : undefined;
+  const legacyEmptyMentionFingerprint = input.autoMentionAppId
+    ? buildNudgeFingerprint({
+      ref: input.ref,
+      targetChatId: input.targetChatId,
+      targetTopicId: input.targetTopicId,
+      mentionOpenIds: [],
+      bodyDigest,
+    })
+    : undefined;
   const sameRequest = (record: PendingNudge | NudgeOutcomeRecord) => record.autoMentionIntent !== undefined
     ? record.autoMentionIntent === autoMentionIntent
-    : record.requestFingerprint === requestFingerprint;
+    : record.requestFingerprint === requestFingerprint
+      || (legacyEmptyMentionFingerprint !== undefined && record.requestFingerprint === legacyEmptyMentionFingerprint);
 
   return withDirLock(boardDir, () => {
     const binding = assertBindingActive(

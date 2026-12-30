@@ -260,6 +260,17 @@ describe('secretary v2 turn injection', () => {
     expect(world.sends[0]!.text).toBe(`请更新任务 ${ref} 的进展。`);
   });
 
+  it('rejects an explicit blank nudge mention instead of treating it as auto mention', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const task = await run(world, ownerFacts(GROUP), { action: 'task.new', title: 'task', assignee: EXEC_APP });
+    const result = await codeOf(run(world, ownerFacts(GROUP), {
+      action: 'nudge', ref: String(task.data!.ref), text: 'ping', mentions: [''],
+    }));
+    expect(result).toBe('nudge_mention_out_of_scope');
+    expect(world.sends).toHaveLength(0);
+  });
+
   it('falls back to a no-mention nudge when mention policy rewrites the approved body', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);
@@ -1210,7 +1221,7 @@ describe('one-shot owner DM delivery', () => {
     world.sendImpl = async ({ uuid, beforeWrite }) => {
       attempts++;
       await beforeWrite();
-      await expect(Promise.resolve().then(beforeWrite)).rejects.toThrow('secretary_delivery_stale');
+      await expect(Promise.resolve().then(beforeWrite)).resolves.toBeUndefined();
       entered.resolve(uuid.slice('deliver-'.length));
       await release.promise;
       return 'om_late';

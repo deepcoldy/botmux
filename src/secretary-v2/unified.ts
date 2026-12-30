@@ -666,6 +666,11 @@ export class SecretaryRequests {
           && JSON.stringify(current.publicMentions) === JSON.stringify(mentions);
         if (sameContent) {
           if (audience === undefined || current.audience === audience) return;
+          if (current.audience === undefined) {
+            // 旧版草稿没有 audience：保留原确认卡与 proof，仅补齐当前受众分类；批准时仍做实时复核。
+            current.audience = audience;
+            return;
+          }
           // 外部确认卡已生成后受众变为内部：升级为内部草稿可复用；内部再变外部：作废旧 proof/binding 后重新确认。
           if (current.audience === 'external' && audience === 'internal') {
             current.audience = 'internal';
@@ -793,7 +798,9 @@ export class SecretaryRequests {
   private async sendClaimed(ticket: Ticket, text: string, deps: SecretaryDelivery, checkLive: () => void): Promise<string> {
     const { requestId } = ticket.origin;
     const mentions = ticket.origin.outbound?.mentions ?? ticket.publicMentions ?? [];
+    let fenceChecks = 0;
     const check = async () => {
+      fenceChecks += 1;
       await this.verify(ticket.origin, deps);
       if (mentions.length) {
         const live = await resolveDeliveryMentions(mentions.map(member => member.selector), this.binding, ticket.origin.chatId, deps);
@@ -807,7 +814,9 @@ export class SecretaryRequests {
         const checked = this.change(requestId, current => {
           checkLive();
           if (!deps.canOperate(this.binding.ownerOpenId, this.binding.ownerUnionId)) throw new Error('secretary_destination_unavailable');
-          if (current.state !== 'sending' || token(current) !== token(ticket) || current.writeStarted) throw new Error('secretary_delivery_stale');
+          const repeatProviderAttempt = fenceChecks > 1;
+          if (current.state !== 'sending' || token(current) !== token(ticket)
+            || (current.writeStarted && !repeatProviderAttempt)) throw new Error('secretary_delivery_stale');
           if (current.origin.outbound) {
             for (const other of this.tickets()) {
               if (!sameNotice(current, other, text)) continue;

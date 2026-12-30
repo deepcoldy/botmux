@@ -440,3 +440,30 @@ describe('Secretary v2 recoverable nudge protocol (SPEC r6 §2.4 + REVIEW.alex.r
     expect(stateAfterOff.nudgeOutcomes['turn_21:req_off_late']?.feishuMessageId).toBe('om_after_off');
   });
 });
+
+describe('legacy nudge fingerprint compatibility', () => {
+  it('replays an old empty-mention confirmed request after auto-mention is added', () => {
+    const { binding, ctx, task } = setup();
+    const legacy = claimNudgeSend(ctx, {
+      turnId: 'legacy-turn', requestId: 'legacy-request', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: [], bodyText: 'check status', by: 'schedule', expectedBindingRevision: binding.revision,
+    });
+    expect(legacy.action).toBe('send');
+    const fence = {
+      requestKey: legacy.intent.requestKey,
+      claimId: legacy.intent.claimId!,
+      expectedBindingRevision: binding.revision,
+      expectedTaskBatchId: task.taskBatchId,
+    };
+    markNudgeCrossed(ctx, fence);
+    confirmNudgeSent(ctx, { requestKey: legacy.intent.requestKey, feishuMessageId: 'om_legacy' });
+
+    const replay = claimNudgeSend(ctx, {
+      turnId: 'legacy-turn', requestId: 'legacy-request', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: ['ou_alex'], autoMentionAppId: 'cli_alex', bodyText: 'check status',
+      by: 'schedule', expectedBindingRevision: binding.revision,
+    });
+    expect(replay.action).toBe('already_confirmed');
+    expect(replay.outcome.feishuMessageId).toBe('om_legacy');
+  });
+});

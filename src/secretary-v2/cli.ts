@@ -261,7 +261,7 @@ export function normalizeSecretaryV2Action(raw: unknown): SecretaryV2Action {
   const strList = (k: string): string[] | undefined => {
     const v = r[k];
     if (v === undefined) return undefined;
-    if (!Array.isArray(v) || v.length > 20 || v.some(x => typeof x !== 'string' || x.length > 100)) throw new Error(`invalid_secretary_field:${k}`);
+    if (!Array.isArray(v) || v.length > 20 || v.some(x => typeof x !== 'string' || !x.trim() || x.length > 100)) throw new Error(`invalid_secretary_field:${k}`);
     return v as string[];
   };
   const opt = <T extends Record<string, unknown>>(o: T) =>

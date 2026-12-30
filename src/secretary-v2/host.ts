@@ -1545,6 +1545,11 @@ export async function executeSecretaryV2Action(
 
     case 'nudge': {
       const { node, task } = run.activeTask(action.ref);
+      const explicitMentions = Array.isArray(action.mentions);
+      const rawMentions = action.mentions;
+      if (explicitMentions && rawMentions?.some(mention => typeof mention !== 'string' || !mention.trim())) {
+        err('nudge_mention_out_of_scope', '显式 --mention 不能为空；不需要提醒执行者时可省略该参数。');
+      }
       let mentions = [...new Set((action.mentions ?? []).map(m => m.trim()).filter(Boolean))];
       const selfOpenId = deps.selfOpenId();
       // 冷启动还没拿到自身 open_id 时无法做禁自 @ 检查：带 @ 的请求失败关闭。
@@ -1558,7 +1563,7 @@ export async function executeSecretaryV2Action(
       }
       const text = publicTarget(node.chatId) ? `请更新任务 ${task.ref} 的进展。` : clampText(action.text);
       if (!text) err('secretary_invalid_status', 'nudge text is required');
-      const autoMention = !deps.assistantMode && node.chatId !== run.binding.dmChatId && !mentions.length;
+      const autoMention = !deps.assistantMode && node.chatId !== run.binding.dmChatId && !explicitMentions;
       let executorOpenId = autoMention || mentions.some(m => m !== run.binding.ownerOpenId)
         ? await assigneeOpenId(deps, node.chatId, task.assignee.appId)
         : undefined;
@@ -1630,6 +1635,7 @@ export async function executeSecretaryV2Action(
       let body = `${mentions.length ? `${mentionMarkup(mentions)} ` : ''}${neutralizeMentions(text)}`;
       // 越过发送边界的标记：beforeWrite 全部通过后才置位；之前的任何异常都说明消息确定没发。
       let crossed = false;
+      let fenceChecks = 0;
       let messageId = '';
       const fence = {
         requestKey: intent.requestKey, claimId,
@@ -1648,7 +1654,8 @@ export async function executeSecretaryV2Action(
           await run.verifyTargets([node.chatId]);
           // 最后一次异步检查之后，活体回合仍有效；claim 代次、绑定、批次与落点由锁内越界提交统一复核。
           run.host();
-          markNudgeCrossed(run.ctx, fence);
+          fenceChecks += 1;
+          if (fenceChecks === 1) markNudgeCrossed(run.ctx, fence);
           crossed = true;
         },
       });
