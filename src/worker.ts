@@ -35954,6 +35954,7 @@ async function writeAdoptMessage(
               { turnId, dispatchAttempt },
               content,
               result?.recheck,
+              result?.pasteUnconfirmed,
             );
           }
           scheduleSubmitFailureNotify(
@@ -42044,6 +42045,7 @@ interface InputDeliveryQuarantine {
   turnId?: string;
   dispatchAttempt?: number;
   cancelReceipt?: () => void;
+  pasteUnconfirmed?: true;
   draftRescueAttempted?: true;
   submitWarningSent?: true;
   /** The deferred warning/terminal chain owns negative settlement once armed.
@@ -42219,6 +42221,7 @@ function armInputDeliveryQuarantine(
   item: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt'>,
   draftContent: string,
   recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>,
+  pasteUnconfirmed?: true,
 ): InputDeliveryQuarantine | null {
   if (cliAdapter?.quarantineUnconfirmedSubmits !== true || backend !== target) return null;
   // The native terminal may have been emitted while writeInput was still
@@ -42231,6 +42234,7 @@ function armInputDeliveryQuarantine(
     backend: target,
     generation: cliSpawnGeneration,
     draftContent,
+    ...(pasteUnconfirmed ? { pasteUnconfirmed } : {}),
     ...(item.turnId ? { turnId: item.turnId } : {}),
     ...(item.dispatchAttempt !== undefined
       ? { dispatchAttempt: item.dispatchAttempt }
@@ -45118,7 +45122,8 @@ function scheduleSubmitFailureNotify(
     && quarantineAtSchedule?.turnId === turnIdentity?.turnId;
   // Only TRAE additionally presses submit once for a parked draft it can
   // recognise on screen (traexComposerHoldsInput).
-  const traexDraftRescue = lastInitConfig?.cliId === 'traex' && retainQuarantinedReceipt;
+  const traexDraftRescue = lastInitConfig?.cliId === 'traex' && retainQuarantinedReceipt
+    && !quarantineAtSchedule?.pasteUnconfirmed;
   const draftContent = quarantineAtSchedule?.draftContent ?? msg;
   if (lastInitConfig?.cliId === 'traex' && !retainQuarantinedReceipt) {
     // Explain why this submit has no parked-draft rescue: the chain below then
@@ -45130,6 +45135,9 @@ function scheduleSubmitFailureNotify(
             : !quarantineAtSchedule ? 'no input-delivery quarantine'
               : 'quarantine belongs to another turn';
     log(`TRAE draft rescue not armed for turn=${turnIdentity?.turnId ?? '-'}: ${why}`);
+  } else if (lastInitConfig?.cliId === 'traex'
+    && retainQuarantinedReceipt && quarantineAtSchedule?.pasteUnconfirmed) {
+    log(`TRAE draft rescue disabled for unconfirmed paste turn=${turnIdentity?.turnId ?? '-'}`);
   }
   // One line per distinct reason: after the warning this chain keeps polling
   // every 20s, and the same skip must not flood the worker log.
@@ -50145,7 +50153,7 @@ async function flushPending(): Promise<void> {
           antigravityEligibilityRecovery.clearArmedWrite();
         }
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
-          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
+          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck, result.pasteUnconfirmed);
           if (deliveryQuarantine) inflightInputs.forget(item);
         }
         if (structuredQuarantineHandoffPending) {

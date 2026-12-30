@@ -832,6 +832,9 @@ export interface CliAdapter {
      *  terminal keybinding). Worker surfaces this immediately. */
     failureReason?: string;
     recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>;
+    /** The paste itself may have been partial. Keep receipt checks read-only
+     *  even if the composer later appears to contain the intended draft. */
+    pasteUnconfirmed?: true;
     /** The input may have landed but consumption is not proven yet: a read-only probe the worker
      *  may poll later (without blocking the write path) for the same proof
      *  `ownershipProven` would have carried. Returns the owned native session
