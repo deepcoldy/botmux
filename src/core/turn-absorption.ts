@@ -7,6 +7,7 @@
  * pulling in the reply-target/session-store module graph. The coverage and
  * folding verdicts below add reply-destination and ledger evidence on top.
  */
+import type { CodexAppDeliverySink } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { isHttpVirtualSession } from './types.js';
 import { parseReplyMessageTarget } from './reply-message.js';
@@ -76,28 +77,40 @@ type TurnDestinationEvidence =
   | { kind: 'evicted' }
   | { kind: 'absent' };
 
-export function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): boolean {
-  // Mirrors the HTTP/wait/async/duty exclusions in the final-output path and
-  // `isTurnOutcomeExcluded`: these turns' output is resolved to a program caller
-  // or private guidance record, never posted to the bound public Lark chat. Duty
-  // turns are identified by stable id even after their waiter timed out or the
-  // daemon restarted (only durable late-guidance records remain).
-  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return true;
-  if (
-    ds.pendingWaitPromises?.has(turnId)
-    || ds.asyncTriggerResults?.has(turnId)
-    || ds.settledHttpTerminalTurns?.has(turnId)
-  ) {
-    return true;
+type LedgerEntry = NonNullable<DaemonSession['session']['codexAppDispatchLedger']>[number];
+
+export function resolveTurnDeliverySink(
+  ds: ChatDestinationDs,
+  turnId: string,
+  dispatchAttempt?: number,
+): CodexAppDeliverySink | 'unknown' {
+  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return 'http_wait';
+  if (ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
+  if (ds.asyncTriggerResults?.has(turnId)) return 'http_async';
+  if (ds.settledHttpTerminalTurns?.has(turnId)) return 'http_wait';
+
+  const entries = ds.session.codexAppDispatchLedger?.filter(entry => entry.turnId === turnId) ?? [];
+  let ledgerEntry: LedgerEntry | undefined;
+  if (dispatchAttempt !== undefined) {
+    ledgerEntry = entries.find(entry => entry.dispatchAttempt === dispatchAttempt);
+  } else if (entries.length > 0) {
+    ledgerEntry = [...entries].sort(
+      (a, b) => (a.dispatchAttempt ?? -1) - (b.dispatchAttempt ?? -1),
+    ).at(-1);
   }
-  // In-memory HTTP maps are gone after restart; the durable Codex App ledger
-  // still records the sink frozen at admission. Any explicit non-Lark sink is
-  // program/private delivery and must not be treated as a public IM turn.
-  return ds.session.codexAppDispatchLedger?.some(entry =>
-    entry.turnId === turnId
-    && entry.deliverySink !== undefined
-    && entry.deliverySink !== 'lark'
-  ) === true;
+  if (ledgerEntry) return ledgerEntry.deliverySink ?? 'lark';
+
+  const durableSink = ds.session.turnReplyContexts?.[turnId]?.deliverySink;
+  return durableSink ?? 'unknown';
+}
+
+export function isProgramOnlySinkTurn(
+  ds: ChatDestinationDs,
+  turnId: string,
+  dispatchAttempt?: number,
+): boolean {
+  const sink = resolveTurnDeliverySink(ds, turnId, dispatchAttempt);
+  return sink !== 'lark' && sink !== 'unknown';
 }
 
 /** Positive admission/settlement evidence for the current worker generation.

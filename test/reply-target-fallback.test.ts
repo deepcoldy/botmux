@@ -1025,12 +1025,14 @@ describe('frozen reply context', () => {
 
     expect(frozenReplyContextForTurn(ds, 'om_a')).toEqual({
       target: { mode: 'thread', rootMessageId: 'om_root_a' },
+      deliverySink: 'lark',
       quoteTargetId: 'om_a',
       replyTargetSenderOpenId: 'ou_a',
       replyTargetSenderIsBot: false,
     });
     expect(frozenReplyContextForTurn(ds, 'om_b')).toEqual({
       target: { mode: 'thread', rootMessageId: 'om_root_b' },
+      deliverySink: 'lark',
       quoteTargetId: 'om_b',
       replyTargetSenderOpenId: 'ou_b',
       replyTargetSenderIsBot: true,

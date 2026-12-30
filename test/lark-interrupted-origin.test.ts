@@ -4915,9 +4915,95 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(false);
       expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, plainTurnId, {
         successorTurnId: threadTurnId,
+        successorObservedInTranscript: true,
         historical: true,
       })).toBe(false);
     }
+  });
+
+  it('settled HTTP successor remains non-public after ledger and memory maps are gone', () => {
+    for (const sink of ['http_wait', 'http_async'] as const) {
+      const ds = createSharedChatSession({
+        larkAppId: APP_AGY_LEGACY,
+        cliId: 'antigravity',
+        scope: 'chat',
+        chatId: `oc_settled_sink_${sink}`,
+      });
+      const plainTurnId = `om_settled_plain_${sink}`;
+      const threadTurnId = `om_settled_thread_${sink}`;
+      beginReplyTargetTurn(ds, undefined, plainTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: false,
+        sourceMessageId: plainTurnId,
+      });
+      if (sink === 'http_wait') {
+        ds.pendingWaitPromises = new Map([[threadTurnId, { resolve: () => undefined }]]);
+      } else {
+        ds.asyncTriggerResults = new Map([[threadTurnId, { status: 'pending' as const, createdAt: Date.now() }]]);
+      }
+      beginReplyTargetTurn(ds, plainTurnId, threadTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: true,
+        sourceMessageId: threadTurnId,
+      });
+
+      ds.pendingWaitPromises?.clear();
+      ds.asyncTriggerResults?.clear();
+      ds.session.codexAppDispatchLedger = [];
+      sessionStore.updateSession(ds.session);
+
+      expect(ds.session.turnReplyContexts?.[threadTurnId]?.deliverySink).toBe(sink);
+      expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(false);
+      expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, plainTurnId, {
+        successorTurnId: threadTurnId,
+        successorObservedInTranscript: true,
+        historical: true,
+      })).toBe(false);
+    }
+  });
+
+  it('uses the selected/latest ledger attempt sink rather than an older suppressed attempt', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'chat',
+      chatId: 'oc_attempt_sink',
+    });
+    const plainTurnId = 'om_attempt_plain';
+    const threadTurnId = 'om_attempt_thread';
+    beginReplyTargetTurn(ds, undefined, plainTurnId, new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: plainTurnId,
+    });
+    beginReplyTargetTurn(ds, plainTurnId, threadTurnId, new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: threadTurnId,
+    });
+    ds.session.codexAppDispatchLedger = [
+      {
+        dispatchId: 'd_attempt_1',
+        turnId: threadTurnId,
+        state: 'accepted',
+        content: 'older suppressed attempt',
+        deliverySink: 'suppressed',
+        dispatchAttempt: 1,
+      },
+      {
+        dispatchId: 'd_attempt_2',
+        turnId: threadTurnId,
+        state: 'accepted',
+        content: 'newer Lark attempt',
+        deliverySink: 'lark',
+        dispatchAttempt: 2,
+      },
+    ] as any;
+    sessionStore.updateSession(ds.session);
+
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 1 })).toBe(false);
   });
 
   it('top-level predecessor final is not marked as externalFinal for a promoted thread successor', async () => {

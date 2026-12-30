@@ -27150,7 +27150,10 @@ function acceptCodexAppDispatch(
   const effectiveCliId = sessionCliId(ds, botCfg);
   if (!isCodexAppCliId(effectiveCliId) || !turnId) return undefined;
   const dispatchId = randomUUID();
+  const deliverySink = codexAppDeliverySinkForTurn(ds, turnId, dispatchAttempt);
   const priorLedger = ds.session.codexAppDispatchLedger;
+  const replyContext = ds.session.turnReplyContexts?.[turnId];
+  const priorReplyDeliverySink = replyContext?.deliverySink;
   ds.session.codexAppDispatchLedger = appendAcceptedCodexAppDispatch(
     ds.session.codexAppDispatchLedger ?? [],
     {
@@ -27172,7 +27175,7 @@ function acceptCodexAppDispatch(
         ? { replyTargetSenderIsBot: payload.replyTargetSenderIsBot }
         : {}),
       ...(payload.crossChatOrigin ? { crossChatOrigin: payload.crossChatOrigin } : {}),
-      deliverySink: codexAppDeliverySinkForTurn(ds, turnId, dispatchAttempt),
+      deliverySink,
       ...codexAppSteerFields(payload),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       ...(payload.linkRefMode ? { linkRefMode: payload.linkRefMode } : {}),
@@ -27185,11 +27188,18 @@ function acceptCodexAppDispatch(
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
     },
   );
+  if (replyContext) {
+    replyContext.deliverySink = deliverySink;
+  }
   if (opts.persist !== false) {
     try {
       sessionStore.updateSession(ds.session);
     } catch (err) {
       ds.session.codexAppDispatchLedger = priorLedger;
+      if (replyContext) {
+        if (priorReplyDeliverySink === undefined) delete replyContext.deliverySink;
+        else replyContext.deliverySink = priorReplyDeliverySink;
+      }
       throw err;
     }
   }

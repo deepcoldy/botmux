@@ -20,7 +20,7 @@ import { parseHintTurnId } from './decision-board/hint-turn-id.js';
 import { parseReplyMessageTarget } from './reply-message.js';
 import { chatSessionAnsweredRootAtTopLevel, replyTargetKey } from './reply-target.js';
 import {
-  isProgramOnlySinkTurn,
+  resolveTurnDeliverySink,
   sameChatReplyDestination,
   samePrivateReplySender,
 } from './turn-absorption.js';
@@ -119,11 +119,18 @@ function isChatScopedSession(
 function isPlainRootPromotedToThread(
   ds: ConversationSinkDs,
   plainTurnId: string,
+  coveringTurnId: string,
   plainTarget: FrozenSessionReplyTarget | undefined,
   threadTarget: FrozenSessionReplyTarget | undefined,
+  dispatchAttempt?: number,
 ): boolean {
   if (!plainTarget || !threadTarget) return false;
   if (plainTarget.mode !== 'plain' || threadTarget.mode !== 'thread') return false;
+  // Promotion is a public-Lark relation. Unknown durable sink evidence fails
+  // closed after restart; program-only sinks (HTTP/async/suppressed/doc comments)
+  // cannot cover a public IM turn.
+  if (resolveTurnDeliverySink(ds, plainTurnId) !== 'lark') return false;
+  if (resolveTurnDeliverySink(ds, coveringTurnId, dispatchAttempt) !== 'lark') return false;
   // `mode: 'plain'` also covers native-topic seeds whose opening message carries
   // thread_id but no root_id. Only an explicit top-level record (`inThread === false`)
   // is the promoted root; missing/legacy evidence stays fail-closed.
@@ -147,16 +154,19 @@ function chatReplyDestinationCoversTurn(
   ds: ConversationSinkDs,
   coveredTurnId: string,
   coveringTurnId: string,
+  dispatchAttempt?: number,
 ): boolean {
   if (sameChatReplyDestination(ds, coveredTurnId, coveringTurnId)) return true;
-  // Promotion is only a public-Lark conversation relation. A program-only HTTP,
-  // async, duty, or settled-terminal sink must not cover a public IM turn.
-  if (isProgramOnlySinkTurn(ds, coveredTurnId) !== isProgramOnlySinkTurn(ds, coveringTurnId)) {
-    return false;
-  }
   const coveredTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveredTurnId]?.target);
   const coveringTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveringTurnId]?.target);
-  return isPlainRootPromotedToThread(ds, coveredTurnId, coveredTarget, coveringTarget);
+  return isPlainRootPromotedToThread(
+    ds,
+    coveredTurnId,
+    coveringTurnId,
+    coveredTarget,
+    coveringTarget,
+    dispatchAttempt,
+  );
 }
 
 /** Whether two distinct non-local turns address the exact same user-facing
@@ -169,7 +179,7 @@ export function sameTurnConversation(
   ds: ConversationSinkDs,
   turnA: string | undefined,
   turnB: string | undefined,
-  options: { allowPlainRootPromotion?: boolean } = {},
+  options: { allowPlainRootPromotion?: boolean; dispatchAttempt?: number } = {},
 ): boolean {
   if (!turnA || !turnB || turnA === turnB) return false;
   if (isLocalOrMaintenanceTurnId(turnA) || isLocalOrMaintenanceTurnId(turnB)) return false;
@@ -179,7 +189,7 @@ export function sameTurnConversation(
     // to the original top-level destination was delivered into the new thread.
     const sameDestination = options.allowPlainRootPromotion === false
       ? sameChatReplyDestination(ds, turnA, turnB)
-      : chatReplyDestinationCoversTurn(ds, turnA, turnB);
+      : chatReplyDestinationCoversTurn(ds, turnA, turnB, options.dispatchAttempt);
     if (!sameDestination) return false;
   }
   if (privateReplyEnabled(ds.session) && !samePrivateReplySender(ds, turnA, turnB)) return false;
@@ -452,7 +462,9 @@ export function hasSupersededSameConversationFollowUp(
   // 1. Explicit successor reported by the worker: evaluate it directly (fail closed).
   if (opts.successorTurnId !== undefined) {
     const succ = opts.successorTurnId;
-    if (!sameTurnConversation(ds, turnId, succ)) return false;
+    if (!sameTurnConversation(ds, turnId, succ, {
+      dispatchAttempt: opts.successorDispatchAttempt,
+    })) return false;
     if (isRejectedOrFailed(succ)) return false;
     if (opts.successorObservedInTranscript === true) return true;
     if (isRotationCode) return true;
@@ -649,7 +661,14 @@ export function codexAppSupersededHeadMatchesSuccessor(
   }
   const headTarget = resolveEntryReplyTarget(ds, settledHead);
   const nextTarget = resolveEntryReplyTarget(ds, nextSuccessor);
-  if (!isPlainRootPromotedToThread(ds, settledHead.turnId, headTarget, nextTarget)) return false;
+  if (!isPlainRootPromotedToThread(
+    ds,
+    settledHead.turnId,
+    nextSuccessor.turnId,
+    headTarget,
+    nextTarget,
+    nextSuccessor.dispatchAttempt,
+  )) return false;
   if (privateReplyEnabled(ds.session)) {
     const headSender = resolveEntrySenderOpenId(ds, settledHead);
     const nextSender = resolveEntrySenderOpenId(ds, nextSuccessor);

@@ -2979,6 +2979,9 @@ export interface FrozenSessionReplyContext {
    * reads as "unknown" and callers must fail toward the pre-existing behavior.
    */
   inThread?: boolean;
+  /** Durable output sink frozen at admission. Missing on older records means
+   *  unknown and must not be inferred as a public Lark destination. */
+  deliverySink?: CodexAppDeliverySink;
   /** When this turn arrived from a cross-chat followed thread in another group. */
   crossChatOrigin?: {
     sourceChatId: string;
