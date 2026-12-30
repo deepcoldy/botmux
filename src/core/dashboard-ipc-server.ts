@@ -5136,7 +5136,9 @@ async function ownerlessNativeWakeProven(
     // The peer lookup awaited: a turn that went live meanwhile must be proven by
     // its own capability, never by process membership alone. Capture the exact
     // worker/generation so a later replacement cannot inherit this proof.
-    if (member === ds && !ds.managedTurnOrigin?.turnId && ds.worker && ds.workerGeneration !== undefined) {
+    if (member === ds && !ds.managedTurnOrigin?.turnId && ds.worker && ds.workerGeneration !== undefined
+      && ds.localProcessAttestation?.workerGeneration === ds.workerGeneration
+      && ds.localProcessAttestation.nativeWakeOwnerlessFence === true) {
       return { state: 'proven', worker: ds.worker, generation: ds.workerGeneration };
     }
     const diag = member === ds
@@ -5341,7 +5343,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (!attempt && ownerlessAdmission && managedTurnEpochValue(ds) !== ownerlessAdmissionEpoch) {
       return blockedNativeWake('native_wake_owner_changed');
     }
-    if (!attempt && hasManagedTurnOriginPending(ds)) {
+    if (!attempt && ownerlessAdmission && hasManagedTurnOriginPending(ds)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
     if (!attempt) {
@@ -5375,7 +5377,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (ownerlessNativeWakeEpochChanged(attempt)) {
       return blockedNativeWake('native_wake_owner_changed');
     }
-    if (hasManagedTurnOriginPending(attempt.session)) {
+    if (attempt.ownerlessAdmission && hasManagedTurnOriginPending(attempt.session)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
     const outcome = await awaitNativeWakeOutcome(
@@ -5390,7 +5392,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (ownerlessNativeWakeEpochChanged(attempt)) {
       return blockedNativeWake('native_wake_owner_changed');
     }
-    if (hasManagedTurnOriginPending(attempt.session)) {
+    if (attempt.ownerlessAdmission && hasManagedTurnOriginPending(attempt.session)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
     if (outcome.state === 'unconfirmed') {

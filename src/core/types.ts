@@ -1658,7 +1658,8 @@ export interface DaemonSession {
    * execution publication. Anonymous rotations/revokes do not change it. */
   managedTurnEpoch?: import('./managed-turn-epoch.js').ManagedTurnEpoch;
   /** Authenticated managed-origin events between ingest and actual delivery
-   * (including deferred replay). Keyed by contract eventId when available. */
+   * (including deferred replay). Keyed by contract eventId when available and
+   * pruned whenever the worker generation changes. */
   managedTurnOriginPending?: Map<unknown, import('./managed-turn-epoch.js').ManagedTurnPending>;
   /** Bounded per-worker-generation tombstone set of revoked managed-origin
    *  capabilities. Prevents an async-delayed `managed_turn_origin` from

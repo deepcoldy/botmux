@@ -376,6 +376,7 @@ it('keeps the first admission epoch through pending and rejects the same request
   const firstPending = claim(true, { requestId, deadlineAt });
   await lookup;
   const publication = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'publication');
+  noteManagedTurnPublication(ds, { turnId: LIVE.turnId });
   const revoke = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin_revoked', turnId: LIVE.turnId }, 'revoke');
   ds.managedTurnOrigin = undefined;
   releasePeer({ ok: true, peer: { pid: 4242 } });
@@ -392,6 +393,7 @@ it('keeps the first admission epoch through pending and rejects the same request
 
 it('holds a deferred publication through replay and lets the stable retry proceed', async () => {
   const deferred = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'deferred-event');
+  noteManagedTurnPublication(ds, { turnId: LIVE.turnId });
   memberOfSession(true);
   const requestId = newWakeRequestId();
   const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
@@ -401,6 +403,7 @@ it('holds a deferred publication through replay and lets the stable retry procee
   expect(send).not.toHaveBeenCalled();
 
   expect(beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'deferred-event')).toBe(deferred);
+  noteManagedTurnPublication(ds, { turnId: LIVE.turnId });
   settleManagedTurnOriginPending(ds, deferred);
   expect(await claim(true, { requestId, deadlineAt })).toEqual({ status: 200, body: { ok: true } });
   expect(send).toHaveBeenCalledTimes(1);
@@ -438,6 +441,31 @@ it('times out one peer wait inside the sync window and admits the same wake on r
 
   vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: true, peer: { pid: 4242 } } as any);
   expect(await claim(true, { requestId, deadlineAt })).toEqual({ status: 200, body: { ok: true } });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('rejects a replacement worker that did not advertise the fence at proof return', async () => {
+  memberOfSession(true);
+  const replacement: any = Object.assign(new EventEmitter(), {
+    pid: process.pid, connected: true, killed: false,
+    send: vi.fn((message: any) => replacement.emit('message', {
+      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
+    })),
+  });
+  vi.mocked(attestation.attestSessionProcessLoopbackPeer).mockImplementation(() => {
+    ds.worker = replacement;
+    ds.localProcessAttestation = { workerGeneration: 1, cliPid: process.pid, cliProcStart: readProcStart(process.pid, '/proc') };
+    return ds;
+  });
+  expect(await claim()).toMatchObject({ status: 403, body: { error: 'origin_unproven' } });
+  expect(replacement.send).not.toHaveBeenCalled();
+});
+
+it('allows a valid live-turn attempt while an unrelated origin event is pending', async () => {
+  ds.managedTurnOrigin = LIVE;
+  memberOfSession(true);
+  beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: 'om_other' }, 'other-event');
+  expect(await claim(true, { origin: LIVE })).toEqual({ status: 200, body: { ok: true } });
   expect(send).toHaveBeenCalledTimes(1);
 });
 

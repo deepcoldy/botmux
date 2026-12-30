@@ -12,6 +12,7 @@ import * as tokens from '../src/utils/user-token.js';
 import { config } from '../src/config.js';
 import { prepareLarkToolEnv, larkToolBindingPath, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { sessionIdentityBinDir } from '../src/core/cli-identity.js';
+import { managedTurnEpochValue } from '../src/core/managed-turn-epoch.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { syntheticSessionUuid, type WorkerHandle } from '../src/workflows/shared/worker-process.js';
 import {
@@ -595,6 +596,16 @@ describe('v3 ephemeral lark-tool IPC identity', () => {
     // prior registration was torn down. A leaked map entry would make this throw.
     expect(() => register('ou_sender')).not.toThrow();
     expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin?.callerOpenId).toBe('ou_sender');
+  });
+
+  it('preserves the ownerless fence and advances the epoch for an accepted publication', () => {
+    register('ou_sender');
+    registration!.update({
+      type: 'local_process_attestation', backendType: 'pty', credentialIsolated: false,
+      cliPid: process.pid, cliProcStart, cliSpawnGeneration: 1, nativeWakeOwnerlessFence: true,
+    });
+    expect(findV3EphemeralLarkIdentity(sessionId)?.localProcessAttestation?.nativeWakeOwnerlessFence).toBe(true);
+    expect(managedTurnEpochValue(findV3EphemeralLarkIdentity(sessionId)!)).toBe(1);
   });
 
   it('fails closed for a hosted user call without current-turn process proof', async () => {

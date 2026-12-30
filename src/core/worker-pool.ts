@@ -48563,6 +48563,9 @@ function setupWorkerHandlers(
       if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       throw error;
     }
+    // Only accepted/deferred admissions advance the successor epoch, and do so
+    // before the first flush await. A definite ingest rejection is not a turn.
+    if (admission.kind !== 'reject' && msg.type === 'managed_turn_origin') noteManagedTurnPublication(ds, msg);
     if (admission.kind === 'reject') {
       if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       // A late native-consumption receipt stamped with a retired runtime is

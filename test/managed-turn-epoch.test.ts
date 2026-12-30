@@ -4,6 +4,7 @@ import { sameTrustedPrincipal } from '../src/core/active-turn-authority.js';
 import { managedTurnEpochValue, noteManagedTurnPublication, beginManagedTurnOriginPending, hasManagedTurnOriginPending, settleManagedTurnOriginPending } from '../src/core/managed-turn-epoch.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
+import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
 
 it('advances the daemon epoch only for a distinct turn-bearing execution', async () => {
   const worker = { send: vi.fn(), connected: true, killed: false };
@@ -50,7 +51,9 @@ it('advances the daemon epoch only for a distinct turn-bearing execution', async
 it('clears pending on out-of-order settlement without rolling back the epoch', () => {
   const ds = { session: { sessionId: 'pending-epoch' } } as DaemonSession;
   const first = beginManagedTurnOriginPending(ds, { turnId: 'om_first' }, 'event-first');
+  noteManagedTurnPublication(ds, { turnId: 'om_first' });
   const second = beginManagedTurnOriginPending(ds, { turnId: 'om_second' }, 'event-second');
+  noteManagedTurnPublication(ds, { turnId: 'om_second' });
   expect(beginManagedTurnOriginPending(ds, { turnId: 'om_second' }, 'event-second')).toBe(second);
   expect(hasManagedTurnOriginPending(ds)).toBe(true);
   expect(managedTurnEpochValue(ds)).toBe(2);
@@ -65,6 +68,7 @@ it('clears pending on out-of-order settlement without rolling back the epoch', (
   // A rejected publication cannot strand later ownerless admissions either:
   // their baseline is the latest epoch, and pending reaches zero on every path.
   const third = beginManagedTurnOriginPending(ds, { turnId: 'om_third' }, 'event-third');
+  noteManagedTurnPublication(ds, { turnId: 'om_third' });
   settleManagedTurnOriginPending(ds, third);
   expect(hasManagedTurnOriginPending(ds)).toBe(false);
   expect(managedTurnEpochValue(ds)).toBe(3);
@@ -77,4 +81,36 @@ it('clears pending on out-of-order settlement without rolling back the epoch', (
   settleManagedTurnOriginPending(ds, oldRevoke);
   expect(hasManagedTurnOriginPending(ds)).toBe(false);
   expect(managedTurnEpochValue(ds)).toBe(3);
+});
+
+it('prunes deferred events from the old worker generation and rebuilds the fence on replay', () => {
+  const ds = { session: { sessionId: 'pending-generation' }, workerGeneration: 1 } as DaemonSession;
+  const first = beginManagedTurnOriginPending(ds, { turnId: 'om_old' }, 'event-old');
+  expect(hasManagedTurnOriginPending(ds)).toBe(true);
+
+  ds.workerGeneration = 2;
+  expect(hasManagedTurnOriginPending(ds)).toBe(false);
+  const replacement = beginManagedTurnOriginPending(ds, { turnId: 'om_old' }, 'event-old');
+  expect(replacement).not.toBe(first);
+  expect(replacement.generation).toBe(2);
+  expect(hasManagedTurnOriginPending(ds)).toBe(true);
+  settleManagedTurnOriginPending(ds, replacement);
+  expect(hasManagedTurnOriginPending(ds)).toBe(false);
+});
+
+it('does not advance the epoch for an ingest-rejected publication', async () => {
+  const worker = { send: vi.fn(), connected: true, killed: false };
+  const ds = {
+    session: { sessionId: 'epoch-reject', status: 'active', cliId: 'claude-code' },
+    worker, workerGeneration: 1,
+  } as unknown as DaemonSession;
+  const scope: any = {
+    ds, worker, workerGeneration: 1, contractWorker: {},
+    sessionController: { ingest: vi.fn(() => ({ kind: 'reject', reason: 'stale_publication' })), ref: {}, store: {} },
+    logger: { warn: vi.fn(), debug: vi.fn(), error: vi.fn(), info: vi.fn() }, t: 'epoch-reject',
+  };
+  await loadWorkerPoolClosure('handleWorkerMessage', scope)({
+    type: 'managed_turn_origin', sessionId: 'epoch-reject', turnId: 'om_stale', capability: 'stale-capability',
+  });
+  expect(managedTurnEpochValue(ds)).toBe(0);
 });

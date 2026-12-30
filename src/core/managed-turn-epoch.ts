@@ -16,11 +16,22 @@ export function managedTurnEpochValue(ds: DaemonSession | undefined): number {
 
 export interface ManagedTurnPending {
   key: unknown;
+  generation?: number;
   settled: boolean;
 }
 
+function pruneManagedTurnOriginPending(ds: DaemonSession): void {
+  const all = ds.managedTurnOriginPending;
+  if (!all) return;
+  for (const pending of [...all.values()]) {
+    if (pending.generation !== ds.workerGeneration) settleManagedTurnOriginPending(ds, pending);
+  }
+}
+
 export function hasManagedTurnOriginPending(ds: DaemonSession | undefined): boolean {
-  return (ds?.managedTurnOriginPending?.size ?? 0) > 0;
+  if (!ds) return false;
+  pruneManagedTurnOriginPending(ds);
+  return (ds.managedTurnOriginPending?.size ?? 0) > 0;
 }
 
 /** Mark an authenticated origin event before the primary flush. Deferred events
@@ -32,12 +43,12 @@ export function beginManagedTurnOriginPending(
   eventId?: string,
 ): ManagedTurnPending {
   const key = eventId ?? origin;
+  pruneManagedTurnOriginPending(ds);
   const pending = ds.managedTurnOriginPending?.get(key);
   if (pending) return pending;
-  // Only a publication advances the execution epoch. A revoke still needs the
-  // pending fence but can never manufacture a successor or rewind its identity.
-  if (origin.type !== 'managed_turn_origin_revoked') noteManagedTurnPublication(ds, origin);
-  const next: ManagedTurnPending = { key, settled: false };
+  // Admission outcome is still unknown here. Do not advance the successor epoch
+  // until the caller has accepted or deferred this publication.
+  const next: ManagedTurnPending = { key, generation: ds.workerGeneration, settled: false };
   (ds.managedTurnOriginPending ??= new Map()).set(key, next);
   return next;
 }
