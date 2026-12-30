@@ -150,11 +150,19 @@ export function sameTurnConversation(
   ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
   turnA: string | undefined,
   turnB: string | undefined,
+  options: { allowPlainRootPromotion?: boolean } = {},
 ): boolean {
   if (!turnA || !turnB || turnA === turnB) return false;
   if (isLocalOrMaintenanceTurnId(turnA) || isLocalOrMaintenanceTurnId(turnB)) return false;
   if (!sameCrossChatOrigin(ds, turnA, turnB)) return false;
-  if (isChatScopedSession(ds) && !chatReplyDestinationCoversTurn(ds, turnA, turnB)) return false;
+  if (isChatScopedSession(ds)) {
+    // Promotion proves interruption/follow-up coverage, not that a final sent
+    // to the original top-level destination was delivered into the new thread.
+    const sameDestination = options.allowPlainRootPromotion === false
+      ? sameChatReplyDestination(ds, turnA, turnB)
+      : chatReplyDestinationCoversTurn(ds, turnA, turnB);
+    if (!sameDestination) return false;
+  }
   if (privateReplyEnabled(ds.session) && !samePrivateReplySender(ds, turnA, turnB)) return false;
   return true;
 }
@@ -182,7 +190,9 @@ export function isSupersededFinalDeliveryEligible(
   if (input.hasOwnFinal) return true;
   if (turnHasCrossChatOrigin(ds, input.turnId)) return false;
   if (input.supersededFinalSourceTurnId && input.supersededFinalSourceTurnId !== input.turnId) {
-    return sameTurnConversation(ds, input.supersededFinalSourceTurnId, input.turnId);
+    return sameTurnConversation(ds, input.supersededFinalSourceTurnId, input.turnId, {
+      allowPlainRootPromotion: false,
+    });
   }
   // Without an explicit source turnId, only a single-destination session without
   // private-reply splitting can safely assume the predecessor addressed the same user.

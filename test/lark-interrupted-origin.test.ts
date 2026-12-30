@@ -4611,6 +4611,16 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
         sourceMessageId: 'om_legacy_thread',
         requesterOpenId: 'ou_user_a',
       },
+      om_final_same_a: {
+        target: { mode: 'thread', rootMessageId: 'om_final_root' },
+        sourceMessageId: 'om_final_same_a',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_final_same_b: {
+        target: { mode: 'thread', rootMessageId: 'om_final_root' },
+        sourceMessageId: 'om_final_same_b',
+        requesterOpenId: 'ou_user_a',
+      },
     };
     // Turn E: plain message belonging to a different chatId (cross-chat mismatch).
     ds.session.turnReplyContexts = {
@@ -4722,9 +4732,9 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     expect(scopeCodexAppSteerPolicyForSession(ds, { codexAppSteerable: true }, threadFollowUpEntry))
       .toEqual({ codexAppReceiveSteer: true });
 
-    // 4. Borrowed final eligibility follows the worker metadata direction:
-    //    the thread successor terminal carries the plain predecessor's source ID.
-    //    The reverse orientation remains isolated, as do unrelated threads.
+    // 4. Final borrowing requires exact destination. A promoted plain->thread
+    //    conversation proves follow-up coverage, but not that the predecessor's
+    //    final was delivered into the new thread. Exact same-thread pairs still pass.
     expect(isSupersededFinalDeliveryEligible(ds, {
       turnId: 'om_thread_followup',
       supersededFinalDelivered: true,
@@ -4733,7 +4743,7 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       hasOwnFinal: false,
       requiresReplyUnanswered: false,
       hasOwnFinalCard: false,
-    })).toBe(true);
+    })).toBe(false);
     expect(isSupersededFinalDeliveryEligible(ds, {
       turnId: 'om_plain_file',
       supersededFinalDelivered: true,
@@ -4743,6 +4753,15 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       requiresReplyUnanswered: false,
       hasOwnFinalCard: false,
     })).toBe(false);
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_final_same_b',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_final_same_a',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(true);
     expect(isSupersededFinalDeliveryEligible(ds, {
       turnId: 'om_plain_file',
       supersededFinalDelivered: true,
@@ -4809,7 +4828,7 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     expect(postedReplies.filter(r => r.turnId === 'om_native_seed' && r.msgType === 'interactive')).toHaveLength(1);
   });
 
-  it('thread successor terminal can borrow the promoted plain predecessor final in worker metadata direction', async () => {
+  it('top-level predecessor final is not marked as externalFinal for a promoted thread successor', async () => {
     const ds = createSharedChatSession({
       larkAppId: APP_UNIFIED,
       cliId: 'codex',
@@ -4844,9 +4863,8 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       supersededFinalSourceTurnId: 'om_plain_final',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
 
-    await vi.waitFor(() => {
-      const record = store.read(replyCardKey(ds, 'om_thread_final'));
-      expect(record?.externalFinal).toBe(true);
-    }, { timeout: 3_000, interval: 20 });
+    await waitForCardPhase(ds, 'om_thread_final', 'completed');
+    const record = store.read(replyCardKey(ds, 'om_thread_final'));
+    expect(record?.externalFinal).toBeFalsy();
   });
 });
