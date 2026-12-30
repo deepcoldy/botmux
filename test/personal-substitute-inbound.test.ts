@@ -88,6 +88,51 @@ describe('owner questions received by the unified plugin', () => {
     });
   });
 
+  it('pins the bridge trigger disclosure to none for colleague DM and group despite legacy prefix', async () => {
+    const legacyWithPrefix = { ...legacy, disclosure: 'prefix' as const };
+    const resolveMode = () => composeEffectiveSubstituteMode('cli_target', legacyWithPrefix, {
+      enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: ['/botmux'],
+      transport: 'platform', inboundTransport: 'plugin', enableDm: true,
+      chatScope: 'allowlist', chats: ['oc_group', 'oc_dm'], ownerSendSignature: '',
+    }) as EffectivePersonalSubstituteMode;
+    const handle = vi.fn();
+    const inbound = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode,
+      ownsSession: () => false, handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), noteOwnerSpoke: vi.fn() },
+    });
+
+    const dm = message({
+      eventId: 'dm-disclosure', providerMessageId: '80010', openMessageId: 'om_dm_disclosure',
+      chatId: 'oc_dm', providerChatId: 'oc_dm', openChatId: 'oc_dm',
+      chatType: 'p2p', chatMode: 'direct', mentions: [], text: '/botmux hello',
+      sender: { openId: 'ou_guest', senderType: 'user', isSelf: false },
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_guest', isOwnerSelfChat: false, isExternal: false },
+    });
+    await inbound(dm, { nativeP2p: true, self: { openId: 'ou_owner' } });
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(handle.mock.calls[0][1]).toMatchObject({
+      substituteTrigger: expect.objectContaining({
+        disclosure: 'none',
+        personalSubstitute: true,
+        ownerPolicy: expect.objectContaining({ personal: true, ownerSendSignature: '' }),
+      }),
+    });
+
+    const group = message({
+      eventId: 'group-disclosure', providerMessageId: '80011', openMessageId: 'om_group_disclosure',
+    });
+    await inbound(group, { pluginId: 'bridge', self: { openId: 'ou_owner' } });
+    expect(handle).toHaveBeenCalledTimes(2);
+    expect(handle.mock.calls[1][1]).toMatchObject({
+      substituteTrigger: expect.objectContaining({
+        disclosure: 'none',
+        personalSubstitute: true,
+        ownerPolicy: expect.objectContaining({ personal: true, ownerSendSignature: '' }),
+      }),
+    });
+  });
+
   it.each(['ask', 'ask   ', 'asking 查', 'ask:查', 'ask123 查', '今天聊聊 ask 怎么配', '好的'])(
     'does not use quoted text or relax the complete token requirement for "%s"', text => {
       expect(admit(ask({ text, parentMessageId: 'om_ask_parent', rootMessageId: 'om_root' }), policy).ok).toBe(false);
