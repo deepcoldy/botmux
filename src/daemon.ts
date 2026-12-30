@@ -742,7 +742,7 @@ import {
   authorizeTerminalWake,
   terminalSessionSuspended,
 } from './core/terminal-wake-policy.js';
-import { isCodexAppCliId, type CliId } from './adapters/cli/types.js';
+import { isCodexAppCliId, isClaudeFamilyCliId, type CliId } from './adapters/cli/types.js';
 import {
   isDispatchOriginNotSendableError,
   isolatedDispatchOutputSinkAllowed,
@@ -9415,6 +9415,15 @@ function settleCompactStatus(sessionId: string, phase: CompactStatusPhase): void
 function startCompactStatus(ds: DaemonSession, turnId?: string): void {
   try {
     if (typeof compactStatusTracker === 'undefined') return;
+    // Only the Claude family reports compaction completion through the
+    // SessionStart(source=compact) hook. Other runtimes that support threshold
+    // auto-compact (Codex on tmux/hc, framed ACP runners) never emit that
+    // signal, so a card posted here could only be closed as a false
+    // "interrupted" after the timeout even when the compaction succeeded.
+    const compactCliId = ds.session.cliLaunchSnapshot?.cliId
+      ?? ds.session.cliId
+      ?? getBot(ds.larkAppId).config.cliId;
+    if (!isClaudeFamilyCliId(compactCliId)) return;
     const now = Date.now();
     const entry: CompactStatusEntry = {
       sessionId: ds.session.sessionId,

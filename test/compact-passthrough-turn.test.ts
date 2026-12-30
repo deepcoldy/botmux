@@ -329,6 +329,28 @@ describe('CompactPassthroughTurnTracker state invariants', () => {
     expect(tracker.takeCompleted({ cliSpawnGeneration: 1, alreadySettled: () => false })).toEqual([]);
   });
 
+  it('settles only the oldest pending round; the next waits for its own signal', () => {
+    // Claude compacts one request at a time and the CLI input queue is FIFO, so
+    // one SessionStart(compact) closes the oldest round only.
+    const tracker = new CompactPassthroughTurnTracker();
+    tracker.arm({ turnId: 'om_old', cliSpawnGeneration: 1, armedAtMs: 1_000 });
+    tracker.arm({ turnId: 'om_new', cliSpawnGeneration: 1, armedAtMs: 2_000 });
+
+    const first = tracker.takeCompleted({
+      cliSpawnGeneration: 1,
+      alreadySettled: () => false,
+    });
+    expect(first.map(entry => entry.turnId)).toEqual(['om_old']);
+    expect(tracker.peek().map(entry => entry.turnId)).toEqual(['om_new']);
+
+    const second = tracker.takeCompleted({
+      cliSpawnGeneration: 1,
+      alreadySettled: () => false,
+    });
+    expect(second.map(entry => entry.turnId)).toEqual(['om_new']);
+    expect(tracker.peek()).toEqual([]);
+  });
+
   it('never settles a turn of an older CLI generation and skips already-settled turns', () => {
     const tracker = new CompactPassthroughTurnTracker();
     tracker.arm({ turnId: 'om_gen1', cliSpawnGeneration: 1, armedAtMs: 1_000 });

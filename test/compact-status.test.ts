@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { CompactStatusTracker, COMPACT_STATUS_TIMEOUT_MS, type CompactStatusPhase } from '../src/core/compact-status.js';
 import { buildCompactStatusCard } from '../src/im/lark/compact-status-card.js';
+import { isClaudeFamilyCliId } from '../src/adapters/cli/types.js';
 import { sessionAnchorId } from '../src/core/types.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
@@ -27,6 +28,7 @@ function daemonScope(overrides: Record<string, unknown> = {}) {
     sessionAnchorId,
     localeForBot,
     buildCompactStatusCard,
+    isClaudeFamilyCliId,
     sessionStore: { updateSession },
     findActiveBySessionId: (sessionId: string) => activeSessions.get(sessionId),
     randomUUID,
@@ -61,9 +63,9 @@ function cardBody(cardJson: string): string {
   return card.elements?.[0]?.text?.content ?? '';
 }
 
-function liveDaemonSession(sessionId = 'sess-compact-status'): Record<string, unknown> {
+function liveDaemonSession(sessionId = 'sess-compact-status', cliId = 'claude-code'): Record<string, unknown> {
   return {
-    session: { sessionId, rootMessageId: 'om_root', chatId: 'oc_chat' },
+    session: { sessionId, rootMessageId: 'om_root', chatId: 'oc_chat', cliId },
     larkAppId: 'app-compact-status',
     chatId: 'oc_chat',
     chatType: 'group',
@@ -114,6 +116,16 @@ describe('CompactStatusTracker', () => {
     expect(expired.map(entry => entry.sessionId)).toEqual(['old']);
     expect(expired[0]?.phase).toBe('interrupted');
     expect(tracker.peek('new')).toBeDefined();
+  });
+
+  it('expires a status exactly at its deadline (<= boundary)', () => {
+    const tracker = new CompactStatusTracker();
+    tracker.arm({
+      sessionId: 's1', anchor: 'om_root', larkAppId: 'app',
+      startedAtMs: 0, deadlineMs: 1_000, phase: 'compacting',
+    });
+    expect(tracker.sweep(1_000).map(entry => entry.sessionId)).toEqual(['s1']);
+    expect(tracker.peek('s1')).toBeUndefined();
   });
 
   it('marks a superseded status as interrupted, so its card is not stranded', () => {
@@ -202,6 +214,20 @@ describe('daemon compaction status card', () => {
     // Nothing was posted, so there is nothing to patch — and nothing throws.
     expect(failingReply).toHaveBeenCalledTimes(1);
     expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('never posts a status card for a CLI without the compact completion hook', async () => {
+    const { scope, sessionReply, compactStatusTracker } = daemonScope();
+    // Codex threshold auto-compact is a supported maintenance path, but Codex
+    // never emits SessionStart(source=compact); a card here could only end as a
+    // false "interrupted". Keep the pre-PR behaviour for that runtime.
+    const ds = liveDaemonSession('sess-codex', 'codex');
+
+    scope.startCompactStatus(ds, 'auto-compact:codex');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(compactStatusTracker.size).toBe(0);
   });
 
   it('never lets a broken session store break the compaction itself', async () => {
