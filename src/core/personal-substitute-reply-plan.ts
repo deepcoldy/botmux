@@ -58,7 +58,12 @@ export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' 
 export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
   const { chatId, messageId, chatType, chatMode, rootMessageId, parentMessageId, threadId } = source;
   const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
-  const topicOpening = typeof threadId === 'string' && !!threadId.trim()
+  // Ordinary-group thread roots and topic-group openings are group-scoped.
+  // Generic direct P2P must keep its stricter root evidence contract (see the
+  // native P2P planner and #6924): a bare threadId without root/parent is not
+  // an admitted topic opening.
+  const topicOpening = chatType === 'group'
+    && typeof threadId === 'string' && !!threadId.trim()
     && parentMessageId === undefined
     && (rootMessageId === undefined || rootMessageId === messageId)
     && /^om_[\w-]+$/.test(messageId);
