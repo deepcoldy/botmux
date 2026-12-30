@@ -3161,6 +3161,8 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstituteIgnoreMutualHelp': 'Ignore messages sent by matched identities, including questions in your self chat.',
   'settings.personalSubstituteGroupRules': 'Group rules',
   'settings.personalSubstituteGroupRulesHelp': 'With platform transport, groups containing the Bot automatically use live intake; groups without it add incremental polling after the four zero-approval scopes below are authorized. The routes are mutually exclusive and deduplicated, so there is no manual “Bot present / absent” choice and no duplicate replies. Plugin transport still uses the bridge’s authorized coverage. Mention and prefix requirements here apply only to groups.',
+  'settings.ownerBangChats': 'Owner command groups',
+  'settings.ownerBangChatsHelp': 'One chat ID per line, or only all-internal for all eligible internal groups. Blank disables this. With external groups off and read-only tools enabled, the owner can ask with ! or ！ at any hour. Manual pauses still apply.',
   'settings.personalSubstituteGroupPrefixes': 'Group trigger prefixes',
   'settings.personalSubstituteGroupPrefixesHelp': 'Leave empty or turn off the requirement to allow questions without a prefix. With the independent reader, colleagues must still mention you at the start in an internal group. Older readers only recognize prefixes shared by both sides.',
   'settings.personalSubstituteDmRules': 'Direct-message rules',

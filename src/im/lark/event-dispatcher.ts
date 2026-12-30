@@ -162,6 +162,7 @@ import {
   isPersonalSubstituteNativeOwnerSender,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
+  matchOwnerBang,
   matchUnifiedOwnerGroupQuestion,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
@@ -3361,6 +3362,8 @@ function observePersonalSubstituteOwnerMessage(larkAppId: string, data: any): vo
   let stewardSignature: string | undefined;
   try { stewardSignature = getBot(larkAppId).config.steward?.ownerSendSignature; } catch { /* ignored */ }
   if (!isCardEnvelope(message) && isSignedPersonalSubstituteMessage(mode, identity, signatureText, stewardSignature)) return;
+  // The command itself is not prior speech. Keep any earlier presence for both gate passes.
+  if (message.chat_type === 'group' && matchOwnerBang(mode, message.chat_id, identity, personalGateText(message))) return;
   notePersonalSubstituteOwnerSpoke(larkAppId, message.chat_id, Number(message.create_time), Date.now());
 }
 
@@ -3446,7 +3449,10 @@ export function resolveSubstituteTrigger(
     disclosure: cfg.disclosure ?? 'prefix',
   });
   const text = personalGateText(message);
-  const candidate = mention ?? ((chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
+  const ownerBang = chatType === 'group' && matchOwnerBang(cfg, message.chat_id, {
+    senderType: sender?.sender_type, openId: sender?.sender_id?.open_id,
+  }, text);
+  const candidate = mention ?? ((ownerBang || chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
     ? synthetic() : undefined);
   if (!candidate) return undefined;
 
@@ -3483,6 +3489,7 @@ export function resolveSubstituteTrigger(
     customPrompt: decision.customPrompt,
     personalSubstitute: true,
     personalEvidence: {
+      ...(decision.ownerBang && { ownerBang: true as const }),
       chatType,
       targetMentioned: !!mention,
       messageId: message.message_id,
@@ -11865,6 +11872,10 @@ export function createLarkEventDispatcherRuntime(
       // A mentionless explicit prefix is an addressed personal-substitute request,
       // including when per-chat/chat-mode gates prevent trigger resolution below.
       // Ordinary prefix-free chat must retain its normal Bot route.
+      const ownerBangCandidate = chatType === 'group' && !substituteMention
+        && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
+        && !!substituteCfg?.personalSubstitute?.ownerBangChats?.length
+        && !!matchOwnerBang(substituteCfg, chatId, { senderType: sender?.sender_type, openId: senderOpenId }, personalGateText(message));
       const personalMentionlessPrefixCandidate = chatType === 'group'
         && substituteCfg?.personalSubstitute?.requireMention === false
         && substituteCfg.personalSubstitute.enableGroup !== false
@@ -11997,7 +12008,7 @@ export function createLarkEventDispatcherRuntime(
       // substitute hand-off. Clear before creating the personal dedup claim.
       const personal = substituteCfg?.personalSubstitute;
       const unified = personal?.transport === 'platform' && personalSubstituteInboundRoute(personal, 'group') === 'plugin';
-      if (explicitlyMentionedThisBot && !substituteMention && (unified
+      if (explicitlyMentionedThisBot && !substituteMention && (ownerBangCandidate || unified
           || (personalMentionlessUnprefixedCandidate && !personal?.tieredAccessEnabled))) {
         substituteTrigger = undefined;
         personalOrdinaryRouteNeedsDedup = !unified;
@@ -12037,7 +12048,7 @@ export function createLarkEventDispatcherRuntime(
         );
         // Keep an external-disabled candidate on the read-only slot; daemon
         // admission remains the authority that silently refuses the turn.
-        const readOnly = !admission.allow || admission.readOnly;
+        const readOnly = evidence.ownerBang === true || !admission.allow || admission.readOnly;
         substituteTrigger.sessionLane = personalSubstituteSessionLaneForReadOnly(readOnly, substituteCfg.personalSubstitute.tieredAccessEnabled);
       }
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
@@ -12117,6 +12128,7 @@ export function createLarkEventDispatcherRuntime(
           && sender?.sender_type === 'user'
           && chatType === 'group'
           && (!!substituteMention
+            || ownerBangCandidate
             || personalMentionlessPrefixCandidate
             || (personalMentionlessUnprefixedCandidate && !!substituteChatMode))) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);

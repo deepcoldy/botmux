@@ -102,6 +102,9 @@ import {
   isSuspendableBackendType,
   persistentBackendTargetForSession,
   probePersistentBackendTarget,
+  probePersistentBackendTargetAfterKill,
+  persistentSessionName,
+  retireReadonlyPane,
   probePersistentBackendTargets,
   createHerdrAgentProbeBatch,
   persistentBackendTargetKey,
@@ -6404,6 +6407,57 @@ async function restoreActiveSessionsBeforeCapacityReady(
     }
 
     const tag = ds.session.sessionId.substring(0, 8);
+    // A read-only Codex App runner cannot inherit the old worker's MCP
+    // authority. Only replace an idle, delivered turn on its managed target.
+    // Leave in-flight and prepared dispatches to their existing recovery path.
+    const row = ds.session;
+    if (row.substituteReadOnly && row.cliId === 'codex-app'
+        && (backendType === 'tmux' || backendType === 'hc')
+        && row.lastTurn?.outcome === 'delivered' && row.lastTurn.turnId === row.lastCliInputTurnId
+        && !!row.lastTurn.turnId
+        && (!row.ordinaryTurnRecovery || (row.ordinaryTurnRecovery.status === 'completed'
+          && row.ordinaryTurnRecovery.currentTurnId === row.lastTurn.turnId))
+        && !preparedOwners.get(row.sessionId) && !hasProtectedSessionMutationOwnership(ds)
+        && !deploymentContinuationCandidate(row)) {
+      if (!stillOwnsRestoreRegistration(ds) || ds.worker) continue;
+      // Check the unfiltered store too: quarantined rows never enter the registry.
+      // Only the witnessed tmux path verifies the exact pane at destruction time.
+      const conflicts = (other: Session) => other.status === 'active' && other.sessionId !== row.sessionId
+        && (other.persistentBackendTarget?.sessionName === backendTarget.sessionName
+          || persistentSessionName(backendType, other.sessionId) === backendTarget.sessionName);
+      const shared = sessions.some(conflicts) || sessionStore.listSessions().some(conflicts)
+        || [...activeSessions.values()].some(other => other !== ds
+          && (conflicts(other.session) || persistentBackendTargetForSession(other)?.sessionName === backendTarget.sessionName));
+      let cwdReady = true;
+      if (row.workingDir) {
+        try { cwdReady = statSync(row.workingDir).isDirectory(); } catch { cwdReady = false; }
+      }
+      if (shared || !cwdReady || row.persistentBackendTarget !== backendTarget
+          || backendTarget.backendType !== 'tmux' || !backendTarget.socketName || row.nativeStatusRelayWitness !== undefined
+          || backendTarget.sessionName !== persistentSessionName(backendType, row.sessionId)
+          || probePersistentBackendTarget(backendTarget) !== 'exists') {
+        logger.warn(`[${tag}] Cannot confirm managed read-only backing; deferring restore`);
+        continue;
+      }
+      try {
+        if (sessionStore.getSession(row.sessionId) !== row || !stillOwnsRestoreRegistration(ds) || ds.worker
+            || !retireReadonlyPane(backendTarget, row)) {
+          logger.warn(`[${tag}] Unverified read-only pane or changed owner; deferring restore`);
+          continue;
+        }
+        if (probePersistentBackendTargetAfterKill(backendTarget) !== 'missing') {
+          logger.warn(`[${tag}] Read-only backing retirement unconfirmed; deferring restore`);
+          continue;
+        }
+      } catch (error) {
+        logger.warn(`[${tag}] Read-only backing retirement failed; deferring restore: ${String(error)}`);
+        continue;
+      }
+      logger.info(`[${tag}] Cold-resuming delivered read-only session without replay`);
+      missingBackend.add(ds);
+      toReattach.push(ds);
+      continue;
+    }
     logger.info(`[${tag}] ${backendType} session alive, queued for re-attach`);
     toReattach.push(ds);
     // A pending external import selects a new native target. Never reattach the
