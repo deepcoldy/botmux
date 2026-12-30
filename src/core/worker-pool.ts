@@ -15720,11 +15720,13 @@ export function requestSessionRestart(
       // No live worker but the persistent pane may still be alive (e.g. after a
       // daemon restart). Tear it down first so forkWorker → spawnCli spawns a
       // fresh CLI instead of reattaching the old one and falsely reporting a
-      // successful restart. Not when the working directory is gone: forkWorker
-      // refuses that start (and offers recovery), so killing the CLI first
-      // would only lose it for nothing.
+      // successful restart. Not when the working directory is gone or execution
+      // capacity is fenced in reconciliation_required: forkWorker refuses that
+      // start, so killing the CLI first would only lose it for nothing.
       const restartCwd = callbacks?.getSessionWorkingDir(ds);
-      if (!restartCwd || existsSync(restartCwd)) {
+      const capacityReconciliationFenced =
+        sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId)?.phase === 'reconciliation_required';
+      if (!capacityReconciliationFenced && (!restartCwd || existsSync(restartCwd))) {
         destroyLivePaneBeforeRestart(ds);
       }
       let forkRejected = false;
@@ -28300,7 +28302,23 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
 
 function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botConfig?: BotConfig) {
   const policy = resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, botConfig ? botConfig.executionConcurrency : getBot(ds.larkAppId).config.executionConcurrency);
-  if (!policy.enabled && !ds.session.executionCapacity) return undefined;
+  if (!policy.enabled) {
+    if (!ds.session.executionCapacity) return undefined;
+    const existing = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
+    const hasActiveLedgerState = existing
+      ? Boolean(
+          existing.token
+          || existing.phase === 'waiting_for_capacity'
+          || existing.phase === 'reconciliation_required'
+          || existing.pending.length > 0
+          || existing.inFlight.length > 0,
+        )
+      : ds.session.executionCapacity.phase === 'reserved'
+        || ds.session.executionCapacity.phase === 'executing'
+        || ds.session.executionCapacity.phase === 'waiting_for_capacity'
+        || ds.session.executionCapacity.phase === 'reconciliation_required';
+    if (!hasActiveLedgerState) return undefined;
+  }
   if (policy.enabled) {
     seedLiveExecutionCapacity(ds.larkAppId);
     if (!ds.session.creatorBirth) ds.session.creatorBirth = sessionStore.freezeLegacySessionCreatorBirth(ds.session.sessionId);
