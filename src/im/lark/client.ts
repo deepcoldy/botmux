@@ -4404,10 +4404,14 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
     const rawItems: any[] = res.data?.items ?? [];
     for (const item of rawItems) {
       if (!item || typeof item !== 'object') continue;
-      if (scan.expectedChatId && typeof item.chat_id === 'string' && item.chat_id && item.chat_id !== scan.expectedChatId) {
+      // Boundary rejection is part of the opt-in partial-read contract. Legacy
+      // callers (oncall-trace followup, group-context, …) keep fetching and
+      // filter container rows themselves downstream, so an unexpected foreign
+      // row must not abort their scan.
+      if (recovery && scan.expectedChatId && typeof item.chat_id === 'string' && item.chat_id && item.chat_id !== scan.expectedChatId) {
         throw new Error(`Message ${typeof item.message_id === 'string' ? item.message_id : '(unknown)'} belongs to a different chat`);
       }
-      if (scan.containerType === 'thread' && typeof item.thread_id === 'string' && item.thread_id && item.thread_id !== scan.containerId) {
+      if (recovery && scan.containerType === 'thread' && typeof item.thread_id === 'string' && item.thread_id && item.thread_id !== scan.containerId) {
         throw new Error(`Message ${typeof item.message_id === 'string' ? item.message_id : '(unknown)'} belongs to a different thread`);
       }
     }

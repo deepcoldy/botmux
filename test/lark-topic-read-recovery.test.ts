@@ -907,6 +907,26 @@ describe('Lark topic history partial-read recovery against real HTTP client and 
       .rejects.toThrow(/different chat/);
   });
 
+  it('keeps legacy non-recovery scans tolerant of foreign rows so downstream filters preserve old behavior', async () => {
+    const foreignItem = {
+      message_id: 'om_foreign_chat_legacy',
+      chat_id: OTHER_CHAT_ID,
+      thread_id: THREAD_ID,
+      msg_type: 'text',
+      create_time: '1699999999000',
+      sender: { id: 'ou_x', sender_type: 'user' },
+      body: { content: JSON.stringify({ text: 'foreign row kept for downstream filtering' }) },
+    };
+    onListPage = () => ({ status: 200, body: { code: 0, data: { items: [foreignItem], has_more: false } } });
+
+    // No partialRecovery: the shared primitive must not abort existing callers
+    // (oncall-trace followup filters by chat_id itself) with a boundary error.
+    const chat = await listChatMessagesUntil(APP_ID, CHAT_ID, { pageSize: 20 });
+    expect(chat.map((m: any) => m.message_id)).toEqual(['om_foreign_chat_legacy']);
+    const thread = await listMessagesByThreadId(APP_ID, THREAD_ID, 20);
+    expect(thread.map((m: any) => m.message_id)).toEqual(['om_foreign_chat_legacy']);
+  });
+
   it('handles malformed pagination (has_more without token, stale token when has_more=false, consecutive empty pages) and resets ambient recovery on 0 surviving rows', async () => {
     // 1. has_more=true without page_token -> records explicit partial gap instead of claiming completeness.
     onListPage = () => ({
