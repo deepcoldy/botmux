@@ -330,10 +330,12 @@ describe('v3 pending admission through native DAG/journal and two receiver SQLit
   });
   it('V3-DAG-SIGNAL-CANCEL-CONTROL: cancellation signal withdraws the real waiting driver with no lease or worker', async () => {
     await fixture('v3-signal-cancel', ['A']); const p = await durableAWait();
+    expect(aRow().queueNotice).toMatchObject({ requestId: p.requestId, state: 'pending' });
     control.abort('v3 explicit cancellation');
     expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
     capture('V3-DAG-SIGNAL-CANCEL-CONTROL');
-    expect(aRow()).toMatchObject({ phase: 'cancelled', pending: [], inFlight: [] });
+    expect(aRow()).toMatchObject({ phase: 'cancelled', pending: [], inFlight: [],
+      queueNotice: { requestId: p.requestId, state: 'suppressed' } });
     expect(executionCapacitySubjectDriver(p.subject.subjectId)).toBeUndefined(); expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
   });
   it('V3-DAG-REASSIGN-WAIT: a real accepted revision obsoletes waiting A and dispatches the node on free receiver B', async () => {

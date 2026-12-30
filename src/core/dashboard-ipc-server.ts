@@ -285,7 +285,6 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
 import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
-import { supportsGuestLaunch } from './guest-governance/capabilities.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -613,7 +612,8 @@ import {
 } from '../services/group-collaboration-mode-store.js';
 import { publishNativeTopicLinkPatchForSession } from './session-activity.js';
 import { resolveMergedCardContent, messageMentionsBot } from '../im/lark/message-parser.js';
-import { createHeadlessSession, resumeSession, spawnDashboardSession, activateQueuedSession, closeCliMismatchedSessionsForBot, expandHome, getProjectScanDirsForBot, getSessionWorkingDir } from './session-manager.js';
+import { createHeadlessSession, resumeSession, spawnDashboardSession, activateQueuedSession, closeCliMismatchedSessionsForBot, expandHome, getProjectScanDirsForBot, getSessionWorkingDir, resolveScheduledTaskModelValidationScope } from './session-manager.js';
+import { resolveScheduleDefaultModels, type ScheduleModelOverrideTarget } from './schedule-model-override.js';
 import { reconcileResumedStreamingCard } from './resume-streaming-card.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-status-card.js';
 import type { RestartObserver } from './restart-coordinator.js';
@@ -14688,9 +14688,56 @@ type ScheduleChatTargetsParseResult =
   | { ok: true; chatId: string; chatIds: string[] }
   | { ok: false; field: 'chatId' | 'chatIds' };
 
-/** Accept the legacy singular target and the Dashboard's multi-target array.
- * The array is authoritative when supplied; requiring an agreeing legacy field
- * avoids two different "primary" targets in one request. */
+/** The settled routing shape used to derive every session a task write can launch. */
+type ScheduleModelValidationTask = Pick<ScheduledTask,
+  'chatId' | 'chatType' | 'executionPosition' | 'scope' | 'rootMessageId' | 'deliver' | 'silent' | 'resultDelivery'
+> & { chatIds?: readonly string[] };
+
+function scheduleModelValidationTargets(task: ScheduleModelValidationTask): ScheduleModelOverrideTarget[] {
+  const privateDelivery = isSchedulePrivateDelivery(task.resultDelivery);
+  const scope = privateDelivery ? 'chat' : resolveScheduledTaskModelValidationScope(task);
+  const chatType = privateDelivery || task.chatType === 'p2p' ? 'p2p' : 'group';
+  const chatIds = privateDelivery ? [SCHEDULE_PRIVATE_CHAT_ID] : scheduleStore.effectiveScheduleChatIds({
+    chatId: task.chatId,
+    chatIds: task.chatIds ? [...task.chatIds] : undefined,
+  });
+  return chatIds.map(chatId => ({ chatId, scope, chatType }));
+}
+
+/** Mirror the routing fields settled by scheduler.updateTask. Model validation
+ * must not inspect the old chat/root after the same PATCH changed either one. */
+function settledScheduleModelValidationTask(
+  existing: ScheduledTask,
+  updates: {
+    deliver?: 'origin' | 'new-topic';
+    resultDelivery?: ScheduleResultDelivery | null;
+    executionPosition?: ScheduleExecutionPosition;
+    rootMessageId?: string;
+    silent?: boolean;
+    chatId?: string;
+    chatIds?: readonly string[] | null;
+  },
+): ScheduleModelValidationTask | undefined {
+  const routing = scheduler.resolveScheduleUpdateRouting(existing, updates);
+  // Invalid routing is rejected by the real update below; do not replace its
+  // specific error with a model-validation fallback here.
+  if (!routing.ok) return undefined;
+  const privateDelivery = isSchedulePrivateDelivery(routing.finalResultDelivery);
+  return {
+    ...existing,
+    chatId: routing.targets.chatId,
+    chatIds: routing.targets.chatIds,
+    chatType: privateDelivery ? 'p2p' : existing.chatType,
+    rootMessageId: privateDelivery ? undefined : routing.rootAfterPatch,
+    scope: privateDelivery ? 'chat'
+      : routing.finalExecutionPosition === 'topic' || routing.finalExecutionPosition === 'task' ? 'thread' : 'chat',
+    executionPosition: routing.finalExecutionPosition,
+    deliver: routing.executionPosition !== undefined ? 'origin' : updates.deliver ?? existing.deliver,
+    silent: updates.silent ?? existing.silent,
+    resultDelivery: routing.finalResultDelivery,
+  };
+}
+
 type ScheduleModelWriteResult =
   | { ok: true; model?: string | null; reasoningEffort?: ScheduleReasoningEffort | null }
   | { ok: false; field: string; error: string };
@@ -14711,6 +14758,7 @@ function parseScheduleModelWrite(
   larkAppId: string,
   mode: 'create' | 'update',
   current?: { model?: string; reasoningEffort?: ScheduleReasoningEffort },
+  targetTask?: ScheduleModelValidationTask,
 ): ScheduleModelWriteResult {
   const out: { model?: string | null; reasoningEffort?: ScheduleReasoningEffort | null } = {};
   if (body.model !== undefined) {
@@ -14752,18 +14800,25 @@ function parseScheduleModelWrite(
       error: `CLI ${botCfg?.cliId ?? '(unset)'} 不支持任务级模型/思考强度`,
     };
   }
-  const effectiveModel = model ?? botCfg?.model;
-  if (reasoningEffort
-      && !cliModelSupportsReasoningEffort(botCfg?.cliId, effectiveModel, reasoningEffort)) {
+  const effectiveModels = model ? [model] : resolveScheduleDefaultModels(botCfg,
+    targetTask ? scheduleModelValidationTargets(targetTask) : undefined);
+  const unsupportedModels = reasoningEffort
+    ? effectiveModels.filter(candidate =>
+      !cliModelSupportsReasoningEffort(botCfg?.cliId, candidate, reasoningEffort))
+    : [];
+  if (reasoningEffort && unsupportedModels.length > 0) {
     return {
       ok: false,
       field: 'reasoningEffort',
-      error: `模型 ${effectiveModel || '（Agent 默认模型）'} 不支持思考强度 ${reasoningEffort}`,
+      error: `模型 ${unsupportedModels.map(candidate => candidate || '（Agent 默认模型）').join(' / ')} 不支持思考强度 ${reasoningEffort}`,
     };
   }
   return { ok: true, ...out };
 }
 
+/** Accept the legacy singular target and the Dashboard's multi-target array.
+ * The array is authoritative when supplied; requiring an agreeing legacy field
+ * avoids two different "primary" targets in one request. */
 function parseScheduleChatTargets(
   body: Record<string, unknown>,
   required: boolean,
@@ -15413,14 +15468,9 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
     }
     followActive = b.followActive;
   }
-  // 用 `cachedLarkAppId` 校验，与下面落盘的 `larkAppId: cachedLarkAppId` 是同一个
-  // 值：任务归哪个 bot，就必须用那个 bot 的 CLI 判定模型/强度是否可用。表单虽然能
-  // 选 bot，但 POST 目前不接受 body 里的 larkAppId，所以两者恒等。若将来放开，这两
-  // 处必须一起改，否则会变成「用 A bot 的 CLI 去校验 B bot 的任务」。
-  const modelWrite = parseScheduleModelWrite(b, cachedLarkAppId, 'create');
-  if (!modelWrite.ok) {
-    return jsonRes(res, 400, { ok: false, error: modelWrite.error, field: modelWrite.field });
-  }
+  // Model validation runs after executionPosition/deliver and all chat targets
+  // have settled below, so an effort-only write is checked against the same
+  // group-default models that the resulting sessions can actually launch with.
   let executionPosition: ScheduleExecutionPosition = 'top-level';
   if (b.executionPosition !== undefined) {
     if (b.executionPosition !== 'top-level' && b.executionPosition !== 'topic' && b.executionPosition !== 'new-topic' && b.executionPosition !== 'task') {
@@ -15474,6 +15524,24 @@ ipcRoute('POST', '/api/schedules', requireBoundBot(async (req, res) => {
   // supplied root would only adopt a foreign topic into the task session.
   if (executionPosition === 'task' && rootMessageId) {
     return jsonRes(res, 400, { ok: false, error: 'task_root_not_user_settable', field: 'rootMessageId' });
+  }
+  // 用 `cachedLarkAppId` 校验，与下面落盘的 `larkAppId: cachedLarkAppId` 是同一个
+  // 值：任务归哪个 bot，就必须用那个 bot 的 CLI 判定模型/强度是否可用。表单虽然能
+  // 选 bot，但 POST 目前不接受 body 里的 larkAppId，所以两者恒等。若将来放开，这两
+  // 处必须一起改，否则会变成「用 A bot 的 CLI 去校验 B bot 的任务」。
+  const modelWrite = parseScheduleModelWrite(b, cachedLarkAppId, 'create', undefined, {
+    chatId,
+    chatIds: chatIds.length > 1 ? chatIds : undefined,
+    chatType: 'group',
+    rootMessageId: executionPosition === 'topic' ? (rootMessageId || undefined) : undefined,
+    scope: executionPosition === 'topic' || executionPosition === 'task' ? 'thread' : 'chat',
+    executionPosition,
+    deliver,
+    silent,
+    resultDelivery,
+  });
+  if (!modelWrite.ok) {
+    return jsonRes(res, 400, { ok: false, error: modelWrite.error, field: modelWrite.field });
   }
   const workingDir = resolveDashboardScheduleWorkingDir(cachedLarkAppId, chatId, b.workingDir);
   if (!workingDir.ok) {
@@ -15659,8 +15727,10 @@ ipcRoute('PATCH', '/api/schedules/:id', async (req, res, p) => {
   if (b.model !== undefined || b.reasoningEffort !== undefined) {
     // The pairing is judged on the task as it will END UP, so an edit touching
     // only one half is still checked against the other half already stored.
-    const existing = scheduleStore.getTask(p.id, cachedLarkAppId);
-    const modelWrite = parseScheduleModelWrite(b, cachedLarkAppId, 'update', existing);
+    // Host authority owns the update; the JSON projection is sandbox-writable.
+    const existing = scheduler.getRuntimeTask(p.id, cachedLarkAppId);
+    const modelWrite = parseScheduleModelWrite(b, cachedLarkAppId, 'update', existing,
+      existing ? settledScheduleModelValidationTask(existing, updates) : undefined);
     if (!modelWrite.ok) {
       return jsonRes(res, 400, { ok: false, error: modelWrite.error, field: modelWrite.field });
     }
@@ -18401,7 +18471,6 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
     guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
-    guestLaunchSupported: (() => { try { return supportsGuestLaunch(getBot(cachedLarkAppId).config); } catch { return false; } })(),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -22543,9 +22612,9 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
 }));
 
 // Unified per-Bot visitor tool policy. Body:
-//   { mode: 'off'|'readonly'|'tiered', readOnlyTools?, confirmAccessExpansion? }
-// The writer re-resolves legacy policy under the bots.json lock and never treats
-// an absent legacy field as permission to disable the old default-on protection.
+//   { mode: 'off'|'readonly', readOnlyTools?, confirmAccessExpansion? }
+// The retired "tiered" value is rejected on writes; persisted old values are
+// normalized to read-only by the bots.json reader instead.
 ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     mode?: unknown;
@@ -22553,10 +22622,13 @@ ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) =
     confirmAccessExpansion?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
+  if (body.mode === 'tiered') {
+    return jsonRes(res, 400, { ok: false, error: 'guest_tool_policy_tiered_removed' });
+  }
   let mode: ReturnType<typeof normalizeGuestToolPolicy>;
   let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
   try {
-    mode = normalizeGuestToolPolicy(body.mode);
+    mode = normalizeGuestToolPolicy(body.mode, { rejectLegacyTiered: true });
     readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
   } catch {
     return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });

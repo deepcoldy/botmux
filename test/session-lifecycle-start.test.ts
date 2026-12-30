@@ -7922,9 +7922,11 @@ describe('Codex App clean-input feature gate', () => {
       'turn-steer-tail': { target: { mode: 'thread', rootMessageId: 'om_root' },
         requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
     };
-    // Admit a plain-human steerable follow-up into the tail.
+    // Admit a plain-human steerable follow-up into the tail, including listener provenance.
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
     expect(sendWorkerInput(ds, { content: 'follow', codexAppSteerable: true }, 'turn-steer-tail', {
-      codexAppSteerable: true,
+      codexAppSteerable: true, trustedCaller,
     })).toBe(true);
     // The PERSISTED tail entry must carry the frozen flag (admit must not strip).
     const tailEntry = ds.session.queuedActivationTail?.find(e => e.turnId === 'turn-steer-tail');
@@ -7938,7 +7940,7 @@ describe('Codex App clean-input feature gate', () => {
     // both still carry the flag (promote exactInput + acceptCodexAppDispatch COPY).
     expect(ds.session.queuedActivationInput?.codexAppSteerable).toBe(true);
     expect(ds.session.codexAppDispatchLedger?.find(e => e.codexAppSteerable)).toMatchObject({
-      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted', trustedCaller,
     });
   });
 
@@ -8144,9 +8146,11 @@ describe('Codex App clean-input feature gate', () => {
       om_root: { target: { mode: 'thread', rootMessageId: 'om_root' },
         requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
     };
-    forkWorker(ds, 'opening', { turnId: 'om_root' });
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
+    forkWorker(ds, 'opening', { turnId: 'om_root', trustedCaller });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
-      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted', trustedCaller,
     });
   });
 
@@ -8173,7 +8177,10 @@ describe('Codex App clean-input feature gate', () => {
       'turn-b': { target: { mode: 'thread', rootMessageId: 'om_topic_b' } },
     };
 
-    expect(sendWorkerInput(ds, 'late A input', 'turn-a')).toBe(true);
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
+    expect(sendWorkerInput(ds, 'late A input', 'turn-a', { trustedCaller })).toBe(true);
+    expect(ds.session.codexAppDispatchLedger?.[0]?.trustedCaller).toEqual(trustedCaller);
     expect(ds.session.codexAppDispatchLedger?.[0]?.replyTarget)
       .toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({

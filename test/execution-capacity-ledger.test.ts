@@ -18,6 +18,7 @@ import {
   observeExecutionCapacityScreen, observeExecutionCapacityInput, cancelWaitingExecutionCapacity,
   failExecutionCapacityStart, reconcileExecutionCapacity, releaseExecutionCapacityAfterTeardown,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice,
+  flushExecutionCapacityTerminals, reconcileExecutionCapacityStaleSlots,
   executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery,
   type CapacityRequest,
 } from '../src/services/execution-capacity.js';
@@ -259,6 +260,107 @@ describe('durable execution-capacity component', () => {
     expect(dequeue(p)).toBeUndefined();
     expect(state().records[row.sessionId].history.some(input => input.turnId === 'cancelled')).toBe(true);
   });
+  it('cancels the unclaimed queue notice atomically and lets a new wait claim its own notice once', () => {
+    const p = policy({ totalPerBot: 1 });
+    dispatch(session(0), 'busy', p);
+    const row = session(1);
+    const id = row.sessionId;
+    expect(admit(row, 'first', p).kind).toBe('waiting');
+    const before = state().records[id];
+    expect(before.queueNotice?.state).toBe('pending');
+    store.__testOnly_setBeforeRowPersist(() => { throw new Error('cancel write failed'); });
+    expect(() => cancelWaitingExecutionCapacity(APP, id)).toThrow('cancel write failed');
+    store.__testOnly_setBeforeRowPersist(undefined);
+    store.init(APP);
+    expect(state().records[id]).toEqual(before);
+
+    expect(cancelWaitingExecutionCapacity(APP, id)).toBe(true);
+    store.init(APP);
+    const suppressed = { ...before.queueNotice, state: 'suppressed' };
+    expect(state().records[id].queueNotice).toEqual(suppressed);
+    expect(admit(row, 'second', p).kind).toBe('waiting');
+    expect(state().records[id].priorQueueNotices).toEqual([suppressed]);
+    const next = claimExecutionCapacityQueueNotice(APP, id)!;
+    expect(next.requestId).toBe('second');
+    expect(next.uuid).not.toBe(before.queueNotice!.uuid);
+    expect(claimExecutionCapacityQueueNotice(APP, id)).toBeUndefined();
+  });
+  it('clears legacy pending notices on cancellation but waits for an outstanding ACK before eviction', () => {
+    const p = policy({ totalPerBot: 1 });
+    const row = session(0);
+    const id = row.sessionId;
+    dispatch(row, 'warmup', p);
+    finish(row, 'warmup'); // Real idle observation proves background work is zero.
+    dispatch(session(1), 'busy', p);
+    expect(admit(row, 'claimed', p).kind).toBe('waiting');
+    const claimed = claimExecutionCapacityQueueNotice(APP, id)!;
+    expect(cancelWaitingExecutionCapacity(APP, id)).toBe(true);
+    expect(admit(row, 'again', p).kind).toBe('waiting');
+    // Legacy cancellations could leave more pending notices than the resolved window.
+    const legacy = Array.from({ length: 129 }, (_, i) => ({
+      requestId: `legacy-${i}`, uuid: `old-pending-${i}`, position: 1, queuedAt: 900, state: 'pending' as const,
+    }));
+    store.mutateExecutionCapacity(APP, ledger => {
+      ledger.records[id].priorQueueNotices!.unshift(...legacy);
+    });
+    store.closeSession(id);
+    expect(cancelWaitingExecutionCapacity(APP, id)).toBe(true);
+    const prior = state().records[id].priorQueueNotices!;
+    expect(prior.filter(n => n.state === 'suppressed').map(n => n.uuid)).toEqual(legacy.slice(-128).map(n => n.uuid));
+    expect(prior.at(-1)).toMatchObject({ uuid: claimed.uuid, state: 'unknown' });
+    flushExecutionCapacityTerminals(APP);
+    const afterRetention = Date.now() + 25 * 3_600_000;
+    const reconcile = () => reconcileExecutionCapacityStaleSlots({
+      botId: APP, policy: p, bootId: 'boot-1', now: afterRetention,
+      inspect: () => ({ hasLiveWorker: false }),
+    });
+    reconcile();
+    expect(state().records[id]?.priorQueueNotices).toEqual(prior);
+    finishExecutionCapacityQueueNotice(APP, id, claimed.uuid, 'om_late_ack');
+    expect(state().records[id]?.priorQueueNotices?.at(-1)?.messageId).toBe('om_late_ack');
+    reconcile();
+    expect(state().records[id]).toBeUndefined();
+    expect(store.getSessionFresh(id)?.executionCapacity).toBeUndefined();
+  });
+  for (const location of ['current', 'prior'] as const) {
+    it(`expires a closed cancellation with a legacy ${location} pending notice only after terminal ACK and retention`, () => {
+      const p = policy({ totalPerBot: 1 });
+      const row = session(0);
+      const id = row.sessionId;
+      dispatch(row, 'warmup', p);
+      finish(row, 'warmup');
+      dispatch(session(1), 'busy', p);
+      expect(admit(row, 'old', p).kind).toBe('waiting');
+      expect(cancelWaitingExecutionCapacity(APP, id)).toBe(true);
+      // Reproduce the persisted shape from before cancellation suppressed unclaimed sends.
+      store.mutateExecutionCapacity(APP, ledger => { ledger.records[id].queueNotice!.state = 'pending'; });
+      if (location === 'prior') expect(admit(row, 'new', p).kind).toBe('waiting');
+      store.closeSession(id);
+      store.init(APP);
+      if (location === 'prior') expect(dequeue(p)).toBeUndefined(); // close committed before cancellation
+      const old = state().records[id];
+      expect(old.phase).toBe('cancelled');
+      expect((location === 'prior' ? old.priorQueueNotices?.[0] : old.queueNotice)?.state).toBe('pending');
+      const now = Date.now();
+      const reconcile = (hours: number) => reconcileExecutionCapacityStaleSlots({
+        botId: APP, policy: p, bootId: 'boot-1', now: now + hours * 3_600_000,
+        inspect: () => ({ hasLiveWorker: false }),
+      });
+      // Cover both barriers independently without moving the clock backwards.
+      if (location === 'current') {
+        flushExecutionCapacityTerminals(APP);
+        reconcile(23);
+        expect(state().records[id]).toBeDefined();
+      } else {
+        reconcile(25);
+        expect(state().records[id]).toEqual(old);
+        flushExecutionCapacityTerminals(APP);
+      }
+      reconcile(25);
+      expect(state().records[id]).toBeUndefined();
+      expect(store.getSessionFresh(id)?.executionCapacity).toBeUndefined();
+    });
+  }
   it('rechecks revocation and expires waits without losing the rejected exact input', () => {
     const p = policy({ totalPerBot: 1, maxWaitMs: 100 });
     const first = session(0), revoked = session(1), expired = session(2);

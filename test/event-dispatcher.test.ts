@@ -10944,30 +10944,10 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }));
   });
 
-  it('passes an unmatched owner /cancel to normal routing and consumes a non-owner approval attempt', async () => {
-    setupBotState({ allowedUsers: ['ou_sub', USER_OPEN_ID], regularGroupMentionMode: 'never' });
-    personalRuntimeFixture.global = {
-      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }], tieredAccessEnabled: true,
-    };
-    mockGetChatMode.mockResolvedValue('group');
-    const decide = vi.fn(async () => false);
-    Object.assign(handlers, { handleGuestDecision: decide });
-    for (const [sender, text] of [['ou_sub', '/cancel'], [USER_OPEN_ID, '/ok']]) {
-      const event = makeUserMessageEvent({ senderOpenId: sender, rootId: 'om_root', chatId: 'oc_commands',
-        messageId: 'om_cmd_' + sender, content: JSON.stringify({ text }) });
-      Object.assign(event.message, { create_time: String(Date.now()) });
-      await capturedHandlers['im.message.receive_v1'](event);
-      await flushEventWork();
-    }
-    expect(decide).toHaveBeenCalledOnce();
-    const routed = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
-    expect(routed.map(([data]) => data.message.message_id)).toEqual(['om_cmd_ou_sub']);
-  });
-
-  it('retains self /close while excluding peer Bot echoes under tiered access', async () => {
+  it('retains self /close while excluding peer Bot echoes under personal substitute', async () => {
     setupBotState({ botOpenId: MY_OPEN_ID, allowedUsers: [OTHER_BOT_OPEN_ID] });
     personalRuntimeFixture.global = {
-      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }], tieredAccessEnabled: true,
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
     };
     mockGetChatMode.mockResolvedValue('topic');
     for (const sender of [OTHER_BOT_OPEN_ID, MY_OPEN_ID]) {
@@ -10980,33 +10960,23 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
-  it('keeps the tiered owner outside prior unrestricted sessions and handles original-topic decisions before ordinary routing', async () => {
+  it('keeps an internal owner on the exempt lane in ordinary group routing', async () => {
     setupBotState({ allowedUsers: ['ou_sub', USER_OPEN_ID], regularGroupMentionMode: 'always' });
     personalRuntimeFixture.global = {
-      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }], tieredAccessEnabled: true,
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
     };
     mockGetChatMode.mockResolvedValue('group');
-    const handleGuestDecision = vi.fn(async () => true);
-    Object.assign(handlers, { handleGuestDecision });
     const event = makeUserMessageEvent({
-      senderOpenId: 'ou_sub', messageId: 'om_owner_tiered', chatId: 'oc_tiered',
+      senderOpenId: 'ou_sub', messageId: 'om_owner_readonly', chatId: 'oc_readonly',
       content: JSON.stringify({ text: '@_sub /ai status' }),
       mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
     });
     await capturedHandlers['im.message.receive_v1'](event);
     await flushEventWork();
     const ctx = handlers.handleNewTopic.mock.calls[0][1];
-    expect(ctx.tieredSubstitute).toBe(true);
-    expect(ctx.anchor).toBe('om_owner_tiered');
-    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(ctx.anchor, 'owner'));
-    const reply = makeUserMessageEvent({ senderOpenId: 'ou_sub', rootId: ctx.anchor, chatId: 'oc_tiered',
-      messageId: 'om_tiered_ok', content: JSON.stringify({ text: '/ok' }) });
-    Object.assign(reply.message, { create_time: String(Date.now()) });
-    await capturedHandlers['im.message.receive_v1'](reply);
-    await flushEventWork();
-    expect(handleGuestDecision).toHaveBeenCalledWith(undefined, expect.objectContaining({
-      appId: MY_APP_ID, rootId: ctx.anchor, chatId: 'oc_tiered', openId: 'ou_sub', decision: 'approve',
-    }));
+    expect(ctx.anchor).toBe('oc_readonly');
+    expect(ctx.substituteTrigger.sessionLane).toBe('unrestricted');
+    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(ctx.anchor, 'unrestricted'));
     expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
@@ -11259,6 +11229,58 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(ctx.substituteTrigger).toBeUndefined();
     expect(ctx.personalSubstituteSessionLane).toBe(lane);
     expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, lane));
+  });
+
+  it('personalSubstitute WS: a migrated tiered owner turn keeps the isolated owner lane', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      readOnlyTools: true, enableDm: false, legacyUniqueOwnerRequired: true,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external: false, trust: 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const rootId = 'om_migrated_tiered_root';
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', chatId: 'oc_migrated_tiered', rootId, threadId: 'omt_migrated_tiered',
+      content: JSON.stringify({ text: '@_sub /ai legacy owner request' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    const ctx = handlers.handleThreadReply.mock.calls[0][1];
+    expect(ctx.substituteTrigger).toMatchObject({ sessionLane: 'owner' });
+    expect(ctx.substituteTrigger.readOnly).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBe('owner');
+    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, 'owner'));
+  });
+
+  it('personalSubstitute WS: a migrated tiered bare owner command keeps the owner lane through both checks', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      readOnlyTools: true, enableDm: false, legacyUniqueOwnerRequired: true,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external: false, trust: 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const rootId = 'om_migrated_tiered_bare_root';
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', chatId: 'oc_migrated_tiered_bare', rootId, threadId: 'omt_migrated_tiered_bare',
+      content: JSON.stringify({ text: '/status' }),
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    const ctx = handlers.handleThreadReply.mock.calls[0][1];
+    expect(ctx.substituteTrigger).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBe('owner');
+    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, 'owner'));
   });
 
   describe('WS personal substitute keeps the legacy Bot readonly floor consistent', () => {
@@ -11568,7 +11590,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     const rootId = 'om_active_bot_thread';
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
-      tieredAccessEnabled: true, requireMention: true, transport: 'platform', inboundTransport,
+      requireMention: true, transport: 'platform', inboundTransport,
       triggerPrefixes: ['legacy'], groupTriggerPrefixes: ['ask'], chatScope, chats: chatScope === 'all' ? ['oc_self'] : [chatId],
       enableDm: true, allowExternal: false,
     };
@@ -11628,12 +11650,10 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'always', p2pMode: 'group' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
-      tieredAccessEnabled: true, transport: 'platform', inboundTransport, triggerPrefixes: ['ask'],
+      transport: 'platform', inboundTransport, triggerPrefixes: ['ask'],
       chatScope: 'all', enableDm: true, allowExternal: false, chats: ['oc_self'],
     };
     mockGetChatMode.mockResolvedValue('group');
-    const handleGuestDecision = vi.fn(async () => true);
-    Object.assign(handlers, { handleGuestDecision });
     const send = async (event: any) => {
       await capturedHandlers['im.message.receive_v1'](event);
       await flushEventWork();
@@ -11652,11 +11672,6 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     });
     expect(claim).toMatchObject({ claimed: true, duplicatePending: false });
     claim.complete();
-    const approval = makeUserMessageEvent({ senderOpenId: 'ou_sub', rootId: 'om_shared', chatId: 'oc_shared',
-      messageId: 'om_accept', content: JSON.stringify({ text: '/ok' }) });
-    Object.assign(approval.message, { create_time: String(Date.now()) });
-    await send(approval);
-    expect(handleGuestDecision).toHaveBeenCalledWith(undefined, expect.objectContaining({ decision: 'approve', rootId: 'om_shared' }));
     const ordinary = makeUserMessageEvent({ senderOpenId: 'ou_sub', messageId: 'om_ordinary',
       content: JSON.stringify({ text: '@_bot_a /help' }),
       mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }] });
@@ -11672,7 +11687,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
   it.each(['allowlist', 'all'])('keeps plain owner-to-Bot WS DMs ordinary while scoped native intent yields with %s', async chatScope => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'chat' });
     personalRuntimeFixture.global = {
-      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], tieredAccessEnabled: true,
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
       transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], enableDm: true,
       chatScope, chats: ['oc_self', 'oc_bot_dm'],
     };

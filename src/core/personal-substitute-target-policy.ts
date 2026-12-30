@@ -1,8 +1,5 @@
-import { supportsGuestLaunch } from './guest-governance/capabilities.js';
-import { boundOwner } from './guest-governance/identity.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
-import { tieredForScene } from './personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './substitute-mode-policy.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { supportsTranscriptReplyDeliveryForBot } from './zero-prompt-support.js';
@@ -36,19 +33,10 @@ export function validatePersonalSubstituteTargetBot(
         || (usesNativePrivateBotP2p && !evaluateNativeOwnerSendGate(bot, 'personal_substitute_private_bot').allowed)) {
       return { ok: false, error: 'native_owner_send_disabled' };
     }
-    const tiered = tieredForScene(personal, 'p2p');
     const targets = personal.targets ?? bot.substituteMode?.targets ?? [];
     if (!targets.some(target => !!(target.openId || target.userId || target.unionId))) {
       return { ok: false, error: 'personalSubstitute_targets_required' };
     }
-    if (tiered && !boundOwner(targets)) {
-      return { ok: false, error: 'personalSubstitute_unique_owner_required' };
-    }
-    // The Bot-level policy is the single source of truth. Tiered guests use their
-    // own isolated workflow; the legacy read-only sandbox is not a second switch.
-    // Tiered guest finals are delivered by GuestWorkflow's own outbox.
-    if (tiered) return supportsGuestLaunch(bot) ? { ok: true }
-      : { ok: false, error: 'personalSubstitute_guest_launch_unsupported' };
     const restricted = personal.readOnlyTools !== false;
     if (restricted) {
       const unsupported = substituteReadOnlySupportReason(bot);

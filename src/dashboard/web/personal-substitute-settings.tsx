@@ -1,5 +1,3 @@
-import { boundOwner } from '../../core/guest-governance/identity.js';
-import { guestProfile, guestCredentialNotice, loosensGuestAccess, widensPersonalSubstituteAudience } from '../../core/guest-governance/capabilities.js';
 import type React from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { FieldTitle, ToggleRow } from './dashboard-components.js';
@@ -37,13 +35,17 @@ import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../cor
 import type { LarkCapabilitiesProbe } from '../../platform/lark-capabilities-client.js';
 import { botDefaultsHref } from './bot-defaults.js';
 import { mergeVerifiedPersonalSubstituteOwnerUnionId } from '../personal-substitute-owner-identity.js';
-import { applyGuestToolPolicyToPersonalSubstitute, type GuestToolPolicy } from '../../core/guest-tool-policy.js';
+import {
+  applyGuestToolPolicyToPersonalSubstitute,
+  loosensGuestAccess,
+  widensPersonalSubstituteAudience,
+  type GuestToolPolicy,
+} from '../../core/guest-tool-policy.js';
 import { PersonalSubstituteSenderIdentities } from './personal-substitute-sender-identities.js';
 
 const GUEST_POLICY_TEXT_KEYS: Record<GuestToolPolicy, string> = {
   off: 'settings.personalSubstituteGuestPolicyOff',
   readonly: 'settings.personalSubstituteGuestPolicyReadonly',
-  tiered: 'settings.personalSubstituteGuestPolicyTiered',
 };
 
 export interface PersonalSubstituteBotOption {
@@ -53,7 +55,6 @@ export interface PersonalSubstituteBotOption {
   online: boolean;
   legacyReplyAsOwner: boolean;
   readOnlySupported: boolean;
-  guestLaunchSupported?: boolean;
   guestToolPolicy?: import('../../core/guest-tool-policy.js').ResolvedGuestToolPolicy;
   sandbox?: string | boolean;
   ownerGroupFollow: { enabled: boolean };
@@ -68,7 +69,7 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'nativeGroupEpoch' | 'inboundTransport' | 'dmReplyMode' | 'effectiveGuestToolPolicy'
+  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'nativeGroupEpoch' | 'inboundTransport' | 'dmReplyMode' | 'effectiveGuestToolPolicy' | 'legacyUniqueOwnerRequired'
 >> & {
   dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
   inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'];
@@ -171,11 +172,10 @@ function parseBotOptions(raw: unknown): PersonalSubstituteBotOption[] {
       online: source.online === true,
       legacyReplyAsOwner: source.legacyReplyAsOwner === true,
       readOnlySupported: source.readOnlySupported === true,
-      ...(typeof source.guestLaunchSupported === 'boolean' ? { guestLaunchSupported: source.guestLaunchSupported } : {}),
       ...(source.guestToolPolicy && typeof source.guestToolPolicy === 'object'
-        && ['off', 'readonly', 'tiered'].includes((source.guestToolPolicy as Record<string, unknown>).mode as string)
+        && ['off', 'readonly'].includes((source.guestToolPolicy as Record<string, unknown>).mode as string)
         ? { guestToolPolicy: {
-            mode: (source.guestToolPolicy as Record<string, unknown>).mode as 'off' | 'readonly' | 'tiered',
+            mode: (source.guestToolPolicy as Record<string, unknown>).mode as GuestToolPolicy,
             source: ['configured', 'legacy-substitute', 'legacy-sandbox', 'default'].includes(String((source.guestToolPolicy as Record<string, unknown>).source))
               ? (source.guestToolPolicy as Record<string, unknown>).source as 'configured' | 'legacy-substitute' | 'legacy-sandbox' | 'default'
               : 'default',
@@ -281,7 +281,6 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
       ? source.ownerSendSignature
       : DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
     readOnlyTools: source.readOnlyTools !== false,
-    tieredAccessEnabled: source.tieredAccessEnabled === true,
     botOptions: parseBotOptions(source.botOptions),
     defaultOwnerTarget: parseTargets([source.defaultOwnerTarget])[0] ?? null,
     legacyOwnerBotAppIds: stringList(source.legacyOwnerBotAppIds).filter(Boolean),
@@ -373,7 +372,6 @@ export function personalSubstituteConfigForSave(
     customPrompt: value.customPrompt,
     ownerSendSignature: normalizeOwnerSendSignature(value.ownerSendSignature),
     readOnlyTools: value.readOnlyTools,
-    tieredAccessEnabled: value.tieredAccessEnabled,
   };
 }
 
@@ -914,16 +912,6 @@ export function PersonalSubstituteSettingsEditor(props: {
     commandError = error instanceof Error ? error.message : String(error);
   }
   const selectedBot = draft.botOptions.find(bot => bot.larkAppId === draft.targetBotAppId);
-  const profile = selectedBot && guestProfile(selectedBot.cliId);
-  const guestCapabilityText = (id: string, reason: string) => {
-    const notice = guestCredentialNotice(id);
-    const detail = tr(`settings.guestCapability.${reason}`);
-    return notice ? detail + ' ' + tr(`settings.guestCapability.${notice}`) : detail;
-  };
-  const unavailable = profile?.strategy === 'unsupported' || selectedBot?.guestLaunchSupported === false;
-  const capability = selectedBot && profile ? guestCapabilityText(selectedBot.cliId,
-    selectedBot.guestLaunchSupported === false && profile.strategy !== 'unsupported'
-      ? 'launch' : profile.reason) : '';
   const hasMatchableTarget = (candidate.targets ?? [])
     .some(target => !!(target.openId || target.userId || target.unionId));
   const hasUnresolvedEmail = targetRows.some(row =>
@@ -975,13 +963,9 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
-  const configuredGuestPolicyMode = selectedBot?.guestToolPolicy?.source === 'configured'
-    ? selectedBot.guestToolPolicy.mode
-    : undefined;
-  const candidateTiered = (configuredGuestPolicyMode ?? (candidate.tieredAccessEnabled ? 'tiered' : undefined)) === 'tiered'
-    || (!configuredGuestPolicyMode && candidate.enableDm);
-  const effectiveGuestPolicy: GuestToolPolicy = configuredGuestPolicyMode
-    ?? (candidateTiered ? 'tiered' : candidate.readOnlyTools !== false ? 'readonly' : 'off');
+  const effectiveGuestPolicy: GuestToolPolicy = withTargetPolicy(candidate, draft).readOnlyTools !== false
+    ? 'readonly'
+    : 'off';
   const pluginError = unprefixedPluginError(candidate);
   const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder'
     : pluginError ? 'pluginError' : invalidHours ? 'hours' : !presenceValid
@@ -996,12 +980,8 @@ export function PersonalSubstituteSettingsEditor(props: {
           ? 'resolving'
           : candidate.enabled && hasUnresolvedEmail
             ? 'targetResolution'
-            : candidate.enabled && candidateTiered && !boundOwner(candidate.targets ?? [])
-              ? 'uniqueOwner'
             : candidate.enabled && !hasMatchableTarget
               ? 'targets'
-              : candidate.enabled && candidateTiered && unavailable
-                ? 'guestLaunch'
               : candidate.enabled && effectiveGuestPolicy === 'readonly' && selectedBot?.readOnlySupported === false
                 ? 'readOnly'
                 : candidate.enabled && candidate.transport !== 'platform' && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
@@ -1278,9 +1258,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     const migrationCandidate = { ...candidate, enabled: true };
     const expansion = loosensGuestAccess(withTargetPolicy(savedConfig, base), withTargetPolicy(migrationCandidate, draft))
       || widensPersonalSubstituteAudience(savedConfig, migrationCandidate);
-    if (expansion && !window.confirm(effectiveGuestPolicy === 'tiered'
-      ? [profile?.label, capability, tr('settings.guestCapability.risk'), tr('settings.guestCapability.confirm')].join('\n')
-      : tr('settings.personalSubstituteConfirmExpansion'))) return;
+    if (expansion && !window.confirm(tr('settings.personalSubstituteConfirmExpansion'))) return;
     setMigration({ kind: 'pending' });
     try {
       const response = await fetch('/api/settings/personal-substitute/migrate', {
@@ -1405,9 +1383,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       <p>
         {effectiveGuestPolicy === 'off'
           ? tr('settings.personalSubstituteGuestPolicyOffWarning')
-          : effectiveGuestPolicy === 'readonly'
-            ? tr('settings.personalSubstituteGuestPolicyReadonlyHelp')
-            : tr('settings.personalSubstituteGuestPolicyTieredHelp')}
+          : tr('settings.personalSubstituteGuestPolicyReadonlyHelp')}
       </p>
       {selectedBot?.guestToolPolicy && selectedBot.guestToolPolicy.source !== 'configured' ? (
         <p data-testid="personal-substitute-guest-policy-legacy">{tr('settings.personalSubstituteGuestPolicyLegacy')}</p>
@@ -1415,11 +1391,6 @@ export function PersonalSubstituteSettingsEditor(props: {
       {effectiveGuestPolicy === 'readonly' && selectedBot ? (
         <p data-testid="personal-substitute-policy-capability">
           {selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}
-        </p>
-      ) : null}
-      {effectiveGuestPolicy === 'tiered' && profile ? (
-        <p data-testid="personal-substitute-policy-capability" data-strategy={unavailable ? 'unsupported' : profile.strategy}>
-          {profile.label} · {capability} {tr('settings.guestCapability.risk')}
         </p>
       ) : null}
       {draft.targetBotAppId ? (
@@ -1489,7 +1460,6 @@ export function PersonalSubstituteSettingsEditor(props: {
               <span className={selectedBot.online ? 'is-ready' : 'is-warning'}>
                 {selectedBot.online ? tr('settings.personalSubstituteOnline') : tr('settings.personalSubstituteOffline')}
               </span>
-              {effectiveGuestPolicy === 'readonly' && <span>{selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}</span>}
               {selectedBot.legacyReplyAsOwner ? <span>{tr('settings.personalSubstituteLegacyShort')}</span> : null}
             </div>
           ) : null}
@@ -2414,7 +2384,6 @@ export function PersonalSubstituteSettingsEditor(props: {
               patch({ customPrompt: nextValue });
             }} />
           </label>
-          {guestPolicySummary}
           <p className="settings-help" data-testid="personal-substitute-external-policy">{tr('settings.personalSubstituteExternalReadOnlyHelp')}</p>
         </fieldset>
           </div>
@@ -2429,8 +2398,6 @@ export function PersonalSubstituteSettingsEditor(props: {
 
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
         {validation === 'pluginError' && pluginError && <p className="hint-warn-inline">{tr(`settings.saveError.${pluginError}`)}</p>}
-        {validation === 'uniqueOwner' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_unique_owner_required')}</p>}
-        {validation === 'guestLaunch' && <p className="hint-warn-inline">{tr('settings.guestCapability.launch')}</p>}
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
         {validation === 'openIds' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOpenIdsInvalid')}</p> : null}
         {conflict && <p role="alert" className="hint-warn-inline">{tr('settings.ownerDraftConflict')}</p>}
@@ -2482,9 +2449,7 @@ export function PersonalSubstituteSettingsEditor(props: {
               const expansion = loosensGuestAccess(
                 withTargetPolicy(savedConfig, base), withTargetPolicy(candidate, draft),
               ) || widensPersonalSubstituteAudience(savedConfig, candidate);
-              if (expansion && !window.confirm(effectiveGuestPolicy === 'tiered'
-                ? [profile?.label, capability, tr('settings.guestCapability.risk'), tr('settings.guestCapability.confirm')].join('\n')
-                : tr('settings.personalSubstituteConfirmExpansion'))) return;
+              if (expansion && !window.confirm(tr('settings.personalSubstituteConfirmExpansion'))) return;
               void props.onSave({
                 ...candidate, revision: base.revision,
                 ...(base.inboundTransport && !candidate.inboundTransport ? { inboundTransport: null } : {}),

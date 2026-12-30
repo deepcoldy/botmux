@@ -1,5 +1,3 @@
-import { topicDecision } from './guest-governance/ingress.js';
-import { boundOwner } from './guest-governance/identity.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getBot, type SubstituteTarget } from '../bot-registry.js';
@@ -27,14 +25,13 @@ import {
 } from './personal-substitute-runtime.js';
 import {
   effectivePersonalSubstituteSceneTriggerPrefixes,
+  boundOwner,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteNativeGroupActive,
   personalSubstituteTransport,
   requiresPersonalSubstitutePrefix,
-  tieredForScene,
-  personalSubstituteScopeRejection,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 import { planPersonalReplyForAdmission, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
@@ -44,6 +41,7 @@ import {
   botReadOnlySessionRoutingAnchor,
 } from './bot-read-only-admission.js';
 import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
@@ -802,7 +800,6 @@ export interface PersonalSubstituteInboundDeliveryOptions {
   larkAppId: string;
   resolveMode(): EffectiveSubstituteMode | undefined;
   ownsSession(anchor: string): boolean;
-  handleGuestDecision?: (id: string | undefined, input: import('./guest-governance/ledger.js').DecisionInput) => Promise<boolean>;
   handleThreadReply(data: any, ctx: RoutingContext): Promise<void>;
   handleNewTopic(data: any, ctx: RoutingContext): Promise<void>;
   admissionDeps?: PersonalSubstituteInboundAdmissionDeps;
@@ -904,22 +901,6 @@ export function createPersonalSubstituteInboundDelivery(
       return;
     }
     if (message.p2pPeer && (!context?.self?.openId || context.self.openId !== boundOwner(mode.targets))) return;
-    const tiered = tieredForScene(mode.personalSubstitute, message.chatType);
-    if (tiered) {
-      if (message.forwarded || (message.isExternal !== false && message.isExternal !== true)
-          || (message.isExternal === true
-            && (!peerAttestedExternalDm || mode.personalSubstitute.allowExternal !== true))
-          || message.sender.senderType !== 'user' || !message.sender.openId) return;
-      if (personalSubstituteScopeRejection(mode.personalSubstitute, message.chatType, message.openChatId ?? message.providerChatId,
-        [message.chatId, message.providerChatId])) return;
-      const reply = topicDecision(options.larkAppId, personalSubstituteInboundLarkEvent(message));
-      if (reply) {
-        const owner = message.sender.isSelf && isVerifiedOwnerSender(mode, message.sender);
-        if ((!owner && reply.input.decision !== 'cancel') || message.hasAttachments || message.mentions.length
-            || isPersonalSubstituteOwnerMessage(options.larkAppId, reply.input.chatId, reply.input.messageId!)) return;
-        if (await options.handleGuestDecision?.(reply.id, reply.input) || !owner) return;
-      }
-    }
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: options.larkAppId,
       message,
@@ -990,7 +971,11 @@ export function createPersonalSubstituteInboundDelivery(
       const data = personalSubstituteInboundLarkEvent(message);
       const { scope, anchor } = admission.replyPlan;
       const topic = scope === 'thread';
-      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, tiered || !!message.ownerSelfChat);
+      const sessionLane = personalSubstituteSessionLaneForReadOnly(
+        admission.readOnly,
+        legacyPersonalSubstituteOwnerOnlyForScene(mode.personalSubstitute, message.chatType)
+          || !!message.ownerSelfChat,
+      );
       const personalRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
       const targetOpenId = nonEmptyId(target.openId);
@@ -1088,8 +1073,7 @@ export function createPersonalSubstituteInboundDelivery(
         personalBridgeInbound: true,
         ...(nativeP2p ? { nativeP2pSubstituteInbound: true as const } : {}),
         ...(nativeGroup ? { nativeGroupSubstituteInbound: true as const } : {}),
-        ...(tiered ? { tieredSubstitute: true as const } : {}),
-        ...(tiered || message.ownerSelfChat ? { personalSubstituteSessionLane: sessionLane } : {}),
+        ...(message.ownerSelfChat ? { personalSubstituteSessionLane: sessionLane } : {}),
         ...(botReadOnly
           ? {
               botReadOnly,
