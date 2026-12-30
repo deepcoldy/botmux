@@ -243,8 +243,8 @@ export class PersonalSubstituteNativeP2pPoller {
   private iterationController?: AbortController;
   private running?: Promise<void>;
   private reconcileTimer?: ReturnType<typeof setInterval>;
-  /** undefined = not reconciled yet; null = unreadable/unknown authority. */
-  private configKey?: string | null;
+  /** Last readable configuration. A read failure suspends work without resetting its order. */
+  private configKey?: string;
   private generation = 0;
   private active?: ActiveNativeP2pConfig;
   private blockedCredentialKey?: string;
@@ -253,6 +253,8 @@ export class PersonalSubstituteNativeP2pPoller {
   private stableCursorChatId?: string;
   private activeReadOwed = false;
   private supplementalFailureLogged = false;
+  private roundBackoff?: AbortController;
+  private roundFailures = 0;
   private retryOwnerKey?: string;
   private readonly chatRetries = new Map<string, { count: number; retryAt: number }>();
 
@@ -302,17 +304,24 @@ export class PersonalSubstituteNativeP2pPoller {
 
   reconcile(): void {
     let next: ActiveNativeP2pConfig | undefined;
-    let key: string | null = '';
+    let key = '';
     try {
       next = activeConfig(this.options.readMode(), this.options.larkAppId);
       if (next) key = JSON.stringify([next.mode.personalSubstitute, next.mode.targets]);
     } catch (error) {
       // Unknown authority stops in-flight work but is never a destructive reset.
-      key = null;
-      next = undefined;
+      if (this.active) {
+        this.active = undefined;
+        this.generation += 1;
+        this.iterationController?.abort();
+      }
       this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] config read failed; polling stopped error=${error instanceof Error ? error.name : 'unknown'}`);
+      return;
     }
-    if (key === this.configKey) return;
+    if (key === this.configKey) {
+      this.active ??= next;
+      return;
+    }
     const previous = this.active;
     this.configKey = key;
     this.active = next;
@@ -323,11 +332,12 @@ export class PersonalSubstituteNativeP2pPoller {
     this.stableCursorChatId = undefined;
     this.supplementalFailureLogged = false;
     this.iterationController?.abort();
-    if (key === null) return;
     // Keep backoff through a config read failure, but never across owner epochs.
     const retryOwnerKey = next && JSON.stringify([next.owner.openId, next.epoch]);
     if (retryOwnerKey !== this.retryOwnerKey) {
       this.retryOwnerKey = retryOwnerKey;
+      this.roundBackoff?.abort();
+      this.roundFailures = 0;
       this.chatRetries.clear();
     }
     // A confirmed disabled state or an owner switch starts a fresh generation.
@@ -827,7 +837,7 @@ export class PersonalSubstituteNativeP2pPoller {
       if (interruptedIds.has(chat.chatId)) selectedInterrupted += 1;
     }
     this.deferredChatIds = nextDeferred;
-    // A rate limit can end the round before the reserved active slot is read.
+    // A global retry can end the round before the reserved active slot is read.
     // Preserve that turn even if the next discovery page has no active chats.
     if (this.activeReadOwed) {
       const activeIndex = selected.findIndex(chat => !interruptedIds.has(chat.chatId));
@@ -847,7 +857,7 @@ export class PersonalSubstituteNativeP2pPoller {
         if (!signal.aborted) this.chatRetries.delete(chat.chatId);
       } catch (error) {
         if (signal.aborted) throw error;
-        if (interruptedIds.has(chat.chatId) && error instanceof NativeP2pRetryable && error.kind === 'rate_limited') {
+        if (interruptedIds.has(chat.chatId) && error instanceof NativeP2pRetryable) {
           this.activeReadOwed = true;
         }
         if (error instanceof NativeP2pChatFailure || nativeP2pChatConflict(error)) {
@@ -863,7 +873,7 @@ export class PersonalSubstituteNativeP2pPoller {
   }
 
   private async run(stopSignal: AbortSignal): Promise<void> {
-    let failures = 0;
+    this.roundFailures = 0;
     let idleIntervalMs = this.minIntervalMs;
     while (!stopSignal.aborted) {
       this.reconcile();
@@ -880,7 +890,7 @@ export class PersonalSubstituteNativeP2pPoller {
       try {
         const activity = await this.iteration(active, iteration.signal);
         if (iteration.signal.aborted || stopSignal.aborted || generation !== this.generation) continue;
-        failures = 0;
+        this.roundFailures = 0;
         idleIntervalMs = activity > 0
           ? this.minIntervalMs
           : Math.min(this.maxIntervalMs, idleIntervalMs * 2);
@@ -891,16 +901,21 @@ export class PersonalSubstituteNativeP2pPoller {
           this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] provider revoked or rejected authorization; polling is stopped until reauthorization`);
           continue;
         }
-        failures += 1;
+        const failures = ++this.roundFailures;
         const exponential = Math.min(this.maxErrorBackoffMs,
           this.minIntervalMs * 2 ** Math.min(failures - 1, 10));
         const jitter = 0.5 + Math.min(1, Math.max(0, this.random())) * 0.5;
         const waitMs = Math.max(1, Math.floor(exponential * jitter));
         this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] polling retry=${failures} kind=${error instanceof NativeP2pRetryable ? error.kind : 'state'}`);
+        // The request is over. A read failure must cancel in-flight work,
+        // but only stop or a confirmed owner/epoch change cancels this wait.
+        this.iterationController = undefined;
+        this.roundBackoff = iteration;
         await this.delay(waitMs, iteration.signal);
       } finally {
         stopSignal.removeEventListener('abort', onStop);
         if (this.iterationController === iteration) this.iterationController = undefined;
+        if (this.roundBackoff === iteration) this.roundBackoff = undefined;
       }
     }
   }
