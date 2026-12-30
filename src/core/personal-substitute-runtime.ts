@@ -454,6 +454,13 @@ export function evaluatePersonalSubstituteGate(
       }
     } else if (!input.targetMentioned || !input.bridge.leadingMention) return denied('mention_required');
   }
+  // Native group polling never has a synchronized plugin route, so the
+  // all-internal-group evidence block below does not run for it. A forwarded
+  // or merged message must not be executed as an authored request on this leg
+  // either; the poller maps upper_message_id to bridge.forwarded.
+  if (input.chatType === 'group' && input.bridge?.nativeGroup && input.bridge.forwarded) {
+    return denied('chat_not_allowed');
+  }
   // Native P2P observes ordinary owner/colleague conversations. Only an
   // authenticated plugin question can be exempt from the explicit prefix.
   if ((selfChat || humanDm || nativeOwnerDm) && !bare && !configuredPrefix?.text) return denied('prefix_required');

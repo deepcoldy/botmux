@@ -12,7 +12,7 @@ import {
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
-import { tieredForScene, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import { tieredForScene, personalSubstituteNativeGroupActive, personalSubstituteNativeP2pOwner, personalSubstituteNativeP2pOwnerTransport, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
 
@@ -65,6 +65,9 @@ async function admit(
     tieredForScene, planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
     personalSubstituteInboundRoute,
+    personalSubstituteNativeGroupActive,
+    personalSubstituteNativeP2pOwner,
+    personalSubstituteNativeP2pOwnerTransport,
     isPersonalSubstituteOwnerSender,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
@@ -519,5 +522,75 @@ describe('personal substitute admission source freeze', () => {
     expect(result.rejection).toBe('personal_owner_identity_required');
     expect(result.gate).not.toHaveBeenCalled();
     expect(result.trigger.replyAsOwner).not.toBe(true);
+  });
+});
+
+describe('native group owner self-trigger revalidation', () => {
+  const settings: Partial<PersonalSubstituteGlobalConfig> = {
+    transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['/bot'],
+    groupRequirePrefix: true, requireMention: true,
+  };
+
+  function nativeGroupTrigger(
+    sender: import('../src/types.js').PersonalSubstituteTurnEvidence['sender'],
+    bridge: Record<string, unknown> = {},
+  ): SubstituteTrigger {
+    const trigger = personalTrigger(sender);
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'group',
+      targetMentioned: true,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeGroup: true,
+        chatMode: 'group',
+        external: false,
+        openChatId: 'oc_chat',
+        providerChatId: 'oc_chat',
+        chatId: 'oc_chat',
+        ...bridge,
+      },
+    };
+    return trigger;
+  }
+
+  const owner = { senderType: 'user' as const, openId: 'ou_owner_a', isSelf: true };
+  const colleague = { senderType: 'user' as const, openId: 'ou_colleague', isSelf: false };
+  const bridgeInbound = { personalBridgeInbound: true as const };
+
+  it('accepts the owner self-trigger only with the ingress-verified explicit prefix', async () => {
+    const accepted = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(accepted.rejection).toBeUndefined();
+    expect(accepted.trigger.sessionLane).toBe('unrestricted');
+
+    const bare = await admit(nativeGroupTrigger(owner), mode(true, settings), bridgeInbound);
+    expect(bare.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
+    const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
+    expect(result.rejection).toBeUndefined();
+  });
+
+  it('revalidates the explicit prefix against the live policy and rejects forwards', async () => {
+    const drifted = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, { ...settings, triggerPrefixes: ['/other'] }),
+      bridgeInbound,
+    );
+    expect(drifted.rejection).toBe('personal_gate_prefix_required');
+
+    const forwarded = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true, forwarded: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(forwarded.rejection).toBe('personal_gate_chat_not_allowed');
   });
 });

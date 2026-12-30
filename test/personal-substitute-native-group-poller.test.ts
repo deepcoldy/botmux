@@ -772,6 +772,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       mentions?: unknown[];
       msgType?: string;
       content?: string;
+      upperMessageId?: string;
     } = {},
   ) {
     const senderOpenId = options.sender === 'owner' ? OWNER.openId : 'ou_guest';
@@ -782,6 +783,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       create_time: String(NOW + 1),
       sender: { id: senderOpenId, id_type: 'open_id', sender_type: 'user' },
       body: { content: options.content ?? JSON.stringify({ text }) },
+      ...(options.upperMessageId ? { upper_message_id: options.upperMessageId } : {}),
       ...(options.mentions !== undefined ? { mentions: options.mentions } : {}),
     };
   }
@@ -849,13 +851,14 @@ describe('native group REST mention identity and owner self-trigger', () => {
 
   it('admits a colleague @owner /bot trigger carried in the real REST string-id shape', async () => {
     const { store, handled, seen, poller } = await startWith([
-      restMessage('om_rest_colleague', '@Owner /bot hello', { mentions: [REST_OWNER_MENTION] }),
+      restMessage('om_rest_colleague', '@_user_1 /bot hello', { mentions: [REST_OWNER_MENTION] }),
     ]);
     try {
       await eventually(() => expect(handled).toHaveLength(1));
       expect(seen[0]!.mentions).toEqual([
         { openId: OWNER.openId, key: '@_user_1', name: OWNER.name },
       ]);
+      expect(seen[0]!.text).toBe(`@${OWNER.name} /bot hello`);
       expect(handled[0].messageId).toBe('om_rest_colleague');
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
       expect(handled[0].nativeGroupSubstituteInbound).toBe(true);
@@ -867,7 +870,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
 
   it('admits a colleague prefixless @owner question when prefixes are optional', async () => {
     const { store, handled, poller } = await startWith([
-      restMessage('om_rest_bare', '@Owner hello', { mentions: [REST_OWNER_MENTION] }),
+      restMessage('om_rest_bare', '@_user_1 hello', { mentions: [REST_OWNER_MENTION] }),
     ], { groupRequirePrefix: false });
     try {
       await eventually(() => expect(handled).toHaveLength(1));
@@ -880,7 +883,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
 
   it('allows the owner explicit @owner /bot self-trigger to execute', async () => {
     const { store, handled, seen, poller } = await startWith([
-      restMessage('om_rest_owner_bot', '@Owner /bot hello', {
+      restMessage('om_rest_owner_bot', '@_user_1 /bot hello', {
         sender: 'owner',
         mentions: [REST_OWNER_MENTION],
       }),
@@ -900,7 +903,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
 
   it('keeps owner plain speech observation-only without an explicit prefix', async () => {
     const { store, handled, poller } = await startWith([
-      restMessage('om_rest_owner_plain', '@Owner hello', {
+      restMessage('om_rest_owner_plain', '@_user_1 hello', {
         sender: 'owner',
         mentions: [REST_OWNER_MENTION],
       }),
@@ -915,7 +918,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
 
   it('never executes a known owner outbound echo even with an explicit prefix', async () => {
     const { store, handled, poller } = await startWith([
-      restMessage('om_rest_echo', '@Owner /bot hello', {
+      restMessage('om_rest_echo', '@_user_1 /bot hello', {
         sender: 'owner',
         mentions: [REST_OWNER_MENTION],
       }),
@@ -930,12 +933,28 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
+  it('does not execute a forwarded owner message even with an explicit prefix', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_rest_forward', '@_user_1 /bot hello', {
+        sender: 'owner',
+        mentions: [REST_OWNER_MENTION],
+        upperMessageId: 'om_upper',
+      }),
+    ]);
+    try {
+      await settled(store, ['om_rest_forward']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('does not promote an app_id or unknown id_type mention to the owner identity', async () => {
     const items = [
-      restMessage('om_app_mention', '@Bot /bot hi', {
+      restMessage('om_app_mention', '@_user_1 /bot hi', {
         mentions: [{ id: 'cli_bot', id_type: 'app_id', key: '@_user_1', name: 'Bot' }],
       }),
-      restMessage('om_unknown_type', '@Someone /bot hi', {
+      restMessage('om_unknown_type', '@_user_1 /bot hi', {
         mentions: [{ id: 'ou_unresolved', id_type: 'tenant_key', key: '@_user_1', name: 'Someone' }],
       }),
     ];

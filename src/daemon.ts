@@ -5844,7 +5844,12 @@ async function prepareSubstituteModeAdmission(
             || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
             || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
             || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
-            || evidence.sender.senderType !== 'user' || evidence.sender.isSelf) {
+            || evidence.sender.senderType !== 'user'
+            // Owner speech stays observation-only unless the ingress factory
+            // verified an explicit configured prefix (+ target mention, internal
+            // chat, no forward/attachment). The gate decision below revalidates
+            // the live policy; a stale/drifted prefix is rejected there.
+            || (evidence.sender.isSelf && source?.prefixedRequest !== true)) {
           return 'personal_native_group_changed';
         }
       }
@@ -5887,6 +5892,12 @@ async function prepareSubstituteModeAdmission(
       });
       if (!decision.ok) return `personal_gate_${decision.reason}`;
       if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
+      // The native-group owner exemption above trusts the ingress-verified
+      // prefix evidence; require the live gate to still see that prefix.
+      if (nativeGroup && evidence.sender.isSelf && source?.prefixedRequest === true
+          && !decision.explicitPrefix) {
+        return 'personal_policy_changed';
+      }
     }
     if (!(mode?.personalSubstitute && trigger.personalEvidence?.bridge?.external !== true
         && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))

@@ -91,6 +91,21 @@ describe('parseNativeInboundMentions', () => {
     ], content);
     expect(mentions).toHaveLength(1);
   });
+
+  it('does not let an inline node re-promote a contradictory top-level identity', () => {
+    const content = JSON.stringify({
+      content: [[{ tag: 'at', user_id: 'ou_nested', user_name: 'Contradiction' }]],
+    });
+    const mentions = parseNativeInboundMentions([
+      {
+        id: { open_id: 'ou_nested' },
+        open_id: 'ou_flat',
+        key: '@_user_1',
+        name: 'Contradiction',
+      },
+    ], content);
+    expect(mentions).toEqual([{ key: '@_user_1', name: 'Contradiction' }]);
+  });
 });
 
 describe('nativeRoutingText', () => {
@@ -103,6 +118,20 @@ describe('nativeRoutingText', () => {
     });
     const mentions = parseNativeInboundMentions([], content);
     const text = nativeRoutingText('post', content, { content, mentions: [] }, mentions);
+    expect(text).toBe('@Owner /bot hi');
+  });
+
+  it('renders a post at node without user_name via the mention openId index', () => {
+    const content = JSON.stringify({
+      zh_cn: { content: [[
+        { tag: 'at', user_id: OWNER.openId },
+        { tag: 'text', text: ' /bot hi' },
+      ]] },
+    });
+    const mentions = parseNativeInboundMentions([
+      { id: OWNER.openId, id_type: 'open_id', key: '@_user_1', name: 'Owner' },
+    ], content);
+    const text = nativeRoutingText('post', content, { content }, mentions);
     expect(text).toBe('@Owner /bot hi');
   });
 
