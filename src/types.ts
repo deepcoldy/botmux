@@ -307,6 +307,7 @@ export interface SubstituteOwnerTurnPolicy {
     /** Frozen at admission. Never reinterpret a delayed DM as a group reply. */
     source?: {
       chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true;
+      external?: boolean;
       chatId?: string;
       chatMode?: 'group' | 'topic' | 'direct';
       parentMessageId?: string;
@@ -2353,6 +2354,8 @@ export interface PersonalSubstituteTurnEvidence {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
     prefixedRequest?: true;
+    /** External native-group prefix evidence; external turns stay read-only. */
+    externalPrefixedRequest?: true;
     unprefixedRequest?: true;
     /** Native intake observed this exact self question before the plugin did. */
     selfPresence?: { at: number; previous?: number };

@@ -1679,7 +1679,15 @@ import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
-import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
+import {
+  evaluatePersonalSubstituteGate,
+  isPersonalSubstituteOwnerSender,
+  personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
+  personalSubstituteTargetIsCurrent,
+  personalSubstituteTrustAdmission,
+  resolveEffectiveSubstituteMode,
+} from './core/personal-substitute-runtime.js';
 import {
   DEFAULT_NATIVE_P2P_REACTION_EMOJI,
   personalSubstituteNativeP2pActive,
@@ -5839,6 +5847,11 @@ async function prepareSubstituteModeAdmission(
       if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
         return 'personal_gate_target_changed';
       }
+      const ownerIdentityConflict = personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender);
+      const ownerMatchesTarget = personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidence.sender);
+      const externalNativePrefixAllowed = source?.externalPrefixedRequest === true
+        && source?.external === true
+        && mode.personalSubstitute.allowExternal === true;
       if (nativeP2p) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
         if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
@@ -5847,11 +5860,18 @@ async function prepareSubstituteModeAdmission(
       }
       if (nativeGroup) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        if (evidence.chatType !== 'group' || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
+        const ownerWithoutPrefix = ownerMatchesTarget
+          && source?.prefixedRequest !== true
+          && !externalNativePrefixAllowed;
+        const nativeGroupRejected = evidence.chatType !== 'group'
+            || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
             || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
             || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
             || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
-            || evidence.sender.senderType !== 'user' || evidence.sender.isSelf) {
+            || evidence.sender.senderType !== 'user'
+            || ownerIdentityConflict
+            || ownerWithoutPrefix;
+        if (nativeGroupRejected) {
           return 'personal_native_group_changed';
         }
       }
@@ -5894,6 +5914,13 @@ async function prepareSubstituteModeAdmission(
       });
       if (!decision.ok) return `personal_gate_${decision.reason}`;
       if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
+      // The native-group owner exemption above trusts the ingress-verified
+      // prefix evidence; require the live gate to still see that prefix.
+      if (nativeGroup && ownerMatchesTarget
+          && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
+          && !decision.explicitPrefix) {
+        return 'personal_policy_changed';
+      }
     }
     if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
       && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true
@@ -5971,6 +5998,8 @@ async function prepareSubstituteModeAdmission(
             ...(trigger.personalEvidence.bridge.nativeP2p === true ? { nativeP2p: true as const } : {}),
             ...(trigger.personalEvidence.bridge.nativeGroup === true ? { nativeGroup: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
+            ...(personalBridgeInbound && trigger.personalEvidence.bridge.externalPrefixedRequest
+              ? { externalPrefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.unprefixedRequest ? { unprefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.reactionPluginId
               ? { reactionPluginId: trigger.personalEvidence.bridge.reactionPluginId } : {}),
@@ -5984,6 +6013,7 @@ async function prepareSubstituteModeAdmission(
               ...(trigger.personalEvidence.bridge.p2pPeer ? { p2pPeer: { ...trigger.personalEvidence.bridge.p2pPeer } } : {}),
             } : {}),
             ...(trigger.personalEvidence.bridge.external === false ? { internal: true as const } : {}),
+            ...(trigger.personalEvidence.bridge.external === true ? { external: true as const } : {}),
             ...(trigger.personalEvidence.bridge.ownerSelfChat ? { ownerSelfChat: true as const } : {}),
           },
         } : {}),

@@ -7,6 +7,9 @@ import {
   isPersonalSubstituteOwnerMessage,
   isPersonalSubstituteOwnerOutboundEcho,
   notePersonalSubstituteOwnerSpokeAliases,
+  getPersonalSubstituteOwnerPresenceObservation,
+  notePersonalSubstituteOwnerSpokeWithPresenceObservation,
+  recordPersonalSubstituteOwnerPresenceObservation,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
 } from '../services/personal-substitute-state-store.js';
@@ -16,6 +19,7 @@ import {
   isPersonalSubstituteNativeOwnerSender,
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetMatchesSender,
   personalSubstituteTrustAdmission,
   type EffectivePersonalSubstituteMode,
@@ -174,7 +178,9 @@ function isVerifiedOwnerSender(
   };
   return nativeP2p
     ? isPersonalSubstituteNativeOwnerSender(mode, sanitized)
-    : isPersonalSubstituteOwnerSender(mode, sanitized);
+      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized)
+    : isPersonalSubstituteOwnerSender(mode, sanitized)
+      || personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sanitized);
 }
 
 function isVerifiedTargetMention(
@@ -613,8 +619,23 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const targetMentioned = mentionsBridgeTarget(mode, message, directBotMention, input.unprefixedRequest);
     const ownerSpokeAt = deps.ownerSpokeAt
       ? deps.ownerSpokeAt(chatIds) : resolveLatestOwnerSpokeAt(larkAppId, chatIds);
-    const selfPresence = input.unprefixedRequest && message.ownerSelfChat
-      ? dedup.nativePresence(resolvedChatId, resolvedMessageId) : undefined;
+    const nativeP2pSelfPresence = input.unprefixedRequest && message.ownerSelfChat
+      ? dedup.nativePresence(resolvedChatId, resolvedMessageId)
+      : undefined;
+    let nativeGroupSelfPresence: { at: number; previous?: number } | undefined;
+    let nativeGroupPresenceToRecord: { at: number; previous?: number } | undefined;
+    if (input.nativeGroup === true && ownerSender) {
+      const at = Math.max(0, Math.min(
+        now,
+        Number.isFinite(message.createdAtMs) ? message.createdAtMs : now,
+      ));
+      const existing = getPersonalSubstituteOwnerPresenceObservation(
+        larkAppId, chatIds, resolvedMessageId,
+      );
+      nativeGroupSelfPresence = existing ?? { at, previous: ownerSpokeAt };
+      if (!existing) nativeGroupPresenceToRecord = nativeGroupSelfPresence;
+    }
+    const selfPresence = nativeP2pSelfPresence ?? nativeGroupSelfPresence;
     const gate = evaluatePersonalSubstituteGate({
       mode,
       chatType: message.chatType,
@@ -647,8 +668,30 @@ export function admitPersonalSubstituteInboundMessage(input: {
     // A self question must not pause itself during daemon revalidation.
     if (ownerSender && withinActiveScope && !(message.ownerSelfChat && input.unprefixedRequest)) {
       const spokeAt = Number.isFinite(message.createdAtMs) ? message.createdAtMs : now;
-      if (deps.noteOwnerSpoke) deps.noteOwnerSpoke(chatIds, spokeAt);
-      else notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
+      if (deps.noteOwnerSpoke) {
+        deps.noteOwnerSpoke(chatIds, spokeAt);
+        if (nativeGroupPresenceToRecord) {
+          recordPersonalSubstituteOwnerPresenceObservation(
+            larkAppId,
+            chatIds,
+            resolvedMessageId,
+            nativeGroupPresenceToRecord.at,
+            nativeGroupPresenceToRecord.previous,
+            now,
+          );
+        }
+      } else if (nativeGroupPresenceToRecord) {
+        notePersonalSubstituteOwnerSpokeWithPresenceObservation(
+          larkAppId,
+          chatIds,
+          resolvedMessageId,
+          spokeAt,
+          nativeGroupPresenceToRecord.previous,
+          now,
+        );
+      } else {
+        notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
+      }
     }
     if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };
     if (!withinActiveScope) {
@@ -926,9 +969,18 @@ export function createPersonalSubstituteInboundDelivery(
       return;
     }
 
-    if (nativeGroup && message.sender.isSelf) {
-      // Echo, owner presence and pause/resume have already been evaluated above.
-      // Owner speech is observation only in a native group, never an execution.
+    const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
+    const nativeGroupCandidate = nativeGroup;
+    const verifiedNativeGroupOwner = nativeGroupCandidate
+      && isVerifiedOwnerSender(mode, sanitizedSender, false);
+    if (nativeGroupCandidate
+      && (message.sender.isSelf === true || verifiedNativeGroupOwner)
+      && (!admission.gate.explicitPrefix || !verifiedNativeGroupOwner)) {
+      // Plain owner speech is observation/presence only in a native group.
+      // An explicit configured prefix (and the target mention gate) is allowed
+      // through to execution only for a complete, non-contradictory owner
+      // identity. Echo/signature/pause checks above already rejected AI
+      // answers and known outbound echoes, so this cannot re-enter the loop.
       admission.completeClaim('ignored');
       return;
     }
@@ -957,13 +1009,30 @@ export function createPersonalSubstituteInboundDelivery(
       const preferredChatId = nonEmptyId(message.chatId) ?? chatId;
       // Keep literal prefix evidence separate from authorized bare requests.
       // Neither sender exemptions nor a format preference confer eligibility.
-      const prefixedRequest = mode.personalSubstitute.transport === 'platform'
+      const directBotMention = isDirectBotMention(message);
+      const deliveryTargetMentioned = mentionsBridgeTarget(
+        mode, message, directBotMention, unprefixedRequest,
+      );
+      const internalPrefixedRequest = mode.personalSubstitute.transport === 'platform'
         && admission.gate.explicitPrefix && !!prefix?.text
-        && (message.isExternal === false
-          || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true))
+        && message.isExternal === false
         && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
+        && (!nativeGroup || deliveryTargetMentioned)
         && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
+      const externalNativePrefixedRequest = nativeGroup === true
+        && message.isExternal === true
+        && mode.personalSubstitute.allowExternal === true
+        && admission.gate.explicitPrefix && !!prefix?.text
+        && !message.forwarded && !message.hasAttachments
+        && message.sender.senderType === 'user'
+        && deliveryTargetMentioned;
+      const prefixedRequest = internalPrefixedRequest
+        || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true
+          && admission.gate.explicitPrefix && !!prefix?.text
+          && !message.forwarded && !message.hasAttachments
+          && message.sender.senderType === 'user')
+        || externalNativePrefixedRequest;
       const verifiedRequest = prefixedRequest || unprefixedRequest;
       const reactionPluginId = verifiedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
@@ -981,7 +1050,6 @@ export function createPersonalSubstituteInboundDelivery(
       const targetOpenId = nonEmptyId(target.openId);
       const targetUserId = nonEmptyId(target.userId);
       const targetUnionId = nonEmptyId(target.unionId);
-      const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
       // Freeze the same Bot read-only evidence the WS ingress fills. Daemon
       // admission recomputes the live decision and rejects any drift; omitting
       // these fields made legacy sandbox:"readonly" Bots look policy-changed on
@@ -1021,7 +1089,7 @@ export function createPersonalSubstituteInboundDelivery(
         sessionLane,
         personalEvidence: {
           chatType: message.chatType,
-          targetMentioned: mentionsBridgeTarget(mode, message, isDirectBotMention(message), unprefixedRequest),
+          targetMentioned: deliveryTargetMentioned,
           messageId,
           sender: sanitizedSender,
           gateText,
@@ -1030,6 +1098,7 @@ export function createPersonalSubstituteInboundDelivery(
           bridge: {
             ...bridgeGateEvidence(message, gateText),
             ...(prefixedRequest ? { prefixedRequest: true as const } : {}),
+            ...(externalNativePrefixedRequest ? { externalPrefixedRequest: true as const } : {}),
             ...(unprefixedRequest ? { unprefixedRequest: true as const } : {}),
             ...(admission.selfPresence ? { selfPresence: admission.selfPresence } : {}),
             ...(reactionPluginId ? { reactionPluginId } : {}),

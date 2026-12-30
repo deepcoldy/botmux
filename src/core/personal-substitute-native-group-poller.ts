@@ -11,7 +11,10 @@ import {
 } from '../utils/user-token.js';
 import { PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
 import { larkScopeSatisfies } from '../utils/lark-scope-match.js';
-import { extractMessageTextForRouting } from '../im/lark/message-parser.js';
+import {
+  nativeRoutingText,
+  parseNativeInboundMentions,
+} from './personal-substitute-native-mentions.js';
 import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
 import { PersonalSubstituteNativeP2pStore as PersonalSubstituteNativeGroupStore } from '../services/personal-substitute-native-p2p-store.js';
 import {
@@ -220,6 +223,16 @@ function senderIdentity(raw: Record<string, unknown>): {
   const restKey = restIdType === 'open_id' ? 'openId'
     : restIdType === 'user_id' ? 'userId'
       : restIdType === 'union_id' ? 'unionId' : undefined;
+  const appIds = [
+    nonEmptyString(nested?.app_id),
+    nonEmptyString(nested?.appId),
+    nonEmptyString(sender.app_id),
+    nonEmptyString(sender.appId),
+    ...(restIdType === 'app_id' && restId ? [restId] : []),
+  ].filter((value): value is string => !!value);
+  // Any explicit app identity/type is not a human sender. The id field may be
+  // absent while id_type still declares the app namespace.
+  if (appIds.length > 0 || restIdType === 'app_id') return undefined;
   // A REST id without a recognized namespace, or a contradictory WS/REST pair,
   // is never promoted to owner/guest authority.
   if (restId && (!restIdType || (restIdType !== 'app_id' && !restKey))) return undefined;
@@ -523,6 +536,8 @@ export class PersonalSubstituteNativeGroupPoller {
         || typeof content !== 'string') return undefined;
     const sender = senderIdentity(raw) ?? { senderType: 'unknown' };
     const messageType = nonEmptyString(raw.msg_type) ?? nonEmptyString(raw.message_type) ?? '';
+    const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
+    const mentions = parseNativeInboundMentions(raw.mentions, content, messageType);
     const projection = {
       message_id: messageId,
       chat_id: chat.chatId,
@@ -531,21 +546,9 @@ export class PersonalSubstituteNativeGroupPoller {
       msg_type: messageType,
       content,
       create_time: String(createdAtMs),
-      mentions: raw.mentions,
+      mentions: rawMentions,
     };
-    const text = extractMessageTextForRouting(projection) ?? '';
-    const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
-    const mentions = rawMentions.flatMap(value => {
-      const mention = record(value);
-      const ids = record(mention?.id);
-      return [{
-        ...(nonEmptyString(mention?.key) ? { key: nonEmptyString(mention?.key) } : {}),
-        ...(nonEmptyString(mention?.name) ? { name: nonEmptyString(mention?.name) } : {}),
-        ...(nonEmptyString(ids?.open_id) ? { openId: nonEmptyString(ids?.open_id) } : {}),
-        ...(nonEmptyString(ids?.user_id) ? { userId: nonEmptyString(ids?.user_id) } : {}),
-        ...(nonEmptyString(ids?.union_id) ? { unionId: nonEmptyString(ids?.union_id) } : {}),
-      }];
-    });
+    const text = nativeRoutingText(messageType, content, projection, mentions);
     const self = ownerIsSender(active.owner, sender);
     const ownerOutboundEcho = self && isPersonalSubstituteOwnerOutboundEcho(
       this.options.larkAppId,
@@ -694,9 +697,11 @@ export class PersonalSubstituteNativeGroupPoller {
             this.options.larkAppId, active.owner.openId, chat.chatId, converted.messageId,
           );
           try {
-            // Owner user messages must reach the existing echo/presence/pause
-            // admission gate, which never constructs an execution turn for them.
-            // Bot messages are still settled locally with zero daemon/LLM work.
+            // Owner user messages reach the echo/presence/pause admission gate.
+            // Plain owner speech stays observation-only; an explicit configured
+            // prefix (with the target mention) is allowed to execute, matching
+            // the WS group and native P2P legs. Bot messages are still settled
+            // locally with zero daemon/LLM work.
             if (converted.message.sender.senderType === 'user') {
               await abortableNativeGroupDelivery(() => this.options.deliver(converted.message, {
                 nativeGroup: true,
