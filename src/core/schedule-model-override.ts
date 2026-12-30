@@ -24,6 +24,10 @@ export interface ScheduleModelOverrideTarget {
   scope: 'thread' | 'chat';
   chatType: 'group' | 'p2p';
   groupDefaultModelsSnapshot?: GroupDefaultModels | null;
+  /** Exact launch model resolved by the caller from the real session (group
+   *  defaults plus launch-time routes such as Codex defaultTasks). Present —
+   *  even when undefined — wins over the group-default lookup. */
+  launchModel?: string;
 }
 
 export type ScheduleModelOverrideBotConfig = {
@@ -39,9 +43,11 @@ export function resolveScheduleDefaultModels(
   targets?: readonly ScheduleModelOverrideTarget[],
 ): Array<string | undefined> {
   const effectiveTargets = targets?.length ? targets : [undefined];
-  return [...new Set(effectiveTargets.map(target => target
-    ? resolveGroupAwareDefaultModel(botCfg, target, botCfg?.cliId, botCfg?.model)
-    : botCfg?.model))];
+  return [...new Set(effectiveTargets.map(target => {
+    if (!target) return botCfg?.model;
+    if (Object.prototype.hasOwnProperty.call(target, 'launchModel')) return target.launchModel;
+    return resolveGroupAwareDefaultModel(botCfg, target, botCfg?.cliId, botCfg?.model);
+  }))];
 }
 
 export interface ScheduleModelOverride {

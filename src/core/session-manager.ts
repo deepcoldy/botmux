@@ -6,7 +6,7 @@ import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
-import { resolveSessionGroupSettings } from './session-model.js';
+import { resolveSessionGroupSettings, resolveSessionLaunchModel } from './session-model.js';
 import { isLeadOnlySession } from './lead-only.js';
 import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymentContinuationClaimCurrent, setDeploymentContinuation } from '../services/deployment-continuation.js';
 import { canTalk } from '../im/lark/event-dispatcher.js';
@@ -8189,6 +8189,7 @@ export async function executeScheduledTask(
           scope: existing.scope ?? existing.session.scope ?? 'thread',
           chatType: existing.chatType,
           groupDefaultModelsSnapshot: existing.session.groupDefaultModels ?? null,
+          launchModel: resolveSessionLaunchModel(existing, bot.config),
         }]);
         for (const warning of modelOverride.warnings) {
           logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
@@ -8491,11 +8492,17 @@ export async function executeScheduledTask(
       }
       // Settle model/effort after the last await, against the immutable group
       // snapshot created above and the same live bot config used for this fork.
-      const modelOverride = resolveScheduleModelOverride(task, getBot(larkAppId).config, [{
+      const liveBotCfg = getBot(larkAppId).config;
+      // Resolve the launch model on the real ds so launch-time routing (Codex
+      // defaultTasks backup route, pins, quota fallback) is included; the
+      // explicit task model path short-circuits inside the override resolver.
+      const launchModel = resolveSessionLaunchModel(ds, liveBotCfg);
+      const modelOverride = resolveScheduleModelOverride(task, liveBotCfg, [{
         chatId: executionChatId,
         scope: runtimeScope,
         chatType: task.chatType === 'p2p' ? 'p2p' : 'group',
         groupDefaultModelsSnapshot: session.groupDefaultModels ?? null,
+        launchModel,
       }]);
       for (const warning of modelOverride.warnings) {
         logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);

@@ -232,3 +232,48 @@ describe('resolveScheduleModelOverride — group-default launch models', () => {
     )).toEqual({ model: 'gemini-3-pro', reasoningEffort: 'high', warnings: [] });
   });
 });
+
+describe('resolveScheduleModelOverride — caller-resolved launch model (routes)', () => {
+  const codexCfg = {
+    cliId: 'codex' as const,
+    model: 'gpt-6.2-sol',
+    groupDefaultModels: { oc_a: { codex: 'gpt-5.6-sol' } },
+  };
+  const target = (launchModel?: string) => ({
+    chatId: 'oc_a', scope: 'thread' as const, chatType: 'group' as const,
+    groupDefaultModelsSnapshot: { codex: 'gpt-5.6-sol' }, launchModel,
+  });
+
+  it('uses the routed backup model even when the group default supports the level', () => {
+    // The Codex defaultTasks route rewrites gpt-5.6-sol -> gpt-5.5 at launch, and
+    // gpt-5.5 has no ultra level.
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'ultra' },
+      codexCfg,
+      [target('gpt-5.5')],
+    );
+    expect(resolved.reasoningEffort).toBeUndefined();
+    expect(resolved.warnings).toHaveLength(1);
+    expect(resolved.warnings[0]).toContain('gpt-5.5');
+  });
+
+  it('keeps a level supported by the routed model despite the group default differing', () => {
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'ultra' },
+      codexCfg,
+      [target('gpt-5.6-sol')],
+    );
+    expect(resolved).toEqual({ reasoningEffort: 'ultra', warnings: [] });
+  });
+
+  it('honors an explicitly undefined resolved model as the CLI default', () => {
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      codexCfg,
+      [target(undefined)],
+    );
+    // codex's default table accepts the common levels without a model row.
+    expect(resolved.reasoningEffort).toBe('high');
+    expect(resolved.warnings).toHaveLength(0);
+  });
+});

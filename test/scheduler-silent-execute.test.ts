@@ -61,7 +61,11 @@ vi.mock('../src/services/session-store.js', () => ({
     const s: Session = {
       sessionId: `sess-${++sessionSeq}`,
       chatId, rootMessageId, title, chatType,
+      cliId: (BOT.config as any).cliId,
       status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      // Mirrors buildNewSession's source stamp; Codex defaultTasks routing
+      // only applies to ordinary-feishu/schedule sessions.
+      creationSource: 'schedule',
       ...(groupDefaultModels ? { groupDefaultModels: structuredClone(groupDefaultModels) } : {}),
     };
     store.set(s.sessionId, s);
@@ -2351,11 +2355,19 @@ describe('executeScheduledTask — per-task model / reasoning effort', () => {
     cliOf('codex');
     delete botConfig.model;
     delete botConfig.groupDefaultModels;
+    delete botConfig.codexModelRoute;
+    delete botConfig.codexRpcInput;
+    delete botConfig.customModelsOnly;
+    delete botConfig.customModels;
   });
   afterEach(() => {
     cliOf('claude-code');
     delete botConfig.model;
     delete botConfig.groupDefaultModels;
+    delete botConfig.codexModelRoute;
+    delete botConfig.codexRpcInput;
+    delete botConfig.customModelsOnly;
+    delete botConfig.customModels;
   });
 
   it('a fresh session carries the task model as an in-memory spawn override', async () => {
@@ -2474,6 +2486,54 @@ describe('executeScheduledTask — per-task model / reasoning effort', () => {
     const ds = active.get(sessionKey(ROOT, APP))!;
     expect(ds.session.groupDefaultModels).toEqual({ antigravity: changed });
     expect(ds.session.reasoningEffort).toBe(expected);
+  });
+
+  it('validates effort against the Codex defaultTasks routed backup model', async () => {
+    cliOf('codex');
+    botConfig.model = 'gpt-6.2-sol';
+    botConfig.codexRpcInput = false;
+    botConfig.customModelsOnly = true;
+    botConfig.customModels = ['gpt-6.2-sol', 'gpt-5.6-sol'];
+    botConfig.codexModelRoute = {
+      model: 'gpt-5.5', defaultTasks: ['task0001'], excludeChats: [], excludeKeywords: [],
+    };
+    botConfig.groupDefaultModels = { [CHAT]: { codex: 'gpt-5.6-sol' } };
+    const active = new Map<string, DaemonSession>();
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', reasoningEffort: 'ultra' }),
+      active, refreshCliVersion,
+    );
+
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    expect(ds.session.codexRouteTaskId).toBe('task0001');
+    // Group model gpt-5.6-sol accepts ultra, but the launch route rewrites to
+    // gpt-5.5, which does not: the schedule intent is dropped with a warning.
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps effort supported by the routed backup even when the group model lacks it', async () => {
+    cliOf('codex');
+    botConfig.model = 'gpt-6.2-sol';
+    botConfig.codexRpcInput = false;
+    botConfig.customModelsOnly = true;
+    // The backup alternate must stay outside the custom-model allowlist.
+    botConfig.customModels = ['gpt-5.5'];
+    botConfig.codexModelRoute = {
+      model: 'gpt-5.6-sol', defaultTasks: ['task0001'], excludeChats: [], excludeKeywords: [],
+    };
+    botConfig.groupDefaultModels = { [CHAT]: { codex: 'gpt-5.5' } };
+    const active = new Map<string, DaemonSession>();
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', reasoningEffort: 'ultra' }),
+      active, refreshCliVersion,
+    );
+
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    expect(ds.session.codexRouteTaskId).toBe('task0001');
+    expect(ds.session.reasoningEffort).toBe('ultra');
   });
 
   it('drops both when the bot now runs a CLI without the override contract', async () => {
