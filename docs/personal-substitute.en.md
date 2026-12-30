@@ -88,15 +88,11 @@ Modules run with daemon privileges. Administrators should load them only from tr
 ## Scenes and chat scope
 
 - `enableGroup`: regular and topic groups; default `true`.
-- `enableDm` controls person-to-person DMs and defaults to `true`. It requires an available DM reader. The Bot handles its own DMs separately.
-- `chatScope` accepts `all` (default), `allowlist`, or `blocklist`. The config reader also accepts `whitelist` as an alias for `allowlist`.
-- Omit `dmScope` or choose `inherit` to follow the group scope. The config reader also accepts `follow_chat_scope`. Choose `allowlist` for a separate DM restriction.
-- With `owner_self_only`, enabling DMs requires a self-chat ID in `chats`. The plugin must verify that the signed-in owner, sender and peer match. Use a complete prefix in self-chat. Mentioning yourself is optional.
-- `all_internal_human` accepts verified self-chat and questions initiated by internal colleagues. It requires plugin intake, platform delivery and an explicit prefix. Outgoing messages to colleagues are ignored. Legacy colleague DMs use the guest workflow while the Bot field is absent; an explicit target-Bot mode takes precedence. Ordinary read-only queries can be answered directly. Sensitive reads and writes under tiered access require approval through a card in the owner's Bot DM. A typed `/ok` in a DM cannot approve them.
-- `chats`: IDs used by `allowlist`.
-- `excludedChats`: hard deny-list. It always wins over the allowlist and cannot be overridden by `/substitute on`, a custom resume command, or duty mode.
-- `topicGroups`: include topic groups; default `true`.
-- `topicActiveSessionTrigger`: allow personal triggers in an active topic session; default `true`.
+- `enableDm` controls person-to-person DMs and defaults to `true`. It requires an available DM reader and covers verified owner self-chat and internal colleague DMs. External contacts remain separately controlled by `allowExternal`. The Bot handles its own DMs separately.
+- `chatScope` accepts `all` (default), `allowlist`, or `blocklist` and applies uniformly to groups and DMs. The config reader also accepts `whitelist` as an alias for `allowlist`.
+- `chats`: the shared group and DM allowlist used by `allowlist`.
+- `excludedChats`: the shared hard deny-list for groups and DMs. It always wins over the allowlist and cannot be overridden by `/substitute on`, a custom resume command, or duty mode.
+- Topic groups and follow-ups in existing active topic sessions are always enabled.
 - `replyMode` accepts `thread` or `quote` and defaults to `quote`.
 - `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
@@ -188,7 +184,6 @@ The model receives `How should we answer this?` without `/ai`. A prefix must be 
 - `groupRequirePrefix`: require a prefix in groups; default `true`.
 - `dmRequirePrefix`: require a prefix in DMs; default `true`.
 - `keywords`: optional case-insensitive substring filter with the same semantics as legacy substitute keywords.
-- `ownerCommandChats` defaults to empty. For read-only or tiered platform replies with a single owner identified by app-scoped open ID, the owner can prefix any request with `!`, `！`, `!!` or `！！` (mixed widths and spaces between bangs are allowed) in listed groups without a self-mention or waiting for the presence timer. Manual pause, group scope and other senders’ existing rules still apply.
 - `trustedSenderOpenIds`: these senders may omit the prefix, but still need a mention when `requireMention=true`. This never bypasses authorization, read-only policy, deny-lists or external-chat boundaries.
 - `ignoredSenderOpenIds`: always ignore these senders.
 - `ignoreMentionsBetweenTargets`: suppress trigger loops between configured targets.

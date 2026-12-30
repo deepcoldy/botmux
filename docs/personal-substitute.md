@@ -88,15 +88,11 @@
 ## 场景与会话范围
 
 - `enableGroup`：普通群与话题群，默认 `true`。
-- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。Bot 自身的私聊独立处理。
-- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
-- `dmScope` 省略或设为 `inherit` 时沿用群范围。配置文件也接受 `follow_chat_scope`。设为 `allowlist` 可单独限制私聊。
-- `owner_self_only` 要求开启私聊时在 `chats` 填写本人的自聊会话 ID，并由插件核验登录本人、发送者和会话对端三者一致。只凭本人发言无法触发。本人自聊仍须使用有效前缀，无需 @自己。
-- `all_internal_human` 允许已核验的本人自聊和内部同事主动发来的问题，需要插件收件、平台发送及完整前缀。主人发给同事的消息不会触发。未显式配置 Bot 策略时，旧版同事私聊仍走独立访客流程；目标 Bot 已显式配置时，以它的三档策略为准。普通只读查询可直接回答，敏感读取、写入等在分级审批下先向主人的 Bot 私聊发送审批卡。私聊文字 `/ok` 无效。
-- `chats`：`allowlist` 使用的会话 ID 列表。
-- `excludedChats`：硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
-- `topicGroups`：是否覆盖话题群，默认 `true`。
-- `topicActiveSessionTrigger`：已有活跃话题会话时是否仍允许个人替身触发，默认 `true`。
+- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。开启后覆盖已核验的本人自聊和内部同事私聊；外部联系人仍由 `allowExternal` 单独控制。Bot 自身的私聊独立处理。
+- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`，群聊与私聊统一应用。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
+- `chats`：`allowlist` 对群聊和私聊共用的会话 ID 白名单。
+- `excludedChats`：群聊和私聊共用的硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
+- 话题群与已有活跃会话的话题续聊始终开启。
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
 - `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
 - `disableControlCard`：是否关闭既有替身控制卡。
@@ -188,7 +184,6 @@
 - `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
 - `dmRequirePrefix`：私聊是否必须有前缀，默认 `true`。
 - `keywords`：可选的大小写不敏感关键词子串过滤，语义与既有替身关键词一致。
-- `ownerCommandChats` 默认空。限平台通道的只读代答或主客分权，需配置单个本人目标及其应用内 open ID。列入的群内，本人可用 `!`、`！`、`!!` 或 `！！` 加任意指令（两个叹号可混用全半角，也可用空格隔开），无需 @自己，也不受本人活跃暂停限制。手动暂停和群范围仍有效。其他成员的触发条件保持不变。
 - `trustedSenderOpenIds`：可信发送者可免前缀；若 `requireMention=true`，仍必须 @本人。它不绕过权限、只读、黑名单或外群边界。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。
 - `ignoreMentionsBetweenTargets`：抑制配置对象之间的互触发。
