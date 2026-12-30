@@ -21,7 +21,7 @@ import type { DurableLarkSessionControlClaim } from '../src/services/durable-lar
 import type { EffortTaskConfirmation } from '../src/services/codex-effort-task-state.js';
 import { createDurableLarkCanonicalDispatch } from '../src/services/durable-lark-canonical-dispatch.js';
 import { appendDurablePrimaryInputCommit } from '../src/services/durable-primary-turn-admission.js';
-import { clearRecoveredRemoteTurnMarker } from '../src/services/failed-turn-retry.js';
+import { clearRecoveredRemoteTurnMarker, markRetryAttempt } from '../src/services/failed-turn-retry.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import {
   admitDurableLarkSession,
@@ -1175,8 +1175,10 @@ describe('durable-session-primary hardening', () => {
           const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
           try {
             const failure = remoteFields(5).lastFailedTurn;
+            const localFailure = { ...failure };
             const seed = makeSession({ backendType: 'remote-runner', remoteBackendState: remote, lastFailedTurn: failure });
             if (mode === 'stale-marker' || mode === 'older-ordinary') clearRecoveredRemoteTurnMarker(seed);
+            if (mode === 'resolved') markRetryAttempt(seed, new Date('2026-10-05T00:02:30.000Z'));
             await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: seed });
             const msg = makeMessage('om_new');
             const times = {
@@ -1189,7 +1191,7 @@ describe('durable-session-primary hardening', () => {
             const ordinary = mode === 'resolved' || mode === 'stale-marker'
               ? undefined : { ...failure, turnId: 'local', recoveredRemoteTurn: undefined, failedAt: times[mode] };
             const local = makeSession({
-              backendType: 'remote-runner', remoteBackendState: stale, lastFailedTurn: ordinary ?? { ...failure },
+              backendType: 'remote-runner', remoteBackendState: stale, lastFailedTurn: ordinary ?? localFailure,
             });
             const dispatch = createDurableLarkCanonicalDispatch({
               facade, store,
@@ -1213,17 +1215,27 @@ describe('durable-session-primary hardening', () => {
             const saved = parseDurablePrimarySessionRecord((await store.readSession(key))!).session;
             expect(saved.remoteBackendState).toEqual(remote);
             expect(saved.durablePrimaryInputCommits?.map(item => item.turnId)).toEqual(['om_new']);
-            expect(saved.lastFailedTurn).toEqual(
-              mode === 'resolved' || mode === 'newer' ? local.lastFailedTurn : seed.lastFailedTurn,
-            );
+            if (mode === 'resolved') clearRecoveredRemoteTurnMarker(seed);
+            const expected = mode === 'newer' ? local.lastFailedTurn : seed.lastFailedTurn;
+            expect(saved.lastFailedTurn).toEqual(expected);
             if (mode === 'resolved') {
+              // Retrying this admission after an ambiguous commit must not refund a later /retry.
+              await admitDurableLarkSession({ facade, message: msg, session: local });
+              expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session.lastFailedTurn)
+                .toEqual(expected);
               // A late incomplete checkpoint cannot erase the /retry record after the orphan bit clears.
               await checkpointDurableLarkSession({
                 facade, message: makeMessage('om_late'),
                 session: makeSession({ backendType: 'remote-runner', remoteBackendState: stale }),
               });
               expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session.lastFailedTurn)
-                .toEqual(local.lastFailedTurn);
+                .toEqual(expected);
+              // A genuinely newer attempt can still advance the same record.
+              const retried = { ...local, lastFailedTurn: { ...expected! } };
+              markRetryAttempt(retried, new Date('2026-10-05T00:05:00.000Z'));
+              await checkpointDurableLarkSession({ facade, message: makeMessage('om_retry'), session: retried });
+              expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session.lastFailedTurn)
+                .toEqual(retried.lastFailedTurn);
             }
           } finally {
             await facade.stop();

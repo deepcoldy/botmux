@@ -29,6 +29,7 @@ import { startDurableInboxPrimaryConsumer } from '../src/services/durable-inbox-
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import {
   admitDurableLarkSession,
+  checkpointDurableLarkSession,
   commitDurableLarkRemoteSnapshot,
   parseDurablePrimarySessionRecord,
 } from '../src/services/durable-session-primary.js';
@@ -116,7 +117,7 @@ function fakeStore() {
 }
 
 describe('durable Lark canonical dispatch', () => {
-  it.each(['admission', 'checkpoint', 'no-proof'] as const)(
+  it.each(['admission', 'checkpoint', 'overlap', 'no-proof'] as const)(
     'carries only the newly committed owner across stale remote lineage (%s)', async path => {
       mkdirSync(join(homedir(), 'temp'), { recursive: true });
       const root = mkdtempSync(join(homedir(), 'temp', 'canonical-turn-owner-'));
@@ -152,6 +153,13 @@ describe('durable Lark canonical dispatch', () => {
             }
             expect(rememberRemoteActiveTurnOwner(ds, msg.messageId, 20)).toBe(true);
             if (path === 'checkpoint') await context.checkpointPreAdmissionSession(local);
+            if (path === 'overlap') {
+              // A checkpoint for an earlier input can see this provider receipt first.
+              await checkpointDurableLarkSession({
+                facade, session: local,
+                message: { ...msg, eventId: 'im.message.receive_v1:cli_test:om_previous', messageId: 'om_previous' },
+              });
+            }
             return { kind: 'admitted', session: local };
           },
         });

@@ -21,7 +21,7 @@ import {
   durableLarkAdmissionReceipt,
   type DurableLarkAdmissionReceipt,
 } from './durable-lark-admission.js';
-import { ownersWithNewProviderCommit } from './durable-primary-turn-admission.js';
+import { ownersWithNewProviderCommit, providerOwnerCandidates } from './durable-primary-turn-admission.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 
 export const DURABLE_PRIMARY_SESSION_VERSION = 1 as const;
@@ -150,8 +150,14 @@ function failureOnRemoteConflict(
   if (!saved) return incoming;
   if (!incoming) return saved;
   if (sameFailure(incoming, saved)) {
-    if (!saved.recoveredRemoteTurn) return incoming;
     const { recoveredRemoteTurn: _resolved, ...failure } = saved;
+    // A repeated stale admission is not a refund receipt. Keep the stored
+    // retry payload and only advance its cooldown on a later stamped attempt.
+    if (incoming.lastRetryAt && Number.isFinite(Date.parse(incoming.lastRetryAt))
+      && incoming.retryCount >= saved.retryCount
+      && (!saved.lastRetryAt || Date.parse(incoming.lastRetryAt) > Date.parse(saved.lastRetryAt))) {
+      return { ...failure, retryCount: incoming.retryCount, lastRetryAt: incoming.lastRetryAt };
+    }
     return failure;
   }
   return newerFailure(incoming, saved) ? incoming : saved;
@@ -166,7 +172,7 @@ function conflictsWithRemoteBinding(current: Session, next: Session): boolean {
     && incoming.remoteSessionId !== prior.remoteSessionId;
 }
 
-function preserveRemoteBackendLineage(current: Session, next: Session, admissionTurnId?: string): Session {
+function preserveRemoteBackendLineage(current: Session, next: Session, ownerCandidates?: ReadonlySet<string>): Session {
   if (current.sessionId !== next.sessionId || !current.remoteBackendState) return next;
   const prior = current.remoteBackendState.generation;
   if (typeof prior !== 'number' || !Number.isFinite(prior)) return next;
@@ -183,15 +189,15 @@ function preserveRemoteBackendLineage(current: Session, next: Session, admission
     remoteBackendState: current.remoteBackendState,
     remoteRunnerUsage: current.remoteRunnerUsage,
     openTodos: current.openTodos,
-    activeTurnOwners: ownersWithNewProviderCommit(current, next, admissionTurnId),
+    activeTurnOwners: ownersWithNewProviderCommit(current, next, ownerCandidates),
     lastFailedTurn: failureOnRemoteConflict(current.lastFailedTurn, next.lastFailedTurn),
   };
 }
 
 /** Full local snapshots can lag both independently committed checkpoints.
  * Retiring a remote session advances its generation, so its cleared state wins. */
-function preserveSessionCheckpoints(current: Session, next: Session, admissionTurnId?: string): Session {
-  return preserveRemoteBackendLineage(current, preserveContractCheckpoint(current, next), admissionTurnId);
+function preserveSessionCheckpoints(current: Session, next: Session, ownerCandidates?: ReadonlySet<string>): Session {
+  return preserveRemoteBackendLineage(current, preserveContractCheckpoint(current, next), ownerCandidates);
 }
 
 const DURABLE_PRIMARY_INPUT_COMMIT_LIMIT = 64;
@@ -549,6 +555,7 @@ export function listValidDurablePrimarySessions(
 function mergePrimaryProjection(
   current: DurableSessionRecord | undefined,
   next: DurablePrimarySessionProjection,
+  ownerCandidates: ReadonlySet<string>,
 ): DurableJson {
   let previousAdmissions: DurablePrimarySessionAdmission[] = [];
   let previousControls: DurablePrimarySessionControl[] = [];
@@ -567,7 +574,7 @@ function mergePrimaryProjection(
         const mergedSession = preserveSessionCheckpoints(
           parsed.session,
           mergeEffortTaskConfirmations(parsed.session, nextSession),
-          next.admission.messageId,
+          ownerCandidates,
         );
         const admittedSession = settleCurrentAdmissionConfirmation(
           mergedSession,
@@ -1028,6 +1035,7 @@ export async function checkpointDurableLarkSession(input: {
   assertCurrent?: () => void;
 }): Promise<DurableLarkSessionCheckpointResult> {
   input.assertCurrent?.();
+  const ownerCandidates = providerOwnerCandidates(input.session, input.message.messageId);
   const initialCommitTurnIds = new Set(
     (input.session.durablePrimaryInputCommits ?? []).map(proof => proof.turnId),
   );
@@ -1055,7 +1063,7 @@ export async function checkpointDurableLarkSession(input: {
     // Preserve the exact admission/control envelope, including legacy optional
     // fields. Only this frozen Session snapshot belongs to the checkpoint.
     const value = mergeEffortTaskConfirmations(parsed.session, nextSession);
-    const saved = preserveSessionCheckpoints(parsed.session, value, input.message.messageId);
+    const saved = preserveSessionCheckpoints(parsed.session, value, ownerCandidates);
     return { ...object(current.value)!, session: cloneSession(saved) } as DurableJson;
   });
   input.assertCurrent?.();
@@ -1080,6 +1088,7 @@ export async function admitDurableLarkSession(input: {
    * predecessor proof; revalidated inside this final fenced CAS builder. */
   requireProvenSuccessor?: boolean;
 }): Promise<DurableLarkSessionAdmissionResult> {
+  const ownerCandidates = providerOwnerCandidates(input.session, input.message.messageId);
   const initialCommitTurnIds = new Set(
     (input.session.durablePrimaryInputCommits ?? []).map(proof => proof.turnId),
   );
@@ -1098,7 +1107,7 @@ export async function admitDurableLarkSession(input: {
           throw new Error('durable output cannot replace a foreign Session without exact predecessor proof');
         }
       }
-      return mergePrimaryProjection(current, next);
+      return mergePrimaryProjection(current, next, ownerCandidates);
     },
   );
   if (written.kind !== 'written' && written.kind !== 'unchanged') return written;

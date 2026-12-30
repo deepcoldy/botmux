@@ -27,6 +27,9 @@ export function tryDurableTakeover(
 }
 
 const REMOTE_ACTIVE_TURN_OWNER_LIMIT = 16;
+// Do not persist provenance. Only the live provider callback may vouch for
+// a sibling input when another message freezes the full Session first.
+const observedOwners = new WeakSet<object>();
 
 /** Persist only host-authenticated authority for a provider-committed turn.
  * The recovered-turn gate additionally requires the exact current commit proof,
@@ -45,6 +48,7 @@ export function rememberRemoteActiveTurnOwner(
     ...(active.userPrompt ? { userPrompt: active.userPrompt } : {}),
     recordedAtMs,
   };
+  observedOwners.add(entry);
   ds.session.activeTurnOwners = [
     ...(ds.session.activeTurnOwners ?? []).filter(owner => owner.turnId !== active.turnId),
     entry,
@@ -52,22 +56,34 @@ export function rememberRemoteActiveTurnOwner(
   return true;
 }
 
-/**
- * A stale remote snapshot can still carry a new provider commit for the
- * exact input being admitted. Import only that input's owner, never the old
- * ledger. Replaying a proof must not restore an owner retired at terminal.
- */
+/** Capture before JSON cloning strips the distinction between live owner
+ * observations and unrelated history restored from a stale snapshot. */
+export function providerOwnerCandidates(session: Session, messageId: string): ReadonlySet<string> {
+  const ids = new Set([messageId]);
+  for (const owner of session.activeTurnOwners ?? []) {
+    if (observedOwners.has(owner)) ids.add(owner.turnId);
+  }
+  return ids;
+}
+
+/** Add owners only alongside a new provider commit. Replaying a proof must
+ * never restore a retired owner, even when the original writer retries. */
 export function ownersWithNewProviderCommit(
-  current: Session, next: Session, turnId?: string,
+  current: Session, next: Session, candidates?: ReadonlySet<string>,
 ): Session['activeTurnOwners'] {
   const saved = current.activeTurnOwners;
-  if (!turnId || saved?.some(owner => owner.turnId === turnId)
-    || current.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
-    || !next.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)) return saved;
-  const owner = next.activeTurnOwners?.find(entry => entry.turnId === turnId);
-  if (!owner || !current.larkAppId || owner.caller?.requestLarkAppId !== current.larkAppId
-    || (owner.controller && owner.controller.requestLarkAppId !== current.larkAppId)) return saved;
-  return [...(saved ?? []), owner].slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
+  if (!candidates || !current.larkAppId || !next.activeTurnOwners?.length) return saved;
+  const merged = [...(saved ?? [])];
+  for (const owner of next.activeTurnOwners) {
+    const { turnId } = owner;
+    if (!candidates.has(turnId) || merged.some(entry => entry.turnId === turnId)
+      || current.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
+      || !next.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
+      || owner.caller?.requestLarkAppId !== current.larkAppId
+      || (owner.controller && owner.controller.requestLarkAppId !== current.larkAppId)) continue;
+    merged.push(owner);
+  }
+  return merged.length === (saved?.length ?? 0) ? saved : merged.slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
 }
 
 /** Restore authority only for the exact provider-owned turn being recovered.
