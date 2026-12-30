@@ -142,3 +142,26 @@ it('only admits opted-in internal platform turns and honors the group read polic
   expect(direct.body).toContain('visible-answer');
   expect(await run(event, personal, 'codex-app')).toEqual(direct);
 });
+
+it.each(['image', 'group', 'revoked'] as const)('preserves topic text on slow optional reads but rechecks access (%s)', async kind => {
+  vi.useFakeTimers();
+  try {
+    const api = fixtures();
+    api[kind === 'group' ? 'group' : 'image'].mockImplementation(() => new Promise<never>(() => {}));
+    const allowed = vi.fn(async () => kind !== 'revoked').mockResolvedValueOnce(true);
+    const result = publicConversation(turn, allowed, () => api);
+    await vi.advanceTimersByTimeAsync(8000);
+    const memory = await result;
+    if (kind === 'revoked') expect(memory).toEqual({ body: '', images: [] });
+    else expect(memory.body).toContain('ConnectError');
+    expect(allowed).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
+});
+
+it('retries a transient failure in the same topic', async () => {
+  const api = fixtures();
+  api.thread.mockRejectedValueOnce(new Error('timeout'));
+  const memory = await publicConversation(turn, async () => true, () => api);
+  expect(api.thread.mock.calls).toEqual([[turn.thread], [turn.thread]]);
+  expect(memory.body).toContain('visible-answer');
+});
