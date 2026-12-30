@@ -13311,7 +13311,8 @@ async function cmdHistory(rest: string[]): Promise<void> {
         retrieval: {
           ...retrieval,
           requestedLimit: limit,
-          countLimitReached: effectivePartialGap ? false : (window?.countLimitReached ?? raw.length >= limit),
+          countLimitReached: (effectivePartialGap || ambientBoundaryIncomplete)
+            ? false : (window?.countLimitReached ?? raw.length >= limit),
           ...(effectivePartialMeta.partialRead ? { partialRead: effectivePartialMeta.partialRead, olderMessagesMayBeMissing: true } : {}),
         },
         rangeHint,
@@ -13368,7 +13369,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
             retrieval: {
               ...fallback.retrieval,
               requestedLimit: limit,
-              countLimitReached: partialGap ? false : raw.length >= limit,
+              countLimitReached: (partialGap || ambientBoundaryIncomplete) ? false : raw.length >= limit,
               ...(partialMeta.partialRead ? { partialRead: partialMeta.partialRead, olderMessagesMayBeMissing: true } : {}),
             },
             ...(partialMeta.partialReadHint ? { partialReadHint: partialMeta.partialReadHint } : {}),

@@ -1200,13 +1200,14 @@ describe('Lark topic history partial-read recovery against real HTTP client and 
       SESSION_DATA_DIR: dataDir,
       BOTMUX_CONFIG_PATH: botsConfigPath,
     };
-    const ambRun = await runCliAsync(['history', '--scope', 'ambient', '--limit', '10', '--session-id', session.sessionId], childEnv);
+    const ambRun = await runCliAsync(['history', '--scope', 'ambient', '--limit', '1', '--session-id', session.sessionId], childEnv);
     expect(ambRun.status, ambRun.stderr).toBe(0);
     const ambJson = JSON.parse(ambRun.stdout);
     expect(ambJson.total).toBe(1);
     expect(ambJson.messages[0].messageId).toBe('om_amb_only');
     expect(ambJson.incomplete).toBe(true);
     expect(ambJson.ambient.rootTimestampUnavailable).toBe(true);
+    expect(ambJson.retrieval.countLimitReached).toBe(false);
     expect(ambJson.retrieval.partialRead).toBeUndefined();
     expect(ambJson.partialReadHint).toContain('ambient');
   });
