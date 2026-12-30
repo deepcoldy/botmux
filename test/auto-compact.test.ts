@@ -4,6 +4,7 @@ import {
   AUTO_COMPACT_RESTART_HOLD_MAX_MS,
   AutoCompactCoordinator,
   autoCompactBlockers,
+  autoCompactBlockingBlockers,
   formatAutoCompactSkipLog,
   isAutoCompactEligible,
   isStaleTakeoverExitToken,
@@ -1447,7 +1448,6 @@ describe('isAutoCompactEligible', () => {
     ['usageLimited', true],
     ['agentAttention', true],
     ['finalDeliveriesInFlight', 1],
-    ['backgroundTaskCount', 1],
     ['awaySummaryPending', true],
     ['adopted', true],
     ['headless', true],
@@ -1460,6 +1460,22 @@ describe('isAutoCompactEligible', () => {
       expect(isAutoCompactEligible({ ...eligible, [key]: value })).toBe(false);
     },
   );
+
+  it('admits background work on an idle session: /compact rewrites the conversation, not the CLI process', () => {
+    // A CI / release watcher shell (or a Monitor, or an earlier prompt's
+    // background agent) lives in the CLI process. The tasks keep running and
+    // their notification is delivered into the compacted conversation as
+    // before. Waiting for them kept a watcher that runs for hours from ever
+    // being compacted.
+    expect(isAutoCompactEligible({ ...eligible, backgroundTaskCount: 1 })).toBe(true);
+    expect(autoCompactBlockers({ ...eligible, backgroundTaskCount: 1 })).toEqual(['background_tasks']);
+    expect(autoCompactBlockingBlockers({ ...eligible, backgroundTaskCount: 1 })).toEqual([]);
+    // A busy session is still never compacted, background work or not.
+    expect(isAutoCompactEligible({ ...eligible, backgroundTaskCount: 1, idle: false })).toBe(false);
+    // A human gate is never tolerated.
+    expect(isAutoCompactEligible({ ...eligible, backgroundTaskCount: 1, pendingAsk: true })).toBe(false);
+    expect(isAutoCompactEligible({ ...eligible, backgroundTaskCount: 1, awaitingAuthorization: true })).toBe(false);
+  });
 });
 
 describe('away-summary maintenance deferral', () => {
@@ -1742,7 +1758,9 @@ describe('auto-compact unattended worker write gate', () => {
     expect(workerPool).toContain('settleAutoCompactSafeComposerRefusal(ds, msg)');
     expect(daemon).toContain('autoCompactCoordinator.cancel(session.sessionId)');
     // Fire-time blocker projection + one-line skip diagnostics feed the coordinator.
-    expect(daemon).toContain('blockers: () => autoCompactBlockers(autoCompactSnapshot(ds))');
+    // The projection is the blocking view (the tolerated exclusions are already
+    // out of the way), so the skip log names only what really held it back.
+    expect(daemon).toContain('blockers: () => autoCompactBlockingBlockers(autoCompactSnapshot(ds))');
     expect(daemon).toContain('formatAutoCompactSkipLog(event)');
     // Three exit/transfer boundaries tear down via the generation-token
     // cancelArm call text: onCliExit, onWorkerExit, onTransferDetach. The

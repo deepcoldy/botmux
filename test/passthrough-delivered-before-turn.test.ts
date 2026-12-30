@@ -113,6 +113,24 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     expect(complete('om_next')).toBe(true);
   });
 
+  it.each(['thread', 'chat'] as const)('keeps a %s listener open while background work is still running', scope => {
+    // A turn that ended while a background task keeps running is idle (the
+    // model processes nothing), but the background work dies with the CLI —
+    // the session must not be closed out from under it.
+    const ds = liveSession();
+    ds.scope = ds.session.scope = scope;
+    ds.session.messageListenerAutoClose = true;
+    rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
+    expect(recordMessageListenerTurnTerminal(ds, { turnId: 'om_business', status: 'completed' }, ds.workerGeneration)).toBe(true);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_business')).toBe(true);
+
+    ds.backgroundTaskCount = 1;
+    expect(canAutoCloseMessageListenerSession(ds, 'om_business')).toBe(false);
+
+    ds.backgroundTaskCount = 0;
+    expect(canAutoCloseMessageListenerSession(ds, 'om_business')).toBe(true);
+  });
+
   it.each(['thread', 'chat'] as const)('rejects a historical raw completion when a %s listener reuses its turn ID on a new worker', scope => {
     const ds = liveSession();
     ds.scope = ds.session.scope = scope;
