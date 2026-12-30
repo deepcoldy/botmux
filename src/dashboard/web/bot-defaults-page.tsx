@@ -11627,21 +11627,21 @@ export function CardBehaviorSection(props: {
               void savePatch({ streamingCardAutoTitle: checked }, 'auto-title', () => setAutoTitle(previous));
             }}
           />
-          {autoTitle && (
-            <ToggleRow
-              checked={sharedTopicAiTitle}
-              disabled={busy !== null}
-              supported={!props.supportedFields} dataAction="toggle-streaming-card-shared-topic-ai-title"
-              title={tr('botDefaults.streamingCardSharedTopicAiTitle')}
-              description={tr('botDefaults.streamingCardSharedTopicAiTitleDescription')}
-              help={tr('botDefaults.streamingCardSharedTopicAiTitleHelp')}
-              onChange={checked => {
-                const previous = sharedTopicAiTitle;
-                setSharedTopicAiTitle(checked);
-                void savePatch({ streamingCardSharedTopicAiTitle: checked }, 'shared-topic-ai-title', () => setSharedTopicAiTitle(previous));
-              }}
-            />
-          )}
+          {/* Keep the row mounted (disabled) when the parent switch is off so
+              the ⌘K field deep link always lands on a reachable control. */}
+          <ToggleRow
+            checked={sharedTopicAiTitle}
+            disabled={busy !== null || !autoTitle}
+            supported={!props.supportedFields} dataAction="toggle-streaming-card-shared-topic-ai-title"
+            title={tr('botDefaults.streamingCardSharedTopicAiTitle')}
+            description={tr('botDefaults.streamingCardSharedTopicAiTitleDescription')}
+            help={tr('botDefaults.streamingCardSharedTopicAiTitleHelp')}
+            onChange={checked => {
+              const previous = sharedTopicAiTitle;
+              setSharedTopicAiTitle(checked);
+              void savePatch({ streamingCardSharedTopicAiTitle: checked }, 'shared-topic-ai-title', () => setSharedTopicAiTitle(previous));
+            }}
+          />
           <div className="bd-card-button-grid" data-card-button-grid>
             {buttonOptions.map(option => {
               const visible = !hiddenButtons.includes(option.id);

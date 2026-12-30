@@ -64,7 +64,10 @@ describe('streamingCardAutoTitle Dashboard toggle', () => {
     });
     const findSubToggle = () => renderer.root.findAllByProps({ 'data-action': 'toggle-streaming-card-shared-topic-ai-title' });
     try {
-      expect(findSubToggle()).toHaveLength(0);
+      // The dependent row stays mounted (disabled) so the ⌘K field deep link
+      // always lands on it; it is only operable once auto title is enabled.
+      expect(findSubToggle()).toHaveLength(1);
+      expect(findSubToggle()[0].props.disabled).toBe(true);
 
       await act(async () => renderer.update(React.createElement(CardBehaviorSection, {
         bot: { ...bot, streamingCardAutoTitle: true },
@@ -72,6 +75,7 @@ describe('streamingCardAutoTitle Dashboard toggle', () => {
       })));
       expect(findSubToggle()).toHaveLength(1);
       expect(findSubToggle()[0].props.checked).toBe(false);
+      expect(findSubToggle()[0].props.disabled).toBe(false);
 
       await act(async () => findSubToggle()[0].props.onChange({ currentTarget: { checked: true } }));
       expect(putCardPref).toHaveBeenLastCalledWith({ streamingCardSharedTopicAiTitle: true });
