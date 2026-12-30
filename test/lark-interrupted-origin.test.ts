@@ -4586,7 +4586,33 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       inThread: true,
       sourceMessageId: 'om_unrelated_thread',
     });
-    // Turn D: plain message belonging to a different chatId (cross-chat mismatch).
+    // Turn D: native-topic seed. Its target is plain because the seed has
+    // thread_id but no root_id; it must not be treated as a top-level message.
+    beginReplyTargetTurn(ds, undefined, 'om_native_seed', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_seed',
+    });
+    beginReplyTargetTurn(ds, 'om_native_seed', 'om_native_reply', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_reply',
+    });
+    // Legacy rows predate `inThread`; unknown evidence fails closed.
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      om_legacy_plain: {
+        target: { mode: 'plain', chatId: 'oc_p2p_promote' },
+        sourceMessageId: 'om_legacy_plain',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_legacy_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_legacy_plain' },
+        sourceMessageId: 'om_legacy_thread',
+        requesterOpenId: 'ou_user_a',
+      },
+    };
+    // Turn E: plain message belonging to a different chatId (cross-chat mismatch).
     ds.session.turnReplyContexts = {
       ...ds.session.turnReplyContexts,
       om_foreign_plain: {
@@ -4608,6 +4634,9 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     expect(sameTurnConversation(ds, 'om_thread_followup', 'om_plain_file')).toBe(false);
     // Unrelated thread root MUST remain false.
     expect(sameTurnConversation(ds, 'om_plain_file', 'om_unrelated_thread')).toBe(false);
+    // Native-topic seeds and legacy rows without explicit top-level evidence stay false.
+    expect(sameTurnConversation(ds, 'om_native_seed', 'om_native_reply')).toBe(false);
+    expect(sameTurnConversation(ds, 'om_legacy_plain', 'om_legacy_thread')).toBe(false);
     // Mismatched plain chatId MUST remain false.
     expect(sameTurnConversation(ds, 'om_foreign_plain', 'om_foreign_thread')).toBe(false);
 
@@ -4669,25 +4698,46 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     } as any;
     expect(codexAppSupersededHeadMatchesSuccessor(ds, headEntry, threadFollowUpEntry)).toBe(true);
     expect(codexAppSupersededHeadMatchesSuccessor(ds, threadFollowUpEntry, headEntry)).toBe(false);
+    const nativeSeedEntry = {
+      ...headEntry,
+      turnId: 'om_native_seed',
+    };
+    const nativeReplyEntry = {
+      ...threadFollowUpEntry,
+      turnId: 'om_native_reply',
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_native_seed' },
+    };
+    const legacyPlainEntry = {
+      ...headEntry,
+      turnId: 'om_legacy_plain',
+    };
+    const legacyThreadEntry = {
+      ...threadFollowUpEntry,
+      turnId: 'om_legacy_thread',
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_legacy_plain' },
+    };
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, nativeSeedEntry, nativeReplyEntry)).toBe(false);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, legacyPlainEntry, legacyThreadEntry)).toBe(false);
     ds.session.codexAppDispatchLedger = [headEntry];
     expect(scopeCodexAppSteerPolicyForSession(ds, { codexAppSteerable: true }, threadFollowUpEntry))
       .toEqual({ codexAppReceiveSteer: true });
 
-    // 4. Borrowed final eligibility honors the same one-way promotion direction,
-    //    and cross-chat origin mismatch stays strictly isolated.
+    // 4. Borrowed final eligibility follows the worker metadata direction:
+    //    the thread successor terminal carries the plain predecessor's source ID.
+    //    The reverse orientation remains isolated, as do unrelated threads.
     expect(isSupersededFinalDeliveryEligible(ds, {
-      turnId: 'om_plain_file',
+      turnId: 'om_thread_followup',
       supersededFinalDelivered: true,
-      supersededFinalSourceTurnId: 'om_thread_followup',
+      supersededFinalSourceTurnId: 'om_plain_file',
       status: 'completed',
       hasOwnFinal: false,
       requiresReplyUnanswered: false,
       hasOwnFinalCard: false,
     })).toBe(true);
     expect(isSupersededFinalDeliveryEligible(ds, {
-      turnId: 'om_thread_followup',
+      turnId: 'om_plain_file',
       supersededFinalDelivered: true,
-      supersededFinalSourceTurnId: 'om_plain_file',
+      supersededFinalSourceTurnId: 'om_thread_followup',
       status: 'completed',
       hasOwnFinal: false,
       requiresReplyUnanswered: false,
@@ -4722,5 +4772,81 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
       ...threadFollowUpEntry,
       turnId: 'om_thread_cross_chat',
     })).toBe(false);
+  });
+
+  it('native-topic seed recorded as plain with inThread=true keeps the legacy interruption card', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_native_seed',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_native_seed', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_seed',
+    });
+    const worker = bootSession(ds, 'om_native_seed', 'antigravity');
+    beginReplyTargetTurn(ds, 'om_native_seed', 'om_native_reply', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_reply',
+    });
+    sessionStore.updateSession(ds.session);
+    expect(sendWorkerInput(ds, 'reply inside native topic', 'om_native_reply')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_native_reply' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_native_reply' });
+    await drainAsync();
+    postedReplies = [];
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_native_seed',
+      successorTurnId: 'om_native_reply',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_native_seed' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('thread successor terminal can borrow the promoted plain predecessor final in worker metadata direction', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_UNIFIED,
+      cliId: 'codex',
+      scope: 'chat',
+      chatId: 'oc_final_promote',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_plain_final', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_plain_final',
+    });
+    const worker = bootSession(ds, 'om_plain_final', 'codex');
+    beginReplyTargetTurn(ds, 'om_plain_final', 'om_thread_final', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_thread_final',
+    });
+    sessionStore.updateSession(ds.session);
+    expect(sendWorkerInput(ds, 'follow-up in promoted thread', 'om_thread_final')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_thread_final' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_thread_final' });
+
+    const store = new TurnReplyCardStore(dataDir);
+    await updateTurnReplyCard(ds, 'om_thread_final', { kind: 'start' }, async () => 'om_card_thread_final');
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_thread_final',
+      status: 'completed',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_plain_final',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+
+    await vi.waitFor(() => {
+      const record = store.read(replyCardKey(ds, 'om_thread_final'));
+      expect(record?.externalFinal).toBe(true);
+    }, { timeout: 3_000, interval: 20 });
   });
 });

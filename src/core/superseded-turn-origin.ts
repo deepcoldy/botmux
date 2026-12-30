@@ -18,7 +18,7 @@ import { TurnSendLedger } from '../services/turn-send-ledger.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { parseHintTurnId } from './decision-board/hint-turn-id.js';
 import { parseReplyMessageTarget } from './reply-message.js';
-import { replyTargetKey } from './reply-target.js';
+import { chatSessionAnsweredRootAtTopLevel, replyTargetKey } from './reply-target.js';
 import { sameChatReplyDestination, samePrivateReplySender } from './turn-absorption.js';
 import { isHttpVirtualSession, type DaemonSession } from './types.js';
 
@@ -103,13 +103,25 @@ function isChatScopedSession(
  *  directly to `om_A` and therefore cover `plain(om_A)`, whereas a later
  *  top-level `plain` message does NOT land inside an existing `thread(om_A)`. */
 function isPlainRootPromotedToThread(
-  ds: Pick<DaemonSession, 'chatId' | 'session'>,
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
   plainTurnId: string,
   plainTarget: FrozenSessionReplyTarget | undefined,
   threadTarget: FrozenSessionReplyTarget | undefined,
 ): boolean {
   if (!plainTarget || !threadTarget) return false;
   if (plainTarget.mode !== 'plain' || threadTarget.mode !== 'thread') return false;
+  // `mode: 'plain'` also covers native-topic seeds whose opening message carries
+  // thread_id but no root_id. Only an explicit top-level record (`inThread === false`)
+  // is the promoted root; missing/legacy evidence stays fail-closed.
+  if (!chatSessionAnsweredRootAtTopLevel(
+    {
+      scope: ds.scope ?? ds.session?.scope,
+      turnReplyContexts: ds.session.turnReplyContexts,
+    },
+    plainTurnId,
+  )) {
+    return false;
+  }
   const sessionChatId = ds.chatId ?? ds.session?.chatId;
   if (!sessionChatId || plainTarget.chatId !== sessionChatId) return false;
   const plainSourceId = ds.session.turnReplyContexts?.[plainTurnId]?.sourceMessageId
@@ -170,7 +182,7 @@ export function isSupersededFinalDeliveryEligible(
   if (input.hasOwnFinal) return true;
   if (turnHasCrossChatOrigin(ds, input.turnId)) return false;
   if (input.supersededFinalSourceTurnId && input.supersededFinalSourceTurnId !== input.turnId) {
-    return sameTurnConversation(ds, input.turnId, input.supersededFinalSourceTurnId);
+    return sameTurnConversation(ds, input.supersededFinalSourceTurnId, input.turnId);
   }
   // Without an explicit source turnId, only a single-destination session without
   // private-reply splitting can safely assume the predecessor addressed the same user.
