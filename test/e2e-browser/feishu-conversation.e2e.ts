@@ -108,9 +108,10 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * Ownership is established from the live topic panel, not the probe root
  * (whose messages Feishu virtualizes away):
  *  1. collect visible topic composers (hidden stale composers ignored);
- *  2. pick the lowest composer as the active surface; an equal-bottom tie is
- *     resolved only when the probe tag uniquely anchors a title panel, and a
- *     panel containing multiple composers stays fail closed;
+ *  2. pick the lowest composer as the active surface; a same-bottom tie is
+ *     resolved only between nested panels that all still render the probe
+ *     tag, while independent sibling panels or multiple composers in one
+ *     panel stay fail closed;
  *  3. only accept visible `/status` echoes inside that panel.
  * If the header/panel cannot be established (or no panel echo is mounted),
  * return '' and fail closed; there is deliberately no global echo fallback
@@ -224,24 +225,34 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
 
   candidates.sort((a, b) => b.bottom - a.bottom);
   const activeBottom = candidates[0].bottom;
-  const tied = candidates.filter((candidate) => candidate.bottom >= activeBottom - 4);
+  // Strict 4px boundary: a gap of exactly 4px is a unique lower composer,
+  // matching the pre-existing same-bottom tie semantics.
+  const tied = candidates.filter((candidate) => Math.abs(candidate.bottom - activeBottom) < 4);
 
   let active = tied[0];
   if (tied.length > 1) {
     // Same-bottom layout (background conversation + current topic side panel).
-    // Absolute DOM depth is not evidence of ownership: a meaningless wrapper
-    // can make a background panel deeper. The probe tag names this probe's own
-    // panel; only panels containing it are eligible, and the deepest eligible
-    // one (closest ancestor of the tag) wins. Without tag evidence or with a
-    // tie, fail closed rather than guess.
+    // Absolute DOM depth is only meaningful between NESTED panels of one
+    // anchored surface (the shared outer area vs the topic side panel).
+    // Independent sibling panels can be reordered/deepened by meaningless
+    // wrappers, so they cannot be disambiguated by depth and fail closed.
     if (tied.some((candidate) => !candidate.panel)) return '';
     if (tagNodes.length === 0) return '';
     // Panels virtualize independently: a surviving tag copy in one panel does
     // not prove that panel is current once the other copy is gone. Require the
-    // tag to still render in EVERY tied panel before using depth to pick the
-    // unique deepest one; otherwise fail closed instead of reading history.
+    // tag to still render in EVERY tied panel before using nesting/depth.
     if (tied.some((candidate) =>
       !tagNodes.some((node) => candidate.panel.contains(node)))) return '';
+    const tiedPanels = tied.map((candidate) => candidate.panel);
+    for (let i = 0; i < tiedPanels.length; i += 1) {
+      for (let j = i + 1; j < tiedPanels.length; j += 1) {
+        const panelA = tiedPanels[i];
+        const panelB = tiedPanels[j];
+        if (panelA !== panelB && !panelA.contains(panelB) && !panelB.contains(panelA)) {
+          return '';
+        }
+      }
+    }
     let deepest = tied[0];
     for (const candidate of tied.slice(1)) {
       if (depthOf(candidate.panel) > depthOf(deepest.panel)) deepest = candidate;
