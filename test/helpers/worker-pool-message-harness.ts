@@ -351,13 +351,6 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
       endSession: () => {},
     };
   }
-  if (!('personalSubstituteReminders' in scope)) {
-    scope.personalSubstituteReminders = {
-      begin: () => {},
-      end: () => {},
-      endSession: () => {},
-    };
-  }
   if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
   if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
   if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;
@@ -366,7 +359,6 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.substituteOwnerDeliveryDecision = () => 'not_requested';
   }
   if (!('resolveEffectiveSubstituteMode' in scope)) scope.resolveEffectiveSubstituteMode = () => undefined;
-  if (!('isPersonalSubstituteChatPaused' in scope)) scope.isPersonalSubstituteChatPaused = () => false;
   if (!('substituteOwnerTextRequestExceedsLimit' in scope)) {
     scope.substituteOwnerTextRequestExceedsLimit = () => false;
   }

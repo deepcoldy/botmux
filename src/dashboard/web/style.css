@@ -19485,12 +19485,21 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-policy-grid,
 .personal-substitute-two-column,
-.personal-substitute-toggle-grid {
+.personal-substitute-group-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   min-width: 0;
   align-items: start;
+}
+
+.settings-personal-substitute > .personal-substitute-policy-grid,
+.personal-substitute-group-columns {
+  align-items: stretch;
+}
+
+.personal-substitute-column {
+  min-width: 0;
 }
 
 .personal-substitute-two-column .settings-field-row > .settings-help {
@@ -19507,8 +19516,10 @@ form.dashboard-toolbar > input[type="text"]:focus {
   background: color-mix(in srgb, var(--surface-muted, var(--surface)) 58%, transparent);
 }
 
-.personal-substitute-group-scopes,
-.personal-substitute-group-safety,
+.personal-substitute-group-target,
+.personal-substitute-group-core,
+.personal-substitute-group-identities,
+.personal-substitute-group-reply,
 .personal-substitute-advanced-launcher {
   grid-column: 1 / -1;
 }
@@ -19522,14 +19533,6 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-group > .settings-help {
   margin: 0 0 10px;
-}
-
-.personal-substitute-toggle-grid {
-  margin-bottom: 14px;
-}
-
-.personal-substitute-toggle-grid .toggle-row {
-  min-width: 0;
 }
 
 .personal-substitute-field {
@@ -19550,6 +19553,18 @@ form.dashboard-toolbar > input[type="text"]:focus {
 .personal-substitute-field textarea {
   resize: vertical;
   line-height: 1.55;
+}
+
+.personal-substitute-hours-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.personal-substitute-hours-row > button {
+  margin-bottom: 10px;
 }
 
 .personal-substitute-bot-meta {
@@ -19772,12 +19787,12 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-platform-status {
   display: grid;
-  gap: 10px;
+  gap: 7px;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
-  margin: 10px 0;
-  padding: 12px;
+  margin: 8px 0;
+  padding: 10px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-md, 10px);
   background: var(--surface);
@@ -19794,20 +19809,28 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-platform-probe {
   display: grid;
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
 
 .personal-substitute-platform-probe > div {
   display: grid;
-  gap: 7px;
+  align-content: start;
+  gap: 5px;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
-  padding: 9px 10px;
+  padding: 7px 8px;
   border-radius: 8px;
   background: var(--surface-muted, var(--surface));
+}
+
+.personal-substitute-platform-probe > [data-probe="failure"],
+.personal-substitute-platform-probe > .personal-substitute-platform-fallback,
+.personal-substitute-platform-probe > .personal-substitute-platform-scope-error {
+  grid-column: 1 / -1;
 }
 
 .personal-substitute-platform-probe-header {
@@ -19815,7 +19838,7 @@ form.dashboard-toolbar > input[type="text"]:focus {
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 6px 12px;
+  gap: 4px 8px;
   min-width: 0;
   max-width: 100%;
 }
@@ -20084,7 +20107,6 @@ form.dashboard-toolbar > input[type="text"]:focus {
   max-width: calc(100vw - 32px);
   height: calc(100vh - 32px);
   height: calc(100dvh - 32px);
-  max-height: 900px;
   overflow: hidden;
 }
 
@@ -20204,15 +20226,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
 @media (max-width: 760px) {
   .personal-substitute-policy-grid,
   .personal-substitute-two-column,
-  .personal-substitute-toggle-grid,
+  .personal-substitute-group-columns,
+  .personal-substitute-hours-row,
+  .personal-substitute-platform-probe,
   .personal-substitute-transport-options {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .personal-substitute-group-target,
-  .personal-substitute-group-scopes,
-  .personal-substitute-group-safety {
-    grid-column: auto;
   }
 
   .personal-substitute-target-row {

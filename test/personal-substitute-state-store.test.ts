@@ -3,19 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  isPersonalSubstituteChatPaused,
-  notePersonalSubstituteOwnerSpoke,
-  notePersonalSubstituteOwnerSpokeAliases,
-  personalSubstituteOwnerSpokeAt,
-  setPersonalSubstituteChatPaused,
   notePersonalSubstituteOwnerMessage,
   notePersonalSubstituteOwnerMessageAliases,
   isPersonalSubstituteOwnerMessage,
   notePersonalSubstituteOwnerOutbound,
   commitPersonalSubstituteOwnerOutbound,
   isPersonalSubstituteOwnerOutboundEcho,
-  getPersonalSubstituteOwnerPresenceObservation,
-  recordPersonalSubstituteOwnerPresenceObservation,
 } from '../src/services/personal-substitute-state-store.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
@@ -42,7 +35,7 @@ function noteCommittedPersonal(...args: Parameters<typeof notePersonalSubstitute
   expect(commitPersonalSubstituteOwnerOutbound(handle)).toBe(true);
 }
 
-describe('personal substitute per-chat state store', () => {
+describe('personal substitute owner echo state store', () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-personal-substitute-state-'));
@@ -51,28 +44,6 @@ describe('personal substitute per-chat state store', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('prunes owner presence observations in inactive chats during later writes', () => {
-    const oldAt = NOW - 9 * 24 * 60 * 60_000;
-    recordPersonalSubstituteOwnerPresenceObservation(
-      'cli_a', ['oc_old'], 'om_old', oldAt, undefined, NOW,
-    );
-    recordPersonalSubstituteOwnerPresenceObservation(
-      'cli_a', ['oc_new'], 'om_new', NOW, undefined, NOW,
-    );
-    expect(getPersonalSubstituteOwnerPresenceObservation('cli_a', ['oc_old'], 'om_old')).toBeUndefined();
-    expect(getPersonalSubstituteOwnerPresenceObservation('cli_a', ['oc_new'], 'om_new'))
-      .toEqual({ at: NOW });
-  });
-
-  it('persists manual pause independently per Bot/chat until explicit resume', () => {
-    setPersonalSubstituteChatPaused('cli_a', 'oc_1', true);
-    expect(isPersonalSubstituteChatPaused('cli_a', 'oc_1')).toBe(true);
-    expect(isPersonalSubstituteChatPaused('cli_a', 'oc_2')).toBe(false);
-    expect(isPersonalSubstituteChatPaused('cli_b', 'oc_1')).toBe(false);
-    setPersonalSubstituteChatPaused('cli_a', 'oc_1', false);
-    expect(isPersonalSubstituteChatPaused('cli_a', 'oc_1')).toBe(false);
   });
 
   it('matches card structure or complete projections across a restart, scoped to owner, aliases and time', () => {
@@ -124,42 +95,6 @@ describe('personal substitute per-chat state store', () => {
     expect(matches(content)).toBe(false);
     expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_open', '90001')).toBe(true);
     expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_open')).toBe(true);
-  });
-
-  it('uses event time, never lets an old replay create a fresh presence window', () => {
-    notePersonalSubstituteOwnerSpoke('cli_a', 'oc_1', NOW - 2 * 60 * 60_000, NOW);
-    expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW - 2 * 60 * 60_000);
-    notePersonalSubstituteOwnerSpoke('cli_a', 'oc_1', NOW + 60_000, NOW);
-    expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW);
-  });
-
-  it('updates every owner-presence alias in one mutation', () => {
-    notePersonalSubstituteOwnerSpokeAliases('cli_a', ['oc_1', '70001', 'oc_1'], NOW, NOW);
-    expect(personalSubstituteOwnerSpokeAt('cli_a', 'oc_1')).toBe(NOW);
-    expect(personalSubstituteOwnerSpokeAt('cli_a', '70001')).toBe(NOW);
-  });
-
-  it('does not expose the first alias when a later alias encounters a write fault', () => {
-    const path = join(dir, 'personal-substitute-state.json');
-    notePersonalSubstituteOwnerSpoke('cli_seed', 'oc_seed', NOW, NOW);
-    // Controlled interleaving without module mocks: an atomic implementation
-    // consumes this iterable before its only write. A per-alias loop performs
-    // the first write before iteration resumes and therefore leaves half state.
-    const faultAliases = {
-      filter(predicate: (value: string) => boolean) {
-        return [...faultAliases].filter(predicate);
-      },
-      *[Symbol.iterator]() {
-        yield 'oc_first';
-        rmSync(path, { force: true });
-        mkdirSync(path);
-        yield '70002';
-      },
-    } as unknown as readonly string[];
-    expect(() => notePersonalSubstituteOwnerSpokeAliases('cli_fault', faultAliases, NOW, NOW)).toThrow();
-    rmSync(path, { recursive: true });
-    expect(personalSubstituteOwnerSpokeAt('cli_fault', 'oc_first')).toBeUndefined();
-    expect(personalSubstituteOwnerSpokeAt('cli_fault', '70002')).toBeUndefined();
   });
 
   it('persists provider message IDs as signature-independent echo evidence', () => {
@@ -428,10 +363,10 @@ describe('personal substitute per-chat state store', () => {
   it('fails closed on a genuinely cold malformed-store read', () => {
     writeFileSync(join(dir, 'personal-substitute-state.json'), '{broken');
     const child = spawnSyncTsEvalWithRepoImports(`
-      import { isPersonalSubstituteChatPaused } from './src/services/personal-substitute-state-store.js';
+      import { isPersonalSubstituteOwnerMessage } from './src/services/personal-substitute-state-store.js';
       try {
-        const paused = isPersonalSubstituteChatPaused('cli_a', 'oc_1');
-        console.log(JSON.stringify({ paused }));
+        const known = isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_owner');
+        console.log(JSON.stringify({ known }));
       } catch (error) {
         console.log(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
       }
@@ -440,15 +375,44 @@ describe('personal substitute per-chat state store', () => {
     expect(JSON.parse(child.stdout.trim())).toEqual({ error: 'personal_substitute_state_unavailable' });
   });
 
-  it('rejects a syntactically valid but shape-corrupt pause list on a cold read', () => {
-    writeFileSync(join(dir, 'personal-substitute-state.json'), JSON.stringify({ paused: { cli_a: 'oc_1' } }));
-    expect(() => isPersonalSubstituteChatPaused('cli_a', 'oc_1')).toThrow('personal_substitute_state_unavailable');
+  it('ignores malformed retired pause and owner-presence sections without hiding valid echo evidence', () => {
+    writeFileSync(join(dir, 'personal-substitute-state.json'), JSON.stringify({
+      schemaVersion: 1,
+      paused: { cli_a: 'oc_1' },
+      ownerSpokeAt: { cli_a: { oc_1: 'not-a-timestamp' } },
+      ownerPresence: { cli_a: ['not-an-observation'] },
+      ownerMessages: {
+        cli_a: { om_retired_sections: { chatId: 'oc_1', sentAt: NOW } },
+      },
+      ownerOutbox: {
+        cli_a: {
+          'good-text': {
+            chatIds: ['oc_1'], msgType: 'text', contentKey: JSON.stringify('heal'),
+            createdAt: NOW, owner: { openId: 'ou_owner' },
+          },
+        },
+      },
+    }));
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import {
+        isPersonalSubstituteOwnerMessage,
+        isPersonalSubstituteOwnerOutboundEcho,
+      } from './src/services/personal-substitute-state-store.js';
+      const message = isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_retired_sections');
+      const echo = isPersonalSubstituteOwnerOutboundEcho('cli_a', {
+        msg_type: 'text', chat_id: 'oc_1',
+        content: JSON.stringify({ text: 'heal' }), create_time: String(${NOW}),
+      }, { sender_type: 'user', sender_id: { open_id: 'ou_owner' } });
+      console.log(JSON.stringify({ message, echo }));
+    `, { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dir }, encoding: 'utf8' });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toEqual({ message: true, echo: true });
   });
 
-  it('retains the last valid paused state if a later disk read is malformed', () => {
-    setPersonalSubstituteChatPaused('cli_a', 'oc_1', true);
+  it('retains the last valid owner-message evidence if a later disk read is malformed', () => {
+    notePersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_cached', NOW);
     writeFileSync(join(dir, 'personal-substitute-state.json'), '{broken');
-    expect(isPersonalSubstituteChatPaused('cli_a', 'oc_1')).toBe(true);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_cached')).toBe(true);
   });
 
   it('ignores outbound evidence with an empty request id or no routable chat', () => {
@@ -461,14 +425,12 @@ describe('personal substitute per-chat state store', () => {
     expect(isPersonalSubstituteOwnerOutboundEcho(
       'cli_a', outboundEvent(content), OUTBOUND_SENDER,
     )).toBe(false);
-    expect(() => isPersonalSubstituteChatPaused('cli_a', 'oc_1')).not.toThrow();
   });
 
   it('cold read drops a malformed outbox entry without invalidating the whole store', () => {
     // Write the poisoned file directly: any in-process read before the child
     // would populate lastValid and mask normalize() behavior.
     writeFileSync(join(dir, 'personal-substitute-state.json'), JSON.stringify({
-      paused: { cli_a: ['oc_1'] },
       ownerOutbox: {
         cli_a: {
           'bad-empty-chats': {
@@ -483,24 +445,22 @@ describe('personal substitute per-chat state store', () => {
     }));
 
     const child = spawnSyncTsEvalWithRepoImports(`
-      import { isPersonalSubstituteChatPaused, isPersonalSubstituteOwnerOutboundEcho } from './src/services/personal-substitute-state-store.js';
-      const paused = isPersonalSubstituteChatPaused('cli_a', 'oc_1');
+      import { isPersonalSubstituteOwnerOutboundEcho } from './src/services/personal-substitute-state-store.js';
       const echo = isPersonalSubstituteOwnerOutboundEcho('cli_a', {
         msg_type: 'text', chat_id: 'oc_1',
         content: JSON.stringify({ text: 'heal' }), create_time: String(${NOW}),
       }, { sender_type: 'user', sender_id: { open_id: 'ou_owner' } });
-      console.log(JSON.stringify({ paused, echo }));
+      console.log(JSON.stringify({ echo }));
     `, { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dir }, encoding: 'utf8' });
 
     expect(child.status, child.stderr).toBe(0);
-    expect(JSON.parse(child.stdout.trim())).toEqual({ paused: true, echo: true });
+    expect(JSON.parse(child.stdout.trim())).toEqual({ echo: true });
   });
 
-  it('cold read drops an entry with malformed mention aliases while keeping paused and valid entries', () => {
+  it('cold read drops an entry with malformed mention aliases while keeping valid entries', () => {
     // Direct file write: no in-process read may populate lastValid before the child.
     const textKey = (text: string) => JSON.stringify(text);
     writeFileSync(join(dir, 'personal-substitute-state.json'), JSON.stringify({
-      paused: { cli_a: ['oc_1'] },
       ownerOutbox: {
         cli_a: {
           'bad-null-aliases': {
@@ -525,14 +485,13 @@ describe('personal substitute per-chat state store', () => {
     }));
 
     const child = spawnSyncTsEvalWithRepoImports(`
-      import { isPersonalSubstituteChatPaused, isPersonalSubstituteOwnerOutboundEcho } from './src/services/personal-substitute-state-store.js';
+      import { isPersonalSubstituteOwnerOutboundEcho } from './src/services/personal-substitute-state-store.js';
       const sender = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
       const echo = (chatId, text) => isPersonalSubstituteOwnerOutboundEcho('cli_a', {
         msg_type: 'text', chat_id: chatId,
         content: JSON.stringify({ text }), create_time: String(${NOW}),
       }, sender);
       const result = {
-        paused: isPersonalSubstituteChatPaused('cli_a', 'oc_1'),
         nullAliasEcho: echo('oc_bad_null', 'null-alias'),
         arrayAliasEcho: echo('oc_bad_arr', 'array-alias'),
         valueAliasEcho: echo('oc_bad_val', 'value-alias'),
@@ -543,7 +502,6 @@ describe('personal substitute per-chat state store', () => {
 
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout.trim())).toEqual({
-      paused: true,
       nullAliasEcho: false,
       arrayAliasEcho: false,
       valueAliasEcho: false,

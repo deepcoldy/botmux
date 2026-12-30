@@ -257,7 +257,7 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
   "platform": "lark", "sessionId": "personal-substitute:cli_example",
   "since": "now", "waitSec": 20, "limit": 100,
   "effectivePolicy": {
-    "version": 1, "groupScope": "allowlist", "dmScope": "all_internal_human",
+    "version": 1, "groupScope": "all_internal", "dmScope": "all_internal_human",
     "allowChatIds": [], "excludeChatIds": [],
     "triggerPrefixes": ["ask"],
     "groupTriggerPrefixes": ["ask"], "dmTriggerPrefixes": [],
@@ -275,7 +275,7 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 | `groupTriggerPrefixes` / `dmTriggerPrefixes` | — | 任一场景配置独立列表时同时下发，未配置的一侧继承共有前缀，显式空列表保持为空 |
 | `groupRequirePrefix` / `dmRequirePrefix` | — | 该场景有有效前缀且未关闭强制开关时为 `true` |
 
-v1 保留表中的私聊范围枚举仅用于协议兼容。当前宿主只下发 `all_internal_human` 或 `disabled`，不再从已删除的宿主私聊范围配置生成 `inherit`、`allowlist` 或 `owner_self_only`。插件上报的旧值只描述插件自身可见范围，不会恢复宿主旧语义。群聊与私聊统一由宿主按当前 `chatScope` / `chats` / `excludedChats` 准入；为避免 v1 误收窄私聊，仅在 `enableDm=false` 且群聊使用 `allowlist` 时填充 `allowChatIds`，其余情况传空数组。
+v1 保留表中的范围枚举仅用于协议兼容。当前宿主的 `groupScope` 只下发 `all_internal` 或 `disabled`，`dmScope` 只下发 `all_internal_human` 或 `disabled`；插件上报的旧值只描述插件自身可见范围，不会恢复宿主旧语义。宿主不再提供会话白名单、黑名单或全天代答群配置，`allowChatIds` 与 `excludeChatIds` 始终下发空数组；插件自身的可见范围与排除项仍在取交集时生效。
 
 旧版插件只使用共有前缀。支持新字段的插件应按场景匹配，保留各自的可见范围和排除项。历史配置中的审批命令不会进入下发的前缀列表。宿主在插件收件、平台代发时，仅为已认证轮询中与当前策略逐字段相符的内部消息授予免前缀资格。群聊必须在开头真实提及本人，同事私聊必须提供对端身份证明，自聊必须已绑定且使用固定单行签名。转发、附件和身份不符一律拒绝。
 
