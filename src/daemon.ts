@@ -6973,6 +6973,8 @@ async function prepareDelegatedScheduledTurnIdentity(
 
 async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, principalOnly = false): Promise<void> {
   const principalWorkerGeneration = ds.workerGeneration;
+  // Captured before any await: an abandoned silent-turn recheck must not publish late.
+  const recheck = ds.silentRecheck?.turnId === turnId ? ds.silentRecheck : undefined;
   let botConfig;
   try { botConfig = getBot(ds.larkAppId).config; } catch { return; }
   if (!botConfig.triggerUserAuth?.enabled) return;
@@ -7242,9 +7244,9 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
     && ds.session.ordinaryTurnRecovery?.status === 'dispatching'
     && ds.session.ordinaryTurnRecovery.currentTurnId === turnId
     : undefined;
-  const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation
+  const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation || recheck
     ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true)
-      && (listenerPreparationValidation?.() ?? true) : undefined;
+      && (listenerPreparationValidation?.() ?? true) && !recheck?.abandoned() : undefined;
   const recordPreparedPrincipal = () => {
     noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
       if (ds.workerGeneration !== principalWorkerGeneration) return false;
@@ -38826,6 +38828,8 @@ async function handleThreadReply(
   if (!ctx.completionProposalContinuation && !ctx.reactionEventTrigger && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx, prepared, replay);
+    // A recheck of an earlier silent turn gives way to this message, /stop included.
+    activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId))?.silentRecheck?.cancel();
   }
   // Admission is bot-wide but intentionally concurrent. Add a narrower FIFO
   // before entering it so two same-anchor deliveries can never invert while

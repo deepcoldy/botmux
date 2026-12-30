@@ -1067,6 +1067,10 @@ export interface DaemonSession {
    *  only model turns of inbound IM messages are in it; a stop drops it. Read
    *  by silentTurnRecheck (core/silent-turn-recheck.ts). In-memory only. */
   directlyAddressedTurns?: Set<string>;
+  /** The session's latest silent-turn recheck (silentTurnRecheck). Until its turn
+   *  is submitted, `cancel` drops it; once `abandoned`, its identity preparation
+   *  must not publish. In-memory only. */
+  silentRecheck?: { turnId: string; abandoned: () => boolean; cancel: () => void };
   /** Set when the LAST completed turn ended as deliberate silence (worker
    *  terminal outputDisposition 'nothing_to_send'). Drives the idle-card label
    *  「已处理 · 判定无需回复」 instead of 「等待输入」 so users can tell "chose

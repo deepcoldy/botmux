@@ -108,11 +108,13 @@ export function recheckSilentTurn(ds: DaemonSession, turnId: string): Promise<bo
   const addressed = ds.directlyAddressedTurns;
   addressed.delete(turnId);
   const completion = { turnId, wait: { openId, turnIds: [turnId] } };
+  const { worker } = ds;
   let expired = false;
+  let cancelled = false;
   const fence = (): 'wait_superseded' | 'wait_expired' | undefined => {
     if (expired) return 'wait_expired';
-    return getBot(ds.larkAppId).config.silentTurnRecheck !== true
-      || newerInputWaiting(ds, turnId) || ds.directlyAddressedTurns !== addressed
+    return cancelled || getBot(ds.larkAppId).config.silentTurnRecheck !== true
+      || ds.worker !== worker || newerInputWaiting(ds, turnId) || ds.directlyAddressedTurns !== addressed
       || finalDeliveryEvidence(ds, turnId)
       ? 'wait_superseded' : undefined;
   };
@@ -126,6 +128,12 @@ export function recheckSilentTurn(ds: DaemonSession, turnId: string): Promise<bo
     prepareIdentity: async () => {},
     mutationAcquireTimeoutMs: MUTATION_ACQUIRE_TIMEOUT_MS,
   };
+
+  // 准备身份在锁外，可能比新消息自己的准备还晚写完：没提交之前一旦作废，就不许再写。
+  const attempt: NonNullable<DaemonSession['silentRecheck']> = {
+    turnId: recheckTurnId, abandoned: () => fence() !== undefined, cancel: () => { cancelled = true; },
+  };
+  ds.silentRecheck = attempt;
 
   let stagedReplyTarget: unknown;
   let stagedReplyContext: unknown;
@@ -230,7 +238,10 @@ export function recheckSilentTurn(ds: DaemonSession, turnId: string): Promise<bo
     return error instanceof Error ? error.message : String(error);
   }).then(outcome => {
     logger.info(`[silent-recheck] session=${ds.session.sessionId.slice(0, 8)} source=${turnId} turn=${recheckTurnId}: ${outcome}`);
-    if (outcome !== 'submitted' && outcome !== 'dispatch_unknown') return false;
+    const accepted = outcome === 'submitted' || outcome === 'dispatch_unknown';
+    // 补上以后，再来新消息也不影响这一轮自己的身份；没补成的一直作废。
+    attempt.abandoned = () => !accepted;
+    if (!accepted) return false;
     // 同一张状态卡接着显示补的这一轮，「无需回复 / 已回复」也由它的终态来写。
     // Unknown acceptance reserves that same outcome boundary rather than
     // immediately posting a contradictory silence receipt for the source turn.

@@ -122,9 +122,11 @@ import { createPersonalSubstituteInboundDelivery, PersonalSubstituteMessageDedup
 import { resolveEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { evaluateMessageListener } from '../src/services/message-listener.js';
 import { recheckSilentTurn } from '../src/core/silent-turn-recheck.js';
+import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { findConfigField } from '../src/services/bot-config-store.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
 
 const APP = 'cli_silent_recheck';
 const BOT_OPEN_ID = 'ou_silent_recheck_bot';
@@ -731,6 +733,46 @@ describe('silentTurnRecheck', () => {
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(rechecks(ds)).toEqual([]);
     expect(ds.session.turnReplyContexts?.[recheckId('om_off_during_prepare')]).toBeUndefined();
+  });
+
+  it.each<[string, boolean, (ds: DaemonSession) => unknown]>([
+    ['没人打断：写', true, () => {}],
+    ['用户点了停止：迟到的不写', false, ds => sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' } as any)],
+    ['新消息刚进来、还没交给 CLI：迟到的不写，别盖掉新消息那个人的', false, ds => {
+      void handleThreadReply(event('om_identity_newer', 'bot'), ctx('om_identity_newer', { senderOpenId: OWNER }));
+    }],
+    ['会话换了工作进程：迟到的不写', false, ds => {
+      ds.worker = Object.assign(new EventEmitter(), { killed: false, connected: true, send: vi.fn(() => true), kill: vi.fn(), pid: 4343 }) as any;
+    }],
+  ])('给补的那一轮准备的身份，%s', async (_name, writes, meanwhile) => {
+    const ds = await openTopic();
+    const id = `om_identity_${shapes++}`;
+    await say(ds, id, 'bot');
+    const slow = deferred();
+    let publication: any;
+    const refresh = loadDaemonFunction<(ds: DaemonSession, turnId: string) => Promise<void>>('refreshTurnCliIdentity', {
+      pickTurnReplyTarget, config: { session: { dataDir: mocks.dataDir } },
+      getBot: () => ({ config: { triggerUserAuth: { enabled: true } } }),
+      identityPublicationConflicted: () => false, dispatchUserForTurn: async () => undefined,
+      isPersonActorTurnId: () => false, isRunAsTurnId: () => false, isUnattendedIdentityTurnId: () => false,
+      identityModelForPublication: () => 'single', localeForBot: () => 'zh',
+      publishTurnCliIdentity: async (args: any) => { publication = args; await slow.promise; },
+    });
+    installPrepare(ds, turnId => turnId === recheckId(id) ? refresh(ds, turnId) : Promise.resolve());
+    const original = terminal(ds, id);
+    try {
+      await vi.waitFor(() => expect(publication).toMatchObject({ turnId: recheckId(id), senderOpenId: OWNER }));
+      meanwhile(ds);
+      expect(publication.validateBeforeWrite()).toBe(writes);
+    } finally {
+      slow.resolve();
+      await original;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(rechecks(ds)).toEqual(writes ? [recheckId(id)] : []);
+    // 补上以后再来新消息，这一轮自己的身份照样有效；没补成的一直作废。
+    ds.lastCliInputTurnId = 'om_later';
+    expect(publication.validateBeforeWrite()).toBe(writes);
   });
 
   it('准备超时恢复原轮回执、清理上下文且不遗留互斥锁', async () => {
