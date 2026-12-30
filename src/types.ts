@@ -285,6 +285,7 @@ export interface TurnParticipant {
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
 export interface SubstituteOwnerTurnPolicy {
+  ownerBang?: true;
   /** True only for the machine-wide personal-substitute path. */
   personal: boolean;
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
@@ -2328,6 +2329,7 @@ export interface SubstituteTriggerIdentity {
 }
 
 export interface PersonalSubstituteTurnEvidence {
+  ownerBang?: true;
   chatType: 'group' | 'p2p';
   targetMentioned: boolean;
   /** Immutable inbound message ID for persisted owner-echo evidence. */

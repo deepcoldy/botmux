@@ -196,6 +196,8 @@ export interface PersonalSubstituteGlobalConfig {
   chats?: string[];
   /** Exempts groups only from the daily time window, never from scope or mention checks. */
   alwaysOnChats?: string[];
+  /** Sole owner, platform Bot WS, internal groups only. Empty disables the shortcut. */
+  ownerBangChats?: string[];
   excludedChats?: string[];
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
@@ -244,7 +246,7 @@ export interface PersonalSubstituteGlobalConfig {
 /** Current fields plus retired keys that the raw-document writer must strip.
  * Normalization never reads the retired suffix; no legacy semantics remain. */
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats',
+  'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats', 'ownerBangChats',
   'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode',
   'replyFormat', 'progressReminderSec', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix',
@@ -363,7 +365,7 @@ export function normalizePersonalSubstituteConfig(
     value => { out.dmReplyMode = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
-  for (const key of ['chats', 'alwaysOnChats', 'excludedChats', 'keywords'] as const) {
+  for (const key of ['chats', 'alwaysOnChats', 'ownerBangChats', 'excludedChats', 'keywords'] as const) {
     read(key, normalizeStringList(input[key], key === 'keywords' ? { caseInsensitiveDedupe: true } : {}),
       value => { out[key] = value; });
   }
@@ -520,4 +522,13 @@ export function validatePersonalSubstitutePrefixText(text: string): void {
 /** Dashboard convenience: comma/whitespace separated text → canonical tokens. */
 export function parsePersonalSubstitutePrefixText(text: string): string[] {
   return [...new Set(text.split(PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR).map(normalizeToken).filter((value): value is string => !!value))];
+}
+
+export function ownerBangChatAllowed(config: PersonalSubstituteGlobalConfig, chatId: string): boolean {
+  const chats = config.ownerBangChats;
+  return config.enabled === true && config.transport === 'platform' && config.inboundTransport === undefined
+    && config.enableGroup !== false && config.allowExternal !== true && config.readOnlyTools !== false
+    && !tieredForScene(config, 'group') && !config.ignoreMentionsBetweenTargets
+    && chatId.startsWith('oc_') && !!chats?.length
+    && (chats.includes(chatId) || (chats.length === 1 && chats[0] === 'all-internal'));
 }

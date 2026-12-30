@@ -24,6 +24,7 @@ import {
   requiresPersonalSubstitutePrefix,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeGroupActive,
+  ownerBangChatAllowed,
   personalSubstituteScopeRejection,
   personalSubstituteTransport,
   tieredForScene,
@@ -207,6 +208,12 @@ function assertOwnerSendEnabled(
         throw new SubstituteOwnerSendError('native_owner_send_disabled');
       }
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
+      if (input.ownerPolicy.ownerBang) {
+        const id = input.ownerPolicy.personalOwner?.openId;
+        if (bridge || !id || boundOwner(targets) !== id || personal.ignoredSenderOpenIds?.includes(id)
+            || targets[0]?.unionId !== input.ownerPolicy.personalOwner?.unionId
+            || !ownerBangChatAllowed(personal, input.chatId)) throw new SubstituteOwnerSendError('not_enabled');
+      }
       if (personal.tieredAccessEnabled) {
         const owner = input.ownerPolicy.personalOwner;
         if (!personal.tieredAccessEnabled || !owner?.openId || boundOwner(targets) !== owner.openId
@@ -269,7 +276,7 @@ function assertOwnerSendEnabled(
       }
       for (const chatId of chatIds) {
         if (!isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
-            || (source && isPersonalSubstituteChatPaused(input.bot.larkAppId, chatId))) {
+            || ((source || input.ownerPolicy.ownerBang) && isPersonalSubstituteChatPaused(input.bot.larkAppId, chatId))) {
           throw new SubstituteOwnerSendError('not_enabled');
         }
       }

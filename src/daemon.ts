@@ -5886,6 +5886,7 @@ async function prepareSubstituteModeAdmission(
         hasAttachments: evidence.hasAttachments,
       });
       if (!decision.ok) return `personal_gate_${decision.reason}`;
+      if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
     }
     if (!(mode?.personalSubstitute && trigger.personalEvidence?.bridge?.external !== true
         && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))
@@ -5936,6 +5937,7 @@ async function prepareSubstituteModeAdmission(
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
+      ...(trigger.personalEvidence?.ownerBang && { ownerBang: true as const }),
       transport: nativeDirectSource
         ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
         : mode.personalSubstitute.transport ?? 'plugin' as const,
@@ -5988,7 +5990,8 @@ async function prepareSubstituteModeAdmission(
       && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
-    const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly,
+    const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
+    const sessionLane = personalSubstituteSessionLaneForReadOnly(readOnly,
       tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group') || !!trigger.personalEvidence?.bridge?.ownerSelfChat);
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
@@ -5999,7 +6002,7 @@ async function prepareSubstituteModeAdmission(
     trigger.sessionLane = sessionLane;
     // External/unknown personal turns always use the cropped read-only snapshot,
     // even when the operator disabled the broader internal read-only preset.
-    if (admission.readOnly) trigger.readOnly = trust!;
+    if (readOnly) trigger.readOnly = trust!;
   } else if (mode?.readOnlyTools === true) {
     trigger.readOnly = trust!;
   }
