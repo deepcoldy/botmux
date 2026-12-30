@@ -624,7 +624,8 @@ describe('Codex App worker queued-turn attribution', () => {
         codexAppGenerationCommits: [{ generation, committedThrough: seq }],
         codexAppRecoveredDispatches: [
           { turnId: 'om_second', dispatchId: 'dispatch-second', content: 'second', state: 'prepared',
-            ...(restart === 'lost-marker' ? { requesterOpenId: 'ou_peer', requesterIsBot: true, deliverySink: 'lark' as const } : {}) },
+            ...(restart === 'lost-marker' ? { requesterOpenId: 'ou_peer', requesterIsBot: true, deliverySink: 'lark' as const,
+              trustedCaller: { requestLarkAppId: 'app_worker_replacement', requestUserOpenId: 'ou_peer', senderType: 'bot' as const } } : {}) },
         ],
       }));
     } else {

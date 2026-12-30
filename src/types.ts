@@ -2996,6 +2996,9 @@ export interface CodexAppDispatchLedgerEntry {
   /** Frozen inbound principal. Legacy entries cannot prove caller identity. */
   requesterOpenId?: string;
   requesterIsBot?: boolean;
+  /** Complete daemon-frozen caller, including listener/delegation provenance.
+   * Recovery must not reconstruct a direct-human caller from requester fields. */
+  trustedCaller?: TrustedCaller;
   /** A followed-chat reply never authenticates its sender as the origin
    * session's human principal, including after a warm worker recovery. */
   crossChatOrigin?: {

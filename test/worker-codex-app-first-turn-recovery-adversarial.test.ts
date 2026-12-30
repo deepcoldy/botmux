@@ -2,16 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
+import { CodexAppControlRecordApplicationGate } from '../src/utils/codex-app-control.js';
 
 // Mutation runs replace only worker.ts in a scratch directory. Imports retain
 // the real queue/authority components; the existing AST harness reads cwd.
 if (process.env.BOTMUX_ATTESTATION_MUTATION_ROOT) process.chdir(process.env.BOTMUX_ATTESTATION_MUTATION_ROOT);
 
 function fixture(entryOverrides: Record<string, unknown> = {}) {
-  const entry = { state: 'prepared', dispatchId: 'dispatch-original', turnId: 'om_original', dispatchAttempt: 3,
+  const entry: Record<string, any> = { state: 'prepared', dispatchId: 'dispatch-original', turnId: 'om_original', dispatchAttempt: 3,
     codexAppSteerable: true as const, requesterOpenId: 'ou_original', requesterIsBot: false,
     ...entryOverrides,
   };
+  if (!Object.prototype.hasOwnProperty.call(entryOverrides, 'trustedCaller')) {
+    entry.trustedCaller = { requestLarkAppId: 'cli_original', requestUserOpenId: entry.requesterOpenId,
+      senderType: entry.requesterIsBot ? 'bot' : 'user' };
+  }
   const queue = new CodexAppTurnDispatchQueue(); queue.restore([entry]);
   const authority = new ActiveTurnAuthority();
   const scope: Record<string, any> = {
@@ -20,6 +25,7 @@ function fixture(entryOverrides: Record<string, unknown> = {}) {
     codexAppCompletionAwaitingFinal: false, codexAppControlProven: true,
     codexAppControlStateValue: { status: 'active', identities: [{ generation: 'g1' }] },
     codexAppGenerationCommits: [], codexAppRecoveredDispatches: [entry], codexAppTurnDispatchQueue: queue,
+    codexAppControlRecordApplicationGate: new CodexAppControlRecordApplicationGate(),
     lastInitConfig: { cliId: 'codex-app', larkAppId: 'cli_original' }, activeTurnAuthority: authority,
     markerIdentityTurnId: (id: string) => id,
     setCaptureIdentity: (turnId: string, attempt: number, caller: string) => {
@@ -43,6 +49,19 @@ describe('warm first-turn attestation adversarial lifecycle probes', () => {
     expect(authority.snapshot()).toMatchObject({ turnId: 'om_original', dispatchAttempt: 3, started: true,
       caller: { requestLarkAppId: 'cli_original', requestUserOpenId: 'ou_original', senderType: 'user' } });
     expect(scope.publishSandboxRelayCapability).toHaveBeenCalledTimes(1);
+  });
+  it('preserves listener provenance during the first-turn attested restore', () => {
+    const { restore, authority } = fixture({ trustedCaller: {
+      requestLarkAppId: 'cli_original', requestUserOpenId: 'ou_original', senderType: 'user', observedByListener: true,
+    } });
+    restore('om_original', { generation: 'g1', seq: 1 });
+    expect(authority.snapshot()?.caller).toMatchObject({ observedByListener: true, senderType: 'user' });
+  });
+  it('does not mint a direct caller from a requester-only legacy entry', () => {
+    const { restore, authority, scope } = fixture({ trustedCaller: undefined });
+    restore('om_original', { generation: 'g1', seq: 1 });
+    expect(authority.snapshot()).toBeUndefined();
+    expect(scope.publishSandboxRelayCapability).not.toHaveBeenCalled();
   });
   it('does not restore a cross-chat sender from a legacy steerable prepared entry', () => {
     const { restore, authority, scope } = fixture({
@@ -172,6 +191,7 @@ describe('signed submission after the previous warm final committed without a PI
   it.each([true, false])('recovers a quoted reply when target metadata differs (%s requester)', async requesterIsBot => {
     const { submit, entry, scope, authority } = successor();
     entry.requesterIsBot = requesterIsBot;
+    entry.trustedCaller.senderType = requesterIsBot ? 'bot' : 'user';
     entry.replyTargetSenderOpenId = 'ou_quoted_author';
     entry.replyTargetSenderIsBot = !requesterIsBot;
     await expect(submit()).resolves.toBe(true);
@@ -182,10 +202,11 @@ describe('signed submission after the previous warm final committed without a PI
     expect(scope.publishSandboxRelayCapability).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['seq', 'generation', 'attempt', 'dispatch', 'other chat', 'unknown', 'cancelled', 'settled', 'queued', 'active'])(
+  it.each(['seq', 'generation', 'attempt', 'dispatch', 'other chat', 'unknown', 'unfrozen caller', 'cancelled', 'settled', 'queued', 'active'])(
     'cannot replace a conflicting or unproven successor (%s)', async reason => {
       const { submit, entry, scope, authority } = successor();
       if (reason === 'generation') scope.codexAppControlStateValue.identities[0].generation = 'new';
+      if (reason === 'unfrozen caller') entry.trustedCaller = undefined;
       if (reason === 'attempt') entry.dispatchAttempt++;
       if (reason === 'dispatch') entry.dispatchId = 'different';
       if (reason === 'other chat') Object.assign(entry, { crossChatOrigin: {} });
