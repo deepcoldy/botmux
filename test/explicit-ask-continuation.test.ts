@@ -7,7 +7,7 @@ import { EXPLICIT_ASK_DEFAULT_APPLIED_NOTE, createExplicitAskContinuation, expli
 import { createManagedAskControl, managedAskOriginKey } from '../src/core/managed-ask-control.js';
 import { registerHostAsk, setCardDispatcher, setAskPersistStore, setCanTalkChecker,
   restorePersistedAsks, tryResolveAsk, getAskSnapshot, releaseExplicitAskHandoff, invalidateExplicitAsk,
-  setExplicitAskSessionChecker, submitAskFromDesktop, retireExplicitAsk, explicitAskSnapshot, _resetForTest } from '../src/core/ask-broker.js';
+  setExplicitAskSessionChecker, submitAskFromDesktop, submitCustomReply, askCardClickFor, retireExplicitAsk, explicitAskSnapshot, _resetForTest } from '../src/core/ask-broker.js';
 import { createAskPersistStore } from '../src/core/ask-persist-store.js';
 import type { AskResult, CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
 import { replyCardAskTarget } from '../src/core/turn-reply-ask.js';
@@ -249,6 +249,78 @@ describe('explicit Ask durable continuation', () => {
     expect(broker.store.list()).toHaveLength(0);
     expect(continuation().inspect(request).card).toEqual({ askId: broker.card().askId, nonce: broker.card().nonce,
       cardMessageId: 'card', cardDeliveredAt: deliveredAt });
+  });
+
+  it('hands the clicker to the recovery turn only for a card click this process saw settle', async () => {
+    const answerWith = async (act: (card: PendingAsk) => string, restartBeforeDispatch = false) => {
+      _resetForTest();
+      const fixture = setup();
+      const broker = brokerFixture(fixture.deps.dir);
+      const continuation = () => createExplicitAskContinuation({ ...fixture.deps, register: registerHostAsk,
+        snapshot: explicitAskSnapshot, releaseHandoff: releaseExplicitAskHandoff, cardClickFor: askCardClickFor });
+      const manager = continuation();
+      const waiting = manager.wait(input);
+      await vi.waitFor(() => expect(explicitAskSnapshot(input)?.cardMessageId).toBe('card'));
+      expect(act(broker.card())).toBe('accepted');
+      await waiting;
+      fixture.tick();
+      await (restartBeforeDispatch ? continuation() : manager).sweep();
+      expect(fixture.dispatch).toHaveBeenCalledTimes(1);
+      return (fixture.dispatch.mock.calls[0] as unknown[])[2];
+    };
+    const click = (card: PendingAsk) => tryResolveAsk({ askId: card.askId, nonce: card.nonce, selected: 'yes', by: 'ou_clicker' });
+    expect(await answerWith(click)).toEqual({ openId: 'ou_clicker', rootMessageId: undefined });
+    // A restart between the click and the recovery turn drops the click.
+    expect(await answerWith(click, true)).toBeUndefined();
+    expect(await answerWith(card => submitCustomReply({ askId: card.askId, by: 'ou_peer_bot', text: 'yes',
+      actor: { senderType: 'bot', botSender: true } }))).toBeUndefined();
+    expect(await answerWith(card => submitCustomReply({ askId: card.askId, by: 'ou_person', text: 'yes' }))).toBeUndefined();
+    expect(await answerWith(card => submitAskFromDesktop({ askId: card.askId, selections: [['yes']], by: 'ou_desktop' }))).toBeUndefined();
+  });
+
+  it('still knows the clicker when the daemon restarted while the card was waiting', async () => {
+    const fixture = setup();
+    const broker = brokerFixture(fixture.deps.dir);
+    const continuation = () => createExplicitAskContinuation({ ...fixture.deps, register: registerHostAsk,
+      snapshot: explicitAskSnapshot, releaseHandoff: releaseExplicitAskHandoff, cardClickFor: askCardClickFor });
+    void continuation().wait(input);
+    await vi.waitFor(() => expect(explicitAskSnapshot(input)?.cardMessageId).toBe('card'));
+    broker.restart();
+    const restored = continuation();
+    await restored.sweep(); // re-attaches the surviving card
+    expect(tryResolveAsk({ askId: broker.card().askId, nonce: broker.card().nonce, selected: 'yes', by: 'ou_clicker' })).toBe('accepted');
+    await vi.waitFor(() => expect(restored.recordedResult(input)).toBeDefined());
+    fixture.tick();
+    await restored.sweep();
+    expect((fixture.dispatch.mock.calls[0] as unknown[])[2]).toEqual({ openId: 'ou_clicker', rootMessageId: undefined });
+  });
+
+  it('does not count a click on a stored group card whose topic was never recorded', async () => {
+    const fixture = setup();
+    const broker = brokerFixture(fixture.deps.dir);
+    void registerHostAsk({ ...input, chatType: 'group' });
+    await vi.waitFor(() => expect(broker.store.list()[0]?.cardMessageId).toBe('card'));
+    const { topicIsolated: _dropped, ...stored } = broker.store.list()[0]!;
+    broker.store.put(stored);
+    broker.restart();
+    const waiting = registerHostAsk({ ...input, chatType: 'group' });
+    expect(tryResolveAsk({ askId: broker.card().askId, nonce: broker.card().nonce, selected: 'yes', by: 'ou_clicker' })).toBe('accepted');
+    const result = await waiting;
+    expect(result).toMatchObject({ kind: 'answered', by: 'ou_clicker' });
+    expect(askCardClickFor(result)).toBeUndefined();
+  });
+
+  it.each<[string, Partial<CreateAskInput>, string | undefined]>([
+    ['the frozen topic of a chat-scope ask', { cardRootMessageId: 'om_topicA' }, 'om_topicA'],
+    ['the session topic of a thread-scope ask', { rootMessageId: 'om_thread' }, 'om_thread'],
+    ['no topic for a chat-id root', { rootMessageId: 'chat' }, undefined],
+  ])('reports %s as the place of the clicked card', async (_name, place, root) => {
+    const fixture = setup();
+    const broker = brokerFixture(fixture.deps.dir);
+    const waiting = registerHostAsk({ ...input, ...place });
+    await vi.waitFor(() => expect(broker.card()).toBeDefined());
+    tryResolveAsk({ askId: broker.card().askId, nonce: broker.card().nonce, selected: 'yes', by: 'ou_clicker' });
+    expect(askCardClickFor(await waiting)).toEqual({ openId: 'ou_clicker', rootMessageId: root });
   });
 
   it('restarts receipt retention when a retirement is recorded on a long-settled decision', async () => {
