@@ -604,7 +604,9 @@ export function admitExecutionCapacity(args: {
       const aheadCount = Object.values(state.records).filter(other =>
         other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0
         && (!isWarm || other.warmContinuation === true)).length;
-      const activeCount = Object.values(state.records).filter(held).length;
+      // The queued record may still hold its own lease on a cold replacement;
+      // report only other slots occupied by tasks outside this request.
+      const activeCount = Object.values(state.records).filter(other => other !== record && held(other)).length;
       record.queueNotice = { requestId: input.id, position: 1 + aheadCount, activeCount,
         queuedAt: input.admittedAt, uuid: randomUUID(), state: 'pending' };
     }

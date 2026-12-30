@@ -21,6 +21,7 @@ import { registerBot } from '../src/bot-registry.js';
 import { replyMessage } from '../src/im/lark/client.js';
 import * as store from '../src/services/session-store.js';
 import { initWorkerPool, sendWorkerInput, drainExecutionCapacityQueue, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { setDefaultLocale, t } from '../src/i18n/index.js';
 import { admitExecutionCapacity, releaseExecutionCapacityAfterTeardown, seedExistingExecutionCapacity } from '../src/services/execution-capacity.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 const APP = 'capacity_integrations';
@@ -41,6 +42,7 @@ function admit(sessionId: string, p = policy(), id = sessionId) {
   return admitExecutionCapacity({ botId: APP, sessionId, request: { id, kind: 'input', payload: { content: id }, turnId: id, state: 'prepared', admittedAt: Date.now() }, policy: p, bootId: 'birth-boot' });
 }
 beforeEach(() => {
+  setDefaultLocale('zh');
   dataDir = mkdtempSync(join(tmpdir(), 'capacity-integrations-'));
   registerBot({ ...bot, executionConcurrency: { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 } });
   store.init(APP); setActiveSessionsRegistry(undefined);
@@ -65,15 +67,47 @@ describe('approved queue notice and cron integration through production ingress'
     expect(native.reply).toHaveBeenCalledTimes(2);
     expect(native.reply.mock.calls[0][0].data.msg_type).toBe('text');
     const firstNoticeText = JSON.parse(native.reply.mock.calls[0][0].data.content).text as string;
-    expect(firstNoticeText).toContain('1');
-    expect(firstNoticeText).toMatch(/并发执行 1 个任务|1 concurrent task/);
+    expect(firstNoticeText).toContain('第 1 位');
+    expect(firstNoticeText).toMatch(/有 1 个任务正在并发执行|with 1 concurrent task/);
     const secondNoticeText = JSON.parse(native.reply.mock.calls[1][0].data.content).text as string;
-    expect(secondNoticeText).toContain('2');
-    expect(secondNoticeText).toMatch(/并发执行 1 个任务|1 concurrent task/);
+    expect(secondNoticeText).toContain('第 2 位');
+    expect(secondNoticeText).toMatch(/有 1 个任务正在并发执行|with 1 concurrent task/);
     expect(record.pending[0].payload.content).toBe('exact waiting input');
     sendWorkerInput(waiting, 'duplicate', 'waiting');
     drainExecutionCapacityQueue(); drainExecutionCapacityQueue(); store.init(APP); drainExecutionCapacityQueue();
     await tick(); expect(native.reply).toHaveBeenCalledTimes(2);
+  });
+  it('renders the original wording when a persisted notice predates activeCount', async () => {
+    const busy = runtime(0), waiting = runtime(1);
+    expect(sendWorkerInput(busy, 'busy', 'busy')).toBe(true);
+    expect(sendWorkerInput(waiting, 'waiting', 'waiting')).toBe(true);
+    await tick();
+    expect(native.reply).toHaveBeenCalledTimes(1);
+    // Simulate a notice persisted by an older release: no activeCount field,
+    // left pending for a later housekeeping tick after restart.
+    store.mutateExecutionCapacity(APP, state => {
+      const notice = state.records[waiting.session.sessionId]!.queueNotice!;
+      delete (notice as { activeCount?: number }).activeCount;
+      notice.state = 'pending';
+    });
+    store.init(APP);
+    native.reply.mockClear();
+    drainExecutionCapacityQueue();
+    await tick();
+    expect(native.reply).toHaveBeenCalledTimes(1);
+    const text = JSON.parse(native.reply.mock.calls[0][0].data.content).text as string;
+    expect(text).toContain('入队时含本会话共有 1 个等待会话');
+    expect(text).not.toContain('并发执行');
+  });
+  it('interpolates position and active count in both locales', () => {
+    const zh = t('worker.execution_capacity_queued_with_active', { position: 2, activeCount: 3 }, 'zh');
+    const en = t('worker.execution_capacity_queued_with_active', { position: 2, activeCount: 3 }, 'en');
+    expect(zh).toContain('第 2 位');
+    expect(zh).toContain('3 个任务正在并发执行');
+    expect(en).toContain('#2');
+    expect(en).toContain('3 concurrent task');
+    expect(zh).not.toMatch(/[{}]/);
+    expect(en).not.toMatch(/[{}]/);
   });
   it('reports capacity waiting through onDeferred so callers must not record consumed', () => {
     const busy = runtime(0);

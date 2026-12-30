@@ -312,6 +312,29 @@ describe('execution-capacity forceQueue held-slot leak and followup hardening', 
     expect(heldCount()).toBe(1);
   });
 
+  it('excludes the queued record own held lease from activeCount in a cold replacement notice', () => {
+    const p = policy({ defaultPerInitiator: 2, totalPerBot: 2, maxColdStartsPerDrain: 10 });
+    const s1 = makeSession('ou_self');
+    const g1 = admitExecutionCapacity({ botId: APP, sessionId: s1.sessionId, request: makeRequest('s1-1'), policy: p, bootId: BOOT });
+    if (g1.kind !== 'dispatch') throw new Error('expected dispatch');
+    markExecutionCapacityDispatch(APP, s1.sessionId, g1.token, 's1-1', 1, { ownerEpoch: g1.ownerEpoch });
+    settleExecutionCapacityTurn(APP, s1.sessionId, 'turn:s1-1', 1, undefined, g1.ownerEpoch);
+
+    const s2 = makeSession('ou_other');
+    const g2 = admitExecutionCapacity({ botId: APP, sessionId: s2.sessionId, request: makeRequest('s2-1', 10_500), policy: p, bootId: BOOT });
+    if (g2.kind !== 'dispatch') throw new Error('expected s2 dispatch');
+    markExecutionCapacityDispatch(APP, s2.sessionId, g2.token, 's2-1', 1, { ownerEpoch: g2.ownerEpoch });
+
+    const res = admitExecutionCapacity({
+      botId: APP, sessionId: s1.sessionId, request: makeRequest('s1-replace', 11_000),
+      policy: p, bootId: BOOT, forceQueue: true,
+    });
+    expect(res.kind).toBe('waiting');
+    // s1 still owns the lease being replaced; the notice must count only s2.
+    expect(recordOf(s1.sessionId)?.queueNotice?.activeCount).toBe(1);
+    expect(recordOf(s1.sessionId)?.queueNotice?.position).toBe(1);
+  });
+
   it('preserves active execution state when evicting pending items on a legacy corrupted held+inFlight waiting record', () => {
     const p = policy({ defaultPerInitiator: 2, totalPerBot: 2, maxWaitMs: 5_000 });
     const s = makeSession('ou_corrupt');
