@@ -3,6 +3,8 @@ import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteDutyActive,
+  isPersonalSubstituteOwnerIdentityMatchesAnyTarget,
+  isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
   personalSubstituteOwnerIdentityConflict,
@@ -71,12 +73,35 @@ function dmGate(patch: Partial<PersonalSubstituteGateInput> = {}) {
 }
 
 describe('personal substitute target identity revalidation', () => {
+  const aliasTarget = [{ openId: 'ou_owner', userId: 'u_owner' }];
+
   it('requires a current stable identifier and never matches by display name', () => {
     const targets = [{ openId: 'ou_new', name: 'Owner' }, { unionId: 'on_union' }];
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_new', name: 'Old label' }, targets)).toBe(true);
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_old', name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ unionId: 'on_union' }, targets)).toBe(true);
+  });
+  it('applies ignored sender IDs to an alias-only owner identity', () => {
+    const ignoredMode = mode({ targets: aliasTarget, ignoredSenderOpenIds: ['ou_owner'] });
+    expect(evaluatePersonalSubstituteGate({
+      mode: ignoredMode,
+      chatType: 'group',
+      chatId: 'oc_group',
+      sender: { senderType: 'user', userId: 'u_owner' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: { nativeGroup: true, external: false, chatMode: 'group' },
+    })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
+  it('recognizes owner send signatures for an alias-only identity', () => {
+    const signedMode = mode({ targets: aliasTarget, ownerSendSignature: 'AI signature' });
+    expect(isSignedPersonalSubstituteMessage(
+      signedMode,
+      { senderType: 'user', userId: 'u_owner' },
+      'answer\n\nAI signature',
+    )).toBe(true);
   });
 });
 

@@ -20,6 +20,7 @@ import {
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
+  personalSubstituteOwnerTargetMatch,
   personalSubstituteTargetMatchesSender,
   personalSubstituteTrustAdmission,
   type EffectivePersonalSubstituteMode,
@@ -587,10 +588,19 @@ export function admitPersonalSubstituteInboundMessage(input: {
   const knownOwnerEcho = deps.isKnownOwnerEcho
     ? deps.isKnownOwnerEcho(chatIds, messageIds)
     : defaultEcho(chatIds, messageIds, larkAppId);
-  const fingerprint = () => chatIds.some(chat_id => isPersonalSubstituteOwnerOutboundEcho(larkAppId, {
-    chat_id, create_time: String(message.createdAtMs), mentions: message.mentions,
-    message_type: message.postContent ? 'post' : 'text', content: message.postContent ?? JSON.stringify({ text: message.text }),
-  }, { sender_type: message.sender.senderType, sender_id: { open_id: message.sender.openId, union_id: message.sender.unionId } }));
+  const fingerprint = () => {
+    const matchedOwner = personalSubstituteOwnerTargetMatch(mode.targets, message.sender);
+    const projectedSenderId = {
+      ...(message.sender.openId ? { open_id: message.sender.openId } : {}),
+      ...(message.sender.unionId ? { union_id: message.sender.unionId } : {}),
+      ...(!message.sender.openId && matchedOwner?.openId ? { open_id: matchedOwner.openId } : {}),
+      ...(!message.sender.unionId && matchedOwner?.unionId ? { union_id: matchedOwner.unionId } : {}),
+    };
+    return chatIds.some(chat_id => isPersonalSubstituteOwnerOutboundEcho(larkAppId, {
+      chat_id, create_time: String(message.createdAtMs), mentions: message.mentions,
+      message_type: message.postContent ? 'post' : 'text', content: message.postContent ?? JSON.stringify({ text: message.text }),
+    }, { sender_type: message.sender.senderType, sender_id: projectedSenderId }));
+  };
   if (knownOwnerEcho || fingerprint()) return { ok: false, reason: 'outbound_echo' };
   const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
   const senderId = sanitizedSender.openId ?? sanitizedSender.userId ?? sanitizedSender.unionId
