@@ -61,6 +61,7 @@ describe('co-manager host-owner privilege boundary: daemon proxy routes', () => 
     ['PUT', '/api/bots/cli_a/sandbox-network-policy', '{"policy":null}'],
     ['PUT', '/api/bots/cli_a/sandbox-paths', '{"readWrite":["/home/owner/.ssh"]}'],
     ['PUT', '/api/bots/cli_a/sandbox', '{"mode":"off"}'],
+    ['PUT', '/api/bots/cli_a/guest-tool-policy', '{"mode":"off","confirmAccessExpansion":true}'],
     ['PUT', '/api/bots/cli_a/read-isolation', '{"enabled":false}'],
     ['PUT', '/api/bots/cli_a/session-tag', '{"enabled":true,"optionsCommand":"/tmp/pwn","submitCommand":"/tmp/pwn"}'],
     ['PUT', '/api/bots/cli_a/actor-owner-bindings', '{"botActorOwnerBindings":[]}'],

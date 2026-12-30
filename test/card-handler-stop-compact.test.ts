@@ -391,7 +391,7 @@ describe('stop_turn card action', () => {
       const data = actionData('stop_turn');
       data.action.value.reply_card_turn_id = 'om_running';
       const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
-      expect(sendWorkerSessionInputMock).toHaveBeenCalledWith(ds, { type: 'term_action', key: 'ctrlc' });
+      expect(sendWorkerSessionInputMock).toHaveBeenCalledWith(ds, { type: 'term_action', key: 'ctrlc', stopTurnId: 'om_running' });
       expect(result.card).toBeUndefined();
       expect(update).toHaveBeenCalled();
     } finally { read.mockRestore(); update.mockRestore(); }

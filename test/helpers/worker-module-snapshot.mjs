@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -115,10 +115,10 @@ function copyAssets(source, output) {
 export const WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS = 120_000;
 export const WORKER_TEST_MODULES_SETUP_TIMEOUT_MS = WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS + 60_000;
 
-/** Each test process emits into its own source copy, never the checkout's dist. */
-export function createWorkerSnapshot(root, node, afterSourceCopy) {
+/** Emits into a private source copy, never the checkout's dist. */
+export function createWorkerSnapshot(root, node, afterSourceCopy, shared) {
   const identity = workerSourceIdentity(root);
-  const target = mkdtempSync(join(tmpdir(), 'botmux-worker-modules-'));
+  const target = mkdtempSync(join(shared ?? tmpdir(), 'botmux-worker-modules-'));
   try {
     cpSync(join(root, 'src'), join(target, 'src'), { recursive: true });
     for (const name of ['package.json', 'bun.lock', ...readdirSync(root).filter(name => /^tsconfig.*\.json$/.test(name))]) {
@@ -150,9 +150,58 @@ export function createWorkerSnapshot(root, node, afterSourceCopy) {
     copyAssets(join(target, 'src'), join(target, 'dist'));
     snapshotPermissions(target, true);
     const snapshot = { root: target, source: identity, artifact: workerArtifactIdentity(target) };
-    return { ...snapshot, cleanup: registerWorkerSnapshot(target) };
+    return { ...snapshot, cleanup: shared ? () => {} : registerWorkerSnapshot(target) };
   } catch (error) {
     removeWorkerSnapshot(target);
     throw error;
   }
+}
+
+function lockHolderAlive(lock) {
+  try {
+    const pid = Number(readFileSync(lock, 'utf8'));
+    if (pid > 0) process.kill(pid, 0);
+    return true; // empty while its owner is still writing the pid
+  } catch (error) { return error.code !== 'ESRCH'; }
+}
+
+/**
+ * One compiled snapshot per source identity for a whole Bun-leg run.
+ *
+ * Emitting src costs 60+ CPU seconds and every worker fixture file used to pay
+ * it again. The runner names a run-private directory (and removes it at exit);
+ * the first process compiles there under an exclusive lock, the others wait for
+ * its ready record. The tree is read-only, and each consumer re-hashes it before
+ * use, so a file never runs against anything but a compile of its own sources.
+ */
+export function sharedWorkerSnapshot(directory, root, node) {
+  const source = workerSourceIdentity(root);
+  const ready = join(directory, `${source.id}.json`), lock = join(directory, `${source.id}.lock`);
+  const deadline = Date.now() + WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS;
+  mkdirSync(directory, { recursive: true });
+  while (Date.now() < deadline) {
+    if (existsSync(ready)) {
+      const record = JSON.parse(readFileSync(ready, 'utf8'));
+      const artifact = workerArtifactIdentity(record.root);
+      if (artifact.id !== record.artifact) throw new Error('shared worker snapshot changed after it was published; rerun the test');
+      return { root: record.root, source, artifact, cleanup() {} };
+    }
+    let owner = true;
+    try { writeFileSync(lock, String(process.pid), { flag: 'wx' }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; owner = false; }
+    if (owner) {
+      try {
+        const snapshot = createWorkerSnapshot(root, node, undefined, directory);
+        writeFileSync(`${ready}.tmp`, JSON.stringify({ root: snapshot.root, artifact: snapshot.artifact.id }));
+        renameSync(`${ready}.tmp`, ready);
+        return snapshot;
+      } finally { rmSync(lock, { force: true }); }
+    }
+    // A killed compiler leaves its lock. Two waiters clearing it at once only
+    // costs a second compile: each emits privately and publishes by rename.
+    if (!lockHolderAlive(lock)) rmSync(lock, { force: true });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  // The compiling process is starved: do not fail this file for it.
+  return createWorkerSnapshot(root, node);
 }

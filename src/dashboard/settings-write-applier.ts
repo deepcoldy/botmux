@@ -10,7 +10,7 @@
  * funnelled through `deps`, so tests don't touch `~/.botmux`.
  */
 
-import { loosensGuestAccess } from '../core/guest-governance/capabilities.js';
+import { loosensGuestAccess, widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
 import type {
   DashboardGlobalConfig,
   GlobalConfig,
@@ -23,7 +23,8 @@ import { homedir } from 'node:os';
 import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
 import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
 import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../core/host-overload-alert.js';
-import { getLoadedConfigPath, type SubstituteTarget } from '../bot-registry.js';
+import { getLoadedConfigPath, loadBotConfigs, type SubstituteTarget } from '../bot-registry.js';
+import { resolveGuestToolPolicy, type GuestToolPolicy, type ResolvedGuestToolPolicy } from '../core/guest-tool-policy.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
@@ -77,6 +78,7 @@ import {
   missingSelfChat,
   normalizePersonalSubstituteConfig,
   nextPersonalSubstituteNativeP2pEpoch,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
@@ -333,6 +335,11 @@ export interface SettingsWriteApplierDeps {
     appId: string,
     config: import('../global-config.js').PersonalSubstituteGlobalConfig,
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Resolve the current target Bot policy for the access-expansion gate. */
+  resolveGuestToolPolicy?: (
+    appId: string,
+    config: PersonalSubstituteGlobalConfig,
+  ) => GuestToolPolicy | ResolvedGuestToolPolicy | undefined;
   /** Live fail-closed probe used only when enabling the central platform transport. */
   validatePersonalSubstitutePlatform?: (
     config: import('../global-config.js').PersonalSubstituteGlobalConfig,
@@ -371,6 +378,10 @@ export function defaultSettingsWriteApplierDeps(
     isLocalDevInstall,
     isAutoUpdateSupportedInstall,
     resolveDashboardSettings,
+    resolveGuestToolPolicy: (appId, personal) => {
+      const bot = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+      return bot ? resolveGuestToolPolicy(bot, personal) : undefined;
+    },
     isLocale,
     reloadLocaleOnAllDaemons,
     disableCrossPrincipalInterruptionOnAllDaemons,
@@ -1138,13 +1149,17 @@ export async function applySettingsWrite(
       const nativeAuthorityChanged = currentBlock.targetBotAppId !== merged.targetBotAppId
         || nativeOwner(currentBlock) !== nativeOwner(merged);
       // This is server-managed activation authority. Ignore a stale browser value,
-      // then increment only for an actual opt-in or Bot/owner transition.
+      // then increment on an actual activation edge or active Bot/owner transition.
       if (currentBlock.nativeP2pEpoch !== undefined) merged.nativeP2pEpoch = currentBlock.nativeP2pEpoch;
       else delete merged.nativeP2pEpoch;
-      const nativeActive = (block: Record<string, unknown>): boolean => block.enabled === true
-        && block.nativeP2pEnabled === true && block.enableDm !== false;
-      if (nativeActive(merged)
-          && (!nativeActive(currentBlock) || nativeAuthorityChanged)) {
+      const nativeActive = (block: Record<string, unknown>): boolean =>
+        personalSubstituteNativeP2pActive(block as unknown as PersonalSubstituteGlobalConfig);
+      const wasNativeActive = nativeActive(currentBlock);
+      const isNativeActive = nativeActive(merged);
+      // Both edges are authority transitions. Advancing on disable makes an
+      // interrupted write/old cursor unusable before a later re-enable; an
+      // unchanged active generation survives unrelated edits and restarts.
+      if (isNativeActive !== wasNativeActive || (isNativeActive && nativeAuthorityChanged)) {
         merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
       }
       for (const [key, value] of Object.entries(incoming)) {
@@ -1158,7 +1173,23 @@ export async function applySettingsWrite(
         if (currentBlock.readOnlyTools === undefined) delete merged.readOnlyTools;
         else merged.readOnlyTools = currentBlock.readOnlyTools;
       }
-      if (loosensGuestAccess(currentBlock, merged) && confirmAccessExpansion !== true) {
+      const withTargetPolicy = (block: Record<string, unknown>): Record<string, unknown> => {
+        const appId = typeof block.targetBotAppId === 'string' ? block.targetBotAppId : '';
+        const resolved = appId && deps.resolveGuestToolPolicy
+          ? deps.resolveGuestToolPolicy(appId, block as unknown as PersonalSubstituteGlobalConfig) : undefined;
+        const mode = typeof resolved === 'string' ? resolved
+          : resolved?.source === 'configured' ? resolved.mode : undefined;
+        // Only an explicit Bot policy overrides the raw scene. In particular,
+        // legacy DM-only remains different from configured group tiered access.
+        return mode ? {
+          ...block,
+          effectiveGuestToolPolicy: mode,
+          tieredAccessEnabled: mode === 'tiered',
+          readOnlyTools: mode !== 'off',
+        } : block;
+      };
+      if ((loosensGuestAccess(withTargetPolicy(currentBlock), withTargetPolicy(merged))
+          || widensPersonalSubstituteAudience(currentBlock, merged)) && confirmAccessExpansion !== true) {
         throw new Error('personalSubstitute_confirm_access_expansion');
       }
       if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;

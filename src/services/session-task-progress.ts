@@ -19,6 +19,7 @@ import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { readSessionsByRoots } from './session-store.js';
 import {
+  antigravityEventUpperBound,
   readOpenTodosFromPath,
   readSessionOpenTodos,
   resolveTodoSessionTranscript,
@@ -392,11 +393,7 @@ function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
 function settleAntigravityChild(item: SubagentRecord, status: 'closed' | 'reported', entry: { created_at?: string }): void {
   if (item.state !== 'running') return;
   item.state = status;
-  const raw = entry.created_at;
-  if (typeof raw !== 'string') return;
-  const ms = Date.parse(raw);
-  // A whole-second timestamp can still belong to a turn admitted later in that second.
-  if (Number.isFinite(ms)) item.agySettledByMs = ms + (/\.\d+/.test(raw) ? 0 : 999);
+  item.agySettledByMs = antigravityEventUpperBound(entry.created_at);
 }
 
 function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
@@ -1015,7 +1012,14 @@ export function readSessionTaskProgress(opts: {
   planSinceMs?: number | null;
   /** Claude: steps and children that finished before this belong to an earlier turn. */
   turnStartedAtMs?: number;
+  /** Antigravity: exact native USER_INPUT evidence resolves same-second ownership ambiguity. */
+  turnNativeInputObserved?: boolean;
 }): SessionTaskProgressSnapshot {
+  const turnSinceMs = opts.cliId === 'antigravity'
+    ? (opts.turnNativeInputObserved === true
+      ? opts.turnStartedAtMs ?? opts.turnReceivedAtMs
+      : opts.turnReceivedAtMs ?? opts.turnStartedAtMs)
+    : opts.turnStartedAtMs;
   const todos = opts.planSinceMs === null ? null : readSessionOpenTodos({
     cliId: opts.cliId,
     sessionId: opts.sessionId,
@@ -1023,7 +1027,7 @@ export function readSessionTaskProgress(opts: {
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
-  }, opts.planSinceMs ?? opts.turnStartedAtMs);
+  }, opts.planSinceMs ?? turnSinceMs, { agyNativeInputObserved: opts.turnNativeInputObserved });
 
   const subtopics = opts.dataDir && opts.localAppIds
     ? collectDispatchedSubtopicProgress({

@@ -40,8 +40,7 @@ import {
   scrollConversation,
   clickChatFilter,
   MESSAGES_FILTER,
-  findTopicIcon,
-  openNativeTopicWith,
+  openNativeTopicForMessage,
 } from './helpers.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
 import { dmLeaseKey, holdLeaseForPage } from './chat-lease.js';
@@ -403,12 +402,16 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
       if (clickMs <= 0) break;
       try {
         await link.click({ timeout: clickMs });
-        const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
-        if (confirmMs <= 0) return 'present-failed';
-        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
-        return 'opened';
       } catch {
-        // Try the previous visible link, then use the vision fallbacks below.
+        continue; // A detached or unclickable card does not rule out an older link.
+      }
+      const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+      if (confirmMs <= 0) return 'present-failed';
+      try {
+        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: Math.min(3_000, confirmMs) });
+        return 'opened';
+      } catch (error) {
+        if (!isVisionWaitTimeout(error)) throw error;
       }
     }
     return sawVisibleLink ? 'present-failed' : 'absent';
@@ -421,27 +424,28 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
     const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
     if (confirmMs <= 0) throw new Error('card deadline expired before title confirmation');
-    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: Math.min(3_000, confirmMs) });
   };
 
   const waitViaVision = async (timeoutMs: number): Promise<void> => {
-    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: 5_000 });
+    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: Math.min(5_000, timeoutMs) });
   };
 
   try {
     while (Date.now() < deadline) {
       const dom = await tryOpenViaLink();
       if (dom === 'opened') return;
+      // Link lookup also consumes the budget. A zero timeout would let
+      // the vision client start another wait with its default timeout.
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
       if (dom === 'present-failed') {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
         await waitViaVision(remaining);
         await clickViaVision();
         return;
       }
       // No group-name link yet. Give vision a bounded slice for the text
       // receipt; a timeout means keep polling the DOM for a late card.
-      const remaining = deadline - Date.now();
       const sliceMs = Math.min(VISION_SLICE_MS, remaining);
       try {
         await waitViaVision(sliceMs);
@@ -606,67 +610,9 @@ function resetGroupSession(session: BrowserSession, bot: ChatModeBot): Promise<v
   return resetSession(session.page, () => sendMentionMessage(session.page, session.agent, bot, '/close'));
 }
 
-/**
- * Open the native topic (reply thread) of the top-level group message `p`.
- *
- * Hovering a message shows an icon toolbar: 👍 reaction, 💬 quote reply,
- * ↪ forward, the topic icon, ⋯ more. CI recordings showed the vision agent
- * hovering the wrong message (a bot card) and hitting ↪ (a Forward dialog) or
- * 💬 (a quote reply, which the daemon treats as top-level). So Playwright
- * hovers the probe itself, the click names the icon by position, a Forward
- * dialog is dismissed and retried, and the result must be a topic panel:
- * in `chat` mode a quote reply would reach the same session and pass silently.
- */
+/** Open the native reply thread of the top-level group message `p`. */
 async function openNativeTopic({ agent, page }: BrowserSession, p: string): Promise<void> {
-  const tag = messageTag(p);
-  const bubble = page.getByText(tag, { exact: false }).last();
-  await openNativeTopicWith(
-    {
-      // hover() scrolls the bubble into view and looks it up again when Feishu
-      // swaps the just-sent message for the delivered one; scrollIntoViewIfNeeded
-      // does neither ("Element is not attached to the DOM" failed CI cases).
-      hover: async () => {
-        try {
-          await bubble.hover({ timeout: 15_000 });
-          return true;
-        } catch (error) {
-          console.warn(`[chat-modes] Hovering ${tag} failed: ${(error as Error).message.split('\n')[0]}`);
-          await scrollConversation(page);
-          return false;
-        }
-      },
-      findIcon: async () => {
-        const box = await bubble.boundingBox().catch(() => null);
-        return box ? findTopicIcon(page, box) : null;
-      },
-      click: (icon) => page.mouse.click(icon.x + icon.width / 2, icon.y + icon.height / 2),
-      askVision: async () => {
-        await agent.aiAct(
-          `鼠标正悬停在我发出的、正文以"${tag}"开头的那条群消息上，它右上方浮出一排小图标：` +
-            '点赞、对话气泡（引用回复）、箭头（转发）、方框卡片形状的话题图标、"⋯"。' +
-            '点击第 4 个、即"转发"箭头与"⋯"之间的话题图标（悬停提示为"回复话题"或"话题回复"）。' +
-            '只点这条消息的图标，不要点机器人卡片上的图标，不要点对话气泡或转发箭头。',
-        );
-      },
-      forwardDialogOpen: () => page.getByText('创建群组并转发').isVisible().catch(() => false),
-      dismiss: async () => {
-        await page.keyboard.press('Escape');
-        await page.waitForTimeout(800);
-      },
-      topicPanelOpen: () =>
-        agent
-          .aiWaitFor(
-            `页面上打开了正文以"${tag}"开头那条消息的话题面板：面板标题为"话题"，` +
-              '底部输入框的提示文字为"回复话题"；不是转发对话框，也不是群聊主输入框上方出现的引用回复条',
-            { timeoutMs: 15_000, checkIntervalMs: 2_000 },
-          )
-          .then(() => true, () => false),
-      now: () => Date.now(),
-      sleep: (ms) => page.waitForTimeout(ms),
-      log: (message) => console.warn(`[chat-modes] ${message}`),
-    },
-    tag,
-  );
+  return openNativeTopicForMessage(agent, page, p);
 }
 
 /**

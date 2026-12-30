@@ -19,7 +19,8 @@ const TERMINAL_STATES = new Set<DispatchLaunchOperationState>([
 const ALLOWED_TRANSITIONS: Readonly<Record<DispatchLaunchOperationState, readonly DispatchLaunchOperationState[]>> = {
   created: ['preparing', 'failed', 'cancelled'],
   preparing: ['prepared', 'failed', 'cancelled'],
-  prepared: ['starting', 'failed', 'cancelled'],
+  prepared: ['root_reserved', 'starting', 'failed', 'cancelled', 'delivery_unknown'],
+  root_reserved: ['starting', 'failed', 'cancelled', 'delivery_unknown'],
   // Same-state checkpoints durably publish root/session/generation one at a
   // time. They are what makes recovery safe at every external side-effect.
   starting: ['starting', 'awaiting_proof', 'failed', 'cancelled', 'delivery_unknown'],
@@ -67,6 +68,7 @@ function writeOperation(path: string, operation: DispatchLaunchOperationV1): voi
 
 function sameIdentity(left: DispatchLaunchOperationV1, right: DispatchLaunchOperationV1): boolean {
   return left.dispatchId === right.dispatchId
+    && left.directProtocol === right.directProtocol
     && left.owner === right.owner
     && left.sourceLarkAppId === right.sourceLarkAppId
     && left.sourceSessionId === right.sourceSessionId
@@ -104,6 +106,8 @@ export interface DispatchLaunchOperationStore {
     /** Source-only adoption of a target snapshot that already advanced durably. */
     allowPostPreparedReconcile?: boolean;
   }): DispatchLaunchOperationV1;
+  /** Non-terminal work plus direct terminal rows whose independently stored
+   * parent projections may still need an idempotent settlement replay. */
   listRecoverable(): DispatchLaunchOperationV1[];
   listAwaitingProof(): Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;
   listRecoveryConflicts(): Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }>;
@@ -133,6 +137,7 @@ export function createDispatchLaunchOperationStore(input: {
   const legacyDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, false);
   const pathsFor = (dispatchId: string) => ({
     legacy: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, false),
+    direct: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'direct-orchestration', `${dispatchId}.json`),
     extended: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'extended', `${dispatchId}.json`),
     shared: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'shared-runs', `${dispatchId}.json`),
     defaults: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'target-defaults', `${dispatchId}.json`),
@@ -176,6 +181,7 @@ export function createDispatchLaunchOperationStore(input: {
       join(topicDirectory, 'target-defaults'),
       join(topicDirectory, 'shared-runs'),
       join(topicDirectory, 'extended'),
+      join(topicDirectory, 'direct-orchestration'),
     ]) {
       if (!existsSync(directory)) continue;
       for (const name of readdirSync(directory).sort()) {
@@ -234,7 +240,7 @@ export function createDispatchLaunchOperationStore(input: {
           return { created: false, operation: existing.operation };
         }
         const extended = operation.kickoff.payload.topicStart || operation.sourceProofVerified === true;
-        const path = requiresExtendedStore(operation)
+        const path = operation.directProtocol ? paths.direct : requiresExtendedStore(operation)
           ? paths.extended
           : operation.kickoff.payload.topicStart?.shared
             ? paths.shared
@@ -270,6 +276,10 @@ export function createDispatchLaunchOperationStore(input: {
         if (current.sourceProofVerified === true && next.sourceProofVerified !== true) {
           throw new DispatchLaunchOperationConflictError('transition removed verified source proof', current);
         }
+        if (current.directProtocol && 'rootMessageId' in current && current.rootMessageId
+            && (!('rootMessageId' in next) || current.rootMessageId !== next.rootMessageId)) {
+          throw new DispatchLaunchOperationConflictError('transition changed reserved root', current);
+        }
         if (!samePreparedIdentity(current, next)) {
           throw new DispatchLaunchOperationConflictError('transition changed prepared launch identity', current);
         }
@@ -279,13 +289,14 @@ export function createDispatchLaunchOperationStore(input: {
         const postPreparedReconcile = allowPostPreparedReconcile
           && current.state === 'preparing'
           && next.state !== 'created' && next.state !== 'preparing';
-        if (!postPreparedReconcile && !ALLOWED_TRANSITIONS[current.state].includes(next.state)) {
+        if ((!postPreparedReconcile && !ALLOWED_TRANSITIONS[current.state].includes(next.state))
+            || (current.state === 'prepared' && (current.directProtocol ? next.state === 'starting' : next.state === 'delivery_unknown'))) {
           throw new DispatchLaunchOperationConflictError(`illegal transition ${current.state} -> ${next.state}`, current);
         }
         if (Date.parse(next.updatedAt) < Date.parse(current.updatedAt)) {
           throw new DispatchLaunchOperationConflictError('updatedAt moved backwards', current);
         }
-        const targetPath = requiresExtendedStore(next) ? paths.extended : stored.path;
+        const targetPath = !next.directProtocol && requiresExtendedStore(next) ? paths.extended : stored.path;
         if (targetPath !== stored.path) {
           // Move the single durable file into the extended bucket before
           // overwriting it so a crash between rename and write leaves exactly
@@ -304,7 +315,8 @@ export function createDispatchLaunchOperationStore(input: {
       });
     },
     listRecoverable() {
-      return listMatching(operation => !TERMINAL_STATES.has(operation.state) && operation.state !== 'awaiting_proof');
+      return listMatching(operation => (operation.directProtocol && TERMINAL_STATES.has(operation.state))
+        || (!TERMINAL_STATES.has(operation.state) && operation.state !== 'awaiting_proof'));
     },
     listAwaitingProof() {
       return listMatching(operation => operation.state === 'awaiting_proof') as Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;

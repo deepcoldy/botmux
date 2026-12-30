@@ -284,6 +284,56 @@ describe('session-group card opening', () => {
     }
   });
 
+  it.each([0, 1])('skips vision if link lookup reaches the deadline (+%i ms, #6854)', async overrun => {
+    const t = clock();
+    const page = {
+      getByRole: () => ({
+        count: async () => {
+          t.advance(SESSION_GROUP_CARD_WAIT_MS + overrun);
+          return 0;
+        },
+      }),
+    };
+    const agent = { aiWaitFor: vi.fn(), aiAct: vi.fn() };
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+      expect(agent.aiWaitFor).not.toHaveBeenCalled();
+      expect(agent.aiAct).not.toHaveBeenCalled();
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it.each(['fatal', 'timeout', 'click'] as const)('handles a %s error before trying an older card (#6854)', async kind => {
+    const older = vi.fn(async () => {});
+    const newest = vi.fn(async () => {
+      if (kind === 'click') throw new Error('detached card');
+    });
+    const page = {
+      getByRole: () => ({
+        count: async () => 2,
+        nth: (index: number) => ({ click: index === 1 ? newest : older, isVisible: async () => true }),
+      }),
+    };
+    const agent = {
+      aiAct: vi.fn(),
+      aiWaitFor: vi.fn(async (_prompt: string) => {}),
+    };
+    if (kind !== 'click') {
+      agent.aiWaitFor.mockRejectedValueOnce(
+        new Error(kind === 'fatal' ? '401 unauthorized' : 'waitFor timeout: title did not switch'),
+      );
+    }
+    await openSessionGroup({ page, agent } as any, GROUP_NAME);
+    expect(newest).toHaveBeenCalledOnce();
+    expect(older).toHaveBeenCalledTimes(kind === 'fatal' ? 0 : 1);
+    expect(agent.aiWaitFor).toHaveBeenCalledTimes(kind === 'timeout' ? 2 : 1);
+    for (const [prompt] of agent.aiWaitFor.mock.calls) expect(prompt).toContain(TITLE_HINT);
+    expect(agent.aiAct).not.toHaveBeenCalled();
+    expect(fake.openGroupChat).toHaveBeenCalledTimes(kind === 'fatal' ? 1 : 0);
+  });
+
   it('stops retrying a fatal vision error and falls back to search', async () => {
     const t = clock();
     const page = {
@@ -341,6 +391,115 @@ describe('session-group card opening', () => {
 
       const cardCalls = agent.aiWaitFor.mock.calls.filter(([prompt]) => String(prompt).includes('专属群'));
       expect(cardCalls).toHaveLength(1);
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('clamps the card detection interval to a sub-five-second remaining budget', async () => {
+    const t = clock();
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => t.advance(3_000)),
+      getByRole: vi.fn(() => ({
+        count: vi.fn(async () => {
+          t.advance(SESSION_GROUP_CARD_WAIT_MS - 3_875);
+          return 0;
+        }),
+        nth: () => ({ click: vi.fn(), isVisible: async () => false }),
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async () => {
+        throw new Error('waitFor timeout: vision misreads');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const [, options] = agent.aiWaitFor.mock.calls.find(([prompt]) => String(prompt).includes('专属群'))!;
+      expect(options.timeoutMs).toBe(3_875);
+      expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
+      expect(fake.openGroupChat).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('clamps title confirmation intervals to the same remaining deadline', async () => {
+    const t = clock();
+    const click = vi.fn(async () => {});
+    const locator = { click, isVisible: async () => true };
+    const page = {
+      getByText: vi.fn(),
+      getByRole: vi.fn(() => ({
+        count: vi.fn(async () => {
+          t.advance(SESSION_GROUP_CARD_WAIT_MS - 2_500);
+          return 1;
+        }),
+        nth: () => locator,
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async () => {}),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const [, options] = agent.aiWaitFor.mock.calls.find(([prompt]) => String(prompt).includes(TITLE_HINT))!;
+      expect(options.timeoutMs).toBe(2_500);
+      expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
+      expect(click).toHaveBeenCalledOnce();
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('clamps the vision-click title confirmation interval to the remaining deadline', async () => {
+    const t = clock();
+    let countCalls = 0;
+    const click = vi.fn(async () => {});
+    const locator = { click, isVisible: async () => true };
+    const page = {
+      getByText: vi.fn(),
+      waitForTimeout: vi.fn(async () => {}),
+      getByRole: vi.fn(() => ({
+        count: vi.fn(async () => {
+          countCalls += 1;
+          if (countCalls === 1) {
+            t.advance(SESSION_GROUP_CARD_WAIT_MS - 2_500);
+            return 0;
+          }
+          return 1;
+        }),
+        nth: () => locator,
+      })),
+    };
+    const agent = {
+      aiWaitFor: vi.fn(async (prompt: string) => {
+        // Only a confirmation timeout should proceed to the vision click.
+        if (String(prompt).includes(TITLE_HINT)) throw new Error('waitFor timeout: title did not switch');
+      }),
+      aiAct: vi.fn(async () => {}),
+    };
+
+    try {
+      await openSessionGroup({ page, agent } as any, GROUP_NAME);
+
+      const titleCalls = agent.aiWaitFor.mock.calls.filter(([prompt]) =>
+        String(prompt).includes(TITLE_HINT),
+      );
+      expect(titleCalls).toHaveLength(2);
+      const [, options] = titleCalls[1];
+      expect(options.timeoutMs).toBe(2_500);
+      expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
+      expect(agent.aiAct).toHaveBeenCalledOnce();
+      expect(click).toHaveBeenCalledOnce();
       expect(fake.openGroupChat).toHaveBeenCalledOnce();
     } finally {
       t.restore();

@@ -60,7 +60,7 @@ describe('dispatch result delivery CLI guards', () => {
   it.each([
     { extra: ['--into', 'om_existing'], status: 1, error: 'reply' },
     { extra: ['--repo', '/tmp'], status: 2, error: '--result-delivery' },
-    { extra: ['--model', 'model'], status: 1, error: 'reply' },
+    { extra: ['--model', 'model'], status: 2, error: '--result-delivery' },
     { extra: ['--bot-app', 'cli_second'], status: 1, error: 'reply' },
   ])('rejects source replies for incompatible dispatch options $extra', ({ extra, status, error }) => {
     const result = run(['--bot-app', 'cli_worker', '--result-delivery', 'reply', ...extra]);

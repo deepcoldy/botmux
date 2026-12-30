@@ -136,6 +136,9 @@ export function decideSuperAgentInboundRoute(input: {
     return { kind: 'duplicate', event: existing };
   }
 
+  // F3 允许非全局群的订阅直通，空 ID 不能作为订阅键。
+  if (typeof message.chatId !== 'string' || !message.chatId.trim()) return { kind: 'not_surface' };
+
   const onGlobalSurface = isGlobalRouterSurface(config, message.chatId, message.chatType, {
     isOwner: message.senderIsOwner === true,
     dmOpen: message.dmOpen === true,

@@ -15,6 +15,7 @@ import { config } from '../src/config.js';
 import * as configStore from '../src/services/config-store.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as groupsStore from '../src/services/groups-store.js';
+import * as sessionGroupsStore from '../src/services/session-groups-store.js';
 import * as eventDispatcher from '../src/im/lark/event-dispatcher.js';
 import * as larkClient from '../src/im/lark/client.js';
 import * as store from '../src/services/session-store.js';
@@ -240,6 +241,18 @@ describe('IPC group idle-close, reply-mode, and session-group naming config', ()
     expect((await request('/api/groups')).body.chats[0].mentionMode).toBe('never');
 
     chatMode = 'topic';
+    expect(await request('/api/group-mention-mode/oc_a', { mode: 'ambient' }))
+      .toEqual({ status: 200, body: { ok: true, mode: 'ambient', chatId: 'oc_a' } });
+    expect(entry.chatMentionModes).toEqual({ oc_a: 'ambient' });
+    expect(botConfig.chatMentionModes).toEqual({ oc_a: 'ambient' });
+    // Topic-shaped /group session groups stay managed by the bot: topology
+    // passes but the session-group guard still rejects the write.
+    const sessionGroupSpy = vi.spyOn(sessionGroupsStore, 'isSessionGroup').mockReturnValue(true);
+    expect(await request('/api/group-mention-mode/oc_a', { mode: 'never' }))
+      .toEqual({ status: 409, body: { ok: false, error: 'session_group_not_configurable' } });
+    expect(botConfig.chatMentionModes).toEqual({ oc_a: 'ambient' });
+    sessionGroupSpy.mockRestore();
+    chatMode = 'p2p';
     expect(await request('/api/group-mention-mode/oc_a', { mode: 'always' }))
       .toEqual({ status: 409, body: { ok: false, error: 'regular_group_required' } });
     chatMode = 'unknown';
@@ -249,7 +262,7 @@ describe('IPC group idle-close, reply-mode, and session-group naming config', ()
       expect((await request('/api/group-mention-mode/oc_a', body)).status).toBe(400);
     }
     expect((await request('/api/group-mention-mode/not-a-chat', { mode: 'always' })).status).toBe(400);
-    expect(botConfig.chatMentionModes).toEqual({ oc_a: 'never' });
+    expect(botConfig.chatMentionModes).toEqual({ oc_a: 'ambient' });
   });
 
   it('reads entry Agent statistics only from the daemon’s bound Bot and surfaces store failure', async () => {

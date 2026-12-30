@@ -9,6 +9,14 @@ const scopes = new AsyncLocalStorage<ScenarioScope>();
 /** Budget for one cleanup operation (a single close/flush/source/destroy). */
 export const SCENARIO_CLEANUP_TIMEOUT_MS = 30_000;
 /**
+ * Worst-case serial lane teardown: the context close bound, the browser
+ * graceful-close bound, and the owned-process kill bound, plus scheduling
+ * margin. Both the project runner's teardown budget and the case-level
+ * half-built-session release must wait for this chain instead of racing a
+ * shorter outer deadline while Chromium cleanup continues.
+ */
+export const LANE_CLEANUP_BUDGET_MS = 3 * SCENARIO_CLEANUP_TIMEOUT_MS;
+/**
  * agent.destroy wraps report finalization: flush and source are each bounded
  * serially by SCENARIO_CLEANUP_TIMEOUT_MS, then the native destroy runs under
  * the same outer race. The outer budget must cover the serial sum, or a

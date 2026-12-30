@@ -109,6 +109,47 @@ describe('resource download authorization', () => {
     expect(larkClient.sendUserMessage).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['app', undefined],
+    ['bot', undefined],
+    ['user', true],
+    [undefined, true],
+  ])('does not issue human OAuth for senderType=%s senderIsBot=%s', async (senderType, senderIsBot) => {
+    const escalation = vi.spyOn(authEscalation, 'outOfRangeEscalation').mockReturnValue({
+      notifyAdmins: vi.fn(async () => true),
+    } as any);
+
+    await expect(offerResourceDownloadAuthorization(input({
+      senderType,
+      ...(senderIsBot === undefined ? {} : { senderIsBot }),
+    }))).resolves.toBe('cancelled');
+
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(replyCard).not.toHaveBeenCalled();
+    expect(replyText).not.toHaveBeenCalled();
+    expect(larkClient.sendUserMessage).not.toHaveBeenCalled();
+    expect(escalation).not.toHaveBeenCalled();
+  });
+
+  it('allows the normal human sender_type=user authorization flow', async () => {
+    await expect(offerResourceDownloadAuthorization(input({ senderType: 'user' }))).resolves.toBe('delivered');
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
+  });
+
+  it('rejects self open id or stamped app id even without sender_type', async () => {
+    vi.mocked(botRegistry.getBot).mockReturnValue({
+      config: botConfig,
+      botName: 'Resource Bot',
+      botOpenId: 'ou_self_bot',
+    } as any);
+    await expect(offerResourceDownloadAuthorization(input({ senderOpenId: 'ou_self_bot' }))).resolves.toBe('cancelled');
+    await expect(offerResourceDownloadAuthorization(input({
+      senderOpenId: 'ou_other_bot',
+      senderAppId: 'cli_other_bot',
+    }))).resolves.toBe('cancelled');
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  });
+
   it('fences the inline card write after a gate wait and permits a current retry', async () => {
     let current = true;
     replyCard.mockImplementationOnce(async (_card: string, beforeWrite: () => void | Promise<void>) => {

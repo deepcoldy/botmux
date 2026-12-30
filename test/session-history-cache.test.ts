@@ -930,6 +930,20 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(await recovered.read(session('s-global-1'), 'cli_history')).toBeUndefined();
   }, 20_000);
 
+  it('uses one durable ledger snapshot for a whole page authority check', () => {
+    const cache = new DaemonSessionHistoryCache({ directory: tempDirectory(), writeDebounceMs: 60_000 });
+    const current = session('s-single-ledger-snapshot');
+    const indices = vi.spyOn(ProtectedResultStore.prototype as any, 'indices');
+    try {
+      expect(cache.isProtectedProjection(current, {
+        messages: [text('om_snapshot_one'), text('om_snapshot_two'), text('om_snapshot_three')],
+      })).toBe(false);
+      expect(indices).toHaveBeenCalledTimes(1);
+    } finally {
+      indices.mockRestore();
+    }
+  });
+
   it('fails closed when the quarantine marker access returns a non-ENOENT error', async () => {
     const directory = tempDirectory();
     const current = session('s-r19-eacces');

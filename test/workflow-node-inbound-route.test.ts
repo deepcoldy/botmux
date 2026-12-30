@@ -123,6 +123,9 @@ import {
   __testOnly_handleThreadReply as handleThreadReply,
 } from '../src/daemon.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { createSecretaryV2Deps } from '../src/secretary-v2/daemon-wiring.js';
+import { BOT_REPORT_RULES, handleSecretaryBindingCommand } from '../src/secretary-v2/host.js';
+import { getBinding } from '../src/secretary-v2/bindings.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 import { loadOrCreateDispatchReportBindingSecret } from '../src/core/dispatch-report-binding.js';
 import {
@@ -309,5 +312,26 @@ describe('workflow handoff with a working dir on the executing bot\'s daemon (re
     expect(ds.session.workflowNode).toMatchObject({ nonce: h.nonce });
     expect(mocks.sendWorkerInput.mock.calls.length + mocks.forkWorker.mock.calls.length).toBeGreaterThan(0);
     expect(refusalOf(h.nonce)).toBeUndefined();
+  });
+
+  it('keeps secretary bot-report rules out of a signed workflow handoff', async () => {
+    registerChild([range]);
+    const deps = createSecretaryV2Deps(CHILD, mocks.dataDir);
+    handleSecretaryBindingCommand(deps, {
+      action: 'on', chatType: 'p2p', chatId: 'oc_wf_owner_dm',
+      senderType: 'user', senderOpenId: OWNER, senderUnionId: 'on_wf_owner',
+    });
+    expect(getBinding(mocks.dataDir, CHILD)?.status).toBe('on');
+    try {
+      const h = await handoff(project);
+      await handleThreadReply(handoffEvent(h.text, h.messageId), ctx(h.messageId));
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+      const opening = JSON.stringify(mocks.forkWorker.mock.calls[0]?.[1]);
+      expect(opening).toContain('工作流任务');
+      expect(opening).not.toContain('<secretary_rules>');
+      for (const rule of BOT_REPORT_RULES) expect(opening).not.toContain(rule);
+    } finally {
+      rmSync(join(mocks.dataDir, 'secretary-v2'), { recursive: true, force: true });
+    }
   });
 });

@@ -53,7 +53,7 @@ export type ProjectCoordinatorAction =
   | { action: 'resume'; phase?: string; focus?: string }
   | {
       action: 'dispatch'; dispatchRoot: string; title: string; purpose?: string; owners?: string[];
-      status?: ProjectWorkstreamStatus; progress?: number;
+      directPhase?: 'reserve' | 'start'; status?: ProjectWorkstreamStatus; progress?: number;
     }
   | {
       action: 'report'; dispatchRoot: string; content: string; status?: ProjectWorkstreamStatus;
@@ -141,7 +141,9 @@ export function parseProjectCoordinatorAction(raw: unknown): ProjectCoordinatorA
       : undefined;
     const progress = body.progress === undefined || typeof body.progress === 'number' ? body.progress as number | undefined : undefined;
     if (body.progress !== undefined && progress === undefined) return undefined;
-    return { action, dispatchRoot, title: title ?? '', purpose: stringField(body, 'purpose'), owners, status, progress };
+    if (body.directPhase !== undefined && body.directPhase !== 'reserve' && body.directPhase !== 'start') return undefined;
+    return { action, dispatchRoot, title: title ?? '', purpose: stringField(body, 'purpose'), owners, status, progress,
+      ...(body.directPhase ? { directPhase: body.directPhase } : {}) };
   }
   if (action === 'report') {
     const dispatchRoot = stringField(body, 'dispatchRoot');
@@ -413,6 +415,12 @@ export class ProjectCoordinator {
         && current.coordinatorSessionId !== action.expectedAttachment.coordinatorSessionId) {
         throw new Error('project_attachment_revision_conflict');
       }
+      const dispatchItem = action.action === 'dispatch'
+        ? current.workstreams.find(item => item.dispatchRoot === action.dispatchRoot.trim()) : undefined;
+      if (action.action === 'dispatch' && action.directPhase && dispatchItem) {
+        // Registration may be replayed after the worker reported, even before the CLI saw its start receipt.
+        if (action.directPhase === 'reserve' || dispatchItem.lastReport || dispatchItem.status !== 'pending') return current;
+      }
       // A chat-scope session may be recreated after an explicit close or daemon
       // migration. The authenticated live session for the same bot+chat becomes
       // the new report target; topic-scoped sessions are rejected by the route.
@@ -459,9 +467,8 @@ export class ProjectCoordinator {
       } else if (action.action === 'dispatch') {
         const root = action.dispatchRoot.trim();
         if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(root)) throw new Error('invalid_dispatch_root');
-        const index = current.workstreams.findIndex(item => item.dispatchRoot === root);
-        if (index >= 0) {
-          const item = current.workstreams[index]!;
+        if (dispatchItem) {
+          const item = dispatchItem;
           const requestedTitle = boundedText(action.title, 80);
           if (requestedTitle) {
             if (requestedTitle === '子任务' || requestedTitle === '子项目') throw new Error('project_workstream_title_required');

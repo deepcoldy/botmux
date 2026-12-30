@@ -113,7 +113,15 @@ const CLAUDE_LEADING_MENTION_RE = /^(?:@[^\s@]+(?:\s+|$))+/;
 // A bare message with leading whitespace is assistant/prose indentation and
 // must not match; only marker rows may be indented.
 const CLAUDE_UNKNOWN_COMMAND_RE = /^(?:\s*(?:∷|⎿)\s*)?Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$).*$/i;
-const CLAUDE_SCREEN_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
+// A composer top rule may carry the session title between horizontal runs.
+// Requiring both runs and at least three characters on the left keeps ordinary
+// prose from becoming a boundary; the bottom rule remains deliberately plain.
+const CLAUDE_SCREEN_RULE_RE = /^\s*(?:[─━═╌-]{3,}|[─━═╌-]{3,}[ \t]+\S[^\r\n]*?[ \t]+[─━═╌-]+)\s*$/;
+const CLAUDE_COMPOSER_CLOSING_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
+// Claude Code 2.1 right-aligns this static context hint above the composer.
+// Require indentation and an exact numeric token shape: a column-0 assistant
+// quotation, or prose that merely contains the hint, is not UI chrome.
+const CLAUDE_CONTEXT_CHROME_ROW_RE = /^[ \t]{2,}new task\? \/clear to save \d+(?:\.\d+)?[kKmM]? tokens[ \t]*$/;
 // Claude Code status/footer rows rendered below the composer's closing rule.
 // Anchored to the full row so a draft shaped like "bypass permissions on my
 // files" is not accepted as UI chrome.
@@ -167,6 +175,10 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number, 
       blockClosed = true;
       continue;
     }
+    // This static hint belongs to the composer chrome above its top rule. It
+    // is never accepted after the rejection block closes, where it could be a
+    // newer assistant response instead.
+    if (!blockClosed && CLAUDE_CONTEXT_CHROME_ROW_RE.test(rows[i])) continue;
     // `∷`/`⎿` lines are the rejection block's own continuations only before its
     // closing rule; after a separator they would be a newer output block.
     // An unmarked indented row is a wrap candidate only when the previous visual
@@ -194,7 +206,7 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number, 
   for (let i = promptIndex + 1; i < rows.length; i += 1) {
     const row = rows[i].trim();
     if (!row) continue;
-    if (CLAUDE_SCREEN_RULE_RE.test(row)) {
+    if (CLAUDE_COMPOSER_CLOSING_RULE_RE.test(row)) {
       closingRules += 1;
       continue;
     }
@@ -240,6 +252,9 @@ function rejectionBlockContentKey(rows: readonly string[], matchIndex: number): 
     if (CLAUDE_SCREEN_RULE_RE.test(row)) break;
     if (!row) continue;
     if (/^❯/.test(row)) break;
+    // Token counts and the presence of this static hint change while the TUI
+    // repaints; they are not part of the rejection's logical identity.
+    if (CLAUDE_CONTEXT_CHROME_ROW_RE.test(rows[i])) continue;
     parts.push(row);
   }
   // Compare the logical block, not viewport rows: a terminal resize may join or

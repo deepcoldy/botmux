@@ -25,6 +25,7 @@ import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
 import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
+import { groupSerialInputOrOff } from './core/group-serial-input.js';
 // src/dashboard.ts
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
@@ -307,8 +308,9 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PROGRESS_REMINDER_SEC, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
+import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, DEFAULT_PROGRESS_REMINDER_SEC, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
 import { supportsGuestLaunch } from './core/guest-governance/capabilities.js';
+import { resolveGuestToolPolicy, type ResolvedGuestToolPolicy } from './core/guest-tool-policy.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -1953,6 +1955,7 @@ interface ResolvedDashboardSettings {
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
       guestLaunchSupported: boolean;
+      guestToolPolicy: ResolvedGuestToolPolicy;
       sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
@@ -2168,6 +2171,7 @@ function personalSubstituteBotOptions(
   snapshot: SettingsBotSnapshot,
 ): ResolvedDashboardSettings['personalSubstitute']['botOptions'] {
   const { configs, nameOf, onlineByAppId } = snapshot;
+  const personal = readGlobalConfig().personalSubstitute;
   return configs.filter(bot => bot.apiOnly !== true).map(bot => {
     const defaultOwnerTarget = botPersonalSubstituteOwnerTarget(bot, onlineByAppId.get(bot.larkAppId));
     return {
@@ -2178,6 +2182,7 @@ function personalSubstituteBotOptions(
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
       guestLaunchSupported: supportsGuestLaunch(bot),
+      guestToolPolicy: resolveGuestToolPolicy(bot, personal),
       sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
@@ -2716,6 +2721,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
   const larkCli = getLarkCliVersionSnapshot();
   const personalSubstitute = global.personalSubstitute;
+  const hasLegacyOwnerReplies = botSnapshot.configs.some(bot => bot.substituteMode?.replyAsOwner === true);
   const personalTarget = botSnapshot.configs.find(bot => bot.larkAppId === personalSubstitute?.targetBotAppId);
   const deploymentIdentity: Pick<import('./services/deployment-identity.js').DeploymentIdentity, 'ownerUnionId' | 'ownerName'>
     = peekDeploymentIdentity(config.session.dataDir) ?? {};
@@ -2789,10 +2795,13 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       enableGroup: personalSubstitute?.enableGroup !== false,
       enableDm: personalSubstitute?.enableDm !== false,
       chatScope: personalSubstitute?.chatScope ?? 'all',
-      dmScope: personalSubstitute?.dmScope ?? 'inherit',
+      // A genuinely fresh policy uses the simplified all-human DM default.
+      // Existing global blocks and legacy per-Bot owner replies keep inheritance.
+      dmScope: personalSubstitute?.dmScope
+        ?? (personalSubstitute || hasLegacyOwnerReplies ? 'inherit' : 'all_internal_human'),
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
-      replyFormat: personalSubstitute?.replyFormat ?? 'legacy',
+      replyFormat: personalSubstitute?.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT,
       progressReminderSec: personalSubstitute?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC,
       // Leave the field absent for existing installations with legacy DM behavior.
       dmReplyMode: personalSubstitute?.dmReplyMode,
@@ -2948,6 +2957,7 @@ const personalSubstitutePlatformApiDeps = {
 };
 const personalSubstitutePrivateBotP2pApiDeps = {
   loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+  readPersonal: () => readGlobalConfig().personalSubstitute,
 };
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
@@ -4688,7 +4698,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           inChat: true,
           oncallChat: oncallChat ?? null,
           defaultModels: defaultModels ?? {},
-          serialInput: serialInput === true,
+          serialInput: groupSerialInputOrOff(serialInput),
           idleClose,
           ...(replyMode ? { replyMode } : {}),
           ...(groupChatPolicy ? { groupChatPolicy } : {}),
@@ -6703,6 +6713,7 @@ const server = createServer(async (req, res) => {
           revision: record?.revision,
           targetBotAppId,
           ...(rawConfig !== undefined ? { config: rawConfig as PersonalSubstituteGlobalConfig } : {}),
+          ...(record?.confirmAccessExpansion === true ? { confirmAccessExpansion: true } : {}),
         }, deps);
         const knownBotIds = new Set(deps.loadBots().map(bot => bot.larkAppId));
         const reloadBotAppIds = [...new Set([

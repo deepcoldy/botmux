@@ -17,7 +17,8 @@ vi.mock('../src/im/lark/client.js', () => ({
   getMessageDetail: (...args: any[]) => getMessageDetailMock(...args),
 }));
 
-import { expandMergeForward } from '../src/im/lark/merge-forward.js';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import { expandMergeForward, fetchMergeForwardItems } from '../src/im/lark/merge-forward.js';
 import { createImgNumberer } from '../src/im/lark/message-parser.js';
 import type { LarkMessage } from '../src/types.js';
 
@@ -76,6 +77,30 @@ describe('expandMergeForward: flat tree', () => {
 
     expect(parsed.content).toContain('<p id="A" open_id="ou_alice" type="user" name="爱丽丝" />');
     expect(parsed.content).toContain('<p id="B" open_id="ou_bot" type="app" name="CoCo" />');
+  });
+
+  it('preserves inline and standalone mentions (including nameless bot mentions filled from the same forward tree)', async () => {
+    getMessageDetailMock.mockResolvedValueOnce({
+      items: [
+        { message_id: 'om_bot_msg', upper_message_id: 'om_root', msg_type: 'text',
+          sender: { id: 'ou_scout', sender_type: 'app', sender_name: 'Scout' },
+          body: { content: JSON.stringify({ text: '已就绪' }) } },
+        { message_id: 'om_ask', upper_message_id: 'om_root', msg_type: 'text',
+          sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+          mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: 'Release Scout' }],
+          body: { content: JSON.stringify({ text: '发布前先问 @_user_1 确认' }) } },
+        { message_id: 'om_ping', upper_message_id: 'om_root', msg_type: 'text',
+          sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+          mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id' }],
+          body: { content: JSON.stringify({ text: '@_user_1' }) } },
+      ],
+    });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain('<msg from="B">发布前先问 @Release Scout 确认</msg>');
+    expect(parsed.content).toContain('<msg from="B">@Scout</msg>');
   });
 });
 
@@ -516,6 +541,293 @@ describe('expandMergeForward: card_link from the second parent representation', 
     expect(parsed.content).toContain('更多资料(https://example.invalid/more/7)');
     expect(parsed.content).not.toContain('javascript:');
     expect(parsed.content).not.toContain('cb_secret');
+  });
+});
+
+describe('expandMergeForward: mention metadata', () => {
+  beforeEach(() => getMessageDetailMock.mockReset());
+
+  it('accepts refetched mentions when the outer item carries an empty array', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      elements: [{ tag: 'markdown', content: '请 @_user_1 确认' }],
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card', msg_type: 'interactive',
+        mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: 'Release Scout' }],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    expect(items[0]?.mentions).toHaveLength(1);
+    expect(items[0]?.mentions[0]?.name).toBe('Release Scout');
+  });
+
+  it('fills blank names on non-empty outer mentions by key/id instead of duplicating', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      elements: [{ tag: 'markdown', content: '请 @_user_1 确认' }],
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: '' }],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card', msg_type: 'interactive',
+        mentions: [
+          { key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: 'Release Scout' },
+          { key: '@_user_2', id: 'ou_bob', id_type: 'open_id', name: 'Bob' },
+        ],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    const mentions = items[0]?.mentions ?? [];
+    expect(mentions).toHaveLength(2);
+    expect(mentions[0]).toMatchObject({ key: '@_user_1', name: 'Release Scout' });
+    expect(mentions[1]).toMatchObject({ key: '@_user_2', name: 'Bob' });
+  });
+
+  it('never misattributes refetched names across conflicting typed IDs or overwrites valid outer names, and stays app-scoped', async () => {
+    try {
+      const botA = registerBot({ larkAppId: 'cli_mf_app_a', larkAppSecret: 'sec', cliId: 'claude-code' });
+      botA.botOpenId = 'ou_mf_bot_a';
+      botA.botName = 'BotA';
+      const botB = registerBot({ larkAppId: 'cli_mf_app_b', larkAppSecret: 'sec', cliId: 'claude-code' });
+      botB.botOpenId = 'ou_mf_bot_b';
+      botB.botName = 'BotB';
+
+      const fallbackCard = JSON.stringify({
+        elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+      });
+      const realCard = JSON.stringify({
+        schema: '2.0',
+        body: {
+          elements: [{
+            tag: 'markdown',
+            content: '<at id=ou_unknown_a></at> <at id=ou_target_card></at> <at id=ou_outer_keep></at> <at id=ou_mf_bot_b></at> 请审核',
+          }],
+        },
+      });
+      const parent = {
+        items: [{
+          message_id: 'om_card_safe_merge', upper_message_id: 'om_root', msg_type: 'interactive',
+          sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+          mentions: [
+            // Same key @_user_1 but DIFFERENT open_id from refetched Bob → must NOT steal Bob.
+            { key: '@_user_1', id: 'ou_unknown_a', id_type: 'open_id', name: '' },
+            // Exact typed open_id match with refetched Target (different key) → fills Target.
+            { key: '@_user_2', id: 'ou_target_card', id_type: 'open_id', name: '' },
+            // Existing valid outer name → never overwritten by refetched label.
+            { key: '@_user_3', id: 'ou_outer_keep', id_type: 'open_id', name: 'OuterValid' },
+            // Another app's open_id without name → must NOT borrow BotB.
+            { key: '@_user_4', id: 'ou_mf_bot_b', id_type: 'open_id', name: '' },
+          ],
+          body: { content: fallbackCard },
+        }],
+      };
+      const cardDetail = {
+        items: [{
+          message_id: 'om_card_safe_merge', msg_type: 'interactive',
+          mentions: [
+            { key: '@_user_1', id: 'ou_different_bob', id_type: 'open_id', name: 'Bob' },
+            { key: '@_user_9', id: 'ou_target_card', id_type: 'open_id', name: 'Target' },
+            { key: '@_user_3', id: 'ou_outer_keep', id_type: 'open_id', name: 'RefetchedOther' },
+            { key: '@_user_4', id: 'ou_mf_bot_b', id_type: 'open_id', name: '' },
+          ],
+          body: { content: realCard },
+        }],
+      };
+      getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+        messageId === 'om_card_safe_merge' ? cardDetail : parent);
+
+      const parsed = fakeParsed();
+      await expandMergeForward('cli_mf_app_a', 'om_root', parsed);
+
+      expect(parsed.content).toContain('@Target @OuterValid 请审核');
+      expect(parsed.content).not.toContain('@Bob');
+      expect(parsed.content).not.toContain('RefetchedOther');
+      expect(parsed.content).not.toContain('BotB');
+    } finally {
+      __testOnly_resetBotRegistry();
+    }
+  });
+
+  it('refuses ambiguous refetched names for a keyless-ID outer mention and respects id_type boundaries', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '请 @_user_1 和 @_user_2 确认' }] },
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card_ambig', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [
+          { key: '@_user_1' },
+          { key: '@_user_2', id: '12345', id_type: 'user_id', name: '' },
+        ],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card_ambig', msg_type: 'interactive',
+        mentions: [
+          { key: '@_user_1', id: 'ou_a', id_type: 'open_id', name: 'Alice' },
+          { key: '@_user_1', id: 'ou_b', id_type: 'open_id', name: 'Bob' },
+          // Same numeric string but different id_type (open_id vs user_id) → must NOT match.
+          { key: '@_user_2', id: '12345', id_type: 'open_id', name: 'WrongType' },
+        ],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card_ambig' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    expect(items[0]?.mentions?.[0]?.name).toBeUndefined();
+    expect(items[0]?.mentions?.[1]?.name).toBe('');
+  });
+
+  it('preserves a second distinct mention key for the same typed user ID while keeping outer order, keyless dedup, and ambiguous unseen key fail-closed', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '请 @_user_1、@_user_2、@_user_3、@_user_4、@_user_5、@_user_6 和 @_user_7 确认' }] },
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card_same_id_multi_key',
+        upper_message_id: 'om_root',
+        msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [
+          { key: '@_user_1', id: 'ou_same', id_type: 'open_id', name: '' },
+          { key: '@_user_3', id: 'ou_bob', id_type: 'open_id', name: 'OuterBob' },
+          // Same key with mismatched id_type must never adopt the refetched name.
+          { key: '@_user_5', id: 'u_diff_type', id_type: 'user_id', name: '' },
+          // Key-only outer entry must fail closed when refetched has conflicting IDs for that key.
+          { key: '@_user_6', name: '' },
+        ],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card_same_id_multi_key',
+        msg_type: 'interactive',
+        mentions: [
+          { key: '@_user_1', id: 'ou_same', id_type: 'open_id', name: 'Scout' },
+          { key: '@_user_2', id: 'ou_same', id_type: 'open_id', name: 'Scout' },
+          // Keyless duplicate for the same typed ID must stay deduplicated.
+          { id: 'ou_same', id_type: 'open_id', name: 'Scout' },
+          { key: '@_user_3', id: 'ou_bob', id_type: 'open_id', name: 'RefetchedBob' },
+          // Ambiguous unseen key @_user_4 with conflicting users must fail closed.
+          { key: '@_user_4', id: 'ou_conflict_1', id_type: 'open_id', name: 'Carol' },
+          { key: '@_user_4', id: 'ou_conflict_2', id_type: 'open_id', name: 'Dave' },
+          // Same key @_user_5 with different id_type (open_id vs outer user_id).
+          { key: '@_user_5', id: 'u_diff_type', id_type: 'open_id', name: 'WrongTypeScout' },
+          // Key-only outer @_user_6 meets conflicting refetched IDs (one nameless).
+          { key: '@_user_6', id: 'ou_k1', id_type: 'open_id', name: 'Erin' },
+          { key: '@_user_6', id: 'ou_k2', id_type: 'open_id', name: '' },
+          // Unseen key @_user_7 with disjoint typed IDs (open_id vs user_id) must fail closed.
+          { key: '@_user_7', id: 'ou_disjoint', id_type: 'open_id', name: 'Frank' },
+          { key: '@_user_7', id: 'u_disjoint', id_type: 'user_id', name: 'Frank' },
+        ],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card_same_id_multi_key' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    const merged = items[0]?.mentions ?? [];
+    // Outer order preserved at indices 0..3; second key @_user_2 appended; keyless dup & ambiguous keys skipped.
+    expect(merged).toHaveLength(5);
+    expect(merged[0]).toMatchObject({ key: '@_user_1', id: 'ou_same', name: 'Scout' });
+    expect(merged[1]).toMatchObject({ key: '@_user_3', id: 'ou_bob', name: 'OuterBob' });
+    expect(merged[2]).toMatchObject({ key: '@_user_5', id: 'u_diff_type', id_type: 'user_id', name: '' });
+    expect(merged[3]).toMatchObject({ key: '@_user_6', name: '' });
+    expect(merged[4]).toMatchObject({ key: '@_user_2', id: 'ou_same', name: 'Scout' });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+    expect(parsed.content).toContain('请 @Scout、@Scout、@OuterBob、、、 和 确认');
+    expect(parsed.content).not.toContain('RefetchedBob');
+    expect(parsed.content).not.toContain('Carol');
+    expect(parsed.content).not.toContain('Dave');
+    expect(parsed.content).not.toContain('WrongTypeScout');
+    expect(parsed.content).not.toContain('Erin');
+    expect(parsed.content).not.toContain('Frank');
+  });
+
+  it('filters ambiguous and duplicate refetched entries even when outer mentions are empty', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '请审核' }] },
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card_empty_base', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card_empty_base', msg_type: 'interactive',
+        mentions: [
+          { key: '@_user_1', id: 'ou_a', id_type: 'open_id', name: 'Alice' },
+          { key: '@_user_1', id: 'ou_b', id_type: 'open_id', name: 'Bob' },
+          { id: 'ou_a', id_type: 'open_id', name: 'Alice' },
+          { id: 'ou_a', id_type: 'open_id', name: 'Alice' },
+        ],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card_empty_base' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    const mentions = items[0]?.mentions ?? [];
+    // Conflicting same-key Alice/Bob group is dropped fail-closed; the two
+    // keyless identical IDs dedupe to one entry.
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0]).toMatchObject({ id: 'ou_a', name: 'Alice' });
+    expect(mentions.some((m: any) => m.key === '@_user_1')).toBe(false);
   });
 });
 

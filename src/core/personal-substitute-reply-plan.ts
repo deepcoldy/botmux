@@ -1,6 +1,6 @@
 import { larkThreadReply } from '../im/lark/thread-placement.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
-import { tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import type { ImUserBridgeInboundMessage } from './plugins/im-user-bridge/protocol.js';
 
 export interface PersonalReplyPosition {
@@ -20,12 +20,15 @@ export interface PersonalReplyPlan {
   target: FrozenSessionReplyTarget;
 }
 
-/** A format preference alone never upgrades a legacy turn or a Bot answer. */
+/** A format preference alone never upgrades a legacy turn or a Bot answer.
+ * Missing replyFormat on an eligible turn defaults to the shared Markdown post. */
 export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' | 'post' | undefined {
   const source = policy?.personalBridge?.source;
   if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId
-      || !source?.prefixedRequest || !source.internal || !source.replyTarget) return;
-  return policy.replyFormat === 'card' || policy.replyFormat === 'post' ? policy.replyFormat : undefined;
+      || !source?.internal || !source.replyTarget
+      || (source.nativeP2p !== true && !source.prefixedRequest)) return;
+  if (policy.replyFormat === 'legacy') return undefined;
+  return policy.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT;
 }
 
 /** Keep the CLI isolation key independent of the Lark reply operation. Only a

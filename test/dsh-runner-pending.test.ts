@@ -17,4 +17,13 @@ describe('appendPendingNotification', () => {
     expect(pending[0]).toBe(5);
     expect(pending[pending.length - 1]).toBe(MAX_PENDING_NOTIFICATIONS + 4);
   });
+
+  it('rejects overflow without dropping an earlier receipt in lossless mode', () => {
+    const pending: string[] = ['receipt'];
+    for (let i = 1; i < MAX_PENDING_NOTIFICATIONS; i++) appendPendingNotification(pending, `event-${i}`);
+    const before = [...pending];
+    const accepted = appendPendingNotification(pending, 'overflow', { dropOldest: false });
+    expect(accepted).toBe(false);
+    expect(pending).toEqual(before);
+  });
 });

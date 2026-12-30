@@ -2,15 +2,24 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import {
+  advanceNativeP2pResetGeneration,
+  archiveNativeP2pEvictedChats,
+  readNativeP2pChatWatermarks,
+  readNativeP2pResetGeneration,
+} from './session-store.js';
 
 const STORE_SCHEMA_VERSION = 1;
 const MAX_OWNERS_PER_BOT = 16;
+const MAX_CHATS_PER_OWNER = 200;
 
 type SettledMessage = { id: string; createdAtMs: number };
 type PageContinuation = { pageToken: string; startTimeSec: number };
 export type NativeP2pChatMetadata = { chatId: string; isExternal: boolean; chatName?: string };
 type ChatCursor = NativeP2pChatMetadata & {
   watermarkMs: number;
+  /** Last appearance in the provider's active-first discovery window. */
+  lastDiscoveredAtMs?: number;
   settled: SettledMessage[];
   /** Next unvisited page in the current frozen query chain. */
   continuation?: PageContinuation;
@@ -20,7 +29,8 @@ type ChatCursor = NativeP2pChatMetadata & {
 type OwnerCursor = {
   epoch: number;
   baselineAtMs: number;
-  discoveryPageToken?: string;
+  /** Durable reset generation committed with this JSON owner. Legacy owners are 0. */
+  resetGeneration?: number;
   chats: Record<string, ChatCursor>;
 };
 type NativeP2pStoreDocument = { schemaVersion: 1; bots: Record<string, Record<string, OwnerCursor>> };
@@ -65,11 +75,15 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
     }
     continuation = { pageToken: value.pageToken, startTimeSec: value.startTimeSec };
   }
+  if (chat.lastDiscoveredAtMs !== undefined && !validTimestamp(chat.lastDiscoveredAtMs)) {
+    throw new Error('invalid_native_p2p_store');
+  }
   return {
     chatId,
     isExternal: chat.isExternal,
     ...(typeof chat.chatName === 'string' && chat.chatName ? { chatName: chat.chatName } : {}),
     watermarkMs: chat.watermarkMs,
+    ...(chat.lastDiscoveredAtMs !== undefined ? { lastDiscoveredAtMs: chat.lastDiscoveredAtMs } : {}),
     settled,
     ...(continuation ? { continuation } : {}),
     pending: [...new Set(chat.pending as string[])],
@@ -80,6 +94,33 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+function interrupted(chat: ChatCursor): boolean {
+  return chat.pending.length > 0 || chat.continuation !== undefined;
+}
+
+function pruneChats(
+  owner: OwnerCursor,
+  pinnedChatIds: ReadonlySet<string>,
+  archive: (chats: readonly ChatCursor[]) => void,
+): void {
+  const entries = Object.entries(owner.chats);
+  if (entries.length <= MAX_CHATS_PER_OWNER) return;
+  const pinned = entries.filter(([chatId, chat]) => interrupted(chat) || pinnedChatIds.has(chatId));
+  const dormant = entries.filter(([chatId, chat]) => !interrupted(chat) && !pinnedChatIds.has(chatId))
+    .sort(([, left], [, right]) =>
+      Math.max(right.watermarkMs, right.lastDiscoveredAtMs ?? 0)
+      - Math.max(left.watermarkMs, left.lastDiscoveredAtMs ?? 0));
+  const retained = new Set([
+    ...pinned.map(([chatId]) => chatId),
+    ...dormant.slice(0, Math.max(0, MAX_CHATS_PER_OWNER - pinned.length)).map(([chatId]) => chatId),
+  ]);
+  const evicted = entries.filter(([chatId]) => !retained.has(chatId));
+  // Durable archive precedes JSON deletion. If either write fails, the next
+  // attempt can safely repeat the idempotent archive before pruning again.
+  archive(evicted.map(([, chat]) => chat));
+  for (const [chatId] of evicted) delete owner.chats[chatId];
 }
 
 function normalize(raw: unknown): NativeP2pStoreDocument {
@@ -94,9 +135,11 @@ function normalize(raw: unknown): NativeP2pStoreDocument {
     const owners: Record<string, OwnerCursor> = {};
     for (const [ownerOpenId, rawOwner] of Object.entries(ownerRows)) {
       const owner = record(rawOwner);
+      // discoveryPageToken belonged to the abandoned historical crawl. Ignore
+      // even a malformed legacy value instead of letting it block migration.
       if (!validId(ownerOpenId) || !owner || !validTimestamp(owner.epoch)
           || !validTimestamp(owner.baselineAtMs) || !record(owner.chats)
-          || (owner.discoveryPageToken !== undefined && !validPageToken(owner.discoveryPageToken))) {
+          || (owner.resetGeneration !== undefined && !validTimestamp(owner.resetGeneration))) {
         throw new Error('invalid_native_p2p_store');
       }
       const chats: Record<string, ChatCursor> = {};
@@ -104,9 +147,8 @@ function normalize(raw: unknown): NativeP2pStoreDocument {
         chats[chatId] = normalizeChat(rawChat, chatId);
       }
       owners[ownerOpenId] = {
-        epoch: owner.epoch,
-        baselineAtMs: owner.baselineAtMs,
-        ...(owner.discoveryPageToken !== undefined ? { discoveryPageToken: owner.discoveryPageToken } : {}),
+        epoch: owner.epoch, baselineAtMs: owner.baselineAtMs,
+        ...(owner.resetGeneration !== undefined ? { resetGeneration: owner.resetGeneration } : {}),
         chats,
       };
     }
@@ -121,7 +163,8 @@ function clampBot(owners: Record<string, OwnerCursor>): Record<string, OwnerCurs
 
 /** Durable cursor + continuation + pre-ingress ledger for direct OpenAPI P2P.
  * Message bodies and tokens never enter this file. Mutations are locked and
- * atomically replaced with 0600. Active overlap IDs are never capacity-evicted. */
+ * atomically replaced with 0600. The poller pairs capacity eviction with exact
+ * SQLite admission/settlement proof so rediscovery cannot replay handled work. */
 export class PersonalSubstituteNativeP2pStore {
   readonly filename: string;
 
@@ -144,6 +187,17 @@ export class PersonalSubstituteNativeP2pStore {
     });
   }
 
+  private prune(
+    larkAppId: string,
+    ownerOpenId: string,
+    owner: OwnerCursor,
+    pinnedChatIds: ReadonlySet<string>,
+  ): void {
+    pruneChats(owner, pinnedChatIds, chats => archiveNativeP2pEvictedChats(
+      larkAppId, ownerOpenId, owner.epoch, owner.resetGeneration ?? 0, dirname(this.filename), chats,
+    ));
+  }
+
   ensureOwner(larkAppId: string, ownerOpenId: string, epoch: number, baselineAtMs: number): void {
     if (!validId(larkAppId) || !validId(ownerOpenId) || !validTimestamp(epoch) || !validTimestamp(baselineAtMs)) {
       throw new Error('invalid_native_p2p_owner');
@@ -152,7 +206,16 @@ export class PersonalSubstituteNativeP2pStore {
       const owners = (store.bots[larkAppId] ??= {});
       // A managed epoch change is authoritative even when no poller observed the
       // intermediate disabled state. It always creates a fresh no-history owner.
-      if (owners[ownerOpenId]?.epoch !== epoch) owners[ownerOpenId] = { epoch, baselineAtMs, chats: {} };
+      if (owners[ownerOpenId]?.epoch !== epoch) {
+        owners[ownerOpenId] = {
+          epoch, baselineAtMs,
+          resetGeneration: readNativeP2pResetGeneration(larkAppId, dirname(this.filename)),
+          chats: {},
+        };
+      }
+      // Migration/capacity pruning is a maintenance boundary, never a side
+      // effect of cursor reads or settlement in the middle of a message page.
+      this.prune(larkAppId, ownerOpenId, owners[ownerOpenId], new Set());
       store.bots[larkAppId] = clampBot(owners);
     });
   }
@@ -169,52 +232,62 @@ export class PersonalSubstituteNativeP2pStore {
     return chat;
   }
 
-  discoveryCursor(larkAppId: string, ownerOpenId: string): string | undefined {
-    return this.read().bots[larkAppId]?.[ownerOpenId]?.discoveryPageToken;
-  }
-
-  /** Add one discovery page and advance its continuation in the same locked write.
-   * A crash cannot acknowledge a page without first registering every valid chat. */
-  commitDiscoveryPage(input: {
+  /** Register only this round's active-first discovery snapshot. New chats use
+   * the owner's original baseline, never the current round: a contact first seen
+   * after baseline may already have a new message waiting in that gap. Every
+   * supplied discovery page is pinned against its own capacity maintenance. */
+  registerDiscoveredChats(input: {
     larkAppId: string;
     ownerOpenId: string;
-    requestPageToken?: string;
-    nextPageToken?: string;
     chats: readonly NativeP2pChatMetadata[];
-    baselineAtMs: number;
+    discoveredAtMs: number;
+    /** Earlier pages from the same snapshot must survive later-page writes. */
+    pinnedChatIds?: readonly string[];
   }): void {
+    if (!validTimestamp(input.discoveredAtMs)) throw new Error('invalid_native_p2p_discovery');
     this.mutate(store => {
       const owner = this.owner(store, input.larkAppId, input.ownerOpenId);
-      if ((owner.discoveryPageToken ?? undefined) !== input.requestPageToken) {
-        throw new Error('native_p2p_stale_discovery_page');
-      }
+      const archivedWatermarks = readNativeP2pChatWatermarks(
+        input.larkAppId, input.ownerOpenId, owner.epoch, owner.resetGeneration ?? 0,
+        input.chats.filter(chat => !owner.chats[chat.chatId]).map(chat => chat.chatId),
+        dirname(this.filename),
+      );
       for (const chat of input.chats) {
         const existing = owner.chats[chat.chatId];
         if (existing) {
           existing.isExternal = chat.isExternal;
+          existing.lastDiscoveredAtMs = input.discoveredAtMs;
           if (chat.chatName) existing.chatName = chat.chatName;
           else delete existing.chatName;
           continue;
         }
         owner.chats[chat.chatId] = {
           ...chat,
-          watermarkMs: Math.max(owner.baselineAtMs, input.baselineAtMs),
+          watermarkMs: Math.max(owner.baselineAtMs, archivedWatermarks.get(chat.chatId) ?? 0),
+          lastDiscoveredAtMs: input.discoveredAtMs,
           settled: [],
           pending: [],
         };
       }
-      if (input.nextPageToken) owner.discoveryPageToken = input.nextPageToken;
-      else delete owner.discoveryPageToken;
+      this.prune(input.larkAppId, input.ownerOpenId, owner, new Set([
+        ...input.pinnedChatIds ?? [],
+        ...input.chats.map(chat => chat.chatId),
+      ]));
     });
   }
 
-  listChats(larkAppId: string, ownerOpenId: string): NativeP2pChatMetadata[] {
-    const chats = this.read().bots[larkAppId]?.[ownerOpenId]?.chats;
-    return chats ? Object.values(chats).map(chat => ({
+  private metadata(chat: ChatCursor): NativeP2pChatMetadata {
+    return {
       chatId: chat.chatId,
       isExternal: chat.isExternal,
       ...(chat.chatName ? { chatName: chat.chatName } : {}),
-    })) : [];
+    };
+  }
+
+  /** Interrupted ingress/page chains are never capacity-evicted. */
+  listInterruptedChats(larkAppId: string, ownerOpenId: string): NativeP2pChatMetadata[] {
+    const chats = this.read().bots[larkAppId]?.[ownerOpenId]?.chats;
+    return chats ? Object.values(chats).filter(interrupted).map(chat => this.metadata(chat)) : [];
   }
 
   cursor(larkAppId: string, ownerOpenId: string, chatId: string): {
@@ -243,8 +316,8 @@ export class PersonalSubstituteNativeP2pStore {
     });
   }
 
-  /** Settle a conclusive ingress result and remove its pre-ingress marker. No
-   * active-overlap id is capacity-evicted; pruning waits for commitPage. */
+  /** Settle a conclusive ingress result and remove its pre-ingress marker.
+   * Discovery/migration pruning never runs inside this mutation. */
   settleMessage(
     larkAppId: string,
     ownerOpenId: string,
@@ -291,18 +364,8 @@ export class PersonalSubstituteNativeP2pStore {
     });
   }
 
-  /** Drop only a rejected continuation. Watermarks, settled IDs and pending
-   * admissions remain authoritative when the query is rebuilt from overlap. */
-  clearDiscoveryContinuation(larkAppId: string, ownerOpenId: string, pageToken: string): boolean {
-    if (!validPageToken(pageToken)) throw new Error('invalid_native_p2p_page');
-    return this.mutate(store => {
-      const owner = this.owner(store, larkAppId, ownerOpenId);
-      if (owner.discoveryPageToken !== pageToken) return false;
-      delete owner.discoveryPageToken;
-      return true;
-    });
-  }
-
+  /** Drop only a rejected message continuation. Watermarks, settled IDs and
+   * pending admissions remain authoritative when the query is rebuilt. */
   clearChatContinuation(
     larkAppId: string, ownerOpenId: string, chatId: string, pageToken: string,
   ): boolean {
@@ -315,9 +378,13 @@ export class PersonalSubstituteNativeP2pStore {
     });
   }
 
-  /** Confirmed-inactive cleanup only. Ordinary stop/restart never calls this. */
+  /** Confirmed-inactive cleanup only. Ordinary stop/restart never calls this.
+   * Advancing the durable generation under the same lock invalidates every
+   * archived watermark before a later owner/epoch can be rebuilt. */
   resetBot(larkAppId: string): void {
-    if (!existsSync(this.filename)) return;
-    this.mutate(store => { delete store.bots[larkAppId]; });
+    this.mutate(store => {
+      advanceNativeP2pResetGeneration(larkAppId, dirname(this.filename));
+      delete store.bots[larkAppId];
+    });
   }
 }

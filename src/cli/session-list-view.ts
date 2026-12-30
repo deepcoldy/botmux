@@ -5,6 +5,7 @@ import { isSharedAdoptPersistedSession } from '../core/shared-adopt.js';
 import { type ClosedSessionResumeEligibility } from '../core/session-resume-eligibility.js';
 import { expandHome } from '../core/working-dir.js';
 import { isWecomFleetMemberName } from '../im/wecom/config/fleet-member-name.js';
+import type { LarkMonthlyQuotaHealth } from '../im/lark/monthly-quota-health.js';
 import type { FleetStatus, FleetStatusRow } from '../core/fleet-runtime.js';
 import { isHeadlessChatId } from '../services/headless-session-store.js';
 import { closedSessionNonResumableShortTag, closedSessionNonResumableSummary } from './resume-error.js';
@@ -453,6 +454,7 @@ export interface FleetStatusJsonMember {
   version: string | null;
   ipcPort: number | null;
   larkWs: string | null;
+  larkMonthlyQuota?: LarkMonthlyQuotaHealth;
 }
 
 /** Use identity-attested liveness when projection supplied it. The fallback

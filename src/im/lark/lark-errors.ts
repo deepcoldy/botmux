@@ -20,6 +20,9 @@ export const LARK_CODE_APP_SCOPE_MISSING = 99991672;
 export const LARK_CODE_USER_SCOPE_MISSING = 99991679;
 /** 通用 OpenAPI 频控（新网关 = HTTP 429，老网关 = HTTP 400）。 */
 export const LARK_CODE_FREQUENCY_LIMITED = 99991400;
+/** 企业本月开放平台 API 调用额度已耗尽（"This month's API call quota has been exceeded."）。
+ *  仅当飞书明确返回 99991403 时成立，不能从裸 HTTP 429 猜测。 */
+export const LARK_CODE_MONTHLY_QUOTA_EXCEEDED = 99991403;
 /** open_id 属于另一个飞书应用（app-scoped），换用同一应用重试永远修不好。 */
 export const LARK_CODE_CROSS_APP_OPEN_ID = 99992361;
 /** Contact API：参数非法 / 无此用户（确定性失败）。 */
@@ -172,6 +175,26 @@ export class ResourceDownloadRefusedError extends Error {
   }
 }
 
+/**
+ * The receiving app token was definitively denied access to a message
+ * resource (HTTP 400/403, e.g. cross-app/card-image resources) and the caller
+ * opted out of User Token fallback (non-human senders, passive history,
+ * internal tasks). Callers may skip just this resource and keep processing
+ * siblings; this is an upstream permission failure, NOT a local containment
+ * or filesystem error, so strict attachment-root callers can continue.
+ */
+export class ResourceAppTokenPermissionError extends Error {
+  readonly code: number | undefined;
+  readonly status: number;
+
+  constructor(status: number, code?: number, options?: { cause?: unknown }) {
+    super(`App Token download denied for message resource (HTTP ${status}${code !== undefined ? `, code: ${code}` : ''})`, options);
+    this.name = 'ResourceAppTokenPermissionError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 // ─── 带结构化 code 的错误类型 ────────────────────────────────────────────────
 
 /**
@@ -296,6 +319,20 @@ const CHAT_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([
 export function larkChatUnavailableCode(err: unknown): number | undefined {
   const code = extractLarkBusinessCode(err);
   return code !== undefined && CHAT_UNAVAILABLE_CODES.has(code) ? code : undefined;
+}
+
+/** Whether an error carries explicit structured evidence of Feishu/Lark monthly
+ *  OpenAPI call quota exhaustion (`99991403`). Checks only structured numeric
+ *  codes (`response.data.code`, `LarkApiError.code`, or `larkCode`) so a bare
+ *  HTTP 429 or arbitrary text mentioning `99991403` can never trigger it. */
+export function isLarkMonthlyQuotaExceededError(err: unknown): boolean {
+  const structured = structuredLarkCode(err);
+  if (structured === LARK_CODE_MONTHLY_QUOTA_EXCEEDED) return true;
+  if (err && typeof err === 'object') {
+    const larkCode = (err as { larkCode?: unknown }).larkCode;
+    if (larkCode === LARK_CODE_MONTHLY_QUOTA_EXCEEDED) return true;
+  }
+  return false;
 }
 
 /** Whether a Lark error specifically reports an invalid/unsupported reaction

@@ -3,7 +3,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   handlePersonalSubstitutePrivateBotP2pApi,
 } from '../src/dashboard/personal-substitute-private-bot-p2p-api.js';
-import { PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
+import {
+  PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
+  PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES,
+} from '../src/utils/lark-scope-catalog.js';
 import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
 import type { BotConfig } from '../src/bot-registry.js';
 
@@ -27,9 +30,12 @@ async function invoke(options: {
   checkScopes?: ReturnType<typeof vi.fn>;
   authorize?: ReturnType<typeof vi.fn>;
   loadBot?: ReturnType<typeof vi.fn>;
+  transport?: 'plugin' | 'platform';
 } = {}) {
-  const checkScopes = options.checkScopes ?? vi.fn(() => ({
-    state: 'ready', grantedScopes: [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES], missingScopes: [],
+  const checkScopes = options.checkScopes ?? vi.fn((
+    _appId: string, _brand: string, _openId: string, scopes: readonly string[],
+  ) => ({
+    state: 'ready', grantedScopes: [...scopes], missingScopes: [],
   }));
   const authorize = options.authorize ?? vi.fn(() => ({
     authUrl: 'https://accounts.example/authorize?state=fixture', state: 'fixture', expiresAt: 12345,
@@ -48,7 +54,11 @@ async function invoke(options: {
     } as unknown as ServerResponse,
     new URL(options.path ?? '/api/settings/personal-substitute/private-bot-p2p-status?appId=cli_native&openId=ou_owner', 'http://dashboard.local'),
     options.identity === undefined ? HOST_ADMIN : options.identity,
-    { loadBot, checkScopes, authorize, syncHosted },
+    {
+      loadBot,
+      readPersonal: () => ({ enabled: true, transport: options.transport ?? 'plugin' }),
+      checkScopes, authorize, syncHosted,
+    },
     async () => options.body,
   );
   return {
@@ -89,6 +99,43 @@ describe('native private-Bot P2P settings API', () => {
       'cli_native', 'app-secret', 'feishu', [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES],
       'ou_owner', undefined, undefined,
     );
+  });
+
+  it('uses only the three zero-approval read/reaction scopes when the platform sends replies', async () => {
+    const status = await invoke({ transport: 'platform' });
+    expect(status.body).toEqual({
+      ok: true, state: 'ready', ready: true,
+      requiredScopes: [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES],
+      grantedScopes: [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES], missingScopes: [],
+    });
+    expect(status.checkScopes).toHaveBeenCalledWith(
+      'cli_native', 'feishu', 'ou_owner', PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
+    );
+    expect(status.body.requiredScopes).toHaveLength(3);
+    expect(status.body.requiredScopes).not.toContain('im:message.send_as_user');
+
+    const authorization = await invoke({
+      transport: 'platform', method: 'POST',
+      path: '/api/settings/personal-substitute/private-bot-p2p-authorize',
+      body: { appId: 'cli_native', openId: 'ou_owner' },
+    });
+    expect(authorization.status).toBe(200);
+    expect(authorization.body.requestedScopes).toEqual([...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES]);
+    expect(authorization.body.requestedScopes).not.toContain('im:message.send_as_user');
+    expect(authorization.authorize).toHaveBeenCalledWith(
+      'cli_native', 'app-secret', 'feishu', [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES],
+      'ou_owner', undefined, undefined,
+    );
+  });
+
+  it('retains the private-Bot send grant for direct plugin-mode delivery', async () => {
+    const result = await invoke({
+      transport: 'plugin', method: 'POST',
+      path: '/api/settings/personal-substitute/private-bot-p2p-authorize',
+      body: { appId: 'cli_native', openId: 'ou_owner' },
+    });
+    expect(result.body.requestedScopes).toEqual([...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES]);
+    expect(result.body.requestedScopes).toContain('im:message.send_as_user');
   });
 
   it('requires host admin for both status and authorization', async () => {
