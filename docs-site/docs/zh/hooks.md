@@ -181,11 +181,14 @@ Hook 分两种：
 | 方式 | 写法 | 说明 |
 |------|------|------|
 | JSON（推荐） | stdout 打印 `{"decision":"deny","reason":"原因"}` | `decision` 是 `allow` 或 `deny`；`reason` 会回给用户（最多 300 字） |
+| JSON，hook 已接手 | stdout 打印 `{"decision":"deny","handled":true,"reason":"原因"}` | 消息不进 CLI，也不在话题里发拦截提示；`reason` 只写日志。`handled` 必须是布尔值 `true` |
 | 退出码 | 不打印 JSON，直接 `exit 0` 或 `exit 1` | 0 放行，非 0 拒绝；stderr 内容当作原因 |
 
 stdout 必须**整段**就是一个 JSON 对象才算数。只打印了几行日志，会退回去看退出码。
 
 被拒时，用户会在话题里收到「🚫 本条消息被前置校验拦截，未提交给 CLI」，后面附上原因。
+
+如果 hook 已经把消息转给了别的程序处理，加上 `"handled": true`，就不会发这条提示。之后要不要回复用户由 hook 负责：没有接住却写了 `handled`，用户会以为消息没了。hook 超时或异常终止（没有退出码，例如被信号杀死）时不算接手：已有的 deny verdict 仍按普通拒绝提示，没有 verdict 时走 `onError`。普通非零退出码不撤销已经给出的 JSON verdict。
 
 ### 它在什么时候运行
 

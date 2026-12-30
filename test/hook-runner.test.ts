@@ -617,6 +617,62 @@ describe('sync gate hooks', () => {
     expect(decision.reason).toBe('not on the allowlist');
   });
 
+  it('carries handled:true from an explicit deny verdict', async () => {
+    gateHooks([{
+      event: 'prompt.submit',
+      mode: 'sync',
+      command: writeHook('handled.js', `
+        console.log(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }));
+      `),
+    }]);
+    const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+    expect(decision).toMatchObject({ allowed: false, handled: true, reason: 'forwarded', matched: true });
+  });
+
+  it('never treats a broken hook, an allow, or a non-boolean flag as handled', async () => {
+    const cases: Array<[string, string, Record<string, unknown>, boolean]> = [
+      ['allow', `console.log(JSON.stringify({ decision: 'allow', handled: true }));`, {}, true],
+      ['string', `console.log(JSON.stringify({ decision: 'deny', handled: 'true' }));`, {}, false],
+      ['number', `console.log(JSON.stringify({ decision: 'deny', handled: 1 }));`, {}, false],
+      ['exit-code', `console.error('handled'); process.exit(1);`, {}, false],
+      ['timeout', `setTimeout(() => {}, 5000);`, { timeoutMs: 50, onError: 'deny' }, false],
+    ];
+    for (const [name, body, extra, allowed] of cases) {
+      gateHooks([{ event: 'prompt.submit', mode: 'sync', command: writeHook(`not-handled-${name}.js`, body), ...extra }]);
+      const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+      expect(decision.allowed, name).toBe(allowed);
+      expect(decision.handled, name).toBeUndefined();
+    }
+  });
+
+  it('keeps JSON precedence for handled on an ordinary non-zero exit', async () => {
+    gateHooks([{
+      event: 'prompt.submit',
+      mode: 'sync',
+      command: writeHook('handled-nonzero.js', `
+        console.log(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }));
+        process.exit(1);
+      `),
+    }]);
+    const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+    expect(decision).toMatchObject({ allowed: false, handled: true, reason: 'forwarded', matched: true });
+  });
+
+  it('drops handled when a deny verdict is followed by timeout or signal termination', async () => {
+    const verdict = JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' });
+    const cases: Array<[string, string, Record<string, unknown>]> = [
+      ['timeout', `console.log(${JSON.stringify(verdict)}); setTimeout(() => {}, 5000);`, { timeoutMs: 1000, onError: 'deny' }],
+      ['signal', `process.stdout.write(${JSON.stringify(`${verdict}\n`)}, () => process.kill(process.pid, 'SIGKILL'));`, { onError: 'deny' }],
+    ];
+    for (const [name, body, extra] of cases) {
+      gateHooks([{ event: 'prompt.submit', mode: 'sync', command: writeHook(`handled-then-${name}.js`, body), ...extra }]);
+      const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+      expect(decision, name).toMatchObject({ allowed: false, reason: 'forwarded', matched: true });
+      expect(decision.handled, name).toBeUndefined();
+      expect(decision.fromError, name).toBeUndefined();
+    }
+  });
+
   it('allows on a JSON allow verdict', async () => {
     gateHooks([{
       event: 'prompt.submit',

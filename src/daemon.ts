@@ -504,6 +504,7 @@ import { migrateOverloadAlertAtStartup } from './services/overload-alert-migrati
 import * as messageQueue from './services/message-queue.js';
 import { emitHookEvent, emitHookEventLocal, evaluatePromptGate, HOOK_EVENTS, type HookEvent } from './services/hook-runner.js';
 import { cardClickOperatorIsBotOrApp, createCardClickTurnBinder } from './services/card-click-turn-bind.js';
+import { resolveCardClickTurnQuota } from './services/card-click-turn-runtime.js';
 import { setSessionLifecycleShutdown } from './services/session-lifecycle-hooks.js';
 import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 
@@ -7916,6 +7917,10 @@ export async function enforceMessageQuotaForCliInput(
       promptContent?: string;
       promptAttachments?: Array<{ type: string; name: string }>;
     }>;
+    /** Notified only for an explicit deny + handled:true verdict. Card-click
+     * admission uses this to preserve its nonce instead of treating a completed
+     * external handoff as a retryable denial. */
+    onPromptGateHandled?: () => void;
     /** 扣费成功后的不可变事实回调（协作准入 receipt 用）：当次 reason/quotaKey/实际
      *  consumed used。仅在本次扣费真正成功（含无限额 tracked=false 放行）时调用一次。
      *  提供的是**本次判定的事实快照**，不是事后重新 evaluateTalk。 */
@@ -8107,6 +8112,11 @@ export async function enforceMessageQuotaForCliInput(
       messageId, status: 'rejected', reason: 'prompt_submit_gate_denied',
       botAppId: larkAppId, chatId,
     });
+    // hook 声明自己接手了：消息没有丢，回执由它负责，再说「被拦截」反而误导。
+    if (gate.handled) {
+      opts?.onPromptGateHandled?.();
+      return false;
+    }
     // 明确告诉用户被拦了。静默丢弃在这里是最坏选项：用户有权限、消息也没超额，
     // 却凭空消失，只能反复重发。（内置权限模型的静默丢弃是另一回事——那里
     // 沉默本身是为了不向未授权者泄露 bot 的存在。）
@@ -11577,7 +11587,7 @@ const cardClickTurns = createCardClickTurnBinder({
   // the same prompt.submit gate and per-user quota charge run before delivery.
   // Generic card clicks keep their canOperate gate and never reach this hook.
   enforceTurnQuota: ({ larkAppId, chatId, anchor, senderOpenId, memberUnionId, messageId, prompt }) =>
-    enforceMessageQuotaForCliInput(
+    resolveCardClickTurnQuota(onHandled => enforceMessageQuotaForCliInput(
       larkAppId,
       chatId,
       senderOpenId,
@@ -11587,8 +11597,8 @@ const cardClickTurns = createCardClickTurnBinder({
       memberUnionId,
       'p2p',
       false,
-      { promptContent: prompt },
-    ),
+      { promptContent: prompt, onPromptGateHandled: onHandled },
+    )),
 });
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 
