@@ -124,6 +124,58 @@ export function normalizePluginMarket(value: unknown): PluginMarketEntry[] {
   return parsed.data.plugins;
 }
 
+const NPM_VIEW_VERSION_KEY = 'version';
+const NPM_VIEW_INTEGRITY_KEY = 'dist.integrity';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function npmViewMetadataError(): PluginMarketError {
+  return new PluginMarketError(502, '无法核验软件包版本或完整性');
+}
+
+/**
+ * 解析 `npm view <package> version dist.integrity --json` 的 stdout。
+ *
+ * npm 11 及更早把多个字段放在单个对象里（`{ version, 'dist.integrity' }`）；
+ * npm 12 起改成只含一个元素的数组（`[{ version, 'dist.integrity' }]`）。
+ * 数组长度必须恰好为 1：多元素意味着命令命中了多个版本，静默取第一个会错配
+ * 版本与完整性。同时兼容 `dist.integrity` 的嵌套写法。JSON 非法、顶层为
+ * null/基本类型、空数组/多元素数组、元素不是对象、或缺少非空 string 字段时
+ * 一律抛出 502，由 prepare() 拒绝安装，绝不猜测或降级取值。
+ */
+export function parseNpmViewMetadata(stdout: string): { version: string; integrity: string } {
+  let value: unknown;
+  try {
+    value = JSON.parse(stdout);
+  } catch {
+    throw npmViewMetadataError();
+  }
+  if (Array.isArray(value)) {
+    if (value.length !== 1 || !isPlainRecord(value[0])) throw npmViewMetadataError();
+    value = value[0];
+  }
+  if (!isPlainRecord(value)) throw npmViewMetadataError();
+
+  const version = nonEmptyString(value[NPM_VIEW_VERSION_KEY]);
+  let integrity: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, NPM_VIEW_INTEGRITY_KEY)) {
+    // 显式请求的扁平键存在却不是非空字符串时，不回退到其他位置猜测。
+    integrity = nonEmptyString(value[NPM_VIEW_INTEGRITY_KEY]);
+  } else if (isPlainRecord(value.dist)) {
+    integrity = nonEmptyString(value.dist.integrity);
+  }
+  if (!version || !integrity) throw npmViewMetadataError();
+  return { version, integrity };
+}
+
 export function createPluginMarket(deps: PluginMarketDependencies) {
   let cache: { items: PluginMarketEntry[]; at: number } | undefined;
   let loading: Promise<{ items: PluginMarketEntry[]; stale: boolean; available: boolean }> | undefined;
@@ -373,8 +425,7 @@ export function createHostPluginMarket(isEnabled: (id: string) => boolean, optio
     },
     async metadata(name) {
       const { stdout } = await run('npm', ['view', name, 'version', 'dist.integrity', '--json', REGISTRY], 30_000);
-      const value = JSON.parse(stdout);
-      return { version: value.version, integrity: value['dist.integrity'] };
+      return parseNpmViewMetadata(stdout);
     },
     async resolveGithubRelease(target) {
       try {
