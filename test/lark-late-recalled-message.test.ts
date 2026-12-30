@@ -10,7 +10,7 @@
  * and real `InputCaptureRuntime`.
  */
 import './helpers/require-fenced-data-dir.js';
-import { readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -27,6 +27,7 @@ vi.mock('../src/im/lark/transport/connection.js', () => ({
 
 import { __testOnly_resetBotRegistry, registerBot, reloadBotOpenApiBaseUrl, type BotConfig } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
+import { messageAckRegistry } from '../src/core/steward/message-ack.js';
 import { setSessionHistoryLiveObserver } from '../src/dashboard/session-history-live-bridge.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { MessageWithdrawnError } from '../src/im/lark/client.js';
@@ -64,6 +65,7 @@ import { BotLoopBreaker, botLoopKey } from '../src/services/bot-loop-breaker.js'
 import { getBotRoundGuardStore, invalidateBotRoundGuardStore } from '../src/services/bot-round-guard.js';
 import {
   _resetGroupContextIngestForTest,
+  ingestGroupContextEvent,
   setGroupContextSettingsResolver,
 } from '../src/services/group-context-ingest.js';
 import {
@@ -382,10 +384,18 @@ describe('seen-message-store scoped recall evidence persistence & isolation (uni
     expect(hasRecalledMessage('cli_store_a', 'om_store_1', scopeLark, baseNow + 7_000)).toBe(true);
 
     // Unscoped tenant (e.g. history recovery) matches tenant-scoped WS lookup on same (app, domain, chat).
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', { chatId: 'oc_unit_a', domainScope: scopeA.domainScope, unscopedOnly: true }, baseNow + 7_000)).toBe(false);
     recordRecalledMessage('cli_store_a', 'om_hist_notenant', { chatId: 'oc_unit_a', domainScope: scopeA.domainScope }, baseNow);
     resetSeenMessages();
     expect(hasRecalledMessage('cli_store_a', 'om_hist_notenant', scopeA, baseNow + 5_000)).toBe(true);
+    expect(hasRecalledMessage('cli_store_a', 'om_hist_notenant', { chatId: 'oc_unit_a', domainScope: scopeA.domainScope, unscopedOnly: true }, baseNow + 5_000)).toBe(true);
     expect(hasRecalledMessage('cli_store_a', 'om_hist_notenant', { ...scopeA, chatId: 'oc_unit_b' }, baseNow + 5_000)).toBe(false);
+
+    // Already-expired recall timestamps (>24h old) must not be appended to the NDJSON sidecar.
+    const expiredStoreId = 'om_store_expired_direct';
+    recordRecalledMessage('cli_store_a', expiredStoreId, scopeA, baseNow - 25 * 60 * 60_000);
+    const storeEvidencePath = join(config.session.dataDir, 'dedup', 'seen-message-evidence-cli_store_a.ndjson');
+    expect(readFileSync(storeEvidencePath, 'utf8')).not.toContain(expiredStoreId);
   });
 });
 
@@ -3167,5 +3177,256 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     await vi.waitFor(() => {
       expect(getGroupContextMessage(bot.appId, chat, messageId)).toMatchObject({ deleted: true });
     });
+  });
+
+  it('expires in-memory recalls past 24h, ignores expired/invalid primary recall timestamps, and preserves newer or unscoped evidence', async () => {
+    const appId = `cli_primary_hydration_ttl_${++appSeq}`;
+    const chat = 'oc_primary_hydration_ttl';
+    const domainScope = `feishu|${baseUrl}`;
+    const liveId = 'om_primary_live_23h';
+    const expiredId = 'om_primary_expired_30h';
+    const nullTsId = 'om_primary_null_ts';
+    const futureTsId = 'om_primary_future_ts';
+    const tenantMaskedId = 'om_primary_tenant_masked';
+    const newerMaskedId = 'om_primary_newer_masked';
+
+    const baseNow = Date.now();
+    let fakeNow = baseNow;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      const tLive = baseNow - 23 * 60 * 60_000;
+      const tExpired = baseNow - 30 * 60 * 60_000;
+      const tOld = baseNow - 20 * 60 * 60_000;
+      const tNew = baseNow - 1 * 60 * 60_000;
+
+      // Pre-seed a tenant-scoped recall and an older unscoped recall.
+      recordRecalledMessage(appId, tenantMaskedId, { chatId: chat, domainScope, tenantKey: 'tenant_a' }, tOld);
+      recordRecalledMessage(appId, newerMaskedId, { chatId: chat, domainScope }, tOld);
+
+      const enqueued: string[] = [];
+      const enqueuePrimary = vi.fn(async (row: any) => {
+        enqueued.push(row?.data?.message?.message_id ?? '');
+        return { kind: 'inserted' as const };
+      });
+      const readPrimaryGroupContextRecalls = vi.fn(async () => [
+        { messageId: liveId, deletedAt: tLive },
+        { messageId: expiredId, deletedAt: tExpired },
+        { messageId: nullTsId, deletedAt: null as unknown as number },
+        { messageId: futureTsId, deletedAt: baseNow + 72 * 60 * 60_000 },
+        { messageId: tenantMaskedId, deletedAt: tNew },
+        { messageId: newerMaskedId, deletedAt: tNew },
+      ]);
+      const bot = createBot({
+        appId,
+        runtimeOptions: { enqueuePrimary, readPrimaryGroupContextRecalls },
+      });
+      setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+      chatModes.set(chat, 'group');
+
+      const makeMessage = (messageId: string) => ({
+        eventId: `im.message.receive_v1:${appId}:${messageId}`,
+        eventType: 'lark.im.message.receive_v1' as const,
+        larkAppId: appId,
+        messageId,
+        partitionKey: `${appId}:${chat}`,
+        data: groupEvent(messageId, chat, 'ordinary primary msg', String(fakeNow - 1_000), {
+          mentionBotOpenId: bot.botOpenId,
+        }),
+      });
+      const makeCtx = () => ({ signal: new AbortController().signal, claim: { attempts: 1, event: { createdAt: fakeNow } } }) as any;
+
+      await bot.runtime.processDurableMessage(makeMessage('om_ttl_ord_1'), makeCtx());
+      // Advance clock before the second ordinary message so a missing/null deletedAt would
+      // visibly refresh and append a duplicate NDJSON record if coerced to 0 or re-stamped.
+      fakeNow = baseNow + 5_000;
+      await bot.runtime.processDurableMessage(makeMessage('om_ttl_ord_2'), makeCtx());
+
+      const evidencePath = join(config.session.dataDir, 'dedup', `seen-message-evidence-${appId}.ndjson`);
+      const readRecallLines = (id: string) => (existsSync(evidencePath) ? readFileSync(evidencePath, 'utf8') : '')
+        .split('\n')
+        .filter(Boolean)
+        .map(line => JSON.parse(line))
+        .filter(r => r.kind === 'recall' && r.id === id);
+
+      // Expired historical recall (>24h) must never be persisted or loaded into memory.
+      expect(readRecallLines(expiredId)).toHaveLength(0);
+      // Null deletedAt falls back to wallNow ONCE (not at: 0, and not refreshed on ord_2).
+      expect(readRecallLines(nullTsId)).toHaveLength(1);
+      expect(readRecallLines(nullTsId)[0].at).toBe(baseNow);
+      // Future deletedAt is clamped to wallNow so it cannot extend past 24h.
+      expect(readRecallLines(futureTsId)).toHaveLength(1);
+      expect(readRecallLines(futureTsId)[0].at).toBe(baseNow);
+
+      // Burst of >2,000 expired historical recalls must not evict live in-memory chatless recall entries.
+      const chatlessLiveId = 'om_chatless_live_recall';
+      await bot.recall({ message_id: chatlessLiveId });
+      const expiredBurst = Array.from({ length: 2_005 }, (_, i) => ({
+        messageId: `om_expired_burst_${i}`,
+        deletedAt: tExpired,
+      }));
+      readPrimaryGroupContextRecalls.mockResolvedValueOnce(expiredBurst);
+      await bot.runtime.processDurableMessage(makeMessage('om_ttl_ord_burst'), makeCtx());
+      const chatlessReceive = groupEvent(chatlessLiveId, '', 'recalled chatless', String(fakeNow - 1_000), { mentionBotOpenId: bot.botOpenId });
+      delete chatlessReceive.message.chat_id;
+      bot.receive(chatlessReceive);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(enqueued).not.toContain(chatlessLiveId);
+
+      // Live recall blocks before expiry, then expires in-memory WITHOUT restart at +2h (tLive + 25h).
+      bot.receive(groupEvent(expiredId, chat, 'already expired', String(fakeNow - 1_000), { mentionBotOpenId: bot.botOpenId }));
+      await vi.waitFor(() => {
+        expect(enqueued).toContain(expiredId);
+      });
+
+      fakeNow = baseNow + 2 * 60 * 60_000;
+      bot.receive(groupEvent(liveId, chat, 'aged past 24h', String(fakeNow - 1_000), { mentionBotOpenId: bot.botOpenId }));
+      await vi.waitFor(() => {
+        expect(enqueued).toContain(liveId);
+      });
+
+      // Restart at +2h: nullTsId survives restart; re-hydrating expired liveId/expiredId must NOT append or resurrect them.
+      bot.runtime.close();
+      __resetEventClaimsForTest({ keepSeenMessages: true });
+      resetSeenMessages();
+      expect(hasRecalledMessage(appId, nullTsId, { chatId: chat, domainScope }, fakeNow)).toBe(true);
+      expect(hasRecalledMessage(appId, tenantMaskedId, { chatId: chat, domainScope, tenantKey: 'tenant_b' }, fakeNow)).toBe(true);
+      expect(hasRecalledMessage(appId, newerMaskedId, { chatId: chat, domainScope }, baseNow + 5 * 60 * 60_000)).toBe(true);
+      expect(hasRecalledMessage(appId, futureTsId, { chatId: chat, domainScope }, baseNow + 25 * 60 * 60_000)).toBe(false);
+
+      const enqueuedAfterRestart: string[] = [];
+      const bot2 = createBot({
+        appId,
+        runtimeOptions: {
+          enqueuePrimary: vi.fn(async (row: any) => {
+            enqueuedAfterRestart.push(row?.data?.message?.message_id ?? '');
+            return { kind: 'inserted' as const };
+          }),
+          readPrimaryGroupContextRecalls: vi.fn(async () => [
+            { messageId: liveId, deletedAt: tLive },
+            { messageId: expiredId, deletedAt: tExpired },
+          ]),
+        },
+      });
+      await bot2.runtime.processDurableMessage(makeMessage('om_ttl_ord_3'), makeCtx());
+      expect(readRecallLines(liveId)).toHaveLength(0);
+      expect(readRecallLines(expiredId)).toHaveLength(0);
+      bot2.receive(groupEvent(liveId, chat, 'must not resurrect', String(fakeNow - 1_000), { mentionBotOpenId: bot2.botOpenId }));
+      await vi.waitFor(() => {
+        expect(enqueuedAfterRestart).toContain(liveId);
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('records duplicate_delivery on primary ingress and skips durable schedule-trigger replay for completed triggers', async () => {
+    const appId = `cli_primary_sched_dedupe_${++appSeq}`;
+    const chat = 'oc_primary_sched_dedupe';
+    const doneMsgId = 'om_primary_sched_done';
+    const freshMsgId = 'om_primary_sched_fresh';
+    chatModes.set(chat, 'group');
+
+    const schedCalls: string[] = [];
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const bot = createBot({
+      appId,
+      runtimeOptions: { enqueuePrimary },
+      handlersPatch: {
+        handleScheduleMessageTrigger: vi.fn(async (input: any) => {
+          schedCalls.push(input.messageId);
+          return true;
+        }),
+      },
+    });
+    markMessageTriggered(appId, doneMsgId);
+
+    const makeBotSchedEvent = (messageId: string) => ({
+      schema: '2.0',
+      header: { event_id: `evt_${messageId}`, event_type: 'im.message.receive_v1', tenant_key: 'tenant_sched' },
+      sender: { sender_id: { open_id: 'ou_peer_sched_bot', app_id: 'cli_peer_sched' }, sender_type: 'app' },
+      message: {
+        message_id: messageId,
+        chat_id: chat,
+        chat_type: 'group',
+        message_type: 'text',
+        create_time: sentAgo(1_000),
+        content: JSON.stringify({ text: '@_user_1 trigger job' }),
+        mentions: [{ key: '@_user_1', id: { open_id: bot.botOpenId }, name: 'Bot' }],
+      },
+    });
+    const ctx = { signal: new AbortController().signal, claim: { attempts: 1, event: { createdAt: Date.now() } } } as any;
+
+    bot.receive(makeBotSchedEvent(doneMsgId));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(enqueuePrimary).not.toHaveBeenCalled();
+    expect(messageAckRegistry.get(doneMsgId)).toMatchObject({ status: 'ignored', reason: 'duplicate_delivery' });
+
+    // Pre-existing durable row (e.g. shadow-enqueued before mode switch) must not re-fire schedule trigger.
+    const replayRes = await bot.runtime.processDurableMessage({
+      eventId: `im.message.receive_v1:${appId}:${doneMsgId}`,
+      eventType: 'lark.im.message.receive_v1',
+      larkAppId: appId,
+      messageId: doneMsgId,
+      partitionKey: `${appId}:${chat}`,
+      data: makeBotSchedEvent(doneMsgId),
+    }, ctx);
+    expect(replayRes.kind).toBe('ignored');
+    expect(schedCalls).toEqual([]);
+
+    // Negative control: an untriggered bot schedule message still fires once.
+    await bot.runtime.processDurableMessage({
+      eventId: `im.message.receive_v1:${appId}:${freshMsgId}`,
+      eventType: 'lark.im.message.receive_v1',
+      larkAppId: appId,
+      messageId: freshMsgId,
+      partitionKey: `${appId}:${chat}`,
+      data: makeBotSchedEvent(freshMsgId),
+    }, ctx);
+    expect(schedCalls).toEqual([freshMsgId]);
+  });
+
+  it('blocks stale history backfill after assistant cold solo capture recall while keeping multi-user and error chats fail-closed', async () => {
+    const soloChat = 'oc_asst_cold_solo';
+    const multiChat = 'oc_asst_cold_multi';
+    const errChat = 'oc_asst_cold_err';
+    chatModes.set(soloChat, 'group');
+    chatModes.set(multiChat, 'group');
+    chatModes.set(errChat, 'group');
+    chatUserCounts.set(soloChat, 1);
+    chatUserCounts.set(multiChat, 4);
+    chatModeErrors.add(errChat);
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+
+    const bot = createBot({
+      configPatch: { assistantMode: true, assistantGroupChat: false },
+      handlersPatch: {
+        hasPendingHumanInputCapture: () => true,
+        captureHumanInput: () => true,
+      },
+    });
+
+    const soloId = 'om_asst_cold_solo_1';
+    const multiId = 'om_asst_cold_multi_1';
+    const errId = 'om_asst_cold_err_1';
+    const soloEv = groupEvent(soloId, soloChat, 'secret solo', sentAgo(1_000), { mentionBotOpenId: bot.botOpenId });
+    soloEv.message.deleted = true;
+    const multiEv = groupEvent(multiId, multiChat, 'secret multi', sentAgo(1_000), { mentionBotOpenId: bot.botOpenId });
+    multiEv.message.deleted = true;
+    const errEv = groupEvent(errId, errChat, 'secret err', sentAgo(1_000), { mentionBotOpenId: bot.botOpenId });
+    errEv.message.deleted = true;
+
+    bot.receive(soloEv);
+    bot.receive(multiEv);
+    bot.receive(errEv);
+
+    await vi.waitFor(() => {
+      expect(getGroupContextMessage(bot.appId, soloChat, soloId)).toMatchObject({ deleted: true, text: '' });
+    });
+    // Wait briefly so async multi/error checks settle, then verify stale backfill is blocked on solo and multi/err stay empty.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    ingestGroupContextEvent(bot.appId, groupEvent(soloId, soloChat, 'STALE PLAINTEXT BACKFILL', sentAgo(1_000)));
+    expect(getGroupContextMessage(bot.appId, soloChat, soloId)).toMatchObject({ deleted: true, text: '' });
+    expect(getGroupContextMessage(bot.appId, multiChat, multiId)).toBeUndefined();
+    expect(getGroupContextMessage(bot.appId, errChat, errId)).toBeUndefined();
   });
 });

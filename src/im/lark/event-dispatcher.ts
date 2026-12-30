@@ -2496,6 +2496,7 @@ interface LocalRecallEntry {
   unscopedAt?: number;
   tenants: Record<string, number>;
 }
+const LOCAL_RECALL_EVIDENCE_TTL_MS = 24 * 60 * 60_000;
 const recentRecalledMessageIds = new BoundedMap<string, LocalRecallEntry>(2000);
 
 function recallDomainScope(larkAppId: string): string {
@@ -2557,13 +2558,17 @@ function rememberLocallyRecalledMessage(
   const normChatId = typeof chatId === 'string' && chatId.trim() ? chatId.trim() : '';
   const normTenant = typeof tenantKey === 'string' && tenantKey.trim() ? tenantKey.trim() : '';
   const normDomain = domainScope ?? recallDomainScope(larkAppId);
-  const now = typeof at === 'number' && Number.isFinite(at) ? at : Date.now();
+  const wallNow = Date.now();
+  const recordedAt = typeof at === 'number' && Number.isFinite(at) && at > 0
+    ? Math.min(Math.trunc(at), wallNow)
+    : wallNow;
+  if (recordedAt < wallNow - LOCAL_RECALL_EVIDENCE_TTL_MS) return;
   const memKey = `${larkAppId}\0${normDomain}\0${normChatId}\0${messageId}`;
   const existing = recentRecalledMessageIds.get(memKey) ?? { tenants: {} };
   if (normTenant) {
-    existing.tenants[normTenant] = Math.max(existing.tenants[normTenant] ?? -Infinity, now);
+    existing.tenants[normTenant] = Math.max(existing.tenants[normTenant] ?? -Infinity, recordedAt);
   } else {
-    existing.unscopedAt = Math.max(existing.unscopedAt ?? -Infinity, now);
+    existing.unscopedAt = Math.max(existing.unscopedAt ?? -Infinity, recordedAt);
   }
   recentRecalledMessageIds.set(memKey, existing);
   if (normChatId) {
@@ -2571,7 +2576,7 @@ function rememberLocallyRecalledMessage(
       chatId: normChatId,
       domainScope: normDomain,
       ...(normTenant ? { tenantKey: normTenant } : {}),
-    }, now);
+    }, recordedAt);
   }
 }
 
@@ -2581,18 +2586,33 @@ function isRecentlyRecalledLocally(
   chatId?: unknown,
   tenantKey?: unknown,
   domainScope?: string,
+  options: { unscopedOnly?: boolean } = {},
 ): boolean {
   if (!larkAppId || typeof messageId !== 'string' || !messageId) return false;
   const normChatId = typeof chatId === 'string' && chatId.trim() ? chatId.trim() : '';
   const normTenant = typeof tenantKey === 'string' && tenantKey.trim() ? tenantKey.trim() : '';
   const normDomain = domainScope ?? recallDomainScope(larkAppId);
-  const entry = recentRecalledMessageIds.get(`${larkAppId}\0${normDomain}\0${normChatId}\0${messageId}`);
+  const memKey = `${larkAppId}\0${normDomain}\0${normChatId}\0${messageId}`;
+  const cutoff = Date.now() - LOCAL_RECALL_EVIDENCE_TTL_MS;
+  const entry = recentRecalledMessageIds.get(memKey);
   if (entry) {
-    if (entry.unscopedAt !== undefined) return true;
-    if (normTenant) {
-      if (entry.tenants[normTenant] !== undefined) return true;
-    } else if (Object.keys(entry.tenants).length > 0) {
-      return true;
+    if (entry.unscopedAt !== undefined && entry.unscopedAt < cutoff) delete entry.unscopedAt;
+    let hasLiveTenant = false;
+    for (const [tenant, ts] of Object.entries(entry.tenants)) {
+      if (ts < cutoff) delete entry.tenants[tenant];
+      else hasLiveTenant = true;
+    }
+    if (entry.unscopedAt === undefined && !hasLiveTenant) {
+      recentRecalledMessageIds.delete(memKey);
+    } else {
+      if (entry.unscopedAt !== undefined) return true;
+      if (!options.unscopedOnly) {
+        if (normTenant) {
+          if (entry.tenants[normTenant] !== undefined) return true;
+        } else if (hasLiveTenant) {
+          return true;
+        }
+      }
     }
   }
   if (normChatId) {
@@ -2600,6 +2620,7 @@ function isRecentlyRecalledLocally(
       chatId: normChatId,
       domainScope: normDomain,
       ...(normTenant ? { tenantKey: normTenant } : {}),
+      ...(options.unscopedOnly ? { unscopedOnly: true } : {}),
     })) {
       return true;
     }
@@ -11156,6 +11177,12 @@ export function createLarkEventDispatcherRuntime(
         // task (as its creator) instead of opening a bot-identity turn. Anything
         // the handler does not claim continues below unchanged.
         if (explicitlyMentionedThisBot && chatType === 'group' && handlers.handleScheduleMessageTrigger) {
+          if (messageId && isMessageTriggerClaimed(larkAppId, messageId)) {
+            logger.debug(`[schedule-message-trigger:${larkAppId}] duplicate dispatch ignored msg=${messageId.substring(0, 12)}`);
+            return primary
+              ? { kind: 'ignored', reason: 'handed to a message-triggered scheduled task' }
+              : undefined;
+          }
           if (await skipIfLateInboundMessageGone('bot-schedule-trigger')) {
             setReplayOutcome({ kind: 'invalidated', reason: 'late_message_recalled' });
             return primary ? { kind: 'ignored', reason: 'late_message_recalled' } : undefined;
@@ -15103,16 +15130,16 @@ export function createLarkEventDispatcherRuntime(
         : () => claimEventOnce(eventKey);
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
-        if (messageIdForKey && (
-          isRecentlyRecalledLocally(larkAppId, messageIdForKey, rawChatId, rawTenantKey)
-          || hasTriggeredMessage(larkAppId, messageIdForKey)
-        )) {
+        const recalledLocally = messageIdForKey
+          ? isRecentlyRecalledLocally(larkAppId, messageIdForKey, rawChatId, rawTenantKey)
+          : false;
+        if (messageIdForKey && (recalledLocally || hasTriggeredMessage(larkAppId, messageIdForKey))) {
           markHostedIngressDuplicate();
           try {
             messageAckRegistry.record({
               messageId: messageIdForKey,
               status: 'ignored',
-              reason: 'late_message_recalled',
+              reason: recalledLocally ? 'late_message_recalled' : 'duplicate_delivery',
               botAppId: larkAppId,
               chatId: rawChatId,
             });
@@ -15763,17 +15790,23 @@ export function createLarkEventDispatcherRuntime(
               && runtimeOptions.readPrimaryGroupContextRecalls) {
             const recalls = await runtimeOptions.readPrimaryGroupContextRecalls({ larkAppId, chatId });
             primary.context.signal.throwIfAborted();
+            const hydrateNow = Date.now();
             for (const recall of recalls) {
               if (typeof recall.messageId === 'string' && recall.messageId) {
-                const deletedAt = Number((recall as { deletedAt?: unknown }).deletedAt);
-                if (!isRecentlyRecalledLocally(larkAppId, recall.messageId, chatId, undefined, primaryDomainScope)) {
+                const rawDeletedAt = (recall as { deletedAt?: unknown }).deletedAt;
+                const deletedAt = typeof rawDeletedAt === 'number' && Number.isFinite(rawDeletedAt) && rawDeletedAt > 0
+                  ? Math.trunc(rawDeletedAt)
+                  : undefined;
+                const boundedDeletedAt = deletedAt !== undefined && deletedAt <= hydrateNow ? deletedAt : undefined;
+                if (boundedDeletedAt !== undefined
+                    || !isRecentlyRecalledLocally(larkAppId, recall.messageId, chatId, undefined, primaryDomainScope, { unscopedOnly: true })) {
                   rememberLocallyRecalledMessage(
                     larkAppId,
                     recall.messageId,
                     chatId,
                     undefined,
                     primaryDomainScope,
-                    Number.isFinite(deletedAt) ? deletedAt : undefined,
+                    boundedDeletedAt,
                   );
                 }
               }

@@ -43,6 +43,7 @@ export interface RecallEvidenceScope {
   chatId?: string;
   domainScope?: string;
   tenantKey?: string;
+  unscopedOnly?: boolean;
 }
 
 interface RecallEvidenceEntry {
@@ -444,7 +445,10 @@ export function recordRecalledMessage(
 ): void {
   if (!messageId || messageId.startsWith(LISTENER_PREFLIGHT_PREFIX)) return;
   const scope = typeof scopeOrNow === 'object' && scopeOrNow !== null ? scopeOrNow : undefined;
-  const now = typeof scopeOrNow === 'number' ? scopeOrNow : (nowArg ?? Date.now());
+  const rawNow = typeof scopeOrNow === 'number' ? scopeOrNow : (nowArg ?? Date.now());
+  if (!Number.isFinite(rawNow) || rawNow <= 0) return;
+  const now = Math.trunc(rawNow);
+  if (!Number.isSafeInteger(now) || now < Date.now() - CLAIM_EVIDENCE_TTL_MS) return;
   const chatId = normalizeScopeToken(scope?.chatId);
   const domainScope = normalizeScopeToken(scope?.domainScope);
   const tenantKey = normalizeScopeToken(scope?.tenantKey);
@@ -474,6 +478,7 @@ export function hasRecalledMessage(
   if (!entry) return false;
   const cutoff = now - CLAIM_EVIDENCE_TTL_MS;
   if (entry.unscopedAt !== undefined && entry.unscopedAt >= cutoff) return true;
+  if (scope?.unscopedOnly) return false;
   if (tenantKey) {
     const at = entry.tenants[tenantKey];
     return at !== undefined && at >= cutoff;
