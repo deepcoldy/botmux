@@ -1583,7 +1583,7 @@ function dedentMarkdownFragment(text: string): string {
     .join('\n');
 }
 
-const LIST_MARKER_PREFIX = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+const LIST_MARKER_PREFIX = /^[ \t>]*(?:[-*+]|\d+[.)])[ \t]+/;
 
 /** Consume one source marker per list item opened on the block's own line.
  *  Further marker-like text can belong to a table header (e.g. `- 1. A | B`). */
@@ -1611,9 +1611,11 @@ function stripListMarkerBeforeQuote(source: string): string {
   const firstLine = firstLineEnd === -1 ? source : source.slice(0, firstLineEnd);
   if (!LIST_MARKER_PREFIX.test(firstLine)) return source;
   const quoteStart = firstLine.indexOf('>');
-  if (quoteStart < 0) return source;
-  const rest = firstLineEnd === -1 ? '' : source.slice(firstLineEnd + 1);
-  return firstLine.slice(quoteStart) + (rest ? `\n${rest}` : '');
+  if (quoteStart <= 0) return source;
+  const columns = leadingIndentColumns(firstLine.slice(0, quoteStart).replace(/[^\t]/g, ' '));
+  const rest = firstLineEnd === -1 ? '' : source.slice(firstLineEnd).split('\n')
+    .map(line => stripLeadingColumns(line, columns)).join('\n');
+  return firstLine.slice(quoteStart) + rest;
 }
 
 /**
@@ -1946,6 +1948,39 @@ interface BuildMarkdownElementsOptions {
   liftedQuote?: boolean;
 }
 
+/** A quote can repeat its marker without repeating the list's indentation:
+ *  "> 2. ```js", "> run()", "> ```". Markdown-it then sees two openers.
+ *  Move the first fence below its number only when a bare matching delimiter
+ *  follows in the same quote. Reparse so the tail after the closer stays prose. */
+function separateQuotedListFences(lines: string[], tokens: Token[]): boolean {
+  let changed = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const open = tokens[i];
+    if (open.type !== 'fence' || !open.map || open.map[1] !== open.map[0] + 1) continue;
+    const line = lines[open.map[0]] ?? '';
+    if (!/^[ \t]*>/.test(line)) continue;
+    const marker = leadingListMarker(line, tokens, i);
+    if (!marker || !/\d/.test(marker)) continue;
+    for (let j = i + 1; j < tokens.length; j++) {
+      const next = tokens[j];
+      if (next.type === 'blockquote_close' || next.type === 'blockquote_open' || next.type === 'list_item_open') break;
+      if (next.type !== 'fence') continue;
+      if (!next.map || next.info.trim() || !next.markup.startsWith(open.markup)) break;
+      const [from, to] = next.map;
+      const closer = lines[from];
+      const prefix = closer.slice(0, closer.indexOf(next.markup));
+      if (!/^[ \t>]*>[ \t]*$/.test(prefix)) break;
+      // An independently closed fence owns its body, even in this quote.
+      const last = lines[to - 1].replace(/^[ \t>]+/, '').trimEnd();
+      if (to > from + 1 && last.startsWith(next.markup) && /^(`+|~+)$/.test(last)) break;
+      lines[open.map[0]] = `${marker}\n${prefix}${line.slice(line.indexOf(open.markup))}`;
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+
 function buildMarkdownElements(
   input: string,
   layoutBudget: CardLayoutBudget,
@@ -1953,8 +1988,13 @@ function buildMarkdownElements(
 ): any[] {
   if (!input) return [];
   input = unescapeFenceLines(input);
-  const tokens = md.parse(input, {});
-  const lines = input.split('\n');
+  let tokens = md.parse(input, {});
+  let lines = input.split('\n');
+  if (input.includes('>') && separateQuotedListFences(lines, tokens)) {
+    input = lines.join('\n');
+    tokens = md.parse(input, {});
+    lines = input.split('\n');
+  }
   const elements: any[] = [];
   const buf: string[] = [];
   // Indexes of buf entries that are code blocks.

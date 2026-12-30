@@ -585,6 +585,47 @@ describe('buildCardBodyElements', () => {
       expect(indentedCodeBlocks(out)).toHaveLength(0);
     });
 
+    describe('numbered code in a quote (#6910)', () => {
+      it.each([
+        ['> 1. ```js\n>    x();\n>    ```', ['> 1.', '```js\nx();\n```']],
+        ['> > 5) ~~~\n> >    2. literal\n> >    ~~~', ['> > 5)', '~~~\n2. literal\n~~~']],
+        ['> 1.     3. literal\n> 2. next', ['> 1.', '```\n3. literal\n```', '> 2. next']],
+        ['1. > - 7. ~~~~md\n   >      ```\n   >      ~~~~\n2. next',
+          ['1.', '> - 7.', '~~~~md\n```\n~~~~', '2. next']],
+      ] as const)('keeps the source marker before the code: %s', (source, expected) => {
+        expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
+      });
+
+      it.each(['', '   '])('keeps a lifted fence together with extra indent "%s"', indent => {
+        const prefix = '   > ' + indent;
+        const source = ['1. > 2. ```js', prefix + 'x();', prefix + '```', '2. next'].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '1.', '> 2.', '```js\nx();\n```', '2. next',
+        ]);
+      });
+
+      it('keeps the paragraph after the matching fence outside the code', () => {
+        const source = '12. > 4. ~~~js\n    > x();\n    > ~~~\n    > after\n13. next';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '12.', '> 4.', '~~~js\nx();\n~~~', '> after', '13. next',
+        ]);
+      });
+
+      it('does not steal a separate, complete code block inside the same quote', () => {
+        const source = '> 1. ```js\n> text\n> ```\n> 2. literal\n> ````';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\n```', 'text', '```\n2. literal\n```',
+        ]);
+      });
+
+      it('does not consume an unrelated fence or infer markers from literal code', () => {
+        const source = '> 1. ```js\n\n> ```\n> 2. literal\n> ```';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\n```', '```\n2. literal\n```',
+        ]);
+      });
+    });
+
     it('preserves ordered markers for quote-only list items', () => {
       const input = '1. > Quote A\n\n2. > Quote B';
       const out = buildCardBodyElements(input);
