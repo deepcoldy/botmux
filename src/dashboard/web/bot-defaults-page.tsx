@@ -11051,6 +11051,8 @@ export function CardBehaviorSection(props: {
   };
   const disableStreaming = props.saveCardVisibility ? visibilityValues.disableStreamingCard : localDisableStreaming;
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
+  const sandboxBlocked = botSandboxBlocksReplyCard(bot);
+  const showSandboxWarning = !props.supportedFields && sandboxBlocked;
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
   const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
@@ -11273,7 +11275,7 @@ export function CardBehaviorSection(props: {
       <div className="bd-card-settings">
         {providerOf(bot) === 'lark' && !bot.apiOnly && <CardBehaviorExample
           cliId={bot.cliId ?? 'claude-code'}
-          unified={replyMode === 'unified' && !botSandboxBlocksReplyCard(bot)
+          unified={replyMode === 'unified' && !sandboxBlocked
             && supportsUnifiedReplyCardCli(bot.cliId ?? 'claude-code') && !['riff', 'mojo'].includes(bot.backendType ?? '')}
           separateStatus={!disableStreaming}
           reactions={!silentReactions} activity={cotEnabled} nativeCot={nativeCot} tools={showTools} pinStatus={pinStreamingCard}
@@ -11299,8 +11301,10 @@ export function CardBehaviorSection(props: {
                 }}
               />
             </div>
-            <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
-            {!props.supportedFields&&botSandboxBlocksReplyCard(bot) ? (
+            {(!showSandboxWarning || replyMode !== 'unified') && (
+              <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
+            )}
+            {showSandboxWarning ? (
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
@@ -11943,7 +11947,7 @@ export function CardBehaviorSection(props: {
         </section>
 
         {providerOf(bot) === 'lark' && !bot.apiOnly && supports('replyCardMermaid') &&
-          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={botSandboxBlocksReplyCard(bot)}
+          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={sandboxBlocked}
             disabled={busy !== null} putCardPref={putCardPref} />}
 
         {supports('privateCard')?<section className="bd-card-setting-group" data-card-manual-group>
