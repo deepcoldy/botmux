@@ -67,11 +67,27 @@ function clip(text: string, limit: number) {
 type Memory = { body: string; images: LarkAttachment[] };
 const empty = (): Memory => ({ body: '', images: [] });
 
+const historyTimeoutMs = 8000;
+
+export async function reusePublicConversation(history: Memory, allowed: () => Promise<boolean>): Promise<Memory> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const expired = new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), historyTimeoutMs);
+    });
+    return await Promise.race([allowed(), expired]) ? history : empty();
+  } catch {
+    return empty();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Only Lark-visible evidence crosses lanes. Never read session prompts, local
 // transcripts, dashboards, work cards or the other principal's tool results.
 export async function publicConversation(turn: Turn, allowed: () => Promise<boolean>,
   makeReads: (signal: AbortSignal) => Reads = signal => botReads(turn, signal)): Promise<Memory> {
-  const signal = AbortSignal.timeout(8000);
+  const signal = AbortSignal.timeout(historyTimeoutMs);
   // Reserve time for the final permission check even if a provider ignores cancellation.
   const reads = new AbortController();
   const timer = setTimeout(() => reads.abort(), 6500);

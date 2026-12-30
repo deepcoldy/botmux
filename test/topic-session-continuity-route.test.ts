@@ -1381,7 +1381,7 @@ describe('public conversation at the model boundary', () => {
       expect.objectContaining({ cliLaunchSnapshot: { cliId: 'qodercli' } }));
   });
 
-  it.each(['read', 'registration', 'revoked'])('rechecks history when another owner wins (%s)', async timing => {
+  it.each(['read', 'registration', 'revoked', 'read-timeout', 'registration-timeout'])('rechecks history when another owner wins (%s)', async timing => {
     const read = enable();
     const registerWinner = () => {
       if (timing === 'revoked') getBot(APP).config.env = {};
@@ -1392,7 +1392,7 @@ describe('public conversation at the model boundary', () => {
         hasHistory: true, workingDir: mocks.dataDir,
       } as unknown as DaemonSession);
     };
-    if (timing === 'read') {
+    if (timing.startsWith('read')) {
       const original = read.getMockImplementation()!;
       read.mockImplementationOnce(async (...args) => {
         registerWinner();
@@ -1400,11 +1400,28 @@ describe('public conversation at the model boundary', () => {
       });
     } else mocks.updateSession.mockImplementationOnce(registerWinner);
     const { data, ctx } = event('continue', 'human');
-    await handleThreadReply(data, ctx);
+    const timeout = timing.endsWith('-timeout');
+    if (timeout) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const started = Promise.withResolvers<void>();
+        vi.mocked(larkClient.getChatRoutingFacts).mockImplementationOnce(() => {
+          started.resolve();
+          return new Promise(() => {});
+        });
+        const reply = handleThreadReply(data, ctx);
+        await started.promise;
+        await vi.advanceTimersByTimeAsync(8000);
+        await reply;
+      } finally {
+        vi.useRealTimers();
+      }
+    } else await handleThreadReply(data, ctx);
     expect(read).toHaveBeenCalledOnce();
     expect(mocks.forkWorker.mock.calls[0]?.[0].session.sessionId).toBe('winner');
     const content = mocks.forkWorker.mock.calls[0]?.[1].content;
-    if (timing === 'revoked') {
+    if (timing === 'revoked' || timeout) {
+      expect(content).toContain('continue');
       expect(content).not.toMatch(/PUBLIC_HISTORY_MARKER|history\.jpg/);
       return;
     }

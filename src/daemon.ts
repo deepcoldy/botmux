@@ -1,4 +1,4 @@
-import { publicConversation } from './im/lark/public-conversation.js';
+import { publicConversation, reusePublicConversation } from './im/lark/public-conversation.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -34625,7 +34625,7 @@ async function readPublicConversation(data: any, ctx: RoutingContext, cliId: str
     return facts.mode === 'group' && facts.external === false && enabled();
   };
   // Recheck the winning route before reusing history from a registration race.
-  if (prepared) return await allowed().catch(() => false) ? prepared : empty;
+  if (prepared) return reusePublicConversation(prepared, allowed);
   return publicConversation({
     app, chat, id, bot: getBot(app).botOpenId, time: Number(message.create_time),
     root: message.root_id || ctx.recoveredThreadRootId, thread: message.thread_id, parent: message.parent_id,
