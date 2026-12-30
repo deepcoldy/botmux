@@ -140,11 +140,11 @@ it('does not reactivate after an uncertain cleanup', async () => {
   broker = undefined!;
 });
 
-it.skipIf(process.platform === 'win32')('does not report an extension active after its provider exits', async () => {
+it.skipIf(process.platform === 'win32').each(['', 'sleep 1 &'])('rejects a dead provider even with inherited stdout (%s)', async helper => {
   const dir = mkdtempSync(join(tmpdir(), 'extension-exit-'));
   try {
     const executable = join(dir, 'provider');
-    writeFileSync(executable, '#!/bin/sh\nread -r request\necho ready\nexit 0\n', { mode: 0o700 });
+    writeFileSync(executable, `#!/bin/sh\nread -r request\necho ready\n${helper}\nexit 0\n`, { mode: 0o700 });
     const h = setup();
     await h.call('claim_tab');
     let launched = false;
@@ -158,8 +158,9 @@ it.skipIf(process.platform === 'win32')('does not report an extension active aft
     });
     const result = await h.call(start);
     const text = result.contentItems[0]?.type === 'inputText' ? result.contentItems[0].text : '';
-    await broker.close().catch(() => {});
+    const cleanup = await broker.close().then(() => 'confirmed', () => 'failed');
     broker = undefined!;
+    expect(cleanup).toBe('failed');
     expect(result.success).toBe(false);
     expect(text).toContain('cleanup not confirmed');
   } finally { rmSync(dir, { recursive: true, force: true }); }

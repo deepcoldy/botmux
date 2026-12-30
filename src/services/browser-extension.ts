@@ -19,13 +19,19 @@ export function launchExtension(config: BrowserExtensionConfig, tabId: string): 
   let closing: Promise<void> | undefined;
   let failed = false;
   let started = false;
+  let exitedBeforeClose = false;
   let reportUnexpectedExit!: () => void;
   const unexpectedExit = new Promise<void>(resolve => { reportUnexpectedExit = resolve; });
   const exited = new Promise<boolean>(resolve => {
     child.once('error', () => resolve(child.pid === undefined));
+    // Descendants can retain stdout after the provider has died. Latch
+    // process exit now; a later cleanup request cannot confirm that exit.
+    child.once('exit', () => {
+      exitedBeforeClose = !closing;
+      if (started && exitedBeforeClose) reportUnexpectedExit();
+    });
     child.once('close', code => {
-      if (started && !closing) reportUnexpectedExit();
-      resolve((!!closing || !started) && code === 0 && !failed);
+      resolve((!started || (!!closing && !exitedBeforeClose)) && code === 0 && !failed);
     });
   });
   const ready = new Promise<void>((resolve, reject) => {
@@ -44,6 +50,11 @@ export function launchExtension(config: BrowserExtensionConfig, tabId: string): 
       if (response === 'ready\n') {
         clearTimeout(timer);
         started = true;
+        if (exitedBeforeClose) {
+          reportUnexpectedExit();
+          fail();
+          return;
+        }
         resolve();
       }
     });
