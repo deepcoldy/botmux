@@ -119,6 +119,7 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  */
 const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   const width = document.documentElement.clientWidth || 1920;
+  const height = document.documentElement.clientHeight || 1080;
   const edge = width * 0.3;
   const TOPIC_RE = /回复话题|Reply to topic|同时发送到|Also send to/i;
   const PRECEDING = Node.DOCUMENT_POSITION_PRECEDING;
@@ -128,6 +129,9 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (!el || !el.getBoundingClientRect) return false;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
+    // Must intersect the viewport: off-screen stale composers (e.g. cached
+    // editors translated above the panel) are not visible ambiguity.
+    if (rect.bottom <= 0 || rect.top >= height) return false;
     const style = getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
     return rect.left >= edge;
@@ -171,7 +175,6 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   // topic panel. In native side-panel mode the background conversation is a
   // sibling outside that panel, so geometry (both are in the main area) cannot
   // separate them; title containment does.
-  const height = document.documentElement.clientHeight || 1080;
   const titles = [];
   const titleWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let titleText;
@@ -253,12 +256,13 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
         }
       }
     }
-    let deepest = tied[0];
-    for (const candidate of tied.slice(1)) {
-      if (depthOf(candidate.panel) > depthOf(deepest.panel)) deepest = candidate;
-      else if (depthOf(candidate.panel) === depthOf(deepest.panel)) return '';
-    }
-    active = deepest;
+    // Compute the maximum depth first: several composers can share a shallow
+    // outer panel, and an early equal-depth return would otherwise depend on
+    // DOM order and skip a deeper nested panel that appears later.
+    const maxDepth = Math.max(...tied.map((candidate) => depthOf(candidate.panel)));
+    const deepest = tied.filter((candidate) => depthOf(candidate.panel) === maxDepth);
+    if (deepest.length !== 1) return '';
+    active = deepest[0];
   }
 
   if (!active.panel) return '';
