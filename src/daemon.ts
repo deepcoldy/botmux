@@ -1113,6 +1113,7 @@ import {
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
 import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
+import { setOpeningFollowerHandOver } from './core/opening-route.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -29786,6 +29787,12 @@ function releaseQueuedActivationReservationNow(ds: DaemonSession, acknowledgedTo
   }
   return true;
 }
+
+setOpeningFollowerHandOver(ds => {
+  void releaseQueuedActivationReservation(ds).then(released => {
+    if (!released) scheduleQueuedActivationTailReleaseRetry(ds);
+  }, () => scheduleQueuedActivationTailReleaseRetry(ds));
+});
 
 export const __testOnly_releaseQueuedActivationReservation = releaseQueuedActivationReservation;
 export const __testOnly_admitFollowerBehindOpening = admitFollowerBehindOpening;
