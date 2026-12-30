@@ -19902,7 +19902,14 @@ async function cmdSend(
           const primarySourceIndex = sentVideoIndices[0];
           const secondaryEntries = videoAttachments
             .map((video, sourceIndex) => ({ video, sourceIndex, outcome: pureVideoOutcomes.get(sourceIndex) }))
-            .filter(entry => entry.sourceIndex !== primarySourceIndex && entry.outcome !== undefined);
+            .filter(entry => entry.sourceIndex !== primarySourceIndex
+              && entry.outcome !== undefined
+              // This post-hoc index enumerates wire carriers only. A definite
+              // pre-dispatch upload failure is not a carrier slot: including it
+              // shifts later attachments and fails the all-sent completeness
+              // check in internal-parent-delivery. Commit-unknown outcomes stay
+              // indexed so their UUID is preserved for reconciliation.
+              && !('failed' in entry.outcome));
           if (secondaryEntries.length > 0) {
             const videoDeliveryId = deliveryStore.begin(
               appId,
