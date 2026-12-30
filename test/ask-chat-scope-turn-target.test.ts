@@ -657,6 +657,49 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       expect(sent).toEqual([]);
     });
 
+    it('多记录响应只按目标 message_id 校验，不能拿合并转发子消息代替话题根', async () => {
+      const ds = chatScopeSession({});
+      const liveContinuation = createExplicitAskContinuation({
+        dir, appId: APP, register: registerHostAsk, snapshot: explicitAskSnapshot,
+        canResume: () => true, dispatch: async () => true, onError: () => {}, cardAckPollMs: 10,
+      });
+      const exactRoot = post(ds, askBody(TURN, {
+        requestId: 'req-multi-exact-root', intoRootMessageId: TARGET_TOPIC, noWait: true,
+      }), {
+        explicitAskContinuation: liveContinuation,
+        getMessageDetail: async () => ({ items: [
+          { message_id: 'om_forwarded_child', chat_id: 'oc_original_chat', upper_message_id: TARGET_TOPIC },
+          { message_id: TARGET_TOPIC, chat_id: CHAT },
+        ] }),
+      });
+      await exactRoot.done;
+      expect(exactRoot.responses).toEqual([
+        { status: 200, payload: expect.objectContaining({ ok: true, status: 'pending' }) },
+      ]);
+      expect(sent).toEqual([{ via: 'reply', target: TARGET_TOPIC }]);
+    });
+
+    it('多记录响应缺少目标根时 fail closed，即使首条子消息伪造出同群归属', async () => {
+      const ds = chatScopeSession({});
+      const liveContinuation = createExplicitAskContinuation({
+        dir, appId: APP, register: registerHostAsk, snapshot: explicitAskSnapshot,
+        canResume: () => true, dispatch: async () => true, onError: () => {}, cardAckPollMs: 10,
+      });
+      const childOnly = post(ds, askBody(TURN, {
+        requestId: 'req-multi-child-only', intoRootMessageId: TARGET_TOPIC, noWait: true,
+      }), {
+        explicitAskContinuation: liveContinuation,
+        getMessageDetail: async () => ({ items: [
+          { message_id: 'om_forwarded_child', chat_id: CHAT, upper_message_id: TARGET_TOPIC },
+        ] }),
+      });
+      await childOnly.done;
+      expect(childOnly.responses).toEqual([
+        { status: 403, payload: expect.objectContaining({ ok: false, error: 'into_chat_mismatch' }) },
+      ]);
+      expect(sent).toEqual([]);
+    });
+
     it('非群聊会话（p2p）与文档私聊拒绝 --into', async () => {
       const p2pDs = { ...chatScopeSession({}), chatType: 'p2p' as const };
       const p2pRes = post(p2pDs, askBody(TURN, { requestId: 'req-p2p', intoRootMessageId: TARGET_TOPIC }));

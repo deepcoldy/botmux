@@ -15579,7 +15579,11 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         detail: error instanceof Error ? error.message : '无法校验 --into 话题所属群',
       });
     }
-    const item = detail?.items?.[0] ?? detail?.message ?? detail;
+    // 合并转发等查询可能返回多条子消息；只有目标 message_id 自己的记录能证明
+    // 同群归属与话题根位置。首条子消息的 chat_id 绝不能替目标根作授权依据。
+    const item = Array.isArray(detail?.items)
+      ? detail.items.find((candidate: any) => candidate?.message_id === boundAsk.intoRootMessageId)
+      : detail?.message ?? detail;
     const targetChatId = typeof item?.chat_id === 'string' ? item.chat_id.trim() : '';
     if (!targetChatId || targetChatId !== askSession!.chatId) {
       return jsonRes(res, 403, {

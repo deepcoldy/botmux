@@ -98,13 +98,38 @@ describe('explicit Ask durable continuation', () => {
     expect(readExplicitAskReceipt(fixture.deps.dir, input)?.version).toBe(1);
   });
 
+  it('versions --into receipts at 5 so an older sweep cannot move the card back to its turn topic', async () => {
+    const fixture = setup();
+    const intoInput = { ...input, requestId: 'into-receipt', cardRootMessageId: 'om_explicit_topic' };
+    const intoShellInput = { ...intoInput, requestId: 'into-shell-receipt', bodyMarkdown: '正文', timeoutDefaultKey: 'yes' };
+    const intoDropdownInput = { ...intoInput, requestId: 'into-dropdown-receipt', layout: 'dropdown' as const };
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(intoInput);
+    await manager.wait(intoShellInput);
+    await manager.wait(intoDropdownInput);
+    await manager.wait(input);
+    const receipts = readdirSync(fixture.deps.dir)
+      .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+      .map(name => JSON.parse(readFileSync(join(fixture.deps.dir, name), 'utf8')) as ExplicitAskReceipt);
+    const intoReceipts = receipts.filter(r => r.input.requestId.startsWith('into-'));
+    expect(intoReceipts.map(r => r.version)).toEqual([5, 5, 5]);
+    expect(receipts.find(r => r.input.requestId === 'request')?.version).toBe(1);
+    // The build before --into accepts exactly versions 1..4. Its sweep derives a
+    // turn root and its wait() lets that presentation overwrite input.cardRootMessageId.
+    const olderBuildReads = (version: number) => version >= 1 && version <= 4;
+    expect(intoReceipts.some(r => olderBuildReads(r.version))).toBe(false);
+    expect(readExplicitAskReceipt(fixture.deps.dir, intoShellInput)).toMatchObject({
+      version: 5, input: { cardRootMessageId: 'om_explicit_topic', bodyMarkdown: '正文', timeoutDefaultKey: 'yes' },
+    });
+  });
+
   it('a receipt version this build does not know is refused by the reader', async () => {
     const fixture = setup();
     const manager = createExplicitAskContinuation(fixture.deps);
     await manager.wait(input);
     const file = readdirSync(fixture.deps.dir).find(name => /^[a-f0-9]{64}\.json$/.test(name))!;
     const receipt = JSON.parse(readFileSync(join(fixture.deps.dir, file), 'utf8'));
-    const unknownVersion = explicitReceiptVersionForInput({ ...input, layout: 'dropdown' }) + 1;
+    const unknownVersion = explicitReceiptVersionForInput({ ...input, cardRootMessageId: 'om_into_topic' }) + 1;
     writeFileSync(join(fixture.deps.dir, file), JSON.stringify({ ...receipt, version: unknownVersion }));
     expect(() => readExplicitAskReceipt(fixture.deps.dir, input)).toThrow('Invalid explicit Ask receipt identity');
   });

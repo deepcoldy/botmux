@@ -24,19 +24,24 @@ import {
  *   1 and 2 would re-register it without the caller's body and lose the timeout
  *   default, so it must skip the receipt instead.
  * - 4: input uses dropdown form controls and can settle on user cancellation.
- *   Older builds skip this receipt instead of re-registering it with unusable controls. */
-export type ExplicitAskReceiptVersion = 1 | 2 | 3 | 4;
+ *   Older builds skip this receipt instead of re-registering it with unusable controls.
+ * - 5: host-explicit input freezes `cardRootMessageId` (`ask --into`). Older
+ *   sweeps derive a turn presentation root and can overwrite that explicit target,
+ *   so they must skip the receipt instead of moving the card to another topic. */
+export type ExplicitAskReceiptVersion = 1 | 2 | 3 | 4 | 5;
 export const EXPLICIT_RECEIPT_VERSION = 1;
 export const EXPLICIT_RECEIPT_VERSION_WITH_DIFF = 2;
 export const EXPLICIT_RECEIPT_VERSION_WITH_SHELL = 3;
 const EXPLICIT_RECEIPT_VERSION_WITH_DROPDOWN = 4;
-const READABLE_EXPLICIT_RECEIPT_VERSIONS: ReadonlySet<unknown> = new Set<ExplicitAskReceiptVersion>([1, 2, 3, 4]);
+const EXPLICIT_RECEIPT_VERSION_WITH_INTO = 5;
+const READABLE_EXPLICIT_RECEIPT_VERSIONS: ReadonlySet<unknown> = new Set<ExplicitAskReceiptVersion>([1, 2, 3, 4, 5]);
 
 export function isReadableExplicitReceiptVersion(version: unknown): version is ExplicitAskReceiptVersion {
   return READABLE_EXPLICIT_RECEIPT_VERSIONS.has(version);
 }
 
 export function explicitReceiptVersionForInput(input: CreateAskInput): ExplicitAskReceiptVersion {
+  if (input.originKind === 'host_explicit' && input.cardRootMessageId) return EXPLICIT_RECEIPT_VERSION_WITH_INTO;
   if (input.layout === 'dropdown') return EXPLICIT_RECEIPT_VERSION_WITH_DROPDOWN;
   if (hasAskCardShell(input)) return EXPLICIT_RECEIPT_VERSION_WITH_SHELL;
   return input.questions?.some(q => q.diff !== undefined)
