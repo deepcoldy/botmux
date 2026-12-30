@@ -154,20 +154,15 @@ export function isPersonalSubstituteNativeOwnerSender(
     && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
 
-/**
- * True when the identity is fully consistent with at least one configured
- * human target. Unlike `personalSubstituteOwnerIdentityConflict`, an unrelated
- * guest identity returns false rather than being treated as a conflict.
- */
-export function personalSubstituteOwnerIdentityMatchesAnyTarget(
+export function personalSubstituteOwnerTargetMatch(
   targets: readonly SubstituteTarget[],
   identity: PersonalSubstituteSenderIdentity,
-): boolean {
+): SubstituteTarget | undefined {
   const openId = identity.openId?.trim();
   const userId = identity.userId?.trim();
   const unionId = identity.unionId?.trim();
-  if (!openId && !userId && !unionId) return false;
-  return targets.some(target => {
+  if (!openId && !userId && !unionId) return undefined;
+  return targets.find(target => {
     if (target.appId) return false;
     let compared = 0;
     let matched = 0;
@@ -181,6 +176,18 @@ export function personalSubstituteOwnerIdentityMatchesAnyTarget(
     compare(unionId, target.unionId?.trim());
     return compared > 0 && matched === compared;
   });
+}
+
+/**
+ * True when the identity is fully consistent with at least one configured
+ * human target. Unlike `personalSubstituteOwnerIdentityConflict`, an unrelated
+ * guest identity returns false rather than being treated as a conflict.
+ */
+export function personalSubstituteOwnerIdentityMatchesAnyTarget(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): boolean {
+  return !!personalSubstituteOwnerTargetMatch(targets, identity);
 }
 
 /**
@@ -246,7 +253,8 @@ export function isSignedPersonalSubstituteMessage(
   text: string,
   _stewardSignature?: string,
 ): boolean {
-  if (!isPersonalSubstituteOwnerSender(mode, sender)) return false;
+  if (!isPersonalSubstituteOwnerSender(mode, sender)
+      && !personalSubstituteOwnerIdentityMatchesAnyTarget(mode?.targets ?? [], sender)) return false;
   const signature = normalizeOwnerSendSignature(
     mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
@@ -438,7 +446,18 @@ export function evaluatePersonalSubstituteGate(
 
   const senderOpenId = sender.openId;
   if (sender.senderType !== undefined && sender.senderType !== 'user') return denied('sender_ignored');
-  if (senderOpenId && config.ignoredSenderOpenIds?.includes(senderOpenId)) return denied('sender_ignored');
+  const matchedOwnerTarget = personalSubstituteOwnerTargetMatch(mode.targets, sender);
+  const ignoredIdentityValues = [
+    senderOpenId,
+    sender.userId,
+    sender.unionId,
+    matchedOwnerTarget?.openId,
+    matchedOwnerTarget?.userId,
+    matchedOwnerTarget?.unionId,
+  ].filter((value): value is string => !!value);
+  if (ignoredIdentityValues.some(id => config.ignoredSenderOpenIds?.includes(id))) {
+    return denied('sender_ignored');
+  }
   const nativeGroupOwnerSender = input.bridge?.nativeGroup === true
     && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sender);
   const ownerSender = isPersonalSubstituteOwnerSender(mode, sender)
@@ -532,7 +551,12 @@ export function evaluatePersonalSubstituteGate(
     // question even during duty hours or for otherwise trusted senders.
     if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments
         || (input.bridge.chatMode !== 'group' && input.bridge.chatMode !== 'topic')) return denied('chat_not_allowed');
-    if (sender.senderType !== 'user' || !senderOpenId || !boundOwner(mode.targets)) return denied('sender_ignored');
+    const nativeGroupOwner = input.bridge?.nativeGroup === true && nativeGroupOwnerSender;
+    if (sender.senderType !== 'user'
+        || (!senderOpenId && !nativeGroupOwner)
+        || (!boundOwner(mode.targets) && !nativeGroupOwner)) {
+      return denied('sender_ignored');
+    }
     if (!ownerSender && config.readOnlyTools === false) return denied('disabled');
     if (!bare && !configuredPrefix?.text) return denied('prefix_required');
     if (!input.targetMentioned && (!ownerPrefix || input.bridge.leadingMention)) return denied('mention_required');
