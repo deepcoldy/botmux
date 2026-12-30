@@ -30,6 +30,7 @@ import { pendingStartingCardPublication } from '../src/core/starting-card-public
 import {
   codexAppSupersededHeadMatchesSuccessor,
   hasSupersededSameConversationFollowUpWithStores,
+  isSupersededFinalDeliveryEligible,
   sameTurnConversation,
   scopeCodexAppSteerPolicyForSession,
 } from '../src/core/superseded-turn-origin.js';
@@ -4557,5 +4558,169 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     const otherTopicPosts = posted.filter(p => p.turnId === 'om_r6521_3_a_other');
     expect(otherTopicPosts).toHaveLength(1);
     expect(otherTopicPosts[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_r6521_3_root_a' });
+  });
+
+  it('chat-scope plain message promoted into a thread root by a direct reply counts as same-conversation follow-up without firing a bogus structured_turn_aborted card', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_p2p_promote',
+      rootMessageId: 'om_session_root',
+    });
+    // Turn A: top-level plain message (e.g. uploaded Excel file in P2P/group chat).
+    beginReplyTargetTurn(ds, undefined, 'om_plain_file', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_plain_file',
+    });
+    // Turn B: user replies directly to Turn A, promoting om_plain_file into a thread root.
+    beginReplyTargetTurn(ds, 'om_plain_file', 'om_thread_followup', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_thread_followup',
+    });
+    // Turn C: unrelated thread in the same chat.
+    beginReplyTargetTurn(ds, 'om_unrelated_root', 'om_unrelated_thread', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_unrelated_thread',
+    });
+    // Turn D: plain message belonging to a different chatId (cross-chat mismatch).
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      om_foreign_plain: {
+        target: { mode: 'plain', chatId: 'oc_other_chat' },
+        sourceMessageId: 'om_foreign_plain',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_foreign_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_foreign_plain' },
+        sourceMessageId: 'om_foreign_thread',
+        requesterOpenId: 'ou_user_a',
+      },
+    };
+    sessionStore.updateSession(ds.session);
+
+    // 1. One-way promotion: plain(om_plain_file) -> thread(root=om_plain_file) is same conversation.
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_thread_followup')).toBe(true);
+    // Reverse direction (thread -> plain) MUST remain false.
+    expect(sameTurnConversation(ds, 'om_thread_followup', 'om_plain_file')).toBe(false);
+    // Unrelated thread root MUST remain false.
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_unrelated_thread')).toBe(false);
+    // Mismatched plain chatId MUST remain false.
+    expect(sameTurnConversation(ds, 'om_foreign_plain', 'om_foreign_thread')).toBe(false);
+
+    // 2. Antigravity legacy runtime path: thinking_superseded & bridge_head_of_line_dropped
+    //    must NOT post a bogus structured_turn_aborted failure card when om_thread_followup is live.
+    const worker = bootSession(ds, 'om_plain_file', 'antigravity');
+    expect(sendWorkerInput(ds, 'follow-up instructions on file', 'om_thread_followup')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_thread_followup' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_thread_followup' });
+    await drainAsync();
+    postedReplies = [];
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_plain_file',
+      successorTurnId: 'om_thread_followup',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_plain_file' && r.msgType === 'interactive')).toHaveLength(0);
+
+    // Unrelated thread superseding another plain turn MUST still emit the legacy failure card.
+    beginReplyTargetTurn(ds, undefined, 'om_plain_other', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_plain_other',
+    });
+    sessionStore.updateSession(ds.session);
+    expect(sendWorkerInput(ds, 'other plain msg', 'om_plain_other')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_plain_other' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_plain_other' });
+    expect(sendWorkerInput(ds, 'unrelated topic msg', 'om_unrelated_thread')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_unrelated_thread' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_unrelated_thread' });
+    await drainAsync();
+    postedReplies = [];
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_plain_other',
+      successorTurnId: 'om_unrelated_thread',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_plain_other' && r.msgType === 'interactive')).toHaveLength(1);
+
+    // 3. Codex App superseded head accepts plain -> own thread root, while steer policy stays serial.
+    const headEntry = {
+      dispatchId: 'd_head',
+      turnId: 'om_plain_file',
+      replyTarget: { mode: 'plain' as const, chatId: 'oc_p2p_promote' },
+      requesterOpenId: 'ou_user_a',
+    } as any;
+    const threadFollowUpEntry = {
+      dispatchId: 'd_next',
+      turnId: 'om_thread_followup',
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_plain_file' },
+      requesterOpenId: 'ou_user_a',
+    } as any;
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, headEntry, threadFollowUpEntry)).toBe(true);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, threadFollowUpEntry, headEntry)).toBe(false);
+    ds.session.codexAppDispatchLedger = [headEntry];
+    expect(scopeCodexAppSteerPolicyForSession(ds, { codexAppSteerable: true }, threadFollowUpEntry))
+      .toEqual({ codexAppReceiveSteer: true });
+
+    // 4. Borrowed final eligibility honors the same one-way promotion direction,
+    //    and cross-chat origin mismatch stays strictly isolated.
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_plain_file',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_thread_followup',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(true);
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_thread_followup',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_plain_file',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(false);
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_plain_file',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_unrelated_thread',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(false);
+
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      om_thread_cross_chat: {
+        target: { mode: 'thread', rootMessageId: 'om_plain_file' },
+        sourceMessageId: 'om_thread_cross_chat',
+        requesterOpenId: 'ou_user_a',
+        crossChatOrigin: {
+          sourceChatId: 'oc_source_group',
+          followedChatId: 'oc_p2p_promote',
+          followedRootMessageId: 'om_plain_file',
+        },
+      },
+    };
+    sessionStore.updateSession(ds.session);
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_thread_cross_chat')).toBe(false);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, headEntry, {
+      ...threadFollowUpEntry,
+      turnId: 'om_thread_cross_chat',
+    })).toBe(false);
   });
 });
