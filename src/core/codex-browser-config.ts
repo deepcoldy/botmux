@@ -2,6 +2,30 @@ import { isAbsolute, resolve } from 'node:path';
 
 export type CodexBrowserFamily = 'chrome' | 'edge';
 
+export interface BrowserExtensionConfig {
+  id: string;
+  origin: string;
+  description: string;
+  executable: string;
+}
+
+export function parseBrowserExtensions(raw: unknown): BrowserExtensionConfig[] {
+  if (!Array.isArray(raw) || raw.length > 16) throw new Error('Expected at most 16 browser extensions');
+  const seen = new Set<string>();
+  return raw.map(item => {
+    const { id, origin, description, executable } = item ?? {};
+    if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]{0,47}$/.test(id) || seen.has(id)
+      || typeof description !== 'string' || !description.trim() || description.length > 160
+      || /[\x00-\x1f]/.test(description) || typeof executable !== 'string' || !isAbsolute(executable)
+      || /[\x00-\x1f]/.test(executable) || typeof origin !== 'string' || origin.length > 300
+      || !origin.startsWith('https://') || origin.includes('*') || new URL(origin).origin !== origin) {
+      throw new Error('Invalid browser extension registration');
+    }
+    seen.add(id);
+    return { id, origin, description, executable };
+  });
+}
+
 /**
  * Optional Codex App browser bridge. It is deliberately scoped to the Codex
  * browser plugin and disabled unless a bot opts in explicitly.
@@ -19,6 +43,7 @@ export interface CodexBrowserConfig {
    * ~/.codex) and the plugin bundled with the Codex/ChatGPT desktop app.
    */
   pluginRoot?: string;
+  extensions?: BrowserExtensionConfig[];
 }
 
 function configError(label: string, message: string): Error {
@@ -62,6 +87,7 @@ export function normalizeCodexBrowserConfig(
     enabled: true,
     family,
     ...(value.autoApproveOrigins === true ? { autoApproveOrigins: true } : {}),
+    ...(value.extensions === undefined ? {} : { extensions: parseBrowserExtensions(value.extensions) }),
     ...(pluginRoot ? { pluginRoot } : {}),
   };
 }

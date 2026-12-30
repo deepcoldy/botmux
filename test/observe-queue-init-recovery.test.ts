@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { decideRawInputSubmissionReconciliation } from '../src/services/queued-activation-reconcile.js';
 import { inputForcesSerialTurn } from '../src/utils/pending-input-queue.js';
+import { CodexRunnerFreshnessInputQueue, type CodexRunnerFreshnessState } from '../src/services/codex-runner-freshness.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 const T0 = 1_700_000_001_000;
@@ -178,6 +179,95 @@ describe('worker queue telemetry during init and recovery', () => {
     expect(h.sent.filter(message => message.type === 'worker_queue_state').at(-1)).toEqual({
       type: 'worker_queue_state', pendingCount: 1, oldestEnqueuedAt: T0,
     });
+  });
+
+  it('defers a stale runner idle until init materializes input, then re-checks readiness once', async () => {
+    let releaseSpawn: (() => void) | undefined;
+    let spawnStarted = false;
+    let freshness: CodexRunnerFreshnessState = 'stale_waiting_idle';
+    const markPromptReady = vi.fn();
+    const h = makeInitHarness({
+      codexRunnerFreshness: freshness,
+      markPromptReady,
+      spawnCli: async () => {
+        spawnStarted = true;
+        await new Promise<void>(resolve => { releaseSpawn = resolve; });
+      },
+    });
+    const queue = new CodexRunnerFreshnessInputQueue<string, any>(
+      () => freshness,
+      next => { freshness = next; },
+      () => (h.scope.initPromptMaterialized ? undefined : h.scope.cliSpawnGeneration),
+    );
+    h.scope.freshnessInputQueue = queue;
+    const recovered = {
+      dispatchId: 'dispatch-accepted-1', turnId: 'turn-accepted-1', state: 'accepted',
+      content: 'accepted queued input', enqueuedAt: T0,
+    };
+
+    const initPromise = h.handleInit({
+      type: 'init', sessionId: 'sess-deferred-idle', chatId: 'oc', rootMessageId: 'om_root',
+      workingDir: '/tmp', cliId: 'codex-app', backendType: 'tmux', prompt: '',
+      resume: true, cliSessionId: 'thread-fake', larkAppId: 'app', larkAppSecret: '',
+      codexAppRecoveredDispatches: [recovered],
+    });
+    for (let index = 0; index < 20 && !spawnStarted; index++) await Promise.resolve();
+    expect(spawnStarted).toBe(true);
+
+    // The signed idle edge arrives while spawnCli is still pending: it must
+    // record the generation without transitioning state or replacing the runner.
+    expect(queue.onPromptReady()).toBe('ignore');
+    expect(freshness).toBe('stale_waiting_idle');
+    expect(queue.takeNormal()).toBeUndefined();
+
+    releaseSpawn!();
+    await initPromise;
+
+    expect(h.scope.initPromptMaterialized).toBe(true);
+    expect(h.pendingMessages).toHaveLength(1);
+    expect(markPromptReady).toHaveBeenCalledTimes(1);
+    // The token is consumed exactly once by the init tail; the real readiness
+    // re-check (stubbed here) owns the stale -> restarting_fresh transition.
+    expect(freshness).toBe('stale_waiting_idle');
+    expect(queue.takeDeferredPrompt(h.scope.cliSpawnGeneration)).toBe(false);
+    expect(queue.takeNormal()).toBeUndefined();
+  });
+
+  it('does not reuse a deferred idle signal after the spawn generation changed', async () => {
+    let releaseSpawn: (() => void) | undefined;
+    let spawnStarted = false;
+    let freshness: CodexRunnerFreshnessState = 'stale_waiting_idle';
+    const markPromptReady = vi.fn();
+    const h = makeInitHarness({
+      codexRunnerFreshness: freshness,
+      markPromptReady,
+      spawnCli: async () => {
+        spawnStarted = true;
+        await new Promise<void>(resolve => { releaseSpawn = resolve; });
+      },
+    });
+    const queue = new CodexRunnerFreshnessInputQueue<string, any>(
+      () => freshness,
+      next => { freshness = next; },
+      () => (h.scope.initPromptMaterialized ? undefined : h.scope.cliSpawnGeneration),
+    );
+    h.scope.freshnessInputQueue = queue;
+
+    const initPromise = h.handleInit({
+      type: 'init', sessionId: 'sess-deferred-gen-change', chatId: 'oc', rootMessageId: 'om_root',
+      workingDir: '/tmp', cliId: 'codex-app', backendType: 'tmux', prompt: '',
+      resume: true, cliSessionId: 'thread-fake', larkAppId: 'app', larkAppSecret: '',
+    });
+    for (let index = 0; index < 20 && !spawnStarted; index++) await Promise.resolve();
+    expect(queue.onPromptReady()).toBe('ignore');
+
+    // A concurrent restart owns the new generation before init finishes.
+    h.scope.cliSpawnGeneration = 3;
+    releaseSpawn!();
+    await initPromise;
+
+    expect(markPromptReady).not.toHaveBeenCalled();
+    expect(queue.takeDeferredPrompt(3)).toBe(false);
   });
 
   it('preserves enqueuedAt through raw reconciliation and operator-authorized replay', async () => {

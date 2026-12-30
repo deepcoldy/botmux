@@ -15330,7 +15330,10 @@ async function cmdSend(
     );
     process.exit(1);
   }
-  const mentionArgs = argValues(rest, '--mention');  // "open_id:Display Name"
+  const publicRequests = sendPlan.invocation.flags['--secretary-public'];
+  const requestedMentions = argValues(rest, '--mention');
+  const secretaryMentions = publicRequests ? requestedMentions : [];
+  const mentionArgs = publicRequests ? [] : requestedMentions;
   const rawMentions: Array<{ identifier: string; name: string }> = [];
   for (const mention of mentionArgs) {
     const separatorIndex = mention.indexOf(':');
@@ -15400,7 +15403,7 @@ async function cmdSend(
   const noQuote = rest.includes('--no-quote') || !!originTurnId?.startsWith('secretary_');
   // @ hard-gate: every reply must explicitly choose one of these.
   const mentionBack = rest.includes('--mention-back');
-  const noMention = rest.includes('--no-mention');
+  const noMention = rest.includes('--no-mention') || secretaryMentions.length > 0;
   // Prose conversion is independent of the explicit addressing decision.
   const noAutoMention = rest.includes('--no-auto-mention');
   // --attention[=kind]: raise a hand — post this message AND light the dashboard
@@ -15567,8 +15570,8 @@ async function cmdSend(
   }
   if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
   const secretaryRequest = originTurnId?.startsWith('secretary_') ? originTurnId.slice('secretary_'.length) : undefined;
-  const publicRequests = sendPlan.invocation.flags['--secretary-public'];
   if (publicRequests && (!secretaryRequest || publicRequests.length !== 1 || publicRequests[0] !== secretaryRequest
+    || mentionBack || (secretaryMentions.length && rest.includes('--no-mention'))
     || isSlashSend || asChoice || urgent.requested || attention.requested || durableCoordinationPrimary)) {
     throw new Error('secretary_public_request_mismatch');
   }
@@ -15602,7 +15605,7 @@ async function cmdSend(
       if (binding?.status !== 'on' || secretaryRedirect || s.chatId !== binding.dmChatId
         || secretaryRequest !== undefined && (effectiveResponseKind !== 'final' || !noMention || customCardRequested
           || asVoice || images.length || videos.length || files.length || diff.requested || preview)) {
-        console.error('秘书主会话禁止改投。群请求请按本次来源说明发送纯文本 final，使用 --no-mention。');
+        console.error('秘书主会话禁止改投。群请求请按来源说明发送纯文本 final，用 --no-mention 或配合 --secretary-public 使用 --mention。');
         process.exit(2);
       }
     }
@@ -16654,17 +16657,37 @@ async function cmdSend(
     process.exit(2);
   }
   let publicOrigin: import('./secretary-v2/unified.js').SecretaryOrigin | undefined;
+  let secretaryReview: ReturnType<import('./secretary-v2/unified.js').SecretaryRequests['reviewCard']> | undefined;
   // 既有 secretary_ 请求始终走草稿/公开转换，不因当前 assistantMode 切换而豁免。
   if (secretaryRequest !== undefined) {
     const { SecretaryRequests } = await import('./secretary-v2/unified.js');
     const { getBinding } = await import('./secretary-v2/bindings.js');
     const binding = getBinding(sendDataDir, s.larkAppId);
     if (binding?.status !== 'on' || binding.dmChatId !== s.chatId || originTurnId !== currentTurnId || preparedText !== undefined
-      || customCard || completionProposalVisible || /<at\b|```/i.test(content)) throw new Error('secretary_preview_requires_plain_text');
+      || customCard || completionProposalVisible) throw new Error('secretary_preview_requires_plain_text');
     const requests = new SecretaryRequests(sendDataDir, binding);
     content = stripTrailingOaiMemoryCitation(content);
-    if (publicRequests) publicOrigin = requests.publicTarget(secretaryRequest, content);
-    if (!publicOrigin) content = requests.preview(secretaryRequest, content);
+    if (!publicRequests && secretaryAssistantMode) {
+      content = requests.preview(secretaryRequest, content, undefined, 'internal');
+      secretaryReview = requests.reviewCard(secretaryRequest);
+    } else {
+      const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
+      const response = await postCurrentSessionDaemonRoute({
+        path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: s.larkAppId, requireOriginClaim: true,
+        body: { action: 'reply.prepare', requestId: secretaryRequest, text: content, mentions: secretaryMentions, reviewOnly: !publicRequests },
+      });
+      const plan = await response.json() as { ok?: boolean; review?: boolean; preview?: string; error?: string };
+      if (!response.ok || !plan.ok || typeof plan.review !== 'boolean') throw new Error(plan.error ?? 'secretary_public_turn_invalid');
+      if (plan.review) {
+        if (!plan.preview) throw new Error('secretary_draft_invalid');
+        content = plan.preview;
+        secretaryReview = requests.reviewCard(secretaryRequest);
+      } else {
+        if (!publicRequests) throw new Error('secretary_public_review_required');
+        publicOrigin = requests.publicTarget(secretaryRequest, content, secretaryMentions);
+        if (!publicOrigin) throw new Error('secretary_public_review_required');
+      }
+    }
   }
   const currentTurnCrossChatOrigin = currentTurnId
     ? crossChatOriginForSend({
@@ -17009,7 +17032,7 @@ async function cmdSend(
             : undefined,
         },
     addressing: {
-      mentions: mentionArgs,
+      mentions: requestedMentions,
       mentionBack,
       noMention,
       ...(noAutoMention ? { noAutoMention: true } : {}),
@@ -18921,7 +18944,7 @@ async function cmdSend(
       const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
       const response = await postCurrentSessionDaemonRoute({
         path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: appId, requireOriginClaim: true,
-        body: { action: 'reply.public', requestId: publicOrigin.requestId, text: content },
+        body: { action: 'reply.public', requestId: publicOrigin.requestId, text: content, mentions: secretaryMentions },
       });
       const receipt = await response.json() as { ok?: boolean; messageId?: string; error?: string };
       if (!response.ok || !receipt.ok || !receipt.messageId) throw new Error(receipt.error ?? 'secretary_no_receipt');
@@ -19711,6 +19734,9 @@ async function cmdSend(
     }
     if (publicOrigin) {
       messageId = await dispatchPrimary(content, 'text', false, undefined, content, 'non_patchable');
+    } else if (secretaryReview) {
+      messageId = await dispatchPrimary(secretaryReview.card, 'interactive', false, secretaryReview.uuid, content, 'non_patchable');
+      secretaryReview.bind(messageId);
     } else if (customCard && !customFinal) {
       messageId = await dispatchPrimary(JSON.stringify(customCard), 'interactive', false, undefined, text, 'non_patchable');
     } else if (isSlashSend) {
