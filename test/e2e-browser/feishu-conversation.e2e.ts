@@ -162,16 +162,14 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   // Optional lower bound: when the probe tag is still rendered in the main
   // area, only accept echoes after it. Virtualized-away tags simply drop it.
   // The same tag text may be duplicated in the background conversation and
-  // the current topic panel, so keep every visible node for panel anchoring;
-  // the earliest one still serves as the document-order lower bound.
-  let tagNode = null;
+  // the current topic panel, so keep every visible node for panel anchoring.
+  // The selected surface later chooses its own local tag for echo ordering.
   const tagNodes = [];
   const tagWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let tagText;
   while ((tagText = tagWalker.nextNode())) {
     if (tagText.nodeValue && tagText.nodeValue.indexOf(tag) !== -1 && visibleMain(tagText.parentElement)) {
       tagNodes.push(tagText);
-      if (!tagNode) tagNode = tagText;
     }
   }
 
@@ -240,20 +238,22 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     else break;
   }
 
-  let active = tied[0];
-  if (tied.length > 1) {
+  const visibleTied = tied.filter((candidate) => inViewport(candidate.composer));
+  if (visibleTied.length === 0) return '';
+  let active = visibleTied[0];
+  if (visibleTied.length > 1) {
     // Same-bottom layout (background conversation + current topic side panel).
     // Absolute DOM depth is only meaningful between NESTED panels of one
     // anchored surface (the shared outer area vs the topic side panel).
     // Independent sibling panels can be reordered/deepened by meaningless
     // wrappers, so they cannot be disambiguated by depth and fail closed.
-    if (tied.some((candidate) => !candidate.panel)) return '';
+    if (visibleTied.some((candidate) => !candidate.panel)) return '';
     if (tagNodes.length === 0) return '';
     // Panels virtualize independently: every tied panel must retain a LOCAL
     // tag copy. A tag contained only by a deeper tied panel belongs to that
     // descendant surface and cannot satisfy an ancestor's ownership evidence.
-    const tiedPanels = tied.map((candidate) => candidate.panel);
-    if (tied.some((candidate) => !tagNodes.some((node) =>
+    const tiedPanels = visibleTied.map((candidate) => candidate.panel);
+    if (visibleTied.some((candidate) => !tagNodes.some((node) =>
       candidate.panel.contains(node) && !tiedPanels.some((other) =>
         other !== candidate.panel && candidate.panel.contains(other) && other.contains(node))))) return '';
     for (let i = 0; i < tiedPanels.length; i += 1) {
@@ -275,8 +275,8 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     // Compute the maximum depth first: several composers can share a shallow
     // outer panel, and an early equal-depth return would otherwise depend on
     // DOM order and skip a deeper nested panel that appears later.
-    const maxDepth = Math.max(...tied.map((candidate) => depthOf(candidate.panel)));
-    const deepest = tied.filter((candidate) => depthOf(candidate.panel) === maxDepth);
+    const maxDepth = Math.max(...visibleTied.map((candidate) => depthOf(candidate.panel)));
+    const deepest = visibleTied.filter((candidate) => depthOf(candidate.panel) === maxDepth);
     if (deepest.length !== 1) return '';
     active = deepest[0];
   }
@@ -285,6 +285,14 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   // Transitive grouping may chain beyond 4px. Depth can disambiguate only a
   // final active that is still within the strict 4px span of the top composer.
   if (tied[0].bottom - active.bottom >= 4) return '';
+  const remaining = candidates.filter((candidate) => !visibleTied.includes(candidate));
+  // An offscreen composer outranking active is not safe to ignore. After a
+  // depth-based tie resolution, every excluded candidate must share active's
+  // bottom; otherwise a lower outside candidate was skipped without checks.
+  if (remaining.some((candidate) => !inViewport(candidate.composer)
+    && candidate.bottom > active.bottom)) return '';
+  if (visibleTied.length > 1
+    && remaining.some((candidate) => candidate.bottom !== active.bottom)) return '';
 
   // Only composers owned by the selected panel itself count as ambiguity;
   // descendant panels and off-screen stale editors have their own surfaces.
@@ -294,22 +302,34 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
 
   const titlePanel = active.panel;
   const composer = active.composer;
+  const nestedPanels = [];
+  for (const candidate of candidates) {
+    if (candidate.panel && candidate.panel !== titlePanel
+      && titlePanel.contains(candidate.panel) && !nestedPanels.includes(candidate.panel)) {
+      nestedPanels.push(candidate.panel);
+    }
+  }
+  const inNestedSurface = (el) => nestedPanels.some((panel) => panel.contains(el));
+  const panelTagNode = tagNodes.find((node) =>
+    titlePanel.contains(node) && !inNestedSurface(node)) || null;
 
+  // Parse only this surface's visible text before the composer. Nested owned
+  // panels, background tags and post-composer replies cannot supply evidence.
+  const texts = [];
+  let hasStatusEcho = false;
   const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const echoes = [];
   let echoText;
   while ((echoText = echoWalker.nextNode())) {
-    if (!echoText.nodeValue || echoText.nodeValue.indexOf('/status') === -1) continue;
+    if (!echoText.nodeValue) continue;
     const el = echoText.parentElement;
-    if (!visibleMain(el)) continue;
-    if (!titlePanel.contains(el)) continue;
-    // The echo must precede the composer in document order.
+    if (!visibleMain(el) || !titlePanel.contains(el) || inNestedSurface(el)) continue;
     if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
-    if (tagNode && !(tagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
-    echoes.push(echoText);
+    if (panelTagNode && !(panelTagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
+    texts.push(echoText.nodeValue);
+    if (echoText.nodeValue.indexOf('/status') !== -1) hasStatusEcho = true;
   }
-  if (echoes.length === 0) return '';
-  return titlePanel.innerText || '';
+  if (!hasStatusEcho) return '';
+  return texts.join('\\n');
 })`;
 
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {

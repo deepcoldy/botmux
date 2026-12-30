@@ -745,8 +745,8 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
-    it('fails closed when a nested active composer is horizontally offscreen', async () => {
-      await expectRejects(`
+    it('ignores a horizontally offscreen nested composer when resolving current', async () => {
+      await expectResolves(`
         <div id="main">
           <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
             <div class="msg">${TAG} probe</div>
@@ -835,6 +835,81 @@ if (hasChromium) {
               <div contenteditable="true" data-placeholder="回复话题"
                 style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
             </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects tag and echo evidence owned by a non-tied nested surface', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
+            <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div id="staleNested">
+                <div class="panel-title" style="height:48px;"><span>话题</span></div>
+                <div class="msg">${TAG} probe</div>
+                <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+                <div contenteditable="true" data-placeholder="回复话题"
+                  style="position:absolute;bottom:0;left:2500px;width:100px;height:100px;"></div>
+              </div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects a depth-selected active that skips a lower candidate outside the tie', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:5px;left:200px;width:100px;height:100px;"></div>
+            <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">${TAG} probe</div>
+              <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:1px;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('uses the selected surface tag as the echo lower bound', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
+            <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div class="msg">${TAG} probe</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('does not let an offscreen duplicate composer veto the visible panel composer', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100px;height:100px;"></div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:2500px;width:100px;height:100px;"></div>
           </div>
         </div>`);
     }, 30_000);
