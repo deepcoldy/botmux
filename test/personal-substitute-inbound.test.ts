@@ -26,6 +26,7 @@ import {
   commitPersonalSubstituteOwnerOutbound,
   notePersonalSubstituteOwnerOutbound,
 } from '../src/services/personal-substitute-state-store.js';
+import { buildOwnerMarkdownPostPayload } from '../src/core/owner-send-markdown-post.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const legacy = {
@@ -57,10 +58,11 @@ function message(patch: Partial<ImUserBridgeInboundMessage> = {}): ImUserBridgeI
 }
 
 function admit(msg: ImUserBridgeInboundMessage, modePatch: Partial<PersonalSubstituteGlobalConfig> = {}, deps: any = {}) {
-  const { nativeP2p, ...admissionDeps } = deps;
+  const { nativeP2p, nativeGroup, ...admissionDeps } = deps;
   return admitPersonalSubstituteInboundMessage({
     larkAppId: 'cli_target', message: msg, mode: mode(modePatch),
     ...(nativeP2p === true ? { nativeP2p: true as const } : {}),
+    ...(nativeGroup === true ? { nativeGroup: true as const } : {}),
     deps: {
       dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW,
       isKnownOwnerEcho: () => false, isPaused: () => false, ownerSpokeAt: () => undefined,
@@ -520,6 +522,164 @@ describe('personal bridge admission without a Bot in chat', () => {
       },
     });
     expect(result).toMatchObject({ ok: false, reason: 'outbound_echo' });
+  });
+
+  it('derives the leading target mention for owner and colleague under same-open_id aliases', () => {
+    const targets = [
+      { openId: 'ou_owner', unionId: 'on_owner' },
+      { openId: 'ou_owner', userId: 'owner-user' },
+    ];
+    const policy = {
+      transport: 'platform' as const,
+      inboundTransport: 'auto' as const,
+      chatScope: 'all' as const,
+      allowExternal: false,
+      requireMention: true,
+      groupRequirePrefix: true,
+      triggerPrefixes: ['/bot'],
+      targets,
+    };
+    const owner = message({
+      eventId: 'multi-target-owner',
+      providerMessageId: '81006',
+      openMessageId: 'om_multi_target_owner',
+      sender: { openId: 'ou_owner', senderType: 'user', isSelf: true },
+      mentions: [{ userId: 'owner-user', name: '本人', isSelf: true }],
+      text: '@本人 /bot hello',
+    });
+    expect(admit(owner, policy, { nativeGroup: true })).toMatchObject({
+      ok: true, readOnly: false, promptText: 'hello',
+    });
+
+    const colleague = message({
+      eventId: 'multi-target-colleague',
+      providerMessageId: '81007',
+      openMessageId: 'om_multi_target_colleague',
+      sender: { openId: 'ou_colleague', senderType: 'user', isSelf: false },
+      mentions: [{ openId: 'ou_owner', userId: 'owner-user', name: '本人', isSelf: true }],
+      text: '@本人 /bot hello',
+    });
+    expect(admit(colleague, policy, { nativeGroup: true })).toMatchObject({
+      ok: true, readOnly: true, promptText: 'hello',
+    });
+
+    const ambiguous = { ...policy, targets: [{ openId: 'ou_owner' }, { openId: 'ou_other' }] };
+    expect(admit(colleague, ambiguous, { nativeGroup: true })).toMatchObject({
+      ok: false, reason: 'sender_ignored',
+    });
+  });
+
+  it('keeps open-id owner authority on the plugin lane while colleagues stay read-only', async () => {
+    const targets = [
+      { openId: 'ou_owner', unionId: 'on_owner' },
+      { openId: 'ou_owner', userId: 'owner-user' },
+    ];
+    const current = mode({
+      transport: 'platform',
+      inboundTransport: 'plugin',
+      chatScope: 'all',
+      allowExternal: false,
+      requireMention: true,
+      groupRequirePrefix: true,
+      triggerPrefixes: ['/bot'],
+      targets,
+    });
+    const handled: Array<{ substituteTrigger: { sessionLane: string } }> = [];
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target',
+      resolveMode: () => current,
+      ownsSession: () => false,
+      handleNewTopic: vi.fn((_data: unknown, ctx: { substituteTrigger: { sessionLane: string } }) => {
+        handled.push(ctx);
+      }),
+      handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(),
+        isKnownOwnerEcho: () => false,
+        isPaused: () => false,
+        ownerSpokeAt: () => undefined,
+        noteOwnerSpoke: vi.fn(),
+      },
+    });
+    const pluginContext = { pluginId: 'im-user-bridge', self: { openId: 'ou_owner' } };
+
+    await deliver(message({
+      eventId: 'plugin-open-id-owner',
+      providerMessageId: '81009',
+      openMessageId: 'om_plugin_open_id_owner',
+      sender: { openId: 'ou_owner', senderType: 'user', isSelf: true },
+      mentions: [{ userId: 'owner-user', name: '本人', isSelf: true }],
+      text: '@本人 /bot hello',
+    }), pluginContext);
+    expect(handled).toHaveLength(1);
+    expect(handled[0]!.substituteTrigger.sessionLane).toBe('unrestricted');
+
+    await deliver(message({
+      eventId: 'plugin-user-id-owner',
+      providerMessageId: '81010',
+      openMessageId: 'om_plugin_user_id_owner',
+      createdAtMs: NOW + 1,
+      sender: { openId: 'ou_colleague', senderType: 'user', isSelf: false },
+      mentions: [{ openId: 'ou_owner', userId: 'owner-user', name: '本人', isSelf: true }],
+      text: '@本人 /bot second question',
+    }), pluginContext);
+    expect(handled).toHaveLength(2);
+    expect(handled[1]!.substituteTrigger.sessionLane).toBe('read-only');
+  });
+
+  it('fingerprints native rich-post echoes using the original body without receipt or signature', () => {
+    const targets = [
+      { openId: 'ou_owner', unionId: 'on_owner' },
+      { openId: 'ou_owner', userId: 'owner-user' },
+    ];
+    const outgoing = buildOwnerMarkdownPostPayload({ body: '/bot answer', signature: '' });
+    const handle = notePersonalSubstituteOwnerOutbound(
+      'cli_target',
+      'native-post-echo',
+      outgoing.msg_type,
+      outgoing.content,
+      ['oc_dm'],
+      { openId: 'ou_owner', unionId: 'on_owner' },
+      NOW,
+    );
+    expect(commitPersonalSubstituteOwnerOutbound(handle)).toBe(true);
+    const noteOwnerSpoke = vi.fn();
+
+    const result = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_target',
+      message: message({
+        eventId: 'native-post-echo',
+        providerMessageId: '81008',
+        openMessageId: 'om_native_post_echo',
+        chatId: 'oc_dm',
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatType: 'p2p',
+        chatMode: 'direct',
+        text: '/bot answer',
+        sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+        mentions: [],
+        postContent: outgoing.content,
+      }),
+      mode: mode({
+        targets,
+        transport: 'platform',
+        inboundTransport: 'auto',
+        ownerSendSignature: '',
+      }),
+      nativeP2p: true,
+      deps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(),
+        now: () => NOW,
+        isKnownOwnerEcho: () => false,
+        isPaused: () => false,
+        ownerSpokeAt: () => undefined,
+        noteOwnerSpoke,
+      },
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'outbound_echo' });
+    expect(noteOwnerSpoke).not.toHaveBeenCalled();
   });
 
   it('enables human DM by default but requires its trigger prefix', () => {
