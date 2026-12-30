@@ -940,6 +940,10 @@ export interface DaemonSession {
     dispatchAttempt?: number;
     workerGeneration: number;
   };
+  /** Last raw screen frame's cotHoldForBackground, used to avoid releasing a
+   * background-reaction deferral at new-turn admission while a Monitor hold is
+   * still being reported. Transient presentation state. */
+  lastScreenCotHoldForBackground?: boolean;
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {

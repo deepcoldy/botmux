@@ -26088,9 +26088,24 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorNeedsInputDeliveryAllowed)
       || (!adoptMode && lastInitConfig?.apiOnly !== true && replyDeliveryMode() === 'transcript'
         && turn.isBackgroundWake === true && turn.backgroundWakeUnrouted !== true);
-    const needsInputFinal = needsInputProtocolEligible
+    // Stripping the protocol trailer is a presentation rule for every
+    // user-visible IM turn regardless of reply delivery mode (ordinary
+    // Lark/avatar turns included), independent of whether the trailer
+    // authorizes a fold bypass. Adopt and apiOnly sessions keep their
+    // historical raw-text contract.
+    const needsInputTrailerStripped = !adoptMode
+      && lastInitConfig?.apiOnly !== true;
+    // Eligible wakes also parse for the delivery-authority flag; presentation
+    // stripping parses everywhere else above.
+    const needsInputTrailerParsed = needsInputProtocolEligible || needsInputTrailerStripped;
+    const needsInputTrailer = needsInputTrailerParsed
       ? parseTrailingBridgeNeedsInput(assistantText)
       : { needsInput: false, content: assistantText };
+    // The needsInput authority (forwardLocalFinal / fold release) stays gated by
+    // needsInputProtocolEligible; only the stripped content is shared broadly.
+    const needsInputFinal = needsInputProtocolEligible
+      ? needsInputTrailer
+      : { needsInput: false, content: needsInputTrailer.content };
     if (assistantText.length === 0) {
       // All this turn said went out live as replies to the messages folded
       // into it: that is its output, so it settles as answered, with no final.
@@ -26179,10 +26194,14 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // only channel, and it may legitimately output that literal string as
     // content — shouldSuppressBridgeEmit(adoptMode) already refuses to interpret
     // the sentinel, so stripping here would break that contract.
-    const postText = bridgePostText(needsInputFinal.needsInput ? needsInputFinal.content : assistantText, adoptMode);
-    if (needsInputProtocolEligible && !needsInputFinal.needsInput && needsInputFinal.content !== assistantText) {
+    const postText = bridgePostText(needsInputFinal.content, adoptMode);
+    if (needsInputTrailerParsed
+      && needsInputTrailer.content !== assistantText
+      && postText.trim().length === 0) {
       // A recognised bare control line carries no user-visible request. It does
-      // not authorise the needs-input bypass, but must never leak as chat text.
+      // not authorise the needs-input bypass for a non-eligible turn, but must
+      // never leak as chat text; record positive silence so the terminal is not
+      // misclassified as boundary-unobserved.
       nothingToSendTurns.add(turn);
       continue;
     }
