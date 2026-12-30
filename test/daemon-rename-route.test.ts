@@ -5995,7 +5995,7 @@ describe('document comment canonical ownership and single-flight delivery', () =
     const read = () => getDocSubscription(config.session.dataDir, APP, fileToken)!;
     putDocSubscription(config.session.dataDir, APP, {
       fileToken, fileType: 'docx', managedBy: 'watch-comment', createdAt: 1,
-      scope: 'chat', chatId: CHAT, sessionAnchor: CHAT, commentTriggerMode: mode, ownerOpenId: OWNER,
+      routeKind: 'default-chat', scope: 'chat', chatId: CHAT, sessionAnchor: CHAT, commentTriggerMode: mode, ownerOpenId: OWNER,
       pollBaselineReady: true, pollCursorAt: 1, pollCursorReplyId: 'r1',
       pendingDocCommentDeliveries: mode === 'all' ? undefined
         : [{ commentId: 'c2', replyId: 'r2', text: reply.text, queuedAt: 2 }],

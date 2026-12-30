@@ -13,7 +13,7 @@ import { canInviterTalkToMeeting } from '../../services/vc-meeting-inviter-acces
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
@@ -112,7 +112,7 @@ import { getBotUnionId, recordBotUnionIdSafely, recordBotUnionIdFromMentions } f
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.js';
 import { isStewardSilentJoin } from '../../services/steward-auto-join.js';
-import { docCommentWatchAnchor, getDocSubscription, putDocSubscription, removeDocSubscription, listAllDocSubscriptions, recordDocWatchActivity, setDocTitle, settleDocCommentWsDelivery, type DocSubscription, type DocWatchOutcome } from '../../services/doc-subs-store.js';
+import { docWatchRoute, getDocSubscription, putDocSubscription, removeDocSubscription, listAllDocSubscriptions, recordDocWatchActivity, setDocTitle, settleDocAutoSubscription, settleDocCommentWsDelivery, type DocSubscription, type DocWatchOutcome } from '../../services/doc-subs-store.js';
 import { isDefaultChatWatch } from '../../core/doc-comment-routing.js';
 import { wasPendingReviewNotified, markPendingReviewNotified } from '../../services/under-review-notify-store.js';
 import { clearRequiredScopeNotice, recordRequiredScopeNoticeDelivered, requiredScopeNoticeKey, wasRequiredScopeNoticeDelivered } from '../../services/required-scope-notice-store.js';
@@ -9405,6 +9405,10 @@ async function markCommentEventDropped(
 
 export const __testOnly_markCommentEventDropped = markCommentEventDropped;
 
+// Flight counts are local to this daemon. Only the matching persisted
+// registration can be rolled back, even if a new one reuses the same file.
+const autoSubReaders = new Map<string, { active: number; rollback: boolean }>();
+
 async function processCommentEvent(
   parsed: ReturnType<typeof parseCommentEvent>,
   larkAppId: string,
@@ -9429,14 +9433,10 @@ async function processCommentEvent(
     const botCfg = getBot(larkAppId).config;
     const mappedDir = botCfg.docRepoMap?.[fileToken];
     // 配了默认会话时，未订阅文档的评论直接进那个群会话，不再为每篇文档另开 doc 会话
-    const watchAnchor = docCommentWatchAnchor(fileToken, botCfg.docCommentDefaultChatId);
     const autoSub: DocSubscription = {
       fileToken,
       fileType: parsed.fileType || 'docx',
-      sessionAnchor: watchAnchor,
-      sessionId: undefined,
-      scope: 'chat',
-      chatId: watchAnchor,
+      ...docWatchRoute(fileToken, botCfg.docCommentDefaultChatId),
       commentTriggerMode: 'mention-only',
       managedBy: 'watch-comment',
       ownerOpenId: operatorOpenId || getOwnerOpenId(larkAppId),
@@ -9447,10 +9447,11 @@ async function processCommentEvent(
       autoCreatedBy: operatorOpenId,
       autoCreatedAt: Date.now(),
     };
+    if (isDefaultChatWatch(autoSub)) autoSub.autoSubRollbackId = randomUUID();
     putDocSubscription(config.session.dataDir, larkAppId, autoSub);
     sub = autoSub;
     autoCreatedSub = true;
-    logger.info(`[doc-comment] auto-subscribed file=${fileToken.slice(0, 12)} by @mention (mention-only${mappedDir ? `, wd=${mappedDir}` : ''}, anchor=${watchAnchor.slice(0, 12)}, requester=${operatorOpenId?.slice(0, 12) || '?'})`);
+    logger.info(`[doc-comment] auto-subscribed file=${fileToken.slice(0, 12)} by @mention (mention-only${mappedDir ? `, wd=${mappedDir}` : ''}, anchor=${sub.sessionAnchor.slice(0, 12)}, requester=${operatorOpenId?.slice(0, 12) || '?'})`);
   }
 
   // ⚠️ 回滚能力必须在**所有**早退路径之前就绪。auto-sub 是先建占位、后由审计门
@@ -9460,18 +9461,37 @@ async function processCommentEvent(
   // 注意反过来也不成立：不能拿「本次没新建 auto-sub」当「owner 曾授权」的证据 ——
   // 历史脏记录（旧版本留下的未审计订阅）和并发窗口（事件 A 刚 put、事件 B 就读到）
   // 都会让未授权的订阅看起来像既有授权。授权判据只有审计门本身。
-  const rollbackAutoSub = () => {
-    if (!autoCreatedSub) return;
-    // A slower rejected mention no longer owns the placeholder once another
-    // comment has queued work for this group or a manual watch has taken over.
-    if (isDefaultChatWatch(sub)) {
-      const current = getDocSubscription(config.session.dataDir, larkAppId, fileToken);
-      if (!current?.autoCreated || current.autoCreatedAt !== sub.autoCreatedAt) return;
-      if (current.sessionAnchor !== sub.sessionAnchor || current.sessionId || current.commentTriggerMode !== sub.commentTriggerMode) return;
-      if (current.pendingDocCommentDeliveries?.length || current.dispatchCount) return;
+  const deliver = handlers.handleDocComment;
+  const run = (rollback: () => void) =>
+    processSubscribedComment({ ...parsed, fileToken, commentId }, larkAppId, deliver, sub, rollback);
+  const revision = sub.autoSubRollbackId;
+  if (!revision) {
+    return run(() => { if (autoCreatedSub) removeDocSubscription(config.session.dataDir, larkAppId, fileToken); });
+  }
+
+  // A second event can still be fetching the comment or notifying the owner.
+  // Delay deletion until every reader of this exact placeholder has finished.
+  const readers = autoSubReaders.get(revision) ?? { active: 0, rollback: false };
+  autoSubReaders.set(revision, readers);
+  readers.active++;
+  try {
+    await run(() => { if (autoCreatedSub) readers.rollback = true; });
+  } finally {
+    if (--readers.active === 0) {
+      autoSubReaders.delete(revision);
+      if (readers.rollback) settleDocAutoSubscription(config.session.dataDir, larkAppId, sub, 'rollback');
     }
-    removeDocSubscription(config.session.dataDir, larkAppId, fileToken);
-  };
+  }
+}
+
+async function processSubscribedComment(
+  parsed: ReturnType<typeof parseCommentEvent> & { fileToken: string; commentId: string },
+  larkAppId: string,
+  deliver: NonNullable<EventHandlers['handleDocComment']>,
+  sub: DocSubscription,
+  rollbackAutoSub: () => void,
+): Promise<void> {
+  const { fileToken, commentId } = parsed;
 
   // 记一条运行态诊断（dashboard「最近一次结局」用）。记到**活下来的那行**：本次
   // auto-sub 被回滚时无行可记（读后写、行不存在返回 false）。各出口先回滚后记录；
@@ -9631,6 +9651,10 @@ async function processCommentEvent(
     return;
   }
 
+  // Admission may wait for the worker. A slower rejected event must lose
+  // rollback ownership before that wait, even before pending/dispatch is set.
+  if (sub.autoSubRollbackId) settleDocAutoSubscription(config.session.dataDir, larkAppId, sub, 'confirm');
+
   const delivery: DocCommentContext = {
     larkAppId,
     sub,
@@ -9657,7 +9681,7 @@ async function processCommentEvent(
   let accepted = false;
   let deliveryError: unknown;
   try {
-    accepted = await handlers.handleDocComment(delivery);
+    accepted = await deliver(delivery);
   } catch (err) {
     deliveryError = err;
   }

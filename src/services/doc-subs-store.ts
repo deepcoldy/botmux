@@ -90,6 +90,10 @@ export interface DocSubscription {
   sessionAnchor: string;
   /** 显式绑定会话的 sessionId。文档原生 watch 不绑定 session；旧记录会迁移清除。 */
   sessionId?: string;
+  /** 缺失时兼容旧显式绑定，即使旧行没有 sessionId。 */
+  routeKind?: 'default-chat';
+  /** 仅自动登记占位时持有。审计通过或重新登记后，旧事件不能再删除该行。 */
+  autoSubRollbackId?: string;
   /** 会话 scope —— 重订阅 / 落点路由时要知道。 */
   scope: 'thread' | 'chat';
   /** 显式绑定的群；文档原生 watch 与 sessionAnchor 同为内部 watch 地址。 */
@@ -182,13 +186,17 @@ export function docCommentWatchAnchor(fileToken: string, defaultChatId?: string)
 
 /** Apply the group default only at registration. Editing the watch must not
  *  move an existing document or thread into a different conversation. */
-export function docWatchRoute(fileToken: string, defaultChatId?: string, existing?: DocSubscription | null) {
+export function docWatchRoute(fileToken: string, defaultChatId?: string, existing?: DocSubscription | null):
+  Pick<DocSubscription, 'sessionAnchor' | 'sessionId' | 'scope' | 'chatId' | 'routeKind'> {
   if (existing && !isDocNativeWatchSubscription(existing)) {
-    const { sessionAnchor, sessionId, scope, chatId } = existing;
-    return { sessionAnchor, sessionId, scope, chatId };
+    const { sessionAnchor, sessionId, scope, chatId, routeKind } = existing;
+    return { sessionAnchor, sessionId, scope, chatId, routeKind };
   }
   const anchor = docCommentWatchAnchor(fileToken, existing ? undefined : defaultChatId);
-  return { sessionAnchor: anchor, sessionId: undefined, scope: 'chat' as const, chatId: anchor };
+  return {
+    sessionAnchor: anchor, sessionId: undefined, scope: 'chat', chatId: anchor,
+    routeKind: anchor.startsWith('oc_') ? 'default-chat' : undefined,
+  };
 }
 
 export function docCommentThreadAnchor(fileToken: string, commentId: string): string {
@@ -240,6 +248,17 @@ function writeFile(dataDir: string, larkAppId: string, data: FileShape): void {
     atomicWriteFileSync(filePath(dataDir, larkAppId), JSON.stringify(data, null, 2) + '\n'));
 }
 
+/** A push has already been ACKed. Retry a transient failure once with the
+ *  same snapshot, synchronously so another writer cannot interleave. */
+function writeDeliveryState(dataDir: string, larkAppId: string, data: FileShape, watch: DocSubscription): void {
+  try {
+    writeFile(dataDir, larkAppId, data);
+  } catch (error) {
+    if (!isDefaultChatWatch(watch)) throw error;
+    writeFile(dataDir, larkAppId, data);
+  }
+}
+
 /**
  * 新增 / 覆盖一条订阅（fileToken 主键）。显式绑定模式下会覆盖旧会话绑定；
  * 文档原生 watch 模式下只覆盖文档级监听配置。返回旧订阅供调用方提示。
@@ -262,6 +281,9 @@ export function putDocSubscription(
   const data = readFile(dataDir, larkAppId);
   const previous = data[sub.fileToken];
   const next: DocSubscription = { ...sub };
+  // A Dashboard save can preserve every route and provenance field. The save
+  // itself transfers ownership, even when only the directory changed.
+  if (previous) delete next.autoSubRollbackId;
   // 未决 WS 投递是功能状态：调用方没显式带时一律保住，不能因一次重写而丢重试队列。
   if (previous?.pendingDocCommentDeliveries && next.pendingDocCommentDeliveries === undefined) {
     next.pendingDocCommentDeliveries = previous.pendingDocCommentDeliveries;
@@ -274,8 +296,26 @@ export function putDocSubscription(
     }
   }
   data[sub.fileToken] = next;
-  writeFile(dataDir, larkAppId, data);
+  writeDeliveryState(dataDir, larkAppId, data, next);
   return { previous };
+}
+
+/** Compare and settle the exact placeholder in one synchronous store update.
+ *  A competing registration or an audited delivery has already claimed it
+ *  when the id no longer matches. Never restore a stale event snapshot. */
+export function settleDocAutoSubscription(
+  dataDir: string,
+  larkAppId: string,
+  sub: DocSubscription,
+  action: 'confirm' | 'rollback',
+): void {
+  if (!sub.autoSubRollbackId) return;
+  const data = readFile(dataDir, larkAppId);
+  const current = data[sub.fileToken];
+  if (current?.autoSubRollbackId !== sub.autoSubRollbackId) return;
+  if (action === 'confirm') delete current.autoSubRollbackId;
+  else delete data[sub.fileToken];
+  writeDeliveryState(dataDir, larkAppId, data, current);
 }
 
 /**
@@ -389,6 +429,7 @@ export function setCommentTriggerMode(
   const sub = data[fileToken];
   if (!sub) return false;
   sub.commentTriggerMode = mode;
+  delete sub.autoSubRollbackId;
   if (ownerOpenId) sub.ownerOpenId = ownerOpenId;
   writeFile(dataDir, larkAppId, data);
   return true;
@@ -436,14 +477,7 @@ export function upsertPendingDocCommentDelivery(
       : delivery;
   } else pending.push(delivery);
   sub.pendingDocCommentDeliveries = pending;
-  try {
-    writeFile(dataDir, larkAppId, data);
-  } catch (error) {
-    // The push is already ACKed. A group that is still starting depends on
-    // this exact row for replay. Retry the same atomic write once, synchronously.
-    if (!isDefaultChatWatch(sub)) throw error;
-    writeFile(dataDir, larkAppId, data);
-  }
+  writeDeliveryState(dataDir, larkAppId, data, sub);
   return true;
 }
 

@@ -1,4 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { config } from '../src/config.js';
 
 const mocks = vi.hoisted(() => ({
   defaultChat: undefined as string | undefined,
@@ -117,28 +121,63 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('document comment event identity', () => {
-  it.each(['manual', 'pending'])('a late rejected mention keeps a concurrent %s watch', async change => {
-    mocks.defaultChat = 'oc_team';
-    mocks.getDocSubscription.mockReturnValue(null);
-    mocks.getDocComment.mockImplementationOnce(async () => {
-      const watch = mocks.putDocSubscription.mock.calls[0]![2];
-      mocks.getDocSubscription.mockReturnValue(change === 'manual'
-        ? { ...watch, sessionAnchor: 'om_other', autoCreated: false }
-        : { ...watch, pendingDocCommentDeliveries: [{ replyId: 'next' }] });
-      return comment(OWNER, 'other', [OTHER]);
-    });
-    await dispatch(event({ from_user_id: { open_id: OWNER } }));
-    expect(mocks.putDocSubscription).toHaveBeenCalledOnce();
-    expect(mocks.handleDocComment).not.toHaveBeenCalled();
-    expect(mocks.removeDocSubscription).not.toHaveBeenCalled();
+async function useDefaultGroupStore() {
+  const store = await vi.importActual<typeof import('../src/services/doc-subs-store.js')>('../src/services/doc-subs-store.js');
+  const previous = config.session.dataDir;
+  const dir = mkdtempSync(join(tmpdir(), 'doc-default-group-'));
+  config.session.dataDir = dir;
+  mocks.defaultChat = 'oc_team';
+  mocks.getDocSubscription.mockImplementation(store.getDocSubscription);
+  mocks.putDocSubscription.mockImplementation(store.putDocSubscription);
+  mocks.removeDocSubscription.mockImplementation(store.removeDocSubscription);
+  mocks.settleDocCommentWsDelivery.mockImplementation(store.settleDocCommentWsDelivery);
+  onTestFinished(() => {
+    config.session.dataDir = previous;
+    mocks.putDocSubscription.mockReset();
+    mocks.removeDocSubscription.mockReset();
+    mocks.settleDocCommentWsDelivery.mockReset();
+    rmSync(dir, { recursive: true, force: true });
   });
+  return () => store.getDocSubscription(dir, APP, FILE);
+}
+
+describe('document comment event identity', () => {
+  it.each(['read', 'audit', 'in-flight', 'pending', 'both rejected'])(
+    'only rolls back an unclaimed default group watch (%s)', async stage => {
+      const read = await useDefaultGroupStore();
+      const first = Promise.withResolvers<ReturnType<typeof comment>>();
+      mocks.getDocComment.mockReturnValueOnce(first.promise);
+      await dispatch(event({ from_user_id: { open_id: OWNER } }));
+      expect(read()?.sessionAnchor).toBe('oc_team');
+
+      const second = Promise.withResolvers<ReturnType<typeof comment>>();
+      const audit = Promise.withResolvers<string>();
+      const admission = Promise.withResolvers<boolean>();
+      const next = comment(OTHER, 'next', stage === 'both rejected' ? [OTHER] : [BOT]);
+      next.replies[0]!.replyId = 'next';
+      const reading = stage === 'read' || stage === 'both rejected';
+      mocks.getDocComment.mockReturnValueOnce(reading ? second.promise : Promise.resolve(next));
+      if (stage === 'audit') mocks.sendUserMessage.mockReturnValueOnce(audit.promise);
+      mocks.handleDocComment.mockReturnValueOnce(stage === 'in-flight' ? admission.promise : Promise.resolve(false));
+      await dispatch({ ...event({ from_user_id: { open_id: OTHER } }), reply_id: 'next' });
+      expect(mocks.handleDocComment).toHaveBeenCalledTimes(reading || stage === 'audit' ? 0 : 1);
+
+      first.resolve(comment(OWNER, 'other', [OTHER]));
+      await vi.advanceTimersByTimeAsync(1);
+      second.resolve(next);
+      audit.resolve('om_notice');
+      admission.resolve(false);
+      await vi.advanceTimersByTimeAsync(1);
+      if (stage === 'both rejected') expect(read()).toBeNull();
+      else expect(read()?.pendingDocCommentDeliveries?.map(item => item.replyId)).toEqual(['next']);
+    },
+  );
 
   it('binds a first mention to the default group without pinning a session', async () => {
     mocks.defaultChat = 'oc_team';
     mocks.getDocSubscription.mockReturnValue(null);
     await dispatch(event({ from_user_id: { open_id: OWNER } }));
-    const route = expect.objectContaining({ chatId: 'oc_team', sessionAnchor: 'oc_team', scope: 'chat', sessionId: undefined });
+    const route = expect.objectContaining({ routeKind: 'default-chat', chatId: 'oc_team', sessionAnchor: 'oc_team', scope: 'chat', sessionId: undefined });
     expect(mocks.putDocSubscription).toHaveBeenCalledWith(expect.any(String), APP, route);
     expect(mocks.handleDocComment).toHaveBeenCalledWith(expect.objectContaining({ sub: route }));
   });

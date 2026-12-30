@@ -290,6 +290,7 @@ describe('daemon close barrier used by botmux delete', () => {
     const watchAnchor = kind === 'default group' ? 'oc_doc_group' : docSubsStore.docWatchAnchor(fileToken);
     docSubsStore.putDocSubscription(dataDir, 'app-doc-thread-close', {
       fileToken,
+      routeKind: kind === 'default group' ? 'default-chat' : undefined,
       fileType: 'docx',
       sessionAnchor: watchAnchor,
       scope: 'chat',
@@ -308,7 +309,10 @@ describe('daemon close barrier used by botmux delete', () => {
       sessionStore.updateSession(session);
       const watch = docSubsStore.getDocSubscription(dataDir, session.larkAppId, fileToken)!;
       docSubsStore.putDocSubscription(dataDir, session.larkAppId, {
-        ...watch, fileToken: 'explicit', sessionAnchor: commentAnchor, chatId: commentAnchor, sessionId: session.sessionId,
+        ...watch, routeKind: undefined, fileToken: 'explicit', sessionAnchor: commentAnchor, chatId: commentAnchor, sessionId: session.sessionId,
+      });
+      docSubsStore.putDocSubscription(dataDir, session.larkAppId, {
+        ...watch, routeKind: undefined, fileToken: 'legacy', sessionAnchor: commentAnchor, chatId: commentAnchor,
       });
       const ds = {
         session,
@@ -330,6 +334,7 @@ describe('daemon close barrier used by botmux delete', () => {
       await expect(workerPool.closeSession(session.sessionId)).resolves.toMatchObject({ ok: true });
 
       expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', 'explicit')).toBeNull();
+      expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', 'legacy')).toBeNull();
       expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', fileToken)).toMatchObject({
         sessionAnchor: watchAnchor,
         managedBy: 'watch-comment',

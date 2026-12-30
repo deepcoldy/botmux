@@ -239,6 +239,27 @@ describe('DELETE /api/doc-watches/:fileToken', () => {
 });
 
 describe('POST /api/doc-watches（登记）', () => {
+  it.each(['POST', 'PUT'])('%s 保存使在途事件失去回滚权限，保留默认群与登记来源', async method => {
+    const base = await server({ docCommentDefaultChatId: 'oc_team' });
+    const provisional = sub({
+      ...docSubsStore.docWatchRoute(TOKEN, 'oc_team'),
+      autoCreated: true, autoCreatedAt: 10, autoSubRollbackId: 'first-event',
+    });
+    putDocSubscription(dir, APP, provisional);
+    vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
+    vi.spyOn(docComment, 'fetchDocTitle').mockResolvedValue(undefined);
+    const post = method === 'POST';
+    const result = await fetch(`${base}/api/doc-watches${post ? '' : '/' + TOKEN}`, {
+      method, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(post ? { docRef: TOKEN, workingDir: dir } : { commentTriggerMode: 'mention-only' }),
+    });
+    expect(result.status).toBe(200);
+    docSubsStore.settleDocAutoSubscription(dir, APP, provisional, 'rollback');
+    const saved = getDocSubscription(dir, APP, TOKEN);
+    expect(saved).toMatchObject({ sessionAnchor: 'oc_team', routeKind: 'default-chat', autoCreated: true, autoCreatedAt: 10 });
+    if (post) expect(saved?.workingDir).toBe(dir);
+  });
+
   it('取标题期间人工绑定话题，默认群不覆盖新绑定', async () => {
     const base = await server({ docCommentDefaultChatId: 'oc_default' });
     const manual = { scope: 'thread' as const, sessionAnchor: 'om_manual', chatId: 'oc_prior', sessionId: 's1' };
@@ -276,7 +297,7 @@ describe('POST /api/doc-watches（登记）', () => {
     expect((await watch(TOKEN)).status).toBe(200);
     expect(getDocSubscription(dir, APP, TOKEN)?.sessionAnchor).toBe(docWatchAnchor(TOKEN));
     expect((await watch(OTHER)).status).toBe(200);
-    expect(getDocSubscription(dir, APP, OTHER)).toMatchObject({ chatId: 'oc_team', sessionAnchor: 'oc_team' });
+    expect(getDocSubscription(dir, APP, OTHER)).toMatchObject({ routeKind: 'default-chat', chatId: 'oc_team', sessionAnchor: 'oc_team' });
     expect((await save('')).status).toBe(200);
     expect(await defaults()).toBe('');
     expect(loadBotConfigs()[0].docCommentDefaultChatId).toBeUndefined();

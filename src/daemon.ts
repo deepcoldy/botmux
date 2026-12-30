@@ -3243,6 +3243,7 @@ interface DocBindingPersistenceDeps {
 
 function sameDocBindingRoute(a: DocSubscription, b: DocSubscription): boolean {
   return a.sessionAnchor === b.sessionAnchor
+    && a.routeKind === b.routeKind
     && a.sessionId === b.sessionId
     && a.scope === b.scope
     && a.chatId === b.chatId;

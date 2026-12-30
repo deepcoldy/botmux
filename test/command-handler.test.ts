@@ -5577,7 +5577,7 @@ describe('handleCommand', () => {
         deps, LARK_APP_ID,
       );
       expect(putDocSubscription).toHaveBeenCalledWith(expect.any(String), LARK_APP_ID,
-        expect.objectContaining(existing ? manual : { sessionAnchor: 'oc_default', scope: 'chat', chatId: 'oc_default', sessionId: undefined }),
+        expect.objectContaining(existing ? manual : { routeKind: 'default-chat', sessionAnchor: 'oc_default', scope: 'chat', chatId: 'oc_default', sessionId: undefined }),
         { inheritRuntime: true });
       expect(forkWorker).not.toHaveBeenCalled();
     });

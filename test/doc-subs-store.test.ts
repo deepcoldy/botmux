@@ -16,6 +16,7 @@ import {
   isDocNativeWatchSubscription,
   commitDocCommentPollCursor,
   normalizeDocNativeWatchSubscription,
+  settleDocAutoSubscription,
   settleDocCommentWsDelivery,
   isPollingDocTriggerMode,
   recordDocWatchActivity,
@@ -45,14 +46,34 @@ beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'botmux-doc-subs-')); })
 afterEach(() => { if (dataDir) { rmSync(dataDir, { recursive: true, force: true }); dataDir = ''; } });
 
 describe('doc-subs-store', () => {
+  it('rejects a stale rollback or confirmation when an auto-sub is replaced in the same tick', () => {
+    const first = sub({ autoSubRollbackId: 'first', routeKind: 'default-chat', managedBy: 'watch-comment',
+      sessionAnchor: 'oc_team', chatId: 'oc_team', scope: 'chat', autoCreated: true, autoCreatedAt: 1 });
+    putDocSubscription(dataDir, APP_A, first);
+    removeDocSubscription(dataDir, APP_A, first.fileToken);
+    const second = { ...first, autoSubRollbackId: 'second' };
+    putDocSubscription(dataDir, APP_A, second);
+    settleDocAutoSubscription(dataDir, APP_A, first, 'confirm');
+    settleDocAutoSubscription(dataDir, APP_A, first, 'rollback');
+    expect(getDocSubscription(dataDir, APP_A, first.fileToken)).toMatchObject(second);
+    settleDocAutoSubscription(dataDir, APP_A, second, 'rollback');
+    expect(getDocSubscription(dataDir, APP_A, first.fileToken)).toBeNull();
+  });
+
   it('retains a deferred group comment after a transient write failure and surfaces repeated failures', () => {
-    const watch = sub({ managedBy: 'watch-comment', sessionAnchor: 'oc_team', chatId: 'oc_team', scope: 'chat' });
-    putDocSubscription(dataDir, APP_A, watch);
+    const watch = sub({ routeKind: 'default-chat', managedBy: 'watch-comment', autoSubRollbackId: 'first',
+      sessionAnchor: 'oc_team', chatId: 'oc_team', scope: 'chat' });
     const queue = () => settleDocCommentWsDelivery(dataDir, APP_A, watch.fileToken,
       { commentId: 'one', replyId: 'two', text: 'question', queuedAt: 1 }, false);
     const fail = () => { throw new Error('write failed'); };
-    const write = vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementationOnce(fail);
+    const write = vi.spyOn(atomic, 'atomicWriteFileSync');
     try {
+      write.mockImplementationOnce(fail);
+      putDocSubscription(dataDir, APP_A, watch);
+      write.mockImplementationOnce(fail);
+      settleDocAutoSubscription(dataDir, APP_A, watch, 'confirm');
+      settleDocAutoSubscription(dataDir, APP_A, watch, 'rollback');
+      write.mockImplementationOnce(fail);
       expect(queue()).toBe('queued');
       expect(getDocSubscription(dataDir, APP_A, watch.fileToken)?.pendingDocCommentDeliveries).toHaveLength(1);
       write.mockImplementation(fail);

@@ -6,9 +6,9 @@ export function normalizeDocCommentDefaultChatId(value: unknown): string | undef
   return isValidGroupChatPolicyChatId(chatId) ? chatId : undefined;
 }
 
-/** A default group watch follows the chat across restarts, not a particular
- *  sessionId. Changing the bot default must not retarget an existing watch. */
+/** Legacy explicit chat bindings can also lack a sessionId. Only newly
+ *  marked default watches follow the chat across session lifetimes. */
 export function isDefaultChatWatch(sub: DocSubscription): boolean {
-  return sub.managedBy === 'watch-comment' && !sub.sessionId && sub.scope === 'chat'
+  return sub.routeKind === 'default-chat' && sub.managedBy === 'watch-comment' && !sub.sessionId && sub.scope === 'chat'
     && sub.sessionAnchor === sub.chatId && isValidGroupChatPolicyChatId(sub.chatId);
 }
