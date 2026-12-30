@@ -256,6 +256,48 @@ describe('Meego not-saved evidence across daemons', () => {
     }
   });
 
+  it('does not reconcile a terminal record from a newer generation for an old poller', { timeout: 30_000 }, async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    const generationPath = join(home, '.botmux-meego-retry-generation');
+    const notSavedPath = join(home, '.botmux-meego-not-saved');
+    const hold = join(dir, 'hold-status');
+    const checking = join(dir, 'checking-status');
+    const events: string[] = [];
+    const off = auth.onMeegoLoginNotSaved(id => events.push(id));
+    const waitForFile = async (path: string, timeoutMs: number): Promise<boolean> => {
+      const deadline = performance.now() + timeoutMs;
+      while (!existsSync(path) && performance.now() < deadline) {
+        await new Promise(resolve => realSetTimeout(resolve, 20));
+      }
+      return existsSync(path);
+    };
+    try {
+      expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      const token = JSON.parse(readFileSync(challengePath, 'utf8')).token as string;
+      // A generation advance in another process can remove the challenge while a
+      // current-generation terminal record for this token is already durable.
+      writeFileSync(generationPath, JSON.stringify({ generation: 1 }), { mode: 0o600 });
+      rmSync(challengePath, { force: true });
+      writeFileSync(notSavedPath, JSON.stringify({ at: Date.now(), token, generation: 1 }), { mode: 0o600 });
+      writeFileSync(hold, '1');
+      await vi.advanceTimersByTimeAsync(3_000);
+      const reachedStatus = await waitForFile(checking, 3_000);
+      if (reachedStatus) {
+        rmSync(hold, { force: true });
+        const deadline = performance.now() + 5_000;
+        while (events.length === 0 && performance.now() < deadline) {
+          await new Promise(resolve => realSetTimeout(resolve, 20));
+        }
+      }
+      expect(events).toEqual([]);
+    } finally {
+      off();
+      rmSync(hold, { force: true });
+    }
+  });
+
   it('reconciles a sibling daemon\'s terminal after the local challenge disappears', { timeout: 30_000 }, async () => {
     writeFileSync(join(dir, 'first-result'), 'success');
     writeFileSync(join(dir, 'late-result'), 'timeout');
