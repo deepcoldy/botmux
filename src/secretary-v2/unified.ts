@@ -67,6 +67,7 @@ export type DeliveryIntent = Readonly<{ revision: number; literal?: Readonly<{ s
 
 const deliveryTimeout = 120_000;
 const NOTICE_SCAN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const DRAFT_TTL_MS = NOTICE_SCAN_MAX_AGE_MS;
 const REVIEW_INDEX_FILE = 'review-index.json';
 const REVIEW_INDEX_MAX_ENTRIES = 1000;
 
@@ -873,14 +874,22 @@ export class SecretaryRequests {
   }
 
   async decide(requestId: string, proof: string, publish: boolean, deps: SecretaryDelivery, reviewId?: string): Promise<string> {
+    let expired = false;
     const ticket = this.change(requestId, current => {
       if (reviewId && current.reviewId !== reviewId) throw new Error('secretary_review_denied');
       const canCancel = !publish && current.state === 'sending' && !current.writeStarted;
       if ((current.state !== 'draft' && !canCancel) || !current.draft || token(current) !== proof) throw new Error('secretary_draft_invalid');
+      if (publish && Date.now() - current.origin.createdAt > DRAFT_TTL_MS) {
+        expired = true;
+        current.state = 'cancelled';
+        delete current.draft;
+        return;
+      }
       current.state = publish ? 'sending' : 'cancelled';
       if (publish) current.claimedAt = Date.now();
       if (!publish) delete current.draft;
     });
+    if (expired) throw new Error('secretary_confirmation_expired');
     if (publish) return this.sendClaimed(ticket, ticket.draft!.text, deps, () => undefined);
     await this.refresh(ticket, deps).catch(() => undefined);
     return 'cancelled';

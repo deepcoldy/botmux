@@ -681,6 +681,23 @@ describe('request-bound delivery', () => {
     await expect(requests.publish(origin.requestId, '进度', deps, () => true)).rejects.toThrow('secretary_duplicate_notice');
   });
 
+  it('expires an old confirmation draft before checking a stale duplicate and sending', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.preview(origin.requestId, '旧稿');
+    const path = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const ticket = JSON.parse(readFileSync(path, 'utf8'));
+    ticket.origin.createdAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    writeFileSync(path, JSON.stringify(ticket));
+    const card = requests.reviewCard(origin.requestId);
+    card.bind('om_old_review');
+    const decision = requests.quotedDecision('om_old_review', true)!;
+    const deps = delivery();
+    await expect(requests.decide(decision.requestId, decision.proof, true, deps, 'om_old_review'))
+      .rejects.toThrow('secretary_confirmation_expired');
+    expect(deps.reply).not.toHaveBeenCalled();
+  });
+
   it('recovers a legacy draft without audience and records the current audience', async () => {
     const { origin } = input();
     requests.open(origin);
