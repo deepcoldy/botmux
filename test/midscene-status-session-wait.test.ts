@@ -1,9 +1,14 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { chromium, type Browser, type Page } from 'playwright';
 import { waitForNewStatusSession } from './e2e-browser/feishu-conversation.e2e.js';
 
 const OLD_SESSION = '090939bc-d353-4655-a81d-e8de0f9e2347';
 const HISTORICAL_SESSION = '11111111-2222-4333-8444-555555555555';
 const NEW_SESSION = '6d126755-23f8-421d-9fd2-0ba26bfe15a7';
+
+const ROOT_MESSAGE = 'e2e-cmd-1798578993948 RECALL_FIRST_MARKER probe';
+const TAG = ROOT_MESSAGE.split(' ')[0];
 
 function pageWithText(readText: () => string): any {
   return {
@@ -19,66 +24,6 @@ function pageWithText(readText: () => string): any {
     isClosed: () => false,
   };
 }
-
-interface MockNode {
-  innerText: string | (() => string);
-  parentElement: MockNode | null;
-  rect: { left: number; right: number; height: number };
-  scrollHeight: number;
-  clientHeight: number;
-  overflowY: string;
-  getBoundingClientRect(): { left: number; right: number; top: number; height: number; width: number };
-}
-
-function node(
-  innerText: string | (() => string),
-  opts: {
-    parent?: MockNode | null;
-    left?: number;
-    right?: number;
-    height?: number;
-    scrollHeight?: number;
-    clientHeight?: number;
-    overflowY?: string;
-  } = {},
-): MockNode {
-  const rect = { left: opts.left ?? 0, right: opts.right ?? 1920, height: opts.height ?? 1000 };
-  const el: MockNode = {
-    parentElement: opts.parent ?? null,
-    rect,
-    scrollHeight: opts.scrollHeight ?? 0,
-    clientHeight: opts.clientHeight ?? 0,
-    overflowY: opts.overflowY ?? 'auto',
-    getBoundingClientRect: () => ({ top: 0, width: rect.right - rect.left, ...rect }),
-  } as MockNode;
-  Object.defineProperty(el, 'innerText', {
-    get: typeof innerText === 'function' ? innerText : () => innerText,
-  });
-  return el;
-}
-
-/**
- * Build a page whose probe match starts at `root`, attach the chain top to a
- * document.body sentinel, and install the DOM globals the in-page walker uses.
- */
-function pageWithTopicRegion(root: MockNode): any {
-  const body = node('body', { left: 0, right: 1920, height: 1080 });
-  let top: MockNode = root;
-  while (top.parentElement) top = top.parentElement;
-  top.parentElement = body;
-  vi.stubGlobal('document', { body, documentElement: { clientWidth: 1920 } });
-  vi.stubGlobal('getComputedStyle', (el: MockNode) => ({ overflowY: el.overflowY }));
-  const page = pageWithText(() => 'body');
-  page.getByText = vi.fn((text: unknown) => ({
-    count: vi.fn(async () => (typeof text === 'string' && text.startsWith('e2e-cmd-') ? 1 : 0)),
-    last: () => ({
-      evaluate: async (fn: (...args: any[]) => string, ...args: unknown[]) => fn(root, ...args),
-    }),
-  }));
-  return page;
-}
-
-const ROOT_MESSAGE = 'e2e-cmd-1798578993948 RECALL_FIRST_MARKER probe';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -133,92 +78,192 @@ describe('status session reply recovery', () => {
     await assertion;
     expect(reopen).toHaveBeenCalledOnce();
   });
-
-  const MAIN = { left: 610, right: 1920, height: 900 };
-  const SCROLLER = { ...MAIN, scrollHeight: 2_000, clientHeight: 900, overflowY: 'auto' as const };
-
-  it('reads the main-area scroller and ignores a shared wrapper with other topics', async () => {
-    const topic = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
-    const sharedText = `${topic}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
-    const shared = node(sharedText, { left: 0, right: 1920, height: 1080 });
-    const scroller = node(topic, { ...SCROLLER, parent: shared });
-    const batch = node(topic, { left: 610, right: 1920, height: 400, parent: scroller });
-    const root = node(`${ROOT_MESSAGE}\n`, { parent: batch });
-    const page = pageWithTopicRegion(root);
-
-    await expect(waitForNewStatusSession(page, new Set(), 60_000, undefined, ROOT_MESSAGE))
-      .resolves.toBe(NEW_SESSION);
-  });
-
-  it('does not accept a historical unseen reply after the current empty echo', async () => {
-    vi.useFakeTimers();
-    const topic = `${ROOT_MESSAGE}\n/status\n`;
-    const sharedText = `${topic}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
-    const shared = node(sharedText, { left: 0, right: 1920, height: 1080 });
-    const scroller = node(topic, { ...SCROLLER, parent: shared });
-    const root = node(`${ROOT_MESSAGE}\n`, { parent: scroller });
-    const page = pageWithTopicRegion(root);
-    const reopen = vi.fn(async () => {});
-
-    const waiting = waitForNewStatusSession(page, new Set(), 60_000, reopen, ROOT_MESSAGE);
-    const assertion = expect(waiting).rejects.toThrow(/No \/status reply with a new session id/);
-    await vi.advanceTimersByTimeAsync(80_001);
-    await assertion;
-  });
-
-  it('fails closed when the probe is only under body-level wrappers', async () => {
-    vi.useFakeTimers();
-    const root = node(`${ROOT_MESSAGE}\n`);
-    const page = pageWithTopicRegion(root);
-    const waiting = waitForNewStatusSession(page, new Set(), 60_000, undefined, ROOT_MESSAGE);
-    const assertion = expect(waiting).rejects.toThrow(/No \/status reply with a new session id/);
-    await vi.advanceTimersByTimeAsync(80_001);
-    await assertion;
-  });
-
-  it('keeps waiting when the current echo is not mounted yet and the shared wrapper holds history', async () => {
-    vi.useFakeTimers();
-    const early = `${ROOT_MESSAGE}\nACK-${ROOT_MESSAGE.slice(0, 20)}`;
-    const ready = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
-    let reads = 0;
-    const scrollerText = () => {
-      reads += 1;
-      return reads <= 2 ? early : ready;
-    };
-    const sharedText = `${early}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
-    const shared = node(sharedText, { left: 0, right: 1920, height: 1080 });
-    const scroller = node(scrollerText, { ...SCROLLER, parent: shared });
-    const root = node(`${ROOT_MESSAGE}\n`, { parent: scroller });
-    const page = pageWithTopicRegion(root);
-
-    const waiting = waitForNewStatusSession(page, new Set(), 60_000, vi.fn(), ROOT_MESSAGE);
-    const assertion = expect(waiting).resolves.toBe(NEW_SESSION);
-    await vi.advanceTimersByTimeAsync(10_000);
-    await assertion;
-  });
-
-  it('reads a reply mounted in a later virtualized batch than the root', async () => {
-    const oldBatch = `${ROOT_MESSAGE}\n/status\nSession: ${OLD_SESSION}\nStatus: 等待中`;
-    const scrollerText = `${oldBatch}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
-    const shared = node(scrollerText, { left: 0, right: 1920, height: 1080 });
-    const scroller = node(scrollerText, { ...SCROLLER, parent: shared });
-    const batchA = node(oldBatch, { left: 610, right: 1920, height: 400, parent: scroller });
-    const root = node(`${ROOT_MESSAGE}\n`, { parent: batchA });
-    const page = pageWithTopicRegion(root);
-
-    await expect(
-      waitForNewStatusSession(page, new Set([OLD_SESSION]), 60_000, undefined, ROOT_MESSAGE),
-    ).resolves.toBe(NEW_SESSION);
-  });
-
-  it('uses the main-area column when the topic does not scroll', async () => {
-    const topic = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
-    const shared = node(topic, { left: 0, right: 1920, height: 1080 });
-    const column = node(topic, { left: 610, right: 1920, height: 600, parent: shared });
-    const root = node(`${ROOT_MESSAGE}\n`, { parent: column });
-    const page = pageWithTopicRegion(root);
-
-    await expect(waitForNewStatusSession(page, new Set(), 60_000, undefined, ROOT_MESSAGE))
-      .resolves.toBe(NEW_SESSION);
-  });
 });
+
+// The topic scope walker is an in-page string evaluated by Playwright. Calling
+// it through a mocked page would not exercise serialization (tsx/esbuild
+// keepNames + __name) or real DOM ancestry, so these cases launch Chromium
+// against synthetic markup. Skip when no browser is installed (unit CI legs
+// do not install Playwright browsers); reviewers and the browser job run them.
+const hasChromium = existsSync(chromium.executablePath());
+
+if (hasChromium) {
+  describe('status topic panel scope (real Chromium)', () => {
+    let browser: Browser;
+
+    beforeAll(async () => {
+      browser = await chromium.launch({ headless: true });
+    }, 60_000);
+
+    afterAll(async () => {
+      await browser?.close();
+    });
+
+    const COMPOSER =
+      '<div id="composer"><div contenteditable="true" data-placeholder="回复话题"></div></div>';
+
+    const LEFT_LIST = `
+      <div id="left-list" style="position:fixed;left:0;top:0;width:300px;height:100%;">
+        <div class="msg">other chat</div>
+        <div class="msg">/status<br>Session: ${HISTORICAL_SESSION}<br>Status: 等待中</div>
+      </div>`;
+
+    async function openPage(bodyHtml: string): Promise<Page> {
+      const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+      await page.setContent(`<style>
+        .msg { padding:8px; border-bottom:1px solid #ddd; }
+        #main { position:fixed; left:610px; top:0; right:0; height:100%; }
+      </style>${LEFT_LIST}${bodyHtml}`);
+      return page;
+    }
+
+    async function expectResolves(bodyHtml: string, seen = new Set<string>()) {
+      const page = await openPage(bodyHtml);
+      try {
+        await expect(
+          waitForNewStatusSession(page, seen, 10_000, undefined, ROOT_MESSAGE),
+        ).resolves.toBe(NEW_SESSION);
+      } finally {
+        await page.close();
+      }
+    }
+
+    async function expectRejects(bodyHtml: string) {
+      const page = await openPage(bodyHtml);
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+        ).rejects.toThrow(/No \/status reply with a new session id/);
+      } finally {
+        await page.close();
+      }
+    }
+
+    it('ignores a shared scrollable ancestor holding another topic history', async () => {
+      await expectResolves(`
+        <div id="main" style="overflow:auto;">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            ${COMPOSER}
+          </div>
+          <div class="msg">other topic after<br>/status<br>Session: ${HISTORICAL_SESSION}<br>Status: 等待中</div>
+        </div>`);
+    }, 30_000);
+
+    it('ignores a shared outer column when the topic does not scroll', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="topicPanel" style="height:600px;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            ${COMPOSER}
+          </div>
+          <div class="msg">other topic after<br>/status<br>Session: ${HISTORICAL_SESSION}<br>Status: 等待中</div>
+        </div>`);
+    }, 30_000);
+
+    it('does not accept history when the current topic only has an empty echo', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status</div>
+            ${COMPOSER}
+          </div>
+          <div class="msg">other topic<br>/status<br>Session: ${HISTORICAL_SESSION}<br>Status: 等待中</div>
+        </div>`);
+    }, 30_000);
+
+    it('fails closed when no topic composer boundary exists', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div class="msg">${TAG} probe</div>
+          <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+        </div>`);
+    }, 30_000);
+
+    it('keeps waiting until the current echo mounts while shared history exists', async () => {
+      const page = await openPage(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div id="late"></div>
+            ${COMPOSER}
+          </div>
+          <div class="msg">other topic<br>/status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+        </div>`);
+      try {
+        await page.evaluate((newId) => {
+          setTimeout(() => {
+            document.getElementById('late')!.innerHTML =
+              `/status<br>Session: ${newId}<br>Status: 运行中`;
+          }, 600);
+        }, NEW_SESSION);
+        await expect(
+          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+        ).resolves.toBe(NEW_SESSION);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('reads a reply mounted in a later virtualized batch than the root', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="topicPanel">
+            <div id="batchA">
+              <div class="msg">${TAG} probe</div>
+              <div class="msg">/status<br>Session: ${OLD_SESSION}<br>Status: 等待中</div>
+            </div>
+            <div id="batchB">
+              <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            </div>
+            ${COMPOSER}
+          </div>
+        </div>`, new Set([OLD_SESSION]));
+    }, 30_000);
+
+    it('prefers the main-panel tag match over the left-list preview', async () => {
+      const page = await openPage(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+      // Add the same tag to the left list after page load; it is not inside the
+      // topic panel and must not become the scope anchor.
+      await page.evaluate((tag) => {
+        const list = document.getElementById('left-list')!;
+        const item = document.createElement('div');
+        item.className = 'msg';
+        item.textContent = `${tag} list preview`;
+        list.prepend(item);
+      }, TAG);
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+        ).resolves.toBe(NEW_SESSION);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('finds the composer from its ancestor text without a placeholder attribute', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div id="footer" style="height:120px;">
+              <span>回复话题</span>
+              <div contenteditable="true"></div>
+              <label>同时发送到会话</label>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+  });
+}

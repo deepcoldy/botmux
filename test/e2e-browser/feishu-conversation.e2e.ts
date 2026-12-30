@@ -100,51 +100,66 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
 }
 
 /**
- * Read the conversation region that structurally contains the open topic.
+ * Self-contained in-page walker as a raw string. Playwright only serializes
+ * evaluate callbacks, and tsx/esbuild keepNames wraps nested named helpers with
+ * __name, which is undefined in the page (same failure mode as FIND_EDITOR in
+ * helpers.ts); a raw string cannot be transformed and is evaluated as-is.
  *
- * Feishu keeps the chat list in a separate region and virtualizes a long topic
- * into batches that share one scroll container. Matching `/status` by the first
- * ancestor whose text contains it can stop at a batch wrapper (the newest reply
- * is in a later batch) or climb to a shared app wrapper that also holds other
- * topics' historical echoes. Walk up from the probe message to the outermost
- * main-area scroll container, which holds every batch of this topic; fall back
- * to the main-area column for topics short enough not to scroll. Return '' when
- * no topic boundary can be established so the matcher fails closed.
+ * The open topic is structurally identified by its reply composer
+ * (「回复话题」 / 「同时发送到」). The deepest common ancestor of that composer
+ * and the probe message is the topic panel: it contains every virtualized
+ * batch of this topic but excludes the chat list and shared app wrappers that
+ * hold other conversations. Returns '' when no topic panel can be proven, so
+ * the matcher fails closed instead of reading another topic's UUID.
  */
+const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
+  const TOPIC_RE = /回复话题|Reply to topic|同时发送到|Also send to/i;
+  const editors = Array.from(document.querySelectorAll('[contenteditable="true"], textarea'));
+  let composer = null;
+  for (const ed of editors) {
+    const attrs = ['placeholder', 'data-placeholder', 'aria-placeholder', 'aria-label']
+      .map((name) => ed.getAttribute(name) || '').join(' ');
+    if (/回复话题|Reply to topic/i.test(attrs)) { composer = ed; break; }
+    let node = ed;
+    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+      const rect = node.getBoundingClientRect();
+      if (rect.height > 260) break;
+      if (TOPIC_RE.test(node.innerText || '')) { composer = ed; break; }
+    }
+    if (composer) break;
+  }
+  if (!composer) return '';
+
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const matches = [];
+  let textNode;
+  while ((textNode = walker.nextNode())) {
+    if (textNode.nodeValue && textNode.nodeValue.indexOf(tag) !== -1) {
+      const el = textNode.parentElement;
+      if (el && matches.indexOf(el) === -1) matches.push(el);
+    }
+  }
+
+  let panel = null;
+  for (const el of matches) {
+    let ancestor = composer;
+    while (ancestor && !ancestor.contains(el)) ancestor = ancestor.parentElement;
+    if (!ancestor || ancestor === document.body || ancestor === document.documentElement) continue;
+    if (!panel || panel.contains(ancestor)) panel = ancestor;
+  }
+  return panel && 'innerText' in panel ? panel.innerText : '';
+})`;
+
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
   const tag = messageTag(rootMessage);
-  return page.getByText(tag, { exact: false }).last().evaluate((root) => {
-    const doc = typeof document === 'undefined' ? null : document;
-    const width = doc?.documentElement?.clientWidth || 1920;
-    const MAIN_EDGE = width * 0.3;
-    const isMainArea = (el: HTMLElement | SVGElement) => {
-      const rect = el.getBoundingClientRect?.();
-      return Boolean(rect && rect.right >= MAIN_EDGE && rect.height >= 80);
-    };
-    const isConversationScroller = (el: HTMLElement | SVGElement) => {
-      if (!isMainArea(el)) return false;
-      const metrics = el as HTMLElement;
-      if (metrics.scrollHeight <= metrics.clientHeight + 4) return false;
-      if (typeof getComputedStyle !== 'function') return true;
-      const overflowY = getComputedStyle(el).overflowY;
-      return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
-    };
-
-    let scroller: HTMLElement | SVGElement | null = null;
-    let column: HTMLElement | SVGElement | null = null;
-    let current: HTMLElement | SVGElement | null = root;
-    while (current && current !== doc?.body && current !== doc?.documentElement) {
-      if (isConversationScroller(current)) {
-        scroller = current; // outermost qualifying scroller contains every batch
-      } else {
-        const rect = current.getBoundingClientRect?.();
-        if (rect && rect.left >= MAIN_EDGE && rect.height >= 200) column = current;
-      }
-      current = current.parentElement;
-    }
-    const region = scroller ?? column;
-    return region && 'innerText' in region ? region.innerText : '';
-  }).catch(() => '');
+  try {
+    const text = await page.evaluate(`${STATUS_TOPIC_PANEL_TEXT}(${JSON.stringify(tag)})`);
+    return typeof text === 'string' ? text : '';
+  } catch {
+    // The walker is self-contained, but a detached/closed page must read as
+    // empty so the caller keeps its reopen and fail-closed behavior.
+    return '';
+  }
 }
 
 /**
