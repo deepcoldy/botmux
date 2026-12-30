@@ -6,7 +6,7 @@
  * fake worker 接到真实的 worker-pool IPC 处理器上发 turn_terminal；断言看 fake worker
  * 实际收到的输入和发进话题的回执。
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 
 const mocks = vi.hoisted(() => {
@@ -97,7 +97,7 @@ vi.mock('../src/global-config.js', async () => {
   }) };
 });
 
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { getBot, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -123,6 +123,13 @@ import { resolveEffectiveSubstituteMode } from '../src/core/personal-substitute-
 import { evaluateMessageListener } from '../src/services/message-listener.js';
 import { recheckSilentTurn } from '../src/core/silent-turn-recheck.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { config as liveConfig } from '../src/config.js';
+import { sessionIdentityPath } from '../src/core/cli-identity.js';
+import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
+import { noteSessionPrincipal, sessionPrincipalOpenId } from '../src/core/session-principal.js';
+import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
+import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from '../src/core/workflow-event-turn.js';
+import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { findConfigField } from '../src/services/bot-config-store.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -735,44 +742,128 @@ describe('silentTurnRecheck', () => {
     expect(ds.session.turnReplyContexts?.[recheckId('om_off_during_prepare')]).toBeUndefined();
   });
 
-  it.each<[string, boolean, (ds: DaemonSession) => unknown]>([
-    ['没人打断：写', true, () => {}],
-    ['用户点了停止：迟到的不写', false, ds => sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' } as any)],
-    ['新消息刚进来、还没交给 CLI：迟到的不写，别盖掉新消息那个人的', false, ds => {
-      void handleThreadReply(event('om_identity_newer', 'bot'), ctx('om_identity_newer', { senderOpenId: OWNER }));
-    }],
-    ['会话换了工作进程：迟到的不写', false, ds => {
-      ds.worker = Object.assign(new EventEmitter(), { killed: false, connected: true, send: vi.fn(() => true), kill: vi.fn(), pid: 4343 }) as any;
-    }],
-  ])('给补的那一轮准备的身份，%s', async (_name, writes, meanwhile) => {
-    const ds = await openTopic();
-    const id = `om_identity_${shapes++}`;
-    await say(ds, id, 'bot');
-    const slow = deferred();
-    let publication: any;
-    const refresh = loadDaemonFunction<(ds: DaemonSession, turnId: string) => Promise<void>>('refreshTurnCliIdentity', {
-      pickTurnReplyTarget, config: { session: { dataDir: mocks.dataDir } },
-      getBot: () => ({ config: { triggerUserAuth: { enabled: true } } }),
-      identityPublicationConflicted: () => false, dispatchUserForTurn: async () => undefined,
-      isPersonActorTurnId: () => false, isRunAsTurnId: () => false, isUnattendedIdentityTurnId: () => false,
-      identityModelForPublication: () => 'single', localeForBot: () => 'zh',
-      publishTurnCliIdentity: async (args: any) => { publication = args; await slow.promise; },
-    });
-    installPrepare(ds, turnId => turnId === recheckId(id) ? refresh(ds, turnId) : Promise.resolve());
-    const original = terminal(ds, id);
-    try {
-      await vi.waitFor(() => expect(publication).toMatchObject({ turnId: recheckId(id), senderOpenId: OWNER }));
-      meanwhile(ds);
-      expect(publication.validateBeforeWrite()).toBe(writes);
-    } finally {
-      slow.resolve();
-      await original;
+  describe('给补的那一轮准备的身份', () => {
+    const refused = { ok: false, reason: 'not_authorized', error: 'credential_not_found', authorizeUrl: 'https://platform.example.test/credentials' };
+    const outage = { ok: false, reason: 'unavailable', error: 'timeout' };
+    const grantFor = (unionId: string) => ({ ok: true, value: {
+      tool: 'lark-cli', unionId, expiresAt: Date.now() + 3_600_000,
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: `token-of-${unionId}` },
+    } });
+
+    /** 真的写身份文件，只有平台的授权结果是假的；补的那一轮的结果到 settle 才回来。 */
+    async function slowRecheckIdentity() {
+      getBot(APP).config.triggerUserAuth = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' }) as any;
+      const answer = deferred();
+      let result: unknown;
+      const requested = vi.fn();
+      __setPlatformCredentialDepsForTest({
+        readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm' }),
+        resolveUnionId: async (_app: string, openId: string) => openId === OWNER ? 'on_owner' : 'on_other',
+        requestGrant: async (req: any) => {
+          if (!String(req.turnId).startsWith('bmx-silent-recheck:')) return grantFor(req.unionId);
+          requested();
+          await answer.promise;
+          return result;
+        },
+      } as any);
+      const publish = vi.fn(publishTurnCliIdentity);
+      const refresh = loadDaemonFunction<(ds: DaemonSession, turnId: string) => Promise<void>>('refreshTurnCliIdentity', {
+        pickTurnReplyTarget, config: liveConfig, getBot, localeForBot,
+        identityPublicationConflicted: () => false, dispatchUserForTurn: async () => undefined,
+        isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn,
+        identityModelForPublication: () => 'single', publishTurnCliIdentity: publish,
+        noteSessionPrincipal, sessionPrincipalOpenId, clearRestoredLapses: () => {}, unattendedTask: () => ({ taskId: 'x' }),
+      });
+      const ds = await openTopic();
+      const id = `om_identity_${shapes++}`;
+      await say(ds, id, 'bot');
+      installPrepare(ds, turnId => refresh(ds, turnId));
+      const original = terminal(ds, id);
+      await vi.waitFor(() => expect(requested).toHaveBeenCalled());
+      const path = sessionIdentityPath(liveConfig.session.dataDir, ds.session.sessionId, 'lark-cli');
+      return {
+        ds, id, refresh,
+        /** 写完以后续期、重试还会再问这一句。 */
+        stillValid: () => publish.mock.calls.map(([args]) => args).find(args => args.turnId === recheckId(id))!.validateBeforeWrite!(),
+        file: () => existsSync(path) ? readFileSync(path, 'utf8') : '',
+        settle: async (value: unknown) => {
+          result = value;
+          answer.resolve();
+          await original;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        },
+      };
     }
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(rechecks(ds)).toEqual(writes ? [recheckId(id)] : []);
-    // 补上以后再来新消息，这一轮自己的身份照样有效；没补成的一直作废。
-    ds.lastCliInputTurnId = 'om_later';
-    expect(publication.validateBeforeWrite()).toBe(writes);
+    afterEach(() => { __setPlatformCredentialDepsForTest(null); });
+
+    it.each<[string, string, () => unknown]>([
+      ['拿到授权', OTHER, () => grantFor('on_owner')],
+      ['没授权', OTHER, () => refused],
+      ['平台超时', OTHER, () => outage],
+      ['平台超时，新消息还是同一个人发的', OWNER, () => outage],
+    ])('新消息已经写好自己的，迟到的补问才%s：新消息的原样留着', async (_name, sender, late) => {
+      const { ds, id, file, settle } = await slowRecheckIdentity();
+      await say(ds, `${id}_new`, 'bot', { sender });
+      const written = file();
+      expect(written).toContain(`${id}_new`);
+      await settle(late());
+      expect(file()).toBe(written);
+      expect(rechecks(ds)).toEqual([]);
+    });
+
+    it('别的轮次写好了自己的、还没交给 CLI：迟到的补问也不写', async () => {
+      const { ds, id, refresh, file, settle } = await slowRecheckIdentity();
+      ds.session.replyTargets = { ...ds.session.replyTargets, [`${id}_new`]: {
+        senderOpenId: OTHER, participants: [{ openId: OTHER, isBot: false }], updatedAt: new Date().toISOString(),
+      } };
+      const principal = () => sessionPrincipalOpenId(ds.session, APP, ds.chatId, ds.chatType);
+      await refresh(ds, `${id}_new`);
+      const [written, person] = [file(), principal()];
+      expect(written).toContain(`${id}_new`);
+      await settle(grantFor('on_owner'));
+      expect(file()).toBe(written);
+      expect(principal()).toBe(person); // 会话记住的「现在是谁」也不动
+      expect(rechecks(ds)).toEqual([]);
+    });
+
+    it.each<[string, boolean, (ds: DaemonSession) => unknown]>([
+      ['没人打断：写', true, () => {}],
+      ['用户点了停止：不写', false, ds => sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' } as any)],
+      ['会话换了工作进程：不写', false, ds => {
+        ds.worker = Object.assign(new EventEmitter(), { killed: false, connected: true, send: vi.fn(() => true), kill: vi.fn(), pid: 4343 }) as any;
+      }],
+    ])('%s', async (_name, writes, meanwhile) => {
+      const { ds, id, file, stillValid, settle } = await slowRecheckIdentity();
+      meanwhile(ds);
+      await settle(grantFor('on_owner'));
+      expect(rechecks(ds)).toEqual(writes ? [recheckId(id)] : []);
+      expect(file().includes(recheckId(id))).toBe(writes);
+      // 补上以后再来新消息，这一轮自己的身份照样有效；没补成的一直作废。
+      ds.lastCliInputTurnId = 'om_later';
+      expect(stillValid()).toBe(writes);
+    });
+
+    it('作废过一次就一直作废：开关关了又开，也不会没有身份就补上去', async () => {
+      const { ds, file, settle } = await slowRecheckIdentity();
+      const before = file();
+      delete getBot(APP).config.silentTurnRecheck;
+      expect(ds.silentRecheck!.abandoned()).toBe(true);
+      getBot(APP).config.silentTurnRecheck = true;
+      await settle(grantFor('on_owner'));
+      expect(rechecks(ds)).toEqual([]);
+      expect(file()).toBe(before);
+    });
+
+    it('定时任务准备自己的身份时，还没提交的补问让路', async () => {
+      const { ds, settle } = await slowRecheckIdentity();
+      const scheduled = loadDaemonFunction<(ds: DaemonSession, turnId: string) => Promise<void>>('prepareScheduledTurnCliIdentity', {
+        identityPublicationConflicted: () => false, parseScheduledTurnId: () => 'task', scheduleAuthorityStore: undefined,
+        prepareDelegatedScheduledTurnIdentity: async () => true, noteSessionPrincipal: () => {},
+      });
+      await scheduled(ds, 'schedule:task');
+      await settle(grantFor('on_owner'));
+      expect(rechecks(ds)).toEqual([]);
+    });
   });
 
   it('准备超时恢复原轮回执、清理上下文且不遗留互斥锁', async () => {

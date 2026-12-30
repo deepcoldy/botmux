@@ -129,9 +129,9 @@ export function recheckSilentTurn(ds: DaemonSession, turnId: string): Promise<bo
     mutationAcquireTimeoutMs: MUTATION_ACQUIRE_TIMEOUT_MS,
   };
 
-  // 准备身份在锁外，可能比新消息自己的准备还晚写完：没提交之前一旦作废，就不许再写。
+  // 准备身份在锁外，可能比新消息自己的准备还晚写完：没提交之前一旦作废就一直作废，不许再写。
   const attempt: NonNullable<DaemonSession['silentRecheck']> = {
-    turnId: recheckTurnId, abandoned: () => fence() !== undefined, cancel: () => { cancelled = true; },
+    turnId: recheckTurnId, abandoned: () => cancelled ||= fence() !== undefined, cancel: () => { cancelled = true; },
   };
   ds.silentRecheck = attempt;
 

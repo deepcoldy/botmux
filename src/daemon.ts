@@ -6696,6 +6696,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (!reauthorizeTalkerOnly && identityPublicationConflicted(ds)) return;
   const taskId = parseScheduledTurnId(turnId);
   if (!taskId) throw new Error('invalid scheduled turn');
+  if (!principalOnly) ds.silentRecheck?.cancel();
   const authority = scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId);
   if (!reauthorizeTalkerOnly && !principalOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) {
     // Delegated schedule actors are exact-turn authority, not a durable session principal.
@@ -6975,6 +6976,8 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
   const principalWorkerGeneration = ds.workerGeneration;
   // Captured before any await: an abandoned silent-turn recheck must not publish late.
   const recheck = ds.silentRecheck?.turnId === turnId ? ds.silentRecheck : undefined;
+  // Another turn is about to publish its own: a recheck still preparing gives way.
+  if (!recheck && !principalOnly) ds.silentRecheck?.cancel();
   let botConfig;
   try { botConfig = getBot(ds.larkAppId).config; } catch { return; }
   if (!botConfig.triggerUserAuth?.enabled) return;
@@ -7288,6 +7291,7 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
     storageModel,
     privateChat: ds.chatType === 'p2p',
     ...(publicationValidation ? { validateBeforeWrite: publicationValidation } : {}),
+    ...(recheck ? { abandoned: () => recheck.abandoned() } : {}),
     afterPublication: (_outcomes, revoked) => {
       if (validateBeforeWrite && !validateBeforeWrite()) {
         // Clear this invocation's baseline so a later live origin may retry, but
@@ -38828,8 +38832,6 @@ async function handleThreadReply(
   if (!ctx.completionProposalContinuation && !ctx.reactionEventTrigger && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx, prepared, replay);
-    // A recheck of an earlier silent turn gives way to this message, /stop included.
-    activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId))?.silentRecheck?.cancel();
   }
   // Admission is bot-wide but intentionally concurrent. Add a narrower FIFO
   // before entering it so two same-anchor deliveries can never invert while
