@@ -1430,6 +1430,8 @@ export const messages: Record<string, string> = {
   'cmd.adopt.resume_rollback_failed': '⚠️ {cliName} 历史会话恢复启动失败，且原会话状态回滚未完成。请检查当前会话后再重试。',
   'cmd.adopt.rollback_failed': '⚠️ 外部会话接入失败，且原会话路由回滚未完成：{error}。当前仍可能停留在接管后的路由，请检查状态，必要时先 `/close` 后重试。',
   'cmd.adopt.resume_not_found': '⚠️ 该历史会话已不存在或已被占用。',
+  'cmd.adopt.codex_home_mismatch': '⚠️ /adopt 历史目录与当前话题的 Codex 启动目录不一致，未接入，也未切换账号。请核对 Bot 的两个目录；如果改过启动配置，请新开话题再试。',
+  'cmd.adopt.codex_history_changed': '选择会话期间 Codex 历史目录已变更，请重新发送 /adopt 查看当前列表。',
   'cmd.adopt.isolated_resume_unavailable': '🛡️ 未在沙盒隔离目录中确认该 {cliName} 会话可恢复，已取消导入，当前会话未改动。宿主目录中的历史不会自动迁移；请先在原终端恢复，或改到未启用沙盒的话题导入。',
   'cmd.adopt.managed_other_topic': '⚠️ 该 ID 是另一个话题的 Botmux 会话，不能用 /adopt 搬到当前话题。请到原话题点击「恢复会话」，或在本机运行 `botmux resume {id}`。',
   'cmd.resume.none': '⚠️ 这里没有可恢复的已关闭会话。',

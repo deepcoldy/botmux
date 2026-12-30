@@ -606,6 +606,7 @@ import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
 import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
+import { canImportCodexAdoptHistory } from '../services/codex-adopt-history.js';
 import { CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL, normalizeClaudeAdvisorButtonModel, resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
 import { CLAUDE_ADVISOR_DISABLE_ENV_KEY, claudeAdvisorLaunchKey, claudeAdvisorLaunchOf, claudeAdvisorVersionSupported, type ClaudeAdvisorChoice, type ClaudeAdvisorLaunch } from '../services/claude-advisor-session.js';
 import { readLatestClaudeAdvisorReceipt, type ClaudeAdvisorNote, type ClaudeAdvisorReceipt } from '../services/claude-advisor-note.js';
@@ -31868,7 +31869,7 @@ function rollbackResumeImportWithoutCallback(ds: DaemonSession): 'restored' | 'f
     ds.hasHistory = hasHistory;
     Object.assign(ds.session, importedSession);
   };
-  const { hasHistory: previousHasHistory, ...previousSession } = previous;
+  const { hasHistory: previousHasHistory, selectedCodexHistoryHome: _sourceOnly, ...previousSession } = previous;
   const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(previous, imported);
   ds.workingDir = previous.workingDir;
   ds.adoptedFrom = previous.adoptedFrom
@@ -31944,6 +31945,8 @@ function settleResumeImportWithoutCallback(
 function pendingResumeImportTargetUnavailable(ds: DaemonSession, botCfg: BotConfig): boolean {
   const cliSessionId = ds.session.pendingSharedResumeImport;
   if (!cliSessionId) return false;
+  const source = ds.session.pendingSharedResumeImportPrevious?.selectedCodexHistoryHome;
+  if (source !== undefined && !canImportCodexAdoptHistory(source, botCfg, ds)) return true;
   return isIsolatedResumeImportTargetUnavailable({
     larkAppId: ds.larkAppId,
     session: ds.session,

@@ -20,6 +20,8 @@ import { hostedIngressTurnSourceRef } from './transport/hosted-connection.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
+import { codexAdoptHistorySource } from '../../services/codex-adopt-history.js';
+import { adoptResumeKey } from '../../core/adopt-target.js';
 import { applySharedCodexModel, hasSharedCodexEndpoint } from './shared-codex-models.js';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels, authorizeSessionPinModel } from './session-model-picker.js';
 import { TOPIC_START_ACTION, TOPIC_START_DEFAULT, topicStartCanChooseModel, topicStartInheritedModelLabel, topicStartModelTarget, topicStartRawInputSelectsModel } from './topic-start-card.js';
@@ -5019,13 +5021,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       ADOPT_CALLBACK_COLLECT_BUDGET_MS,
     } = await import('../../services/adopt-picker.js');
     const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfg, ds.session);
-    const pickerKey = adoptPickerCacheKey(rootId, botCfg.cliId, ds, adoptBotEnv);
+    const historySource = codexAdoptHistorySource(botCfg, ds);
+    // Keep the launch-home cache identity when unset; an explicit history source
+    // (including an invalid one) must not reuse the launch-home snapshot.
+    const pickerEnv = botCfg.cliId === 'codex' && historySource !== null
+      ? { ...adoptBotEnv, CODEX_HOME: historySource ?? '' }
+      : adoptBotEnv;
+    const pickerKey = adoptPickerCacheKey(rootId, botCfg.cliId, ds, pickerEnv);
     let candidates = getCachedAdoptCandidates(pickerKey, Date.now());
-    if (!candidates) {
-      const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
+    if (!candidates || candidates.codexAdoptHistoryDir !== historySource) {
+      const { adoptHistoryDiscovery, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
       candidates = await collectAdoptCandidates(
         botCfg.cliId, botCfg.cliPathOverride, activeSessions,
-        discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT,
+        adoptHistoryDiscovery(botCfg.cliId, historySource), ADOPT_RESUME_LIMIT,
         botCfg.cliRuntime?.executable,
         // Re-collecting inside the callback: keep live-name lookups within
         // Lark's 3 s budget.
@@ -5034,6 +5042,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
         },
       );
+      if (historySource !== codexAdoptHistorySource(getBot(ds.larkAppId).config, ds)) {
+        return { toast: { type: 'warning', content: t('cmd.adopt.codex_history_changed', undefined, loc) } };
+      }
+      candidates.codexAdoptHistoryDir = historySource;
       cacheAdoptCandidates(pickerKey, candidates, Date.now());
     } else if (value.action === 'adopt_pick') {
       // A pick usually precedes confirm, and the resume confirm reads this
@@ -5116,12 +5128,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
 
     const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfg, ds.session);
-    const pickerKey = adoptPickerCacheKey(rootId, botCfg.cliId, ds, adoptBotEnv);
+    const historySource = codexAdoptHistorySource(botCfg, ds);
+    const pickerEnv = botCfg.cliId === 'codex' && historySource !== null
+      ? { ...adoptBotEnv, CODEX_HOME: historySource ?? '' }
+      : adoptBotEnv;
+    const pickerKey = adoptPickerCacheKey(rootId, botCfg.cliId, ds, pickerEnv);
 
     // ── Resume-import path (key = "resume:<cliSessionId>") ──────────────
     if (entryKey.startsWith('resume:')) {
       const cliSessionId = entryKey.slice('resume:'.length);
-      const { discoverResumableSessionsForBot, startResumeImportSession, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
+      const { adoptHistoryDiscovery, startResumeImportSession, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
+      const discoverResumableSessionsForBot = adoptHistoryDiscovery(botCfg.cliId, historySource);
       // Re-query with the same live-session exclusion the card was rendered
       // with, or entries that filled the cap in place of live duplicates would
       // be cut off. Panes are not re-scanned here (3s callback budget); an
@@ -5143,7 +5160,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       ) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
       }
-      const target = resumable.find(r => r.cliSessionId === cliSessionId);
+      const target = resumable.find(r => adoptResumeKey(r) === entryKey);
       if (!target) {
         await pickerReply(t('cmd.adopt.resume_not_found', undefined, localeForBot(ds.larkAppId)));
         clearAdoptCandidates(pickerKey);
