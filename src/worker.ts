@@ -52105,6 +52105,7 @@ function checkStaleProgramStatus(): void {
     transcriptEndedForMs,
     backgroundTasksRunning: backgroundTaskTracker.pending(now)
       + (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld() ? 1 : 0),
+    currentTurnBackgroundAgentsRunning: backgroundTaskTracker.pendingTurnAgents?.() ?? 0,
   };
   const verdict = staleProgramStatusVerdict(evidence);
   if (verdict === 'stop') {

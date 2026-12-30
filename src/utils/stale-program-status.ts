@@ -9,9 +9,11 @@
  * nothing written since, OSC itself has been silent, and the screen shows the
  * idle prompt with no busy marker. The screen is only the last check.
  *
- * Background work the ended turn launched is the one exception to the OSC
- * silence window: Claude Code reports `working` for it on purpose, so nothing
- * was lost — the turn is over and the model is idle. The screen still decides.
+ * Background shell / Monitor work the ended turn launched is the one exception
+ * to the OSC silence window: Claude Code reports `working` for it on purpose,
+ * so nothing was lost — the turn is over and the model is idle. The screen
+ * still decides. A current-turn background agent keeps the turn's working hold
+ * until its notification arrives.
  */
 import {
   claudeToolResponseId,
@@ -190,25 +192,30 @@ export interface StaleProgramStatusEvidence {
   programStatusQuietMs: number;
   /** Since the transcript closed the turn; undefined while it is open. */
   transcriptEndedForMs: number | undefined;
-  /** Background tasks the transcript shows launched and not yet stopped. They
-   *  explain the lingering `working` hold (Claude Code reports it for them),
-   *  so they do not hold the release back — the turn is over and the model is
-   *  idle. */
+  /** Background tasks the transcript shows launched and not yet stopped. For
+   *  shell / Monitor tasks the hold belongs to background work, so they do not
+   *  hold the release back — the turn is over and the model is idle. */
   backgroundTasksRunning: number;
+  /** Background agents launched by the current prompt. They keep the turn's
+   *  working state alive until their completion notification is consumed. */
+  currentTurnBackgroundAgentsRunning: number;
 }
 
 /** `wait`: keep checking; `stop`: nothing to release; `check-screen`: every
  *  deterministic signal agrees — release if the screen shows the idle prompt. */
 export function staleProgramStatusVerdict(e: StaleProgramStatusEvidence): 'stop' | 'wait' | 'check-screen' {
   if (!e.heldWorking || e.transcriptEndedForMs === undefined) return 'stop';
-  // Claude Code keeps reporting `working` while background work it launched is
-  // still running after the main turn ended. That hold belongs to the
-  // background work, not to the turn: the transcript closed the turn, so the
-  // model is processing nothing and the session is idle. Nothing was lost
-  // here, so the "is the terminal report still on its way" quiet window does
-  // not apply — the screen decides (a painted busy footer means the model
-  // started working again).
-  if (e.backgroundTasksRunning > 0) return 'check-screen';
+  // Shell / Monitor work belongs to the background, not to the ended turn: the
+  // transcript closed the turn, so the model is processing nothing and the
+  // session is idle. Nothing was lost here, so the "is the terminal report
+  // still on its way" quiet window does not apply — the screen decides (a
+  // painted busy footer means the model started working again). A current-turn
+  // background agent is different: the worker keeps the turn working until its
+  // completion notification arrives, so do not release that hold.
+  if (e.backgroundTasksRunning > 0) {
+    if (e.currentTurnBackgroundAgentsRunning > 0) return 'wait';
+    return 'check-screen';
+  }
   // Otherwise the hold is only stale if OSC and the transcript have both been
   // quiet long enough: the terminal report may still be on its way.
   if (e.transcriptEndedForMs < STALE_PROGRAM_STATUS_QUIET_MS

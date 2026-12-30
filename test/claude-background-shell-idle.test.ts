@@ -64,7 +64,12 @@ describe('Claude Code idle edge with background work running', () => {
   /** The worker's own stale-OSC recovery, with the real detector, the real
    *  Claude adapter, the real transcript turn-end tracker and the real screen
    * probe. */
-  function staleCheck(options: { backgroundTasks?: number; blocked?: boolean; screen?: string } = {}) {
+  function staleCheck(options: {
+    backgroundTasks?: number;
+    currentTurnAgents?: number;
+    blocked?: boolean;
+    screen?: string;
+  } = {}) {
     const adapter = createClaudeCodeAdapter('/bin/claude');
     const detector = new IdleDetector(adapter);
     const idleEdges: string[] = [];
@@ -87,7 +92,10 @@ describe('Claude Code idle edge with background work running', () => {
       sessionId: 'sid',
       idleDetector: detector,
       claudeTranscriptTurnEnd: turnEnd,
-      backgroundTaskTracker: { pending: () => options.backgroundTasks ?? 1 },
+      backgroundTaskTracker: {
+        pending: () => options.backgroundTasks ?? 1,
+        pendingTurnAgents: () => options.currentTurnAgents ?? 0,
+      },
       staleProgramStatusVerdict,
       backendScreenEvidenceIsAuthoritativeForMutation: () => true,
       captureBackendScreen: () => options.screen ?? CLAUDE_IDLE_SCREEN,
@@ -111,6 +119,17 @@ describe('Claude Code idle edge with background work running', () => {
     expect(detector.programStatusHeldWorking()).toBe(false);
     expect(detector.programStatusActive()).toBe(false);
     expect(scope.scheduleStaleProgramStatusCheck).not.toHaveBeenCalled();
+  });
+
+  it('keeps holding for a current-turn background agent on an idle-looking screen', () => {
+    const { detector, idleEdges, scope } = staleCheck({ currentTurnAgents: 1 });
+
+    scope.checkStaleProgramStatus();
+
+    // The agent's completion notification still owns the turn's working hold.
+    expect(idleEdges).toEqual([]);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();
   });
 
   it('keeps holding while the screen still shows the model working', () => {
