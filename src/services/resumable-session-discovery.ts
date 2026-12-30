@@ -1248,6 +1248,22 @@ function orderTraexRolloutCandidates(
     .map(({ path, mtimeMs, sessionId }) => ({ path, mtimeMs, ...(sessionId ? { sessionId } : {}) }));
 }
 
+/** Decide one equal-mtime group's exact-id parse results. Equal mtimes give
+ *  no recency ordering, so a same-id rejection in the group outranks a
+ *  same-id candidate: an order-dependent first-match could otherwise revive
+ *  a rejected copy (the scanner's lstat completion order is not stable). */
+export function adjudicateExactTargetGroup(
+  target: string,
+  parsed: readonly RolloutParse[],
+): { kind: 'rejected' } | { kind: 'session'; session: ResumableSession } | undefined {
+  let candidate: ResumableSession | undefined;
+  for (const result of parsed) {
+    if (result.kind === 'rejected' && result.cliSessionId === target) return { kind: 'rejected' };
+    if (result.kind === 'session' && result.session.cliSessionId === target) candidate = result.session;
+  }
+  return candidate ? { kind: 'session', session: candidate } : undefined;
+}
+
 export async function discoverRolloutSessions(
   sessionsRoot: string,
   limit: number,
@@ -1263,14 +1279,24 @@ export async function discoverRolloutSessions(
     // skipping a renamed, newer rejection could revive an older copy. Inspect
     // bounded batches in mtime order; other ids stop at their first metadata.
     const files = await collectRecentJsonl(sessionsRoot, MAX_SCANNED_FILES, 5);
-    for (let i = 0; i < files.length; i += COLLECT_CONCURRENCY) {
-      const batch = files.slice(i, i + COLLECT_CONCURRENCY);
-      const results = await Promise.all(batch.map(f =>
-        parseRolloutTranscript(f.path, f.mtimeMs, exclude, options, undefined, sessionsRoot)));
-      for (const parsed of results) {
-        if (parsed.kind === 'rejected' && parsed.cliSessionId === target) return [];
-        if (parsed.kind === 'session' && parsed.session.cliSessionId === target) return [parsed.session];
+    // Files are mtime-descending but equal-mtime order is lstat completion
+    // order. Decide each equal-mtime group as a whole so a same-id rejection
+    // can never be bypassed by an external copy tied at the same mtime.
+    for (let i = 0; i < files.length;) {
+      const groupMtime = files[i]!.mtimeMs;
+      let j = i + 1;
+      while (j < files.length && files[j]!.mtimeMs === groupMtime) j++;
+      let candidate: ResumableSession | undefined;
+      for (let k = i; k < j; k += COLLECT_CONCURRENCY) {
+        const chunk = files.slice(k, k + COLLECT_CONCURRENCY);
+        const results = await Promise.all(chunk.map(f =>
+          parseRolloutTranscript(f.path, f.mtimeMs, exclude, options, undefined, sessionsRoot)));
+        const decision = adjudicateExactTargetGroup(target, results);
+        if (decision?.kind === 'rejected') return [];
+        if (decision?.kind === 'session') candidate = decision.session;
       }
+      if (candidate) return [candidate];
+      i = j;
     }
     return [];
   }

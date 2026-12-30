@@ -740,6 +740,45 @@ describe('Adopt card actions', () => {
       });
     });
 
+    it('rechecks live panes after the confirm snapshot expires before resume import', async () => {
+      const { ds, deps } = setup(desktopHome);
+      const id = '019ebfca-4b59-7131-a924-000000000078';
+      const day = join(desktopHome, 'sessions', '2026', '12', '29');
+      mkdirSync(day, { recursive: true });
+      const file = join(day, `rollout-live-${id}.jsonl`);
+      writeFileSync(file, [
+        { type: 'session_meta', payload: { id, cwd: desktopHome } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'external task live check' } },
+      ].map(row => JSON.stringify(row)).join('\n') + '\n');
+      utimesSync(file, 1_750_000_000, 1_750_000_000);
+      const button = await confirmButton(deps, id);
+
+      // Cache expiry / daemon restart: the rendered live-id set is gone.
+      const { clearAdoptCandidates } = await import('../src/services/adopt-picker.js');
+      clearAdoptCandidates(await cacheKey(deps));
+
+      const discovery = await import('../src/core/session-discovery.js');
+      vi.mocked(discovery.discoverAdoptableSessions).mockImplementationOnce(() => [{
+        source: 'tmux',
+        sessionId: id,
+        tmuxTarget: 'probe:0.0',
+        cliPid: 4242,
+        cwd: desktopHome,
+        paneCols: 80,
+        paneRows: 24,
+        lastOutputAt: Date.now(),
+        title: 'live probe',
+        cliId: 'codex',
+      }] as any);
+
+      await handleCardAction(button, deps, APP_ID);
+
+      // A same-id pane is live: do not resume-import a second CLI on it.
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1]).toMatch(/已被占用|already in use/i);
+    });
+
     it.each([false, true])('does not relabel an in-flight scan after clearing the override (callback=%s)', async callback => {
       const { deps } = setup(overrideHome);
       const started = Promise.withResolvers<void>();

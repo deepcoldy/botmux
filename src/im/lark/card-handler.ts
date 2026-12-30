@@ -5125,7 +5125,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const botCfg = getBot(ds.larkAppId).config;
-    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
+    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, collectLiveAdoptableSessions, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
 
     const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfg, ds.session);
     const historySource = codexAdoptHistorySource(botCfg, ds);
@@ -5143,22 +5143,33 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const discoverResumableSessionsForBot = adoptHistoryDiscovery(botCfg.cliId, historySource);
       // Re-query with the same live-session exclusion the card was rendered
       // with, or entries that filled the cap in place of live duplicates would
-      // be cut off. Panes are not re-scanned here (3s callback budget); an
-      // expired snapshot falls back to the query without live ids.
+      // be cut off. While a fresh snapshot exists its ids are authoritative and
+      // panes are not re-scanned (3s callback budget). A missing/expired
+      // snapshot (cache TTL, daemon restart, an old card whose target left the
+      // 20-entry list) loses those ids; for ID-targeted lookup re-enumerate
+      // live panes once so a same-id running session is excluded instead of
+      // resume-imported into a second CLI on the same rollout.
+      const exactSupported = supportsExactAdoptId(botCfg.cliId);
       const snapshot = getCachedAdoptCandidates(pickerKey, Date.now());
-      const liveSessionIds = snapshot
+      let liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      const resumable = cliSessionId === undefined ? [] : await discoverResumableSessionsForBot(
-        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
-        supportsExactAdoptId(botCfg.cliId) ? cliSessionId : undefined,
-      );
+      if (exactSupported && !snapshot && cliSessionId !== undefined) {
+        const liveSessions = await collectLiveAdoptableSessions(
+          botCfg.cliId, botCfg.cliRuntime?.executable, activeSessions,
+        );
+        liveSessionIds = collectLiveSessionIds(liveSessions);
+      }
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
         || activeSessions.get(sKey) !== ds || isSessionTransferring(ds)
       ) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
       }
+      const resumable = cliSessionId === undefined ? [] : await discoverResumableSessionsForBot(
+        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
+        exactSupported ? cliSessionId : undefined,
+      );
       const target = resumable.find(r => adoptResumeKey(r) === entryKey);
       if (!target) {
         await pickerReply(t('cmd.adopt.resume_not_found', undefined, localeForBot(ds.larkAppId)));

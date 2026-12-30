@@ -72,6 +72,45 @@ export function collectLiveSessionIds(sessions: readonly LiveAdoptableSession[])
   return new Set(sessions.flatMap(s => (s.sessionId ? [s.sessionId] : [])));
 }
 
+/** Enumerate this bot CLI's currently live adoptable panes (tmux/herdr,
+ *  zellij, orca), excluding herdr targets already owned by active botmux
+ *  sessions. Shared by first render and cache-miss confirm re-validation so
+ *  both build the same live-session exclusion set. */
+export async function collectLiveAdoptableSessions(
+  botCliId: string | undefined,
+  runtimeExecutable: string | undefined,
+  activeSessions: Map<string, DaemonSession>,
+): Promise<LiveAdoptableSession[]> {
+  const ownedHerdrTargets = [...activeSessions.values()].flatMap((active) => {
+    const target = active.session.persistentBackendTarget;
+    return active.session.status === 'active'
+      && !active.adoptedFrom
+      && target?.backendType === 'herdr'
+      && !!target.agentName
+      ? [{ sessionName: target.sessionName, agentName: target.agentName }]
+      : [];
+  });
+  // Only a structured cliRuntime asserts exact process identity. A legacy
+  // cliPathOverride may be a wrapper/router whose child is still stock Codex;
+  // preserving the one-argument path keeps those existing bots discoverable.
+  const tmuxAndHerdr = runtimeExecutable
+    ? discoverAdoptableSessions(botCliId as any, runtimeExecutable)
+    : discoverAdoptableSessions(botCliId as any);
+  const zellij = runtimeExecutable
+    ? discoverAdoptableZellijSessions(botCliId as any, runtimeExecutable)
+    : discoverAdoptableZellijSessions(botCliId as any);
+  const orca = await discoverAdoptableOrcaSessions(botCliId as any, runtimeExecutable);
+  orca.sort((a, b) => (b.lastOutputAt ?? 0) - (a.lastOutputAt ?? 0));
+  return [
+    ...excludeOwnedHerdrAdoptTargets(
+      tmuxAndHerdr,
+      ownedHerdrTargets,
+    ),
+    ...zellij,
+    ...orca,
+  ];
+}
+
 /**
  * Discover adopt candidates for a bot: live panes (only this bot's CLI) plus
  * disk-resumable sessions. `discoverResumable` is injected to avoid a static
@@ -98,34 +137,7 @@ export async function collectAdoptCandidates(
 ): Promise<AdoptCandidates> {
   // Only offer live panes for THIS bot's configured CLI (adopting another
   // CLI's pane would silently change the agent behind the bot).
-  const ownedHerdrTargets = [...activeSessions.values()].flatMap((active) => {
-    const target = active.session.persistentBackendTarget;
-    return active.session.status === 'active'
-      && !active.adoptedFrom
-      && target?.backendType === 'herdr'
-      && !!target.agentName
-      ? [{ sessionName: target.sessionName, agentName: target.agentName }]
-      : [];
-  });
-  // Only a structured cliRuntime asserts exact process identity. A legacy
-  // cliPathOverride may be a wrapper/router whose child is still stock Codex;
-  // preserving the one-argument path keeps those existing bots discoverable.
-  const tmuxAndHerdr = runtimeExecutable
-    ? discoverAdoptableSessions(botCliId as any, runtimeExecutable)
-    : discoverAdoptableSessions(botCliId as any);
-  const zellij = runtimeExecutable
-    ? discoverAdoptableZellijSessions(botCliId as any, runtimeExecutable)
-    : discoverAdoptableZellijSessions(botCliId as any);
-  const orca = await discoverAdoptableOrcaSessions(botCliId as any, runtimeExecutable);
-  orca.sort((a, b) => (b.lastOutputAt ?? 0) - (a.lastOutputAt ?? 0));
-  const sessions: LiveAdoptableSession[] = [
-    ...excludeOwnedHerdrAdoptTargets(
-      tmuxAndHerdr,
-      ownedHerdrTargets,
-    ),
-    ...zellij,
-    ...orca,
-  ];
+  const sessions = await collectLiveAdoptableSessions(botCliId, runtimeExecutable, activeSessions);
   // A session running in a pane is offered above as a live entry; don't list
   // its transcript again as history (resuming it would start a second CLI on
   // the same session). Excluded inside the adapter, before the resume cap.

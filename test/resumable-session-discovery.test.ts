@@ -9,6 +9,7 @@ import {
   discoverAntigravitySessions,
   isBotmuxInjectedPrompt,
   claudeFirstUserTurn,
+  adjudicateExactTargetGroup,
 } from '../src/services/resumable-session-discovery.js';
 import { traexRolloutUserInputs, traexSessionIdFromRolloutPath, readTraexThreadDetails } from '../src/services/traex-transcript.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
@@ -660,6 +661,33 @@ describe('discoverRolloutSessions (codex / traex)', () => {
       utimesSync(join(sessionsRoot, dir, name(targetId)), 1, 1);
       writeRollout(dir, name(targetId + '_' + otherId), records(targetId, '<user_message>bot</user_message>'));
       expect(await lookup()).toEqual([]);
+    });
+
+    it('adjudicates an equal-mtime group so a rejection wins regardless of order', () => {
+      const sessionResult = { kind: 'session', session: { cliSessionId: targetId, title: 'external' } };
+      const rejectedResult = { kind: 'rejected', cliSessionId: targetId };
+      expect(adjudicateExactTargetGroup(targetId, [sessionResult as any, rejectedResult as any]))
+        .toEqual({ kind: 'rejected' });
+      expect(adjudicateExactTargetGroup(targetId, [rejectedResult as any, sessionResult as any]))
+        .toEqual({ kind: 'rejected' });
+      expect(adjudicateExactTargetGroup(targetId, [sessionResult as any]))
+        .toEqual({ kind: 'session', session: expect.objectContaining({ cliSessionId: targetId }) });
+      expect(adjudicateExactTargetGroup(targetId, [{ kind: 'rejected', cliSessionId: otherId } as any]))
+        .toBeUndefined();
+    });
+
+    it('does not let an equal-mtime external copy bypass a same-id rejection', async () => {
+      const externalName = 'tie-external.jsonl';
+      const rejectedName = 'tie-rejected.jsonl';
+      writeRollout(dir, externalName, records(targetId));
+      writeRollout(
+        dir, rejectedName, records(targetId, 'review helper', { source: { subagent: 'review' } }),
+      );
+      const stamp = 1_750_000_000;
+      utimesSync(join(sessionsRoot, dir, externalName), stamp, stamp);
+      utimesSync(join(sessionsRoot, dir, rejectedName), stamp, stamp);
+      // lstat completion order is not stable, so repeat to cover either order.
+      for (let n = 0; n < 10; n++) expect(await lookup()).toEqual([]);
     });
   });
 
