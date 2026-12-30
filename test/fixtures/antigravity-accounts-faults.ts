@@ -55,9 +55,6 @@ let unlinkInjected = false;
 // each scenario only changes plain JS triggers afterwards.
 fs.fsyncSync = function patched(fd: number): void {
   const directory = fs.fstatSync(fd).isDirectory();
-  let path = '';
-  try { path = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { /* annotation only */ }
-  if (fsyncFaultEnabled && !directory && fsyncFaultPattern.test(path)) fsyncFaultArmed = true;
   if (fsyncFaultEnabled && fsyncFaultArmed && directory) {
     fsyncFaultEnabled = false;
     fsyncFaultArmed = false;
@@ -72,10 +69,12 @@ fs.renameSync = function patched(from: fs.PathLike, to: fs.PathLike): void {
     stateRenameInjected = true;
     throw Object.assign(new Error('injected state rename EIO'), { code: 'EIO' });
   }
-  return originalRename(from, to);
+  originalRename(from, to);
+  // 在目标临时文件提交后注入下一次目录 fsync 故障，兼容没有 /proc 的 macOS。
+  if (fsyncFaultEnabled && fsyncFaultPattern.test(String(from))) fsyncFaultArmed = true;
 };
 fs.unlinkSync = function patched(path: fs.PathLike): void {
-  if (failUnlinkTarget && String(path) === failUnlinkTarget) {
+  if (failUnlinkTarget && fs.existsSync(path) && fs.realpathSync(path) === fs.realpathSync(failUnlinkTarget)) {
     unlinkInjected = true;
     throw Object.assign(new Error('injected token unlink EACCES'), { code: 'EACCES' });
   }

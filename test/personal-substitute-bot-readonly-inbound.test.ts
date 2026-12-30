@@ -342,7 +342,10 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     expect(restoredAnchor).toBe(
       botReadOnlySessionRoutingAnchor(first.ctx.anchor, first.ctx.botReadOnly.lane),
     );
-    const second = await deliver(dmMessage(sender, { native: true }), context, {}, options);
+    // An ordinary native direct-P2P follow-up has no root. It must still reuse
+    // the durable chat-scoped lane after a restart instead of opening a session.
+    const followup = dmMessage(sender, { native: true });
+    const second = await deliver(followup, context, {}, options);
 
     expect(newTopicCount).toBe(1);
     expect(threadReply).toHaveBeenCalledTimes(1);

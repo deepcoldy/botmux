@@ -254,8 +254,11 @@ function writeBytesAt(path: string, offset: number, content: string): void {
   }
 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// Give the cached bytes a distinct mtime even if both writes happen in
+// one filesystem clock tick. Advancing the throttle clock cannot do this.
+function pinSnapshotTime(path: string) {
+  utimesSync(path, 1_000, 1_000);
+  return statSync(path);
 }
 
 let dir: string;
@@ -2335,20 +2338,32 @@ describe('readSessionTokenUsageFile caching', () => {
     const newLine = oldLine.replace('"input_tokens":100', '"input_tokens":999');
     expect(Buffer.byteLength(newLine)).toBe(Buffer.byteLength(oldLine));
     writeFileSync(p, oldLine);
-    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
 
-    let secondStat = firstStat;
-    for (let attempt = 0; attempt < 10 && secondStat.ctimeMs === firstStat.ctimeMs; attempt++) {
-      sleepSync(10);
-      writeFileSync(p, oldLine);
-      writeFileSync(p, newLine);
-      utimesSync(p, firstStat.atime, firstStat.mtime);
-      secondStat = statSync(p);
+    // utimes cannot set ctime. Model the earlier ctime on both the path
+    // and the open file, and keep the actual reads and rewrite on disk.
+    const stat = vi.mocked(statSync).getMockImplementation()!;
+    const fstat = vi.mocked(fstatSync).getMockImplementation()!;
+    const initialCtimeMs = firstStat.mtimeMs;
+    const initialTime = <T extends { ino: number | bigint } | undefined>(entry: T): T => {
+      if (entry?.ino === firstStat.ino) Object.assign(entry, { ctimeMs: initialCtimeMs });
+      return entry;
+    };
+    try {
+      vi.mocked(statSync).mockImplementation((name, options) => initialTime(stat(name, options)));
+      vi.mocked(fstatSync).mockImplementation(fd => initialTime(fstat(fd)));
+      expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
+    } finally {
+      vi.mocked(statSync).mockImplementation(stat);
+      vi.mocked(fstatSync).mockImplementation(fstat);
     }
+
+    writeFileSync(p, newLine);
+    const secondStat = pinSnapshotTime(p);
     expect(secondStat.ino).toBe(firstStat.ino);
     expect(secondStat.size).toBe(firstStat.size);
-    expect(secondStat.ctimeMs).not.toBe(firstStat.ctimeMs);
+    expect(secondStat.mtimeMs).toBe(firstStat.mtimeMs);
+    expect(secondStat.ctimeMs).not.toBe(initialCtimeMs);
     now += 20_000;
 
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({
@@ -2523,21 +2538,24 @@ describe('readSessionTokenUsageFile caching', () => {
     const p = join(dir, 'codex-same-inode-same-size.jsonl');
     const firstLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
     const { finalSize } = writeOversizedCodexSnapshot(p, firstLine);
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
 
     codexSnapshotAtTail(p, `${codexCountLine(777, 70, 300, { used: 400, window: 1_000 })}\n`);
     truncateSync(p, finalSize);
     const secondStat = statSync(p);
     expect(secondStat.ino).toBe(firstStat.ino);
+    expect(secondStat.size).toBe(firstStat.size);
     now += 20_000;
 
+    vi.mocked(readSync).mockClear();
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({
       in: 777,
       out: 70,
       inputTokens: 477,
       cacheReadTokens: 300,
     });
+    expect(requestedBytes()).toBeGreaterThan(0);
   });
 
   it('rebuilds Codex usage when only the front of the cached source record changes and its frontier stays unchanged', () => {
@@ -2548,21 +2566,24 @@ describe('readSessionTokenUsageFile caching', () => {
       Buffer.from(oldLine).subarray(-TEST_FRONTIER_BYTES),
     )).toBe(true);
     const { finalSize } = writeOversizedCodexSnapshot(p, oldLine);
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
 
     codexSnapshotAtTail(p, newLine);
     truncateSync(p, finalSize);
     const secondStat = statSync(p);
     expect(secondStat.ino).toBe(firstStat.ino);
+    expect(secondStat.size).toBe(firstStat.size);
     now += 20_000;
 
+    vi.mocked(readSync).mockClear();
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({
       in: 999,
       out: 10,
       inputTokens: 979,
       cacheReadTokens: 20,
     });
+    expect(requestedBytes()).toBeGreaterThan(0);
   });
 
   it('replays the scanned Codex interval when a later metric is written between an unchanged source and frontier', () => {
@@ -2595,7 +2616,7 @@ describe('readSessionTokenUsageFile caching', () => {
       '',
     ].join('\n'));
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue(p);
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
     expect(getSessionUsageSnapshot({
       cliId: 'codex',
       sessionId: 'botmux-sid',
@@ -2622,7 +2643,6 @@ describe('readSessionTokenUsageFile caching', () => {
       fileSize(p) - TEST_FRONTIER_BYTES,
       TEST_FRONTIER_BYTES,
     );
-    sleepSync(5);
     writeBytesAt(p, newTokenOffset, newTokenLine);
     writeBytesAt(p, newModelOffset, newModelLine);
     const secondStat = statSync(p);
@@ -2717,7 +2737,6 @@ describe('readSessionTokenUsageFile caching', () => {
       fileSize(p) - TEST_FRONTIER_BYTES,
       TEST_FRONTIER_BYTES,
     );
-    sleepSync(5);
     const newTokenOffset = Buffer.byteLength(`${oldTokenLine}\n`, 'utf8');
     writeBytesAt(p, newTokenOffset, newTokenLine);
     const appended = `${codexModelLine('new-model')}\n`;

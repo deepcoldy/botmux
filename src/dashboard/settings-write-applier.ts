@@ -75,7 +75,6 @@ import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 import {
-  missingSelfChat,
   normalizePersonalSubstituteConfig,
   nextPersonalSubstituteNativeP2pEpoch,
   personalSubstituteNativeP2pActive,
@@ -433,11 +432,9 @@ export type ApplySettingsWriteError =
   | 'invalid_codexNotifier'
   | `personalSubstitute_${string}`
   | 'invalid_personalSubstitute'
-  | 'invalid_personalSubstitute_dmScope'
   | 'invalid_personalSubstitute_dmReplyMode'
   | 'invalid_personalSubstitute_progressReminderSec'
   | 'invalid_personalSubstitute_replyFormat'
-  | 'personalSubstitute_self_chat_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -1123,8 +1120,6 @@ export async function applySettingsWrite(
     const { revision, confirmAccessExpansion, ...incoming } = raw as Record<string, unknown>;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
-    // An explicit scope change is required to make DMs inherit a broader group policy.
-    if (incoming.dmScope === null) return { ok: false, error: 'invalid_personalSubstitute_dmScope' };
     if (incoming.progressReminderSec === null) return { ok: false, error: 'invalid_personalSubstitute_progressReminderSec' };
     if (incoming.replyFormat === null) return { ok: false, error: 'invalid_personalSubstitute_replyFormat' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
@@ -1206,7 +1201,6 @@ export async function applySettingsWrite(
       return { ok: false, error: reason as ApplySettingsWriteError };
     }
     const revalidate: BlockValidation<PersonalSubstituteGlobalConfig> = async next => {
-      if (missingSelfChat(next)) return { ok: false, error: 'personalSubstitute_self_chat_required' };
       if (next.targetBotAppId && deps.validatePersonalSubstituteTarget) {
         const validation = await deps.validatePersonalSubstituteTarget(next.targetBotAppId, next);
         if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };

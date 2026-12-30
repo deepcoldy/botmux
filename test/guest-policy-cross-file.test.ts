@@ -55,7 +55,7 @@ describe('cross-file guest policy confirmation', () => {
     }]));
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({
       personalSubstitute: {
-        enabled: false, targetBotAppId: APP_ID, targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
+        enabled: false, targetBotAppId: APP_ID, targets: [{ openId: 'ou_owner' }], enableDm: false, readOnlyTools: true,
       },
     }));
     __testOnly_resetBotRegistry();
@@ -111,7 +111,7 @@ describe('cross-file guest policy confirmation', () => {
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
       personalSubstitute: {
         enabled: true, targetBotAppId: APP_ID, targets: [{ openId: 'ou_owner' }],
-        readOnlyTools: false, enableDm: true, dmScope: 'all_internal_human', tieredAccessEnabled: false,
+        readOnlyTools: false, enableDm: true, tieredAccessEnabled: false,
       },
     }));
     const before = readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, 'utf8');
