@@ -99,20 +99,52 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
   return new Set([...text.matchAll(STATUS_SESSION_PATTERN)].map((match) => match[1].toLowerCase()));
 }
 
-/** Read only the topic that owns this probe, never another /status conversation. */
+/**
+ * Read the conversation region that structurally contains the open topic.
+ *
+ * Feishu keeps the chat list in a separate region and virtualizes a long topic
+ * into batches that share one scroll container. Matching `/status` by the first
+ * ancestor whose text contains it can stop at a batch wrapper (the newest reply
+ * is in a later batch) or climb to a shared app wrapper that also holds other
+ * topics' historical echoes. Walk up from the probe message to the outermost
+ * main-area scroll container, which holds every batch of this topic; fall back
+ * to the main-area column for topics short enough not to scroll. Return '' when
+ * no topic boundary can be established so the matcher fails closed.
+ */
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
   const tag = messageTag(rootMessage);
-  return page.getByText(tag, { exact: false }).last().evaluate((root, command) => {
-    for (let current: HTMLElement | SVGElement | null = root; current; current = current.parentElement) {
-      const text = 'innerText' in current ? current.innerText : '';
-      if (text.includes(command)) {
-        // A body-wide match cannot prove which topic the answer belongs to.
-        if (typeof document !== 'undefined' && (current === document.body || current === document.documentElement)) return '';
-        return text;
+  return page.getByText(tag, { exact: false }).last().evaluate((root) => {
+    const doc = typeof document === 'undefined' ? null : document;
+    const width = doc?.documentElement?.clientWidth || 1920;
+    const MAIN_EDGE = width * 0.3;
+    const isMainArea = (el: HTMLElement | SVGElement) => {
+      const rect = el.getBoundingClientRect?.();
+      return Boolean(rect && rect.right >= MAIN_EDGE && rect.height >= 80);
+    };
+    const isConversationScroller = (el: HTMLElement | SVGElement) => {
+      if (!isMainArea(el)) return false;
+      const metrics = el as HTMLElement;
+      if (metrics.scrollHeight <= metrics.clientHeight + 4) return false;
+      if (typeof getComputedStyle !== 'function') return true;
+      const overflowY = getComputedStyle(el).overflowY;
+      return overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
+    };
+
+    let scroller: HTMLElement | SVGElement | null = null;
+    let column: HTMLElement | SVGElement | null = null;
+    let current: HTMLElement | SVGElement | null = root;
+    while (current && current !== doc?.body && current !== doc?.documentElement) {
+      if (isConversationScroller(current)) {
+        scroller = current; // outermost qualifying scroller contains every batch
+      } else {
+        const rect = current.getBoundingClientRect?.();
+        if (rect && rect.left >= MAIN_EDGE && rect.height >= 200) column = current;
       }
+      current = current.parentElement;
     }
-    return '';
-  }, '/status').catch(() => '');
+    const region = scroller ?? column;
+    return region && 'innerText' in region ? region.innerText : '';
+  }).catch(() => '');
 }
 
 /**

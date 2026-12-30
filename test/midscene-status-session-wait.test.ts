@@ -20,17 +20,59 @@ function pageWithText(readText: () => string): any {
   };
 }
 
-function pageWithScopedText(rootMessage: string, scoped: string, body: string, bodyScope = false): any {
-  const page = pageWithText(() => body);
-  const scopeParent = { innerText: scoped, parentElement: null };
-  const root = {
-    innerText: `${rootMessage}\n`,
-    parentElement: bodyScope ? globalThis.document.body : scopeParent,
-  };
-  page.getByText = vi.fn(() => ({
-    count: vi.fn(async () => 0),
+interface MockNode {
+  innerText: string | (() => string);
+  parentElement: MockNode | null;
+  rect: { left: number; right: number; height: number };
+  scrollHeight: number;
+  clientHeight: number;
+  overflowY: string;
+  getBoundingClientRect(): { left: number; right: number; top: number; height: number; width: number };
+}
+
+function node(
+  innerText: string | (() => string),
+  opts: {
+    parent?: MockNode | null;
+    left?: number;
+    right?: number;
+    height?: number;
+    scrollHeight?: number;
+    clientHeight?: number;
+    overflowY?: string;
+  } = {},
+): MockNode {
+  const rect = { left: opts.left ?? 0, right: opts.right ?? 1920, height: opts.height ?? 1000 };
+  const el: MockNode = {
+    parentElement: opts.parent ?? null,
+    rect,
+    scrollHeight: opts.scrollHeight ?? 0,
+    clientHeight: opts.clientHeight ?? 0,
+    overflowY: opts.overflowY ?? 'auto',
+    getBoundingClientRect: () => ({ top: 0, width: rect.right - rect.left, ...rect }),
+  } as MockNode;
+  Object.defineProperty(el, 'innerText', {
+    get: typeof innerText === 'function' ? innerText : () => innerText,
+  });
+  return el;
+}
+
+/**
+ * Build a page whose probe match starts at `root`, attach the chain top to a
+ * document.body sentinel, and install the DOM globals the in-page walker uses.
+ */
+function pageWithTopicRegion(root: MockNode): any {
+  const body = node('body', { left: 0, right: 1920, height: 1080 });
+  let top: MockNode = root;
+  while (top.parentElement) top = top.parentElement;
+  top.parentElement = body;
+  vi.stubGlobal('document', { body, documentElement: { clientWidth: 1920 } });
+  vi.stubGlobal('getComputedStyle', (el: MockNode) => ({ overflowY: el.overflowY }));
+  const page = pageWithText(() => 'body');
+  page.getByText = vi.fn((text: unknown) => ({
+    count: vi.fn(async () => (typeof text === 'string' && text.startsWith('e2e-cmd-') ? 1 : 0)),
     last: () => ({
-      evaluate: async (fn: (root: any, command: string) => string, command: string) => fn(root, command),
+      evaluate: async (fn: (...args: any[]) => string, ...args: unknown[]) => fn(root, ...args),
     }),
   }));
   return page;
@@ -92,38 +134,91 @@ describe('status session reply recovery', () => {
     expect(reopen).toHaveBeenCalledOnce();
   });
 
-  it('ignores a historical unseen echo outside the current probe topic', async () => {
-    const scoped = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
-    const body = `${scoped}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
-    const page = pageWithScopedText(ROOT_MESSAGE, scoped, body);
-    const reopen = vi.fn(async () => {});
+  const MAIN = { left: 610, right: 1920, height: 900 };
+  const SCROLLER = { ...MAIN, scrollHeight: 2_000, clientHeight: 900, overflowY: 'auto' as const };
 
-    await expect(waitForNewStatusSession(page, new Set(), 60_000, reopen, ROOT_MESSAGE))
+  it('reads the main-area scroller and ignores a shared wrapper with other topics', async () => {
+    const topic = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
+    const sharedText = `${topic}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
+    const shared = node(sharedText, { left: 0, right: 1920, height: 1080 });
+    const scroller = node(topic, { ...SCROLLER, parent: shared });
+    const batch = node(topic, { left: 610, right: 1920, height: 400, parent: scroller });
+    const root = node(`${ROOT_MESSAGE}\n`, { parent: batch });
+    const page = pageWithTopicRegion(root);
+
+    await expect(waitForNewStatusSession(page, new Set(), 60_000, undefined, ROOT_MESSAGE))
       .resolves.toBe(NEW_SESSION);
-    expect(reopen).not.toHaveBeenCalled();
   });
 
   it('does not accept a historical unseen reply after the current empty echo', async () => {
     vi.useFakeTimers();
-    const scoped = `${ROOT_MESSAGE}\n/status\n`;
-    const body = `${scoped}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
-    const page = pageWithScopedText(ROOT_MESSAGE, scoped, body);
+    const topic = `${ROOT_MESSAGE}\n/status\n`;
+    const sharedText = `${topic}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
+    const shared = node(sharedText, { left: 0, right: 1920, height: 1080 });
+    const scroller = node(topic, { ...SCROLLER, parent: shared });
+    const root = node(`${ROOT_MESSAGE}\n`, { parent: scroller });
+    const page = pageWithTopicRegion(root);
     const reopen = vi.fn(async () => {});
+
     const waiting = waitForNewStatusSession(page, new Set(), 60_000, reopen, ROOT_MESSAGE);
     const assertion = expect(waiting).rejects.toThrow(/No \/status reply with a new session id/);
     await vi.advanceTimersByTimeAsync(80_001);
     await assertion;
   });
 
-  it('fails closed when only a body-wide match could prove the reply', async () => {
+  it('fails closed when the probe is only under body-level wrappers', async () => {
     vi.useFakeTimers();
-    const scoped = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
-    const body = `${scoped}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
-    vi.stubGlobal('document', { body: { innerText: body, parentElement: null }, documentElement: {} });
-    const page = pageWithScopedText(ROOT_MESSAGE, scoped, body, true);
+    const root = node(`${ROOT_MESSAGE}\n`);
+    const page = pageWithTopicRegion(root);
     const waiting = waitForNewStatusSession(page, new Set(), 60_000, undefined, ROOT_MESSAGE);
     const assertion = expect(waiting).rejects.toThrow(/No \/status reply with a new session id/);
     await vi.advanceTimersByTimeAsync(80_001);
     await assertion;
+  });
+
+  it('keeps waiting when the current echo is not mounted yet and the shared wrapper holds history', async () => {
+    vi.useFakeTimers();
+    const early = `${ROOT_MESSAGE}\nACK-${ROOT_MESSAGE.slice(0, 20)}`;
+    const ready = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
+    let reads = 0;
+    const scrollerText = () => {
+      reads += 1;
+      return reads <= 2 ? early : ready;
+    };
+    const sharedText = `${early}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
+    const shared = node(sharedText, { left: 0, right: 1920, height: 1080 });
+    const scroller = node(scrollerText, { ...SCROLLER, parent: shared });
+    const root = node(`${ROOT_MESSAGE}\n`, { parent: scroller });
+    const page = pageWithTopicRegion(root);
+
+    const waiting = waitForNewStatusSession(page, new Set(), 60_000, vi.fn(), ROOT_MESSAGE);
+    const assertion = expect(waiting).resolves.toBe(NEW_SESSION);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await assertion;
+  });
+
+  it('reads a reply mounted in a later virtualized batch than the root', async () => {
+    const oldBatch = `${ROOT_MESSAGE}\n/status\nSession: ${OLD_SESSION}\nStatus: 等待中`;
+    const scrollerText = `${oldBatch}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
+    const shared = node(scrollerText, { left: 0, right: 1920, height: 1080 });
+    const scroller = node(scrollerText, { ...SCROLLER, parent: shared });
+    const batchA = node(oldBatch, { left: 610, right: 1920, height: 400, parent: scroller });
+    const root = node(`${ROOT_MESSAGE}\n`, { parent: batchA });
+    const page = pageWithTopicRegion(root);
+
+    await expect(
+      waitForNewStatusSession(page, new Set([OLD_SESSION]), 60_000, undefined, ROOT_MESSAGE),
+    ).resolves.toBe(NEW_SESSION);
+  });
+
+  it('uses the main-area column when the topic does not scroll', async () => {
+    const topic = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
+    const shared = node(topic, { left: 0, right: 1920, height: 1080 });
+    const column = node(topic, { left: 610, right: 1920, height: 600, parent: shared });
+    const root = node(`${ROOT_MESSAGE}\n`, { parent: column });
+    const page = pageWithTopicRegion(root);
+
+    await expect(waitForNewStatusSession(page, new Set(), 60_000, undefined, ROOT_MESSAGE))
+      .resolves.toBe(NEW_SESSION);
   });
 });
