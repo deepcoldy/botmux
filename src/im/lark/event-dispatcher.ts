@@ -9651,6 +9651,8 @@ export interface LarkEventDispatcherRuntime {
   close(): void;
   /** Test seam (#6123): number of seed-birth markers still settling. */
   __testOnlySeedBirthSize(): number;
+  /** Test seam (#6154): number of reserved seed-enqueue chains still settling. */
+  __testOnlySeedEnqueueSize(): number;
   processDurableMessage(
     message: DurableLarkMessageClaim,
     context: DurableLarkCanonicalHandlerContext,
@@ -9787,25 +9789,10 @@ export function createLarkEventDispatcherRuntime(
   if (sessionsRestored) resolveSessionsReady();
   sessionsReadyBarriers.set(larkAppId, { promise: sessionsReady, resolve: resolveSessionsReady });
   const seedEnqueueTails = new Map<string, Promise<void>>();
-  const dispatchHumanMessage = async (
-    payload: PendingForwardTopicPayload,
-    flushingSeed = false,
-    previousBirth?: Promise<void>,
-  ): Promise<void> => {
-    // capMs=0: forward-followup dispatch serializes STRICTLY per anchor (wait for
-    // prior same-anchor work to fully settle, no 5s cap fallback to concurrent),
-    // so a follow-up never races the seed's in-flight session spawn (PR #597
-    // durable turn ownership/ordering). The shared helper's other caller (polled
-    // message-listener) keeps serializeByAnchor's default cap.
-    const anchor = payload.ctx.anchor;
+  const bypassesSeedEnqueue = (payload: PendingForwardTopicPayload): boolean =>
+    Boolean(payload.ctx.messageListener?.preflight || payload.ctx.crossChatThreadFollowUp);
+  const reserveSeedEnqueue = (anchor: string) => {
     const previous = seedEnqueueTails.get(anchor);
-    if ((!flushingSeed && !previous) || payload.ctx.messageListener?.preflight || payload.ctx.crossChatThreadFollowUp) {
-      return dispatchHumanMessageViaHandlers(larkAppId, handlers, payload, 0);
-    }
-
-    // Reserve a place before any hook can yield. A parked or consumed
-    // message can finish early, but must not let a third message pass a
-    // still-pending seed. Only the existing serializer waits for handlers.
     let release!: () => void;
     const joined = new Promise<void>(resolve => { release = resolve; });
     const tail = previous ? previous.then(() => joined) : joined;
@@ -9813,13 +9800,42 @@ export function createLarkEventDispatcherRuntime(
     void tail.then(() => {
       if (seedEnqueueTails.get(anchor) === tail) seedEnqueueTails.delete(anchor);
     });
+    return { previous, release };
+  };
+  const dispatchHumanMessage = async (
+    payload: PendingForwardTopicPayload,
+    flushingSeed = false,
+    previousBirth?: Promise<void>,
+    reservation?: ReturnType<typeof reserveSeedEnqueue>,
+  ): Promise<void> => {
+    // capMs=0: forward-followup dispatch serializes STRICTLY per anchor (wait for
+    // prior same-anchor work to fully settle, no 5s cap fallback to concurrent),
+    // so a follow-up never races the seed's in-flight session spawn (PR #597
+    // durable turn ownership/ordering). The shared helper's other caller (polled
+    // message-listener) keeps serializeByAnchor's default cap.
+    const anchor = payload.ctx.anchor;
+    const previous = reservation ? reservation.previous : seedEnqueueTails.get(anchor);
+    if (!reservation && ((!flushingSeed && !previous) || bypassesSeedEnqueue(payload))) {
+      return dispatchHumanMessageViaHandlers(larkAppId, handlers, payload, 0);
+    }
+
+    // Reserve a place before any hook can yield. A parked or consumed
+    // message can finish early, but must not let a third message pass a
+    // still-pending seed. Only the existing serializer waits for handlers.
+    // A deferred caller must consume the exact slot reserved alongside its
+    // birth marker: re-reading the map here could put it behind a later flush
+    // that is itself waiting for this birth, forming a cross-anchor cycle.
+    const activeReservation = reservation ?? reserveSeedEnqueue(anchor);
     try {
       // Persisted flushes keep their original birth-to-birth sequencing,
       // but reserve their position *before* waiting on the older birth.
       if (previousBirth) await previousBirth;
-      await dispatchHumanMessageViaHandlers(larkAppId, handlers, { ...payload, seedOrder: { previous, release } }, 0);
+      await dispatchHumanMessageViaHandlers(larkAppId, handlers, {
+        ...payload,
+        seedOrder: { previous: activeReservation.previous, release: activeReservation.release },
+      }, 0);
     } finally {
-      release();
+      activeReservation.release();
     }
   };
   const queueStartupDeferredAnchor = (anchor: string, task: () => Promise<void>): Promise<void> => {
@@ -9861,12 +9877,15 @@ export function createLarkEventDispatcherRuntime(
     // Track the whole birth under the canonical anchor synchronously so the
     // marker exists by the time a same-root reply reaches the @ gate (#6123).
     const previousBirth = seedBirthTails.get(anchor);
+    // Keep birth and enqueue registration on the same per-anchor timeline even
+    // when the actual dispatch waits behind startup work on another anchor.
+    const reservation = bypassesSeedEnqueue(payload) ? undefined : reserveSeedEnqueue(anchor);
     // Wait for activeSessions to be rehydrated before checking ownership, so a
     // thread reply isn't misrouted to handleNewTopic during daemon startup.
     const dispatch = async () => {
       if (!sessionsRestored) await sessionsReady;
       try {
-        await dispatchHumanMessage(payload, true, previousBirth);
+        await dispatchHumanMessage(payload, true, previousBirth, reservation);
       } catch (err) {
         // A missing-directory refusal is terminal for this delivery, but the
         // recovery card/notice is asynchronous. Retire the durable seed only
@@ -13428,8 +13447,9 @@ export function createLarkEventDispatcherRuntime(
         const flushPendingSeed = (
           pendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload>,
           settleDeferredBirth?: () => void,
+          deferredReservation?: ReturnType<typeof reserveSeedEnqueue>,
         ) => {
-          const run = dispatchHumanMessage(pendingSeed.payload, true);
+          const run = dispatchHumanMessage(pendingSeed.payload, true, undefined, deferredReservation);
           const tracked = settleDeferredBirth
             ? run
             : trackSeedBirthRun(pendingSeed.payload.ctx.anchor, run);
@@ -13443,8 +13463,8 @@ export function createLarkEventDispatcherRuntime(
               settleDeferredBirth?.();
             });
         };
-        const enqueueCurrent = () => {
-          void dispatchHumanMessage(payload)
+        const enqueueCurrent = (reservation?: ReturnType<typeof reserveSeedEnqueue>) => {
+          void dispatchHumanMessage(payload, false, undefined, reservation)
             .catch(err => logger.error(`Error handling message event: ${err}`));
         };
         // Release the raw chat ingress lane immediately, but enqueue earlier
@@ -13452,29 +13472,40 @@ export function createLarkEventDispatcherRuntime(
         // is complete. Reserve each position synchronously, without waiting
         // for hooks or handlers in the raw lane.
         if (!sessionsRestored || startupDeferredAnchors.has(ctx.anchor)) {
-          // Register a birth marker synchronously before releasing the raw chat
-          // lane (#6154): a same-root mention-free topic reply arriving before
-          // sessionsReady resolves must wait for this deferred flush to settle
-          // (then re-check talk access + ownership) instead of dropping on a
-          // missing marker.
+          // Register a birth marker and reserve the seed's own enqueue slot
+          // synchronously before releasing the raw chat lane (#6154). The flush
+          // must later reuse this exact reservation: another same-anchor seed
+          // may already have captured this birth and appended its own tail.
           const deferredBirths = pendingSeedsToFlush.map(pendingSeed => {
+            const reservation = bypassesSeedEnqueue(pendingSeed.payload)
+              ? undefined
+              : reserveSeedEnqueue(pendingSeed.payload.ctx.anchor);
             let settle!: () => void;
             const birthDone = new Promise<void>(resolve => { settle = resolve; });
             void trackSeedBirthRun(pendingSeed.payload.ctx.anchor, birthDone);
-            return { pendingSeed, settle, handedOff: false };
+            return { pendingSeed, settle, reservation, handedOff: false };
           });
+          // Reserve the current payload immediately after its older seeds. A
+          // later seed must not claim this slot while the task waits on startup.
+          const currentReservation = bypassesSeedEnqueue(payload) ? undefined : reserveSeedEnqueue(ctx.anchor);
+          let currentHandedOff = false;
           void queueStartupDeferredAnchor(ctx.anchor, async () => {
             try {
               await sessionsReady;
               for (const entry of deferredBirths) {
-                flushPendingSeed(entry.pendingSeed, entry.settle);
+                flushPendingSeed(entry.pendingSeed, entry.settle, entry.reservation);
                 entry.handedOff = true;
               }
-              enqueueCurrent();
+              enqueueCurrent(currentReservation);
+              currentHandedOff = true;
             } finally {
               for (const entry of deferredBirths) {
-                if (!entry.handedOff) entry.settle();
+                if (!entry.handedOff) {
+                  entry.reservation?.release();
+                  entry.settle();
+                }
               }
+              if (!currentHandedOff) currentReservation?.release();
             }
           }).catch(err => logger.error(`Error awaiting restored sessions for pending seed: ${err}`));
         } else {
@@ -13501,7 +13532,10 @@ export function createLarkEventDispatcherRuntime(
       // its own async gates while readiness was published.
       const startupDeferred = startupDeferredAnchors.get(ctx.anchor);
       if (startupDeferred) {
-        void startupDeferred.then(() => dispatchHumanMessage(payload))
+        // Reserve before attaching the startup continuation so a seed expiring
+        // during the wait cannot overtake this already-routed ordinary message.
+        const reservation = bypassesSeedEnqueue(payload) ? undefined : reserveSeedEnqueue(ctx.anchor);
+        void startupDeferred.then(() => dispatchHumanMessage(payload, false, undefined, reservation))
           .catch(err => logger.error(`Error handling message event: ${err}`));
         return;
       }
@@ -14969,6 +15003,8 @@ export function createLarkEventDispatcherRuntime(
     connectPrimary,
     // Test seam (#6123): assert failed/settled seed births release their marker.
     __testOnlySeedBirthSize: () => seedBirthTails.size,
+    // Test seam (#6154): assert deferred enqueue reservations release their tail.
+    __testOnlySeedEnqueueSize: () => seedEnqueueTails.size,
     close: () => {
       botRoundRuntimeClosed = true;
       unregisterBotRoundOnlineRecoveryTarget(larkAppId, config.session.dataDir);
