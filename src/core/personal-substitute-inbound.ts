@@ -620,7 +620,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
       : undefined;
     const nativeGroupSelfPresence = input.nativeGroup === true && ownerSender
       ? {
-        at: Number.isFinite(message.createdAtMs) ? message.createdAtMs : now,
+        at: Math.max(0, Math.min(now, Number.isFinite(message.createdAtMs) ? message.createdAtMs : now)),
         previous: ownerSpokeAt,
       }
       : undefined;
