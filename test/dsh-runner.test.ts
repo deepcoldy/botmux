@@ -64,7 +64,9 @@ function spawnRunner(
 ): Harness {
   const home = homeOverride ?? mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
   const logPath = join(home, 'prompts.jsonl');
-  const child = spawnTsScript(RUNNER_PATH, [
+  const runner = envOverrides.FAKE_DSH_ADV_TIMER_CHAIN === '1'
+    ? resolve('test/fixtures/dsh-deadline-runner.mjs') : RUNNER_PATH;
+  const child = spawnTsScript(runner, [
     '--session-id', 'test-session',
     '--dsh-bin', FAKE_SERVER,
     '--cwd', home,
@@ -929,8 +931,11 @@ describe('dsh-runner', () => {
     await waitFor(() => h!.child.exitCode !== null, { label: 'original hard deadline', timeout: 5000 });
     expect(h.child.exitCode).toBe(1);
     expect(h.stderr).toContain('hard limit');
-    // The original 800ms cap must fire before the 1200ms fourth native turn.
-    expect(readLog(h).filter(r => r.advTimerSummaryTurn === 4)).toEqual([]);
+    const ticks = [...h.stderr.split('hard limit')[0].matchAll(/\[clock (\d+)\]/g)];
+    expect(ticks.at(-1)?.[1]).toBe('800');
+    // Count receipt by the runner, not writes already queued by the engine.
+    expect(readLog(h).filter(r => r.advTimerSummaryTurn))
+      .toEqual(merged ? [{ advTimerSummaryTurn: 3, at: 600 }] : []);
   });
 
   it('does not resurrect an autonomous follow-up when the engine exits during wait', async () => {

@@ -576,6 +576,8 @@ function runAdversarialInterveneInitial(sessionId, messageId) {
   nativeTurnEnd(sessionId, 1);
   notify('session.status', { sessionId, status: 'idle' });
   setTimeout(() => {
+    const timed = process.env.FAKE_DSH_ADV_TIMER_CHAIN === '1';
+    if (timed) outputBatch = [];
     notify('session.status', { sessionId, status: 'running' });
     nativeTurnStart(sessionId, 2);
     userMessage(sessionId, 'adv-goal-round-2', { kind: 'goal', goalId: 'adv-goal', round: 2 });
@@ -586,14 +588,7 @@ function runAdversarialInterveneInitial(sessionId, messageId) {
     nativeTurnEnd(sessionId, 2);
     notify('session.status', { sessionId, status: 'idle' });
     if (logPath) appendFileSync(logPath, JSON.stringify({ advAutonomousYielded: true }) + '\n');
-    if (process.env.FAKE_DSH_ADV_TIMER_CHAIN === '1') {
-      let keepalive = 0;
-      setInterval(() => {
-        notify('subagent.started', {
-          parentSessionId: sessionId, childSessionId: `adv-keepalive-${++keepalive}`,
-        });
-      }, 100);
-      if (process.env.FAKE_DSH_ADV_TIMER_NO_MERGE === '1') return;
+    if (timed) {
       const emitSummary = turn => {
         notify('session.status', { sessionId, status: 'running' });
         nativeTurnStart(sessionId, turn);
@@ -605,10 +600,21 @@ function runAdversarialInterveneInitial(sessionId, messageId) {
         });
         nativeTurnEnd(sessionId, turn);
         notify('session.status', { sessionId, status: 'idle' });
-        if (logPath) appendFileSync(logPath, JSON.stringify({ advTimerSummaryTurn: turn, at: Date.now() }) + '\n');
       };
-      setTimeout(() => emitSummary(3), 600);
-      setTimeout(() => emitSummary(4), 1200);
+      // Queue the timeline in one write. A delayed reader must process the
+      // original deadline before seeing the next summary, even in a batch.
+      for (let at = 100; at <= 2_200; at += 100) {
+        if (at === 800) notify('fixture/clock', { at: 799 });
+        notify('fixture/clock', { at });
+        notify('subagent.started', {
+          parentSessionId: sessionId, childSessionId: 'adv-keepalive-' + at,
+        });
+        if (process.env.FAKE_DSH_ADV_TIMER_NO_MERGE !== '1') {
+          if (at === 600) emitSummary(3);
+          if (at === 1_200) emitSummary(4);
+        }
+      }
+      flushOutputBatch();
       return;
     }
     waitForGate(process.env.FAKE_DSH_ADV_RELEASE, () => {
