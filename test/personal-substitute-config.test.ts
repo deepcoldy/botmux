@@ -64,6 +64,9 @@ describe('personalSubstitute config', () => {
       dmScope: 'all_internal_human',
       excludeChatIds: ['oc_blocked'],
       triggerPrefixes: [],
+      groupRequirePrefix: false,
+      dmRequirePrefix: false,
+      allowChatIds: [],
     });
     expect(inboundPolicy({ ...base, enableDm: false })).toEqual({
       version: 1,
@@ -71,6 +74,8 @@ describe('personalSubstitute config', () => {
       dmScope: 'disabled',
       excludeChatIds: ['oc_blocked'],
       triggerPrefixes: [],
+      groupRequirePrefix: false,
+      dmRequirePrefix: false,
       allowChatIds: ['oc_allowed'],
     });
   });
