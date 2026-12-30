@@ -70,6 +70,7 @@ import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-ad
 import { localAddressContextForBot } from './local-address-context.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import { normalizeBrand, type Brand } from './lark-hosts.js';
+import { extractLarkBusinessCode } from './lark-errors.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type { CotEntry, WorkerToDaemon } from '../../types.js';
 import { larkTransportEnabled, type DaemonSession } from '../../core/types.js';
@@ -1135,6 +1136,11 @@ function isRetryableCotAppendError(err: unknown): boolean {
     ? anyErr.status
     : (typeof anyErr.response?.status === 'number' ? anyErr.response.status : undefined);
   if (httpStatus === 429 || (httpStatus !== undefined && httpStatus >= 502 && httpStatus <= 504)) return true;
+  // Covers the legacy-gateway shape HTTP 400 + response.data.code (e.g. 99991400)
+  // and a numeric top-level `code`; extractLarkBusinessCode also covers the
+  // historical `(code: N)` message shape.
+  const structuredCode = extractLarkBusinessCode(err);
+  if (structuredCode !== undefined && RETRYABLE_COT_BUSINESS_CODES.has(structuredCode)) return true;
   const msg = typeof anyErr.message === 'string' ? anyErr.message : '';
   if (/timeout of \d+ms exceeded|socket is closed|ECONNABORTED|ERR_SOCKET_CLOSED|ECONNRESET|ETIMEDOUT/i.test(msg)) {
     return true;
@@ -1218,6 +1224,25 @@ async function apiAppend(
           timeout: COT_REQUEST_TIMEOUT_MS,
         } as any);
         assertCotResponse(ds.larkAppId, response, state);
+        // assertCotResponse only throws for recovery-bound turns or the stop
+        // policy; legacy sessions deliberately tolerate a non-zero body code.
+        // A known transient code still gets the bounded retry below; once the
+        // budget is spent, keep the legacy best-effort tolerance and continue.
+        const responseBizCode = extractLarkBusinessCode(response);
+        if (responseBizCode !== undefined && RETRYABLE_COT_BUSINESS_CODES.has(responseBizCode)) {
+          const delayMs = cotAppendRetryDelaysMs[attempt];
+          if (delayMs !== undefined
+            && !state.pausedForRestore
+            && state.owns?.() !== false
+            && (allowSettled || !state.settled)) {
+            logger.warn(
+              `[cot] transient append rejection for turn ${state.turnId.substring(0, 12)} `
+              + `(retry ${attempt + 1}/${cotAppendRetryDelaysMs.length}, code=${responseBizCode})`,
+            );
+            await sleepRetryDelay(delayMs);
+            continue;
+          }
+        }
         break;
       } catch (err) {
         const delayMs = cotAppendRetryDelaysMs[attempt];
