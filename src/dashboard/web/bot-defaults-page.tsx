@@ -152,6 +152,7 @@ import {
   BOT_DEFAULTS_SECTIONS,
   botEffectiveSummary,
   botModifiedSectionIds,
+  botDefaultsHref,
   botDefaultsSectionDomId,
   codexArchiveInapplicableReason,
   findBotDefaultsSection,
@@ -14626,6 +14627,62 @@ function CommandTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot 
   );
 }
 
+type SubstituteModeEditorBody = BotSubstituteMode & {
+  substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
+  substituteIntentPlugin?: string;
+};
+
+const SUBSTITUTE_TARGET_SNAPSHOT_KEYS = ['appId', 'openId', 'userId', 'unionId', 'email', 'name', 'avatarUrl'] as const;
+
+/** Canonical projection used only to distinguish an edited draft from the last
+ * synchronized Bot snapshot. Legacy read-only fields deliberately do not join. */
+function substituteModeEditorSnapshot(body: SubstituteModeEditorBody): string {
+  const list = (values?: string[]) => [...new Set((values ?? []).map(value => value.trim()).filter(Boolean))];
+  return JSON.stringify({
+    enabled: body.enabled,
+    targets: body.targets.map(target => target.appId?.trim()
+      ? { appId: target.appId.trim().toLowerCase() }
+      : Object.fromEntries(SUBSTITUTE_TARGET_SNAPSHOT_KEYS.flatMap(key => {
+          const value = target[key]?.trim();
+          return value ? [[key, value]] : [];
+        }))),
+    ignoreMentionsBetweenTargets: body.ignoreMentionsBetweenTargets === true,
+    ignoredSenderOpenIds: list(body.ignoredSenderOpenIds),
+    keywords: list(body.keywords),
+    disclosure: body.disclosure === 'none' ? 'none' : 'prefix',
+    chats: list(body.chats),
+    excludedChats: list(body.excludedChats),
+    replyMode: body.replyMode === 'quote' ? 'quote' : 'thread',
+    disableControlCard: body.disableControlCard === true,
+    substituteTopicSessions: body.substituteTopicSessions === true,
+    codexAppSubstituteSteer: body.codexAppSubstituteSteer === true,
+    codexAppMixedSubstituteSteer: body.codexAppMixedSubstituteSteer === true,
+    substituteIntentPlugin: body.substituteIntentPlugin?.trim() ?? '',
+  });
+}
+
+function savedSubstituteModeEditorSnapshot(bot: BotDefaultsRow): string {
+  const mode = bot.substituteMode;
+  return substituteModeEditorSnapshot({
+    enabled: mode?.enabled === true,
+    targets: mode?.targets ?? [],
+    ignoreMentionsBetweenTargets: mode?.ignoreMentionsBetweenTargets === true,
+    ignoredSenderOpenIds: mode?.ignoredSenderOpenIds ?? [],
+    keywords: mode?.keywords ?? [],
+    disclosure: mode?.disclosure === 'none' ? 'none' : 'prefix',
+    chats: mode?.chats ?? [],
+    excludedChats: mode?.excludedChats ?? [],
+    replyMode: mode?.replyMode === 'quote' ? 'quote' : 'thread',
+    disableControlCard: mode?.disableControlCard === true,
+    substituteTopicSessions: bot.substituteTopicSessions === true,
+    codexAppSubstituteSteer: bot.codexAppSubstituteSteer === true,
+    codexAppMixedSubstituteSteer: bot.codexAppMixedSubstituteSteer === true,
+    substituteIntentPlugin: bot.substituteIntentPlugin ?? '',
+  });
+}
+
 export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const initial = props.bot.substituteMode ?? null;
@@ -14641,10 +14698,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
-  const [replyAsOwner, setReplyAsOwner] = useState(initial?.replyAsOwner === true);
-  const [readOnlyTools, setReadOnlyTools] = useState(initial?.readOnlyTools === true);
-  const [ownerSendSignature, setOwnerSendSignature] = useState(initial?.ownerSendSignature ?? '');
-  const [bridgeStatus, setBridgeStatus] = useState<{ kind: 'checking' | 'ready' | 'unavailable'; count: number }>({ kind: 'unavailable', count: 0 });
   const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
   const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
@@ -14662,6 +14715,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   const [busy, setBusy] = useState(false);
   const targetSequence = useRef(0);
   const skipModeSync = useRef(false);
+  const syncedAppId = useRef(props.bot.larkAppId);
+  const syncedSnapshot = useRef(savedSubstituteModeEditorSnapshot(props.bot));
+  const [draftConflict, setDraftConflict] = useState(false);
 
   // 拉取已安装且声明替身意图回调的插件作为下拉选项；列表只是配置辅助，
   // 运行时网关还会重新校验插件安装、启用与服务存活，失败一律回原路由。
@@ -14697,29 +14753,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     })();
     return () => { cancelled = true; };
   }, [props.bot.larkAppId]);
-
-  useEffect(() => {
-    if (!replyAsOwner) return;
-    const controller = new AbortController();
-    setBridgeStatus({ kind: 'checking', count: 0 });
-    void (async () => {
-      try {
-        const query = new URLSearchParams({ platform: 'lark', appId: props.bot.larkAppId });
-        const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
-        const body = await response.json().catch(() => null) as {
-          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
-        } | null;
-        if (controller.signal.aborted) return;
-        const count = response.ok && body ? (body.bridges ?? []).filter(bridge =>
-          bridge.ready === true && bridge.authenticated === true && bridge.capabilities?.includes('send') === true,
-        ).length : 0;
-        setBridgeStatus({ kind: count > 0 ? 'ready' : 'unavailable', count });
-      } catch {
-        if (!controller.signal.aborted) setBridgeStatus({ kind: 'unavailable', count: 0 });
-      }
-    })();
-    return () => controller.abort();
-  }, [props.bot.larkAppId, replyAsOwner]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -14796,18 +14829,17 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     return targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()];
   });
 
-  useEffect(() => {
-    if (skipModeSync.current) {
-      skipModeSync.current = false;
-      return;
-    }
+  const draftSnapshot = substituteModeEditorSnapshot(currentDraftBody());
+
+  function resetDraftFromProps(): void {
+    skipModeSync.current = false;
+    syncedAppId.current = props.bot.larkAppId;
+    syncedSnapshot.current = savedSubstituteModeEditorSnapshot(props.bot);
+    setDraftConflict(false);
     const next = props.bot.substituteMode ?? null;
     setEnabled(next?.enabled === true);
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
-    setReplyAsOwner(next?.replyAsOwner === true);
-    setReadOnlyTools(next?.readOnlyTools === true);
-    setOwnerSendSignature(next?.ownerSendSignature ?? '');
     setControlCard(next?.disableControlCard !== true);
     setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
     setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14820,9 +14852,30 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
-  }, [props.bot.larkAppId, props.bot.substituteMode]);
+  }
 
-  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; codexAppMixedSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  useEffect(() => {
+    const botChanged = syncedAppId.current !== props.bot.larkAppId;
+    if (!botChanged && skipModeSync.current) {
+      // The save response already resolved the visible rows. Keep those rows,
+      // but never mark rejected/unpersisted inputs as the synchronized baseline.
+      skipModeSync.current = false;
+      setDraftConflict(draftSnapshot !== syncedSnapshot.current);
+      return;
+    }
+    if (!botChanged && draftSnapshot !== syncedSnapshot.current) {
+      // A roster reload may report another entry's migration while this form is
+      // edited. Keep the whole draft, update the comparison baseline, and make
+      // the external change visible instead of silently discarding user input.
+      syncedSnapshot.current = savedSubstituteModeEditorSnapshot(props.bot);
+      setDraftConflict(true);
+      return;
+    }
+    resetDraftFromProps();
+  }, [props.bot.larkAppId, props.bot.substituteMode, props.bot.substituteTopicSessions,
+    props.bot.codexAppSubstituteSteer, props.bot.codexAppMixedSubstituteSteer, props.bot.substituteIntentPlugin]);
+
+  async function save(body: SubstituteModeEditorBody): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -14841,9 +14894,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setEnabled(next?.enabled === true);
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
-        setReplyAsOwner(next?.replyAsOwner === true);
-        setReadOnlyTools(next?.readOnlyTools === true);
-        setOwnerSendSignature(next?.ownerSendSignature ?? '');
         setControlCard(next?.disableControlCard !== true);
         setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
         setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14882,7 +14932,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           const targets = next?.targets ?? [];
           setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
         }
-        props.patchBot(props.bot.larkAppId, {
+        const savedPatch: Partial<BotDefaultsRow> = {
           substituteMode: next,
           // 仅同步本次保存显式携带的选项；「关闭替身」等精简载荷不动它们。
           ...(body.substituteIntentPlugin !== undefined
@@ -14901,7 +14951,11 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
             : {}),
-        });
+        };
+        syncedAppId.current = props.bot.larkAppId;
+        syncedSnapshot.current = savedSubstituteModeEditorSnapshot({ ...props.bot, ...savedPatch });
+        setDraftConflict(false);
+        props.patchBot(props.bot.larkAppId, savedPatch);
         setStatus(unresolved.length
           ? { text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}: ${unresolved.join(', ')}` }
           : { text: `✓ ${tr('botDefaults.cardPrefSaved')}`, ok: true });
@@ -14923,6 +14977,28 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     }
   }
 
+  function currentDraftBody(): SubstituteModeEditorBody {
+    return {
+      enabled,
+      targets: targetRows.flatMap(row => {
+        const target = buildSubstituteTarget(row);
+        return target ? [target] : [];
+      }),
+      ignoreMentionsBetweenTargets: ignoreMutual,
+      ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders),
+      keywords: parseSubstituteChats(keywordsText),
+      disclosure,
+      chats: parseSubstituteChats(chatsText),
+      excludedChats: parseSubstituteChats(excludedChatsText),
+      replyMode,
+      disableControlCard: !controlCard,
+      substituteTopicSessions: topicSessions,
+      codexAppSubstituteSteer: substituteSteer,
+      codexAppMixedSubstituteSteer: mixedSteer,
+      substituteIntentPlugin: intentPlugin,
+    };
+  }
+
   function saveCurrent(): void {
     const targets: BotSubstituteTarget[] = [];
     let invalid = false;
@@ -14939,7 +15015,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
+    void save(currentDraftBody());
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -14954,6 +15030,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   return (
     <section className="bd-section bd-substitute-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionSubstitute')}</h3>
+      <p className="bd-section-note" data-testid="substitute-group-reply-intro">{tr('botDefaults.substituteGroupReplyIntro')}</p>
       <ToggleRow
         checked={enabled}
         disabled={busy}
@@ -14962,20 +15039,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteHelp')}
         onChange={setEnabled}
       />
-      <ToggleRow
-        checked={replyAsOwner}
-        disabled={busy || !replyAsOwner}
-        dataAction="toggle-substitute-reply-as-owner"
-        title={tr('botDefaults.substituteReplyAsOwner')}
-        help={tr('botDefaults.substituteReplyAsOwnerLegacyControlHelp')}
-        onChange={value => {
-          // Legacy installations may always turn owner delivery OFF; new
-          // owner-identity enablement is deliberately global-only.
-          if (replyAsOwner && !value) setReplyAsOwner(false);
-        }}
-      />
-      {replyAsOwner ? (
-        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="alert">
+      {initial?.replyAsOwner === true ? (
+        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="note">
           <strong>{tr('botDefaults.substituteReplyAsOwnerLegacyWarning')}</strong>
           <p>{tr('botDefaults.substituteReplyAsOwnerLegacyWarningHelp')}</p>
           <a href="#/settings?section=settings-personal-substitute" data-action="open-personal-substitute-settings">
@@ -14989,37 +15054,12 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           </a>
         </p>
       )}
-      {replyAsOwner && (
-        <div className="bd-row">
-          <p className="help" data-substitute-bridge-status={bridgeStatus.kind}>
-            {bridgeStatus.kind === 'checking'
-              ? tr('botDefaults.substituteBridgeChecking')
-              : bridgeStatus.kind === 'ready'
-                ? tr('botDefaults.substituteBridgeReady', { count: bridgeStatus.count })
-                : tr('botDefaults.substituteBridgeUnavailable')}
-          </p>
-          <label>
-            <FieldTitle help={tr('botDefaults.substituteOwnerSendSignatureHelp')}>{tr('botDefaults.substituteOwnerSendSignature')}</FieldTitle>
-            <textarea
-              data-input="substituteOwnerSendSignature"
-              rows={2}
-              maxLength={500}
-              value={ownerSendSignature}
-              disabled={busy}
-              onChange={event => setOwnerSendSignature(event.currentTarget.value)}
-            />
-          </label>
-        </div>
-      )}
-      <ToggleRow
-        checked={readOnlyTools}
-        disabled={busy}
-        dataAction="toggle-substitute-read-only-tools"
-        title={tr('botDefaults.substituteReadOnlyTools')}
-        help={tr('botDefaults.substituteReadOnlyToolsHelp')}
-        onChange={setReadOnlyTools}
-      />
-      {readOnlyTools && <p className="help" data-substitute-external-policy="">{tr('botDefaults.substituteExternalReadOnlyHelp')}</p>}
+      <p className="bd-section-note" data-testid="substitute-guest-tool-policy">
+        {tr('botDefaults.substituteGuestToolPolicyHelp')}{' '}
+        <a href={botDefaultsHref({ bot: props.bot.larkAppId, tab: 'security', section: 'guest-tool-policy' })}>
+          {tr('botDefaults.substituteGuestToolPolicyOpen')}
+        </a>
+      </p>
       <div className="bd-row">
         <label>
           <FieldTitle help={tr('botDefaults.substituteKeywordsHelp')}>{tr('botDefaults.substituteKeywords')}</FieldTitle>
@@ -15262,6 +15302,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           </button>
         </div>
       </div>
+      {draftConflict ? (
+        <div className="bd-section-note bd-warn" data-testid="substitute-draft-conflict" role="alert">
+          <p>{tr('settings.ownerDraftConflict')}</p>
+          <button type="button" className="secondary" data-action="reload-substitute-mode" disabled={busy} onClick={resetDraftFromProps}>
+            {tr('settings.ownerReload')}
+          </button>
+        </div>
+      ) : null}
       <div className="actions">
         <button type="button" className="primary" data-action="save-substitute-mode" disabled={busy} onClick={saveCurrent}>
           {tr('botDefaults.substituteSave')}
