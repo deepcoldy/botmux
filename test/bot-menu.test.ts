@@ -164,6 +164,15 @@ describe('handleBotMenuClick', () => {
     expect(runtime.execute).not.toHaveBeenCalled();
   });
 
+  it('keeps the typed /close guide under durable-primary coordination', async () => {
+    const runtime = makeRuntime({ coordinationPrimary: true });
+    await handleBotMenuClick(eventFor('/close'), runtime);
+    expect(runtime.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: t('private_chat_menu.confirm_in_chat', { cmd: '/close' }, 'zh'),
+    }));
+    expect(runtime.execute).not.toHaveBeenCalled();
+  });
+
   it('does not run /resume against an active session but allows it without one', async () => {
     const activeRuntime = makeRuntime();
     await handleBotMenuClick(eventFor('/resume'), activeRuntime);
