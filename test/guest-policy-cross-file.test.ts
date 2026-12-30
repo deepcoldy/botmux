@@ -119,10 +119,10 @@ describe('cross-file guest policy confirmation', () => {
     expect(normalized).not.toHaveProperty('tieredAccessEnabled');
 
     expect((await applySettingsWrite({
-      personalSubstitute: { keywords: ['status'] },
+      personalSubstitute: { customPrompt: 'status' },
     }, settingsDeps())).ok).toBe(true);
     const persisted = JSON.parse(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, 'utf8')).personalSubstitute;
-    expect(persisted).toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true, keywords: ['status'] });
+    expect(persisted).toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true, customPrompt: 'status' });
     expect(persisted).not.toHaveProperty('tieredAccessEnabled');
     expect(readGlobalConfig({ fresh: true, strict: true }).personalSubstitute)
       .toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true });

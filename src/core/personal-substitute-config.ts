@@ -5,15 +5,8 @@ import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-s
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
 import { isUsableOpenId } from '../utils/open-id.js';
 
-export const DEFAULT_PROGRESS_REMINDER_SEC = 0;
-export const MAX_PROGRESS_REMINDER_SEC = 7200;
-export function validProgressReminderSec(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_PROGRESS_REMINDER_SEC;
-}
-
 export const PERSONAL_SUBSTITUTE_PROMPT_MAX = 4_000;
 export const PERSONAL_SUBSTITUTE_PREFIX_MAX = 32;
-export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
 export const DEFAULT_NATIVE_P2P_REACTION_EMOJI = 'Get';
@@ -65,14 +58,6 @@ export function unprefixedPluginError(config: Pick<PersonalSubstituteGlobalConfi
   if (dm && !hasFixedSelfChatSignature(config)) {
     return 'personalSubstitute_self_chat_signature_required';
   }
-}
-
-export interface PersonalSubstituteDutyMode {
-  enabled: boolean;
-  /** Epoch milliseconds. At and after this instant the ordinary gates apply again. */
-  until?: number;
-  allowMentionWithoutPrefix?: boolean;
-  allowDmWithoutPrefix?: boolean;
 }
 
 /** Machine-wide owner-identity substitute policy. Missing fields deliberately
@@ -137,17 +122,6 @@ export function personalSubstituteUniqueOwnerTarget<T extends UniqueOwnerTargetI
   const name = targets.map(target => target.name?.trim()).find(Boolean);
   if (name) canonical.name = name as T['name'];
   return canonical;
-}
-
-/** Shared by admission, queued work and the final send. One chat policy applies
- * to groups and every enabled human DM; peer authentication is a separate gate. */
-export function personalSubstituteScopeRejection(
-  config: PersonalSubstituteGlobalConfig, _chatType: 'p2p' | 'group',
-  chatId: string, aliases: readonly string[],
-): 'chat_blocked' | 'chat_not_allowed' | undefined {
-  const matches = (ids?: string[]) => ids?.some(id => id === chatId || aliases.includes(id));
-  if (matches(config.excludedChats)) return 'chat_blocked';
-  return config.chatScope === 'allowlist' && !matches(config.chats) ? 'chat_not_allowed' : undefined;
 }
 
 export function personalSubstituteTransport(
@@ -232,20 +206,13 @@ export interface PersonalSubstituteGlobalConfig {
   targetBotAppId?: string;
   enableGroup?: boolean;
   enableDm?: boolean;
-  chatScope?: 'all' | 'allowlist' | 'blocklist';
-  chats?: string[];
-  /** Exempts groups only from the daily time window, never from scope or mention checks. */
-  alwaysOnChats?: string[];
   /** Sole owner, platform Bot WS, internal groups only. Empty disables the shortcut. */
   ownerBangChats?: string[];
-  excludedChats?: string[];
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
   replyMode?: 'thread' | 'quote';
   /** Eligible platform replies default to Markdown post; legacy remains an explicit opt-out. */
   replyFormat?: PersonalSubstituteReplyFormat;
-  /** One notice per verified platform turn. Zero disables it. */
-  progressReminderSec?: number;
   dmReplyMode?: PersonalSubstituteDmReplyMode;
   /** Send the turn's live streaming card only to the unique configured owner DM.
    * Missing means ON. The legacy negative switch remains an explicit OFF. */
@@ -267,16 +234,10 @@ export interface PersonalSubstituteGlobalConfig {
   /** Default ON for active native P2P; never enables the poller by itself. */
   nativeP2pReactionReceipts?: boolean;
   nativeP2pReactionEmoji?: string;
-  keywords?: string[];
   trustedSenderOpenIds?: string[];
   ignoredSenderOpenIds?: string[];
   ignoreMentionsBetweenTargets?: boolean;
   activeHours?: PersonalSubstituteHours;
-  dutyMode?: PersonalSubstituteDutyMode;
-  ownerPresencePauseMinutes?: number;
-  explicitPrefixBypassesPresencePause?: boolean;
-  pauseCommand?: string;
-  resumeCommand?: string;
   customPrompt?: string;
   ownerSendSignature?: string;
   readOnlyTools?: boolean;
@@ -298,18 +259,18 @@ export function personalSubstituteOwnerDmStreamingCardEnabled(
 /** Current fields plus retired keys that the raw-document writer must strip.
  * Normalization never reads the retired suffix; no legacy semantics remain. */
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats', 'ownerBangChats',
-  'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode',
-  'replyFormat', 'progressReminderSec', 'ownerDmStreamingCard', 'disableControlCard', 'requireMention',
+  'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'ownerBangChats',
+  'allowExternal', 'targets', 'replyMode', 'dmReplyMode',
+  'replyFormat', 'ownerDmStreamingCard', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix',
-  'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'keywords',
+  'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
-  'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
-  'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'legacyUniqueOwnerRequired',
-  // The retired tiered key is read above only to enforce read-only, then omitted.
+  'activeHours', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'legacyUniqueOwnerRequired',
+  // Retired keys are stripped by the raw-document writer. Read-side normalization
+  // ignores them, including malformed values, so old configs cannot block startup.
   'tieredAccessEnabled',
-  // Read-side normalization ignores these. Saving an unrelated setting removes
-  // them instead of accidentally preserving them as unknown future fields.
+  'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause', 'pauseCommand', 'resumeCommand',
+  'keywords', 'progressReminderSec', 'chatScope', 'chats', 'excludedChats', 'alwaysOnChats',
   'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
   'topicGroups', 'topicActiveSessionTrigger',
 ] as const;
@@ -328,7 +289,6 @@ function hasForbiddenControl(value: string): boolean {
 function normalizeStringList(raw: unknown, options: {
   openIds?: boolean;
   maxItemLength?: number;
-  caseInsensitiveDedupe?: boolean;
 } = {}): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const values: string[] = [];
@@ -339,10 +299,7 @@ function normalizeStringList(raw: unknown, options: {
     if (options.openIds && !value.startsWith('ou_')) return undefined;
     values.push(value);
   }
-  return [...new Map(values.map(value => [
-    options.caseInsensitiveDedupe ? value.toLowerCase() : value,
-    value,
-  ])).values()];
+  return [...new Set(values)];
 }
 
 function normalizeToken(raw: unknown): string | undefined {
@@ -401,7 +358,7 @@ export function normalizePersonalSubstituteConfig(
     'enableGroup', 'enableDm', 'allowExternal',
     'ownerDmStreamingCard', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
-    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'legacyUniqueOwnerRequired',
+    'readOnlyTools', 'legacyUniqueOwnerRequired',
     'nativeP2pEnabled', 'nativeP2pReactionReceipts',
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
@@ -416,22 +373,13 @@ export function normalizePersonalSubstituteConfig(
       out.legacyUniqueOwnerRequired = true;
     }
   }
-  // Normalize input aliases at the boundary so every gate and plugin sees the same scope.
-  const chatScope = input.chatScope === 'whitelist' ? 'allowlist' : input.chatScope;
-  read<'all' | 'allowlist' | 'blocklist'>('chatScope', chatScope === 'all' || chatScope === 'allowlist' || chatScope === 'blocklist'
-    ? chatScope : undefined, value => { out.chatScope = value; });
-  read('progressReminderSec', validProgressReminderSec(input.progressReminderSec) ? input.progressReminderSec : undefined,
-    value => { out.progressReminderSec = value; });
   read('replyFormat', isPersonalSubstituteReplyFormat(input.replyFormat) ? input.replyFormat : undefined,
     value => { out.replyFormat = value; });
   read('dmReplyMode', isPersonalSubstituteDmReplyMode(input.dmReplyMode) ? input.dmReplyMode : undefined,
     value => { out.dmReplyMode = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
-  for (const key of ['chats', 'alwaysOnChats', 'ownerBangChats', 'excludedChats', 'keywords'] as const) {
-    read(key, normalizeStringList(input[key], key === 'keywords' ? { caseInsensitiveDedupe: true } : {}),
-      value => { out[key] = value; });
-  }
+  read('ownerBangChats', normalizeStringList(input.ownerBangChats), value => { out.ownerBangChats = value; });
   for (const key of ['trustedSenderOpenIds', 'ignoredSenderOpenIds'] as const) {
     read(key, normalizeStringList(input[key], { openIds: true }), value => { out[key] = value; });
   }
@@ -453,46 +401,12 @@ export function normalizePersonalSubstituteConfig(
       && Number.isSafeInteger(input[key]) && (input[key] as number) >= 0
       ? input[key] as number : undefined, value => { out[key] = value; });
   }
-  read('ownerPresencePauseMinutes', typeof input.ownerPresencePauseMinutes === 'number'
-    && Number.isSafeInteger(input.ownerPresencePauseMinutes)
-    && input.ownerPresencePauseMinutes >= 0
-    && input.ownerPresencePauseMinutes <= PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES
-    ? input.ownerPresencePauseMinutes : undefined, value => { out.ownerPresencePauseMinutes = value; });
-
   read('activeHours', validPersonalSubstituteHours(input.activeHours) ? input.activeHours : undefined,
     ({ enabled, start, end, additional, weekendAllDay }) => {
       out.activeHours = { enabled, start, end,
         ...(weekendAllDay !== undefined ? { weekendAllDay } : {}),
         ...(additional?.length ? { additional: additional.map(({ start, end }) => ({ start, end })) } : {}) };
     });
-  read('dutyMode', input.dutyMode && typeof input.dutyMode === 'object' && !Array.isArray(input.dutyMode)
-    ? input.dutyMode as Record<string, unknown> : undefined, value => {
-      if (typeof value.enabled !== 'boolean') { fail('invalid_personalSubstitute_dutyMode'); return; }
-      const duty: PersonalSubstituteDutyMode = { enabled: value.enabled };
-      if (value.until !== undefined) {
-        if (typeof value.until !== 'number' || !Number.isSafeInteger(value.until) || value.until < 0) {
-          fail('invalid_personalSubstitute_dutyMode');
-          return;
-        }
-        duty.until = value.until;
-      }
-      for (const key of ['allowMentionWithoutPrefix', 'allowDmWithoutPrefix'] as const) {
-        if (value[key] !== undefined && typeof value[key] !== 'boolean') {
-          fail('invalid_personalSubstitute_dutyMode');
-          return;
-        }
-        if (typeof value[key] === 'boolean') duty[key] = value[key];
-      }
-      out.dutyMode = duty;
-    });
-
-  for (const key of ['pauseCommand', 'resumeCommand'] as const) {
-    // Blank is the explicit disabled state used by Dashboard and migration.
-    // Omitting it from the projection also prevents an empty token from being
-    // mistaken for a malformed configured command.
-    if (input[key] === '') continue;
-    read(key, normalizeToken(input[key]), value => { out[key] = value; });
-  }
   read('customPrompt', typeof input.customPrompt === 'string'
     && input.customPrompt.length <= PERSONAL_SUBSTITUTE_PROMPT_MAX
     && !hasForbiddenControl(input.customPrompt)
@@ -508,40 +422,26 @@ export function normalizePersonalSubstituteConfig(
   // "global mode absent" and revive legacy owner identities on other Bots.
   if (out.enabled && !out.targetBotAppId) throw new Error('personalSubstitute_target_required');
   if (strict) {
-    validatePersonalSubstituteCommandConflicts(out);
+    validatePersonalSubstituteTriggerConflicts(out);
     const error = unprefixedPluginError(out);
     if (error) throw new Error(error);
   }
   return out;
 }
 
-export function validatePersonalSubstituteCommandConflicts(config: PersonalSubstituteGlobalConfig): void {
+export function validatePersonalSubstituteTriggerConflicts(config: PersonalSubstituteGlobalConfig): void {
   const prefixes = [...new Set([
     ...effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group'),
     ...effectivePersonalSubstituteSceneTriggerPrefixes(config, 'p2p'),
   ])];
-  const seen = new Set<string>();
   for (const prefix of prefixes) {
     const normalized = normalizeToken(prefix);
     if (!normalized || RESERVED_COMMANDS.has(normalized)) throw new Error('personalSubstitute_trigger_conflict');
-    if (seen.has(normalized)) continue;
-    seen.add(normalized);
   }
-  for (const [field, command] of [['pauseCommand', config.pauseCommand], ['resumeCommand', config.resumeCommand]] as const) {
-    if (command === undefined) continue;
-    const normalized = normalizeToken(command);
-    if (!normalized || RESERVED_COMMANDS.has(normalized) || seen.has(normalized)) {
-      throw new Error(`personalSubstitute_${field}_conflict`);
-    }
-    seen.add(normalized);
-  }
-  if (config.pauseCommand && config.pauseCommand === config.resumeCommand) {
-    throw new Error('personalSubstitute_pause_resume_conflict');
-  }
-  // An explicit empty prefix list is a supported "no trigger prefix" policy:
-  // group mention / chat scope / pause gates still protect admission. The
+  // An explicit empty prefix list is a supported "no trigger prefix" policy.
+  // Group mention and sender/scene gates still protect admission. The
   // group/dmRequirePrefix preferences stay stored so re-adding prefixes makes
-  // them effective again without a second save in the advanced dialog.
+  // them effective again without a second save in the settings page.
 }
 
 /** Native P2P reads and writes with one app-scoped user token. Multiple or

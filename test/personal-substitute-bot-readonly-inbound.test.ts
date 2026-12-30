@@ -188,8 +188,6 @@ async function deliver(
     admissionDeps: {
       dedup: options.dedup ?? new PersonalSubstituteMessageDedupLedger(),
       isKnownOwnerEcho: () => false,
-      isPaused: () => false,
-      ownerSpokeAt: () => undefined,
     },
   });
   await deliver(message, context as any);
@@ -279,7 +277,6 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     const { ctx } = await deliver(
       dmMessage(OWNER, { native: true, selfChat: true }),
       { nativeP2p: true, self: { openId: OWNER } },
-      { chatScope: 'allowlist', chats: ['oc_owner_self'] },
     );
     expect(ctx.personalSubstituteSessionLane).toBe('owner');
     expect(ctx.botReadOnly).toMatchObject({ readOnly: false, lane: 'unrestricted' });

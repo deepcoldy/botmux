@@ -86,10 +86,10 @@ describe('personal substitute one-click migration', () => {
       enabled: true,
       targetBotAppId: 'cli_b',
       targets: [{ openId: 'ou_cli_b' }],
-      keywords: ['legacy'],
       readOnlyTools: true,
       allowExternal: false,
     });
+    expect(h.current()).not.toHaveProperty('keywords');
     expect(bots[0].substituteMode).toMatchObject({ enabled: true, keywords: ['legacy'], customFutureField: { keep: true } });
     expect(bots[0].substituteMode.replyAsOwner).toBeUndefined();
     expect(bots[2].substituteMode.replyAsOwner).toBe(false);
@@ -111,7 +111,7 @@ describe('personal substitute one-click migration', () => {
     expect(bots.every(item => item.substituteMode.replyAsOwner === undefined)).toBe(true);
   });
 
-  it('copies the selected legacy policy instead of fresh dashboard defaults', async () => {
+  it('copies supported legacy policy without moving per-Bot chat lists or keywords into global config', async () => {
     const bots = [bot('cli_a', true, {
       substituteMode: {
         enabled: true,
@@ -129,21 +129,22 @@ describe('personal substitute one-click migration', () => {
     await h.deps.writeGlobal({
       enabled: false,
       targetBotAppId: 'cli_a',
-      chatScope: 'all',
-      chats: [],
-      keywords: [],
       replyMode: 'thread',
       readOnlyTools: true,
     });
     const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
     expect(result.config).toMatchObject({
-      chatScope: 'allowlist',
-      chats: ['oc_only'],
-      excludedChats: ['oc_blocked'],
-      keywords: ['urgent'],
       replyMode: 'quote',
       readOnlyTools: false,
       ownerSendSignature: '— legacy',
+    });
+    for (const key of ['chatScope', 'chats', 'excludedChats', 'keywords']) {
+      expect(result.config).not.toHaveProperty(key);
+    }
+    expect(bots[0].substituteMode).toMatchObject({
+      chats: ['oc_only'],
+      excludedChats: ['oc_blocked'],
+      keywords: ['urgent'],
     });
   });
 
@@ -222,15 +223,10 @@ describe('personal substitute one-click migration', () => {
         enableDm: false,
         triggerPrefixes: ['/assistant'],
         customPrompt: 'Brief answers',
-        pauseCommand: '',
-        resumeCommand: '',
         readOnlyTools: true,
       },
     }, h.deps);
     expect(result.config).toMatchObject({ targets: [{ openId: 'ou_new' }], triggerPrefixes: ['/assistant'], customPrompt: 'Brief answers' });
-    expect(result.config.keywords).toBeUndefined();
-    expect(result.config).not.toHaveProperty('pauseCommand');
-    expect(result.config).not.toHaveProperty('resumeCommand');
   });
   it('reuses the platform capability gate before any migration write', async () => {
     const bots = [bot('cli_a', true)];
@@ -341,10 +337,10 @@ it('preserves supported DM options during migration without enabling them for le
   expect(legacy).not.toHaveProperty('topicGroups');
   expect(legacy).not.toHaveProperty('topicActiveSessionTrigger');
   expect(legacy.dmReplyMode).toBeUndefined();
-  const options = { enabled: true, enableDm: true, chatScope: 'all',
-    replyMode: 'quote', dmReplyMode: 'thread', chats: [] } as const;
-  expect(await migrate({ ...options, chats: [] }, {}, true)).toMatchObject(options);
-  expect(await migrate({ ...options, chats: [] }, { model: 'fixture' }, true)).toMatchObject(options);
+  const options = { enabled: true, enableDm: true,
+    replyMode: 'quote', dmReplyMode: 'thread' } as const;
+  expect(await migrate(options, {}, true)).toMatchObject(options);
+  expect(await migrate(options, { model: 'fixture' }, true)).toMatchObject(options);
 });
 
 it('requires confirmation before migrating legacy readonly replies to an explicit off target', async () => {
@@ -409,6 +405,7 @@ it('strips retired per-Bot keys during production migration cleanup and preserve
     larkAppId: 'cli_migrationstrip', larkAppSecret: 'fixture', cliId: 'claude-code',
     substituteMode: {
       enabled: true, targets: [{ openId: 'ou_owner' }], replyAsOwner: true,
+      chats: ['oc_legacy'], excludedChats: ['oc_legacy_blocked'], keywords: ['legacy-keyword'],
       topicGroups: { malformed: true }, topicActiveSessionTrigger: ['malformed'],
       futureNested: { keep: true },
     },
@@ -420,6 +417,9 @@ it('strips retired per-Bot keys during production migration cleanup and preserve
     expect(saved).not.toHaveProperty('replyAsOwner');
     expect(saved).not.toHaveProperty('topicGroups');
     expect(saved).not.toHaveProperty('topicActiveSessionTrigger');
+    expect(saved).toMatchObject({
+      chats: ['oc_legacy'], excludedChats: ['oc_legacy_blocked'], keywords: ['legacy-keyword'],
+    });
     expect(saved.futureNested).toEqual({ keep: true });
   } finally {
     vi.unstubAllEnvs();

@@ -75,10 +75,8 @@ async function admit(
   trigger: SubstituteTrigger,
   current: EffectiveSubstituteMode | undefined | (() => EffectiveSubstituteMode | undefined),
   options: {
-    paused?: () => boolean;
     chatId?: string;
     personalBridgeInbound?: true;
-    ownerSpokeAt?: number;
     trust?: () => Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>;
   } = {},
 ) {
@@ -98,9 +96,7 @@ async function admit(
     isPersonalSubstituteOwnerSender,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
-    isPersonalSubstituteChatPaused: () => options.paused?.() ?? false,
     isSubstituteEnabledForChat: () => true,
-    personalSubstituteOwnerSpokeAt: () => options.ownerSpokeAt,
     supportsSubstituteDelivery: () => true,
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
@@ -142,7 +138,6 @@ function personalTrigger(
       messageId: 'om_source',
       sender,
       gateText: '/ai answer',
-      keywordText: '/ai answer',
     },
   };
 }
@@ -186,31 +181,6 @@ describe('personal substitute admission source freeze', () => {
     expect(result.trigger.replyAsOwner).toBe(true);
     expect(result.trigger.personalSubstitute).toBeUndefined();
     expect(result.gate).not.toHaveBeenCalled();
-  });
-
-  it('revalidates a manual pause that arrives while trust lookup is waiting', async () => {
-    let paused = false;
-    const deferred = deferredTrust();
-    const pending = admit(personalTrigger(), mode(true), { paused: () => paused, trust: deferred.trust });
-    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
-    paused = true;
-    deferred.resolve({ external: false, trust: 'internal' });
-    const result = await pending;
-    expect(result.rejection).toBe('personal_gate_manual_pause');
-    expect(result.trigger.replyAsOwner).not.toBe(true);
-    expect(result.trigger.ownerPolicy).toBeUndefined();
-  });
-
-  it('revalidates a chat block that arrives while trust lookup is waiting', async () => {
-    let current = mode(true);
-    const deferred = deferredTrust();
-    const pending = admit(personalTrigger(), () => current, { trust: deferred.trust });
-    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
-    current = mode(true, { excludedChats: ['oc_chat'] });
-    deferred.resolve({ external: false, trust: 'internal' });
-    const result = await pending;
-    expect(result.rejection).toBe('personal_gate_chat_blocked');
-    expect(result.trigger.ownerPolicy).toBeUndefined();
   });
 
   it('rejects a global disable that arrives while trust lookup is waiting', async () => {
@@ -357,7 +327,7 @@ describe('personal substitute admission source freeze', () => {
     expect((await admit(downgraded, mode(true, settings))).rejection).toBe('personal_policy_changed');
   });
 
-  it('revalidates bound owner, authored text and allowlist when admitting a bridge owner question', async () => {
+  it('revalidates bound owner and authored text when admitting a bridge owner question', async () => {
     const makeTrigger = () => {
       const trigger = personalTrigger({ senderType: 'user', openId: 'ou_owner_a', isSelf: true });
       trigger.ownerPolicy = { personal: true, transport: 'platform' };
@@ -371,19 +341,22 @@ describe('personal substitute admission source freeze', () => {
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
       transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'],
-      chatScope: 'allowlist', chats: ['oc_chat'], ownerPresencePauseMinutes: 10,
     };
     const accepted = await admit(makeTrigger(), mode(true, settings));
     expect(accepted.rejection).toBeUndefined();
     expect(accepted.trigger).toMatchObject({ sessionLane: 'unrestricted', ownerPolicy: {
       transport: 'platform', personalBridge: { source: { messageId: 'om_source', rootMessageId: 'om_original' } },
     } });
-    for (const evidence of [{ forwarded: true }, { external: true }, { leadingMention: true }]) {
+    for (const { evidence, expected } of [
+      { evidence: { forwarded: true }, expected: 'personal_gate_chat_not_allowed' },
+      { evidence: { external: true }, expected: 'personal_gate_chat_not_allowed' },
+      { evidence: { leadingMention: true }, expected: 'personal_gate_mention_required' },
+    ]) {
       const bad = makeTrigger();
       Object.assign(bad.personalEvidence!.bridge!, evidence);
-      expect((await admit(bad, mode(true, settings))).rejection).toBe('personal_gate_mention_required');
+      expect((await admit(bad, mode(true, settings))).rejection).toBe(expected);
     }
-    for (const edit of [{ targets: [{ openId: 'ou_changed' }] }, { chats: ['oc_other'] }, { triggerPrefixes: ['other'] }]) {
+    for (const edit of [{ targets: [{ openId: 'ou_changed' }] }, { triggerPrefixes: ['other'] }]) {
       let calls = 0;
       const changed = await admit(makeTrigger(), () => mode(true, ++calls === 1 ? settings : { ...settings, ...edit }));
       expect(changed.rejection).toBeDefined();
@@ -403,8 +376,7 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
-      chatScope: 'allowlist', chats: ['oc_chat', 'oc_colleague'], enableDm: true,
+      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], enableDm: true,
     };
     const opts = { personalBridgeInbound: true as const };
     expect((await admit(makeTrigger(), mode(true, settings))).rejection).toBe('personal_inbound_changed');
@@ -427,7 +399,7 @@ describe('personal substitute admission source freeze', () => {
       .toBe('personal_inbound_changed');
     delete bare.personalEvidence!.bridge!.replyPlan;
     expect((await admit(bare, mode(true, allowed), opts)).rejection).toBe('personal_inbound_changed');
-    for (const edit of [{ enableDm: false }, { chats: ['oc_colleague'] }, { triggerPrefixes: ['other'] },
+    for (const edit of [{ enableDm: false }, { triggerPrefixes: ['other'] },
       { targets: [{ openId: 'ou_changed' }] }]) {
       let calls = 0;
       const changed = await admit(makeTrigger(), () => mode(true, ++calls === 1 ? settings : { ...settings, ...edit }), opts);
@@ -438,12 +410,12 @@ describe('personal substitute admission source freeze', () => {
 
   it('freezes an authorized bare topic reply only while its live scene and plugin evidence still match', async () => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', readOnlyTools: true, groupTriggerPrefixes: [] };
+      readOnlyTools: true, groupTriggerPrefixes: [] };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
     const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
-    Object.assign(trigger.personalEvidence!, { gateText: 'answer', keywordText: 'answer', bridge: {
+    Object.assign(trigger.personalEvidence!, { gateText: 'answer', bridge: {
       external: false, chatMode: 'topic', leadingMention: true, unprefixedRequest: true,
       reactionPluginId: 'reader', providerChatId: 'oc_chat', providerMessageId: 'om_source',
       rootMessageId: 'om_root', replyPlan: { target, anchor: 'om_root', scope: 'thread' },
@@ -464,15 +436,14 @@ describe('personal substitute admission source freeze', () => {
 
   it.each([
     ['trusted sender', { trustedSenderOpenIds: ['ou_sender'] }],
-    ['duty bypass', { dutyMode: { enabled: true, allowMentionWithoutPrefix: true } }],
   ])('does not let a %s grant a frozen bare request after prefixes are required again', async (_label, extra) => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', readOnlyTools: true, groupTriggerPrefixes: [], ...extra };
+      readOnlyTools: true, groupTriggerPrefixes: [], ...extra };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
     const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
-    Object.assign(trigger.personalEvidence!, { gateText: 'answer', keywordText: 'answer', bridge: {
+    Object.assign(trigger.personalEvidence!, { gateText: 'answer', bridge: {
       external: false, chatMode: 'topic', leadingMention: true, unprefixedRequest: true,
       reactionPluginId: 'reader', providerChatId: 'oc_chat', providerMessageId: 'om_source',
       rootMessageId: 'om_root', replyPlan: { target, anchor: 'om_root', scope: 'thread' },
@@ -504,30 +475,6 @@ describe('personal substitute admission source freeze', () => {
       personal: true,
       personalBridge: { providerChatId: '70001', openChatId: 'oc_chat' },
     });
-  });
-
-  it('revalidates chat scopes with the preferred alias even when openChatId is absent', async () => {
-    for (const testCase of [
-      {
-        patch: { chatScope: 'allowlist' as const, chats: ['oc_chat'] },
-        expected: undefined,
-      },
-      {
-        patch: { chatScope: 'blocklist' as const, excludedChats: ['oc_chat'] },
-        expected: 'personal_gate_chat_blocked',
-      },
-    ]) {
-      const trigger = personalTrigger();
-      trigger.personalEvidence!.bridge = {
-        external: false,
-        chatMode: 'group',
-        providerMessageId: '80001',
-        providerChatId: '70001',
-        chatId: 'oc_chat',
-      };
-      const result = await admit(trigger, mode(true, testCase.patch), { chatId: '70001' });
-      expect(result.rejection).toBe(testCase.expected);
-    }
   });
 
   it('freezes the default plugin transport and authenticated owner identity', async () => {
@@ -592,7 +539,6 @@ describe('native group owner self-trigger revalidation', () => {
       chatType: 'group',
       targetMentioned: true,
       gateText: '/bot answer',
-      keywordText: '/bot answer',
       bridge: {
         nativeGroup: true,
         chatMode: 'group',
@@ -652,7 +598,6 @@ describe('native group owner self-trigger revalidation', () => {
       chatType: 'group',
       targetMentioned: true,
       gateText: '/bot answer',
-      keywordText: '/bot answer',
       bridge: {
         external: false,
         internal: true,
@@ -872,12 +817,7 @@ describe('native group owner self-trigger revalidation', () => {
     });
     const result = await admit(
       trigger,
-      mode(true, {
-        ...settings,
-        allowExternal: true,
-        chatScope: 'allowlist',
-        chats: ['oc_chat'],
-      }),
+      mode(true, { ...settings, allowExternal: true }),
       bridgeInbound,
     );
     expect(result.rejection).toBeUndefined();
@@ -907,42 +847,6 @@ describe('native group owner self-trigger revalidation', () => {
       bridgeInbound,
     );
     expect(result.rejection).toBe('personal_native_group_changed');
-  });
-
-  it('discounts the current native-group presence during daemon revalidation', async () => {
-    const spokeAt = Date.now();
-    const pausedMode = {
-      ...settings,
-      ownerPresencePauseMinutes: 30,
-      explicitPrefixBypassesPresencePause: false,
-    };
-    const selfPresence = { at: spokeAt, previous: undefined };
-
-    const mentioned = await admit(
-      nativeGroupTrigger(owner, { prefixedRequest: true, selfPresence }),
-      mode(true, pausedMode),
-      { ...bridgeInbound, ownerSpokeAt: spokeAt },
-    );
-    expect(mentioned.rejection).toBeUndefined();
-
-    const withoutObservation = await admit(
-      nativeGroupTrigger(owner, { prefixedRequest: true }),
-      mode(true, pausedMode),
-      { ...bridgeInbound, ownerSpokeAt: spokeAt },
-    );
-    expect(withoutObservation.rejection).toBe('personal_gate_owner_presence_pause');
-
-    const mentionlessTrigger = nativeGroupTrigger(owner, {
-      prefixedRequest: true,
-      selfPresence,
-    });
-    mentionlessTrigger.personalEvidence!.targetMentioned = false;
-    const mentionless = await admit(
-      mentionlessTrigger,
-      mode(true, { ...pausedMode, requireMention: false }),
-      { ...bridgeInbound, ownerSpokeAt: spokeAt },
-    );
-    expect(mentionless.rejection).toBeUndefined();
   });
 
   it('revalidates the explicit prefix against the live policy and rejects forwards', async () => {

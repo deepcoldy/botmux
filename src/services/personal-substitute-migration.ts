@@ -48,13 +48,10 @@ function legacyToGlobal(bot: BotConfig): PersonalSubstituteGlobalConfig {
     targetBotAppId: bot.larkAppId,
     enableGroup: true,
     enableDm: false,
-    ...(legacy?.chats?.length ? { chatScope: 'allowlist' as const, chats: [...legacy.chats] } : {}),
-    ...(legacy?.excludedChats?.length ? { excludedChats: [...legacy.excludedChats] } : {}),
     allowExternal: false,
     ...(legacy?.targets?.length ? { targets: structuredClone(legacy.targets) } : {}),
     ...(legacy?.replyMode ? { replyMode: legacy.replyMode } : {}),
     ...(legacy?.disableControlCard !== undefined ? { disableControlCard: legacy.disableControlCard } : {}),
-    ...(legacy?.keywords?.length ? { keywords: [...legacy.keywords] } : {}),
     ...(legacy?.ignoredSenderOpenIds?.length ? { ignoredSenderOpenIds: [...legacy.ignoredSenderOpenIds] } : {}),
     ...(legacy?.ignoreMentionsBetweenTargets !== undefined
       ? { ignoreMentionsBetweenTargets: legacy.ignoreMentionsBetweenTargets } : {}),

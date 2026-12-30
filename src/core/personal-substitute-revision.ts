@@ -7,7 +7,7 @@ export function personalSubstituteRevision(value: unknown): string {
 
 /** Old dashboard tabs submit entire forms. Keep partial programmatic updates compatible. */
 export function checkPersonalSubstituteRevision(current: unknown, revision: unknown, patch?: object): void {
-  const legacyForm = patch && 'ownerSendSignature' in patch && 'triggerPrefixes' in patch && 'dutyMode' in patch;
+  const legacyForm = patch && 'ownerSendSignature' in patch && 'triggerPrefixes' in patch && 'readOnlyTools' in patch;
   if (revision === undefined ? legacyForm : revision !== personalSubstituteRevision(current)) {
     throw new Error('personalSubstitute_config_changed');
   }

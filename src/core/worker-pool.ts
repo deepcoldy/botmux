@@ -319,12 +319,11 @@ import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, pru
 import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { personalFinalFormat } from './personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
-import { personalSubstituteReminders, reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
+import { reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { personalSubstituteOwnerDmFrozenCard, personalSubstituteOwnerDmTarget } from './personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
-import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
 import {
@@ -3618,7 +3617,6 @@ function acceptFinalOutputOffer(ds: DaemonSession, offer: FinalOutputOffer): voi
       .some(entry => entry.pendingFinal?.intentId === snapshot.intentId && entry.pendingFinal.fingerprint === snapshot.fingerprint)) {
     throw new Error('final_output_handoff_not_admitted');
   }
-  if (ds.session.substitutePersonalBridge) personalSubstituteReminders.end(ds.larkAppId, ds.chatId, snapshot.output.turnId);
   host.store.accept(snapshot, frozen.target, actor, Date.now(), {
     chatId: origin?.chatId ?? ds.chatId,
     chatType: origin?.chatType ?? ds.chatType,
@@ -14090,7 +14088,6 @@ export function killWorker(
     return;
   }
   if (ds.session.substitutePersonalBridge) {
-    personalSubstituteReminders.endSession(ds.session.sessionId);
     personalSubstituteReactions.endSession(ds.session.sessionId);
   }
   restartCoordinator.cancelSession(ds.session.sessionId);
@@ -14218,7 +14215,6 @@ export function killWorker(
  */
 export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void {
   if (ds.session.substitutePersonalBridge) {
-    personalSubstituteReminders.endSession(ds.session.sessionId);
     personalSubstituteReactions.endSession(ds.session.sessionId);
   }
   restartCoordinator.cancelSession(ds.session.sessionId);
@@ -38793,20 +38789,6 @@ function setupWorkerHandlers(
         observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
           msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
         if (starts.size > 512) starts.delete(starts.keys().next().value!);
-        if (ds.session.substitutePersonalBridge) {
-          const turnId = msg.turnId;
-          const ownerPolicy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy;
-          personalSubstituteReminders.begin({
-            appId: ds.larkAppId, chatId: ds.chatId, sessionId: ds.session.sessionId, turnId,
-            ownerPolicy, startedAtMs: msg.startedAtMs,
-            current: () => {
-              const live = ds.replyExecutionStarts?.get(key);
-              return !!live && !live.completed && live.workerGeneration === workerGeneration && ownsLifecycleMutation()
-                && ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy === ownerPolicy
-                && !ds.authorizationWaitTurns?.has(turnId) && !ds.stuckWarningCardId && !waitingForUser();
-            },
-          });
-        }
         publishExecutionActivityPatch(ds);
         if (ds.session.workflowNode) cb.onWorkflowNodeTurnStarted?.(ds, { turnId: msg.turnId, startedAt: msg.startedAtMs });
         break;
@@ -45204,10 +45186,6 @@ function setupWorkerHandlers(
           );
           break;
         }
-        if (ds.session.substitutePersonalBridge && ownsTerminalLifecycle()
-            && deliveryAttemptCurrent(ds, msg.turnId, msg.dispatchAttempt)) {
-          personalSubstituteReminders.end(ds.larkAppId, ds.chatId, msg.turnId);
-        }
         if (msg.nativeTurnId && msg.turnId) {
           rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
         }
@@ -48053,7 +48031,6 @@ function setupWorkerHandlers(
 
       case 'final_output': {
         if (ds.worker === worker && ownsLifecycleMutation() && msg.sessionId === ds.session.sessionId) {
-          if (ds.session.substitutePersonalBridge) personalSubstituteReminders.end(ds.larkAppId, ds.chatId, msg.replyTurnId ?? msg.turnId);
           ds.antigravityEligibilityRecovery?.cancelIfMatchingTurn(msg.turnId, 'authoritative_evidence');
           if (msg.nativeTurnId && msg.turnId) {
             rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
@@ -49434,7 +49411,6 @@ function setupWorkerHandlers(
     const hadOneShotTimerHeaderAtExit = currentWorker
       && ds.oneShotTimerLossPaintPending === true;
     if (currentWorker && ds.session.substitutePersonalBridge) {
-      personalSubstituteReminders.endSession(ds.session.sessionId);
       personalSubstituteReactions.endSession(ds.session.sessionId);
     }
     if (currentWorker) ds.codexAppInterruptTarget = undefined;
@@ -50753,7 +50729,6 @@ function retireReplyExecutionStarts(
     }
     if (opts.predicate && !opts.predicate(executionKey, executionTurnId, executionAttempt, execution)) continue;
     if (!execution.completed) {
-      if (ds.session.substitutePersonalBridge) personalSubstituteReminders.end(ds.larkAppId, ds.chatId, executionTurnId);
       execution.completed = true;
       delete execution.commentary;
       changed = true;
@@ -51645,7 +51620,6 @@ function deliverFinalOutput(
   knownFinalReceipt?: { messageId: string },
 ): void {
   if (attempt === 0 && ds.session.substitutePersonalBridge) {
-    personalSubstituteReminders.end(ds.larkAppId, ds.chatId, msg.replyTurnId ?? msg.turnId);
     const complete = onComplete;
     onComplete = (...args) => {
       personalSubstituteReactions.endWorkerTurn(ds, msg.replyTurnId ?? msg.turnId);
@@ -53099,10 +53073,6 @@ function deliverFinalOutput(
         readLiveGlobal: () => readGlobalConfig({ fresh: true }),
         assertCurrent: () => {
           if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
-          const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
-          if (policy?.personal === true && isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId)) {
-            throw new SubstituteOwnerSendError('chat_paused');
-          }
         },
       } : undefined;
       const sendOwner = (effectHooks?: import('../services/output-delivery-journal.js').OutputProviderEffectHooks) =>
