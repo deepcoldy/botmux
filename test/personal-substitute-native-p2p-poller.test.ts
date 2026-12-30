@@ -156,12 +156,22 @@ describe('native private-Bot P2P adaptive polling', () => {
         rawMessage('om_new', NOW + 1, '/ai new'),
       ], has_more: false } } };
     });
+    // Observe the completed cold-start round before another poll can begin.
+    let roundComplete!: () => void;
+    const firstRound = new Promise<void>(resolve => { roundComplete = resolve; });
     const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
       delivered.push(message);
+    }, {
+      sleep: (_ms: number, signal: AbortSignal) => new Promise<boolean>(resolve => {
+        roundComplete();
+        if (signal.aborted) { resolve(false); return; }
+        signal.addEventListener('abort', () => resolve(false), { once: true });
+      }),
     }));
     poller.start();
     try {
-      await eventually(() => expect(delivered.map(message => message.openMessageId)).toEqual(['om_new']));
+      await firstRound;
+      expect(delivered.map(message => message.openMessageId)).toEqual(['om_new']);
       expect(delivered[0]).toMatchObject({ chatType: 'p2p', chatMode: 'direct', text: '/ai new' });
       expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')?.watermarkMs).toBe(NOW + 1);
       expect(get.mock.calls.filter(call => new URL(call[0]).pathname.endsWith('/messages'))).toHaveLength(1);
