@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -38,19 +39,29 @@ afterAll(async () => {
 });
 
 const dump = (name: string, status: string) => JSON.stringify({ executions: [{ name, tasks: [{ status }] }] });
+async function writeManifest(dir: string, status: 'running' | 'complete', groups: Array<{ dumps: string[] }> = [
+  { dumps: ['data/group-1.json'] }, { dumps: ['data/group-2.json'] },
+]) {
+  await writeFile(join(dir, 'report.json'), JSON.stringify({
+    runner: 'data/runner.json',
+    status,
+    groups: groups.map(g => ({ ...g, status })),
+  }));
+}
 async function directory(id: string, name: string) {
   const dir = join(reports(id), name);
   await mkdir(join(dir, 'data'), { recursive: true });
   await writeFile(join(dir, 'index.html'), '<title>External report</title>');
-  await writeFile(join(dir, 'report.json'), JSON.stringify({
-    runner: 'data/runner.json',
-    groups: [{ dumps: ['data/group-1.json'] }, { dumps: ['data/group-2.json'] }],
-  }));
+  await writeManifest(dir, 'complete');
   await writeFile(join(dir, 'data/runner.json'), dump('not a group', 'error'));
   await writeFile(join(dir, 'data/group-1.json'), dump('Open a thread', 'finished'));
   await writeFile(join(dir, 'data/group-2.json'), dump('Reply', 'failed'));
   return dir;
 }
+const cacheRow = async (id: string, file: string) => {
+  const cache = JSON.parse(await readFile(join(root, 'midscene_run', '.dashboard-cache.json'), 'utf8'));
+  return cache[`${id}/${file}`] as { status: string } | undefined;
+};
 
 describe('report dashboard', () => {
   it('lists nested reports alongside old HTML, follows groups and observes changes without rewriting index.html', async () => {
@@ -83,7 +94,7 @@ describe('report dashboard', () => {
 
   it('does not persist a missing dump as a final result across restarts', async () => {
     const dir = await directory('pending', 'incomplete');
-    await writeFile(join(dir, 'report.json'), JSON.stringify({ groups: [] }));
+    await writeManifest(dir, 'running', []);
     await directory('pending', 'complete');
     const { cases } = await (await fetch(base + '/api/batches/pending')).json();
     expect(cases).toContainEqual(expect.objectContaining({ file: 'incomplete/index.html', status: 'unknown' }));
@@ -186,8 +197,13 @@ describe('report dashboard', () => {
     await symlink(intact, join(reports('partial'), 'alias'), 'junction');
     const { cases } = await (await fetch(base + '/api/batches/partial')).json();
     expect(cases).toHaveLength(2);
-    expect(cases).toContainEqual(expect.objectContaining({ file: 'unfinished/index.html', status: 'unknown' }));
+    // The intact sibling group still carries its known failure even though the
+    // malformed group cannot be parsed; the temporary result is not cached.
+    expect(cases).toContainEqual(expect.objectContaining({ file: 'unfinished/index.html', status: 'fail' }));
     expect(cases).toContainEqual(expect.objectContaining({ file: 'ok/index.html', status: 'fail' }));
+    await vi.waitFor(async () => {
+      expect(await cacheRow('partial', 'unfinished/index.html')).toBeUndefined();
+    }, { timeout: 3000 });
     expect((await fetch(base + '/report/partial/alias/index.html')).ok).toBe(false);
     for (const file of ['alias/index.html', '%2Fok%2Findex.html', '..%2Fok%2Findex.html', '%ZZ']) {
       expect((await fetch(base + '/api/reports/partial/' + file, { method: 'DELETE' })).ok).toBe(false);
@@ -232,5 +248,124 @@ describe('report dashboard', () => {
     const after = await (await fetch(base + '/api/batches/' + id)).json();
     expect(after.cases).toHaveLength(1);
     expect(after.cases[0]).toMatchObject({ file: 'valid/index.html', status: 'fail' });
+  });
+
+  it('derives failure from Assert output=false and error fields, but not WaitFor false', async () => {
+    const task = (t: unknown) => JSON.stringify({ executions: [{ name: 'step', tasks: [t] }] });
+    const casesOf = async (id: string) =>
+      (await (await fetch(base + '/api/batches/' + id)).json()).cases;
+
+    const assertDir = await directory('assert-false', 'case');
+    await writeFile(join(assertDir, 'data/group-1.json'), task({ status: 'finished', subType: 'Assert', output: false }));
+    await writeFile(join(assertDir, 'data/group-2.json'), task({ status: 'finished' }));
+    expect((await casesOf('assert-false'))[0]).toMatchObject({ status: 'fail' });
+
+    const errorDir = await directory('error-message', 'case');
+    await writeFile(join(errorDir, 'data/group-1.json'), task({ status: 'finished', errorMessage: 'boom' }));
+    await writeFile(join(errorDir, 'data/group-2.json'), task({ status: 'finished' }));
+    expect((await casesOf('error-message'))[0]).toMatchObject({ status: 'fail' });
+
+    const waitDir = await directory('waitfor-warning', 'case');
+    await writeFile(join(waitDir, 'data/group-1.json'), task({ status: 'finished', subType: 'WaitFor', output: false }));
+    await writeFile(join(waitDir, 'data/group-2.json'), task({ status: 'finished' }));
+    expect((await casesOf('waitfor-warning'))[0]).toMatchObject({ status: 'pass' });
+  });
+
+  it('keeps a running manifest unknown and uncached until all groups complete', async () => {
+    const dir = await directory('running', 'case');
+    const passing = JSON.stringify({ executions: [{ name: 'ok', tasks: [{ status: 'finished' }] }] });
+    await writeFile(join(dir, 'data/group-1.json'), passing);
+    await writeFile(join(dir, 'data/group-2.json'), passing);
+    await writeManifest(dir, 'running');
+
+    const status = async () => (await (await fetch(base + '/api/batches/running')).json()).cases[0].status;
+    expect(await status()).toBe('unknown');
+    await vi.waitFor(async () => {
+      expect(await cacheRow('running', 'case/index.html')).toBeUndefined();
+    }, { timeout: 3000 });
+
+    await writeManifest(dir, 'complete');
+    expect(await status()).toBe('pass');
+    await vi.waitFor(async () => {
+      expect((await cacheRow('running', 'case/index.html'))?.status).toBe('pass');
+    }, { timeout: 3000 });
+
+    // A known failure still wins while the report is running; it is not cached.
+    await writeFile(join(dir, 'data/group-2.json'), dump('Reply', 'failed'));
+    await writeManifest(dir, 'running');
+    expect(await status()).toBe('fail');
+  });
+
+  it('keeps a known failure from a complete dump when a later inline script is truncated', async () => {
+    const id = 'truncated-html';
+    await mkdir(reports(id), { recursive: true });
+    const goodFail = `<script type="midscene_web_dump">${dump('Legacy', 'failed')}</script>`;
+    const broken = `<script type="midscene_web_dump">{"executions":[{"tasks":[</script>`;
+    await writeFile(join(reports(id), 'fail.html'), goodFail + broken);
+    await writeFile(join(reports(id), 'pass.html'), `<script type="midscene_web_dump">${dump('Legacy', 'finished')}</script>` + broken);
+
+    const cases = (await (await fetch(base + '/api/batches/' + id)).json()).cases;
+    expect(cases).toContainEqual(expect.objectContaining({ file: 'fail.html', status: 'fail' }));
+    expect(cases).toContainEqual(expect.objectContaining({ file: 'pass.html', status: 'unknown' }));
+    await vi.waitFor(async () => {
+      expect(await cacheRow(id, 'pass.html')).toBeUndefined();
+    }, { timeout: 3000 });
+  });
+
+  it('does not resurrect a batch deleted while its own summary is paused', async () => {
+    if (process.platform === 'win32') return; // FIFO rendezvous is POSIX-only
+    const id = 'zzz-race';
+    const blockerDir = await directory(id, 'case');
+    const fifo = join(blockerDir, 'data', 'blocked.json');
+    await rm(join(blockerDir, 'data', 'group-1.json'), { force: true });
+    await rm(join(blockerDir, 'data', 'group-2.json'), { force: true });
+    const mk = spawnSync('mkfifo', [fifo]);
+    if (mk.status !== 0) throw new Error(`mkfifo failed: ${mk.stderr?.toString()}`);
+    await writeManifest(blockerDir, 'complete', [{ dumps: ['data/blocked.json'] }]);
+
+    const listRequest = fetch(base + '/api/batches');
+    // Opening the FIFO writer rendezvous with the server blocked reading it.
+    const writer = await open(fifo, 'w');
+    const deleteRes = await fetch(base + '/api/batches/' + id, { method: 'DELETE' });
+    expect(deleteRes.ok).toBe(true);
+    await writer.writeFile(JSON.stringify({ executions: [{ name: 'blocked', tasks: [{ status: 'finished' }] }] }));
+    await writer.close();
+
+    const data = await listRequest;
+    const ids = (await data.json()).batches.map((b: { id: string }) => b.id);
+    expect(ids).not.toContain(id);
+  });
+
+  it('removes a deleted row immediately instead of waiting for the batch refresh', async () => {
+    const page = await (await fetch(base + '/')).text();
+    const script = page.match(/<script>([\s\S]*?)<\/script>/)![1];
+    let rowClick!: () => Promise<void>;
+    const rowButton = {
+      dataset: { file: 'case/index.html' },
+      addEventListener: (_type: string, fn: () => Promise<void>) => { rowClick = fn; },
+    };
+    const casesEl = {
+      innerHTML: '',
+      querySelectorAll: (selector: string) => selector === '.row-del' ? [rowButton] : [],
+    };
+    const controls = { addEventListener() {}, querySelectorAll: () => [] };
+    let refreshed = false;
+    const request = async (url: string, options?: { method?: string }) => {
+      if (options?.method === 'DELETE') return { ok: true };
+      if (url === '/api/batches') {
+        if (refreshed) return new Promise(() => {});
+        refreshed = true;
+        return { ok: true, json: async () => ({ batches: [{ id: 'b1' }] }) };
+      }
+      return { ok: true, json: async () => ({ cases: [{ title: 'T', file: 'case/index.html', ts: 1, size: 1, status: 'pass' }] }) };
+    };
+    runInNewContext(script, {
+      document: { getElementById: (id: string) => id === 'cases' ? casesEl : controls },
+      fetch: request,
+      confirm: () => true,
+    });
+    await vi.waitFor(() => expect(typeof rowClick).toBe('function'));
+    await rowClick();
+    expect(casesEl.innerHTML).not.toContain('href=');
   });
 });

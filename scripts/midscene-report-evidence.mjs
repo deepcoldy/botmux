@@ -142,43 +142,59 @@ function scriptAttributes(source) {
   return attributes;
 }
 
-/** Load group executions without reading screenshot bytes or the separate runner summary. */
+/**
+ * Load group executions without reading screenshot bytes or the separate runner
+ * summary. A truncated inline script or unreadable group file is recorded in
+ * `parseErrors` instead of discarding the valid groups parsed before it; callers
+ * decide how an incomplete report should be summarized.
+ */
 export async function loadReportDumps(html, reportFile) {
   const dumps = [];
+  const parseErrors = [];
   for (const match of html.matchAll(
     /<script\s+([^>]*\btype=["']midscene_web_dump["'][^>]*)>\s*(\{[\s\S]*?)<\/script>/g,
   )) {
-    const attributes = scriptAttributes(match[1]);
-    dumps.push({
-      reportId:
-        attributes.get('data-report-id') ??
-        attributes.get('data-group-id') ??
-        null,
-      dump: JSON.parse(normalizeJsonControlCharacters(match[2].trim())),
-    });
+    try {
+      const attributes = scriptAttributes(match[1]);
+      dumps.push({
+        reportId:
+          attributes.get('data-report-id') ??
+          attributes.get('data-group-id') ??
+          null,
+        dump: JSON.parse(normalizeJsonControlCharacters(match[2].trim())),
+      });
+    } catch (error) {
+      parseErrors.push(error);
+    }
   }
 
   // Directory mode stores the same dump objects in report.json's group files
   // instead of inline script tags. Preserve each group's reportId so step deep
   // links resolve to the same execution evidence as inline reports.
+  let manifest = null;
   if (dumps.length === 0 && reportFile) {
     const external = await externalReportManifest(reportFile);
-    for (const group of external?.manifest?.groups ?? []) {
+    manifest = external?.manifest ?? null;
+    for (const group of manifest?.groups ?? []) {
       const reportId = group?.attributes?.['data-report-id']
         ?? group?.attributes?.['data-group-id']
         ?? group?.id
         ?? null;
       for (const file of group?.dumps ?? []) {
-        dumps.push({ reportId, dump: await readReportJson(external.root, file) });
+        try {
+          dumps.push({ reportId, dump: await readReportJson(external.root, file) });
+        } catch (error) {
+          parseErrors.push(error);
+        }
       }
     }
   }
 
-  return dumps;
+  return { dumps, manifest, parseErrors };
 }
 
 async function reportData(html, reportFile) {
-  const dumps = await loadReportDumps(html, reportFile);
+  const { dumps } = await loadReportDumps(html, reportFile);
   const images = new Map();
   for (const match of html.matchAll(
     /<script\s+type=["']midscene-image["']\s+data-id=["']([^"']+)["'][^>]*>\s*data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)\s*<\/script>/g,

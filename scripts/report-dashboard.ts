@@ -46,12 +46,27 @@ function parseArgs(): Args {
 // ──────────────────────────────────────────────────────── Case 元数据
 
 type Status = 'pass' | 'fail' | 'unknown';
+interface TaskDump {
+  status?: string;
+  subType?: string;
+  error?: unknown;
+  errorMessage?: string;
+  output?: unknown;
+}
 interface GroupDump {
   groupName?: string;
-  executions?: Array<{ name?: string; tasks?: Array<{ status?: string }> }>;
+  executions?: Array<{ name?: string; tasks?: TaskDump[] }>;
+}
+interface ReportManifest {
+  status?: string;
+  groups?: Array<{ status?: string }>;
 }
 const { loadReportDumps }: {
-  loadReportDumps(html: string, reportFile?: string): Promise<Array<{ dump: GroupDump }>>;
+  loadReportDumps(html: string, reportFile?: string): Promise<{
+    dumps: Array<{ dump: GroupDump }>;
+    manifest: ReportManifest | null;
+    parseErrors: unknown[];
+  }>;
 } = await import(new URL('./midscene-report-evidence.mjs', import.meta.url).href);
 
 interface CaseMeta {
@@ -94,19 +109,50 @@ function tsFromName(name: string): number {
   return new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}`).getTime();
 }
 
-function computeStatus(dump: GroupDump): Status {
-  if (!dump?.executions || !Array.isArray(dump.executions)) return 'unknown';
-  let sawTask = false;
+/**
+ * Failure semantics mirror Midscene's deriveTaskStatus for the cases that can
+ * appear in a dump: an Assert task can finish with output:false without its
+ * orchestration throwing, and a finished task may still carry an error.
+ * Cancelled keeps the dashboard's historical "not a pass" grouping.
+ */
+function taskFailed(t: TaskDump): boolean {
+  const st = typeof t?.status === 'string' ? t.status.toLowerCase() : '';
+  if (st === 'failed' || st === 'error' || st === 'cancelled') return true;
+  if (st === 'finished' && (t.error || t.errorMessage)) return true;
+  if (st === 'finished' && t.subType === 'Assert' && t.output === false) return true;
+  return false;
+}
+
+function taskUnfinished(t: TaskDump): boolean {
+  const st = typeof t?.status === 'string' ? t.status.toLowerCase() : '';
+  return st === 'running' || st === 'pending';
+}
+
+interface DumpVerdict {
+  failed: boolean;
+  unfinished: boolean;
+  sawTask: boolean;
+}
+
+function analyzeDump(dump: GroupDump): DumpVerdict {
+  const verdict: DumpVerdict = { failed: false, unfinished: false, sawTask: false };
+  if (!dump?.executions || !Array.isArray(dump.executions)) return verdict;
   for (const exec of dump.executions) {
     const tasks = exec?.tasks;
     if (!Array.isArray(tasks)) continue;
-    for (const t of tasks) {
-      sawTask = true;
-      const st = typeof t?.status === 'string' ? t.status.toLowerCase() : '';
-      if (st === 'failed' || st === 'error' || st === 'cancelled') return 'fail';
+    for (const task of tasks) {
+      verdict.sawTask = true;
+      if (taskFailed(task)) verdict.failed = true;
+      if (taskUnfinished(task)) verdict.unfinished = true;
     }
   }
-  return sawTask ? 'pass' : 'unknown';
+  return verdict;
+}
+
+/** Directory reports publish running/complete on both the manifest and groups. */
+function manifestComplete(manifest: ReportManifest | null): boolean {
+  if (!manifest || manifest.status !== 'complete') return false;
+  return (manifest.groups ?? []).every(group => group?.status === 'complete');
 }
 
 // The HTML shell is static in directory mode. Count all its assets, and
@@ -157,22 +203,40 @@ async function parseMeta(runId: string, file: string): Promise<CaseMeta> {
     title: file,
     status: 'unknown',
   };
+  let complete = !directory;
+  let parseError = false;
   try {
-    const dumps = directory
+    const loaded = directory
       ? await loadReportDumps('', absPath)
       : await loadReportDumps(readFileSync(absPath, 'utf8'));
-    // A directory can briefly lose its manifest while the writer replaces it.
-    if (directory && !dumps.length) return meta;
+    const { dumps, manifest, parseErrors } = loaded;
+    parseError = parseErrors.length > 0;
+    complete = directory ? manifestComplete(manifest) : !parseError;
+
+    let failed = false;
+    let unfinished = false;
+    let sawTask = false;
     for (const { dump } of dumps) {
       const name = dump?.executions?.[0]?.name || dump?.groupName;
       if (name && meta.title === file) meta.title = String(name);
-      const result = computeStatus(dump);
-      if (result === 'fail' || meta.status === 'unknown') meta.status = result;
+      const verdict = analyzeDump(dump);
+      if (verdict.failed) failed = true;
+      if (verdict.unfinished) unfinished = true;
+      if (verdict.sawTask) sawTask = true;
     }
+
+    // A known failure stays visible even if another group is unreadable; an
+    // in-progress or partially readable report is never reported as pass.
+    if (failed) meta.status = 'fail';
+    else if (complete && !unfinished && sawTask) meta.status = 'pass';
+    else meta.status = 'unknown';
   } catch {
     // Partially written reports must be retried even when file times don't change.
     return meta;
   }
+  // Do not cache transient results (running manifests, truncated scripts,
+  // missing tasks): the next request re-reads them once the write finishes.
+  if (!complete || parseError || meta.status === 'unknown') return meta;
   // Reading a group yields to other requests. A delete or replacement must
   // not be undone by the older read publishing its result into the cache.
   if (directory && reportStats(absPath, true).inputs !== st.inputs) return meta;
@@ -301,7 +365,15 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (path === '/api/batches' && method === 'GET') {
     const runs = listRuns();
     const batches: BatchSummary[] = [];
-    for (const id of runs) batches.push(await summarizeBatch(id));
+    for (const id of runs) {
+      const runDir = join(RUNS_DIR, id);
+      if (!isDirectory(runDir)) continue;
+      const summary = await summarizeBatch(id);
+      // A batch deleted while its cases were read must not reappear as an
+      // empty summary in this snapshot.
+      if (!isDirectory(runDir)) continue;
+      batches.push(summary);
+    }
     batches.sort((a, b) => b.createdAt - a.createdAt);
     return sendJson(res, 200, { batches });
   }
@@ -511,11 +583,16 @@ function renderBatches() {
       const id = btn.dataset.del;
       if (!confirm('删除批次 ' + id + ' ？此操作不可恢复')) return;
       const res = await fetch('/api/batches/' + encodeURIComponent(id), { method: 'DELETE' });
-      if (res.ok && state.activeId === id) {
-        // Search and sort can run before the new batch list arrives.
-        state.activeId = null;
-        state.cases = [];
-        document.getElementById('cases').innerHTML = '';
+      if (res.ok) {
+        // Invalidate list/case responses that were in flight before the delete.
+        batchRequest++;
+        caseRequest++;
+        if (state.activeId === id) {
+          // Search and sort can run before the new batch list arrives.
+          state.activeId = null;
+          state.cases = [];
+          document.getElementById('cases').innerHTML = '';
+        }
       }
       loadBatches();
     });
@@ -582,7 +659,13 @@ function renderCases() {
       const file = btn.dataset.file;
       const action = file.includes('/') ? '删除整份目录报告及其资源 ' : '删除报告 ';
       if (!confirm(action + file + ' ？')) return;
-      await fetch('/api/reports/' + encodeURIComponent(runId) + '/' + reportPath(file), { method: 'DELETE' });
+      const res = await fetch('/api/reports/' + encodeURIComponent(runId) + '/' + reportPath(file), { method: 'DELETE' });
+      if (res.ok) {
+        caseRequest++;
+        // Remove the row immediately; the batch refresh below corrects counts.
+        state.cases = state.cases.filter(c => c.file !== file);
+        renderCases();
+      }
       loadBatches();
     });
   });
