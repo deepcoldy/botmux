@@ -177,6 +177,8 @@ Keys in the interactive list:
 
 Every `suspend` form accepts `--dry-run` to preview which sessions would be affected.
 
+Use `botmux delete --help` to see the usage. Each invocation of `delete`, `del`, or `rm` accepts one target. Extra targets and unsupported options such as `--dry-run` or `--bot` cause the command to fail without closing any sessions. Older versions may ignore arguments after the target and close sessions immediately. Avoid testing on live sessions.
+
 `delete` has the same effect as sending `/close` in Lark. When the daemon is online, it does the cleanup; if the daemon refuses or can't be reached, the command fails instead of killing processes locally. Local cleanup happens only once the daemon is confirmed offline.
 
 ### Suspend long-idle sessions in bulk

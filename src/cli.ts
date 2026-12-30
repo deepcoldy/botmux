@@ -7869,12 +7869,26 @@ async function cmdList(): Promise<void> {
 }
 
 async function cmdDelete(): Promise<void> {
+  const args = process.argv.slice(3);
+  const usage = '用法: botmux delete <session-id|all|stopped>\n'
+    + '  支持唯一的会话 ID 前缀。all 关闭所有活跃会话，stopped 只清理僵尸会话。';
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(usage);
+    return;
+  }
+
   rejectPrimaryLocalLifecycleMutation('delete');
 
-  const target = process.argv[3];
+  // Never turn "delete all --dry-run" or a mistyped filter into a bulk close.
+  const [target] = args;
   if (!target) {
-    console.error('用法: botmux delete <session-id|all>');
+    console.error(usage);
     process.exit(1);
+  }
+  if (args.length !== 1 || target.startsWith('-')) {
+    console.error('❌ 未知参数。只接受一个目标，不支持额外选项。本次未关闭会话。');
+    console.error(usage);
+    process.exit(2);
   }
 
   const sessions = loadSessions();
