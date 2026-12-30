@@ -4579,6 +4579,15 @@ async function refreshSubstituteReadOnlyTrustForLaunch(
     () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
   );
   cfg.substituteReadOnly = resolved.marker;
+  // spawnCliBody normalizes the backend on a shallow CLONE of the init object,
+  // and restart/RPC callers can pass other clones. The dequeue trust gate
+  // (assertSubstituteReadOnlyExecutionTrust) and the MCP gateway host both read
+  // lastInitConfig, so mirror the resolved launch marker for the same session;
+  // otherwise a cold-start internal→unknown downgrade is compared against the
+  // stale internal snapshot and the first input is rejected before any CLI write.
+  if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
+    lastInitConfig.substituteReadOnly = resolved.marker;
+  }
   if (resolved.downgraded) log(`[substitute] cold launch downgraded internal snapshot to trust=${resolved.marker?.trust ?? 'unknown'}`);
 }
 
