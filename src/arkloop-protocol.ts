@@ -124,27 +124,15 @@ export function parseArkLoopModelsCatalog(stdout: string): ArkLoopParsedModelEnt
  * sandbox (Linux bwrap or macOS Seatbelt).
  *
  * BotMux injects `BOTMUX_SEND_RELAY` deterministically into every confined
- * child (per-bot oncall/scratch and global sandboxes). `BOTMUX_SANDBOX` may
- * also carry mode strings such as `oncall`, `scratch`, or `1`.
+ * child (per-bot oncall/scratch and global sandboxes). `BOTMUX_SANDBOX` is a
+ * host-side operator override, not proof that this runner is confined, so it
+ * is deliberately not consulted here.
  */
 export function isInsideOuterBotmuxSandbox(
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  if (env.ARKLOOP_NO_NESTED_SANDBOX === '1') return true;
-  if (typeof env.BOTMUX_SEND_RELAY === 'string' && env.BOTMUX_SEND_RELAY.trim().length > 0) {
-    return true;
-  }
-  const sandboxVal = env.BOTMUX_SANDBOX?.trim().toLowerCase();
-  if (
-    sandboxVal
-    && sandboxVal !== '0'
-    && sandboxVal !== 'false'
-    && sandboxVal !== 'off'
-    && sandboxVal !== 'none'
-  ) {
-    return true;
-  }
-  return false;
+  return env.ARKLOOP_NO_NESTED_SANDBOX === '1'
+    || (typeof env.BOTMUX_SEND_RELAY === 'string' && env.BOTMUX_SEND_RELAY.trim().length > 0);
 }
 
 export function buildArkLoopAcpArgs(opts: {
@@ -166,7 +154,7 @@ export function buildArkLoopAcpArgs(opts: {
       args.push('--yolo');
     }
   }
-  if (opts.extraArgs && opts.extraArgs.length > 0) {
+  if (!opts.disableCliBypass && opts.extraArgs && opts.extraArgs.length > 0) {
     args.push(...opts.extraArgs);
   }
   return args;

@@ -39641,7 +39641,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
 // Codex App deliberately does not use terminal OSC (PR #597): its signed
 // Unix-socket channel is independent of terminal/backend rendering.
 function hasMinimaxFinalControl(cliId: string | undefined, adapter?: Pick<CliAdapter, 'runnerFramedInput'> | null): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops'
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || cliId === 'arkloop'
     || (cliId === 'doubao' && adapter?.runnerFramedInput === true);
 }
 

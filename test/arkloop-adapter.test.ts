@@ -25,7 +25,10 @@ import {
   pickRejectPermissionOptionId,
   resolveArkLoopRunnerTimeoutMs,
 } from '../src/arkloop-protocol.js';
+import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
+import { MinimaxFinalReceiver } from '../src/services/minimax-final-control.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const tempDirs: string[] = [];
@@ -162,6 +165,20 @@ if (args[0] === 'acp' || args[0] === 'ma-acp') {
         });
         return;
       }
+      if (text.includes('LARGE_RESPONSE')) {
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: msg.params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: ('乙' + String.fromCharCode(0)).repeat(800_000) },
+            },
+          },
+        });
+        send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        return;
+      }
       send({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'read_file' } } });
       send({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' } } });
       send({ method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: \`reply(\${currentModel}/\${currentEffort}/img=\${imgCount}): \${text}\` } } } });
@@ -239,19 +256,19 @@ describe('arkloop-protocol pure helpers', () => {
       'gpt-6.2-astra',
     ]);
     expect(buildArkLoopAcpArgs({ ma: true, extraArgs: ['--safe'] })).toEqual(['ma-acp', '--yolo', '--safe']);
+    expect(buildArkLoopAcpArgs({
+      disableCliBypass: true,
+      extraArgs: ['--yolo', '--dangerously-bypass-approvals-and-sandbox'],
+    })).toEqual(['acp']);
   });
 
-  it('detects outer BotMux file sandbox across per-bot relay and mode env vars', () => {
+  it('detects outer BotMux file sandbox only from the actual child context', () => {
     expect(isInsideOuterBotmuxSandbox({})).toBe(false);
-    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: '0' })).toBe(false);
-    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'off' })).toBe(false);
-    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'false' })).toBe(false);
-    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'none' })).toBe(false);
     expect(isInsideOuterBotmuxSandbox({ BOTMUX_SEND_RELAY: '/tmp/botmux-relay-outbox' })).toBe(true);
-    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'oncall' })).toBe(true);
-    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: 'scratch' })).toBe(true);
-    expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: '1' })).toBe(true);
     expect(isInsideOuterBotmuxSandbox({ ARKLOOP_NO_NESTED_SANDBOX: '1' })).toBe(true);
+    for (const hostValue of ['0', 'off', 'false', 'none', 'oncall', 'scratch', '1', 'bogus']) {
+      expect(isInsideOuterBotmuxSandbox({ BOTMUX_SANDBOX: hostValue })).toBe(false);
+    }
   });
 
   it('clamps runner timeout and extracts ACP config options & permission choices', () => {
@@ -516,10 +533,79 @@ describe('arkloop-runner end-to-end ACP stdio execution', () => {
     });
     expect(restricted).toBe('perm=reject_once;args=acp');
 
+    const restrictedExtraArgs = await runPermissionProbe(['--disable-cli-bypass'], {
+      ARKLOOP_EXTRA_ARGS: '--yolo --dangerously-bypass-approvals-and-sandbox',
+    });
+    expect(restrictedExtraArgs).toBe('perm=reject_once;args=acp');
+
     // Case 2: default (bypass enabled) + outer sandbox relay -> disables nested inner sandbox & allows permission
     const sandboxedDefault = await runPermissionProbe([], {
       BOTMUX_SEND_RELAY: '/tmp/botmux-relay-outbox',
     });
     expect(sandboxedDefault).toBe('perm=allow_once;args=acp,--dangerously-bypass-approvals-and-sandbox');
+  });
+
+  it('settles a multi-megabyte answer once through the worker bounded final receiver', async () => {
+    const hasFinalControl = loadWorkerFunction<(cliId?: string, adapter?: { runnerFramedInput?: boolean }) => boolean>(
+      'hasMinimaxFinalControl', {},
+    );
+    expect(hasFinalControl('arkloop', { runnerFramedInput: true })).toBe(true);
+
+    const dir = makeTempDir('botmux-arkloop-large-final-');
+    const fakeBin = createFakeArkLoopBin(dir);
+    const { command, prefixArgs } = tsRunnerPrefix();
+    const child = spawn(command, [
+      ...prefixArgs,
+      resolve(REPO_ROOT, 'src/arkloop-runner.ts'),
+      '--session-id', 'sess-large-final',
+      '--arkloop-bin', fakeBin,
+      '--cwd', dir,
+      '--no-transport',
+    ], { cwd: REPO_ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+    const decoder = new RunnerControlDecoder();
+    const frameKinds: string[] = [];
+    const deliveries: Array<Record<string, unknown>> = [];
+    let finalEndPayload: Record<string, unknown> | undefined;
+    let stderr = '';
+    const receiver = new MinimaxFinalReceiver(payload => {
+      deliveries.push(payload);
+    }, undefined, () => 'ArkLoop');
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.stdout.on('data', chunk => {
+      decoder.push(chunk.toString('utf8'), true, body => {
+        const separator = body.indexOf(':');
+        const kind = body.slice(0, separator);
+        const payload = JSON.parse(Buffer.from(body.slice(separator + 1), 'base64').toString('utf8')) as Record<string, unknown>;
+        frameKinds.push(kind);
+        if (kind === 'final-end') finalEndPayload = payload;
+        if (kind === 'final' || kind.startsWith('final-')) {
+          receiver.accept(kind, payload, { turnId: 'large-turn', dispatchAttempt: 0 });
+        }
+      });
+    });
+    try {
+      const frame = Buffer.from(JSON.stringify({
+        type: 'message', content: 'LARGE_RESPONSE', replyTurnId: 'large-turn', replyDispatchAttempt: 0,
+      })).toString('base64');
+      child.stdin.write(`::botmux-arkloop:${frame}\n`);
+      const deadline = Date.now() + 20_000;
+      while (deliveries.length === 0) {
+        if (Date.now() > deadline) throw new Error(`large final did not settle: kinds=${frameKinds.slice(-20)}; stderr=${stderr}`);
+        await new Promise(r => setTimeout(r, 25));
+      }
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0].content).toBe(('乙' + String.fromCharCode(0)).repeat(800_000));
+      expect(deliveries[0].turnId).toBe('large-turn');
+      expect(deliveries[0].errorCode).toBeUndefined();
+      expect(frameKinds).toContain('final-start');
+      expect(frameKinds).toContain('final-chunk');
+      expect(frameKinds).toContain('final-end');
+      expect(frameKinds).not.toContain('final');
+      expect(finalEndPayload).toBeDefined();
+      receiver.accept('final-end', finalEndPayload!, { turnId: 'large-turn', dispatchAttempt: 0 });
+      expect(deliveries).toHaveLength(1);
+    } finally {
+      child.kill('SIGTERM');
+    }
   });
 });

@@ -26,6 +26,7 @@ import {
   type ArkLoopAcpContentBlock,
 } from './arkloop-protocol.js';
 import { createRunnerTerminal, parseRunnerFlags } from './runner-common.js';
+import { writeMinimaxFinal } from './services/minimax-final-control.js';
 import { errorMessage } from './utils/error-message.js';
 
 interface Args {
@@ -569,7 +570,7 @@ async function executeTurn(turn: QueuedTurn): Promise<void> {
       writeLine();
       writeLine(result.finalText);
     }
-    emitMarker('final', {
+    writeMinimaxFinal(output, {
       nativeTurnId: result.turnId,
       content: result.finalText,
       startedAtMs,
@@ -583,7 +584,7 @@ async function executeTurn(turn: QueuedTurn): Promise<void> {
     const completedAtMs = Date.now();
     const message = `ArkLoop runner error: ${errorMessage(err)}`;
     writeLine(message);
-    emitMarker('final', {
+    writeMinimaxFinal(output, {
       content: message,
       startedAtMs,
       completedAtMs,
