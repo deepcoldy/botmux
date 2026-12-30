@@ -504,6 +504,7 @@ import { migrateOverloadAlertAtStartup } from './services/overload-alert-migrati
 import * as messageQueue from './services/message-queue.js';
 import { emitHookEvent, emitHookEventLocal, evaluatePromptGate, HOOK_EVENTS, type HookEvent } from './services/hook-runner.js';
 import { cardClickOperatorIsBotOrApp, createCardClickTurnBinder } from './services/card-click-turn-bind.js';
+import { resolveCardClickTurnQuota } from './services/card-click-turn-runtime.js';
 import { setSessionLifecycleShutdown } from './services/session-lifecycle-hooks.js';
 import { setTurnResultRuntime } from './core/turn-result-runtime.js';
 
@@ -531,6 +532,7 @@ import {
   isMessageMentioningSelf,
   isTopicContextHintStillPending,
   recordTopicContextHintPending,
+  resolveBareSelfMentionPromptBody,
 } from './im/lark/topic-root-context.js';
 import { logger } from './utils/logger.js';
 import { errorMessage } from './utils/error-message.js';
@@ -1112,6 +1114,7 @@ import {
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
 import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
+import { setOpeningFollowerHandOver } from './core/opening-route.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -5714,7 +5717,13 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
-  const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined, trigger);
+  const current = resolveDaemonBotReadOnly(
+    ctx,
+    trigger?.readOnly !== undefined
+      || trigger?.sessionLane === 'read-only'
+      || ctx.personalSubstituteSessionLane === 'read-only',
+    trigger,
+  );
   const routed = ctx.botReadOnly;
   if (!current && !routed) return undefined;
   if (!current || !routed || current.lane !== routed.lane || current.readOnly !== routed.readOnly) {
@@ -5732,10 +5741,40 @@ function validateBotReadOnlyAdmission(
     return 'bot_readonly_session_lane_mismatch';
   }
   if (current.readOnly && !trigger) {
-    const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, { external: false, trust: 'internal' });
+    const turnTrust = ctx.personalSubstituteTrust
+      ?? (ctx.personalSubstituteSessionLane
+        ? { external: true, trust: 'unknown' as const }
+        : { external: false, trust: 'internal' as const });
+    const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, turnTrust);
     if (!admission.ok) return admission.reason;
   }
   if (!current.readOnly && ds.session.substituteReadOnly) return 'existing_read_only_session';
+  return undefined;
+}
+
+/** Daemon-side authority for bare group slash commands, which intentionally have
+ * no substituteTrigger. Recompute from the authenticated sender, live personal
+ * policy and fresh chat trust; the dispatcher's early ownership evidence is only
+ * a request and may have aged across routing and admission awaits. */
+async function validateBarePersonalSubstituteAdmission(ctx: RoutingContext): Promise<string | undefined> {
+  if (ctx.substituteTrigger || !ctx.personalSubstituteSessionLane) return undefined;
+  const evidence = ctx.personalSubstituteTrust;
+  const sender = ctx.botReadOnlySender;
+  if (!evidence || !sender || sender.senderType !== 'user') return 'personal_policy_changed';
+  const trust = await resolveSubstituteChatTrust(ctx.larkAppId, ctx.chatId, { forceRefresh: true });
+  const mode = resolveEffectiveSubstituteMode(ctx.larkAppId);
+  const policy = mode?.personalSubstitute;
+  if (!policy) return 'personal_policy_changed';
+  const admission = personalSubstituteTrustAdmission(policy, trust, {
+    ownerSender: isPersonalSubstituteOwnerSender(mode, sender),
+    scene: 'group',
+  });
+  if (!admission.allow) return 'external_chat_disabled';
+  const lane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, policy.tieredAccessEnabled);
+  if (lane !== ctx.personalSubstituteSessionLane
+      || trust.external !== evidence.external || trust.trust !== evidence.trust) {
+    return 'personal_policy_changed';
+  }
   return undefined;
 }
 
@@ -5761,7 +5800,13 @@ async function prepareSubstituteModeAdmission(
       const nativeGroup = source?.nativeGroup === true;
       const nativeDirect = nativeP2p || nativeGroup;
       if (nativeP2p && nativeGroup) return 'personal_inbound_changed';
-      if ((source?.ownerSelfChat || source?.p2pPeer) && personalBridgeInbound !== true) return 'personal_inbound_changed';
+      if (source?.unprefixedRequest && (nativeDirect || source.prefixedRequest || !source.reactionPluginId || !source.replyPlan
+          || (source.ownerSelfChat && trigger.ownerPolicy?.ownerSendSignature !== mode.ownerSendSignature))) {
+        return 'personal_inbound_changed';
+      }
+      if ((source?.ownerSelfChat || source?.p2pPeer || source?.unprefixedRequest) && personalBridgeInbound !== true) {
+        return 'personal_inbound_changed';
+      }
       if (source?.replyPlan) {
         const plan = planPersonalReplyForAdmission(mode.personalSubstitute, { ...source, chatId, chatType: evidence.chatType,
           messageId: evidence.messageId, ownerSelfChat: !!source.ownerSelfChat },
@@ -5892,6 +5937,7 @@ async function prepareSubstituteModeAdmission(
         ? { privateBotReactionEmoji: mode.personalSubstitute.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI }
         : {}),
       ...(personalBridgeInbound && (trigger.personalEvidence?.bridge?.prefixedRequest
+          || trigger.personalEvidence?.bridge?.unprefixedRequest
           || nativeDirectSource) && trigger.ownerPolicy?.replyFormat
         ? { replyFormat: trigger.ownerPolicy.replyFormat } : {}),
       personalOwner: {
@@ -5911,6 +5957,7 @@ async function prepareSubstituteModeAdmission(
             ...(trigger.personalEvidence.bridge.nativeP2p === true ? { nativeP2p: true as const } : {}),
             ...(trigger.personalEvidence.bridge.nativeGroup === true ? { nativeGroup: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
+            ...(personalBridgeInbound && trigger.personalEvidence.bridge.unprefixedRequest ? { unprefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.reactionPluginId
               ? { reactionPluginId: trigger.personalEvidence.bridge.reactionPluginId } : {}),
             rootMessageId: trigger.personalEvidence.bridge.rootMessageId,
@@ -5964,12 +6011,19 @@ async function prepareSubstituteModeAdmission(
 async function validateCurrentReadOnlySessionTrust(
   ds: DaemonSession,
   trigger?: RoutingContext['substituteTrigger'],
+  ctx?: Pick<RoutingContext, 'personalSubstituteSessionLane' | 'personalSubstituteTrust'>,
 ): Promise<string | undefined> {
   const marker = ds.session.substituteReadOnly;
   if (!marker || marker.external) return undefined;
-  const current = trigger?.readOnly ?? (marker.source === 'im-user-bridge'
-    ? marker
-    : await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId));
+  // Bridge markers carry per-turn authenticated evidence when a personal
+  // trigger exists. Bare WS commands have no trigger; re-probe chat trust so a
+  // stale internal marker cannot survive an internal -> external chat move.
+  const current = trigger?.readOnly
+    ?? (ctx?.personalSubstituteSessionLane
+      ? await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId)
+      : marker.source === 'im-user-bridge'
+        ? marker
+        : await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId));
   const admission = substituteReadOnlySessionAdmission(marker, current);
   return admission.ok ? undefined : admission.reason;
 }
@@ -7863,6 +7917,10 @@ export async function enforceMessageQuotaForCliInput(
       promptContent?: string;
       promptAttachments?: Array<{ type: string; name: string }>;
     }>;
+    /** Notified only for an explicit deny + handled:true verdict. Card-click
+     * admission uses this to preserve its nonce instead of treating a completed
+     * external handoff as a retryable denial. */
+    onPromptGateHandled?: () => void;
     /** 扣费成功后的不可变事实回调（协作准入 receipt 用）：当次 reason/quotaKey/实际
      *  consumed used。仅在本次扣费真正成功（含无限额 tracked=false 放行）时调用一次。
      *  提供的是**本次判定的事实快照**，不是事后重新 evaluateTalk。 */
@@ -8054,6 +8112,11 @@ export async function enforceMessageQuotaForCliInput(
       messageId, status: 'rejected', reason: 'prompt_submit_gate_denied',
       botAppId: larkAppId, chatId,
     });
+    // hook 声明自己接手了：消息没有丢，回执由它负责，再说「被拦截」反而误导。
+    if (gate.handled) {
+      opts?.onPromptGateHandled?.();
+      return false;
+    }
     // 明确告诉用户被拦了。静默丢弃在这里是最坏选项：用户有权限、消息也没超额，
     // 却凭空消失，只能反复重发。（内置权限模型的静默丢弃是另一回事——那里
     // 沉默本身是为了不向未授权者泄露 bot 的存在。）
@@ -10098,6 +10161,7 @@ async function handlePrivateChatMenuClick(
     cliDisplayName: cliId => getCliDisplayName((cliId ?? 'claude-code') as CliId),
     canRunCommand: (command, openId, unionId, chat) =>
       humanCanRunDaemonCommand(larkAppId, chat?.chatId ?? '', openId, unionId, command, 'p2p'),
+    coordinationPrimary: coordinationModeIsPrimary(),
     reply: ({ openId, chat, content, msgType }) =>
       replyPrivateChatMenu(larkAppId, openId, chat, content, msgType),
     execute: input => executePrivateChatMenuCommand(larkAppId, input),
@@ -11523,7 +11587,7 @@ const cardClickTurns = createCardClickTurnBinder({
   // the same prompt.submit gate and per-user quota charge run before delivery.
   // Generic card clicks keep their canOperate gate and never reach this hook.
   enforceTurnQuota: ({ larkAppId, chatId, anchor, senderOpenId, memberUnionId, messageId, prompt }) =>
-    enforceMessageQuotaForCliInput(
+    resolveCardClickTurnQuota(onHandled => enforceMessageQuotaForCliInput(
       larkAppId,
       chatId,
       senderOpenId,
@@ -11533,8 +11597,8 @@ const cardClickTurns = createCardClickTurnBinder({
       memberUnionId,
       'p2p',
       false,
-      { promptContent: prompt },
-    ),
+      { promptContent: prompt, onPromptGateHandled: onHandled },
+    )),
 });
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 
@@ -29734,6 +29798,12 @@ function releaseQueuedActivationReservationNow(ds: DaemonSession, acknowledgedTo
   return true;
 }
 
+setOpeningFollowerHandOver(ds => {
+  void releaseQueuedActivationReservation(ds).then(released => {
+    if (!released) scheduleQueuedActivationTailReleaseRetry(ds);
+  }, () => scheduleQueuedActivationTailReleaseRetry(ds));
+});
+
 export const __testOnly_releaseQueuedActivationReservation = releaseQueuedActivationReservation;
 export const __testOnly_admitFollowerBehindOpening = admitFollowerBehindOpening;
 
@@ -33753,6 +33823,8 @@ async function startInitialPassthroughSession(args: {
   botReadOnly?: RoutingContext['botReadOnly'];
   /** Authenticated lane for bare slash commands without substituteTrigger. */
   personalSubstituteSessionLane?: RoutingContext['personalSubstituteSessionLane'];
+  /** Trust evidence for a bare slash command without substituteTrigger. */
+  personalSubstituteTrust?: RoutingContext['personalSubstituteTrust'];
   substituteReplyAsOwner?: boolean;
   /** Bot-locked union_id (quota gate's teamBot leg — bot senders only). */
   senderUnionId?: string;
@@ -33848,6 +33920,7 @@ async function startInitialPassthroughSession(args: {
     substituteTrigger,
     botReadOnly: args.botReadOnly,
     personalSubstituteSessionLane: args.personalSubstituteSessionLane,
+    personalSubstituteTrust: args.personalSubstituteTrust,
   });
   if (args.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = args.personalSubstituteSessionLane;
@@ -35144,6 +35217,10 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
 }
 
 async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
+  // Bare personal commands must pass fresh admission before callback handling,
+  // saved workflows, observations or any other command side effect.
+  const barePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (barePersonalRejection) { await rejectSubstituteAdmission(ctx, barePersonalRejection); return; }
   // Callback paste-back is login bookkeeping, not a task. Intercept it before
   // feedback/fork handling and, in particular, before p2pMode=group preflight,
   // reservation, quota charging, group creation, or CLI startup.
@@ -36029,6 +36106,20 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   });
   const topicThreadContext = topicContextResult.topicHint;
   const bareMentionContext = topicContextResult.bareMentionHint;
+  // Bare @mention 的寻址 token 只用于路由，不应作为用户正文进入 CLI 输入框
+  // （Codex 等 TUI 会把末尾的 `@机器人名` 当文件/技能补全触发，回车被补全菜单
+  // 吃掉而 submit_unconfirmed）。仅在 bare 判定成立且引导 hint 确实下发时，按
+  // 结构化 mention 身份剥掉本 bot 的 @；zero-injection / suppressed 车道无 hint，
+  // 保持原文与既有契约，绝不发送空正文。
+  const bareSelfMentionPromptContent = resolveBareSelfMentionPromptBody({
+    content,
+    bareSelfMention,
+    bareMentionHint: bareMentionContext,
+    msgType: parsed.msgType,
+    rawPostContent: parsed.rawPostContent,
+    mentions: followupMentions,
+    self: { botOpenId: selfBotForHeader.botOpenId, larkAppId },
+  });
   const newTopicZeroInjection = zeroPromptInjectionForBot(larkAppId);
   const newTopicRefusalHint = refusals?.length
     ? (newTopicZeroInjection
@@ -36041,7 +36132,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     + (workflowGrillPrompt ?? '');
   const basePromptContent = newTopicZeroInjection
     ? zeroPromptTaskContent(content, larkAppId, parsed.rootId ?? parsed.messageId)
-    : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + content;
+    : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + bareSelfMentionPromptContent;
   const promptContent = newTopicRefusalHint ? `${basePromptContent}\n\n${newTopicRefusalHint}` : basePromptContent;
 
   // Resolve sender identity for <sender> tag injection. The first call to
@@ -36227,6 +36318,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     substituteTrigger,
     botReadOnly: ctx.botReadOnly,
     personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+    personalSubstituteTrust: ctx.personalSubstituteTrust,
   });
   if (ctx.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -36947,6 +37039,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           substitute: !!substituteTrigger, substituteTrigger,
           botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          personalSubstituteTrust: ctx.personalSubstituteTrust,
           substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
@@ -37049,6 +37142,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         substituteTrigger,
         botReadOnly: ctx.botReadOnly,
         personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+        personalSubstituteTrust: ctx.personalSubstituteTrust,
         creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
           trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
       });
@@ -38504,6 +38598,10 @@ async function handleThreadReplyAdmittedInner(
   replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
+  // As in new-topic admission, no saved workflow or other command side effect
+  // may run before fresh bare-personal evidence has been accepted.
+  const initialBarePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (initialBarePersonalRejection) { await rejectSubstituteAdmission(ctx, initialBarePersonalRejection); return; }
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   const turnInputOrder = nextTurnInputOrder();
   if (ctx.secretaryOrigin) {
@@ -39337,7 +39435,7 @@ async function handleThreadReplyAdmittedInner(
   const initialBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
   if (initialBotReadOnlyRejection) { await rejectSubstituteAdmission(ctx, initialBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
-    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
+    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger, ctx);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
   // Slash commands can create/fork sessions. Execute them only after the live
@@ -39757,10 +39855,12 @@ async function handleThreadReplyAdmittedInner(
     }
     await rejectSubstituteAdmission(ctx, rejection);
   };
+  const resumedBarePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (resumedBarePersonalRejection) { await rejectPostContinuityAdmission(resumedBarePersonalRejection); return; }
   const resumedBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
   if (resumedBotReadOnlyRejection) { await rejectPostContinuityAdmission(resumedBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
-    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
+    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger, ctx);
     if (rejection) { await rejectPostContinuityAdmission(rejection); return; }
   }
   if (substituteTrigger && dsPre) {
@@ -39829,11 +39929,23 @@ async function handleThreadReplyAdmittedInner(
   const baseQuoteAndBotContext = threadTopicContextResult.topicHint + quoteHint + threadTopicContextResult.bareMentionHint + botSenderPrefix + reportHint;
   const initialCodexAppMessageContext = zeroInjection ? ''
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
+  // 与 handleNewTopic 同一处理：bare @ 仅用于寻址，hint 下发后按结构化身份剥掉
+  // taskText 末尾的本 bot @，避免 Codex 等 TUI 的 @ 补全菜单吞掉回车。zero-injection
+  // / suppressed 车道无 bareMentionHint，helper 原样返回 taskText，不发空正文。
+  const bareSelfMentionTaskText = resolveBareSelfMentionPromptBody({
+    content: taskText,
+    bareSelfMention: threadBareSelfMention,
+    bareMentionHint: threadTopicContextResult.bareMentionHint,
+    msgType: parsed.msgType,
+    rawPostContent: parsed.rawPostContent,
+    mentions: parsed.mentions,
+    self: threadSelf,
+  });
   let promptContent = workflowPrompt !== undefined
     ? initialCodexAppMessageContext + initialCodexAppApplicationContext + workflowPrompt
     : zeroInjection
       ? zeroPromptTaskContent(taskText, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
-      : baseQuoteAndBotContext + initialCodexAppApplicationContext + taskText;
+      : baseQuoteAndBotContext + initialCodexAppApplicationContext + bareSelfMentionTaskText;
 
   // Reserve an existing worker:null owner before ANY post-routing await.
   // withBotTurnAdmission permits concurrent turns, so two
@@ -40590,6 +40702,7 @@ async function handleThreadReplyAdmittedInner(
       substituteTrigger,
       botReadOnly: ctx.botReadOnly,
       personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+      personalSubstituteTrust: ctx.personalSubstituteTrust,
     });
     if (ctx.personalSubstituteSessionLane) {
       session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -42870,6 +42983,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           substitute: !!substituteTrigger, substituteTrigger,
           botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          personalSubstituteTrust: ctx.personalSubstituteTrust,
           substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
@@ -43087,6 +43201,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
           botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          personalSubstituteTrust: ctx.personalSubstituteTrust,
           substituteTrigger,
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),
@@ -49954,6 +50069,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const ownerSendPlatformGate = createOwnerSendPlatformGate({
     readOwner: () => {
       try {
+        const bot = getBot(cfg.larkAppId).config;
+        if (bot.nativeOwnerSendEnabled === false) return undefined;
         const openId = getOwnerOpenId(cfg.larkAppId);
         return openId ? { openId } : undefined;
       } catch {
@@ -49964,6 +50081,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     probe: async unionId => {
       try {
         const bot = getBot(cfg.larkAppId).config;
+        if (bot.nativeOwnerSendEnabled === false) return undefined;
         const platformUrl = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
         const binding = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
         return binding ? await probeLarkCapabilities({ unionId }, { binding, timeoutMs: 5_000 }) : undefined;

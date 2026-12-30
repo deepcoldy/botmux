@@ -249,6 +249,7 @@ describe('AI Twin settings visual evidence', () => {
       expect(await page.locator('[data-testid="personal-substitute-custom-prompt"]').isVisible()).toBe(false);
       expect(await page.locator('[data-action="personal-substitute-tiered"]').count()).toBe(0);
       expect(await page.locator('[data-action="personal-substitute-read-only"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').count()).toBe(0);
       const policySummary = page.locator('[data-testid="personal-substitute-guest-policy"]:visible').first();
       await expect.poll(() => policySummary.getAttribute('data-policy')).toBe('tiered');
       expect(await policySummary.locator('[data-testid="personal-substitute-guest-policy-open"]').getAttribute('href'))
@@ -738,6 +739,7 @@ describe('AI Twin dual-transport visual evidence', () => {
     { scenario: 'platform-unauthorized', state: 'degraded', follow: false, supported: true, authorized: false, ownerComplete: true },
     { scenario: 'platform-probe-failed', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
     { scenario: 'platform-unsupported', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
+    { scenario: 'platform-unbound', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
   ] as const;
   const cases = scenarios.flatMap(scenario => (['light', 'dark'] as const).flatMap(theme => [
     { ...scenario, theme, label: 'desktop', width: 1440, height: 1200 },
@@ -756,15 +758,18 @@ describe('AI Twin dual-transport visual evidence', () => {
       const card = page.locator('#settings-personal-substitute');
       const platform = page.locator(`[data-testid="personal-substitute-platform"][data-platform-state="${state}"]`);
       await platform.waitFor({ state: 'visible' });
-      expect(await platform.getAttribute('data-platform-bound')).toBe('true');
+      expect(await platform.getAttribute('data-platform-bound')).toBe(String(scenario !== 'platform-unbound'));
       expect(await platform.getAttribute('data-platform-deployed')).toBe('true');
       expect(await platform.getAttribute('data-send-as-user')).toBe(String(supported));
       expect(await platform.getAttribute('data-user-authorized')).toBe(String(authorized));
       expect(await platform.getAttribute('data-owner-identity-complete')).toBe(String(ownerComplete));
-      expect(await platform.textContent()).toContain('不覆盖无 Bot 群和个人私聊');
+      expect(await platform.textContent()).toContain(zh['settings.personalSubstitutePlatformCoverage']);
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').count()).toBe(0);
-      expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').getAttribute('data-enabled')).toBe(String(follow));
-      if (!follow) expect(await page.locator('[data-testid="personal-substitute-follow-open"]').isVisible()).toBe(true);
+      expect(await card.getByTestId('personal-substitute-main-grid').locator('[data-testid="personal-substitute-owner-follow"]').count()).toBe(0);
+      const advanced = await openAdvanced(page);
+      expect(await advanced.locator('[data-testid="personal-substitute-owner-follow"]').getAttribute('data-enabled')).toBe(String(follow));
+      if (!follow) expect(await advanced.locator('[data-testid="personal-substitute-follow-open"]').isVisible()).toBe(true);
+      await closeAdvanced(page);
       if (!authorized) expect(await page.locator('[data-testid="personal-substitute-save"]').isDisabled()).toBe(true);
       if (scenario === 'platform-ready') {
         const toggle = card.locator('[data-action="personal-substitute-hours"]');
@@ -817,9 +822,16 @@ describe('AI Twin dual-transport visual evidence', () => {
         expect(await page.locator('[data-testid="personal-substitute-platform-retry"]').isVisible()).toBe(true);
         expect(await page.locator('[data-testid="personal-substitute-platform-error"]').textContent()).toContain('invalid_response');
         expect(await platform.textContent()).not.toContain('平台授权应用未开通 im:message.send_as_user');
+        expect(await page.locator('[data-testid="personal-substitute-group-reply-fallback"]').count()).toBe(0);
       }
-      if (scenario === 'platform-unsupported') {
+      if (scenario === 'platform-unsupported' || scenario === 'platform-unbound') {
+        const fallback = page.locator('[data-testid="personal-substitute-group-reply-fallback"]');
+        await fallback.waitFor({ state: 'visible' });
+        expect(await fallback.locator('[data-testid="personal-substitute-group-reply-fallback-open"]').getAttribute('href'))
+          .toBe('#/bot-defaults?bot=cli_demo_target&section=substitute');
         expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').count()).toBe(0);
+      } else {
+        expect(await page.locator('[data-testid="personal-substitute-group-reply-fallback"]').count()).toBe(0);
       }
       const geometry = await card.evaluate(element => {
         const rows = [...element.querySelectorAll<HTMLElement>('.personal-substitute-platform-probe > div')];

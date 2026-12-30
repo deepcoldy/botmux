@@ -58,6 +58,23 @@ describe('Bot readonly session birth persistence', () => {
     });
   });
 
+  it('freezes external bare-command trust in the initial read-only row', () => {
+    const created = store.createSession('oc_chat', 'om_bare_external', '/status', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      personalSubstituteSessionLane: 'read-only',
+      botReadOnly: { active: true, readOnly: true, lane: 'read-only' },
+      personalSubstituteTrust: { external: true, trust: 'external' },
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored.readOnlySessionLane).toBe('read-only');
+    expect(restored.substituteReadOnly).toMatchObject({
+      schemaVersion: 1,
+      external: true,
+      trust: 'external',
+    });
+  });
+
   it('persists a readonly marker and all-off grants when only guestToolPolicy is configured', () => {
     registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'readonly' });
     const created = store.createSession('oc_chat', 'om_guest_only', 'scheduled task', 'group', 'thread', { source: 'ordinary-feishu' });

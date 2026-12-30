@@ -13,7 +13,11 @@ import { isTopicHeader, isTopicHeaderError, parseTopicHeader } from '../src/core
 import { isLegacyTemplateCommand, parseWorkflowGrillTrigger } from '../src/im/lark/workflow-slash-command.js';
 import { PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH as CAP } from '../src/core/plugins/im-user-bridge/protocol.js';
 import { buildNewTopicCliInput } from '../src/core/session-manager.js';
-import { buildInboundTopicContext, isBareSelfMention } from '../src/im/lark/topic-root-context.js';
+import {
+  buildInboundTopicContext,
+  isBareSelfMention,
+  resolveBareSelfMentionPromptBody,
+} from '../src/im/lark/topic-root-context.js';
 
 const NOW = Date.parse('2026-12-23T00:00:00Z');
 const mode = composeEffectiveSubstituteMode('cli_target', {
@@ -105,6 +109,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   isLegacyTemplateCommand,
   mentionOpeningBotConfig: (config: any) => config,
   prepareSubstituteModeAdmission: async () => undefined,
+  validateBarePersonalSubstituteAdmission: async () => undefined,
   validateBotReadOnlyAdmission: () => undefined,
   isTMatesSelection: () => false,
   executeNewTopicSlash: async () => false,
@@ -131,6 +136,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   secretaryV2ApplicationContext: async () => '',
   isBareSelfMention,
   buildInboundTopicContext,
+  resolveBareSelfMentionPromptBody,
   groupContextReadPolicy: () => 'strict',
   zeroPromptTaskContent: (text: string) => text,
   tr: (key: string) => key,

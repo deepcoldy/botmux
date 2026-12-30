@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { WebTerminalInputWireState, type WebTerminalInputController } from '../src/core/web-terminal-input-controller.js';
+import { beginIdleCompaction } from '../src/services/claude-idle-compaction.js';
 import { terminalInputSubmits } from '../src/adapters/cli/tui-input.js';
 import { drainTranscript, splitTranscriptEventsByCutoff, trailingAssistantText, type TranscriptEvent, ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
 import { BridgeTurnQueue, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
@@ -93,6 +94,8 @@ function compactionWorker(relocate: () => Located = () => 'none', movedLive?: ()
     webTerminalSubmitGeneration: 0,
     lastWrittenCliInput: undefined,
     claudeCompactionInputSnapshot: undefined,
+    beginIdleCompaction,
+    pendingMessages: [],
     terminalInputSubmits,
     blindTurnNeedsNotice,
     cliName: () => 'Claude',
