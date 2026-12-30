@@ -1595,6 +1595,79 @@ describe('durable-session-primary hardening', () => {
       }
     });
 
+    it('rejects a same-generation usage report from a different usage generation', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        live.remoteRunnerUsage = {
+          generation: 6, snapshot: { context: null, tokens: { in: 99, out: 1 } },
+        };
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_next'), session: live });
+        const saved = parseDurablePrimarySessionRecord(records.get(key)!).session;
+        expect(saved.remoteRunnerUsage).toEqual(remoteFields(5).remoteRunnerUsage);
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('clears todos omitted after the observed list reached remaining zero', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        live.openTodos = {
+          total: 1, done: 1, remaining: 0, hasInProgress: false, items: [],
+        };
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_zero'), session: live });
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.openTodos?.remaining).toBe(0);
+        // worker-pool clears the completed list instead of keeping the zero-remaining object.
+        live.openTodos = undefined;
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_clear'), session: live });
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.openTodos).toBeUndefined();
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('does not reintroduce a recovered marker on the observed lane after it was cleared', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        clearRecoveredRemoteTurnMarker(live);
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_clear'), session: live });
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.lastFailedTurn?.recoveredRemoteTurn)
+          .toBeUndefined();
+        // A late recovery replay on the same object re-marks the identical failure record.
+        live.lastFailedTurn = { ...live.lastFailedTurn!, recoveredRemoteTurn: true };
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_replay'), session: live });
+        const saved = parseDurablePrimarySessionRecord(records.get(key)!).session;
+        expect(saved.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('keeps canonical owners when the observed snapshot omits the owner list', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        const owners = live.activeTurnOwners;
+        live.activeTurnOwners = undefined;
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_omit'), session: live });
+        const saved = parseDurablePrimarySessionRecord(records.get(key)!).session;
+        expect(saved.activeTurnOwners).toEqual(owners);
+      } finally {
+        await facade.stop();
+      }
+    });
+
     it('allows an initial binding and metadata updates within one generation', async () => {
       const { store, records } = fakeStore();
       const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
