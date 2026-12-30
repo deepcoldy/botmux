@@ -20,8 +20,9 @@
  * runMaintenanceTick is pure over its injected deps (unit tested); the rest is
  * production wiring.
  */
-import { execSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execSync, spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { config } from '../config.js';
@@ -50,7 +51,7 @@ import {
   UnsupportedGlobalInstallError,
   type GlobalInstallPlan,
 } from '../utils/global-install.js';
-import { withFileLockSync } from '../utils/file-lock.js';
+import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { redactChildEnv, scrubWorkflowWorkerEnv, stripDashboardH5Env, stripPeerForwardEnv } from '../utils/child-env.js';
 import { isStandaloneBinary } from './self-spawn.js';
 import {
@@ -89,6 +90,16 @@ export interface PendingRestartState {
   lastDeferredLogAt?: string;
 }
 
+export interface RestartTargetProbe {
+  /** Actual target version, or '' when the probe is inconclusive. */
+  version: string;
+  /**
+   * Set when the executable selected by resolveRestartInvocation was itself
+   * probed. The restart handoff reuses this exact self-dispatching target.
+   */
+  executable?: string;
+}
+
 export interface MaintenanceState {
   /** Local date the auto-update run was last handled (fired or skipped). */
   autoUpdate?: { lastDate: string };
@@ -110,8 +121,15 @@ export interface MaintenanceDeps {
   writeState: (s: MaintenanceState) => void;
   anyBusy: () => boolean;
   isLocalDev: () => boolean;
+  /** False after the maintenance loop stops while an async target probe is pending. */
+  shouldContinue?: () => boolean;
   /** Serialize the complete install → optional restart handoff. */
   withUpdateLock: (fn: () => void) => void;
+  /**
+   * Async variant used only for pending-restart target verification. The binary
+   * probe must not block the primary daemon's event loop while this lock is held.
+   */
+  withPendingRestartLock: <T>(fn: () => Promise<T>) => Promise<T>;
   /** Current on-disk botmux version (read fresh — changes after runUpdate). */
   currentVersion: () => string;
   /**
@@ -123,6 +141,13 @@ export interface MaintenanceDeps {
    * `currentVersion()` when omitted.
    */
   runningVersion?: () => string;
+  /**
+   * Probe the actual restart target while holding the pending-restart lock. This
+   * must observe the disk or execute the selected replacement, not report the
+   * running process's baked version. An empty `version` is inconclusive and is
+   * retained for a later tick rather than restarting onto an unverified target.
+   */
+  readRestartTargetVersion: (pending: PendingRestartState) => Promise<RestartTargetProbe>;
   /** Updates the owning npm/pnpm/Bun global install (download/install only). */
   runUpdate: () => void;
   /**
@@ -163,8 +188,8 @@ export interface MaintenanceDeps {
    */
   latestVersion?: () => string | null;
   writeIntent: (intent: RestartIntent) => void;
-  /** Spawn a detached `botmux restart` (this process is then killed by pm2). */
-  triggerRestart: () => void;
+  /** Spawn a detached `botmux restart` (this process is then killed by the supervisor). */
+  triggerRestart: (verifiedExecutable?: string) => void;
   log?: (msg: string) => void;
 }
 
@@ -229,7 +254,114 @@ function shouldLogPendingDeferral(pending: PendingRestartState, nowMs: number): 
   return nowMs - lastLogMs >= PENDING_RESTART_LOG_INTERVAL_MS;
 }
 
-export function runMaintenanceTick(deps: MaintenanceDeps): void {
+function deferPendingRestartForBusy(
+  deps: MaintenanceDeps,
+  state: MaintenanceState,
+  pending: PendingRestartState,
+  log: (msg: string) => void,
+): void {
+  const nowMs = deps.now();
+  const nowIso = new Date(nowMs).toISOString();
+  pending.deferredCount += 1;
+  pending.lastDeferredAt = nowIso;
+  if (shouldLogPendingDeferral(pending, nowMs)) {
+    pending.lastDeferredLogAt = nowIso;
+    log(
+      `auto-update: pending restart ${pending.oldVersion} → ${pending.newVersion} still deferred `
+      + `(session busy, deferred ${pending.deferredCount} times)`,
+    );
+  }
+  state.pendingRestart = pending;
+  deps.writeState(state);
+}
+
+type PendingFlushOutcome = 'restart' | 'busy' | 'retry' | 'clear' | 'auto-restart-disabled' | 'cancelled';
+
+async function flushPendingRestart(
+  deps: MaintenanceDeps,
+  state: MaintenanceState,
+  pending: PendingRestartState,
+  log: (msg: string) => void,
+): Promise<void> {
+  let outcome: PendingFlushOutcome | 'error';
+  let targetVersion = '';
+  let restartError: unknown;
+  try {
+    outcome = await deps.withPendingRestartLock(async (): Promise<PendingFlushOutcome> => {
+      if (deps.shouldContinue && !deps.shouldContinue()) return 'cancelled';
+      const target = await deps.readRestartTargetVersion(pending);
+      // The executable probe may wait up to its timeout. Stopping the maintenance
+      // loop or a turn that became busy in that window must cancel this handoff.
+      if (deps.shouldContinue && !deps.shouldContinue()) return 'cancelled';
+      // The tick's initial config may be stale after a long executable probe.
+      // Production readConfig bypasses the global 2s TTL for this re-read.
+      const currentCfg = deps.readConfig();
+      if (!currentCfg?.autoUpdate?.enabled) return 'cancelled';
+      if (!currentCfg.autoRestart?.enabled) return 'auto-restart-disabled';
+      if (deps.anyBusy()) return 'busy';
+      targetVersion = target.version;
+      if (!targetVersion || !parseVersion(targetVersion)) return 'retry';
+      if (!isPendingRestartSatisfied(targetVersion, pending)) return 'clear';
+      deps.writeIntent({
+        kind: 'update',
+        oldVersion: pending.oldVersion,
+        // An out-of-band upgrade may have moved the target past the version
+        // recorded by the original install; report what will actually boot.
+        newVersion: targetVersion,
+        at: new Date(deps.now()).toISOString(),
+      });
+      // Reuse the exact executable that was just probed. For the manifest-only
+      // Node fallback this is undefined and the ordinary invocation is retained.
+      deps.triggerRestart(target.executable);
+      return 'restart';
+    });
+  } catch (e) {
+    outcome = 'error';
+    restartError = e;
+  }
+
+  if (outcome === 'cancelled') return;
+  if (outcome === 'busy') {
+    deferPendingRestartForBusy(deps, state, pending, log);
+    return;
+  }
+  if (outcome === 'retry') {
+    // An inconclusive probe is transient by default: never restart onto an
+    // unknown target, but retain the record so a later tick can retry.
+    const nowMs = deps.now();
+    if (shouldLogPendingDeferral(pending, nowMs)) {
+      pending.lastDeferredLogAt = new Date(nowMs).toISOString();
+      state.pendingRestart = pending;
+      deps.writeState(state);
+      log(`auto-update: cannot verify restart target for ${pending.oldVersion} → ${pending.newVersion}; will retry`);
+    }
+    return;
+  }
+  if (outcome === 'auto-restart-disabled') {
+    delete state.pendingRestart;
+    deps.writeState(state);
+    log(`auto-update: cleared pending restart to ${pending.newVersion} (auto-restart disabled)`);
+    return;
+  }
+  if (outcome === 'clear') {
+    // A confirmed rollback/replacement cancels the old install generation.
+    // running===oldVersion alone is ambiguous after an external rollback; the
+    // actual target probe distinguishes it from the normal old-process case.
+    delete state.pendingRestart;
+    deps.writeState(state);
+    log(`auto-update: cleared pending restart to ${pending.newVersion} (installed target is now ${targetVersion})`);
+    return;
+  }
+  if (outcome === 'error') {
+    log(`auto-update: pending restart to ${targetVersion || pending.newVersion} failed: ${restartError instanceof Error ? restartError.message : restartError}`);
+    return;
+  }
+  delete state.pendingRestart;
+  deps.writeState(state);
+  log(`auto-update: fleet idle, restarting to apply ${pending.oldVersion} → ${targetVersion}`);
+}
+
+export function runMaintenanceTick(deps: MaintenanceDeps): void | Promise<void> {
   const cfg = deps.readConfig();
   if (!cfg?.autoUpdate?.enabled) return; // auto-restart has no schedule of its own
 
@@ -259,42 +391,10 @@ export function runMaintenanceTick(deps: MaintenanceDeps): void {
       deps.writeState(state);
       log('auto-update: cleared pending restart on local-dev install');
     } else if (deps.anyBusy()) {
-      const nowIso = new Date(now).toISOString();
-      pending.deferredCount += 1;
-      pending.lastDeferredAt = nowIso;
-      if (shouldLogPendingDeferral(pending, now)) {
-        pending.lastDeferredLogAt = nowIso;
-        log(
-          `auto-update: pending restart ${pending.oldVersion} → ${pending.newVersion} still deferred `
-          + `(session busy, deferred ${pending.deferredCount} times)`,
-        );
-      }
-      state.pendingRestart = pending;
-      deps.writeState(state);
+      deferPendingRestartForBusy(deps, state, pending, log);
       return;
     } else {
-      const nowIso = new Date(now).toISOString();
-      let restartFailed = false;
-      try {
-        deps.withUpdateLock(() => {
-          deps.writeIntent({
-            kind: 'update',
-            oldVersion: pending.oldVersion,
-            newVersion: pending.newVersion,
-            at: nowIso,
-          });
-          deps.triggerRestart();
-        });
-      } catch (e) {
-        restartFailed = true;
-        log(`auto-update: pending restart to ${pending.newVersion} failed: ${e instanceof Error ? e.message : e}`);
-      }
-      if (!restartFailed) {
-        delete state.pendingRestart;
-        deps.writeState(state);
-        log(`auto-update: fleet idle, restarting to apply ${pending.oldVersion} → ${pending.newVersion}`);
-      }
-      return;
+      return flushPendingRestart(deps, state, pending, log);
     }
   }
 
@@ -716,17 +816,88 @@ export function resolveRestartInvocation(
 }
 
 /**
+ * Execute the on-disk restart candidate and return its reported version, or ''
+ * when it cannot be executed or does not produce output. Unlike botmuxVersionAt,
+ * this observes replacement bytes rather than the running process's baked value.
+ */
+export function probeBinaryRestartTargetVersion(target: string): string {
+  const result = spawnSync(target, ['--version'], {
+    encoding: 'utf-8',
+    timeout: 30_000,
+    env: { ...redactChildEnv(process.env), BOTMUX_INSTALL_PROBE: '1' },
+  });
+  return result.error || result.status !== 0 ? '' : result.stdout.trim();
+}
+
+/** Async counterpart for the primary daemon: never block its event loop on a child. */
+export function probeBinaryRestartTargetVersionAsync(target: string): Promise<string> {
+  return new Promise(resolve => {
+    execFile(target, ['--version'], {
+      encoding: 'utf-8',
+      timeout: 30_000,
+      maxBuffer: 64 * 1024,
+      windowsHide: true,
+      env: { ...redactChildEnv(process.env), BOTMUX_INSTALL_PROBE: '1' },
+    }, (error, stdout) => {
+      resolve(error ? '' : stdout.trim());
+    });
+  });
+}
+
+/**
+ * Strict package-manifest read for pending restart validation. diskVersionAt's
+ * historical '0.0.0' means missing/corrupt/unreadable, not a confirmed rollback.
+ */
+export async function readPackageRestartTargetVersion(packageRoot: string): Promise<string> {
+  try {
+    const pkg = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf-8'));
+    if (!pkg || typeof pkg.version !== 'string') return '';
+    const version = pkg.version.trim();
+    return version && version !== '0.0.0' ? version : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Probe exactly what the restart invocation will execute. A launcher is itself
+ * the target (for both Node and compiled installs); only the no-launcher Node
+ * fallback uses the package manifest. The verified executable is returned so the
+ * restart handoff can reuse it instead of resolving a different target later.
+ */
+export async function probeRestartTargetVersion(input: {
+  standalone: boolean;
+  execPath: string;
+  shape: BinaryInstallShape;
+  launcherPath: string;
+  launcherExists: boolean;
+  localDev: boolean;
+  packageRoot: string;
+}): Promise<RestartTargetProbe> {
+  const invocation = resolveRestartInvocation(
+    input.standalone,
+    input.execPath,
+    input.shape,
+    input.launcherPath,
+    input.launcherExists,
+    input.localDev,
+  );
+  if (invocation.selfDispatching) {
+    return {
+      version: await probeBinaryRestartTargetVersionAsync(invocation.executable),
+      executable: invocation.executable,
+    };
+  }
+  return { version: await readPackageRestartTargetVersion(input.packageRoot) };
+}
+
+/**
  * 校验待重启目标仍是可用的官方二进制，返回它实际报告的版本。精确匹配是安装后的
  * 常态；若重启前被带外升级（如手动跑了更新的 install.sh），接受不低于预期的版
  * 本并交调用方刷新 pending；更旧、无法执行或不报告合法 semver 版本一律拒绝。
  */
 export function verifyBinaryRestartTarget(update: { target: string; version: string }): string {
-  const result = spawnSync(update.target, ['--version'], {
-    encoding: 'utf-8',
-    timeout: 30_000,
-    env: { ...redactChildEnv(process.env), BOTMUX_INSTALL_PROBE: '1' },
-  });
-  const actual = result.error || result.status !== 0 ? '' : result.stdout.trim();
+  const actual = probeBinaryRestartTargetVersion(update.target);
   if (actual && compareVersions(actual, update.version) >= 0) return actual;
   throw new Error(`待重启的二进制未通过版本校验：${update.target}（预期不低于 ${update.version}，实际 ${actual || '无法执行'}）`);
 }
@@ -804,12 +975,12 @@ export function spawnDetachedRestart(
 /**
  * Perform a binary self-replace in a CHILD process and block until it finishes.
  *
- * WHY A CHILD AND NOT AN `await` HERE: `runMaintenanceTick` is synchronous and
- * runs inside `withFileLockSync`, so it cannot await the download. Re-execing this
+ * WHY A CHILD AND NOT AN `await` HERE: the immediate install path deliberately
+ * remains synchronous and runs inside `withFileLockSync`, so it cannot await the
+ * download. Re-execing this
  * same binary with a hidden `__self-update` subcommand keeps the lock semantics
  * byte-identical to the package-manager branch (spawn one child, wait, throw on a
- * non-zero exit) without turning the whole tick async — which would change the
- * locking shape for the npm path too, the one that is currently working.
+ * non-zero exit), preserving the npm path's existing synchronous locking shape.
  *
  * Returns the version that was installed (printed by the child on its last line),
  * or '' when the child reported success without a parseable version.
@@ -848,9 +1019,13 @@ function productionDeps(latestVersion: () => string | null = () => null): Mainte
   let installPlan: GlobalInstallPlan | undefined;
   // What runUpdate installed, for both strategies (see MaintenanceDeps.installedVersion).
   let installedTo = '';
+  let probeInFlight: { key: string; promise: Promise<RestartTargetProbe> } | undefined;
+  let probeKey = '';
+  let probeFailures = 0;
+  let probeRetryAt = 0;
   return {
     now: () => Date.now(),
-    readConfig: () => readGlobalConfig().maintenance,
+    readConfig: () => readGlobalConfig({ fresh: true }).maintenance,
     readState: () => readMaintenanceStateTo(config.session.dataDir),
     writeState: (s) => writeMaintenanceStateTo(config.session.dataDir, s),
     anyBusy: () => anyDaemonBusy(),
@@ -859,7 +1034,61 @@ function productionDeps(latestVersion: () => string | null = () => null): Mainte
       if (hasActiveRestartLease()) throw new Error('restart already pending');
       fn();
     }, { maxWaitMs: 500 }),
+    withPendingRestartLock: (fn) => withFileLock(globalInstallUpdateLockTarget(), async () => {
+      if (hasActiveRestartLease()) throw new Error('restart already pending');
+      return await fn();
+    }, { maxWaitMs: 500 }),
     runningVersion: () => bootedVersion,
+    readRestartTargetVersion: (pending) => {
+      const key = `${pending.oldVersion}\0${pending.newVersion}`;
+      if (probeInFlight) {
+        return probeInFlight.key === key ? probeInFlight.promise : Promise.resolve({ version: '' });
+      }
+      if (probeKey !== key) {
+        probeKey = key;
+        probeFailures = 0;
+        probeRetryAt = 0;
+      }
+      if (Date.now() < probeRetryAt) return Promise.resolve({ version: '' });
+
+      const promise = (async (): Promise<RestartTargetProbe> => {
+        const noteFailure = () => {
+          probeFailures += 1;
+          const exponent = Math.min(probeFailures - 1, 4);
+          probeRetryAt = Date.now() + Math.min(
+            PENDING_RESTART_LOG_INTERVAL_MS,
+            MAINTENANCE_TICK_MS * 2 ** exponent,
+          );
+        };
+        try {
+          const standalone = isStandaloneBinary();
+          const launcher = globalWrapperPath();
+          const result = await probeRestartTargetVersion({
+            standalone,
+            execPath: process.execPath,
+            shape: standalone ? currentBinaryInstallShape() : 'unknown',
+            launcherPath: launcher,
+            launcherExists: existsSync(launcher),
+            localDev: isLocalDevInstall(),
+            packageRoot: installPlan?.activePackageRoot ?? botmuxInstallRoot(),
+          });
+          if (parseVersion(result.version)) {
+            probeFailures = 0;
+            probeRetryAt = 0;
+          } else {
+            noteFailure();
+          }
+          return result;
+        } catch {
+          noteFailure();
+          return { version: '' };
+        } finally {
+          probeInFlight = undefined;
+        }
+      })();
+      probeInFlight = { key, promise };
+      return promise;
+    },
     currentVersion: () => installPlan
       ? botmuxVersionAt(installPlan.activePackageRoot)
       : botmuxVersion(),
@@ -870,9 +1099,8 @@ function productionDeps(latestVersion: () => string | null = () => null): Mainte
         throw new UnsupportedGlobalInstallError('unknown', process.execPath);
       }
       if (strategy.kind === 'self-replace') {
-        // The compiled binary owns its own file (install.sh location). The tick
-        // is synchronous and holds a cross-process lock, so run the async
-        // download to completion here rather than restructuring the whole tick:
+        // The immediate install path deliberately remains synchronous and holds
+        // a cross-process lock, so run the async download to completion here rather
         // `runSelfReplaceBlocking` re-execs this binary with a hidden subcommand
         // that performs the swap, which keeps the lock semantics identical to the
         // package-manager branch (one child, awaited, non-zero exit ⇒ throw).
@@ -892,11 +1120,16 @@ function productionDeps(latestVersion: () => string | null = () => null): Mainte
     installedVersion: () => installedTo,
     latestVersion,
     writeIntent: (intent) => writeRestartIntent(intent),
-    triggerRestart: () => {
+    triggerRestart: (verifiedExecutable) => {
       const leaseId = claimRestartLease();
       if (!leaseId) throw new Error('restart already pending');
       try {
-        const child = spawnDetachedRestart('auto-update', installPlan?.activePackageRoot, leaseId);
+        const child = spawnDetachedRestart(
+          'auto-update',
+          installPlan?.activePackageRoot,
+          leaseId,
+          verifiedExecutable,
+        );
         if (!child.pid) throw new Error('restart driver did not start');
       } catch (error) {
         clearRestartLease(leaseId);
@@ -908,13 +1141,21 @@ function productionDeps(latestVersion: () => string | null = () => null): Mainte
 }
 
 let timer: NodeJS.Timeout | undefined;
+let startupTimer: NodeJS.Timeout | undefined;
+let maintenanceGeneration = 0;
 
 /** Start the maintenance loop. Call only on the primary daemon (bot-0). */
 export function startMaintenance(): void {
-  if (timer) return;
+  if (timer || startupTimer) return;
+  const generation = ++maintenanceGeneration;
   let latest: string | null = null;
   const deps = productionDeps(() => latest);
+  const isCurrentGeneration = () => generation === maintenanceGeneration && timer !== undefined;
+  deps.shouldContinue = isCurrentGeneration;
+  let tickInFlight = false;
   const tick = async () => {
+    if (!isCurrentGeneration() || tickInFlight) return;
+    tickInFlight = true;
     try {
       // Only look the registry up on the tick that will actually run the update,
       // and only for a package-manager install: a self-replace already skips an
@@ -923,19 +1164,29 @@ export function startMaintenance(): void {
       latest = autoUpdateDueNow(deps) && currentUpdateStrategy(botmuxInstallRoot()).kind === 'package-manager'
         ? await fetchLatestVersion()
         : null;
-      if (!timer) return; // stopped while the lookup was in flight
-      runMaintenanceTick(deps);
+      if (!isCurrentGeneration()) return;
+      await runMaintenanceTick(deps);
     } catch (e) {
       logger.warn(`[maintenance] tick failed: ${e instanceof Error ? e.message : e}`);
+    } finally {
+      tickInFlight = false;
     }
   };
-  // First evaluation shortly after startup, then on a steady cadence.
-  setTimeout(tick, 10_000).unref?.();
+  // First evaluation shortly after startup, then on a steady cadence. Track the
+  // startup timeout too so stop() can cancel it before it becomes an old tick.
+  startupTimer = setTimeout(() => {
+    startupTimer = undefined;
+    void tick();
+  }, 10_000);
+  startupTimer.unref?.();
   timer = setInterval(tick, MAINTENANCE_TICK_MS);
   timer.unref?.();
   logger.info('[maintenance] timer started (primary daemon)');
 }
 
 export function stopMaintenance(): void {
+  // Invalidate in-flight work even if a later start creates a new timer.
+  maintenanceGeneration += 1;
+  if (startupTimer) { clearTimeout(startupTimer); startupTimer = undefined; }
   if (timer) { clearInterval(timer); timer = undefined; }
 }
