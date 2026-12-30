@@ -1121,14 +1121,19 @@ export type LoadBotsResult = {
   error: string | null;
 };
 
-function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'readonly' | 'oncall' | 'scratch' {
+export function configuredSandboxMode(bot: Pick<BotDefaultsRow, 'sandbox' | 'sandboxMode'>) {
   return bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
 }
 
-export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
-  const hasLocalSandbox = bot.cliId !== 'riff' && bot.localSandboxApplies !== false;
-  const sandbox = !hasLocalSandbox ? 'off' : bot.effectiveSandboxMode ?? bot.sandboxEnvForce
+export function effectiveSandboxMode(bot: Pick<BotDefaultsRow,
+  'cliId' | 'localSandboxApplies' | 'effectiveSandboxMode' | 'sandboxEnvForce' | 'readIsolation' | 'sandbox' | 'sandboxMode'
+>) {
+  if (bot.cliId === 'riff' || bot.localSandboxApplies === false) return 'off';
+  return bot.effectiveSandboxMode ?? bot.sandboxEnvForce
     ?? (bot.readIsolation ? 'oncall' : configuredSandboxMode(bot));
+}
+
+export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
   const follow = bot.apiOnly ? undefined : bot.ownerGroupFollow;
   return {
     cli: displayCliId(bot, sessionCli),
@@ -1136,7 +1141,7 @@ export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
     autoModel: bot.traexAutoModel?.enabled === true && !bot.traexAutoModelBlockedReason,
     workingDirMode: bot.defaultOncall?.enabled ? 'oncall' as const
       : bot.defaultWorkingDir?.trim() ? 'default' as const : 'manual' as const,
-    sandbox,
+    sandbox: effectiveSandboxMode(bot),
     followEnabled: follow?.enabled === true,
     followRuleCount: (follow?.includeRules?.length ?? 0) + (follow?.excludeRules?.length ?? 0),
   };

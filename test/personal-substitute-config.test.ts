@@ -6,64 +6,78 @@ import {
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteUniqueOwnerTarget,
+  personalSubstituteOwnerDmStreamingCardEnabled,
   parsePersonalSubstitutePrefixText,
-  personalSubstituteScopeRejection,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
 } from '../src/core/personal-substitute-config.js';
 
 describe('personalSubstitute config', () => {
-  it('silently ignores every removed experimental key even when its residual value is malformed', () => {
+  it('silently ignores every removed key even when its residual value is malformed', () => {
+    const activeHours = { enabled: true, start: '21:00', end: '10:00' };
     const raw = {
       enabled: false,
-      chatScope: 'all',
-      chats: ['oc_allowed'],
+      enableGroup: false,
+      enableDm: true,
+      allowExternal: false,
+      trustedSenderOpenIds: ['ou_trusted'],
+      ignoredSenderOpenIds: ['ou_ignored'],
+      ignoreMentionsBetweenTargets: true,
+      triggerPrefixes: ['/ask'],
+      activeHours,
+      dutyMode: 'bad',
+      ownerPresencePauseMinutes: 'bad',
+      explicitPrefixBypassesPresencePause: 'bad',
+      pauseCommand: { bad: true },
+      resumeCommand: [null],
+      keywords: 'bad',
+      progressReminderSec: -1,
+      chatScope: 'bad',
+      chats: 'bad',
+      excludedChats: [null],
+      alwaysOnChats: 42,
       dmScope: { invalid: true },
       ownerCommandChats: 'not-a-list',
       ownerCommandEnabled: 'yes',
       ownerCommandPrefixes: [null, 'not-a-bang'],
       topicGroups: 'always',
       topicActiveSessionTrigger: 1,
+      futureKey: { retainedBy: 'the raw writer only' },
     };
     for (const options of [{}, { strict: true }]) {
       expect(normalizePersonalSubstituteConfig(raw, options)).toEqual({
-        enabled: false, chatScope: 'all', chats: ['oc_allowed'],
+        enabled: false,
+        enableGroup: false,
+        enableDm: true,
+        allowExternal: false,
+        trustedSenderOpenIds: ['ou_trusted'],
+        ignoredSenderOpenIds: ['ou_ignored'],
+        ignoreMentionsBetweenTargets: true,
+        triggerPrefixes: ['/ask'],
+        activeHours,
       });
     }
   });
 
-  it('applies one allowlist and blocklist to both groups and human DMs', () => {
-    const config = normalizePersonalSubstituteConfig({
-      enabled: false, chatScope: 'whitelist', chats: ['oc_allowed'], excludedChats: ['oc_blocked'],
-    }, { strict: true })!;
-    for (const scene of ['group', 'p2p'] as const) {
-      expect(personalSubstituteScopeRejection(config, scene, 'oc_allowed', [])).toBeUndefined();
-      expect(personalSubstituteScopeRejection(config, scene, 'oc_other', [])).toBe('chat_not_allowed');
-      expect(personalSubstituteScopeRejection(config, scene, 'oc_blocked', [])).toBe('chat_blocked');
-    }
+  it('defaults owner-DM streaming cards on and preserves explicit and legacy opt-outs', () => {
+    expect(personalSubstituteOwnerDmStreamingCardEnabled(undefined)).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({})).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: true })).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: false })).toBe(false);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ disableControlCard: true })).toBe(false);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: true, disableControlCard: true })).toBe(false);
+    expect(normalizePersonalSubstituteConfig({ enabled: false, ownerDmStreamingCard: false }, { strict: true }))
+      .toEqual({ enabled: false, ownerDmStreamingCard: false });
+    expect(() => normalizePersonalSubstituteConfig({ enabled: false, ownerDmStreamingCard: 'yes' }, { strict: true }))
+      .toThrow('invalid_personalSubstitute_ownerDmStreamingCard');
   });
 
-  it('matches authenticated aliases for the unified chat allowlist', () => {
-    const config = normalizePersonalSubstituteConfig({
-      enabled: true, targetBotAppId: 'cli_target', chatScope: 'allowlist', chats: ['oc_provider'],
-    }, { strict: true })!;
-    for (const scene of ['group', 'p2p'] as const) {
-      expect(personalSubstituteScopeRejection(config, scene, 'oc_open', ['oc_open', 'oc_provider'])).toBeUndefined();
-      expect(personalSubstituteScopeRejection(config, scene, 'oc_open', ['oc_open', 'oc_other'])).toBe('chat_not_allowed');
-    }
-  });
-
-  it('projects enabled DMs as all-internal-human without letting a group allowlist filter them early', () => {
-    const base = {
-      chatScope: 'allowlist' as const,
-      chats: ['oc_allowed'],
-      excludedChats: ['oc_blocked'],
-      triggerPrefixes: [],
-    };
+  it('projects all internal groups and enables or disables human DMs without legacy chat lists', () => {
+    const base = { triggerPrefixes: [] };
     expect(inboundPolicy({ ...base, enableDm: true })).toEqual({
       version: 1,
-      groupScope: 'allowlist',
+      groupScope: 'all_internal',
       dmScope: 'all_internal_human',
-      excludeChatIds: ['oc_blocked'],
+      excludeChatIds: [],
       triggerPrefixes: [],
       groupRequirePrefix: false,
       dmRequirePrefix: false,
@@ -71,13 +85,13 @@ describe('personalSubstitute config', () => {
     });
     expect(inboundPolicy({ ...base, enableDm: false })).toEqual({
       version: 1,
-      groupScope: 'allowlist',
+      groupScope: 'all_internal',
       dmScope: 'disabled',
-      excludeChatIds: ['oc_blocked'],
+      excludeChatIds: [],
       triggerPrefixes: [],
       groupRequirePrefix: false,
       dmRequirePrefix: false,
-      allowChatIds: ['oc_allowed'],
+      allowChatIds: [],
     });
   });
 
@@ -106,13 +120,12 @@ describe('personalSubstitute config', () => {
       targets: [{ openId: 'ou_owner', name: 'Owner' }],
       triggerPrefixes: ['/assist', '!assist'],
       customPrompt: 'First line\nSecond line\twith detail',
-      ownerPresencePauseMinutes: 30,
     }, { strict: true })).toMatchObject({
       enabled: true,
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner', name: 'Owner' }],
       triggerPrefixes: ['/assist', '!assist'],
-      ownerPresencePauseMinutes: 30,
+      customPrompt: 'First line\nSecond line\twith detail',
     });
   });
 
@@ -121,12 +134,6 @@ describe('personalSubstitute config', () => {
       expect(() => normalizePersonalSubstituteConfig({ enabled: true }, options))
         .toThrow('personalSubstitute_target_required');
     }
-  });
-
-  it('takes blank pause/resume commands as explicitly disabled', () => {
-    expect(normalizePersonalSubstituteConfig({
-      enabled: true, targetBotAppId: 'cli_target', pauseCommand: '', resumeCommand: '',
-    }, { strict: true })).toEqual({ enabled: true, targetBotAppId: 'cli_target' });
   });
 
   it('distinguishes an omitted signature from an explicitly cleared one', () => {
@@ -138,24 +145,12 @@ describe('personalSubstitute config', () => {
       .toEqual({ enabled: false, ownerSendSignature: '本条消息由AI回答' });
   });
 
-  it('rejects built-in commands and pause/resume collisions instead of shadowing them', () => {
+  it('rejects built-in command collisions instead of shadowing them', () => {
     for (const triggerPrefixes of [['/stop'], ['/resume'], ['/substitute']]) {
       expect(() => normalizePersonalSubstituteConfig({
         enabled: true, targetBotAppId: 'cli_target', triggerPrefixes,
       }, { strict: true })).toThrow('personalSubstitute_trigger_conflict');
     }
-    expect(() => normalizePersonalSubstituteConfig({
-      enabled: true,
-      targetBotAppId: 'cli_target',
-      triggerPrefixes: ['/ai'],
-      pauseCommand: '/ai',
-    }, { strict: true })).toThrow('personalSubstitute_pauseCommand_conflict');
-    expect(() => normalizePersonalSubstituteConfig({
-      enabled: true,
-      targetBotAppId: 'cli_target',
-      pauseCommand: '/same',
-      resumeCommand: '/same',
-    }, { strict: true })).toThrow(/conflict/);
   });
 
   it('accepts dashboard comma/whitespace prefix syntax without fuzzy command matches', () => {
@@ -182,22 +177,6 @@ describe('personalSubstitute config', () => {
       targetBotAppId: 'cli_target',
     }, { strict: true });
     expect(omitted?.triggerPrefixes).toBeUndefined();
-  });
-
-  it('still rejects reserved pause/resume tokens when the prefix list is empty', () => {
-    expect(() => normalizePersonalSubstituteConfig({
-      enabled: true,
-      targetBotAppId: 'cli_target',
-      triggerPrefixes: [],
-      pauseCommand: '/stop',
-    }, { strict: true })).toThrow('personalSubstitute_pauseCommand_conflict');
-    expect(() => normalizePersonalSubstituteConfig({
-      enabled: true,
-      targetBotAppId: 'cli_target',
-      triggerPrefixes: [],
-      pauseCommand: '/ai',
-      resumeCommand: '/ai',
-    }, { strict: true })).toThrow('personalSubstitute_resumeCommand_conflict');
   });
 
   it('bounds custom prompts and rejects hidden controls while allowing multiline text', () => {
@@ -328,11 +307,13 @@ describe('personalSubstitute config', () => {
 
 it('accepts daily windows and rejects malformed schedules instead of opening all day', () => {
   const activeHours = { enabled: true, start: '21:00', end: '10:00' };
-  expect(normalizePersonalSubstituteConfig({ activeHours })?.activeHours).toEqual(activeHours);
   const multiple = { ...activeHours, weekendAllDay: true, additional: [{ start: '12:00', end: '14:00' }] };
-  expect(normalizePersonalSubstituteConfig({ activeHours: multiple })?.activeHours).toEqual(multiple);
-  for (const bad of [{ ...activeHours, weekendAllDay: 'false' }, { ...activeHours, additional: [null] }, { ...activeHours, additional: [{ start: '24:00', end: '10:00' }] }, null, true, {}, { ...activeHours, enabled: 'true' },
-    ...['', '24:00', '9:00', '00:60', '10:00'].map(start => ({ ...activeHours, start }))]) {
-    expect(() => normalizePersonalSubstituteConfig({ activeHours: bad })).toThrow('invalid_personalSubstitute_activeHours');
+  for (const options of [{}, { strict: true }]) {
+    expect(normalizePersonalSubstituteConfig({ activeHours }, options)?.activeHours).toEqual(activeHours);
+    expect(normalizePersonalSubstituteConfig({ activeHours: multiple }, options)?.activeHours).toEqual(multiple);
+    for (const bad of [{ ...activeHours, weekendAllDay: 'false' }, { ...activeHours, additional: [null] }, { ...activeHours, additional: [{ start: '24:00', end: '10:00' }] }, null, true, {}, { ...activeHours, enabled: 'true' },
+      ...['', '24:00', '9:00', '00:60', '10:00'].map(start => ({ ...activeHours, start }))]) {
+      expect(() => normalizePersonalSubstituteConfig({ activeHours: bad }, options)).toThrow('invalid_personalSubstitute_activeHours');
+    }
   }
 });

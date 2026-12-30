@@ -6,7 +6,7 @@ import { sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js'
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
-import { isPersonalSubstituteOwnerMessage, setPersonalSubstituteChatPaused } from '../src/services/personal-substitute-state-store.js';
+import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat, setSubstituteEnabledForChat } from '../src/services/substitute-chat-toggle-store.js';
 import { resolveSubstituteTrigger } from '../src/im/lark/event-dispatcher.js';
 import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
@@ -88,10 +88,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     const personal = {
       ...GLOBAL.personalSubstitute,
       allowExternal: true,
-      tieredAccessEnabled: false,
       targets: [owner],
-      chatScope: 'allowlist' as const,
-      chats: ['oc_ext'],
     };
     const ownerPolicy = { ...POLICY, personalOwner: owner, personalBridge: {
       providerChatId: 'oc_ext',
@@ -131,14 +128,14 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(platform.post).not.toHaveBeenCalled();
   });
 
-  it('revalidates an owner self chat before grant and POST, including scope revocation and receipt aliases', async () => {
+  it('revalidates an owner self chat before grant and POST, including policy revocation and receipt aliases', async () => {
     const gateway = forbiddenGateway();
     const platform = platformDeps(vi.fn(async () => ({
       status: 200, json: { code: 0, data: { message_id: '990011', open_message_id: 'om_self_receipt' } },
     })));
     const owner = { openId: 'ou_self', unionId: 'on_owner' };
     const personal = { ...GLOBAL.personalSubstitute, inboundTransport: 'auto' as const, enableDm: true,
-      targets: [owner], chatScope: 'allowlist' as const, chats: ['oc_self', 'oc_colleague'] };
+      targets: [owner] };
     const ownerPolicy = { ...POLICY, personalOwner: owner, personalBridge: {
       providerChatId: 'oc_self', openChatId: 'oc_self',
       source: { chatType: 'p2p' as const, messageId: 'om_self', ownerSelfChat: true as const },
@@ -154,7 +151,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       global: { personalSubstitute: { ...personal, transport: 'plugin' } } })).rejects.toMatchObject({ code: 'transport_changed' });
     expect(platform.requestGrant).not.toHaveBeenCalled();
     for (const change of [
-      { enableDm: false }, { chats: ['oc_colleague'] }, { excludedChats: ['oc_self'] },
+      { enableDm: false },
       { targets: [owner, { openId: 'ou_other', unionId: 'on_other' }] },
     ]) {
       let revoked = false;
@@ -174,11 +171,10 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(gateway.send).not.toHaveBeenCalled();
   });
 
-  it('applies unified chat lists and verified peer evidence to groups and every enabled human DM', async () => {
+  it('applies scene gates and verified peer evidence to groups and every enabled human DM', async () => {
     const owner = { openId: 'ou_self', unionId: 'on_owner' };
     const personal = { ...GLOBAL.personalSubstitute, inboundTransport: 'plugin' as const, enableDm: true,
-      targets: [owner], chatScope: 'allowlist' as const, allowExternal: false,
-      chats: ['oc_self', 'oc_guest', 'oc_group'], excludedChats: ['oc_blocked'] };
+      targets: [owner], allowExternal: false };
     const gateway = forbiddenGateway();
     const platform = platformDeps();
     const input = (chatId: string, chatType: 'group' | 'p2p', proof: {
@@ -198,11 +194,11 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       };
     };
     const colleague = input('oc_guest', 'p2p', { guest: true, internal: true, peer: true });
+    const group = input('oc_group', 'group', { internal: true });
     for (const turn of [
       input('oc_guest', 'p2p', { guest: true, internal: true }),
-      input('oc_unlisted', 'p2p', { self: true, internal: true }),
-      input('oc_unknown', 'group', { internal: true }),
-      input('oc_blocked', 'group', { internal: true }),
+      { ...colleague, global: { personalSubstitute: { ...personal, enableDm: false } } },
+      { ...group, global: { personalSubstitute: { ...personal, enableGroup: false } } },
     ]) {
       await expect(sendSubstituteOwnerFinal(turn)).rejects.toMatchObject({ code: 'not_enabled' });
     }
@@ -212,7 +208,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     platform.requestGrant.mockImplementationOnce(async () => { revoked = true; return grant(); });
     await expect(sendSubstituteOwnerFinal({ ...colleague,
       readLiveGlobal: () => ({ personalSubstitute: revoked
-        ? { ...personal, chats: ['oc_self', 'oc_group'] }
+        ? { ...personal, enableDm: false }
         : personal }),
     })).rejects.toMatchObject({ code: 'not_enabled' });
     expect(platform.requestGrant).toHaveBeenCalledOnce();
@@ -220,7 +216,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
 
     await sendSubstituteOwnerFinal(colleague);
     await sendSubstituteOwnerFinal(input('oc_self', 'p2p', { self: true, internal: true }));
-    await sendSubstituteOwnerFinal(input('oc_group', 'group', { internal: true }));
+    await sendSubstituteOwnerFinal(group);
     expect(platform.post).toHaveBeenCalledTimes(3);
     expect(platform.post.mock.calls[0][1]).toMatchObject({ receive_id: 'oc_guest' });
     expect(platform.post.mock.calls[1][1]).toMatchObject({ receive_id: 'oc_self' });
@@ -233,7 +229,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     const platform = platformDeps();
     const owner = { openId: 'ou_owner', unionId: 'on_owner' };
     const personal = { ...GLOBAL.personalSubstitute, inboundTransport: 'plugin' as const,
-      enableDm: true, allowExternal: true, targets: [owner], chatScope: 'allowlist' as const, chats: ['oc_dm'] };
+      enableDm: true, allowExternal: true, targets: [owner] };
     const global = { ...GLOBAL, personalSubstitute: personal };
     const source = {
       chatId: 'oc_dm', chatType: 'p2p' as const, chatMode: 'direct' as const, messageId: 'om_external',
@@ -281,7 +277,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     const platform = platformDeps();
     const owner = { openId: 'ou_owner', unionId: 'on_owner' };
     const personal = { ...GLOBAL.personalSubstitute, inboundTransport: 'plugin' as const, enableDm: true, enableGroup: false,
-      targets: [owner], chatScope: 'allowlist' as const, chats: ['oc_dm', 'oc_other'], replyMode: 'thread' as const };
+      targets: [owner], replyMode: 'thread' as const };
     const ownerPolicy = { ...POLICY, personalOwner: owner, personalBridge: { providerChatId: 'oc_dm',
       source: {
         chatId: 'oc_dm', chatType: 'p2p' as const, chatMode: 'direct' as const, messageId: 'om_dm',
@@ -314,12 +310,12 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     personal.enableDm = true;
     try {
       platform.requestGrant.mockImplementationOnce(async () => {
-        setPersonalSubstituteChatPaused(BOT.larkAppId, 'oc_dm', true);
+        setSubstituteEnabledForChat(BOT.larkAppId, 'oc_dm', false);
         return grant();
       });
       await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ code: 'not_enabled' });
       expect(platform.post).not.toHaveBeenCalled();
-    } finally { setPersonalSubstituteChatPaused(BOT.larkAppId, 'oc_dm', false); }
+    } finally { setSubstituteEnabledForChat(BOT.larkAppId, 'oc_dm', true); }
     await expect(sendSubstituteOwnerFinal(input)).resolves.toMatchObject({ messageId: 'om_platform' });
     expect(platform.post).toHaveBeenCalledOnce();
     expect(gateway.send).not.toHaveBeenCalled();
@@ -521,25 +517,22 @@ describe('platform owner-answer dispatch through the shared final-output path', 
   });
 });
 
-it.each([{ excludedChats: ['oc_group'] }, { enableGroup: false },
-  { chatScope: 'allowlist' as const, chats: ['oc_other'] }])(
-  'revalidates unified group chat policy during grant %j', async change => {
-    const deps = platformDeps();
-    const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }] };
-    const global = { ...GLOBAL, personalSubstitute: personal };
-    let live = global;
-    deps.requestGrant.mockImplementation(async () => {
-      live = { ...global, personalSubstitute: { ...personal, ...change } };
-      return grant();
-    });
-    await expect(sendSubstituteOwnerFinal({
-      ...BASE, global, platform: deps, readLiveGlobal: () => live,
-      ownerPolicy: { ...POLICY, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
-    })).rejects.toMatchObject({ code: 'not_enabled' });
-    expect(deps.requestGrant).toHaveBeenCalledOnce();
-    expect(deps.post).not.toHaveBeenCalled();
-  },
-);
+it('revalidates the group scene policy during grant', async () => {
+  const deps = platformDeps();
+  const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }] };
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  let live = global;
+  deps.requestGrant.mockImplementation(async () => {
+    live = { ...global, personalSubstitute: { ...personal, enableGroup: false } };
+    return grant();
+  });
+  await expect(sendSubstituteOwnerFinal({
+    ...BASE, global, platform: deps, readLiveGlobal: () => live,
+    ownerPolicy: { ...POLICY, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
+  })).rejects.toMatchObject({ code: 'not_enabled' });
+  expect(deps.requestGrant).toHaveBeenCalledOnce();
+  expect(deps.post).not.toHaveBeenCalled();
+});
 
 it('revokes a platform owner answer when per-chat substitute is disabled during grant', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-chat-toggle-'));
@@ -572,7 +565,7 @@ it('accepts bridge aliases in final scope and persists pre-receipt outbound echo
   const post = vi.fn(() => new Promise<{ status: number; json: unknown }>(resolve => { resolvePost = resolve; }));
   const deps = platformDeps(post);
   const personal = {
-    ...GLOBAL.personalSubstitute, chatScope: 'allowlist' as const, chats: ['oc_provider'],
+    ...GLOBAL.personalSubstitute,
     targets: [{ openId: 'ou_owner' }],
   };
   const global = { ...GLOBAL, personalSubstitute: personal };
@@ -627,33 +620,30 @@ it.each([400, 401, 503])(
   },
 );
 
-it.each([{ excludedChats: ['oc_provider'] }, { chats: ['oc_other'] }, { perChatOff: true }])(
-  'rejects a revoked bridge alias without POST: %j', async change => {
-    const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-alias-revoke-'));
-    vi.stubEnv('SESSION_DATA_DIR', directory);
-    const deps = platformDeps();
-    const personal = {
-      ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }],
-      chatScope: 'allowlist' as const, chats: ['oc_provider'],
-      ...('perChatOff' in change ? {} : change),
-    };
-    if ('perChatOff' in change) setSubstituteEnabledForChat('cli_target', 'oc_provider', false);
-    const global = { ...GLOBAL, personalSubstitute: personal };
-    const ownerPolicy = {
-      ...POLICY, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' },
-      personalBridge: { providerChatId: 'oc_provider', openChatId: 'oc_open' },
-    };
-    try {
-      await expect(sendSubstituteOwnerFinal({ ...BASE, global, ownerPolicy, platform: deps }))
-        .rejects.toMatchObject({ code: 'not_enabled' });
-      expect(deps.requestGrant).not.toHaveBeenCalled();
-      expect(deps.post).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllEnvs();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  },
-);
+it('rejects a per-chat-disabled bridge alias without POST', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-alias-revoke-'));
+  vi.stubEnv('SESSION_DATA_DIR', directory);
+  const deps = platformDeps();
+  const personal = {
+    ...GLOBAL.personalSubstitute,
+    targets: [{ openId: 'ou_owner' }],
+  };
+  setSubstituteEnabledForChat('cli_target', 'oc_provider', false);
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  const ownerPolicy = {
+    ...POLICY, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' },
+    personalBridge: { providerChatId: 'oc_provider', openChatId: 'oc_open' },
+  };
+  try {
+    await expect(sendSubstituteOwnerFinal({ ...BASE, global, ownerPolicy, platform: deps }))
+      .rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).not.toHaveBeenCalled();
+    expect(deps.post).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it('rechecks all-internal owner scope before sending', async () => {
   const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }], ownerBangChats: ['all-internal'],
@@ -759,14 +749,14 @@ it('keeps an owner-bang send when aliases are reordered during grant', async () 
   expect(deps.post).toHaveBeenCalledOnce();
 });
 
-it.each(['pause', 'owner-change'] as const)('blocks a pending owner command on %s during the grant', async change => {
+it.each(['chat-toggle', 'owner-change'] as const)('blocks a pending owner command on %s during the grant', async change => {
   const owner = { openId: 'ou_owner', unionId: 'on_owner' };
   const personal = { ...GLOBAL.personalSubstitute, targets: [owner], ownerBangChats: ['all-internal'],
     allowExternal: false, readOnlyTools: true };
   let live = { ...GLOBAL, personalSubstitute: personal };
   const deps = platformDeps();
   deps.requestGrant.mockImplementation(async () => {
-    if (change === 'pause') setPersonalSubstituteChatPaused(BOT.larkAppId, BASE.chatId, true);
+    if (change === 'chat-toggle') setSubstituteEnabledForChat(BOT.larkAppId, BASE.chatId, false);
     else live = { ...live, personalSubstitute: { ...personal, targets: [{ ...owner, unionId: 'on_new' }] } };
     return grant();
   });
@@ -778,6 +768,6 @@ it.each(['pause', 'owner-change'] as const)('blocks a pending owner command on %
     expect(deps.requestGrant).toHaveBeenCalledOnce();
     expect(deps.post).not.toHaveBeenCalled();
   } finally {
-    setPersonalSubstituteChatPaused(BOT.larkAppId, BASE.chatId, false);
+    setSubstituteEnabledForChat(BOT.larkAppId, BASE.chatId, true);
   }
 });

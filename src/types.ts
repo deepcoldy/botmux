@@ -276,6 +276,16 @@ export interface TurnParticipant {
   isBot?: boolean;
 }
 
+/** Display-only source context frozen with a personal-substitute turn. It never
+ * selects a recipient: owner identity remains in `personalOwner`. */
+export interface PersonalSubstituteOwnerDmCardContext {
+  chatType: 'group' | 'p2p';
+  chatName?: string;
+  senderName?: string;
+  /** Sanitized first-line question summary, bounded at admission. */
+  questionSummary?: string;
+}
+
 /** Reply context bound to one exact inbound turn. `rootMessageId` is absent
  * for thread-scope and rootless chat turns, which still need an immutable
  * sender for `--mention-back`. `senderOpenId` is per-turn sender attribution
@@ -300,6 +310,8 @@ export interface SubstituteOwnerTurnPolicy {
   personalOwner?: { openId?: string; unionId?: string };
   /** Native P2P only: absent disables the receipt; present is the frozen emoji. */
   privateBotReactionEmoji?: string;
+  /** Source label and bounded question summary for the owner-only live card. */
+  ownerDmCard?: PersonalSubstituteOwnerDmCardContext;
   /** Provider/open chat aliases persisted for owner-echo evidence. */
   personalBridge?: {
     providerChatId: string;
@@ -361,6 +373,25 @@ export interface ReplyTargetEntry {
   /** Owner identity and signature authority captured for this exact turn. */
   substituteOwnerPolicy?: SubstituteOwnerTurnPolicy;
   senderOpenId?: string;
+  /** Actual owner-DM publication for this exact turn. Retained after a newer
+   * card becomes live so a late owner-send outcome can still close this card. */
+  ownerDmCardPublication?: {
+    messageId: string;
+    ownerOpenId: string;
+    nonce?: string;
+    /** The card is already withdrawn or no longer editable; do not leave a
+     * permanently pending settlement for a result nobody can display. */
+    withdrawn?: true;
+  };
+  /** Authoritative owner-authored final outcome for an existing owner-DM card.
+   * Used only to close that exact card, never to authorize a new recipient. */
+  ownerDmCardSettlement?: {
+    status: 'delivered' | 'failed';
+    reason?: string;
+    cardId: string;
+    cardNonce?: string;
+    ownerOpenId: string;
+  };
   /** Turn-window counterparts (sender + @-mentions, self bot excluded, deduped
    *  by open_id) accumulated across every message folded into this turn,
    *  type-ahead follow-ups included. `botmux send` reads it to decide whether
@@ -1610,6 +1641,14 @@ export interface Session {
     outcome?: 'completed' | 'incomplete';
   };
   streamCardNonce?: string;
+  /** Provenance that the committed live card was published only to this
+   * personal-substitute owner DM, never inferred from the current turn alone. */
+  ownerDmStreamCard?: {
+    messageId: string;
+    turnId: string;
+    ownerOpenId: string;
+    nonce?: string;
+  };
   /** Stable visible destination of the persisted live streaming card. */
   streamCardReplyTargetKey?: string;
   /** Legacy field kept for migrating sessions persisted before displayMode was added. */
@@ -2386,8 +2425,6 @@ export interface PersonalSubstituteTurnEvidence {
   };
   /** Mention-stripped authored text before prefix removal. */
   gateText: string;
-  /** Full immutable keyword projection, including post title and link text. */
-  keywordText: string;
   hasAttachments?: boolean;
   /** Authenticated personal-bridge evidence; replaces Bot chat-trust lookups. */
   bridge?: {
@@ -2397,8 +2434,6 @@ export interface PersonalSubstituteTurnEvidence {
     /** External native-group prefix evidence; external turns stay read-only. */
     externalPrefixedRequest?: true;
     unprefixedRequest?: true;
-    /** Native intake observed this exact self question before the plugin did. */
-    selfPresence?: { at: number; previous?: number };
     selfMentionAfterPrefix?: string;
     reactionPluginId?: string;
     ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];

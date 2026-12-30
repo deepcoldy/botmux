@@ -4,7 +4,8 @@ import { groupContextSharingStatus } from '../../src/services/group-context-sett
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
 import { privateReplyEnabled } from '../../src/core/private-reply.js';
-import { fallbackTurnId } from '../../src/core/reply-target.js';
+import { fallbackTurnId, isPersonalSubstituteTurn } from '../../src/core/reply-target.js';
+import { personalSubstituteOwnerDmTarget } from '../../src/core/personal-substitute-owner-dm-card.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
@@ -260,6 +261,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
   if (key === 'fallbackTurnId') return fallbackTurnId;
+  if (key === 'isPersonalSubstituteTurn') return isPersonalSubstituteTurn;
+  if (key === 'personalSubstituteOwnerDmTarget') return personalSubstituteOwnerDmTarget;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
