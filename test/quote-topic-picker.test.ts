@@ -8,8 +8,9 @@
  * carry both, a 普通群 reply chain carries `root_id` only, and flat chatter
  * carries neither.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
+  claimQuoteFollowUp,
   groupChatMessagesIntoTopics,
   stashQuoteFollowUp,
   takeQuoteFollowUp,
@@ -462,5 +463,51 @@ describe('quote follow-up parking', () => {
     expect(a).not.toBe(b);
     expect(takeQuoteFollowUp(a)).toBe('指令 A');
     expect(takeQuoteFollowUp(b)).toBe('指令 B');
+  });
+
+  it('atomically reserves a token in flight, blocks concurrent/post-commit reuse, releases for retry, and enforces scope & expiry', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-31T00:00:00Z'));
+      const scope = { larkAppId: 'cli_a', sessionId: 'sess_1', invokerOpenId: 'ou_owner' };
+      const token = stashQuoteFollowUp('提炼本话题风险点', scope);
+
+      // Scope mismatches never consume or leak the token.
+      expect(claimQuoteFollowUp(token, { ...scope, invokerOpenId: 'ou_other' })).toEqual({ status: 'mismatch', reason: 'invoker' });
+      expect(claimQuoteFollowUp(token, { ...scope, sessionId: 'sess_2' })).toEqual({ status: 'mismatch', reason: 'session' });
+      expect(claimQuoteFollowUp(token, { ...scope, larkAppId: 'cli_b' })).toEqual({ status: 'mismatch', reason: 'session' });
+
+      // Atomic claim puts the token in flight; concurrent competitors get in_flight.
+      const first = claimQuoteFollowUp(token, scope);
+      expect(first.status).toBe('claimed');
+      if (first.status !== 'claimed') throw new Error('expected claimed');
+      expect(first.text).toBe('提炼本话题风险点');
+      expect(claimQuoteFollowUp(token, scope)).toEqual({ status: 'in_flight' });
+      expect(takeQuoteFollowUp(token, scope)).toBeUndefined();
+
+      // Releasing after a failed read or refused admission restores retryability.
+      first.release();
+      const retry = claimQuoteFollowUp(token, scope);
+      expect(retry.status).toBe('claimed');
+      if (retry.status !== 'claimed') throw new Error('expected retry claimed');
+      retry.commit();
+
+      // Post-commit clicks see consumed (never missing/degraded) until expiry.
+      expect(claimQuoteFollowUp(token, scope)).toEqual({ status: 'consumed' });
+      expect(takeQuoteFollowUp(token, scope)).toBeUndefined();
+
+      // Unconsumed token expires cleanly after TTL; releasing an in-flight token past TTL does not revive it.
+      const expiring = stashQuoteFollowUp('待过期指令', scope);
+      const held = claimQuoteFollowUp(expiring, scope);
+      expect(held.status).toBe('claimed');
+      vi.advanceTimersByTime(31 * 60 * 1000);
+      // While still held in flight, a competitor still sees in_flight rather than expired.
+      expect(claimQuoteFollowUp(expiring, scope)).toEqual({ status: 'in_flight' });
+      if (held.status === 'claimed') held.release();
+      // Once released past TTL, the expired entry is gone (degrades cleanly to missing).
+      expect(claimQuoteFollowUp(expiring, scope)).toEqual({ status: 'missing' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

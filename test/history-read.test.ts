@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory } from '../src/cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, isHistoryResultIncomplete, parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory } from '../src/cli/history-read.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from '../src/cli/quoted-render.js';
 import type { GuidanceTurn } from '../src/services/private-guidance.js';
 
@@ -182,6 +182,16 @@ describe('history read views', () => {
 });
 
 describe('Dashboard-private history admission', () => {
+  it.each([
+    { detailFailureCount: 0, hasPartialGap: false, ambientRootUnavailable: false, expected: false },
+    { detailFailureCount: 1, hasPartialGap: false, ambientRootUnavailable: false, expected: true },
+    { detailFailureCount: 0, hasPartialGap: true, ambientRootUnavailable: false, expected: true },
+    { detailFailureCount: 0, hasPartialGap: false, ambientRootUnavailable: true, expected: true },
+    { detailFailureCount: 0, hasPartialGap: true, ambientRootUnavailable: true, expected: true },
+  ])('marks history incomplete when detail/pagination/ambient-root boundary is missing: %j', ({ expected, ...input }) => {
+    expect(isHistoryResultIncomplete(input)).toBe(expected);
+  });
+
   it.each([
     { scope: 'session', policy: 'normal', excluded: false, expected: true },
     { scope: 'session', policy: 'normal', excluded: true, expected: false },

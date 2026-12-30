@@ -1093,6 +1093,129 @@ describe('/quote cold admission', () => {
     // Follow-up token must survive so retry still carries the user's question.
     expect(takeQuoteFollowUp(followUpToken)).toBe('请帮我提炼行动项');
   });
+  it('commits a parked follow-up at most once across concurrent clicks on different cards and rejects post-commit replays without degrading', async () => {
+    const client = await import('../src/im/lark/client.js');
+    const { stashQuoteFollowUp } = await import('../src/services/quote-topic-picker.js');
+    const listMock = vi.mocked(client.listMessagesByThreadId);
+    const originalImpl = listMock.getMockImplementation();
+    const ds = makeDs({ worker: { killed: false } as any });
+    ds.lastScreenStatus = 'idle';
+    const followUpToken = stashQuoteFollowUp('UNIQUE_CONCURRENT_FOLLOW_UP', {
+      larkAppId: LARK_APP_ID,
+      sessionId: ds.session.sessionId,
+      invokerOpenId: OWNER,
+    });
+
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>(r => { releaseRead = r; });
+    let readCalls = 0;
+    try {
+      listMock.mockImplementation(async () => {
+        readCalls += 1;
+        if (readCalls === 1) await readGate;
+        return [{
+          message_id: 'om_q_concurrent',
+          msg_type: 'text',
+          create_time: '100',
+          body: { content: JSON.stringify({ text: 'quoted context line' }) },
+          sender: { id: OWNER, sender_type: 'user' },
+        }];
+      });
+      // Simulate worker returning accepted=true even if a competitor somehow reached admission.
+      sendWorkerInputMock.mockReturnValue(true);
+
+      const clickA = event();
+      clickA.context.open_message_id = 'om_quote_card_A';
+      (clickA.action.value as any).follow_up = followUpToken;
+      const clickB = event();
+      clickB.context.open_message_id = 'om_quote_card_B';
+      (clickB.action.value as any).follow_up = followUpToken;
+
+      const pA = handleCardAction(clickA, depsWith(ds), LARK_APP_ID);
+      await vi.waitFor(() => expect(readCalls).toBe(1));
+      const resB = await handleCardAction(clickB, depsWith(ds), LARK_APP_ID);
+      expect(resB?.toast?.type).toBe('warning');
+      expect(readCalls).toBe(1);
+
+      releaseRead();
+      await pA;
+      expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
+      expect(rememberLastCliInputMock.mock.calls[0]?.[1]).toContain('UNIQUE_CONCURRENT_FOLLOW_UP');
+
+      // Even after session becomes idle again, replaying the consumed token on another card must NOT degrade to two-round mode.
+      ds.lastScreenStatus = 'idle';
+      const clickC = event();
+      clickC.context.open_message_id = 'om_quote_card_C';
+      (clickC.action.value as any).follow_up = followUpToken;
+      const resC = await handleCardAction(clickC, depsWith(ds), LARK_APP_ID);
+      expect(resC?.toast?.type).toBe('warning');
+      expect(readCalls).toBe(1);
+      expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalImpl) listMock.mockImplementation(originalImpl);
+    }
+  });
+  it('releases the follow-up reservation after read error or refusal so retry succeeds, while enforcing session/identity scope and expiry', async () => {
+    const client = await import('../src/im/lark/client.js');
+    const { stashQuoteFollowUp } = await import('../src/services/quote-topic-picker.js');
+    const listMock = vi.mocked(client.listMessagesByThreadId);
+    const originalImpl = listMock.getMockImplementation();
+    const ds = makeDs({ worker: { killed: false } as any });
+    ds.lastScreenStatus = 'idle';
+    const otherDs = makeDs({ worker: { killed: false } as any, sessionOverrides: { sessionId: 'sess-other-quote' } });
+    otherDs.lastScreenStatus = 'idle';
+    const followUpToken = stashQuoteFollowUp('RETRYABLE_FOLLOW_UP_TASK', {
+      larkAppId: LARK_APP_ID,
+      sessionId: ds.session.sessionId,
+      invokerOpenId: OWNER,
+    });
+
+    try {
+      // 1. Forged card targeting another session cannot claim or consume the token.
+      const wrongSessionClick = event();
+      (wrongSessionClick.action.value as any).follow_up = followUpToken;
+      const wrongSessionRes = await handleCardAction(wrongSessionClick, depsWith(otherDs), LARK_APP_ID);
+      expect(wrongSessionRes?.toast?.type).toBe('error');
+      expect(sendWorkerInputMock).not.toHaveBeenCalled();
+
+      // 2. Transient read failure releases reservation -> retry still carries the original follow-up.
+      listMock.mockRejectedValueOnce(new Error('temporary 503'));
+      const retryClick = event();
+      (retryClick.action.value as any).follow_up = followUpToken;
+      const failedRead = await handleCardAction(retryClick, depsWith(ds), LARK_APP_ID);
+      expect(failedRead?.toast?.type).toBe('error');
+      expect(sendWorkerInputMock).not.toHaveBeenCalled();
+
+      // 3. Subsequent retry succeeds with the exact follow-up instruction.
+      await handleCardAction(retryClick, depsWith(ds), LARK_APP_ID);
+      expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
+      expect(rememberLastCliInputMock.mock.calls[0]?.[1]).toContain('RETRYABLE_FOLLOW_UP_TASK');
+
+      // 4. Genuine expiry (> 30 min) degrades to two-round mode without stale instruction.
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-12-31T00:00:00Z'));
+        const expiredToken = stashQuoteFollowUp('EXPIRED_TASK_SHOULD_NOT_RUN', {
+          larkAppId: LARK_APP_ID,
+          sessionId: ds.session.sessionId,
+          invokerOpenId: OWNER,
+        });
+        vi.advanceTimersByTime(31 * 60 * 1000);
+        ds.lastScreenStatus = 'idle';
+        const expiredClick = event();
+        (expiredClick.action.value as any).follow_up = expiredToken;
+        await handleCardAction(expiredClick, depsWith(ds), LARK_APP_ID);
+        expect(sendWorkerInputMock).toHaveBeenCalledTimes(2);
+        const secondPrompt = rememberLastCliInputMock.mock.calls[1]?.[1] as string;
+        expect(secondPrompt).toContain('<quoted_topic');
+        expect(secondPrompt).not.toContain('EXPIRED_TASK_SHOULD_NOT_RUN');
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      if (originalImpl) listMock.mockImplementation(originalImpl);
+    }
+  });
   it.each([['live', { killed: false }], ['cold', null]] as const)(
     'moves the「下一步」row from the previous turn\'s card to the quote turn (%s worker)', async (_kind, worker) => {
       const ds = makeDs({ worker: worker as any });

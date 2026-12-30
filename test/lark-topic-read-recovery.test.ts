@@ -78,7 +78,9 @@ describe('message-list-recovery error classification and optional timeout', () =
       new LarkApiError('chat rate limit', LARK_CODE_CHAT_RATE_LIMITED),
       new LarkApiError('internal', LARK_CODE_MESSAGE_INTERNAL_ERROR),
       new LarkApiError('busy', 99991500),
-      Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: LARK_CODE_FREQUENCY_LIMITED } } }),
+      Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'frequency limit' } } }),
+      Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: LARK_CODE_CHAT_RATE_LIMITED, msg: 'chat rate limit' } } }),
+      Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 230049, msg: 'message is being sent' } } }),
       Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 } }),
       Object.assign(new Error('Request failed with status code 502'), { response: { status: 502 } }),
       Object.assign(new Error('Request failed with status code 429'), { response: { status: 429 } }),
@@ -121,6 +123,17 @@ describe('message-list-recovery error classification and optional timeout', () =
       new Error('bot is not a member of chat (upstream error)'),
       new Error('upstream read failed', { cause: new LarkApiError('Access denied', LARK_CODE_APP_SCOPE_MISSING) }),
       new Error('upstream read failed', { cause: Object.assign(new Error('disabled'), { name: 'LarkTransportDisabledError' }) }),
+      // HTTP 401/403/404 or denial text combined/layered with transient business codes MUST fail closed.
+      Object.assign(new Error('Request failed with status code 403'), { response: { status: 403, data: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'frequency limit' } } }),
+      Object.assign(new Error('Request failed with status code 401'), { response: { status: 401, data: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'frequency limit' } } }),
+      Object.assign(new Error('Request failed with status code 404'), { response: { status: 404, data: { code: 99991500, msg: 'not found' } } }),
+      Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'Access denied: missing scope' } } }),
+      Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: '{"code":99991400,"msg":"permission_denied"}' } }),
+      Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 99991500, msg: 'internal' } } }),
+      new LarkApiError('Access denied (code: 99991400)', LARK_CODE_FREQUENCY_LIMITED),
+      Object.assign(new LarkApiError('rate limit', LARK_CODE_FREQUENCY_LIMITED), { cause: Object.assign(new Error('forbidden'), { response: { status: 403 } }) }),
+      Object.assign(new Error('Request failed with status code 503'), { response: { status: 503 }, cause: Object.assign(new Error('unauthorized'), { response: { status: 401 } }) }),
+      new AggregateError([new LarkApiError('rate limit', LARK_CODE_FREQUENCY_LIMITED), Object.assign(new Error('forbidden'), { response: { status: 403 } })], 'batch failed'),
       new Error('unexpected internal bug'),
     ];
     for (const err of nonRecoverableErrors) {
@@ -1086,5 +1099,115 @@ describe('Lark topic history partial-read recovery against real HTTP client and 
     } finally {
       rmSync(markerPath, { force: true });
     }
+  });
+
+  it('fails closed over real HTTP when HTTP 401/403/404 or denial response text co-occurs with transient Lark codes, while keeping legacy HTTP 400 freq-limit recoverable', async () => {
+    const newestFirst = [...topic80].reverse();
+    for (const denied of [
+      { status: 403, body: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'frequency limit' } },
+      { status: 401, body: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'frequency limit' } },
+      { status: 404, body: { code: 99991500, msg: 'not found' } },
+      { status: 400, body: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'Access denied: missing scope' } },
+      { status: 400, body: { code: 99991500, msg: 'internal' } },
+    ]) {
+      onListPage = ({ pageToken, pageSize }) => {
+        if (pageToken === '50') return denied;
+        const items = newestFirst.slice(0, pageSize);
+        return { status: 200, body: { code: 0, data: { items, has_more: true, page_token: '50' } } };
+      };
+      const rec = createMessageListPartialRecovery();
+      await expect(listThreadMessages(APP_ID, CHAT_ID, ROOT_ID, 80, { partialRecovery: rec })).rejects.toThrow();
+      expect(rec.gap).toBeUndefined();
+    }
+
+    // Legitimate legacy gateway HTTP 400 wrapping known frequency limit (99991400) remains recoverable.
+    onListPage = ({ pageToken, pageSize }) => {
+      if (pageToken === '50') return { status: 400, body: { code: LARK_CODE_FREQUENCY_LIMITED, msg: 'frequency limit' } };
+      const items = newestFirst.slice(0, pageSize);
+      return { status: 200, body: { code: 0, data: { items, has_more: true, page_token: '50' } } };
+    };
+    const legacyRec = createMessageListPartialRecovery();
+    const partial = await listThreadMessages(APP_ID, CHAT_ID, ROOT_ID, 80, { partialRecovery: legacyRec });
+    expect(partial).toHaveLength(50);
+    expect(legacyRec.gap).toMatchObject({ partial: true, failedPage: 2, errorCode: LARK_CODE_FREQUENCY_LIMITED, httpStatus: 400, retryable: true });
+  });
+
+  it('keeps strict requireCompletePages pagination identical to baseline even when partialRecovery is also passed (no dedup, same stop count and request count)', async () => {
+    const mk = (id: string, ts: number) => ({
+      message_id: id,
+      chat_id: CHAT_ID,
+      msg_type: 'text',
+      create_time: String(ts),
+      sender: { id: 'ou_member_a', sender_type: 'user' },
+      body: { content: JSON.stringify({ text: id }) },
+    });
+    const wirePages = () => {
+      let calls = 0;
+      onListPage = ({ pageToken }) => {
+        calls += 1;
+        if (!pageToken) return { status: 200, body: { code: 0, data: { items: [mk('om_dup', 3000)], has_more: true, page_token: 'p2' } } };
+        if (pageToken === 'p2') return { status: 200, body: { code: 0, data: { items: [mk('om_dup', 2000)], has_more: true, page_token: 'p3' } } };
+        // Page 3 fails 503 — strict stop at count===2 must never even request page 3.
+        return { status: 503, body: { code: 99991500, msg: 'should never fetch page 3' } };
+      };
+      return () => calls;
+    };
+
+    const getStrictCalls = wirePages();
+    const strictBaseline = await listChatMessagesUntil(APP_ID, CHAT_ID, {
+      pageSize: 1,
+      requireCompletePages: true,
+      stopAfter: (_m, count) => count >= 2,
+    });
+    expect(getStrictCalls()).toBe(2);
+    expect(strictBaseline.map(m => m.message_id)).toEqual(['om_dup', 'om_dup']);
+
+    const getCombinedCalls = wirePages();
+    const rec = createMessageListPartialRecovery();
+    const combined = await listChatMessagesUntil(APP_ID, CHAT_ID, {
+      pageSize: 1,
+      requireCompletePages: true,
+      partialRecovery: rec,
+      stopAfter: (_m, count) => count >= 2,
+    });
+    expect(getCombinedCalls()).toBe(2);
+    expect(combined.map(m => m.message_id)).toEqual(['om_dup', 'om_dup']);
+    expect(rec.gap).toBeUndefined();
+  });
+
+  it('marks real CLI `botmux history --scope ambient` incomplete=true when root timestamp is unavailable even if chat pagination succeeded completely', async () => {
+    const session = createSession(CHAT_ID, ROOT_ID, 'Ambient Root Unavailable Session', 'group', 'thread', { larkAppId: APP_ID });
+    onGetRoot = () => ({ status: 503, body: { code: 99991500, msg: 'root detail 503' } });
+    onListPage = () => ({
+      status: 200,
+      body: {
+        code: 0,
+        data: {
+          items: [{
+            message_id: 'om_amb_only',
+            chat_id: CHAT_ID,
+            msg_type: 'text',
+            create_time: '1699999999000',
+            sender: { id: 'ou_member_a', sender_type: 'user' },
+            body: { content: JSON.stringify({ text: 'authorized ambient message' }) },
+          }],
+          has_more: false,
+        },
+      },
+    });
+    const childEnv = {
+      ...process.env,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_CONFIG_PATH: botsConfigPath,
+    };
+    const ambRun = await runCliAsync(['history', '--scope', 'ambient', '--limit', '10', '--session-id', session.sessionId], childEnv);
+    expect(ambRun.status, ambRun.stderr).toBe(0);
+    const ambJson = JSON.parse(ambRun.stdout);
+    expect(ambJson.total).toBe(1);
+    expect(ambJson.messages[0].messageId).toBe('om_amb_only');
+    expect(ambJson.incomplete).toBe(true);
+    expect(ambJson.ambient.rootTimestampUnavailable).toBe(true);
+    expect(ambJson.retrieval.partialRead).toBeUndefined();
+    expect(ambJson.partialReadHint).toContain('ambient');
   });
 });

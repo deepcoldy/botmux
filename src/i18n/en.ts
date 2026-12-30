@@ -719,6 +719,7 @@ export const messages: Record<string, string> = {
   'card.quote.toast_no_session': 'No active session here to read the topic into.',
   'card.quote.toast_empty_topic': 'That topic has no readable text messages.',
   'card.quote.toast_busy': 'The session is still working on the previous message; try again once it is idle.',
+  'card.quote.toast_already_submitted': 'This instruction has already been submitted.',
   // Promise only what the code checks: this branch fires when no chatId could
   // be resolved. A p2p chat HAS a real chatId, so it never lands here — a DM
   // simply has no 话题 and falls through to card.quote.empty. The former

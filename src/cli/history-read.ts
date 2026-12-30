@@ -28,6 +28,14 @@ export interface HistoryPartialReadMetadata {
   partialReadHint?: string;
 }
 
+export function isHistoryResultIncomplete(input: {
+  detailFailureCount: number;
+  hasPartialGap: boolean;
+  ambientRootUnavailable: boolean;
+}): boolean {
+  return input.detailFailureCount > 0 || input.hasPartialGap || input.ambientRootUnavailable;
+}
+
 export function buildHistoryPartialReadMetadata(
   gap: MessageListPartialGap | undefined,
   ambientRootUnavailable = false,

@@ -21,20 +21,25 @@ import {
 } from './lark-errors.js';
 import { LarkCallTimeoutError } from './lark-get.js';
 
-const MAX_CAUSE_DEPTH = 8;
+const MAX_CHAIN_NODES = 16;
 
 function collectErrorChain(err: unknown): unknown[] {
   const chain: unknown[] = [];
   const seen = new Set<unknown>();
-  let cur: unknown = err;
-  while (cur !== undefined && cur !== null && chain.length < MAX_CAUSE_DEPTH) {
-    if (seen.has(cur)) break;
+  const queue: unknown[] = [err];
+  while (queue.length > 0 && chain.length < MAX_CHAIN_NODES) {
+    const cur = queue.shift();
+    if (cur === undefined || cur === null || seen.has(cur)) continue;
     seen.add(cur);
     chain.push(cur);
-    if (typeof cur === 'object' && 'cause' in (cur as Record<string, unknown>)) {
-      cur = (cur as { cause?: unknown }).cause;
-    } else {
-      break;
+    if (typeof cur === 'object') {
+      const record = cur as { cause?: unknown; errors?: unknown };
+      if (record.cause !== undefined) queue.push(record.cause);
+      if (Array.isArray(record.errors)) {
+        for (const sub of record.errors) {
+          if (sub !== undefined) queue.push(sub);
+        }
+      }
     }
   }
   return chain;
@@ -44,22 +49,35 @@ function extractSingleErrorShape(err: unknown): {
   larkCode?: number;
   httpStatus?: number;
   message: string;
+  texts: string[];
 } {
   const e = err as {
     message?: unknown;
-    response?: { status?: unknown; data?: { code?: unknown } };
+    response?: { status?: unknown; data?: { code?: unknown; msg?: unknown; message?: unknown; error?: unknown } };
     status?: unknown;
     httpStatus?: unknown;
     larkCode?: unknown;
   } | null | undefined;
   const message = typeof e?.message === 'string' ? e.message : String(err ?? '');
+  const texts: string[] = [message];
+  const data = e?.response?.data as
+    | string
+    | { code?: unknown; msg?: unknown; message?: unknown; error?: unknown }
+    | undefined;
+  if (typeof data === 'string' && data) {
+    texts.push(data);
+  } else if (data && typeof data === 'object') {
+    if (typeof data.msg === 'string' && data.msg) texts.push(data.msg);
+    if (typeof data.message === 'string' && data.message) texts.push(data.message);
+    if (typeof data.error === 'string' && data.error) texts.push(data.error);
+  }
   let larkCode = extractLarkBusinessCode(err);
   if (larkCode === undefined && typeof e?.larkCode === 'number') {
     larkCode = e.larkCode;
   }
   const rawStatus = e?.response?.status ?? e?.status ?? e?.httpStatus;
   const httpStatus = typeof rawStatus === 'number' ? rawStatus : undefined;
-  return { larkCode, httpStatus, message };
+  return { larkCode, httpStatus, message, texts };
 }
 
 function extractReadErrorShape(err: unknown): {
@@ -129,6 +147,16 @@ const TRANSIENT_READ_LARK_CODES: ReadonlySet<number> = new Set([
   99991665, // temporary app_ticket failure
 ]);
 
+/** Legacy Feishu gateway may wrap these specific frequency-control / retryable
+ *  message codes in HTTP 400 (see `api-gate.ts`). Any other HTTP 4xx (including
+ *  HTTP 401/403/404 with any business code, or HTTP 400 with other codes) MUST
+ *  fail closed. */
+const LEGACY_HTTP_400_TRANSIENT_LARK_CODES: ReadonlySet<number> = new Set([
+  LARK_CODE_FREQUENCY_LIMITED, // 99991400
+  LARK_CODE_CHAT_RATE_LIMITED, // 230020
+  LARK_CODE_MESSAGE_BEING_SENT, // 230049
+]);
+
 /** Node / undici / axios transient transport/timeout error codes. */
 const TRANSIENT_TRANSPORT_CODES: ReadonlySet<string> = new Set([
   'ETIMEDOUT',
@@ -148,8 +176,13 @@ const TRANSIENT_TRANSPORT_CODES: ReadonlySet<string> = new Set([
   'UND_ERR_SOCKET',
 ]);
 
-const NON_RECOVERABLE_MESSAGE_RE =
-  /(?<![a-z0-9])(unauthorized|forbidden|access[-_ ]?denied|permission(?:[-_ ]?denied)?|no[-_ ]?scope|missing[-_ ]?scope|not in chat|not a member|disbanded|different chat|different thread|cross[-_ ]?chat|cross[-_ ]?app|cross[-_ ]?topic|boundary|policy|context sharing|quota|invalid(?:[-_ ]?token|[-_ ]?param)?|token[-_ ]?expired|expired[-_ ]?token|malformed|protected|redacted|revoked|cancelled|canceled|aborted)(?![a-z0-9])|(?<![a-z0-9_-])(?:400|401|403|404)(?![a-z0-9_-])|权限|鉴权|未授权|拒绝|策略|跨群|跨应用|跨话题|不在群|额度|配额/i;
+/** Denial / auth / scope / permission / boundary / quota / cancellation text
+ *  signals (including HTTP 401/403/404) that ALWAYS fail closed on every node
+ *  in the error chain, even if a transient Lark code is also present. */
+const NON_RECOVERABLE_POLICY_RE =
+  /(?<![a-z0-9])(unauthorized|forbidden|access[-_ ]?denied|permission(?:[-_ ]?denied)?|no[-_ ]?scope|missing[-_ ]?scope|not in chat|not a member|disbanded|different chat|different thread|cross[-_ ]?chat|cross[-_ ]?app|cross[-_ ]?topic|boundary|policy|context sharing|quota|invalid(?:[-_ ]?token|[-_ ]?param)?|token[-_ ]?expired|expired[-_ ]?token|malformed|protected|redacted|revoked|cancelled|canceled|aborted)(?![a-z0-9])|(?<![a-z0-9_-])(?:401|403|404)(?![a-z0-9_-])|权限|鉴权|未授权|拒绝|策略|跨群|跨应用|跨话题|不在群|额度|配额/i;
+
+const NON_RECOVERABLE_HTTP_400_TEXT_RE = /(?<![a-z0-9_-])400(?![a-z0-9_-])/;
 
 const TRANSIENT_MESSAGE_RE =
   /(?<![a-z0-9])(timeout|timed out|rate[-_ ]?limit|too many requests|temporar\w*|unavailable|service error|bad gateway|gateway timeout|busy|overloaded|socket hang up|network|fetch failed|connection reset|econnreset|etimedout|econnaborted)(?![a-z0-9])|(?<![a-z0-9_-])(?:408|429|500|502|503|504)(?![a-z0-9_-])|超时|限流|暂时不可用|服务繁忙|网络/i;
@@ -212,20 +245,45 @@ export function isRecoverableLaterPageError(err: unknown, signal?: AbortSignal):
     }
 
     const shape = extractSingleErrorShape(node);
+    // 1. Check denial/auth/scope/permission/401/403/404 text signals FIRST on
+    //    every text field of every node in the chain — never bypassed by any
+    //    co-occurring transient business code.
+    if (shape.texts.some(text => NON_RECOVERABLE_POLICY_RE.test(text))) return false;
+
+    const isLegacyHttp400FreqLimit = shape.httpStatus === 400
+      && shape.larkCode !== undefined
+      && LEGACY_HTTP_400_TRANSIENT_LARK_CODES.has(shape.larkCode);
+    const isHttp200TransientBizCode = shape.httpStatus === 200
+      && shape.larkCode !== undefined
+      && TRANSIENT_READ_LARK_CODES.has(shape.larkCode);
+
+    // 2. Check HTTP status BEFORE accepting a business code: 401/403/404 (and
+    //    any 400 outside the narrow legacy frequency-control allowlist) always
+    //    fail closed even when paired with a transient business code.
+    if (shape.httpStatus !== undefined) {
+      if (!(
+        shape.httpStatus === 408
+        || shape.httpStatus === 429
+        || shape.httpStatus >= 500
+        || isLegacyHttp400FreqLimit
+        || isHttp200TransientBizCode
+      )) {
+        return false;
+      }
+      if (shape.httpStatus === 408 || shape.httpStatus === 429 || shape.httpStatus >= 500) {
+        hasTransientSignal = true;
+      }
+    }
+    if (!isLegacyHttp400FreqLimit && shape.texts.some(text => NON_RECOVERABLE_HTTP_400_TEXT_RE.test(text))) {
+      return false;
+    }
+
+    // 3. Check Lark business code (without short-circuiting remaining checks on
+    //    this node or lower cause layers).
     if (shape.larkCode !== undefined) {
-      // Feishu business code is authoritative for this node: non-transient
-      // codes always fail closed (even over HTTP 500/429), while known
-      // transient freq-control codes (99991400/230020/230049) remain
-      // recoverable even when a legacy gateway wraps them in HTTP 400.
       if (!TRANSIENT_READ_LARK_CODES.has(shape.larkCode)) return false;
       hasTransientSignal = true;
-      continue;
     }
-    if (shape.httpStatus !== undefined) {
-      if (!(shape.httpStatus === 408 || shape.httpStatus === 429 || shape.httpStatus >= 500)) return false;
-      hasTransientSignal = true;
-    }
-    if (NON_RECOVERABLE_MESSAGE_RE.test(shape.message)) return false;
 
     if (node instanceof LarkCallTimeoutError) hasTransientSignal = true;
     if (node && typeof node === 'object' && (node as { name?: unknown }).name === 'TimeoutError') {
@@ -237,7 +295,7 @@ export function isRecoverableLaterPageError(err: unknown, signal?: AbortSignal):
         hasTransientSignal = true;
       }
     }
-    if (TRANSIENT_MESSAGE_RE.test(shape.message)) hasTransientSignal = true;
+    if (shape.texts.some(text => TRANSIENT_MESSAGE_RE.test(text))) hasTransientSignal = true;
   }
 
   return hasTransientSignal;

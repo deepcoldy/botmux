@@ -4463,9 +4463,10 @@ async function listContainerTail(
   scan: Omit<MessagePageScan, 'pageSize' | 'retainedCount'>,
   pageSize: number,
 ): Promise<any[]> {
+  const effectiveRecovery = scan.requireCompletePages ? undefined : scan.partialRecovery;
   scan.partialRecovery?.reset();
   const allMessages: any[] = [];
-  const seenIds = scan.partialRecovery ? new Set<string>() : undefined;
+  const seenIds = effectiveRecovery ? new Set<string>() : undefined;
   const unlimited = wantsUnlimitedMessages(pageSize);
 
   for await (const items of iterateMessagePages(c, {
@@ -4485,7 +4486,7 @@ async function listContainerTail(
 
   // Cap to pageSize newest, then reverse to chronological for the caller.
   const result = (unlimited ? allMessages : allMessages.slice(0, pageSize)).reverse();
-  if (scan.partialRecovery?.gap) scan.partialRecovery.updateRetainedCount(result.length);
+  if (effectiveRecovery?.gap) effectiveRecovery.updateRetainedCount(result.length);
   return result;
 }
 
@@ -4817,10 +4818,11 @@ export async function listChatMessagesUntil(
   chatId: string,
   options: ChatMessageScanOptions = {},
 ): Promise<any[]> {
+  const effectiveRecovery = options.requireCompletePages ? undefined : options.partialRecovery;
   options.partialRecovery?.reset();
   const c = getBotClient(larkAppId);
   const allMessages: any[] = [];
-  const seenIds = options.partialRecovery ? new Set<string>() : undefined;
+  const seenIds = effectiveRecovery ? new Set<string>() : undefined;
   const rawPageSize = Number.isFinite(options.pageSize) ? Math.floor(options.pageSize as number) : LARK_MESSAGE_LIST_MAX_PAGE;
   const pageSize = Math.min(Math.max(rawPageSize, 1), LARK_MESSAGE_LIST_MAX_PAGE);
 
@@ -4849,7 +4851,7 @@ export async function listChatMessagesUntil(
   }
 
   const result = allMessages.reverse();
-  if (options.partialRecovery?.gap) options.partialRecovery.updateRetainedCount(result.length);
+  if (effectiveRecovery?.gap) effectiveRecovery.updateRetainedCount(result.length);
   return result;
 }
 

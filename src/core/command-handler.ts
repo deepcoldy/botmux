@@ -10453,7 +10453,13 @@ export async function handleCommand(
           await sessionReply(rootId, t('card.quote.toast_failed', { error: err instanceof Error ? err.message : String(err) }, loc));
           break;
         }
-        const followUpToken = followUpText ? stashQuoteFollowUp(followUpText) : '';
+        const followUpToken = followUpText
+          ? stashQuoteFollowUp(followUpText, {
+              larkAppId: appId,
+              sessionId: ds?.session.sessionId,
+              invokerOpenId: operatorOpenId,
+            })
+          : '';
         const { buildQuotePickerCard } = await import('../im/lark/card-builder.js');
         const card = buildQuotePickerCard(
           topics, chatId, rootId, operatorOpenId, loc, undefined, followUpToken, 'public',

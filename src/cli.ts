@@ -78,7 +78,7 @@ import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
-import { buildHistoryPartialReadMetadata, dashboardHistoryMessages, DEFAULT_AMBIENT_ROOT_TIMEOUT_MS, DEFAULT_HISTORY_DETAIL_TIMEOUT_MS, DEFAULT_THREAD_ROOT_RESOLVE_TIMEOUT_MS, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
+import { buildHistoryPartialReadMetadata, dashboardHistoryMessages, DEFAULT_AMBIENT_ROOT_TIMEOUT_MS, DEFAULT_HISTORY_DETAIL_TIMEOUT_MS, DEFAULT_THREAD_ROOT_RESOLVE_TIMEOUT_MS, filterDashboardHistory, isHistoryResultIncomplete, parseHistoryReadOptions, parseQuotedReadOptions,
   readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { createMessageListPartialRecovery, isAbortCancellationError } from './im/lark/message-list-recovery.js';
 import { EXCLUDE_DASHBOARD_HISTORY_ENV } from './core/history-read-options.js';
@@ -13219,7 +13219,8 @@ async function cmdHistory(rest: string[]): Promise<void> {
               rootResolveTimeoutMs: DEFAULT_THREAD_ROOT_RESOLVE_TIMEOUT_MS,
             });
       const partialGap = partialRecovery.gap;
-      const partialMeta = buildHistoryPartialReadMetadata(partialGap, effectiveScope === 'ambient' && ambientRootUnavailable);
+      const ambientBoundaryIncomplete = effectiveScope === 'ambient' && ambientRootUnavailable;
+      const partialMeta = buildHistoryPartialReadMetadata(partialGap, ambientBoundaryIncomplete);
       // Expand merge_forward to <forwarded_messages> XML, mirroring the live event
       // path in daemon.ts. Each message gets its own numberer with resources
       // assigned BEFORE text extraction, so in-body [图片 N] placeholders match
@@ -13302,7 +13303,11 @@ async function cmdHistory(rest: string[]): Promise<void> {
         } : {}),
         messages,
         total: messages.length,
-        incomplete: retrieval.detailFailures.length > 0 || Boolean(effectivePartialGap),
+        incomplete: isHistoryResultIncomplete({
+          detailFailureCount: retrieval.detailFailures.length,
+          hasPartialGap: Boolean(effectivePartialGap),
+          ambientRootUnavailable: ambientBoundaryIncomplete,
+        }),
         retrieval: {
           ...retrieval,
           requestedLimit: limit,
@@ -13355,7 +13360,11 @@ async function cmdHistory(rest: string[]): Promise<void> {
             ...historyResult,
             messages: fallback.messages,
             total: fallback.messages.length,
-            incomplete: fallback.retrieval.detailFailures.length > 0 || Boolean(partialGap),
+            incomplete: isHistoryResultIncomplete({
+              detailFailureCount: fallback.retrieval.detailFailures.length,
+              hasPartialGap: Boolean(partialGap),
+              ambientRootUnavailable: ambientBoundaryIncomplete,
+            }),
             retrieval: {
               ...fallback.retrieval,
               requestedLimit: limit,

@@ -721,6 +721,7 @@ export const messages: Record<string, string> = {
   'card.quote.toast_no_session': '当前话题没有活跃会话，无法把内容读进去。',
   'card.quote.toast_empty_topic': '这个话题里没有可读取的文本消息。',
   'card.quote.toast_busy': '会话正在处理上一条消息，请等它空闲后再读取。',
+  'card.quote.toast_already_submitted': '该指令已提交，请勿重复确认。',
   // 文案只承诺代码真正检查的东西：这里只判 chatId 是否解析得到（p2p 也有真实
   // chatId，因此进不了这条分支）。单聊不会报错，只是没有话题，最终落到
   // card.quote.empty。原文案写「只能在群聊里使用」，是代码没有实现的承诺。
