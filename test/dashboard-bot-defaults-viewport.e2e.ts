@@ -120,6 +120,30 @@ async function capture(page: Page, name: string, selector?: string, outputDir: s
 }
 
 describe('Bot configuration viewport', () => {
+  it('places the opt-in Codex adopt history between the launch directory and profile', async () => {
+    const {page, writes} = await openPage(1440, 920);
+    try {
+      const section = page.locator('#bd-section-agent');
+      const advanced = section.locator('details[data-bd-advanced-disclosure]');
+      await advanced.locator('summary').click();
+      const history = advanced.locator('input[data-input="codexAdoptHistoryDir"]');
+      await history.waitFor({state: 'visible'});
+      expect(await history.inputValue()).toBe('');
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({width, height: 920});
+        const launch = await advanced.locator('[data-input="agentCliConfigDir"]').boundingBox();
+        const field = await history.boundingBox();
+        const profile = await advanced.locator('[data-section="codex-profile"]').boundingBox();
+        expect(field!.y).toBeGreaterThan(launch!.y + launch!.height);
+        expect(profile!.y).toBeGreaterThan(field!.y + field!.height);
+        expect(field!.x + field!.width).toBeLessThanOrEqual(width);
+        if (width === 1440) await capture(page, 'codex-adopt-dashboard', '#bd-section-agent details[data-bd-advanced-disclosure]');
+      }
+      await history.fill('/tmp/example-codex-home');
+      expect(await advanced.locator('[data-input="agentCliConfigDir"]').inputValue()).toBe('');
+      expect(writes).toHaveLength(0);
+    } finally { await page.close(); }
+  });
   it('renders readonly tools in both themes, keeps 390px overflow-free, and recommends readonly for shared off bots', async () => {
     for (const width of [1440, 390]) {
       const {page, errors} = await openPage(width, width === 390 ? 844 : 1000, 'lark', true, false, false, 'readonly');

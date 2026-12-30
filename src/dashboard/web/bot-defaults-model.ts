@@ -571,6 +571,7 @@ export function agentAdvancedModifiedCount(bot: BotDefaultsRow): number {
     bot.cliRuntime || bot.cliPathOverride,
     bot.wrapperCli || bot.cliLaunchMode,
     bot.cliConfigDir,
+    bot.cliId === 'codex' && bot.codexAdoptHistoryDir,
     bot.modelBackendVariant != null,
     bot.dshRuntime === 'tui',
     bot.qoderPermissionMode != null,

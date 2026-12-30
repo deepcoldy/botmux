@@ -266,6 +266,21 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     expect(ctx.botReadOnlySender).toEqual({ openId: COLLEAGUE, senderType: 'user' });
   });
 
+  it('keeps legacy sandbox readonly evidence on native group ingress', async () => {
+    const { ctx } = await deliver(
+      groupMessage(COLLEAGUE),
+      { nativeGroup: true, self: { openId: OWNER } },
+      // Native group is deliberately unavailable on the explicit plugin lane.
+      { inboundTransport: undefined },
+    );
+    expect(ctx.nativeGroupSubstituteInbound).toBe(true);
+    expect(ctx.botReadOnly).toMatchObject({ active: true, readOnly: true, lane: 'read-only' });
+    expect(ctx.botReadOnlySender).toEqual({ openId: COLLEAGUE, senderType: 'user' });
+    prepareTriggerLikeDaemon(ctx);
+    const gate = loadAdmissionGate();
+    expect(gate.validate(ctx, undefined, ctx.substituteTrigger)).toBeUndefined();
+  });
+
   it('does not mark an owner bridge turn read-only under the legacy sandbox floor', async () => {
     const { ctx } = await deliver(groupMessage(OWNER));
     expect(ctx.botReadOnly).toMatchObject({ readOnly: false, lane: 'unrestricted' });

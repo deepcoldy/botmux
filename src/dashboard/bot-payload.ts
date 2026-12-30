@@ -101,6 +101,7 @@ export interface DashboardBotDescriptor {
   dshProfile?: string | null;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
   cliConfigDir?: string | null;
+  codexAdoptHistoryDir?: string | null;
   /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
    *  because the daemon oncall payload (`j`) is unavailable. */
   promptInjection?: 'none' | 'default';
@@ -269,6 +270,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(resolvedDisableCliBypass ? { disableCliBypass: true } : {}),
     ...(bot.dshProfile ? { dshProfile: bot.dshProfile } : {}),
     ...(bot.cliConfigDir ? { cliConfigDir: bot.cliConfigDir } : {}),
+    ...(bot.cliId === 'codex' && bot.codexAdoptHistoryDir ? { codexAdoptHistoryDir: bot.codexAdoptHistoryDir } : {}),
     // 「修改 CLI」下拉的当前选中项（cliId+wrapperCli → 选择键），wrapper 网关形态
     // （aiden×claude / ttadk×codex 等）据此才能高亮回对应选项，否则前端回落到裸
     // cliId、丢失 wrapper 语义（重载后下拉复位、再保存会把 wrapper 剥掉）。
@@ -760,6 +762,7 @@ export type ConfiguredBotAgentFields = Partial<Pick<BotConfig,
   'cliRuntime' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'model'
   | 'modelBackendVariant' | 'reasoningEffort' | 'codexProfile' | 'serviceTier' | 'nativeSubagentRuntime'
   | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'qoderPermissionMode' | 'disableCliBypass' | 'cliConfigDir' | 'apiOnly'
+  | 'codexAdoptHistoryDir'
 >> & { cliId?: string };
 
 /** Merge registry descriptors with config fallbacks without losing transport identity. */
@@ -790,6 +793,7 @@ export function withConfiguredCliId<T extends { larkAppId: string } & Configured
     qoderPermissionMode: bot.qoderPermissionMode ?? fallback?.qoderPermissionMode,
     disableCliBypass: bot.disableCliBypass ?? fallback?.disableCliBypass,
     cliConfigDir: bot.cliConfigDir ?? fallback?.cliConfigDir,
+    codexAdoptHistoryDir: bot.codexAdoptHistoryDir ?? fallback?.codexAdoptHistoryDir,
   };
 }
 

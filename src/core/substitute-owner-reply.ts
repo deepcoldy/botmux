@@ -21,6 +21,7 @@ import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PROGRESS_REMINDER_SEC,
   personalSubstituteNativeP2pActive,
+  personalSubstituteNativeGroupActive,
   personalSubstituteScopeRejection,
   personalSubstituteTransport,
   tieredForScene,
@@ -167,7 +168,9 @@ function assertOwnerSendEnabled(
     const bridge = input.ownerPolicy.personalBridge;
     const source = bridge?.source;
     const nativeP2p = input.ownerPolicy.transport === 'private-bot' || source?.nativeP2p === true;
-    if (nativeP2p) {
+    const nativeGroup = source?.nativeGroup === true;
+    const nativeDirect = nativeP2p || nativeGroup;
+    if (nativeDirect) {
       if (input.ownerPolicy.transport === 'private-bot'
           && !evaluateNativeOwnerSendGate(liveNativeOwnerSendBotConfig(input.bot), 'personal_substitute_private_bot').allowed) {
         throw new SubstituteOwnerSendError('native_owner_send_disabled');
@@ -178,7 +181,8 @@ function assertOwnerSendEnabled(
         bridge?.openChatId].filter((id): id is string => !!id));
       const matches = (configured: readonly string[] | undefined) =>
         configured?.some(chatId => chatIds.has(chatId)) === true;
-      if (!personalSubstituteNativeP2pActive(personal)
+      if ((nativeP2p && !personalSubstituteNativeP2pActive(personal))
+          || (nativeGroup && (!personalSubstituteNativeGroupActive(personal) || source?.chatType !== 'group'))
           || (input.ownerPolicy.transport === 'platform' && personalSubstituteTransport(personal) !== 'platform')
           || !owner?.openId || owner.openId !== input.ownerPolicy.personalOwner?.openId
           || matches(personal.excludedChats)
@@ -208,7 +212,7 @@ function assertOwnerSendEnabled(
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
       }
-      if (!nativeP2p) {
+      if (!nativeDirect) {
         const route = personalSubstituteInboundRoute(personal, source?.chatType ?? 'group');
         if (source ? route !== 'plugin' : route !== 'bot-ws') {
           throw new SubstituteOwnerSendError('inbound_changed');
@@ -229,7 +233,7 @@ function assertOwnerSendEnabled(
             throw new SubstituteOwnerSendError('reply_target_mismatch');
           }
         }
-        if (!nativeP2p && (source.p2pPeer
+        if (!nativeDirect && (source.p2pPeer
             || (source.chatType === 'p2p' && personal.enableDm !== false && !source.ownerSelfChat))) {
           const audience = personalBridgeAudience(source, personal.allowExternal === true);
           if (source.chatType !== 'p2p' || !audience || bridge.providerChatId !== input.chatId

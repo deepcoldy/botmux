@@ -13,6 +13,9 @@ import {
   GROUP_MSG_GET_AS_USER_OAUTH_SCOPES,
   isKnownLarkUserScope,
   ON_DEMAND_USER_SCOPES,
+  PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES,
+  PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
+  PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES,
   PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES,
   P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
   SEND_AS_USER_OAUTH_SCOPES,
@@ -139,6 +142,16 @@ describe('private bot scope catalog', () => {
       SEND_SCOPE,
       REACTION_SCOPE,
     ]);
+    expect(PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES).toEqual([
+      'im:chat:read', P2P_SCOPE, REACTION_SCOPE,
+    ]);
+    expect(PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES).toEqual([
+      'im:chat:read', GROUP_SCOPE, REACTION_SCOPE,
+    ]);
+    expect(PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES).toEqual([
+      'im:chat:read', P2P_SCOPE, GROUP_SCOPE, REACTION_SCOPE,
+    ]);
+    expect(PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES).not.toContain(SEND_SCOPE);
   });
 
   it('accepts both read scopes by name and through the shared IPC validator', async () => {
@@ -151,16 +164,15 @@ describe('private bot scope catalog', () => {
     })).resolves.toEqual([]);
   });
 
-  it('registers both as on-demand while keeping them out of the default setup manifest', () => {
+  it('registers both as on-demand and declares exactly the zero-approval native scopes in setup', () => {
     expect(ON_DEMAND_USER_SCOPES).toContain(P2P_SCOPE);
     expect(ON_DEMAND_USER_SCOPES).toContain(GROUP_SCOPE);
     const userBucket = readDefaultScopeManifest().scopes?.user ?? [];
-    expect(userBucket).not.toContain(P2P_SCOPE);
-    expect(userBucket).not.toContain(GROUP_SCOPE);
+    for (const scope of PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES) {
+      expect(userBucket).toContain(scope);
+    }
+    expect(PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES).toHaveLength(4);
     expect(userBucket).not.toContain(SEND_SCOPE);
-    // 既有默认清单保持不变：包内两项本就在默认清单，但不因此进入默认 /login。
-    expect(userBucket).toContain('im:chat:read');
-    expect(userBucket).toContain(REACTION_SCOPE);
   });
 
   it('never requests the new scopes in a plain default /login', () => {

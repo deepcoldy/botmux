@@ -77,7 +77,9 @@ import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../co
 import {
   normalizePersonalSubstituteConfig,
   nextPersonalSubstituteNativeP2pEpoch,
+  nextPersonalSubstituteNativeGroupEpoch,
   personalSubstituteNativeP2pActive,
+  personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
@@ -1157,7 +1159,17 @@ export async function applySettingsWrite(
       if (isNativeActive !== wasNativeActive || (isNativeActive && nativeAuthorityChanged)) {
         merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
       }
+      if (currentBlock.nativeGroupEpoch !== undefined) merged.nativeGroupEpoch = currentBlock.nativeGroupEpoch;
+      else delete merged.nativeGroupEpoch;
+      const wasNativeGroupActive = personalSubstituteNativeGroupActive(currentBlock as unknown as PersonalSubstituteGlobalConfig);
+      const isNativeGroupActive = personalSubstituteNativeGroupActive(merged as unknown as PersonalSubstituteGlobalConfig);
+      if (isNativeGroupActive !== wasNativeGroupActive || (isNativeGroupActive && nativeAuthorityChanged)) {
+        merged.nativeGroupEpoch = nextPersonalSubstituteNativeGroupEpoch(currentBlock.nativeGroupEpoch);
+      }
       for (const [key, value] of Object.entries(incoming)) {
+        // Managed activation generations are restored/advanced above from the
+        // latest locked block. A form null is not authority to reset cursors.
+        if (key === 'nativeP2pEpoch' || key === 'nativeGroupEpoch') continue;
         if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
             || key === 'customPrompt') && value === '')) {
           delete merged[key];

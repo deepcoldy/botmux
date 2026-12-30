@@ -22221,7 +22221,10 @@ describe('chat gone: disbanded or bot removed', () => {
     ['im.chat.member.bot.deleted_v1', 'bot_removed'],
   ] as const)('%s hands the chat to the daemon after the ACK, once per event id', async (eventName, reason) => {
     const event = { event_id: `evt-${eventName}`, chat_id: 'oc_gone', operator_id: { open_id: USER_OPEN_ID } };
+    const observeBotMembership = vi.fn();
+    Object.assign(handlers, { observeBotMembership });
     expect(capturedHandlers[eventName](event)).toBeUndefined();
+    expect(observeBotMembership).toHaveBeenCalledExactlyOnceWith('oc_gone', MY_APP_ID, false);
     expect(handlers.handleChatGone).not.toHaveBeenCalled();
     await flushEventWork();
     expect(handlers.handleChatGone).toHaveBeenCalledExactlyOnceWith('oc_gone', MY_APP_ID, reason);
@@ -22320,7 +22323,8 @@ describe('chat.bot_added observer hook', () => {
     const state = setupBotState({ allowedUsers: [USER_OPEN_ID] });
     Object.assign(state.config, { groupJoinCommandEnabled: true, groupJoinCommand: 'bash /opt/on-join.sh' });
     const handleBotAdded = vi.fn(async () => {});
-    Object.assign(handlers, { handleBotAdded });
+    const observeBotMembership = vi.fn();
+    Object.assign(handlers, { handleBotAdded, observeBotMembership });
     // group-creator 加管家之前写的「静默加入」标记（内容是写入时间）；其它群没有标记。
     const markedAt = String(Date.now());
     mockReadFileSync.mockImplementation((path: any) =>
@@ -22328,6 +22332,7 @@ describe('chat.bot_added observer hook', () => {
     try {
       capturedHandlers['im.chat.member.bot.added_v1']({ chat_id: 'oc_silent', operator_id: { open_id: USER_OPEN_ID } });
       await flushEventWork();
+      expect(observeBotMembership).toHaveBeenCalledWith('oc_silent', MY_APP_ID, true);
       expect(emitHookEventMock.mock.calls.filter(c => c[0] === 'chat.bot_added')).toHaveLength(0);
       expect(runGroupJoinCommandMock).not.toHaveBeenCalled();
       expect(handleBotAdded).not.toHaveBeenCalled();

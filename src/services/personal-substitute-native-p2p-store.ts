@@ -15,7 +15,13 @@ const MAX_CHATS_PER_OWNER = 200;
 
 type SettledMessage = { id: string; createdAtMs: number };
 type PageContinuation = { pageToken: string; startTimeSec: number };
-export type NativeP2pChatMetadata = { chatId: string; isExternal: boolean; chatName?: string };
+export type NativeP2pChatMetadata = {
+  chatId: string;
+  isExternal: boolean;
+  chatName?: string;
+  /** Native group discovery preserves topic routing across restart/continuation. */
+  chatMode?: 'group' | 'topic';
+};
 type ChatCursor = NativeP2pChatMetadata & {
   watermarkMs: number;
   /** Last appearance in the provider's active-first discovery window. */
@@ -78,10 +84,14 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
   if (chat.lastDiscoveredAtMs !== undefined && !validTimestamp(chat.lastDiscoveredAtMs)) {
     throw new Error('invalid_native_p2p_store');
   }
+  if (chat.chatMode !== undefined && chat.chatMode !== 'group' && chat.chatMode !== 'topic') {
+    throw new Error('invalid_native_p2p_store');
+  }
   return {
     chatId,
     isExternal: chat.isExternal,
     ...(typeof chat.chatName === 'string' && chat.chatName ? { chatName: chat.chatName } : {}),
+    ...(chat.chatMode ? { chatMode: chat.chatMode } : {}),
     watermarkMs: chat.watermarkMs,
     ...(chat.lastDiscoveredAtMs !== undefined ? { lastDiscoveredAtMs: chat.lastDiscoveredAtMs } : {}),
     settled,
@@ -168,8 +178,8 @@ function clampBot(owners: Record<string, OwnerCursor>): Record<string, OwnerCurs
 export class PersonalSubstituteNativeP2pStore {
   readonly filename: string;
 
-  constructor(dataDir: string) {
-    this.filename = join(dataDir, 'personal-substitute-native-p2p.json');
+  constructor(dataDir: string, channel: 'p2p' | 'group' = 'p2p') {
+    this.filename = join(dataDir, `personal-substitute-native-${channel}.json`);
   }
 
   private read(): NativeP2pStoreDocument {
@@ -259,6 +269,8 @@ export class PersonalSubstituteNativeP2pStore {
           existing.lastDiscoveredAtMs = input.discoveredAtMs;
           if (chat.chatName) existing.chatName = chat.chatName;
           else delete existing.chatName;
+          if (chat.chatMode) existing.chatMode = chat.chatMode;
+          else delete existing.chatMode;
           continue;
         }
         owner.chats[chat.chatId] = {
@@ -281,6 +293,7 @@ export class PersonalSubstituteNativeP2pStore {
       chatId: chat.chatId,
       isExternal: chat.isExternal,
       ...(chat.chatName ? { chatName: chat.chatName } : {}),
+      ...(chat.chatMode ? { chatMode: chat.chatMode } : {}),
     };
   }
 

@@ -87,7 +87,11 @@ export function bindPrincipalLaneAdmissionKeys(
 ): void {
   const canonicalPending = canonicalAdmissionKey(pendingKey);
   const canonicalRuntime = canonicalAdmissionKey(runtimeKey);
-  if (canonicalRuntime !== runtimeKey && canonicalRuntime !== canonicalPending) {
+  // Closing a source and opening another in the same chat reuses its routing
+  // anchor, but the pending key includes the source session ID. Only the last
+  // turn removes the queue tail, so any remaining entry still owns the alias.
+  if (canonicalRuntime !== runtimeKey && canonicalRuntime !== canonicalPending
+      && admissionQueues.has(canonicalRuntime)) {
     throw new Error('principal-lane admission key is already bound to another queue');
   }
   admissionAliases.set(runtimeKey, canonicalPending);

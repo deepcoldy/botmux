@@ -104,6 +104,7 @@ import type { CliId, ResumableSession } from '../adapters/cli/types.js';
 import { resolveCliRuntime, runtimeInstallationKey } from '../adapters/cli/runtime.js';
 import { cliSelectionSnapshot, sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { resolveSessionCliConfigDir } from './cli-config-dir.js';
+import { canImportCodexAdoptHistory, codexAdoptHistorySource } from '../services/codex-adopt-history.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, listChatMemberOpenIds, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
@@ -8520,7 +8521,13 @@ export async function handleCommand(
         // search / page re-renders don't re-shell-out to tmux each click.
         const { collectAdoptCandidates, cacheAdoptCandidates, adoptPickerCacheKey } = await import('../services/adopt-picker.js');
         const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfgForAdopt, ds?.session);
-        const pickerKey = adoptPickerCacheKey(rootId, botCliId, ds, adoptBotEnv);
+        const historySource = codexAdoptHistorySource(botCfgForAdopt, ds);
+        // Keep the launch-home cache identity when unset; an explicit history source
+        // (including an invalid one) must not reuse the launch-home snapshot.
+        const pickerEnv = botCliId === 'codex' && historySource !== null
+          ? { ...adoptBotEnv, CODEX_HOME: historySource ?? '' }
+          : adoptBotEnv;
+        const pickerKey = adoptPickerCacheKey(rootId, botCliId, ds, pickerEnv);
         const targetedDirectCollect = Boolean(directTarget && (botCliId === 'atomcode' || botCliId === 'qodercli'));
         const collectOpts = (adoptBotEnv || targetedDirectCollect)
           ? {
@@ -8532,7 +8539,7 @@ export async function handleCommand(
           botCliId,
           botCfgForAdopt?.cliPathOverride,
           activeSessions,
-          discoverResumableSessionsForBot,
+          adoptHistoryDiscovery(botCliId, historySource),
           ADOPT_RESUME_LIMIT,
           botCfgForAdopt?.cliRuntime?.executable,
           collectOpts,
@@ -8599,6 +8606,12 @@ export async function handleCommand(
 
         // Cache the snapshot so the picker's search / page clicks reuse it
         // (confirm re-discovers to re-validate the live pane).
+        const owner = ds?.larkAppId || larkAppId;
+        if (botCliId === 'codex' && historySource !== codexAdoptHistorySource(owner ? getBot(owner).config : undefined, ds)) {
+          await sessionReply(rootId, t('cmd.adopt.codex_history_changed', undefined, loc));
+          break;
+        }
+        candidates.codexAdoptHistoryDir = historySource;
         cacheAdoptCandidates(pickerKey, candidates, Date.now());
         const cardJson = buildAdoptSelectCard(
           sessions,
@@ -11667,13 +11680,23 @@ export async function startAdoptSession(
  *  `/adopt <id>` direct path, so history beyond the cap is still reachable. */
 export const ADOPT_RESUME_LIMIT = 20;
 
+/** Bind only the optional Codex history root. Without an override, the
+ * launch-aware adapter, live-pane discovery and other CLIs stay unchanged. */
+export function adoptHistoryDiscovery(cliId: CliId | undefined, source: string | null | undefined): typeof discoverResumableSessionsForBot {
+  if (cliId !== 'codex') return discoverResumableSessionsForBot;
+  return source === undefined ? async () => [] : discoverAdoptHistory.bind(null, source);
+}
+
+export const discoverResumableSessionsForBot = discoverAdoptHistory.bind(null, undefined);
+
 /** Discover the sessions resumable from disk for `cliId`, excluding any whose
  *  CLI-native id is already live in a botmux session (so a session botmux
  *  already runs isn't offered for re-import). `extraExclude` adds more ids to
  *  skip — the /adopt picker passes the session ids of the live panes it lists,
  *  so a running session doesn't show up a second time as history. Returns []
  *  when the adapter has no on-disk store. */
-export async function discoverResumableSessionsForBot(
+async function discoverAdoptHistory(
+  codexHistoryHome: string | null | undefined,
   cliId: CliId,
   cliPathOverride: string | undefined,
   activeSessions: Map<string, DaemonSession>,
@@ -11687,8 +11710,11 @@ export async function discoverResumableSessionsForBot(
   let adapter: ReturnType<typeof createCliAdapterSync>;
   try {
     // Codex captures its data home at adapter construction, not in listResumableSessions.
-    adapter = cliId === 'codex' && botEnv?.CODEX_HOME
-      ? createCliAdapterSync(cliId, cliPathOverride, { configDir: botEnv.CODEX_HOME })
+    // An explicit per-bot history root overrides the managed launch home; unset
+    // keeps the upstream managed/frozen-home discovery unchanged.
+    const codexConfigDir = cliId === 'codex' ? (codexHistoryHome ?? botEnv?.CODEX_HOME) : undefined;
+    adapter = codexConfigDir
+      ? createCliAdapterSync(cliId, cliPathOverride, { configDir: codexConfigDir })
       : createCliAdapterSync(cliId, cliPathOverride);
   } catch { return []; }
   if (!adapter.listResumableSessions) return [];
@@ -11721,7 +11747,10 @@ export async function discoverResumableSessionsForBot(
     } = { limit, exclude };
     if (botEnv) options.env = botEnv;
     if (targetId !== undefined) options.targetId = targetId;
-    return await adapter.listResumableSessions(options);
+    const rows = await adapter.listResumableSessions(options);
+    return codexHistoryHome !== undefined && cliId === 'codex'
+      ? rows.map(row => ({ ...row, codexAdoptHistoryHome: codexHistoryHome }))
+      : rows;
   } catch {
     return [];
   }
@@ -11860,6 +11889,10 @@ export async function startResumeImportSession(
     }
     const owningAppId = current.larkAppId || larkAppId;
     const botConfig = owningAppId ? getBot(owningAppId).config : undefined;
+    if (target.codexAdoptHistoryHome !== undefined && !canImportCodexAdoptHistory(target.codexAdoptHistoryHome, botConfig, current)) {
+      const reason = target.codexAdoptHistoryHome === null ? 'cmd.adopt.codex_history_changed' : 'cmd.adopt.codex_home_mismatch';
+      return { status: 'pending' as const, anchor: sessionAnchorId(current), message: t(reason, undefined, loc) };
+    }
     if (isIsolatedResumeImportTargetUnavailable({
       larkAppId: owningAppId,
       session: current.session,
@@ -11880,6 +11913,7 @@ export async function startResumeImportSession(
     delete previousSession.pendingSharedResumeImportPrevious;
     current.session.pendingSharedResumeImportPrevious = {
       ...previousSession,
+      ...(target.codexAdoptHistoryHome !== undefined ? { selectedCodexHistoryHome: target.codexAdoptHistoryHome } : {}),
       workingDir: previousLineage.workingDir ?? previousLineage.session.workingDir ?? target.cwd,
       hasHistory: previousLineage.hasHistory,
     };

@@ -53,6 +53,8 @@ export interface CollectAdoptCandidatesOptions {
 }
 
 export interface AdoptCandidates {
+  /** Invalidate old card pages immediately when the operator sets or clears the override. */
+  codexAdoptHistoryDir?: string | null;
   sessions: LiveAdoptableSession[];
   resumable: ResumableSession[];
   /** The resume cap applied, so the card can show a truncation hint. */
