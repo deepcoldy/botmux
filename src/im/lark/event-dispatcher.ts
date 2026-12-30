@@ -214,9 +214,9 @@ import { claimTopicLeaseMessage, isTopicLeaseActive, readTopicLeaseMessageClaim,
 import { ForwardFollowupBuffer, type ForwardFollowupSeed } from './forward-followup-buffer.js';
 import { listForwardFollowups, putForwardFollowup, removeForwardFollowup } from './forward-followup-store.js';
 import {
-  claimMessageOnce, claimTimes, firstClaimAtAfter, hasClaimedMessage, hasListenerPreflightRejection, hasPendingListenerPreflight,
+  claimMessageOnce, claimTimes, firstClaimAtAfter, hasClaimedMessage, hasRecalledMessage, hasListenerPreflightRejection, hasPendingListenerPreflight,
   legacyEvidenceMayBeIncomplete,
-  markListenerPreflightPending, markListenerPreflightRejected, releaseMessageClaim, _resetCacheForTest as _resetSeenMessagesForTest,
+  markListenerPreflightPending, markListenerPreflightRejected, recordRecalledMessage, releaseMessageClaim, _resetCacheForTest as _resetSeenMessagesForTest,
 } from '../../services/seen-message-store.js';
 import { messageAckRegistry } from '../../core/steward/message-ack.js';
 import {
@@ -2500,6 +2500,7 @@ const recentRecalledMessageIds = new BoundedMap<string, number>(2000);
 function rememberLocallyRecalledMessage(larkAppId: string, messageId: unknown): void {
   if (!larkAppId || typeof messageId !== 'string' || !messageId) return;
   recentRecalledMessageIds.set(`${larkAppId}\0${messageId}`, Date.now());
+  recordRecalledMessage(larkAppId, messageId);
 }
 
 function isRecentlyRecalledLocally(larkAppId: string, messageId: unknown): boolean {
@@ -6576,7 +6577,7 @@ async function recoverDurablePrimaryIngressOnce(input: {
           // process-local race cache and the persistent dedupe claim so a later
           // realtime redelivery cannot fail open after a transient readback error.
           rememberLocallyRecalledMessage(input.larkAppId, messageId);
-          claimMessageOnce(input.larkAppId, messageId);
+          recordRecalledMessage(input.larkAppId, messageId);
           threadPositionCache.markMessageRecalled(input.larkAppId, messageId);
           observeSessionHistoryLive({
             kind: 'recall',
@@ -10421,6 +10422,9 @@ export function createLarkEventDispatcherRuntime(
       }
       if (isMessagePayloadMarkedDeleted(message)) {
         confirmedLateRecalled = true;
+        if (typeof message.message_id === 'string' && message.message_id) {
+          recordRecalledMessage(larkAppId, message.message_id);
+        }
         const deletedMsgId = typeof message.message_id === 'string' ? message.message_id : '';
         const deletedChatId = typeof message.chat_id === 'string' ? message.chat_id : '';
         const deletedChatType = message.chat_type === 'p2p' ? 'p2p' : 'group';
@@ -10590,6 +10594,7 @@ export function createLarkEventDispatcherRuntime(
           return false;
         }
         confirmedLateRecalled = true;
+        if (messageId) recordRecalledMessage(larkAppId, messageId);
         deferredInboundObservations.length = 0;
         logger.info(
           `[late-recall:${larkAppId}] skipping late ${verdict.reason} `
@@ -14046,7 +14051,7 @@ export function createLarkEventDispatcherRuntime(
           : '';
         logger.info(`[message-updated:${larkAppId}] 回读确认消息已撤回/删除，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         rememberLocallyRecalledMessage(larkAppId, messageId);
-        claimMessageOnce(larkAppId, messageId);
+        recordRecalledMessage(larkAppId, messageId);
         threadPositionCache.markMessageRecalled(larkAppId, messageId);
         observeSessionHistoryLive({
           kind: 'recall',
@@ -14324,7 +14329,7 @@ export function createLarkEventDispatcherRuntime(
         `[mention-reverify:${larkAppId}] 回读确认消息已撤回/删除，放弃 msg=${messageId.substring(0, 12)}`,
       );
       rememberLocallyRecalledMessage(larkAppId, messageId);
-      claimMessageOnce(larkAppId, messageId);
+      recordRecalledMessage(larkAppId, messageId);
       threadPositionCache.markMessageRecalled(larkAppId, messageId);
       observeSessionHistoryLive({
         kind: 'recall',
@@ -14818,7 +14823,8 @@ export function createLarkEventDispatcherRuntime(
       // 捕获的终态拒绝（绑定权威失效/消息冲突）由捕获子系统持有：既不能回落成无关 Worker
       // 提问，也不能让它同步抛出把整群补收钉在 60s 重试里；与私聊折叠、primary 认领消费者同口径。
       if (!runtimeOptions.enqueuePrimary && !privateIngress && data?.__durableRecovery?.ingressGap !== true
-          && !hasClaimedMessage(larkAppId, data?.message?.message_id ?? '')) {
+          && !hasClaimedMessage(larkAppId, data?.message?.message_id ?? '')
+          && !hasRecalledMessage(larkAppId, data?.message?.message_id ?? '')) {
         const captureMsg = data?.message;
         const captureMsgId = typeof captureMsg?.message_id === 'string' ? captureMsg.message_id : '';
         const captureChatId = typeof captureMsg?.chat_id === 'string' ? captureMsg.chat_id : '';
@@ -14905,13 +14911,14 @@ export function createLarkEventDispatcherRuntime(
       const claim = messageIdForKey
         ? privateIngress && data?.message?.chat_type !== 'p2p'
           ? () => !isMessageTriggerClaimed(larkAppId, messageIdForKey)
-            && !hasClaimedMessage(larkAppId, messageIdForKey)
-          : () => claimMessageOnce(larkAppId, messageIdForKey)
+            && !hasRecalledMessage(larkAppId, messageIdForKey)
+          : () => !hasRecalledMessage(larkAppId, messageIdForKey)
+            && claimMessageOnce(larkAppId, messageIdForKey)
         : () => claimEventOnce(eventKey);
       const rawMessage = data?.message;
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
-        if (messageIdForKey && hasClaimedMessage(larkAppId, messageIdForKey)) {
+        if (messageIdForKey && hasRecalledMessage(larkAppId, messageIdForKey)) {
           markHostedIngressDuplicate();
           try {
             messageAckRegistry.record({

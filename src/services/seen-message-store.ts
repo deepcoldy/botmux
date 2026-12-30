@@ -44,6 +44,8 @@ interface ClaimEvidenceState {
   claims: Map<string, number>;
   /** 显式释放必须留墓碑，防止旧平铺 JSON 在下次启动时把认领复活。 */
   releases: Map<string, number>;
+  /** 飞书权威确认的撤回/删除证据；与普通 delivery claim 分离，避免轮询认领误伤后续 WS 路由。 */
+  recalls: Map<string, number>;
   pendingWrites: number;
   /** 本次从盘读到的、未被 sidecar 覆盖的旧格式证据，用于判断旧版是否可能已裁剪。 */
   legacy: { rawCount: number; latestAt?: number; activityAt?: number };
@@ -91,7 +93,7 @@ function applyEvidenceRelease(state: ClaimEvidenceState, messageId: string, at: 
 }
 
 function readEvidence(larkAppId: string, now: number): ClaimEvidenceState {
-  const state: ClaimEvidenceState = { claims: new Map(), releases: new Map(), pendingWrites: 0, legacy: { rawCount: 0 } };
+  const state: ClaimEvidenceState = { claims: new Map(), releases: new Map(), recalls: new Map(), pendingWrites: 0, legacy: { rawCount: 0 } };
   const file = evidenceFileFor(larkAppId);
   if (!existsSync(file)) return state;
   try {
@@ -104,6 +106,7 @@ function readEvidence(larkAppId: string, now: number): ClaimEvidenceState {
         if (record?.v !== 1 || typeof id !== 'string' || !Number.isSafeInteger(at) || at < now - CLAIM_EVIDENCE_TTL_MS) continue;
         if (record.kind === 'claim') applyEvidenceClaim(state, id, at, true);
         else if (record.kind === 'release') applyEvidenceRelease(state, id, at);
+        else if (record.kind === 'recall' && !id.startsWith(LISTENER_PREFLIGHT_PREFIX)) state.recalls.set(id, at);
       } catch { /* 单行损坏不抹掉其它仍可用的证据。 */ }
     }
   } catch (err) {
@@ -117,9 +120,11 @@ function compactEvidence(larkAppId: string, state: ClaimEvidenceState, now = Dat
   const cutoff = now - CLAIM_EVIDENCE_TTL_MS;
   for (const [id, at] of state.claims) if (at < cutoff) state.claims.delete(id);
   for (const [id, at] of state.releases) if (at < cutoff) state.releases.delete(id);
+  for (const [id, at] of state.recalls) if (at < cutoff) state.recalls.delete(id);
   const lines: string[] = [];
   for (const [id, at] of state.claims) lines.push(JSON.stringify({ v: 1, kind: 'claim', id, at }));
   for (const [id, at] of state.releases) lines.push(JSON.stringify({ v: 1, kind: 'release', id, at }));
+  for (const [id, at] of state.recalls) lines.push(JSON.stringify({ v: 1, kind: 'recall', id, at }));
   const file = evidenceFileFor(larkAppId);
   try {
     mkdirSync(dirname(file), { recursive: true });
@@ -130,7 +135,7 @@ function compactEvidence(larkAppId: string, state: ClaimEvidenceState, now = Dat
   }
 }
 
-function appendEvidence(larkAppId: string, state: ClaimEvidenceState, kind: 'claim' | 'release', messageId: string, at: number): void {
+function appendEvidence(larkAppId: string, state: ClaimEvidenceState, kind: 'claim' | 'release' | 'recall', messageId: string, at: number): void {
   const file = evidenceFileFor(larkAppId);
   try {
     mkdirSync(dirname(file), { recursive: true });
@@ -326,6 +331,22 @@ export function claimMessageOnce(larkAppId: string, messageId: string, now = Dat
   recordEvidenceClaim(larkAppId, cache.evidence, messageId, now);
   persist(larkAppId, cache.map);
   return true;
+}
+
+/** 记录飞书权威确认的撤回/删除证据；与普通投递 claim 分离，避免轮询认领阻断后续 WS 路由。 */
+export function recordRecalledMessage(larkAppId: string, messageId: string, now = Date.now()): void {
+  if (!messageId || messageId.startsWith(LISTENER_PREFLIGHT_PREFIX)) return;
+  const cache = load(larkAppId);
+  if ((cache.evidence.recalls.get(messageId) ?? -Infinity) >= now) return;
+  cache.evidence.recalls.set(messageId, now);
+  appendEvidence(larkAppId, cache.evidence, 'recall', messageId, now);
+}
+
+/** 是否存在 24h 内的权威撤回证据；不读取普通 delivery claim。 */
+export function hasRecalledMessage(larkAppId: string, messageId: string, now = Date.now()): boolean {
+  if (!messageId) return false;
+  const at = load(larkAppId).evidence.recalls.get(messageId);
+  return at !== undefined && at >= now - CLAIM_EVIDENCE_TTL_MS;
 }
 
 /**

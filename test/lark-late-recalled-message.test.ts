@@ -73,6 +73,7 @@ import {
 import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.js';
 import {
   _resetCacheForTest as resetSeenMessages,
+  claimMessageOnce,
 } from '../src/services/seen-message-store.js';
 import {
   isSubstituteEnabledForChat,
@@ -1970,5 +1971,33 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
 
     expect(outboundCalls.filter(call => call.op === 'forward')).toEqual([]);
     expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(lookupsBeforeReceive);
+  });
+
+  it('ordinary listener delivery claim does not suppress later private-oncall WS routing', async () => {
+    const appId = `cli_oncall_poll_race_${++appSeq}`;
+    const botOpenId = `ou_oncall_poll_${appSeq}`;
+    const oncallChat = 'oc_oncall_poll_race';
+    const messageId = 'om_oncall_poll_race';
+    chatModes.set(oncallChat, 'group');
+    const bot = createBot({
+      appId,
+      botOpenId,
+      allowedUsers: [USER_OPEN_ID],
+      configPatch: {
+        oncallGroup: { enabled: true, chatIds: [oncallChat], privateIntakeChatIds: [oncallChat] },
+      },
+    });
+
+    // Poll listener processed the unresolved mention first and wrote its normal
+    // delivery claim, but private intake ownership returned without forwarding.
+    expect(claimMessageOnce(appId, messageId)).toBe(true);
+
+    bot.receive(groupEvent(messageId, oncallChat, 'mention resolved over WS', sentAgo(1_000), {
+      mentionBotOpenId: botOpenId,
+    }));
+
+    await vi.waitFor(() => {
+      expect(outboundCalls.some(call => call.op === 'forward' && call.targetId === messageId)).toBe(true);
+    });
   });
 });
