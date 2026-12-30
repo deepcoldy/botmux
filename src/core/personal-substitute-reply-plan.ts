@@ -98,8 +98,9 @@ export function planPersonalReplyForAdmission(
 ): PersonalReplyPlan | undefined {
   if (options.nativeP2p !== true) return planPersonalReply(config, source);
   const { chatId, messageId, chatMode, rootMessageId, parentMessageId } = source;
-  const tiered = tieredForScene(config, source.chatType);
-  const topic = chatMode === 'topic' || tiered;
+  // Tiering changes tool authority, not native direct-P2P session identity.
+  // Only an actual topic is message-scoped; direct follow-ups stay chat-wide.
+  const topic = chatMode === 'topic';
   const target: FrozenSessionReplyTarget = chatMode === 'topic'
     ? { mode: 'thread', rootMessageId: rootMessageId ?? parentMessageId ?? messageId }
     : config.replyMode === 'thread'
@@ -107,9 +108,7 @@ export function planPersonalReplyForAdmission(
       : { mode: 'quote', rootMessageId: messageId };
   return {
     scope: topic ? 'thread' : 'chat',
-    anchor: tiered
-      ? rootMessageId ?? parentMessageId ?? messageId
-      : topic ? target.mode === 'thread' ? target.rootMessageId : messageId : chatId,
+    anchor: topic ? rootMessageId ?? parentMessageId ?? messageId : chatId,
     target,
   };
 }

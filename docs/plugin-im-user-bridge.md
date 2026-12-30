@@ -244,7 +244,7 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
   "ok": true, "platform": "lark", "ready": true, "authenticated": true,
   "capabilities": ["status", "inbound", "react"], "features": {"react": true},
   "policy": {
-    "groupScope": "allowlist", "dmScope": "owner_self_only",
+    "groupScope": "allowlist", "dmScope": "all_internal_human",
     "hasSelfChat": true, "excludedCount": 0, "triggerPrefixes": ["ask"]
   }
 }
@@ -257,8 +257,8 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
   "platform": "lark", "sessionId": "personal-substitute:cli_example",
   "since": "now", "waitSec": 20, "limit": 100,
   "effectivePolicy": {
-    "version": 1, "groupScope": "allowlist", "dmScope": "owner_self_only",
-    "allowChatIds": ["oc_group_1", "oc_self_1"], "excludeChatIds": [],
+    "version": 1, "groupScope": "allowlist", "dmScope": "all_internal_human",
+    "excludeChatIds": [],
     "triggerPrefixes": ["ask"]
   }
 }
@@ -267,9 +267,11 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 | 字段 | 插件上报的 `policy` | 宿主下发的 `effectivePolicy` v1 |
 | --- | --- | --- |
 | `groupScope` | `allowlist`、`all_internal` | 另有 `disabled` |
-| `dmScope` | `allowlist`、`owner_self_only`、`all_internal_human` | 另有 `disabled`、`inherit`。继承群白名单时已展开为 `allowlist` |
+| `dmScope` | `allowlist`、`owner_self_only`、`all_internal_human` | 另有 `disabled`、`inherit`（仅兼容旧对端；当前宿主下发值见下） |
 | 会话限制 | `hasSelfChat`、`excludedCount` | `allowChatIds`（可选）、`excludeChatIds`，使用当前应用的会话 ID |
 | `triggerPrefixes` | 插件允许的前缀，空列表表示插件不额外限制 | 核心实际配置的完整前缀列表 |
+
+v1 保留表中的 `dmScope` 枚举仅用于协议兼容。当前宿主只下发 `all_internal_human` 或 `disabled`，不再从已删除的宿主私聊范围配置生成 `inherit`、`allowlist` 或 `owner_self_only`。插件上报的旧值只描述插件自身可见范围，不会恢复宿主旧语义。群聊与私聊统一由宿主按当前 `chatScope` / `chats` / `excludedChats` 准入；为避免 v1 误收窄私聊，DM 开启时宿主不通过 `allowChatIds` 下发共享白名单，仅在 `enableDm=false` 且群聊使用 `allowlist` 时下发该字段。
 
 插件在自身可见范围内取交集，排除项优先。未知版本不得扩大范围。配置变更会中断旧轮询。宿主在准入和发送前仍会核验当前权限，插件上报的状态不能替代消息证据。
 

@@ -333,7 +333,7 @@ describe('personal bridge admission without a Bot in chat', () => {
     expect(event.message.chat_id).toBe('oc_group');
   });
 
-  it('isolates tiered questions by root, rejects relay and unverified input, and binds approvals to the authenticated owner', async () => {
+  it('keeps native direct follow-ups chat-scoped, rejects relay and unverified input, and binds approvals to the authenticated owner', async () => {
     const deliver = vi.fn(async () => {});
     const decide = vi.fn(async () => true);
     const inbound = createPersonalSubstituteInboundDelivery({
@@ -351,7 +351,7 @@ describe('personal bridge admission without a Bot in chat', () => {
     await inbound({ ...dm, sender: { ...sender, openId: undefined } }, native);
     await inbound(dm, native);
     await inbound({ ...dm, providerMessageId: '80002', openMessageId: 'om_next', eventId: 'evt2', text: '/botmux two' }, native);
-    expect(deliver.mock.calls.map((call: any[]) => call[1].anchor)).toEqual(['om_trigger', 'om_next']);
+    expect(deliver.mock.calls.map((call: any[]) => call[1].anchor)).toEqual(['oc_group', 'oc_group']);
     const reply = message({ sender, text: '/ok', mentions: [], rootMessageId: 'om_topic' });
     await inbound(reply);
     expect(decide).not.toHaveBeenCalled();

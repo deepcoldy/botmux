@@ -1981,7 +1981,7 @@ describe('native P2P shared admission', () => {
     });
   });
 
-  it('keeps native thread reply mode plain even when the P2P message carries a root', () => {
+  it('keeps native thread replies plain and rooted direct follow-ups on the chat anchor', () => {
     const rooted = message('om_native_rooted', '/ai rooted native question');
     rooted.rootMessageId = 'om_previous_root';
     const result = admitPersonalSubstituteInboundMessage({
@@ -1997,7 +1997,7 @@ describe('native P2P shared admission', () => {
     expect(result).toMatchObject({
       ok: true,
       replyTarget: { mode: 'plain', chatId: 'oc_direct' },
-      replyPlan: { scope: 'thread', anchor: 'om_previous_root', target: { mode: 'plain', chatId: 'oc_direct' } },
+      replyPlan: { scope: 'chat', anchor: 'oc_direct', target: { mode: 'plain', chatId: 'oc_direct' } },
     });
   });
 
@@ -2017,7 +2017,7 @@ describe('native P2P shared admission', () => {
     expect(result).toMatchObject({
       ok: true,
       replyTarget: { mode: 'quote', rootMessageId: 'om_native_quote_rooted' },
-      replyPlan: { scope: 'thread', anchor: 'om_quote_root' },
+      replyPlan: { scope: 'chat', anchor: 'oc_direct' },
     });
   });
 
