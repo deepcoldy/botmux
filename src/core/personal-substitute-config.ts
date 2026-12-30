@@ -1,4 +1,5 @@
 import type { SubstituteTarget } from '../bot-registry.js';
+import type { SubstituteTriggerIdentity } from '../types.js';
 import { COMMANDS } from './command-schema.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-send-signature.js';
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
@@ -93,10 +94,12 @@ export function isPersonalSubstituteDmReplyMode(value: unknown): value is Person
   return value === 'plain' || value === 'quote' || value === 'thread';
 }
 
-export function tieredForScene(config: PersonalSubstituteGlobalConfig, scene: 'group' | 'p2p'): boolean {
-  if (config.effectiveGuestToolPolicy !== undefined) return config.effectiveGuestToolPolicy === 'tiered';
-  return config.tieredAccessEnabled === true
-    || (scene === 'p2p' && config.enableDm !== false);
+/** A single human owner is the only identity allowed to exempt itself from
+ * guest read-only restrictions. App targets and ambiguous owner lists never
+ * establish owner authority. */
+export function boundOwner(targets: readonly SubstituteTriggerIdentity[]): string | undefined {
+  const [only] = targets;
+  return targets.length === 1 && !only.appId && /^ou_[a-zA-Z0-9_-]+$/.test(only.openId ?? '') ? only.openId : undefined;
 }
 
 /** Shared by admission, queued work and the final send. One chat policy applies
@@ -237,8 +240,9 @@ export interface PersonalSubstituteGlobalConfig {
   customPrompt?: string;
   ownerSendSignature?: string;
   readOnlyTools?: boolean;
-  /** Opt-in legacy switch. A configured target Bot policy takes precedence. */
-  tieredAccessEnabled?: boolean;
+  /** Fail-closed migration evidence from retired tiered access. It only requires
+   * one bound human for owner exemption; it never enables an approval workflow. */
+  legacyUniqueOwnerRequired?: boolean;
   /** Runtime-only projection; never accepted from or written to global config. */
   effectiveGuestToolPolicy?: import('./guest-tool-policy.js').GuestToolPolicy;
 }
@@ -253,7 +257,9 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
   'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
-  'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'tieredAccessEnabled',
+  'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'legacyUniqueOwnerRequired',
+  // The retired tiered key is read above only to enforce read-only, then omitted.
+  'tieredAccessEnabled',
   // Read-side normalization ignores these. Saving an unrelated setting removes
   // them instead of accidentally preserving them as unknown future fields.
   'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
@@ -261,7 +267,6 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
 ] as const;
 
 const RESERVED_COMMANDS = new Set([
-  '/ok', '/reject', '/cancel',
   ...COMMANDS.flatMap(command => [command.name, ...(command.aliases ?? [])]),
   '/substitute',
 ].map(command => command.toLowerCase()));
@@ -348,10 +353,20 @@ export function normalizePersonalSubstituteConfig(
     'enableGroup', 'enableDm', 'allowExternal',
     'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
-    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'tieredAccessEnabled',
+    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'legacyUniqueOwnerRequired',
     'nativeP2pEnabled', 'nativeP2pReactionReceipts',
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
+  }
+  // Retired tiered access admitted writes after approval and required one bound
+  // owner for exemption. Its safe two-mode migration is read-only plus generic
+  // unique-owner evidence, which survives later saves without reviving the key.
+  if ('tieredAccessEnabled' in input) {
+    if (typeof input.tieredAccessEnabled !== 'boolean') fail('invalid_personalSubstitute_tieredAccessEnabled');
+    if (input.tieredAccessEnabled === true) {
+      out.readOnlyTools = true;
+      out.legacyUniqueOwnerRequired = true;
+    }
   }
   // Normalize input aliases at the boundary so every gate and plugin sees the same scope.
   const chatScope = input.chatScope === 'whitelist' ? 'allowlist' : input.chatScope;
@@ -528,7 +543,7 @@ export function ownerBangChatAllowed(config: PersonalSubstituteGlobalConfig, cha
   const chats = config.ownerBangChats;
   return config.enabled === true && config.transport === 'platform' && config.inboundTransport === undefined
     && config.enableGroup !== false && config.allowExternal !== true && config.readOnlyTools !== false
-    && !tieredForScene(config, 'group') && !config.ignoreMentionsBetweenTargets
+    && !config.ignoreMentionsBetweenTargets
     && chatId.startsWith('oc_') && !!chats?.length
     && (chats.includes(chatId) || (chats.length === 1 && chats[0] === 'all-internal'));
 }

@@ -285,7 +285,6 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
 import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
-import { supportsGuestLaunch } from './guest-governance/capabilities.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -18472,7 +18471,6 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
     guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
-    guestLaunchSupported: (() => { try { return supportsGuestLaunch(getBot(cachedLarkAppId).config); } catch { return false; } })(),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -22614,9 +22612,9 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
 }));
 
 // Unified per-Bot visitor tool policy. Body:
-//   { mode: 'off'|'readonly'|'tiered', readOnlyTools?, confirmAccessExpansion? }
-// The writer re-resolves legacy policy under the bots.json lock and never treats
-// an absent legacy field as permission to disable the old default-on protection.
+//   { mode: 'off'|'readonly', readOnlyTools?, confirmAccessExpansion? }
+// The retired "tiered" value is rejected on writes; persisted old values are
+// normalized to read-only by the bots.json reader instead.
 ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     mode?: unknown;
@@ -22624,10 +22622,13 @@ ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) =
     confirmAccessExpansion?: unknown;
   }>(req, res);
   if (body === BAD_JSON) return;
+  if (body.mode === 'tiered') {
+    return jsonRes(res, 400, { ok: false, error: 'guest_tool_policy_tiered_removed' });
+  }
   let mode: ReturnType<typeof normalizeGuestToolPolicy>;
   let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
   try {
-    mode = normalizeGuestToolPolicy(body.mode);
+    mode = normalizeGuestToolPolicy(body.mode, { rejectLegacyTiered: true });
     readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
   } catch {
     return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
