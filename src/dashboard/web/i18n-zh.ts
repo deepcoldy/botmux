@@ -5140,6 +5140,7 @@ export const zh = {
   'botDefaults.sbxPathsSave': '保存策略',
   'botDefaults.sbxPathsTextMode': '切到文本模式（可复制分享）',
   'botDefaults.sbxPathsTreeMode': '切回目录树',
+  'botDefaults.sbxInvalidLine': '第 {line} 行格式有误。请在 rw、ro 或 deny 后加空格和路径，例如 deny ~/my-data/secrets。修正后即可预览和保存。',
   'botDefaults.sbxRw': '可写',
   'botDefaults.sbxRo': '只读',
   'botDefaults.sbxDeny': '封禁',
