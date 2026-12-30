@@ -9475,7 +9475,9 @@ async function processCommentEvent(
   autoSubReaders.set(revision, readers);
   readers.active++;
   try {
-    await run(() => { if (autoCreatedSub) readers.rollback = true; });
+    // The creator may have failed to persist its rollback. Any rejected
+    // reader can retry it, guarded by the same persisted revision.
+    await run(() => { readers.rollback = true; });
   } finally {
     if (--readers.active === 0) {
       autoSubReaders.delete(revision);

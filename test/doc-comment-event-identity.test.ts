@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
+import * as atomic from '../src/utils/atomic-write.js';
 
 const mocks = vi.hoisted(() => ({
   defaultChat: undefined as string | undefined,
@@ -142,6 +143,35 @@ async function useDefaultGroupStore() {
 }
 
 describe('document comment event identity', () => {
+  it('cleans up a rejected placeholder after both rollback writes failed and storage recovered', async () => {
+    const read = await useDefaultGroupStore();
+    mocks.getDocComment.mockResolvedValueOnce(comment(OWNER, 'other', [OTHER]));
+    const write = atomic.atomicWriteFileSync;
+    let failures = 0;
+    const interrupted = vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
+      // Keep the initial registration and diagnostic writes, fail only removal.
+      if (path.endsWith(`doc-subscriptions-${APP}.json`) && !JSON.parse(String(data))[FILE]) {
+        failures++;
+        throw new Error('storage unavailable during rollback');
+      }
+      return write(path, data, options);
+    });
+    try {
+      await dispatch(event());
+      expect(failures).toBe(2);
+      expect(read()?.autoSubRollbackId).toBeTruthy();
+    } finally {
+      interrupted.mockRestore();
+    }
+
+    const second = comment(OWNER, 'also unrelated', [OTHER]);
+    second.replies[0]!.replyId = 'next';
+    mocks.getDocComment.mockResolvedValueOnce(second);
+    await dispatch({ ...event(), reply_id: 'next' });
+    expect(mocks.handleDocComment).not.toHaveBeenCalled();
+    expect(read()).toBeNull();
+  });
+
   it.each(['read', 'audit', 'in-flight', 'pending', 'both rejected'])(
     'only rolls back an unclaimed default group watch (%s)', async stage => {
       const read = await useDefaultGroupStore();
