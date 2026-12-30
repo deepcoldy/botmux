@@ -16,7 +16,7 @@ describe("TraeX auto-model continuation grant timeout real Worker and PTY", () =
   it.skipIf(!probeTmuxFunctional().ok).each(['pending', 'lost-approval', 'missing-native-identity'] as const)('bounds an unanswered continuation grant and releases queued input (%s)', async mode => {
     const fixtureState = await fixture(true, 'ordered', false, undefined, true, undefined, true,
       undefined, 0, 0, false, false, undefined, undefined, undefined, false, false, true,
-      mode === 'missing-native-identity' ? 15_000 : 0);
+      mode === 'missing-native-identity' ? 15_000 : 0, undefined, undefined, true);
     const controller = fixtureState.controller!;
     const pausedGrant = mode === 'pending' ? vi.spyOn(controller.store, 'commitExecutionContinuation').mockImplementation(() => {}) : undefined;
     const originalSend = fixtureState.child.send.bind(fixtureState.child);
@@ -32,8 +32,21 @@ describe("TraeX auto-model continuation grant timeout real Worker and PTY", () =
     }
     fixtureState.sendInput('original ungranted task', 'om_ungranted');
     await fixtureState.wait(() => rows(fixtureState.submissions).length === 1, 'original ungranted input');
-    fixtureState.sendInput('queued ungranted follow-up', 'om_ungranted_next');
+    // An early follow-up starts another admission capture on the first PTY.
+    // While it owns the flush, the worker cannot observe the capacity timeout.
+    // Queue behind the replacement's ungranted continuation instead.
     await fixtureState.wait(() => rows(fixtureState.launches).length === 2, 'replacement awaiting continuation grant');
+    const followUpStart = fixtureState.messages.length;
+    fixtureState.sendInput('queued ungranted follow-up', 'om_ungranted_next');
+    // The fixture holds the grant deadline until both inputs are queued. A
+    // stalled test host between the launch observation and this send must not
+    // let the timeout fire before the follow-up is in the worker queue.
+    await fixtureState.wait(
+      () => fixtureState.messages.some((message, index) => index >= followUpStart
+        && message.type === 'worker_queue_state' && message.pendingCount === 2),
+      'follow-up queued behind the ungranted continuation before grant timeout',
+    );
+    fixtureState.releaseContinuationGrantHold();
     await fixtureState.wait(() => rows(fixtureState.submissions).some(row => row.text === 'queued ungranted follow-up'),
       'bounded grant wait releases queued input', 45_000);
     // The follow-up wait observes the fake CLI's disk file, which can land
@@ -44,6 +57,13 @@ describe("TraeX auto-model continuation grant timeout real Worker and PTY", () =
         && controller.store.executions(controller.ref, 'om_ungranted')[0]?.phase === 'failed',
       'ungranted execution terminal settled',
     );
+    // Prove the worker held both inputs before it failed the original turn.
+    // A follow-up delivered only after the timeout would also reach the CLI.
+    const queued = fixtureState.messages.findIndex((message, index) => index >= followUpStart
+      && message.type === 'worker_queue_state' && message.pendingCount === 2);
+    expect(queued).toBeGreaterThanOrEqual(followUpStart);
+    expect(queued).toBeLessThan(fixtureState.messages.findIndex(message =>
+      message.type === 'turn_terminal' && message.turnId === 'om_ungranted'));
     expect(fixtureState.child.exitCode).toBeNull();
     expect(fixtureState.hostErrors).toEqual([]);
     expect(rows(fixtureState.submissions).map(row => row.text)).toEqual([
