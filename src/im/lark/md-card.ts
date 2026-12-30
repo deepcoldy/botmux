@@ -1585,6 +1585,12 @@ function dedentMarkdownFragment(text: string): string {
 
 const LIST_MARKER_PREFIX = /^[ \t>]*(?:[-*+]|\d+[.)])[ \t]+/;
 
+/** A bare run of three or more identical bullets reparses as a thematic break.
+ *  Escape those literal bullets so the marker line stays a list paragraph. */
+function escapeThematicBreakRun(prefix: string): string {
+  return prefix.replace(/([-*])(?:[ \t]+\1){2,}$/, run => run.replace(/[-*]/g, '\\$&'));
+}
+
 /** Consume one source marker per list item opened on the block's own line.
  *  Further marker-like text can belong to a table header (e.g. `- 1. A | B`). */
 function leadingListMarker(line: string, tokens: Token[], block: number): string | null {
@@ -1599,8 +1605,7 @@ function leadingListMarker(line: string, tokens: Token[], block: number): string
     length += match[0].length;
   }
   if (!length) return null;
-  // A bare run of three or more identical bullets reparses as a thematic break.
-  return line.slice(0, length).trim().replace(/([-*])(?:[ \t]+\1){2,}$/, run => run.replace(/[-*]/g, '\\$&'));
+  return escapeThematicBreakRun(line.slice(0, length).trim());
 }
 
 /** Remove a list marker prefix from the first line of a lifted quote. Quotes
@@ -2000,7 +2005,10 @@ function separateQuotedListFences(lines: string[], tokens: Token[]): boolean {
       if (to > from + 1 && last.startsWith(next.markup) && /^(`+|~+)$/.test(last)
         && !hasOpenNumberedListFence(next.content, last)) break;
       const fenceAt = line.indexOf(open.markup);
-      lines[open.map[0]] = `${line.slice(0, fenceAt).trimEnd()}\n${prefix}${line.slice(fenceAt)}`;
+      // Keep the source indentation (e.g. nested list columns) while escaping
+      // a trailing `- - -`/`* * *` run that markdown-it would read as an hr.
+      const sourcePrefix = escapeThematicBreakRun(line.slice(0, fenceAt).trimEnd());
+      lines[open.map[0]] = `${sourcePrefix}\n${prefix}${line.slice(fenceAt)}`;
       changed = true;
       break;
     }

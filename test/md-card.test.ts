@@ -695,6 +695,23 @@ describe('buildCardBodyElements', () => {
         expect(prepareCardMarkdown(prepared)).toBe(prepared);
       });
 
+      it.each([
+        ['- - -', '\\- \\- \\-'],
+        ['* * *', '\\* \\* \\*'],
+      ])('escapes a thematic-break run in the preserved prefix: %s', (run, escaped) => {
+        const source = ['> 1. ' + run + ' ```js', '> x();', '> ```'].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1. ' + escaped, '```js\nx();\n```',
+        ]);
+      });
+
+      it('escapes the thematic-break run through a lifted outer list', () => {
+        const source = ['1. > 2. - - - ```js', '   > x();', '   > ```', '2. next'].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '1.', '> 2. \\- \\- \\-', '```js\nx();\n```', '2. next',
+        ]);
+      });
+
       it('leaves a correctly indented second block intact', () => {
         const source = '> 1. ```js\n> a();\n> ```\n> 2. ```js\n>    b();\n>    ```';
         expect(markdownContents(buildCardBodyElements(source))).toEqual([
