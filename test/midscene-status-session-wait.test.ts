@@ -251,6 +251,69 @@ if (hasChromium) {
       }
     }, 30_000);
 
+    it('ignores a left-list tag/history when the main echo is virtualized away', async () => {
+      const page = await openPage(`
+        <div id="main" style="position:fixed;left:610px;top:0;right:0;height:100%;">
+          <div id="topicPanel">
+            <div id="late"></div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+      // Only the left-list preview still carries the tag; the main area has
+      // neither the tag nor the current echo yet. The shared #main/#left
+      // wrappers must not expand the scope to the list's historical UUID.
+      await page.evaluate((tag) => {
+        // Model a non-body #app wrapper shared by the left list and main pane;
+        // the LCA of a left-list preview and the topic composer is then #app.
+        const list = document.getElementById('left-list')!;
+        const main = document.getElementById('main')!;
+        const app = document.createElement('div');
+        app.id = 'app';
+        app.style.position = 'fixed';
+        app.style.inset = '0';
+        list.before(app);
+        app.append(list, main);
+        const item = document.createElement('div');
+        item.className = 'msg';
+        item.textContent = `${tag} list preview`;
+        list.prepend(item);
+      }, TAG);
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+        ).rejects.toThrow(/No \/status reply with a new session id/);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('ignores a hidden stale composer rendered before the visible one', async () => {
+      const page = await openPage(`
+        <div id="main" style="position:fixed;left:610px;top:0;right:0;height:100%;">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+      // A stale topic composer in a hidden portal earlier in the document must
+      // not be chosen as the scope anchor.
+      await page.evaluate(() => {
+        const portal = document.createElement('div');
+        portal.id = 'stale-composer-portal';
+        portal.style.display = 'none';
+        portal.innerHTML = '<div contenteditable="true" data-placeholder="回复话题"></div>';
+        document.body.prepend(portal);
+      });
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+        ).resolves.toBe(NEW_SESSION);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
     it('finds the composer from its ancestor text without a placeholder attribute', async () => {
       await expectResolves(`
         <div id="main">

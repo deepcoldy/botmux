@@ -105,49 +105,90 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * __name, which is undefined in the page (same failure mode as FIND_EDITOR in
  * helpers.ts); a raw string cannot be transformed and is evaluated as-is.
  *
- * The open topic is structurally identified by its reply composer
- * (「回复话题」 / 「同时发送到」). The deepest common ancestor of that composer
- * and the probe message is the topic panel: it contains every virtualized
- * batch of this topic but excludes the chat list and shared app wrappers that
- * hold other conversations. Returns '' when no topic panel can be proven, so
- * the matcher fails closed instead of reading another topic's UUID.
+ * Ownership is established from the live command flow, not the probe root
+ * (whose messages Feishu virtualizes away):
+ *  1. pick the unique visible topic composer (hidden stale composers ignored);
+ *  2. find the last visible `/status` echo in the main area that precedes it;
+ *  3. read the deepest common ancestor of that echo and the composer.
+ * The echo and composer both live in the current topic panel, so the ancestor
+ * excludes the left conversation list and shared app wrappers. Missing echo or
+ * an ancestor spanning the left column means ownership cannot be proven and the
+ * walker returns '' (fail closed) instead of reading another topic's UUID.
  */
 const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
+  const width = document.documentElement.clientWidth || 1920;
+  const edge = width * 0.3;
   const TOPIC_RE = /回复话题|Reply to topic|同时发送到|Also send to/i;
+  const PRECEDING = Node.DOCUMENT_POSITION_PRECEDING;
+  const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
+
+  const visibleMain = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    return rect.left >= edge;
+  };
+
   const editors = Array.from(document.querySelectorAll('[contenteditable="true"], textarea'));
-  let composer = null;
+  const composers = [];
   for (const ed of editors) {
     const attrs = ['placeholder', 'data-placeholder', 'aria-placeholder', 'aria-label']
       .map((name) => ed.getAttribute(name) || '').join(' ');
-    if (/回复话题|Reply to topic/i.test(attrs)) { composer = ed; break; }
-    let node = ed;
-    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
-      const rect = node.getBoundingClientRect();
-      if (rect.height > 260) break;
-      if (TOPIC_RE.test(node.innerText || '')) { composer = ed; break; }
+    let isTopic = /回复话题|Reply to topic/i.test(attrs);
+    if (!isTopic) {
+      let node = ed;
+      for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+        const rect = node.getBoundingClientRect();
+        if (rect.height > 260) break;
+        if (TOPIC_RE.test(node.innerText || '')) { isTopic = true; break; }
+      }
     }
-    if (composer) break;
+    if (isTopic && visibleMain(ed)) composers.push(ed);
   }
-  if (!composer) return '';
+  if (composers.length === 0) return '';
+  composers.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
+  if (composers.length > 1) {
+    const top = composers[0].getBoundingClientRect().bottom;
+    if (Math.abs(composers[1].getBoundingClientRect().bottom - top) < 4) return '';
+  }
+  const composer = composers[0];
 
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const matches = [];
-  let textNode;
-  while ((textNode = walker.nextNode())) {
-    if (textNode.nodeValue && textNode.nodeValue.indexOf(tag) !== -1) {
-      const el = textNode.parentElement;
-      if (el && matches.indexOf(el) === -1) matches.push(el);
+  // Optional lower bound: when the probe tag is still rendered in the main
+  // area, only accept echoes after it. Virtualized-away tags simply drop it.
+  let tagNode = null;
+  const tagWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let tagText;
+  while ((tagText = tagWalker.nextNode())) {
+    if (tagText.nodeValue && tagText.nodeValue.indexOf(tag) !== -1 && visibleMain(tagText.parentElement)) {
+      tagNode = tagText;
+      break;
     }
   }
 
-  let panel = null;
-  for (const el of matches) {
-    let ancestor = composer;
-    while (ancestor && !ancestor.contains(el)) ancestor = ancestor.parentElement;
-    if (!ancestor || ancestor === document.body || ancestor === document.documentElement) continue;
-    if (!panel || panel.contains(ancestor)) panel = ancestor;
+  const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const echoes = [];
+  let echoText;
+  while ((echoText = echoWalker.nextNode())) {
+    if (!echoText.nodeValue || echoText.nodeValue.indexOf('/status') === -1) continue;
+    const el = echoText.parentElement;
+    if (!visibleMain(el)) continue;
+    // The echo must precede the composer in document order.
+    if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
+    if (tagNode && !(tagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
+    echoes.push(echoText);
   }
-  return panel && 'innerText' in panel ? panel.innerText : '';
+  if (echoes.length === 0) return '';
+  const echo = echoes[echoes.length - 1];
+  const echoEl = echo.parentElement;
+
+  let panel = composer;
+  while (panel && !panel.contains(echoEl)) panel = panel.parentElement;
+  if (!panel || panel === document.body || panel === document.documentElement) return '';
+  const rect = panel.getBoundingClientRect();
+  if (rect.left < edge) return ''; // shared wrapper also spans the left list
+  return panel.innerText || '';
 })`;
 
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
