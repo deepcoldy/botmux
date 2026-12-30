@@ -3285,7 +3285,7 @@ type DaemonToWorkerBase =
    *  three-state contract (undefined = not carried → keep snapshot; null = launch
    *  with no model). It never affects the CLI already running. */
   | { type: 'request_next_step'; turnId: string; dispatchAttempt?: number; userPrompt?: string; answer: string }
-  | { type: 'message'; displayText?: string; scheduledRun?: Session['scheduledRun']; queueAfterActiveTurn?: true; foreignBotInput?: true; steeredBotInput?: true; content: string; nativeQuestionAnswer?: { requestId: string }; codexAppInput?: CodexAppTurnInput; localImages?: string[]; linkRefMode?: 'observe' | 'enabled'; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; turnId?: string; eligibilityRecoveryOriginTurnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppReceiveSteer?: true; codexAppSubstituteKey?: string; activeTurnSteer?: true; steerSenderOpenId?: string; queuedActivationToken?: string; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; rerouteEnvelope?: CrossPrincipalInterruptionMessage; atMostOnce?: true; mojoLivePatch?: MojoLivePatch; model?: string | null; codexModelRoute?: import('./core/codex-route-config.js').CodexGateway | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort | null; codexAppResumePin?: 'model' | 'model-effort' | null; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; replyDelivery?: 'send' | 'transcript'; startupCommands?: string[] | null; launchShell?: string | null; qoderPermissionMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean; taskContinuation?: TaskContinuationDispatchMarker; turnCallerOpenId?: string; purgeUndersizedImages?: true; purgeToolImages?: true; failedTurnRewind?: FailedTurnRewindDirective ; enqueuedAt?: number ; queueHandoffId?: string }
+  | { type: 'message'; displayText?: string; scheduledRun?: Session['scheduledRun']; queueAfterActiveTurn?: true; /** Wait for the active turn only when its sender is someone else. */ queueIfOtherSender?: true; foreignBotInput?: true; steeredBotInput?: true; content: string; nativeQuestionAnswer?: { requestId: string }; codexAppInput?: CodexAppTurnInput; localImages?: string[]; linkRefMode?: 'observe' | 'enabled'; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; turnId?: string; eligibilityRecoveryOriginTurnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppReceiveSteer?: true; codexAppSubstituteKey?: string; activeTurnSteer?: true; steerSenderOpenId?: string; queuedActivationToken?: string; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; rerouteEnvelope?: CrossPrincipalInterruptionMessage; atMostOnce?: true; mojoLivePatch?: MojoLivePatch; model?: string | null; codexModelRoute?: import('./core/codex-route-config.js').CodexGateway | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort | null; codexAppResumePin?: 'model' | 'model-effort' | null; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; replyDelivery?: 'send' | 'transcript'; startupCommands?: string[] | null; launchShell?: string | null; qoderPermissionMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean; taskContinuation?: TaskContinuationDispatchMarker; turnCallerOpenId?: string; purgeUndersizedImages?: true; purgeToolImages?: true; failedTurnRewind?: FailedTurnRewindDirective ; enqueuedAt?: number ; queueHandoffId?: string }
   | { type: 'codex_app_dispatch_persisted'; requestId: string; ok: boolean; error?: string }
   /** Daemon applied (or explicitly refused) one exact managed-origin generation.
    *  Optional request ids on the corresponding publication keep old peers compatible. */
@@ -3408,7 +3408,9 @@ type DaemonToWorkerBase =
    *  Only this receipt lets the worker leave its text out of the host final. */
   | { type: 'absorbed_reply_delivered'; turnId: string; dispatchAttempt?: number; replyUuid: string }
   | { type: 'absorbed_reply_skipped'; turnId: string; dispatchAttempt?: number; replyUuid: string }
-  | { type: 'term_action'; key: TermActionKey }
+  /** `stopTurnId`：点的是哪一轮的停止；CLI 还没画出输入框时只撤这一条。
+   *  `laterTurnIds`：没指明轮次的停止点完之后才来的消息，不撤也不打断。 */
+  | { type: 'term_action'; key: TermActionKey; stopTurnId?: string; laterTurnIds?: string[] }
   /** Exact turn-level interruption. The worker verifies `turnId` against its
    * own active turn before injecting Ctrl+C and acknowledges the result. */
   | { type: 'interrupt_turn'; requestId: string; turnId: string; modelRemoval?: {
@@ -4354,7 +4356,16 @@ export type WorkerToDaemonBase =
         /** A known startup dialog (folder trust, login, …) holds a CLI that was
          *  never input-ready. Chat sessions deliver it as plain text like an
          *  unkinded notice; the v3 workflow pool fails the node on it. */
-        | 'cli_startup_blocked';
+        | 'cli_startup_blocked'
+        /** This turn waits because another person's turn is running. The daemon
+         *  words the reply; it is not an attention event. */
+        | 'queued_behind_other_sender';
+      /** `kind='restart_interruption'`: the resumed CLI got the same facts as a prompt
+       *  and goes on by itself, so nothing is asked of the people in the topic. */
+      noteDelivered?: boolean;
+      /** Set instead of `turnId` once that turn is closed and would get the notice refused.
+       *  Only says whose notice it is, so a turn that stays out of the topic still does. */
+      interruptedTurnId?: string;
       /** `kind='cli_startup_blocked'`: which dialog matched (core/cli-startup-blocker). */
       startupBlocker?: Pick<import('./core/cli-startup-blocker.js').CliStartupBlocker, 'kind' | 'rule' | 'folder'>;
       /** Durable missing-final notice UUID. The worker retries until the daemon's

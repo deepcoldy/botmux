@@ -45,6 +45,7 @@ export type ProjectDispatchSyncStatus = 'pending' | 'in_progress' | 'blocked' | 
 
 export interface ProjectDispatchSyncAction {
   action: 'dispatch';
+  directPhase?: 'start';
   dispatchRoot: string;
   title: string;
   purpose: string;

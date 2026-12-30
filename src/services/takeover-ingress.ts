@@ -9,6 +9,7 @@ import { durableAdmissionReceivedAt, tryDurableTakeover } from './durable-primar
 
 export interface TakeoverIngressRouting extends TakeoverRouting {
   completionProposalContinuation?: boolean;
+  reactionEventTrigger?: unknown;
   cascadeBodyReentry?: boolean;
   effortTaskReentry?: boolean;
 }
@@ -40,7 +41,7 @@ export class TakeoverIngress {
   tryHandle(data: any, ctx: TakeoverIngressRouting): Promise<void> | undefined {
     if (ctx.larkAppId !== this.options.appId) throw Error('takeover_receiver_mismatch');
     // Previously admitted synthetic/command-body continuations are not new IM.
-    if (ctx.completionProposalContinuation || ctx.cascadeBodyReentry || ctx.effortTaskReentry) return undefined;
+    if (ctx.completionProposalContinuation || ctx.reactionEventTrigger || ctx.cascadeBodyReentry || ctx.effortTaskReentry) return undefined;
     const enabled = this.config.enabled(ctx.larkAppId);
     const identity = { appId: ctx.larkAppId, sessionKey: JSON.stringify([ctx.scope, ctx.runtimeRoutingAnchor ?? ctx.anchor]), messageId: ctx.messageId };
     const known = this.store.has(identity);

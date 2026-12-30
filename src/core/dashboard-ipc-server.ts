@@ -294,7 +294,7 @@ import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
 import { setGroupSerialInput } from '../services/group-serial-input-store.js';
 import { setCardMode } from '../services/card-mode-store.js';
-import { parseGroupSerialInput } from './group-serial-input.js';
+import { parseGroupSerialInput, groupSerialInputOrOff, type GroupSerialInput } from './group-serial-input.js';
 import { setGroupDefaultModels } from '../services/group-default-models-store.js';
 import { parseGroupDefaultModels } from './group-default-models.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
@@ -305,6 +305,7 @@ import type { BackendType } from '../adapters/backend/types.js';
 import * as persistentBackend from './persistent-backend.js';
 import { mermaidPatch, mermaidSettings, type MermaidInput, type MermaidSettings } from '../services/reply-mermaid-settings.js';
 import { checkMermaidDependencies } from '../im/lark/reply-mermaid.js';
+import { normalizeReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import * as cardPrefsStore from '../services/card-prefs-store.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji } from './reaction-emoji.js';
 import {
@@ -504,7 +505,7 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, hasHeldStartingRestart, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
 import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
@@ -994,7 +995,7 @@ import { readPlatformOwnerSessionMessages, readPlatformOwnerSessions } from '../
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
-import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
+import { getIdentity, resolveVerifiedUserIdentity, searchIdentityCache } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
@@ -1942,7 +1943,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // Let those handlers authenticate it instead of requiring the unrelated
   // dashboard trusted-host envelope first.
   const dispatchMatch = pathname.match(new RegExp(
-    `^${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/(dl_[0-9a-f]{32})(?:/(prepare|start|cancel))?$`,
+    `^${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/(dl_[0-9a-f]{32})(?:/(prepare|reserve-root|start|cancel))?$`,
   ));
   if (dispatchMatch) {
     const action = dispatchMatch[2];
@@ -11417,8 +11418,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/cd', async (req, res, params) => {
   // A correlated restart is already in flight: its respawn was requested on the
   // OLD cwd, and joining it would not deliver the new one. Refuse BEFORE the
   // repin below so the record never points at a directory the CLI is not
-  // moving to; the caller retries once the restart settles.
-  if (isSessionRestartInFlight(ds)) {
+  // moving to; the caller retries once the restart settles. A restart held
+  // before the worker's first ready is not in the coordinator yet, but it
+  // carries the same hazard (the held request may not carry updateWorkingDir),
+  // so treat it identically.
+  if (isSessionRestartInFlight(ds) || hasHeldStartingRestart(ds)) {
     return jsonRes(res, 409, {
       ok: false,
       error: 'restart_in_progress',
@@ -16163,7 +16167,7 @@ ipcRoute('PUT', '/api/group-idle-close/:chatId', requireBoundBot(async (req, res
 
 ipcRoute('PUT', '/api/group-serial-input/:chatId', requireBoundBot(async (req, res, p) => {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  let enabled: boolean;
+  let enabled: GroupSerialInput;
   try { enabled = parseGroupSerialInput(await readJsonBody(req)); }
   catch (e) { return jsonRes(res, 400, { ok: false, error: e instanceof Error ? e.message : 'bad_json' }); }
   const result = await setGroupSerialInput(cachedLarkAppId, p.chatId, enabled);
@@ -16262,7 +16266,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
     let botConfig: BotConfig | undefined;
     let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string; agentServiceTier?: string } = {};
     let groupDefaultModels: Record<string, import('./group-default-models.js').GroupDefaultModels> = {};
-    let groupSerialInput: Record<string, boolean> = {};
+    let groupSerialInput: Record<string, GroupSerialInput> = {};
     let groupIdleClose: Record<string, GroupIdleCloseSettings> = {};
     let pinStreamingCardMasterEnabled = false;
     let noPinStreamingCardChats = new Set<string>();
@@ -16318,7 +16322,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
         ...c,
         oncallChat: oncall ?? null,
         ...agentDefaults,
-        serialInput: groupSerialInput[c.chatId] === true,
+        serialInput: groupSerialInputOrOff(groupSerialInput[c.chatId]),
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeStateFromConfig(botConfig, c.chatId),
         groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId, {
@@ -18312,6 +18316,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     followUpReply: cardPrefs.followUpReply,
     foldBackgroundUpdates: cardPrefs.foldBackgroundUpdates,
     privateCard: cardPrefs.privateCard,
+    adaptiveReplies: cardPrefs.adaptiveReplies,
     replyCardActions: cardPrefs.replyCardActions,
     replyCardNextStep: cardPrefs.replyCardNextStep,
     replyCardRecap: cardPrefs.replyCardRecap,
@@ -18620,7 +18625,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: unknown;
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    reactionEventTrigger?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; adaptiveReplies?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; topicStartConfirm?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
@@ -18652,7 +18658,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: import('../services/turn-reply-card.js').ReplyCardMode;
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    reactionEventTrigger?: import('../im/lark/reaction-event.js').ReactionEventTriggerConfig | null;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; adaptiveReplies?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; topicStartConfirm?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
@@ -18743,6 +18750,17 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     if (!parsed.ok) return jsonRes(res, 400, { ok: false, error: `invalid_${key}` });
     patch[key] = parsed.value;
   }
+  if (body.reactionEventTrigger !== undefined) {
+    if (body.reactionEventTrigger === null) {
+      patch.reactionEventTrigger = null;
+    } else {
+      const reactionTrigger = normalizeReactionEventTriggerConfig(body.reactionEventTrigger);
+      if (!reactionTrigger) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_reaction_event_trigger' });
+      }
+      patch.reactionEventTrigger = reactionTrigger;
+    }
+  }
   if (body.hideClosedCardWorkingDir !== undefined) {
     if (typeof body.hideClosedCardWorkingDir !== 'boolean') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_closed_card_working_dir_visibility' });
@@ -18800,6 +18818,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     patch.foldBackgroundUpdates = body.foldBackgroundUpdates;
   }
   if (typeof body.privateCard === 'boolean') patch.privateCard = body.privateCard;
+  if (typeof body.adaptiveReplies === 'boolean') patch.adaptiveReplies = body.adaptiveReplies;
   if (typeof body.replyCardActions === 'boolean') patch.replyCardActions = body.replyCardActions;
   if (typeof body.replyCardNextStep === 'boolean') patch.replyCardNextStep = body.replyCardNextStep;
   if (typeof body.replyCardRecap === 'boolean') patch.replyCardRecap = body.replyCardRecap;
@@ -18913,7 +18932,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
   const { targets, resolution, invalidAppId } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     rec.targets,
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   if (invalidAppId) return jsonRes(res, 400, { ok: false, error: 'invalid_app_id', resolution });
   const chats = Array.isArray(rec.chats)
@@ -18974,7 +18993,7 @@ ipcRoute('POST', '/api/bot-substitute-targets/resolve', requireBoundBot(async (r
   const { resolution } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     [target],
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   jsonRes(res, 200, { ok: true, resolution: resolution[0] ?? null });
 }));

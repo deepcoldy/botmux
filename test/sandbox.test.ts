@@ -975,6 +975,22 @@ describe('validateRelayRequest', () => {
     expect(r.value.flags).toEqual(['--mention-back', '--mention', 'ou:X', '--voice']);
   });
 
+  it('allows only validated reply formats through the sandbox relay', () => {
+    for (const format of ['text', 'post', 'card']) {
+      expect(validateRelayRequest({
+        contentFile: 'c.content',
+        flags: ['--response-kind', 'final', '--reply-format', format, '--no-mention'],
+      })).toMatchObject({
+        ok: true,
+        value: { flags: ['--response-kind', 'final', '--reply-format', format, '--no-mention'] },
+      });
+    }
+    expect(validateRelayRequest({
+      contentFile: 'c.content',
+      flags: ['--reply-format', 'bubble'],
+    })).toMatchObject({ ok: false, error: 'flag --reply-format must be text, post, or card' });
+  });
+
   it('allows only validated response kinds through the sandbox relay', () => {
     expect(validateRelayRequest({
       contentFile: 'c.content',

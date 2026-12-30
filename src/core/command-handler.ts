@@ -1,3 +1,4 @@
+import { stopWaitsForStart } from './starting-worker-controls.js';
 import { bindSessionWorkingDir } from './session-working-dir.js';
 import { codexAppExecutionLine } from './stream-card-activity.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
@@ -5445,7 +5446,12 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.stop.no_worker', undefined, loc));
           break;
         }
+        const waiting = stopWaitsForStart(ds);
         sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' });
+        if (waiting) {
+          await sessionReply(rootId, t('cmd.stop.waiting', undefined, loc));
+          break;
+        }
         logger.info(`[${logTag}] /stop: ^C sent (session kept alive${cancelledAgyReplay ? ', cancelled in-flight agy rotation replay' : ''})`);
         await sessionReply(
           rootId,

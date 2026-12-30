@@ -39,7 +39,7 @@ afterEach(async () => {
   await releaseWecomCorePorts();
 });
 
-async function startDashboard(sessionDaemonPort?: number) {
+async function startDashboard(sessionDaemonPort?: number, legacyOwnerReplies = false) {
   const root = mkdtempSync(join(tmpdir(), 'customization-scope-auth-'));
   roots.push(root);
   const home = join(root, 'home');
@@ -48,7 +48,12 @@ async function startDashboard(sessionDaemonPort?: number) {
   mkdirSync(data, { recursive: true });
   const bots = join(configDir, 'bots.json');
   const appId = 'cli-test-guidance';
-  writeFileSync(bots, JSON.stringify(sessionDaemonPort ? [{ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex-app' }] : []));
+  writeFileSync(bots, JSON.stringify(sessionDaemonPort || legacyOwnerReplies ? [{
+    larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex-app',
+    ...(legacyOwnerReplies ? { substituteMode: {
+      enabled: true, replyAsOwner: true, targets: [{ openId: 'ou_legacy_fixture' }], chats: ['oc_legacy_fixture'],
+    } } : {}),
+  }] : []));
   if (sessionDaemonPort) {
     const dir = join(data, 'dashboard-daemons');
     mkdirSync(dir, { recursive: true });
@@ -426,6 +431,15 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
   }
 }, 40_000);
 
+it('keeps the inherited DM scope when only legacy per-Bot owner replies exist', async () => {
+  const { base, cookie } = await startDashboard(undefined, true);
+  const response = await send(base, 'GET', '/api/settings', { cookie });
+  expect(response.status).toBe(200);
+  expect(response.body.settings.personalSubstitute).toMatchObject({
+    dmScope: 'inherit', legacyOwnerBotAppIds: ['cli-test-guidance'],
+  });
+}, 40_000);
+
 it('round trips independent group and DM settings through the editor and real Dashboard routes', async () => {
   const { parseSettings } = await import('../src/dashboard/web/settings-page.js');
   const { personalSubstituteConfigForSave } = await import('../src/dashboard/web/personal-substitute-settings.js');
@@ -441,10 +455,10 @@ it('round trips independent group and DM settings through the editor and real Da
     const config = personalSubstituteConfigForSave({ ...current, ...patch });
     return send(base, 'PUT', '/api/settings', headers, { personalSubstitute: { ...config, revision: current.revision } });
   };
-  expect((await read()).dmScope).toBe('inherit');
+  expect((await read()).dmScope).toBe('all_internal_human');
   const initial = await save({ enableDm: true, chatScope: 'all', targets: [{ openId: 'ou_fixture' }], triggerPrefixes: ['ask'] });
   expect(initial.status, initial.body.error).toBe(200);
-  expect((await read()).dmScope).toBe('inherit');
+  expect((await read()).dmScope).toBe('all_internal_human');
   expect((await read()).dmReplyMode).toBeUndefined();
   const options = { chatScope: 'all', replyMode: 'thread', dmReplyMode: 'thread', enableDm: true };
   for (const patch of [{ dmScope: 'owner_self_only', chats: ['oc_fixture'] },

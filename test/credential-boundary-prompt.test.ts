@@ -68,9 +68,9 @@ describe('the speaker list of a multi-speaker turn follows the bot-level switch'
     expect(speakersWith({ enabled: true, capabilities: ['bytecloud'], allowSpeakerSwitch: true })?.map(s => s.openId)).toEqual(['ou_a', 'ou_b']);
     expect(speakersWith({ enabled: true, capabilities: ['bytecloud'] })).toBeUndefined();
   });
-  it('lists nobody in a serial group, where each message is its own turn', () => {
+  it.each([true, 'others'] as const)('lists nobody in %s serial mode, where no new multi-person turn forms', (mode) => {
     const policy = { enabled: true, capabilities: ['bytecloud'], allowSpeakerSwitch: true };
-    stubbedBots.set('cli_speakers', { config: { larkAppId: 'cli_speakers', triggerUserAuth: parseTriggerUserAuthConfig(policy), groupSerialInput: { oc_g: true } } });
+    stubbedBots.set('cli_speakers', { config: { larkAppId: 'cli_speakers', triggerUserAuth: parseTriggerUserAuthConfig(policy), groupSerialInput: { oc_g: mode } } });
     vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({ ...ds, larkAppId: 'cli_speakers', chatId: 'oc_g', chatType: 'group' });
     vi.spyOn(workerPool, 'identityStorageModelForDaemonSession').mockReturnValue('proven');
     expect(turnSpeakersForPrompt('cli_speakers', 'sess', { openId: 'ou_b', type: 'user' } as any)).toBeUndefined();

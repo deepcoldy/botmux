@@ -1,5 +1,5 @@
 import {
-  dispatchLaunchHasDirectoryOverride,
+  dispatchLaunchRequiresSourceProof,
   type DispatchLaunchCancelRequestV1,
   type DispatchLaunchPrepareRequestV1,
   type DispatchLaunchStartRequestV1,
@@ -12,7 +12,7 @@ import type {
 } from './dispatch-launch-target.js';
 
 export interface DispatchLaunchIpcActionInput {
-  coordinator: Pick<DispatchLaunchTargetCoordinator, 'query' | 'prepare' | 'start' | 'cancel'>;
+  coordinator: Pick<DispatchLaunchTargetCoordinator, 'query' | 'prepare' | 'reserveRoot' | 'start' | 'cancel'>;
   dispatchId: string;
   action?: DispatchLaunchIpcMutation;
   body?: DispatchLaunchPrepareRequestV1 | DispatchLaunchStartRequestV1 | DispatchLaunchCancelRequestV1;
@@ -39,11 +39,11 @@ function mutationResult(result: DispatchLaunchTargetResult): DispatchLaunchIpcAc
 export async function handleDispatchLaunchIpcAction(
   input: DispatchLaunchIpcActionInput,
 ): Promise<DispatchLaunchIpcActionResult> {
-  const sourceAccepted = (claimedSourceLarkAppId: string, topicStart: boolean) =>
+  const sourceAccepted = (claimedSourceLarkAppId: string, requiresProof: boolean) =>
     dispatchLaunchIpcSourceAccepted({
       authenticatedSourceLarkAppId: input.verifiedSourceLarkAppId,
       claimedSourceLarkAppId,
-      topicStart,
+      topicStart: requiresProof,
     });
   const sourceRefusal = (): DispatchLaunchIpcActionResult => ({
     status: 403,
@@ -56,7 +56,7 @@ export async function handleDispatchLaunchIpcAction(
 
   if (!input.action) {
     const operation = input.coordinator.query(input.dispatchId);
-    if (operation && !sourceAccepted(operation.sourceLarkAppId, dispatchLaunchHasDirectoryOverride(operation.kickoff.payload))) {
+    if (operation && !sourceAccepted(operation.sourceLarkAppId, dispatchLaunchRequiresSourceProof(operation))) {
       return sourceRefusal();
     }
     return operation
@@ -69,13 +69,13 @@ export async function handleDispatchLaunchIpcAction(
     // Policy disable closes only a brand-new dispatch. A lost prepare response
     // may already own prepared/starting/launched checkpoints and must reconcile.
     const existing = input.coordinator.query(input.dispatchId);
-    if (existing && !sourceAccepted(existing.sourceLarkAppId, dispatchLaunchHasDirectoryOverride(existing.kickoff.payload))) {
+    if (existing && !sourceAccepted(existing.sourceLarkAppId, dispatchLaunchRequiresSourceProof(existing))) {
       return sourceRefusal();
     }
     if (!existing && body.requestedOverride !== null && !input.managedEnabled) {
       return { status: 403, payload: { ok: false, errorCode: 'POLICY_DENIED' } };
     }
-    if (!sourceAccepted(body.source.larkAppId, dispatchLaunchHasDirectoryOverride(body.kickoff.payload))) return sourceRefusal();
+    if (!sourceAccepted(body.source.larkAppId, dispatchLaunchRequiresSourceProof(body))) return sourceRefusal();
     const result = await input.coordinator.prepare(body, {
       sourceProofVerified: input.verifiedSourceLarkAppId === body.source.larkAppId,
     });
@@ -83,8 +83,15 @@ export async function handleDispatchLaunchIpcAction(
   }
 
   const operation = input.coordinator.query(input.dispatchId);
-  if (operation && !sourceAccepted(operation.sourceLarkAppId, dispatchLaunchHasDirectoryOverride(operation.kickoff.payload))) {
+  if (!operation) return mutationResult({ ok: false, errorCode: 'OPERATION_NOT_FOUND', message: 'operation does not exist' });
+  if (!sourceAccepted(operation.sourceLarkAppId, dispatchLaunchRequiresSourceProof(operation))) {
     return sourceRefusal();
+  }
+  if (input.action === 'reserve-root') {
+    if (operation.requestedOverride !== null && !input.managedEnabled) {
+      return { status: 403, payload: { ok: false, errorCode: 'POLICY_DENIED' } };
+    }
+    return mutationResult(await input.runMutation(() => input.coordinator.reserveRoot(input.body as DispatchLaunchStartRequestV1)));
   }
   const result = input.action === 'start'
     ? await input.runMutation(() => input.coordinator.start(input.body as DispatchLaunchStartRequestV1))

@@ -410,4 +410,17 @@ describe('Background preview handoff', () => {
     expect(readAntigravityBackgroundDelivery(path,id)?.status).toBe('delivered');
     expect(uploadReplyFile.mock.calls.at(-1)?.[1].bytes.toString('utf8')).toBe(text);
   });
+
+  it.each([false, true])('records the actual recovered interactive carrier with adaptive=%s', async adaptiveReplies => {
+    const ds = agyDs();
+    getBot('app_test').config.adaptiveReplies = adaptiveReplies;
+    const sessionReply = vi.fn(async () => 'om_background');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { type: 'final_output', sessionId: ds.session.sessionId, turnId: identity.turnId,
+      lastUuid: 'background-final', content: identity.text, antigravityBackgroundReplyUuid: originalUuid }, 'probe', 0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sessionReply.mock.calls[0][2]).toBe('interactive');
+    expect(ds.turnTerminalCarriers?.get(identity.turnId)?.kind).toBe('standard_reply_card');
+  });
 });

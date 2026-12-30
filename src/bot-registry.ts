@@ -1,3 +1,4 @@
+import { adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
 import { normalizeGuestToolPolicy } from './core/guest-tool-policy.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
@@ -99,7 +100,7 @@ import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncal
 import { normalizeTraceGroupSettings, type TraceScope } from './utils/trace-group-regex.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
-import { normalizeGroupSerialInput } from './core/group-serial-input.js';
+import { normalizeGroupSerialInput, type GroupSerialInput } from './core/group-serial-input.js';
 import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
@@ -226,6 +227,10 @@ import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from 
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBoardCardConfig } from './core/decision-board/task-board-config.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
+import {
+  normalizeReactionEventTriggerConfig,
+  type ReactionEventTriggerConfig,
+} from './im/lark/reaction-event.js';
 import type {
   VcMeetingConsumerAgentConfig,
   VcMeetingConsumerConfig,
@@ -1850,7 +1855,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Per-chat defaults captured only by newly created topics. */
   groupDefaultModels?: Record<string, GroupDefaultModels>;
   /** Explicit per-group FIFO for authenticated managed-session IM inputs. Default off; independent of Oncall. */
-  groupSerialInput?: Record<string, boolean>;
+  groupSerialInput?: Record<string, GroupSerialInput>;
   /** Per-group inactivity auto-close; absent entries are disabled. */
   groupIdleClose?: Record<string, GroupIdleCloseSettings>;
   /** Optional TraeX backend variant. Missing inherits TraeX global config. */
@@ -2878,6 +2883,13 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    */
   doneReactionEmoji?: string;
   /**
+   * Opt-in subscription consumer for Feishu `im.message.reaction.created_v1`.
+   * Off by default (`undefined`). When enabled (`true` or `{ enabled: true, emojis?: string[] }`),
+   * human emoji reactions added to messages authored by this bot wake the
+   * owning active session in the same chat after reusing standard talk auth.
+   */
+  reactionEventTrigger?: ReactionEventTriggerConfig;
+  /**
    * Conversation mode for 1:1 private chats (DMs) with the bot:
    *   - 'thread' (default, stored as undefined): every top-level DM message
    *     starts a fresh thread-scoped session — the official/legacy behavior,
@@ -2955,6 +2967,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * `/card` group-visible & live.
    */
   privateCard?: boolean;
+  /** Opt in to model-selected Feishu bubbles for ordinary replies. */
+  adaptiveReplies?: boolean;
   /**
    * Per-bot opt-in for the compact overflow action menu (open terminal /
    * switch model / close session) on ordinary reply cards. Default
@@ -6297,7 +6311,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
-      cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
+      cotEnabled: resolveCotConfig(entry),
       cotShowThinking: entry.cotShowThinking === false ? false : undefined,
       // Default ON, same convention as cotEnabled: an absent key means the
       // <sender> tag is injected, so existing prompts are unchanged.
@@ -6324,6 +6338,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
         ? entry.doneReactionEmoji.trim() : undefined,
+      reactionEventTrigger: normalizeReactionEventTriggerConfig(entry.reactionEventTrigger),
       // Default is now 'chat' (flat continuous DM session). Only 'thread' and
       // 'group' are meaningful and persist; 'chat' (and anything else)
       // normalizes to undefined so bots.json stays clean.
@@ -6377,6 +6392,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
+      adaptiveReplies: entry.adaptiveReplies === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
@@ -6576,8 +6592,18 @@ export function readBotSkillPolicy(raw: unknown): BotSkillPolicy | undefined {
  * this compat ships). Removing it restores default-on for any un-migrated
  * key, so bump the floor release if old keys still show up in support.
  */
-export function normalizeCotEnabled(entry?: { cotEnabled?: unknown; thinkingCard?: unknown }): boolean {
-  return typeof entry?.cotEnabled === 'boolean' ? entry.cotEnabled : entry?.thinkingCard !== false;
+type CotSettings = { cotEnabled?: unknown; thinkingCard?: unknown; adaptiveReplies?: boolean; replyCardMode?: string; apiOnly?: boolean };
+export function normalizeCotEnabled(entry?: CotSettings): boolean {
+  if (typeof entry?.cotEnabled === 'boolean') return entry.cotEnabled;
+  if (typeof entry?.thinkingCard === 'boolean') return entry.thinkingCard;
+  return !entry || !adaptiveRepliesEnabled(entry);
+}
+
+// Runtime consumers treat undefined as on. Preserve explicit true when it
+// overrides the adaptive default, including a second dashboard projection.
+export function resolveCotConfig(entry: CotSettings): boolean | undefined {
+  if (!normalizeCotEnabled(entry)) return false;
+  return adaptiveRepliesEnabled(entry) ? true : undefined;
 }
 
 /** Live registry first, disk second, own-bot spawn snapshot for isolated sends. */

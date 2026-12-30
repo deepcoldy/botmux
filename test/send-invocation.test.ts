@@ -210,3 +210,12 @@ describe('validateHostSendInvocation', () => {
     expect(host(['--files', 'riff-upload:0', '/tmp/a'], ['a'])).toMatchObject({ ok: true });
   });
 });
+
+it('keeps reply format out of the body and rejects malformed choices', () => {
+  for (const format of ['text', 'post', 'card']) {
+    const result = client(['--reply-format', format, 'hello']);
+    expect(result.ok && result.plan.invocation.positionals).toEqual(['hello']);
+  }
+  expect(client(['--reply-format', 'unknown', 'hello']).ok).toBe(false);
+  expect(client(['--reply-format', 'post', '--reply-format', 'card', 'hello']).ok).toBe(false);
+});

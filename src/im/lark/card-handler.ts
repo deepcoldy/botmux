@@ -181,6 +181,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
+import { stopWaitsForStart } from '../../core/starting-worker-controls.js';
 import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, isEffectiveCodexRpcInputForRestart, latestModelForRespawn, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
@@ -336,6 +337,9 @@ export interface CardHandlerDeps {
     payload?: string;
     sig?: string;
     editedPrompt?: unknown;
+    /** Feishu-stamped chat where the card was clicked; binding check for
+     *  signed「下一步」continuation tokens. */
+    callbackChatId?: string;
   }) => Promise<{ ok: true; chatId: string; sessionId?: string; anchorId?: string; prompt?: string; run: () => Promise<unknown> } | { ok: false; reason: string }>;
 }
 
@@ -2591,6 +2595,8 @@ function cardClickTurnToastKey(reason: string): string {
     case 'working_dir_missing': return 'card.click_turn.working_dir_missing';
     case 'chat_type_mismatch': return 'card.click_turn.chat_type_mismatch';
     case 'delivery_failed': return 'card.click_turn.delivery_failed';
+    case 'chat_mismatch': return 'card.click_turn.chat_mismatch';
+    case 'quota_denied': return 'card.click_turn.quota_denied';
     case 'principal_lane': return 'card.click_turn.principal_lane';
     case 'cross_principal': return 'card.click_turn.cross_principal';
     case 'assistant_group': return 'card.click_turn.assistant_group';
@@ -3677,6 +3683,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       operatorUnionId: typeof data?.operator?.union_id === 'string' ? data.operator.union_id : undefined,
       payload: value.payload,
       sig: value.sig,
+      callbackChatId: typeof data?.context?.open_chat_id === 'string'
+        ? data.context.open_chat_id
+        : typeof (data as Record<string, unknown> | undefined)?.open_chat_id === 'string'
+          ? (data as Record<string, string>).open_chat_id
+          : undefined,
       ...(action?.form_value?.[NEXT_STEP_PROMPT_FIELD] !== undefined
         ? { editedPrompt: action.form_value[NEXT_STEP_PROMPT_FIELD] } : {}),
     });
@@ -3694,8 +3705,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         try { result = await accepted.run(); } catch (err) { release?.(false); throw err; }
         const failed = result && typeof result === 'object' && 'ok' in result && result.ok === false;
         let frozen = false;
-        const failureKey = failed && result && typeof result === 'object' && 'reason' in result && (result.reason === 'stale_next_step' || result.reason === 'expired')
-          ? cardClickTurnToastKey(result.reason) : 'card.click_turn.delivery_failed';
+        const knownTurnFailures = new Set([
+          'stale_next_step', 'expired', 'blocked', 'not_allowed', 'grant_blocked',
+          'chat_mismatch', 'quota_denied', 'session_not_found', 'working_dir_mismatch',
+          'working_dir_required', 'working_dir_missing', 'chat_type_mismatch',
+          'principal_lane', 'cross_principal', 'assistant_group',
+        ]);
+        const failureReason = failed && result && typeof result === 'object' && 'reason' in result
+          ? String(result.reason) : undefined;
+        const failureKey = failureReason && knownTurnFailures.has(failureReason)
+          ? cardClickTurnToastKey(failureReason) : 'card.click_turn.delivery_failed';
         if (nextStep && !failed && cardMessageId) {
           try {
             const store = new TurnReplyCardStore(config.session.dataDir);
@@ -7803,13 +7822,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (replyKey) {
         const key = replyKey;
         if (ds.replyCardRunningTurnId !== key.turnId) return staleTurn();
-        sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' });
+        sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc', stopTurnId: key.turnId });
         void updateTurnReplyCard(ds, key.turnId, { kind: 'phase', phase: 'stopping' },
           (body, type, uuid, beforeWrite) => deps.sessionReply(sessionAnchorId(ds), body, type, ds.larkAppId, key.turnId, { uuid, beforeWrite }),
           { dispatchAttempt: key.dispatchAttempt }).catch(error => logger.warn(`[reply-card] stop display: ${error.message}`));
+        if (stopWaitsForStart(ds)) return { toast: { type: 'info', content: t('cmd.stop.waiting', undefined, locDs) } };
         return { toast: { type: 'success', content: t('card.action.stop_sent', { cliName: sessionCliDisplayName(ds) }, locDs) } };
       }
       sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' });
+      if (stopWaitsForStart(ds)) return { toast: { type: 'info', content: t('cmd.stop.waiting', undefined, locDs) } };
       logger.info(`[${tag(ds)}] stop_turn: ^C sent (session kept alive)`);
       // 重渲染为 'interrupted' transient 状态——与 term_action 重渲染完全同款模式，
       // 唯一差异是 status 参数传 'interrupted' 而非 ds.lastScreenStatus。

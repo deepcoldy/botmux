@@ -5,6 +5,8 @@ import {
   cancelOrdinaryTurnRecoveryForUserInput,
   disposeOrdinaryTurnRecovery,
   handleOrdinaryTurnRecoveryTerminal,
+  ordinaryTurnRecoveryArmed,
+  reapplyRetainedRecoveryCancellation,
   ordinaryTurnRecoveryHandlesTerminal,
   ordinaryTurnRecoverySilentTurnIds,
   requireOrdinaryTurnRecoveryAttention,
@@ -1150,6 +1152,92 @@ describe('restricted capacity-recovery policy', () => {
     expect(enqueue).toHaveBeenCalledOnce();
     expect(session.ordinaryTurnRecovery).toMatchObject({ status: 'running', continuationsStarted: 1 });
     disposeOrdinaryTurnRecovery(session);
+  });
+  it('only carries an unpersisted cancellation over its exact pre-stop row and attachment (#6834)', () => {
+    const live = { sessionId: 'source-stop', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const before = structuredClone(live);
+    const persist = vi.fn().mockImplementationOnce(() => { throw new Error('stop failed'); });
+    attach(live, { persist });
+    try {
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'om_next');
+      const stale = structuredClone(before);
+      reapplyRetainedRecoveryCancellation(stale, live);
+      expect(stale.ordinaryTurnRecovery.status).toBe('cancelled');
+      for (const changed of [
+        state({ ...before.ordinaryTurnRecovery, logicalTurnId: 'om_other' }),
+        state({ ...before.ordinaryTurnRecovery, currentTurnId: 'om_retry' }),
+        state({ status: 'completed' }),
+      ]) {
+        const row = { sessionId: live.sessionId, ordinaryTurnRecovery: structuredClone(changed) };
+        reapplyRetainedRecoveryCancellation(row, live);
+        expect(row.ordinaryTurnRecovery).toEqual(changed);
+      }
+      disposeOrdinaryTurnRecovery(live);
+      attach(live);
+      reapplyRetainedRecoveryCancellation(before, live);
+      expect(before.ordinaryTurnRecovery.status).toBe('backoff');
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+  it('moves cancellation protection to the next persisted owner after a failed stop (#6834)', () => {
+    const live = { sessionId: 'replacement-stop', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const stored = structuredClone(live);
+    attach(live, { persist: (next: OrdinaryTurnRecoveryState) => {
+      if (next.status === 'cancelled') throw new Error('stop failed');
+      stored.ordinaryTurnRecovery = structuredClone(next);
+    } });
+    try {
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'stop-a');
+      expect(live.ordinaryTurnRecovery.status).toBe('cancelled');
+      beginOrdinaryTurnRecovery(live, 'om_b');
+      handleOrdinaryTurnRecoveryTerminal(live, {
+        turnId: 'om_b', status: 'failed', retryable: true, errorCode: 'codex_capacity_exceeded',
+      });
+      expect(stored.ordinaryTurnRecovery).toMatchObject({ logicalTurnId: 'om_b', status: 'backoff' });
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'stop-b');
+      const refreshed = structuredClone(stored);
+      reapplyRetainedRecoveryCancellation(refreshed, live);
+      expect(refreshed.ordinaryTurnRecovery).toMatchObject({ logicalTurnId: 'om_b', status: 'cancelled' });
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+  it('keeps the original durable owner when both stop and the next begin fail to persist (#6834)', () => {
+    const live = { sessionId: 'consecutive-write-failures', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const stored = structuredClone(live);
+    const persist = vi.fn(() => { throw new Error('disk full'); });
+    attach(live, { persist });
+    try {
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'stop-a');
+      expect(live.ordinaryTurnRecovery.status).toBe('cancelled');
+      expect(() => beginOrdinaryTurnRecovery(live, 'om_b')).toThrow('disk full');
+      expect(persist).toHaveBeenCalledTimes(2);
+      expect(live.ordinaryTurnRecovery).toMatchObject({ logicalTurnId: 'om_b', status: 'cancelled' });
+      reapplyRetainedRecoveryCancellation(stored, live);
+      expect(stored.ordinaryTurnRecovery).toEqual(live.ordinaryTurnRecovery);
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+  it('keeps the replacement backoff armed when the previous session is disposed late', () => {
+    const original = { sessionId: 'capacity-replace', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const replacement = structuredClone(original);
+    const cancel = vi.fn();
+    const previous = attach(original, { cancel });
+    const current = attach(replacement);
+    try {
+      expect(cancel).toHaveBeenCalledWith(previous.runs[0]);
+      disposeOrdinaryTurnRecovery(original);
+      previous.runs[0]();
+      current.runs[0]();
+      expect(previous.enqueue).not.toHaveBeenCalled();
+      expect(current.enqueue).toHaveBeenCalledOnce();
+      expect(replacement.ordinaryTurnRecovery.status).toBe('running');
+    } finally {
+      disposeOrdinaryTurnRecovery(replacement);
+    }
+    expect(ordinaryTurnRecoveryArmed(replacement)).toBe(false);
   });
   it('does not replay a handoff with an unknown execution outcome after restart', () => {
     const session = { sessionId: 'capacity-handoff', ordinaryTurnRecovery: state({ status: 'dispatching', currentTurnId: 'bmx-recovery-unknown', continuationsStarted: 1 }) };
