@@ -13576,6 +13576,13 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     if (!trustedHost || task.larkAppId !== selfDaemonLarkAppId) {
       return jsonRes(res, 403, { ok: false, error: 'schedule_host_admin_required' });
     }
+    if (task.chatIds !== undefined && task.chatIds !== null) {
+      if (!Array.isArray(task.chatIds)
+        || task.chatIds.length !== 1
+        || task.chatIds[0] !== task.chatId) {
+        return jsonRes(res, 400, { ok: false, error: 'schedule_delegation_scope_invalid' });
+      }
+    }
     // `--run-as`: the host admin names the person the task runs as. It becomes
     // the task's creator identity only if that person may operate this bot
     // now; every fire re-checks the same admission.
@@ -13592,14 +13599,15 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       }
       runAsOwner = { kind: 'human', openId: person.openId, unionId: person.unionId };
     }
-    // A host-terminal caller has no session chat type to copy. A task without
-    // one is treated as `group` at fire time, so a p2p target's worker would
-    // see BOTMUX_CHAT_TYPE=group. Resolve the missing type from the target
-    // chat itself; keep the historical default when the lookup is unavailable.
+    // A host-terminal caller has no session chat type to copy. A missing type
+    // is treated as `group` at fire time, so a p2p target's worker would see
+    // BOTMUX_CHAT_TYPE=group. Persist only the p2p correction: writing the
+    // historical group default into canonical input would break fixed-id
+    // replays for tasks created before this lookup.
     if (!hostTask.chatType && hostTask.chatId !== SCHEDULE_PRIVATE_CHAT_ID) {
       try {
         const facts = await getChatRoutingFacts(task.larkAppId as string, hostTask.chatId);
-        hostTask.chatType = facts.mode === 'p2p' ? 'p2p' : 'group';
+        if (facts.mode === 'p2p') hostTask.chatType = 'p2p';
       } catch (error) {
         logger.warn(`[scheduler] host create chatType lookup failed for ${hostTask.chatId}: `
           + `${error instanceof Error ? error.message : String(error)}`);

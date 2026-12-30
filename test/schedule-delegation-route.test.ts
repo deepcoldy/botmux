@@ -448,6 +448,30 @@ describe('delegated schedule add route', () => {
     expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.objectContaining({ chatType: 'p2p' }));
   });
 
+  it('leaves group chatType omitted so legacy fixed-id host replays keep the same hash', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'group' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect((await h.run()).status).toBe(201);
+    expect(h.scope.getChatRoutingFacts).toHaveBeenCalledWith('cli_target', 'oc_chat');
+    const created = h.scope.scheduler.addTask.mock.calls[0][0];
+    expect(created.chatType).toBeUndefined();
+  });
+
+  it('rejects multiple host-terminal targets because one chatType cannot describe all chats', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.body.task.chatIds = ['oc_dm', 'oc_group'];
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'p2p' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect(await h.run()).toMatchObject({ status: 400, value: { error: 'schedule_delegation_scope_invalid' } });
+    expect(h.scope.getChatRoutingFacts).not.toHaveBeenCalled();
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
   it('keeps the legacy group default when the host-terminal chatType lookup fails', async () => {
     const h = harness({ sessionId: '' });
     h.scope.findActiveBySessionId = () => undefined;
