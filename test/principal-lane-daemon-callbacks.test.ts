@@ -3,8 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
-import { principalLaneDispatchUnknownNoticeId } from '../src/core/principal-lane-recovery.js';
-import { __testOnly_notifyPrincipalLaneDispatchUnknown as notifyDispatchUnknown } from '../src/daemon.js';
+import {
+  principalLaneCapacityRejectionNoticeId,
+  principalLaneDispatchUnknownNoticeId,
+  reconcilePrincipalLaneRecovery,
+} from '../src/core/principal-lane-recovery.js';
+import {
+  __testOnly_notifyPrincipalLaneCapacityRejection as notifyCapacityRejection,
+  __testOnly_notifyPrincipalLaneDispatchUnknown as notifyDispatchUnknown,
+} from '../src/daemon.js';
 import * as sessionStore from '../src/services/session-store.js';
 
 let dataDir: string;
@@ -96,6 +103,57 @@ describe('principal-lane dispatch-unknown notification', () => {
       .toBeUndefined();
 
     await notifyDispatchUnknown('app-principal-lane-callbacks', notice, successfulReply as any);
+    expect(successfulReply).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('principal-lane capacity rejection notification', () => {
+  it('retains a terminal notice across delivery failure and startup recovery, then clears it after success', async () => {
+    const { session, notice: unknownNotice } = fixture();
+    const recordId = principalLaneCapacityRejectionNoticeId(session.sessionId, 'turn-capacity');
+    session.principalLaneCapacityRejectionNotices = [{
+      version: 1,
+      id: recordId,
+      turnId: 'turn-capacity',
+      caller: unknownNotice.caller,
+      reason: 'submission_requires_reconciliation',
+      detectedAt: '2026-09-22T00:00:02.000Z',
+      noticePending: true,
+    }];
+    sessionStore.updateSession(session);
+    const notice = {
+      kind: 'principal_lane_capacity_rejection' as const,
+      sessionId: session.sessionId,
+      recordId,
+      turnId: 'turn-capacity',
+      caller: unknownNotice.caller,
+      reason: 'submission_requires_reconciliation',
+      noticePending: true,
+    };
+
+    const failedReply = vi.fn(async () => { throw new Error('synthetic capacity notice failure'); });
+    await notifyCapacityRejection('app-principal-lane-callbacks', notice, failedReply as any);
+    expect(sessionStore.getSession(session.sessionId)?.principalLaneCapacityRejectionNotices)
+      .toMatchObject([{ id: recordId, noticePending: true }]);
+    expect(reconcilePrincipalLaneRecovery(sessionStore.getSession(session.sessionId)!, '2026-09-22T00:01:00.000Z').notices)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'principal_lane_capacity_rejection', recordId })]));
+
+    const successfulReply = vi.fn(async () => 'om_capacity_notice');
+    await notifyCapacityRejection('app-principal-lane-callbacks', notice, successfulReply as any);
+    expect(successfulReply).toHaveBeenCalledWith(
+      session.chatId,
+      expect.stringContaining('/close'),
+      'text',
+      'app-principal-lane-callbacks',
+      undefined,
+      { uuid: expect.stringMatching(/^capacity_rejected_/) },
+    );
+    expect(sessionStore.getSession(session.sessionId)?.principalLaneCapacityRejectionNotices)
+      .toBeUndefined();
+    expect(reconcilePrincipalLaneRecovery(sessionStore.getSession(session.sessionId)!, '2026-09-22T00:02:00.000Z').notices)
+      .not.toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'principal_lane_capacity_rejection' })]));
+
+    await notifyCapacityRejection('app-principal-lane-callbacks', notice, successfulReply as any);
     expect(successfulReply).toHaveBeenCalledTimes(1);
   });
 });

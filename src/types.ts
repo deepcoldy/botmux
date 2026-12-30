@@ -285,6 +285,7 @@ export interface TurnParticipant {
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
 export interface SubstituteOwnerTurnPolicy {
+  ownerBang?: true;
   /** True only for the machine-wide personal-substitute path. */
   personal: boolean;
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
@@ -578,6 +579,28 @@ export interface PrincipalLaneQueuedTurn {
   codexAppReceiveSteer?: true;
   codexAppSubstituteKey?: string;
   dispatchState?: 'queued' | 'attempting';
+  /** Durable per-turn notification state for a retryable execution-capacity
+   * refusal. Retained after delivery so retries and daemon restarts never post
+   * the same turn's notice again. */
+  capacityRejectionNotice?: {
+    version: 1;
+    reason: string;
+    detectedAt: string;
+    noticePending: boolean;
+  };
+}
+
+/** Durable owner-visible terminal notice for a principal-lane turn refused by
+ * execution capacity before worker dispatch. The exact attempting head is
+ * removed in the same transaction; only this notice is retried after restart. */
+export interface PrincipalLaneCapacityRejectionNotice {
+  version: 1;
+  id: string;
+  turnId: string;
+  caller?: TrustedCaller;
+  reason: string;
+  detectedAt: string;
+  noticePending: true;
 }
 
 /** Durable owner-visible terminal notice for a principal-lane turn that
@@ -949,6 +972,9 @@ export interface Session {
   principalLaneQueuedTurns?: PrincipalLaneQueuedTurn[];
   /** Pending notices are deliberately separate from the runnable FIFO. */
   principalLaneDispatchUnknownNotices?: PrincipalLaneDispatchUnknownNotice[];
+  /** Terminal pre-dispatch capacity refusals, retained only until their exact
+   * owner notification has been delivered. */
+  principalLaneCapacityRejectionNotices?: PrincipalLaneCapacityRejectionNotice[];
   /**
    * Permanent fact that this legacy TMates session was closed locally while its
    * remote run(s) could not be cancelled by this version. Unlike the pending
@@ -2317,6 +2343,7 @@ export interface SubstituteTriggerIdentity {
 }
 
 export interface PersonalSubstituteTurnEvidence {
+  ownerBang?: true;
   chatType: 'group' | 'p2p';
   targetMentioned: boolean;
   /** Immutable inbound message ID for persisted owner-echo evidence. */

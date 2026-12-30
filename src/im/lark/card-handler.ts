@@ -2599,6 +2599,7 @@ function cardClickTurnToastKey(reason: string): string {
     case 'delivery_failed': return 'card.click_turn.delivery_failed';
     case 'chat_mismatch': return 'card.click_turn.chat_mismatch';
     case 'quota_denied': return 'card.click_turn.quota_denied';
+    case 'handled': return 'card.click_turn.handled';
     case 'principal_lane': return 'card.click_turn.principal_lane';
     case 'cross_principal': return 'card.click_turn.cross_principal';
     case 'assistant_group': return 'card.click_turn.assistant_group';
@@ -3694,7 +3695,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         ? { editedPrompt: action.form_value[NEXT_STEP_PROMPT_FIELD] } : {}),
     });
     if (!accepted.ok) {
-      return { toast: { type: 'error', content: t(cardClickTurnToastKey(accepted.reason), undefined, loc) } };
+      return {
+        toast: {
+          type: accepted.reason === 'handled' ? 'info' : 'error',
+          content: t(cardClickTurnToastKey(accepted.reason), undefined, loc),
+        },
+      };
     }
     const nextStepSession = nextStep && cardMessageId && accepted.sessionId
       ? [...activeSessions.values()].find(ds => ds.larkAppId === larkAppId

@@ -458,6 +458,7 @@ import {
   __testOnly_resetPersonalSubstituteMessageDedup,
 } from '../src/core/personal-substitute-inbound.js';
 import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
+import { botReadOnlySessionRoutingAnchor } from '../src/core/bot-read-only-admission.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 const MY_APP_ID = 'app-bot-a';
@@ -10804,6 +10805,55 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(resolveSubstituteTrigger(MY_APP_ID, event.message, undefined, event.message.sender)).toBeUndefined();
   });
 
+  it('routes an all-internal owner command inside a group thread to the isolated lane', async () => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_other', messageId: 'om_command',
+      rootId: 'om_root', threadId: 'omt_thread', content: JSON.stringify({ text: '!再看下' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread', substituteTrigger: expect.objectContaining({
+        promptText: '再看下', sessionLane: 'read-only', personalEvidence: expect.objectContaining({ ownerBang: true }),
+      }),
+    }));
+  });
+
+  it.each([
+    { label: 'manual pause', paused: true, chatEnabled: true, excludedChats: undefined },
+    { label: 'excluded chat', paused: false, chatEnabled: true, excludedChats: ['oc_other'] },
+    { label: 'per-chat off', paused: false, chatEnabled: false, excludedChats: undefined },
+  ])('keeps a rejected ownerBang command silent instead of ordinary bot routing (%s)', async ({ paused, chatEnabled, excludedChats }) => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+      ...(excludedChats ? { excludedChats } : {}),
+    };
+    personalRuntimeFixture.paused = paused;
+    mockIsSubstituteEnabledForChat.mockReturnValue(chatEnabled);
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_other', messageId: `om_bang_silent_${paused}_${chatEnabled}`,
+      rootId: 'om_root', threadId: 'omt_thread', content: JSON.stringify({ text: '!再看下' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
   it('personalSubstitute: isolates a Codex App owner reply from the existing group runner', async () => {
     setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
     personalRuntimeFixture.global = {
@@ -11190,6 +11240,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      allowExternal: true,
     };
     mockGetChatMode.mockResolvedValue('topic');
     mockResolveSubstituteChatTrust.mockResolvedValue({ external, trust: external ? 'unknown' : 'internal' });
@@ -11208,6 +11259,243 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(ctx.substituteTrigger).toBeUndefined();
     expect(ctx.personalSubstituteSessionLane).toBe(lane);
     expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, lane));
+  });
+
+  describe('WS personal substitute keeps the legacy Bot readonly floor consistent', () => {
+    const OWNER = 'ou_readonly_owner';
+    const GUEST = 'ou_readonly_guest';
+
+    function configurePersonal(patch: Record<string, unknown> = {}) {
+      setupBotState({
+        allowedUsers: [OWNER, GUEST],
+        regularGroupMentionMode: 'never',
+        sandbox: 'readonly',
+      });
+      mockGetOwnerOpenId.mockReturnValue(OWNER);
+      personalRuntimeFixture.global = {
+        enabled: true,
+        targetBotAppId: MY_APP_ID,
+        targets: [{ openId: OWNER, name: 'Owner' }],
+        transport: 'platform',
+        requireMention: true,
+        triggerPrefixes: ['/bot'],
+        readOnlyTools: true,
+        allowExternal: true,
+        ...patch,
+      };
+      mockGetChatMode.mockResolvedValue('group');
+    }
+
+    async function sendMessage(
+      label: string,
+      senderOpenId: string,
+      text: string,
+      options: { external?: boolean; mentions?: TestMention[]; expectDispatch?: boolean } = {},
+    ) {
+      const external = options.external ?? false;
+      mockResolveSubstituteChatTrust.mockResolvedValue({
+        external,
+        trust: external ? 'unknown' : 'internal',
+      });
+      const event = makeUserMessageEvent({
+        senderOpenId,
+        chatId: `oc_${label}`,
+        messageId: `om_${label}`,
+        content: JSON.stringify({ text }),
+        mentions: options.mentions ?? [{
+          key: '@_owner',
+          name: 'Owner',
+          id: { open_id: OWNER },
+        }],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+      expect(calls).toHaveLength(options.expectDispatch === false ? 0 : 1);
+      return calls[0]?.[1] as any;
+    }
+
+    it('keeps the strict owner on the unrestricted lane for an internal personal turn', async () => {
+      configurePersonal();
+      const ctx = await sendMessage('owner_internal', OWNER, '@_owner /bot hello');
+
+      expect(ctx.substituteTrigger).toMatchObject({
+        personalSubstitute: true,
+        sessionLane: 'unrestricted',
+      });
+      expect(ctx.personalSubstituteSessionLane).toBe('unrestricted');
+      expect(ctx.botReadOnly).toMatchObject({
+        active: true,
+        readOnly: false,
+        lane: 'unrestricted',
+        ownerOpenId: OWNER,
+      });
+      expect(ctx.runtimeRoutingAnchor).toBe(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, 'unrestricted'),
+      );
+      expect(handlers.isSessionOwner).toHaveBeenCalledWith(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, 'unrestricted'),
+        MY_APP_ID,
+      );
+    });
+
+    it('keeps an internal non-owner on the read-only lane', async () => {
+      configurePersonal();
+      const ctx = await sendMessage('guest_internal', GUEST, '@_owner /bot hello');
+
+      expect(ctx.substituteTrigger).toMatchObject({
+        personalSubstitute: true,
+        sessionLane: 'read-only',
+      });
+      expect(ctx.botReadOnly).toMatchObject({ readOnly: true, lane: 'read-only' });
+      expect(ctx.runtimeRoutingAnchor).toBe(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, 'read-only'),
+      );
+    });
+
+    it('keeps an external owner on the read-only lane', async () => {
+      configurePersonal();
+      const ctx = await sendMessage('owner_external', OWNER, '@_owner /bot hello', {
+        external: true,
+      });
+
+      expect(ctx.substituteTrigger).toMatchObject({
+        personalSubstitute: true,
+        sessionLane: 'read-only',
+      });
+      expect(ctx.botReadOnly).toMatchObject({ readOnly: true, lane: 'read-only' });
+    });
+
+    it('still forces read-only for a legacy per-Bot substitute trigger', async () => {
+      setupBotState({
+        allowedUsers: [OWNER, GUEST],
+        regularGroupMentionMode: 'never',
+        sandbox: 'readonly',
+      });
+      mockGetOwnerOpenId.mockReturnValue(OWNER);
+      personalRuntimeFixture.global = undefined;
+      mockGetBot().config.substituteMode = {
+        enabled: true,
+        targets: [{ openId: OWNER, name: 'Owner' }],
+        readOnlyTools: true,
+      };
+      mockGetChatMode.mockResolvedValue('group');
+
+      const ctx = await sendMessage('legacy_owner', OWNER, '@_owner please answer');
+
+      expect(ctx.substituteTrigger).toBeDefined();
+      expect(ctx.substituteTrigger?.personalSubstitute).toBeUndefined();
+      expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+      expect(ctx.botReadOnly).toMatchObject({ readOnly: true, lane: 'read-only' });
+    });
+
+    it.each([
+      { label: 'bare_owner_internal', sender: OWNER, external: false, lane: 'unrestricted', readOnly: false },
+      { label: 'bare_owner_external', sender: OWNER, external: true, lane: 'read-only', readOnly: true },
+      { label: 'bare_guest_internal', sender: GUEST, external: false, lane: 'read-only', readOnly: true },
+    ] as const)('routes the bare command lane consistently for $label', async ({ label, sender, external, lane, readOnly }) => {
+      configurePersonal();
+      handlers.isSessionOwner.mockReturnValue(true);
+      const ctx = await sendMessage(label, sender, '/status', { external, mentions: [] });
+
+      expect(ctx.substituteTrigger).toBeUndefined();
+      expect(ctx.personalSubstituteSessionLane).toBe(lane);
+      expect(ctx.personalSubstituteTrust).toEqual({
+        external,
+        trust: external ? 'unknown' : 'internal',
+      });
+      expect(ctx.botReadOnly).toMatchObject({ readOnly, lane });
+      expect(ctx.runtimeRoutingAnchor).toBe(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, lane),
+      );
+      expect(handlers.isSessionOwner).toHaveBeenCalledWith(
+        botReadOnlySessionRoutingAnchor(ctx.anchor, lane),
+        MY_APP_ID,
+      );
+    });
+
+    it('does not dispatch an external bare command when external access is disabled', async () => {
+      configurePersonal({ allowExternal: false });
+      await sendMessage('bare_external_disabled', OWNER, '/status', {
+        external: true,
+        mentions: [],
+        expectDispatch: false,
+      });
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    });
+
+    it('drops a bare command when chat trust changes during a later topic-header await', async () => {
+      configurePersonal({ allowExternal: true });
+      handlers.isSessionOwner.mockReturnValue(true);
+      mockResolveSubstituteChatTrust.mockResolvedValue({ external: false, trust: 'internal' });
+      handlers.validateTopicHeader.mockImplementation(async () => {
+        mockResolveSubstituteChatTrust.mockResolvedValue({ external: true, trust: 'external' });
+        return true;
+      });
+      const event = makeUserMessageEvent({
+        senderOpenId: OWNER, chatId: 'oc_bare_late_trust', messageId: 'om_bare_late_trust',
+        content: JSON.stringify({ text: '/t hello' }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(mockResolveSubstituteChatTrust).toHaveBeenCalledTimes(2);
+      expect(mockResolveSubstituteChatTrust).toHaveBeenNthCalledWith(
+        2, MY_APP_ID, 'oc_bare_late_trust', { forceRefresh: true },
+      );
+    });
+
+    it('drops a bare command when owner policy changes during a later topic-header await', async () => {
+      configurePersonal({ allowExternal: true, readOnlyTools: false });
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.validateTopicHeader.mockImplementation(async () => {
+        personalRuntimeFixture.global = {
+          ...personalRuntimeFixture.global,
+          targets: [{ openId: GUEST, name: 'NewOwner' }],
+          readOnlyTools: true,
+        };
+        return true;
+      });
+      const event = makeUserMessageEvent({
+        senderOpenId: OWNER, chatId: 'oc_bare_late_policy', messageId: 'om_bare_late_policy',
+        content: JSON.stringify({ text: '/t hello' }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(mockResolveSubstituteChatTrust).toHaveBeenCalledTimes(2);
+      expect(mockResolveSubstituteChatTrust).toHaveBeenNthCalledWith(
+        2, MY_APP_ID, 'oc_bare_late_policy', { forceRefresh: true },
+      );
+    });
+
+    it('uses the bare personal lane for the early ownership probe', async () => {
+      configurePersonal({ readOnlyTools: false });
+      mockGetBot(MY_APP_ID).config.sandbox = false;
+      mockGetChatMode.mockResolvedValue('topic');
+      const rootId = 'om_bare_early_anchor';
+      const expected = personalSubstituteSessionRoutingAnchor(rootId, 'unrestricted');
+      handlers.isSessionOwner.mockImplementation(anchor => anchor === expected);
+      const event = makeUserMessageEvent({
+        senderOpenId: OWNER, chatId: 'oc_bare_early_anchor', rootId, threadId: 'omt_bare_early_anchor',
+        content: JSON.stringify({ text: '/status' }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+      // The first callback is decideRouting's visible-anchor probe. The second
+      // is the post-lane ownership decision that must not wait for final dispatch.
+      expect(handlers.isSessionOwner.mock.calls[1]?.[0]).toBe(expected);
+      expect(handlers.handleThreadReply.mock.calls[0][1].botReadOnlySender).toMatchObject({
+        openId: OWNER, senderType: 'user',
+      });
+    });
   });
 
   it.each([
@@ -11233,6 +11521,38 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     personalRuntimeFixture.global = mode === 'owner-removed'
       ? { ...personalRuntimeFixture.global, targets: [{ openId: 'ou_replacement_owner', name: 'Replacement' }] }
       : { ...personalRuntimeFixture.global, readOnlyTools: true };
+    releaseTrust({ external: false, trust: 'internal' });
+    await pending;
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute WS: transport drift cannot reuse the old broad owner lane', async () => {
+    setupBotState({ allowedUsers: ['ou_sub', 'ou_second'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true,
+      targetBotAppId: MY_APP_ID,
+      targets: [{ openId: 'ou_sub', name: 'Owner' }, { openId: 'ou_second', name: 'Second' }],
+      readOnlyTools: true,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    let releaseTrust!: (value: { external: boolean; trust: string }) => void;
+    mockResolveSubstituteChatTrust
+      .mockImplementationOnce(() => new Promise(resolve => { releaseTrust = resolve; }))
+      .mockResolvedValue({ external: false, trust: 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_second', chatId: 'oc_bare_transport_flip', rootId: 'om_bare_transport_flip',
+      threadId: 'omt_bare_transport_flip', content: JSON.stringify({ text: '/status' }),
+    });
+    const pending = capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(mockResolveSubstituteChatTrust).toHaveBeenCalledOnce());
+    personalRuntimeFixture.global = {
+      ...personalRuntimeFixture.global,
+      transport: 'platform', inboundTransport: 'plugin',
+    };
     releaseTrust({ external: false, trust: 'internal' });
     await pending;
     await flushEventWork();
@@ -25866,6 +26186,175 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     await advanceCoalesceWindow(35);
     expect(order).toEqual(['msg-fifo-1', 'msg-fifo-2']);
   });
+
+  const heldImage = (chatId: string, messageId: string) => makeUserMessageEvent({
+    senderOpenId: USER_OPEN_ID, chatId, messageId,
+    messageType: 'image', content: JSON.stringify({ image_key: 'img_order' }),
+  });
+  const mention = (chatId: string, messageId: string) => makeUserMessageEvent({
+    senderOpenId: USER_OPEN_ID, chatId, messageId,
+    content: JSON.stringify({ text: '@BotA separate question' }),
+    mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+  });
+
+  it.each(['authorization', 'secretary', 'principal', 'current'] as const)(
+    'keeps a held seed ahead of a direct mention with a slow %s hook (#6155)', async slow => {
+      const chatId = 'chat-hook-order';
+      const seedId = 'msg-seed';
+      const currentId = 'msg-mention';
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const entered: string[] = [];
+      const handled: string[] = [];
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.authorizeExternalActor = async (_data, ctx) => {
+        entered.push(ctx.messageId);
+        if (slow === 'authorization' && ctx.messageId === seedId) await gate;
+        if (slow === 'current' && ctx.messageId === currentId) await gate;
+        return 'pass';
+      };
+      handlers.handleSecretaryInput = async (_data, ctx) => {
+        if (slow === 'secretary' && ctx.messageId === seedId) await gate;
+        return false;
+      };
+      handlers.handlePrincipalLaneMessage = async (_data, ctx) => {
+        if (slow === 'principal' && ctx.messageId === seedId) await gate;
+        return false;
+      };
+      handlers.handleThreadReply.mockImplementation(async data => { handled.push(data.message.message_id); });
+      const receive = capturedHandlers['im.message.receive_v1'];
+      await receive(heldImage(chatId, seedId));
+      await flushPlanAWork();
+      expect(entered).toEqual([]);
+      try {
+        await receive(mention(chatId, currentId));
+        await flushPlanAWork();
+        await receive(mention('chat-unrelated', 'msg-other'));
+        await flushPlanAWork();
+        expect(entered).toEqual([seedId, currentId, 'msg-other']);
+        expect(handled).toEqual(slow === 'current' ? [seedId, 'msg-other'] : ['msg-other']);
+      } finally {
+        release();
+        await flushPlanAWork();
+      }
+      expect(handled.filter(id => id !== 'msg-other')).toEqual([seedId, currentId]);
+    },
+  );
+
+  it.each(['authorization', 'handler'] as const)(
+    'queues an expired second image before a later mention during a slow first %s (#6155)', async blocked => {
+      const chatId = 'chat-expiry-order';
+      const authorizing: string[] = [];
+      const handled: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.authorizeExternalActor = async (_data, ctx) => {
+        authorizing.push(ctx.messageId);
+        if (blocked === 'authorization' && ctx.messageId === 'img-a') await gate;
+        return 'pass';
+      };
+      handlers.handleThreadReply.mockImplementation(async data => {
+        handled.push(data.message.message_id);
+        if (blocked === 'handler' && data.message.message_id === 'img-a') await gate;
+      });
+      const receive = capturedHandlers['im.message.receive_v1'];
+      try {
+        await receive(heldImage(chatId, 'img-a'));
+        await flushPlanAWork();
+        await receive(heldImage(chatId, 'img-b'));
+        await advanceCoalesceWindow(40);
+        await receive(mention(chatId, 'msg-c'));
+        await advanceCoalesceWindow(5150);
+        expect(authorizing).toContain('img-a');
+        expect(authorizing).not.toContain('img-b');
+        expect(handled).toEqual(blocked === 'handler' ? ['img-a'] : []);
+      } finally {
+        release();
+        await flushPlanAWork();
+      }
+      expect(authorizing).toContain('img-b');
+      expect(handled).toEqual(['img-a', 'img-b', 'msg-c']);
+    },
+  );
+
+  it('keeps both expired seeds ahead of a mention received during startup (#6155)', async () => {
+    const appId = 'app-restore-two-expired';
+    const chatId = 'chat-restore-two-expired';
+    const records = ['img-a', 'img-b'].map(messageId => ({
+      messageId, dueAt: Date.now() - 1,
+      payload: {
+        data: heldImage(chatId, messageId),
+        ctx: { chatId, messageId, chatType: 'group', scope: 'chat', anchor: chatId, larkAppId: appId },
+        ownsSession: true, forwardKind: 'chat-forward',
+      },
+    }));
+    mockReadFileSync.mockImplementation((path?: unknown) => String(path).includes('forward-followups-')
+      ? JSON.stringify(records) : '[]');
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' }).config.larkAppId = appId;
+    const startup = makeHandlers();
+    const handled: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    startup.isSessionOwner.mockReturnValue(true);
+    startup.handleThreadReply.mockImplementation(async data => {
+      handled.push(data.message.message_id);
+      if (data.message.message_id === 'img-a') await gate;
+    });
+    const connection = startLarkEventDispatcher(appId, 'secret', startup);
+    try {
+      await capturedHandlers['im.message.receive_v1'](mention(chatId, 'msg-c'));
+      await flushPlanAWork();
+      expect(handled).toEqual([]);
+      markForwardFollowupsSessionsReady(appId);
+      await flushPlanAWork();
+      expect(handled).toEqual(['img-a']);
+      release();
+      await flushPlanAWork();
+      expect(handled).toEqual(['img-a', 'img-b', 'msg-c']);
+    } finally {
+      markForwardFollowupsSessionsReady(appId);
+      release();
+      connection.close();
+    }
+  });
+
+  it.each(['park', 'secretary'] as const)(
+    'does not let a third message skip a slow seed after an early %s exit (#6155)', async exit => {
+      const chatId = 'chat-early-exit';
+      const second = mention(chatId, 'msg-held');
+      const handled: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let parked = exit === 'park';
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.authorizeExternalActor = async (_data, ctx) => {
+        if (ctx.messageId === 'msg-seed') await gate;
+        return parked && ctx.messageId === 'msg-held' ? 'park' : 'pass';
+      };
+      handlers.handleSecretaryInput = async (_data, ctx) => exit === 'secretary' && ctx.messageId === 'msg-held';
+      handlers.handleThreadReply.mockImplementation(async data => { handled.push(data.message.message_id); });
+      const receive = capturedHandlers['im.message.receive_v1'];
+      try {
+        await receive(heldImage(chatId, 'msg-seed'));
+        await receive(second);
+        await flushPlanAWork();
+        await receive(mention(chatId, 'msg-third'));
+        await flushPlanAWork();
+        expect(handled).toEqual([]);
+      } finally {
+        release();
+        await flushPlanAWork();
+      }
+      expect(handled).toEqual(['msg-seed', 'msg-third']);
+      if (parked) {
+        parked = false;
+        await handlers.resumeExternalAuthorizedMessage!(second, { larkAppId: MY_APP_ID, messageId: 'msg-held' });
+        await flushPlanAWork();
+        expect(handled).toEqual(['msg-seed', 'msg-third', 'msg-held']);
+      }
+    },
+  );
 
   it('prevents a revoked sender from consuming their held chat-forward seed', async () => {
     const chatId = 'chat-auth-guard-revoked';

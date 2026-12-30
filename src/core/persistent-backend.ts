@@ -1,3 +1,4 @@
+import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
 /**
  * Shared helpers for sessions backed by a persistent multiplexer
  * (tmux / herdr / zellij / zmx / hc). These backends keep the CLI alive across worker
@@ -704,4 +705,23 @@ export function probePersistentBackendTargetAfterKill(
     result = probe(target);
   }
   return result;
+}
+
+// Never retire a legacy target by short name. Check the full owner, sole pane
+// and exact target in the same synchronous tmux command queue as retirement.
+export function retireReadonlyPane(target: PersistentBackendTarget, row: Session): boolean {
+  if (target.backendType !== 'tmux' || !target.socketName || !row.larkAppId
+      || !/^[a-zA-Z0-9_-]+$/.test(row.larkAppId) || !/^[0-9a-f-]{36}$/.test(row.sessionId)
+      || target.sessionName !== TmuxBackend.sessionName(row.sessionId)
+      || !/^bmx-[0-9a-f]{8}$/.test(target.sessionName)) return false;
+  const exact = '=' + target.sessionName + ':';
+  const condition = [
+    `#{==:#{@botmux-managed-owner},${row.larkAppId}:${row.sessionId}}`,
+    '#{==:#{session_windows},1}', '#{==:#{window_panes},1}', '#{==:#{window_linked},0}',
+  ].reduceRight((tail, part) => `#{&&:${part},${tail}}`);
+  const output = execFileSync('tmux', [...tmuxSocketArgs(target.socketName, target.socketRoot),
+    '-N', 'if-shell', '-F', '-t', exact, condition,
+    `display-message -p accepted ; kill-pane -t '${exact}'`, 'display-message -p refused'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 3000, env: tmuxEnv() });
+  return output.trim() === 'accepted';
 }

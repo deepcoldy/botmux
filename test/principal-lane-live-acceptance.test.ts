@@ -937,7 +937,9 @@ describe('principal lane production live acceptance', () => {
     expect(mocks.workerInputs.filter(row => row.turnId === 'om_retry_head')).toHaveLength(1);
     expect(mocks.forkWorker).toHaveBeenLastCalledWith(c, expect.objectContaining({
       content: 'retry head', codexAppReceiveSteer: true,
-    }), expect.objectContaining({ turnId: 'om_retry_head' }));
+    }), expect.objectContaining({ turnId: 'om_retry_head' }), {
+      onExecutionCapacityRejected: expect.any(Function),
+    });
     expect(mocks.workerInputs.some(row => row.turnId === 'om_retry_follower')).toBe(false);
   }, 30_000);
 

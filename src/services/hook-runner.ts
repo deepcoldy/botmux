@@ -783,6 +783,9 @@ export type PromptGateDecision = {
   source?: string;
   /** 该裁决是不是 hook 自身失败后的 onError 兜底，而非它真的表了态。 */
   fromError?: boolean;
+  /** hook 明确声明「这条消息我已经接手」（deny + handled:true）。照样不进 CLI，
+   *  但调用方不该再告诉用户「被拦截」。hook 坏了走 onError 时永远没有这一位。 */
+  handled?: true;
 };
 
 // Frozen: this single instance is handed to every allow path, so an in-place
@@ -791,7 +794,9 @@ const GATE_ALLOW: PromptGateDecision = Object.freeze({ allowed: true });
 /** 拒绝原因回显给用户前的长度上限——hook 的 stderr/stdout 不该变成刷屏面。 */
 const GATE_REASON_LIMIT = 300;
 
-function parseHookVerdict(stdout: string | undefined): { decision: 'allow' | 'deny'; reason?: string } | null {
+function parseHookVerdict(
+  stdout: string | undefined,
+): { decision: 'allow' | 'deny'; reason?: string; handled?: true } | null {
   if (!stdout) return null;
   const text = stdout.trim();
   if (!text) return null;
@@ -811,7 +816,8 @@ function parseHookVerdict(stdout: string | undefined): { decision: 'allow' | 'de
   const reason = typeof rec.reason === 'string' && rec.reason.trim()
     ? rec.reason.trim().slice(0, GATE_REASON_LIMIT)
     : undefined;
-  return { decision, reason };
+  // 只认布尔 true：这一位会让用户看不到提示，写错类型时宁可照旧提示。
+  return { decision, reason, ...(decision === 'deny' && rec.handled === true ? { handled: true as const } : {}) };
 }
 
 /** 单个 sync hook 的裁决。不抛异常。 */
@@ -829,19 +835,25 @@ async function evaluateOneGateHook(hook: HookConfig, payload: HookPayload): Prom
       : { allowed: false, reason: 'permission check failed', source, fromError: true };
   }
 
-  // stdout 的 verdict 优先于退出码：一个 exit 1 但明说 decision:'allow' 的
-  // hook，意图是放行（退出码可能只是它内部某步没成功）。
+  // 没有 verdict 且 hook 没能正常跑完时才走 onError。普通非零退出码仍让
+  // stdout JSON 优先；但超时/信号崩溃后即使留下了 handled verdict，也只能按
+  // 普通 deny 处理——失败前的声明不足以证明消息已经完整交接。
+  const brokeDown = result.timedOut || result.code === undefined || result.code === null;
   const verdict = parseHookVerdict(result.stdout);
   if (verdict) {
     return verdict.decision === 'allow'
       ? { allowed: true, source }
-      : { allowed: false, reason: verdict.reason, source };
+      : {
+        allowed: false,
+        reason: verdict.reason,
+        source,
+        ...(verdict.handled && !brokeDown ? { handled: true as const } : {}),
+      };
   }
 
   // 没有 verdict 且 hook 没能正常跑完 → 这是「校验器坏了」，不是「用户没权限」。
   // 关键区分：超时 / spawn 失败（ENOENT）走 onError；命令正常跑完只是 exit 非 0
   // 的，那是它在用退出码表态 deny。
-  const brokeDown = result.timedOut || result.code === undefined || result.code === null;
   if (brokeDown) {
     const failOpen = (hook.onError ?? 'allow') === 'allow';
     logger.warn(
