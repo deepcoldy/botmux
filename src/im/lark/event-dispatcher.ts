@@ -14905,11 +14905,25 @@ export function createLarkEventDispatcherRuntime(
       const claim = messageIdForKey
         ? privateIngress && data?.message?.chat_type !== 'p2p'
           ? () => !isMessageTriggerClaimed(larkAppId, messageIdForKey)
+            && !hasClaimedMessage(larkAppId, messageIdForKey)
           : () => claimMessageOnce(larkAppId, messageIdForKey)
         : () => claimEventOnce(eventKey);
       const rawMessage = data?.message;
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
+        if (messageIdForKey && hasClaimedMessage(larkAppId, messageIdForKey)) {
+          markHostedIngressDuplicate();
+          try {
+            messageAckRegistry.record({
+              messageId: messageIdForKey,
+              status: 'ignored',
+              reason: 'duplicate_delivery',
+              botAppId: larkAppId,
+              chatId: typeof rawMessage?.chat_id === 'string' ? rawMessage.chat_id : undefined,
+            });
+          } catch { /* observational only */ }
+          return;
+        }
         const chatModeReady = rawMessage?.chat_type === 'group'
           ? runtimeOptions.awaitPrimaryOrderingChatMode?.(rawMessage?.chat_id, eventKey)
           : undefined;

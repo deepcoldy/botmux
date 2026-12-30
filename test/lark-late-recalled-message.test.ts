@@ -1890,4 +1890,85 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
       else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = previousDelays;
     }
   });
+
+  it('primary ingress respects persistent recall claim before enqueue after memory reset', async () => {
+    const enqueuePrimary = vi.fn(async () => ({ kind: 'inserted' as const }));
+    const bot = createBot({ runtimeOptions: { enqueuePrimary } });
+    const grpChat = 'oc_primary_recall_claim';
+    const messageId = 'om_primary_recall_claim';
+    chatModes.set(grpChat, 'group');
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'item',
+      item: { message_id: messageId, chat_id: grpChat, msg_type: 'text', deleted: true },
+    });
+
+    await bot.runtime.processDurableMessage(
+      {
+        eventId: `im.message.updated_v1:${bot.appId}:${messageId}`,
+        eventType: 'lark.im.message.updated_v1' as const,
+        larkAppId: bot.appId,
+        messageId,
+        partitionKey: `${bot.appId}:${grpChat}`,
+        data: { message: { message_id: messageId, chat_id: grpChat } },
+      },
+      { signal: new AbortController().signal, claim: { attempts: 1, event: { createdAt: Date.now() } } } as any,
+    );
+    await vi.waitFor(() => expect(lookupLog.some(l => l.messageId === messageId)).toBe(true));
+
+    const lookupsBeforeReceive = lookupLog.filter(l => l.messageId === messageId).length;
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError',
+      status: 500,
+      code: 99991500,
+      msg: 'internal',
+    });
+    __resetEventClaimsForTest();
+    bot.receive(groupEvent(messageId, grpChat, 'primary receive after recall', sentAgo(15 * 60_000), {
+      mentionBotOpenId: bot.botOpenId,
+    }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    expect(enqueuePrimary).not.toHaveBeenCalled();
+    expect(bot.woke).toEqual([]);
+    expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(lookupsBeforeReceive);
+  });
+
+  it('group private-oncall ingress respects persistent recall claim while retaining triggered dedupe', async () => {
+    const appId = `cli_oncall_claim_${++appSeq}`;
+    const botOpenId = `ou_oncall_claim_${appSeq}`;
+    const oncallChat = 'oc_oncall_recall_claim';
+    const messageId = 'om_oncall_recall_claim';
+    chatModes.set(oncallChat, 'group');
+    const bot = createBot({
+      appId,
+      botOpenId,
+      allowedUsers: [USER_OPEN_ID],
+      configPatch: {
+        oncallGroup: { enabled: true, chatIds: [oncallChat], privateIntakeChatIds: [oncallChat] },
+      },
+    });
+    messageBehaviors.set(behaviorKey(appId, messageId), {
+      kind: 'item',
+      item: { message_id: messageId, chat_id: oncallChat, msg_type: 'text', deleted: true },
+    });
+
+    await bot.update({ header: { event_id: 'evt_oncall_recall_claim' }, message: { message_id: messageId, chat_id: oncallChat } });
+    await vi.waitFor(() => expect(lookupLog.some(l => l.messageId === messageId)).toBe(true));
+
+    const lookupsBeforeReceive = lookupLog.filter(l => l.messageId === messageId).length;
+    messageBehaviors.set(behaviorKey(appId, messageId), {
+      kind: 'httpError',
+      status: 500,
+      code: 99991500,
+      msg: 'internal',
+    });
+    __resetEventClaimsForTest();
+    bot.receive(groupEvent(messageId, oncallChat, 'oncall after recall claim', sentAgo(15 * 60_000), {
+      mentionBotOpenId: botOpenId,
+    }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    expect(outboundCalls.filter(call => call.op === 'forward')).toEqual([]);
+    expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(lookupsBeforeReceive);
+  });
 });
