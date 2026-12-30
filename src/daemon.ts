@@ -129,7 +129,7 @@ import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-bindi
 import { botActorOwnerAuditLine, hasConfiguredBotOwnerAttestation, resolveConfiguredBotOwnerActor, sameVerifiedBotActorOwner } from './core/bot-actor-owner-actor.js';
 import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver, listPendingAsks } from './core/ask-broker.js';
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
-import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
+import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound, isExplicitAskIdentityConflictError } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
@@ -15690,8 +15690,7 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     } catch (error) {
       if (res.destroyed) return;
-      if ((error as { code?: unknown } | null)?.code === 'identity_conflict'
-        || (error instanceof Error && error.message === 'explicit ask invocation identity conflict')) {
+      if (isExplicitAskIdentityConflictError(error)) {
         return jsonRes(res, 409, {
           ok: false,
           error: 'identity_conflict',
