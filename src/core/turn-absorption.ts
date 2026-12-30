@@ -61,7 +61,13 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
  *  to their caller only and cannot cover a group turn's failure card. */
 type ChatDestinationDs = Pick<
   DaemonSession,
-  'scope' | 'session' | 'pendingWaitPromises' | 'asyncTriggerResults' | 'settledHttpTerminalTurns'
+  | 'scope'
+  | 'session'
+  | 'pendingWaitPromises'
+  | 'asyncTriggerResults'
+  | 'settledHttpTerminalTurns'
+  | 'acceptedInputTurns'
+  | 'settledInputTurns'
 > & { chatId?: string };
 
 type TurnDestinationEvidence =
@@ -81,6 +87,20 @@ function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): boolean {
     || !!ds.pendingWaitPromises?.has(turnId)
     || !!ds.asyncTriggerResults?.has(turnId)
     || !!ds.settledHttpTerminalTurns?.has(turnId);
+}
+
+/** Positive admission/settlement evidence for the current worker generation.
+ *  Runtime maps are cleared at generation end and absent after restart; without
+ *  this proof a missing destination cannot be told apart from a pruned one, so
+ *  historical replay must stay fail-closed. Keys are `turnId\0dispatchAttempt`. */
+function hasLiveInputEvidence(ds: ChatDestinationDs, turnId: string): boolean {
+  for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+    if (entry?.turnId === turnId) return true;
+  }
+  for (const key of ds.settledInputTurns?.keys() ?? []) {
+    if (key.split('\0', 1)[0] === turnId) return true;
+  }
+  return false;
 }
 
 function resolveTurnDestination(ds: ChatDestinationDs, turnId: string): TurnDestinationEvidence {
@@ -133,9 +153,12 @@ export function sameChatReplyDestination(
       && replyTargetKey(host.target) === replyTargetKey(member.target);
   }
   // Both turns have no retained destination record and no eviction trace. Only
-  // daemon-minted triggers bound to the public IM sink default to this chat.
+  // daemon-minted triggers bound to the public IM sink default to this chat, and
+  // only while current-generation admission/settlement evidence still exists:
+  // after generation end/restart those maps are empty and replay must fail closed.
   if (hostProgramOnly || memberProgramOnly) return false;
-  return hostTurnId.startsWith('trg_') && memberTurnId.startsWith('trg_');
+  if (!hostTurnId.startsWith('trg_') || !memberTurnId.startsWith('trg_')) return false;
+  return hasLiveInputEvidence(ds, hostTurnId) && hasLiveInputEvidence(ds, memberTurnId);
 }
 
 /** Whether two turns in a private-reply session belong to the exact same human

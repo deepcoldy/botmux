@@ -349,12 +349,31 @@ describe('merged/absorbed turn membership and deterministic coverage rules', () 
     const headlessDs = { scope: 'chat', session: { chatId: 'headless_run1' } as any };
     expect(sameChatReplyDestination(headlessDs, 't1', 't2')).toBe(true);
     // 真实 Lark chat 缺元数据仍 fail-closed。
-    const larkDs = { scope: 'chat', session: { chatId: 'oc_real', turnReplyContexts: {} } as any };
+    const liveInput = new Map([
+      ['trg_a\0', { workerGeneration: 1, turnId: 'trg_a', phase: 'queue-commit', at: 1 }],
+      ['trg_b\0', { workerGeneration: 1, turnId: 'trg_b', phase: 'queue-commit', at: 2 }],
+    ]);
+    const larkDs = {
+      scope: 'chat',
+      chatId: 'oc_real',
+      acceptedInputTurns: liveInput,
+      session: { chatId: 'oc_real', turnReplyContexts: {} } as any,
+    };
     expect(sameChatReplyDestination(larkDs, 'om_m1', 'om_m2')).toBe(false);
-    // 两个无回复目标的合成触发轮次（同群双 webhook）目的地都是本会话 chat。
+    // 两个无回复目标的合成触发轮次（同群双 webhook）在当前代有准入证据时，
+    // 目的地都是本会话 chat。
     expect(sameChatReplyDestination(larkDs, 'trg_a', 'trg_b')).toBe(true);
     // 一边是触发轮次、一边是缺元数据的消息轮次仍然 fail-closed。
     expect(sameChatReplyDestination(larkDs, 'trg_a', 'om_m2')).toBe(false);
+    // 代际结束/重启后准入证据清空：无记录可证明是 chat-default，历史回放 fail-closed。
+    const historicalDs = {
+      scope: 'chat',
+      chatId: 'oc_real',
+      acceptedInputTurns: new Map(),
+      settledInputTurns: new Map(),
+      session: { chatId: 'oc_real', turnReplyContexts: {} } as any,
+    };
+    expect(sameChatReplyDestination(historicalDs, 'trg_a', 'trg_b')).toBe(false);
     // 触发轮次若各自带不同回复目标，仍按目标区分。
     const triggerTargetsDs = makeSession({
       scope: 'chat',

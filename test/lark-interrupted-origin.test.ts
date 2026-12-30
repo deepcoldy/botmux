@@ -1222,6 +1222,11 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     const worker = bootSession(ds, 'trg_a', 'codex');
     await drainAsync();
     postedReplies.length = 0;
+    // trg_b is the second webhook trigger admitted into the same session.
+    ds.acceptedInputTurns ??= new Map();
+    ds.acceptedInputTurns.set('trg_b\0', {
+      workerGeneration: 1, turnId: 'trg_b', phase: 'native-submit', at: Date.now(),
+    });
 
     expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(true);
     expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'trg_a', {
@@ -1362,6 +1367,38 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     await drainAsync();
 
     expect(postedReplies.filter(r => r.turnId === 'trg_public' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('post-generation historical replay with no live/routing evidence keeps the failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_hist_replay' });
+    const worker = bootSession(ds, 'trg_a', 'grok', { commitFirstTurn: false });
+    await drainAsync();
+    postedReplies.length = 0;
+    // The successor durably delivered, but the worker generation ended:
+    // admission maps and every bounded routing/eviction trace are gone.
+    ds.session.lastTurn = { turnId: 'trg_b', outcome: 'delivered' } as any;
+    ds.acceptedInputTurns = undefined;
+    ds.settledInputTurns = undefined;
+    ds.session.turnReplyContexts = {};
+    ds.session.replyTargets = {};
+    delete ds.session.replyTargetsEvictedAt;
+
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'trg_a', {
+      successorTurnId: 'trg_b',
+      historical: true,
+    })).toBe(false);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'trg_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
   });
 });
 
