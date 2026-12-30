@@ -1569,23 +1569,16 @@ export function claimNudgeSend(
   });
 }
 
-/**
- * 最终 beforeWrite 的所有异步检查之后、真正调飞书之前，锁内持久化发送边界。
- * 只有尚未 crossed 的同代 claim 可以推进；此后的崩溃/网络结果一律按 unknown，不再重发。
- */
-export function markNudgeCrossed(
-  ctx: StoreContext,
-  input: {
-    requestKey: string;
-    claimId: string;
-    expectedBindingRevision: number;
-    expectedTaskBatchId: string;
-    now?: Date | number | string;
-  },
-): string {
+type NudgeClaimFence = {
+  requestKey: string;
+  claimId: string;
+  expectedBindingRevision: number;
+  expectedTaskBatchId: string;
+};
+
+function updateUncrossedNudge(ctx: StoreContext, input: NudgeClaimFence, edit: (pending: PendingNudge) => void): void {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
-  const nowIso = formatBeijingIso(input.now ?? new Date());
-  return withDirLock(boardDir, () => {
+  withDirLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
@@ -1597,10 +1590,29 @@ export function markNudgeCrossed(
       || !nudgeTargetMatchesNode(found.node, pending.targetChatId, pending.targetTopicId)) {
       throw new SecretaryV2Error('secretary_task_not_found', `nudge task batch or target changed before crossing the wire`);
     }
-    pending.crossedAt = nowIso;
+    edit(pending);
     commitStateUnlocked(boardDir, state, ctx.faults);
-    return nowIso;
   });
+}
+
+export function dropNudgeAutoMention(ctx: StoreContext, input: NudgeClaimFence, executorOpenId: string): void {
+  updateUncrossedNudge(ctx, input, pending => {
+    if (pending.mentionOpenIds.length !== 1 || pending.mentionOpenIds[0] !== executorOpenId) {
+      throw new SecretaryV2Error('nudge_idempotency_conflict', 'nudge recipient changed before fallback');
+    }
+    pending.mentionOpenIds = [];
+    pending.requestFingerprint = buildNudgeFingerprint(pending);
+  });
+}
+
+/**
+ * 最终 beforeWrite 的所有异步检查之后、真正调飞书之前，锁内持久化发送边界。
+ * 只有尚未 crossed 的同代 claim 可以推进；此后的崩溃/网络结果一律按 unknown，不再重发。
+ */
+export function markNudgeCrossed(ctx: StoreContext, input: NudgeClaimFence & { now?: Date | number | string }): string {
+  const nowIso = formatBeijingIso(input.now ?? new Date());
+  updateUncrossedNudge(ctx, input, pending => { pending.crossedAt = nowIso; });
+  return nowIso;
 }
 
 /**

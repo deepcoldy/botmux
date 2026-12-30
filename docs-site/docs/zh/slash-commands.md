@@ -35,7 +35,7 @@
 | `/fork --create <新群名>` | 在源会话内发起，把当前上下文复制到新建群，源会话可以继续使用。[支持范围与示例](#fork-session) |
 | `/card` | 手动召唤当前会话的流式卡片（关流式时也能召唤并恢复实时刷新；私密卡片模式下改发仅授权人可见的静态快照）。`/card off`、`/card on` 控制本群是否出流式卡；`/card pin off`、`/card pin on`、`/card pin status` 控制当前群的流式卡片置顶开关。仅 `allowedUsers` 可执行（开关影响全群，飞书没有按人视图） |
 | `/cot` | CoT 开关：`/cot off` 关闭本群的思考与工具过程，`/cot on` 恢复，`/cot show` 在开关关闭时临时展示一次当前回合，`/cot status` 查看状态（bot 级总开关 `cotEnabled` 默认 on；支持 claude-code / codex / traex）。仅 `allowedUsers` 可执行 |
-| `/mention-mode [always\|topic\|never\|ambient\|status]` | 普通群的 @ 策略：什么时候可以不 @ 也回应。查询需对话权、修改需操作权；**仅普通群可设**（私聊/话题群/会话群会被拒绝）。四模式语义与各条免 @ 例外见 [@ 策略](/mention-mode) |
+| `/mention-mode [always\|topic\|never\|ambient\|status]` | 群聊的 @ 策略：什么时候可以不 @ 也回应。查询需对话权、修改需操作权；**普通群和话题群可设**（私聊/会话群会被拒绝）。四模式语义与各条免 @ 例外见 [@ 策略](/mention-mode) |
 | `/assistant [status\|claim\|owner @某人]` | 个人助理模式（bot 配置 `assistantMode`）下群的归属：不带参数查看本群的助理主人；`claim` 认领一个还没有主人（或主人已退群）的群；`owner @某人` 由 bot 管理员指定主人。私聊不需要认领。详见 [个人助理模式](/assistant-mode) |
 | `/term` | 获取当前会话的「可操作终端」（带写权限）链接，私密发给 owner（群内仅你可见，话题/单聊回退私信，不在群里暴露） |
 | `/quote` | 弹出本群话题选择卡，选一个就把那个话题的聊天记录读进当前会话。补的是飞书本身的缺口——飞书的「引用」只能引单条消息，没有「引用整个话题」的入口。读完只回一句确认（多少条、时间跨度、主题），等你下一条指令 |
@@ -165,9 +165,9 @@ BotMux 从 **v3.57.0** 起支持 Antigravity 原生分叉。请选择本机 agy 
 
 `/substitute [status|on|off]` —— 查看或切换当前群的**替身模式**开关（修改需 owner）。
 
-## 📢 @ 策略（`/mention-mode`，仅普通群）
+## 📢 @ 策略（`/mention-mode`，普通群/话题群）
 
-`/mention-mode always|topic|never|ambient` 切换本群策略，`/mention-mode status`（或不带参数）查看。仅普通群可设：私聊天然不需要 @，话题群与 `/group` 会话群会被拒绝。查询只要对话权，修改需操作权（`allowedUsers`）。
+`/mention-mode always|topic|never|ambient` 切换本群策略，`/mention-mode status`（或不带参数）查看。普通群和话题群可设；私聊天然不需要 @，`/group` 会话群会被拒绝。查询只要对话权，修改需操作权（`allowedUsers`）。
 
 - `always`：必须 @ 才回应（默认）；`topic`：本 bot 自有话题内回复免 @；`never`：全群免 @；`ambient`：免 @，但消息明确 @ 了其他人/bot 时让路。
 - 免 @ 不等于免权限，且仍有一组免 @ 例外（话题内回复、替身、消息监听器等）——完整语义见 [@ 策略](/mention-mode)。

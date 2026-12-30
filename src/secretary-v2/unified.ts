@@ -81,7 +81,7 @@ async function resolveDeliveryMentions(selectors: string[], binding: SecretaryBi
   if (!selectors.length) return [];
   const self = deps.selfOpenId?.();
   if (!self) throw new Error('无法核实秘书身份，未发送。');
-  const bots = selectors.some(value => value !== binding.ownerOpenId) ? await deps.chatBotMembers?.(chatId) : [];
+  const bots = selectors.some(value => canonicalMentionSelector(value) !== binding.ownerOpenId) ? await deps.chatBotMembers?.(chatId) : [];
   if (!bots) throw new Error('无法核实目标群 Bot 名单，未发送。');
   const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase();
   const seen = new Set<string>();
@@ -121,7 +121,7 @@ async function resolveDeliveryChat(selector: string, binding: SecretaryBinding, 
         && (chat.name === selector || stripStatusPrefix(chat.name) === stripStatusPrefix(selector))));
   if (matches.length !== 1) throw new Error('未找到唯一目标群，未发送。请用 secretary inbox 核对群名，重名时请主人指定群 ID。');
   const { chatId, name } = matches[0];
-  return { chatId, name: name ?? chatId };
+  return { chatId, name: name?.trim() || chatId };
 }
 
 async function deliveryGroup(selector: string, binding: SecretaryBinding, deps: Access) {
@@ -480,13 +480,12 @@ export class SecretaryRequests {
     const requestId = sha256Hex(JSON.stringify(['outbound', this.binding.secretaryAppId, intent.revision, turnId])).slice(0, 24);
     const saved = this.readTicket(requestId);
     if (saved?.state === 'sent' && saved.resultId && saved.origin.outbound) {
-      const target = await resolveDeliveryChat(selector, this.binding, deps);
       const savedRecipients = saved.origin.outbound.mentions ?? [];
       const currentSelectors = (options.mentions ?? []).map(canonicalMentionSelector);
       const sameRecipients = savedRecipients.length === currentSelectors.length
         && savedRecipients.every((member, index) =>
           currentSelectors[index] === member.selector || currentSelectors[index] === member.openId);
-      if (target.chatId !== saved.origin.chatId
+      if ((selector !== saved.origin.outbound.selector && selector !== saved.origin.chatId)
         || saved.publicDigest !== sha256Hex(text)
         || !sameRecipients) {
         throw new Error('本轮投送已锁定，不能更换目标、正文或收件人。');
@@ -587,20 +586,22 @@ export class SecretaryRequests {
     return ticket.origin;
   }
 
-  async preparePublic(requestId: string, text: string, deps: SecretaryDelivery, isLive: () => boolean, selectors: string[] = []) {
+  async preparePublic(requestId: string, text: string, deps: SecretaryDelivery, isLive: () => boolean,
+    selectors: string[] = [], options: { reviewOnly?: boolean } = {}) {
     if (!isLive() || !deps.canOperate(this.binding.ownerOpenId, this.binding.ownerUnionId)) throw new Error('secretary_public_turn_invalid');
     const ticket = this.change(requestId, () => undefined);
     const { origin } = ticket;
     if (origin.outbound || origin.chatId === this.binding.dmChatId || !ticket.admitted) throw new Error('secretary_public_invalid_target');
     const internalGroup = await deps.internalGroup?.(origin.chatId).catch(() => false) === true;
-    if (ticket.state !== 'draft' && this.publicTarget(requestId, text, selectors) && internalGroup) {
+    if (!options.reviewOnly && ticket.state !== 'draft' && this.publicTarget(requestId, text, selectors) && internalGroup) {
       if (!isLive()) throw new Error('secretary_public_turn_invalid');
       return;
     }
     const mentions = await resolveDeliveryMentions(selectors, this.binding, origin.chatId, deps);
     await this.verify(origin, deps);
     if (!isLive()) throw new Error('secretary_public_turn_invalid');
-    return this.preview(requestId, text, mentions, internalGroup ? 'internal' : 'external');
+    return this.preview(requestId, text, options.reviewOnly && !mentions.length ? undefined : mentions,
+      internalGroup ? 'internal' : 'external');
   }
 
   async publish(requestId: string, text: string, deps: SecretaryDelivery, isLive: () => boolean, selectors: string[] = []): Promise<string> {
@@ -648,7 +649,7 @@ export class SecretaryRequests {
             return;
           }
         }
-        if (preparedMentions || audience !== undefined) throw new Error('secretary_request_closed');
+        if (preparedMentions || current.publicMentions) throw new Error('secretary_request_closed');
       }
       current.state = 'draft';
       if (audience !== undefined) current.audience = audience;
@@ -771,8 +772,7 @@ export class SecretaryRequests {
         if (JSON.stringify(live) !== JSON.stringify(mentions)) throw new Error('secretary_recipients_changed');
       }
       const currentInternal = await deps.internalGroup?.(ticket.origin.chatId).catch(() => false) === true;
-      if (ticket.audience === 'internal' && !currentInternal) throw new Error('secretary_audience_changed');
-      if (!ticket.draft && !currentInternal) throw new Error('secretary_audience_changed');
+      if (!currentInternal && (!ticket.draft || ticket.audience !== 'external')) throw new Error('secretary_audience_changed');
       withDirLock(boardDirFor(this.dataDir, this.binding.secretaryAppId, this.binding.ownerUnionId), () => {
         const checked = this.change(requestId, current => {
           checkLive();

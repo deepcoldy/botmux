@@ -1,9 +1,9 @@
 /**
  * `/mention-mode` is a sessionless, pre-routing command — same shape as
- * /reply-mode: per-chat @-requirement policy for regular groups, layered over
- * the per-bot `regularGroupMentionMode` default. Status is canTalk while
- * mutations stay canOperate, and toggling the group setting never creates a
- * phantom session.
+ * /reply-mode: per-chat @-requirement policy for groups (regular and topic),
+ * layered over the per-bot `regularGroupMentionMode` default. Status is
+ * canTalk while mutations stay canOperate, and toggling the group setting
+ * never creates a phantom session.
  */
 import { isBotMentioned, canOperate, extractMessageTextForRouting } from './event-dispatcher.js';
 import { stripLeadingMentions } from './message-parser.js';
@@ -40,8 +40,10 @@ export async function tryHandleMentionModeCommand(
   const arg = match[1]?.trim().toLowerCase();
   const isStatus = !arg || arg === 'status';
 
-  // @ 策略只对普通群有意义：私聊天然无需 @，话题群本就是话题形态。
-  if (isP2p || !chatId || (await getChatMode(larkAppId, chatId)) !== 'group') {
+  // @ 策略对群聊生效：普通群和话题群都读取 per-chat mentionMode（话题群里
+  // topic/never/ambient 的免@与让位规则同样生效）；私聊天然无需 @。
+  const chatMode = chatId ? await getChatMode(larkAppId, chatId) : undefined;
+  if (isP2p || !chatId || (chatMode !== 'group' && chatMode !== 'topic')) {
     await reply(t('cmd.mention_mode.unsupported', undefined, loc));
     return true;
   }

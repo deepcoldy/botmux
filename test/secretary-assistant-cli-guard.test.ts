@@ -108,7 +108,7 @@ describe('secretary guard vs assistantMode in the real CLI', () => {
     }
   });
 
-  it('keeps the preview/draft transform for a no-redirect secretary_ turn even in assistantMode', () => {
+  it('keeps the private preview in assistantMode without granting external delivery', async () => {
     const { root, dataDir } = setup(true);
     try {
       const binding = getBinding(dataDir, APP)!;
@@ -134,6 +134,13 @@ describe('secretary guard vs assistantMode in the real CLI', () => {
       expect(actions.map((button: { value: unknown }) => button.value)).toEqual(['send', 'cancel'].map(choice =>
         expect.objectContaining({ action: 'secretary_review', requestId, choice, proof: expect.any(String) })));
       expect(requests.quotedDecision('om_separate_message', true)).toMatchObject({ requestId, proof: actions[0].value.proof });
+      let sent = false;
+      await expect(requests.decide(requestId, actions[0].value.proof, true, {
+        internalGroup: async () => false, isUserInChat: async () => true, isBotInChat: async () => true,
+        canOperate: () => true, topicRoot: async () => ({ chatId: GROUP }),
+        reply: async (_origin, _body, _kind, _uuid, check) => { await check(); sent = true; return 'om_reply'; },
+      }, 'om_separate_message')).rejects.toThrow('secretary_audience_changed');
+      expect(sent).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

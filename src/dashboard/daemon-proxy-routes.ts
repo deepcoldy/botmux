@@ -179,6 +179,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   { ...putBotConfig('sandbox-paths'), legacyOwnerOnly: true },
   // sandbox：`{ enabled: boolean }`。
   { ...putBotConfig('sandbox'), legacyOwnerOnly: true },
+  // guest-tool-policy：统一访客三档与六类只读能力，含放宽风险确认。
+  { ...putBotConfig('guest-tool-policy'), legacyOwnerOnly: true },
   // read-isolation：`{ enabled: boolean }`。
   { ...putBotConfig('read-isolation'), legacyOwnerOnly: true },
   // backend-type：`{ backendType: 'tmux'|'hc'|'herdr'|'zellij'|'zmx'|'' }`（''/'auto' 清除覆盖）。

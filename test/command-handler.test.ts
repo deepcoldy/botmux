@@ -33,8 +33,13 @@ vi.mock('../src/services/feed-group-tagger.js', () => ({
 import { tagClosedSessionGroup } from '../src/services/feed-group-tagger.js';
 
 
-vi.mock('../src/core/dismiss-command.js', () => ({ dismissSessionGroup: vi.fn(async () => ({ status: 'confirm', state: 'a'.repeat(64), sessions: [] })) }));
-import { dismissSessionGroup } from '../src/core/dismiss-command.js';
+vi.mock('../src/core/dismiss-command.js', () => ({
+  dismissSessionGroup: vi.fn(async () => ({
+    status: 'confirm', state: 'a'.repeat(64), disbandState: 'a'.repeat(64), keepChatState: 'b'.repeat(64), sessions: [],
+  })),
+  proveChatRetention: vi.fn(async () => 'retained'),
+}));
+import { dismissSessionGroup, proveChatRetention } from '../src/core/dismiss-command.js';
 vi.mock('../src/services/session-groups-store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/services/session-groups-store.js')>();
   return { ...actual, isSessionGroup: vi.fn(actual.isSessionGroup) };
@@ -664,6 +669,13 @@ vi.mock('../src/adapters/cli/registry.js', async (importOriginal) => {
 vi.mock('../src/core/zellij-adopt-discovery.js', () => ({
   discoverAdoptableZellijSessions: vi.fn(() => []),
   validateZellijAdoptTarget: vi.fn(() => true),
+}));
+
+// Keep the final /adopt discovery backend isolated too. On Linux the
+// executable named orca can be a desktop screen reader that never exits.
+vi.mock('../src/core/orca-adopt-discovery.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/orca-adopt-discovery.js')>(),
+  discoverAdoptableOrcaSessions: vi.fn(async () => []),
 }));
 
 vi.mock('../src/services/codex-app-threads.js', () => ({
@@ -3228,7 +3240,10 @@ describe('handleCommand', () => {
     vi.mocked(loadBotConfigs).mockReturnValue([{ larkAppId: 'app-1' }, { larkAppId: 'app-2' }] as any);
     vi.clearAllMocks();
     vi.mocked(tagClosedSessionGroup).mockResolvedValue({ status: 'skipped' });
-    vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'confirm', state: 'a'.repeat(64), sessions: [] });
+    vi.mocked(proveChatRetention).mockResolvedValue('retained');
+    vi.mocked(dismissSessionGroup).mockResolvedValue({
+      status: 'confirm', state: 'a'.repeat(64), disbandState: 'a'.repeat(64), keepChatState: 'b'.repeat(64), sessions: [],
+    });
     vi.mocked(closeSession).mockImplementation(async (sessionId: string) => {
       // Model the authoritative close lifecycle's dashboard contract. The
       // command must delegate this side effect instead of publishing a second
@@ -3933,7 +3948,8 @@ describe('handleCommand', () => {
         expect(vi.mocked(replyMessage).mock.calls.filter(([, target]) => target === 'card-msg-id')).toEqual([]);
       }
       expect(downloadResources).toHaveBeenLastCalledWith(LARK_APP_ID, 'msg_001',
-        [{ type: 'image', key: 'img_source', name: 'img_source.jpg' }], 'ou_sender');
+        [{ type: 'image', key: 'img_source', name: 'img_source.jpg' }], 'ou_sender', undefined, 'host',
+        expect.objectContaining({ senderType: 'user', senderIsBot: false }));
       const options = vi.mocked(forkSession).mock.calls[0][5]!;
       options.buildInitialPrompt?.('child-sess-1');
       expect(vi.mocked(buildNewTopicCliInput).mock.calls.at(-1)?.[4]).toEqual(attachments);
@@ -5908,14 +5924,29 @@ describe('handleCommand', () => {
       const deps = makeDeps();
       expect(SESSIONLESS_DAEMON_COMMANDS.has('/dismiss')).toBe(true);
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss', { chatId: CHAT_ID }), deps, LARK_APP_ID);
-      expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({ chatId: CHAT_ID, rootId: CHAT_ID, confirmedState: undefined }));
+      expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({
+        chatId: CHAT_ID, rootId: CHAT_ID, confirmedState: undefined, disbandChat: true,
+      }));
       expect(deps.sessionReply).toHaveBeenCalledWith(CHAT_ID, expect.stringContaining('dismiss_confirm'), 'interactive', LARK_APP_ID, 'msg_001');
       expect(tagClosedSessionGroup).not.toHaveBeenCalled();
+    });
+    it.each([
+      ['/dismiss --keep-chat', undefined],
+      [`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, 'a'.repeat(64)],
+      [`/dismiss --confirm=${'a'.repeat(64)} --keep-chat`, 'a'.repeat(64)],
+    ])('routes the opt-in keep-chat form without changing permission gates: %s', async (content, confirmedState) => {
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(content, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({
+        chatId: CHAT_ID, senderId: 'ou_sender', disbandChat: false, confirmedState,
+      }));
     });
     it('confirms on a card listing every session it will close, bound to the invoker', async () => {
       const row = (sessionId: string, larkAppId: string, title: string) =>
         ({ sessionId, chatId: CHAT_ID, rootMessageId: CHAT_ID, scope: 'chat', status: 'active', createdAt: '2026-10-20T00:00:00Z', title, larkAppId }) as any;
-      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'confirm', state: 'c'.repeat(64), sessions: [
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'confirm', state: 'c'.repeat(64), disbandState: 'c'.repeat(64), keepChatState: 'e'.repeat(64),
+        sessions: [
         { larkAppId: LARK_APP_ID, session: row('s1', LARK_APP_ID, '主会话'), resident: true },
         { larkAppId: 'cli_peer_bot', session: row('s2', 'cli_peer_bot', '旁路任务'), resident: false },
       ] });
@@ -5965,7 +5996,10 @@ describe('handleCommand', () => {
       expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({ chatId: CHAT_ID, chatType: 'p2p' }));
     });
     it('confirms an ordinary group on a card that disbands the whole group', async () => {
-      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'confirm', state: 'd'.repeat(64), sessions: [], ordinaryGroup: true });
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'confirm', state: 'd'.repeat(64), disbandState: 'd'.repeat(64), keepChatState: 'e'.repeat(64),
+        sessions: [], ordinaryGroup: true,
+      });
       const deps = makeDeps();
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss', { chatId: CHAT_ID }), deps, LARK_APP_ID);
       const card = JSON.parse(vi.mocked(deps.sessionReply).mock.calls[0]![1]);
@@ -5993,6 +6027,81 @@ describe('handleCommand', () => {
       expect(vi.mocked(sendUserMessage).mock.calls[0]![2]).not.toContain('dismiss_cleanup_wt');
       expect(putWorktreeCleanupJob).not.toHaveBeenCalled();
       expect(deps.sessionReply).not.toHaveBeenCalled();
+    });
+    it('never sends a retained receipt when retention could not be verified', async () => {
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'retention_failed', error: 'chat_retention_unconfirmed', workingDirs: [], closedSessionCount: 1,
+      });
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(deps.sessionReply).toHaveBeenCalledWith(CHAT_ID, t('cmd.dismiss.retention_failed', undefined, 'zh'), undefined, LARK_APP_ID, 'msg_001');
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      expect(putWorktreeCleanupJob).not.toHaveBeenCalled();
+    });
+    it('posts a retained-chat receipt with worktree cleanup into the group', async () => {
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'closed', workingDirs: ['/home/testuser/project-wt-task'], closedSessionCount: 1,
+      });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      const [target, body, msgType] = vi.mocked(deps.sessionReply).mock.calls[0]!;
+      expect([target, msgType]).toEqual([CHAT_ID, 'interactive']);
+      const card = JSON.parse(body);
+      expect(card.header.template).toBe('green');
+      const button = card.body.elements.find((element: any) => element.tag === 'button');
+      expect(button.behaviors[0].value).toEqual({
+        action: 'dismiss_cleanup_wt', job_ids: 'cleanup-123', invoker_open_id: 'ou_sender',
+      });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+    it('redacts group receipt paths while preserving the cleanup callback when local addresses are hidden', async () => {
+      onTestFinished(setHideLocalAddressesResolver(() => true));
+      const privatePath = '/home/testuser/project-wt-private';
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'closed', workingDirs: [privatePath], closedSessionCount: 1 });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      const body = vi.mocked(deps.sessionReply).mock.calls[0]![1];
+      expect(body).not.toContain(privatePath);
+      expect(body).not.toContain('project-wt-private');
+      expect(body).toContain('内部文件');
+      const card = JSON.parse(body);
+      const button = card.body.elements.find((element: any) => element.tag === 'button');
+      expect(button.behaviors[0].value).toEqual({
+        action: 'dismiss_cleanup_wt', job_ids: 'cleanup-123', invoker_open_id: 'ou_sender',
+      });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+    it('falls back to a private retained-chat receipt only after group delivery fails', async () => {
+      onTestFinished(setHideLocalAddressesResolver(() => true));
+      const privatePath = '/home/testuser/project-wt-private-fallback';
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'closed', workingDirs: [privatePath], closedSessionCount: 0 });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      const deps = makeDeps();
+      vi.mocked(deps.sessionReply).mockRejectedValueOnce(new Error('group write failed'));
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --confirm=${'a'.repeat(64)} --keep-chat`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(vi.mocked(deps.sessionReply).mock.calls[0]![1]).not.toContain(privatePath);
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(
+        LARK_APP_ID, 'ou_sender', expect.any(String), 'interactive',
+      );
+      // The private invoker keeps the original diagnostic path.
+      expect(vi.mocked(sendUserMessage).mock.calls[0]![2]).toContain(privatePath);
+    });
+    it('does not privately claim retention when the fallback read-back is unconfirmed', async () => {
+      const privatePath = '/home/testuser/project-wt-unconfirmed';
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'closed', workingDirs: [privatePath], closedSessionCount: 1 });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      vi.mocked(proveChatRetention).mockResolvedValue('unconfirmed');
+      const deps = makeDeps();
+      vi.mocked(deps.sessionReply).mockRejectedValueOnce(new Error('group disappeared before reply'));
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(proveChatRetention).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(LARK_APP_ID, 'ou_sender', expect.any(String), 'text');
+      const warning = vi.mocked(sendUserMessage).mock.calls[0]![2];
+      expect(warning).not.toContain(privatePath);
+      expect(warning).not.toContain('dismiss_cleanup_wt');
+      expect(() => JSON.parse(warning)).toThrow();
     });
     it('titles the private receipt for an ordinary group', async () => {
       vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: [], closedSessionCount: 0, ordinaryGroup: true });
@@ -6035,10 +6144,12 @@ describe('handleCommand', () => {
       }));
       expect(sendUserMessage).toHaveBeenCalledOnce();
     });
-    it('rejects unsupported arguments without executing', async () => {
-      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss --yes', { chatId: CHAT_ID }), makeDeps(), LARK_APP_ID);
-      expect(dismissSessionGroup).not.toHaveBeenCalled();
-    });
+    it.each(['/dismiss --yes', '/dismiss --keep-chat --keep-chat', `/dismiss --confirm=${'a'.repeat(64)} --confirm=${'b'.repeat(64)}`])(
+      'rejects unsupported arguments without executing: %s', async content => {
+        await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(content, { chatId: CHAT_ID }), makeDeps(), LARK_APP_ID);
+        expect(dismissSessionGroup).not.toHaveBeenCalled();
+      },
+    );
     it('surfaces residual details without reporting deletion success', async () => {
       vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'residual', detail: 'remote-survivor' });
       const deps = makeDeps();
@@ -14899,6 +15010,33 @@ describe('handleCommand', () => {
 
       afterEach(() => { resumeStore.list = undefined; });
 
+      it('lists and imports only the bot Codex home for /adopt and /adopt <id>', async () => {
+        const { codexAdoptHomes } = await import('./helpers/codex-adopt-home.js');
+        const { bot, daemon, cleanup } = await codexAdoptHomes();
+        const previous = vi.mocked(getBot).getMockImplementation();
+        const config = defaultGetBot(LARK_APP_ID);
+        vi.mocked(getBot).mockReturnValue({
+          ...config, config: { ...config.config, cliId: 'codex', cliConfigDir: bot.home },
+        });
+        try {
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt'), deps, LARK_APP_ID);
+          const rows = vi.mocked(buildAdoptSelectCard).mock.calls.at(-1)?.[3];
+          expect(rows?.map(row => row.cliSessionId)).toEqual([bot.id]);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${daemon.id}`), deps, LARK_APP_ID);
+          expect(forkWorker).not.toHaveBeenCalled();
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${bot.id}`), deps, LARK_APP_ID);
+          expect(ds.session.cliSessionId).toBe(bot.id);
+          expect(ds.workingDir).toBe(bot.home);
+          expect(process.env.CODEX_HOME).toBe(daemon.home);
+        } finally {
+          if (previous) vi.mocked(getBot).mockImplementation(previous);
+          else vi.mocked(getBot).mockReset();
+          cleanup();
+        }
+      });
+
       it('folds extraExclude into the adapter exclude set; without it the set is unchanged', async () => {
         const list = fakeResumeStore([]);
         const activeSessions = new Map<string, DaemonSession>([
@@ -18437,6 +18575,25 @@ describe('Codex App /effort command', () => {
       ROOT_ID,
       t('cmd.effort.task_not_submitted', { task: '复查结果' }),
     );
+  });
+
+  it('rechecks the configured model list after /modelpin awaits the reasoning catalogue', async () => {
+    const catalogue = await import('../src/services/codex-bot-reasoning-catalog.js');
+    const config = { ...defaultGetBot().config, cliId: 'codex', customModelsOnly: true, customModels: ['gateway/one'] };
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({ ...defaultGetBot(id), config })) as any);
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex', backendType: 'tmux' }) });
+    const deps = makeDeps(ds);
+    const load = vi.spyOn(catalogue, 'loadSessionCodexReasoningCatalog').mockImplementationOnce(async () => {
+      config.customModels = ['gateway/two'];
+      return null;
+    });
+    try {
+      await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin gateway/one high'), deps, LARK_APP_ID);
+      expect(load).toHaveBeenCalledOnce();
+      expect(writeSessionModelPin).not.toHaveBeenCalled();
+      expect(ds.session.modelPin).toBeUndefined();
+      expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toContain('customModels');
+    } finally { load.mockRestore(); }
   });
 
   it('confirms /modelpin from the matching Codex App restart without another turn', async () => {

@@ -319,7 +319,9 @@ function recordedWorktreeRootError(target: string): Error | undefined {
  *  `git worktree list`), so placement and `<repo>-…` naming follow the main
  *  repo no matter which checkout the caller picked. */
 async function resolveMainWorktree(dir: string): Promise<string> {
-  const out = await tryGit(['worktree', 'list', '--porcelain'], dir);
+  // Retry before falling back: a linked checkout must not become the naming
+  // root just because a sibling finished registering during this first scan.
+  const out = await readWorktreeList(dir).catch(() => null);
   const first = out?.split('\n').find(l => l.startsWith('worktree '));
   return first ? first.slice('worktree '.length) : dir;
 }
@@ -369,7 +371,7 @@ async function reuseWorktreeForBranch(
 ): Promise<WorktreeCreation | null> {
   const atTarget = await reuseCompatibleWorktree(repo, worktreePath, branch);
   if (atTarget) return atTarget;
-  const listing = await tryGit(['worktree', 'list', '--porcelain'], repo);
+  const listing = await readWorktreeList(repo).catch(() => null);
   const registered = listing ? parseWorktreeList(listing).find(wt => wt.branch === branch) : undefined;
   if (!registered || resolve(registered.path) === resolve(repo)) return null;
   return reuseCompatibleWorktree(repo, registered.path, branch);
@@ -391,8 +393,11 @@ const TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS = 8;
  *  `worktree list` scan can observe an empty or half-written metadata file and
  *  abort (`fatal: failed to read .git/worktrees/<name>/commondir: Success`). */
 function isTransientWorktreeMetadataReadError(error: unknown): boolean {
-  return error instanceof GitWorktreeCommandError
-    && /^fatal: failed to read [^\r\n]*worktrees[\\/][^\r\n\\/]+[\\/](?:commondir|gitdir|HEAD):/m.test(error.stderr);
+  if (!(error instanceof GitWorktreeCommandError)) return false;
+  // A sibling can finish registration and remove its temporary 'locked' file
+  // between Git's existence check and read. Other lock errors must still fail.
+  const failure = /^fatal: failed to read [^\r\n]*worktrees[\\/][^\r\n\\/]+[\\/](commondir|gitdir|HEAD|locked)'?:([^\r\n]*)/m.exec(error.stderr);
+  return failure !== null && (failure[1] !== 'locked' || failure[2].trim() === 'No such file or directory');
 }
 
 interface RepoCreationLock {
@@ -557,6 +562,11 @@ async function registeredWorktrees(
 ): Promise<Array<{ path: string; branch?: string }>> {
   // This listing also authorizes destructive cleanup. Never turn a transient
   // read failure into an apparently empty registry and then delete unknown work.
+  const listing = await readWorktreeList(repo, options);
+  return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
+}
+
+async function readWorktreeList(repo: string, options: RegisteredWorktreesOptions = {}): Promise<string> {
   for (let attempt = 1; ; attempt++) {
     const remaining = options.deadline === undefined ? undefined : options.deadline - Date.now();
     if (remaining !== undefined && remaining <= 0) {
@@ -564,8 +574,7 @@ async function registeredWorktrees(
     }
     try {
       const listTimeoutMs = remaining === undefined ? 10_000 : Math.max(1, Math.min(10_000, remaining));
-      const listing = await git(['worktree', 'list', '--porcelain'], repo, listTimeoutMs, cMessagesEnv());
-      return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
+      return await git(['worktree', 'list', '--porcelain'], repo, listTimeoutMs, cMessagesEnv());
     } catch (error) {
       if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
         throw error;

@@ -39,12 +39,14 @@ export type PatchBot = (
 ) => void;
 
 export type CardPrefPatch = Record<string, boolean | number | null | string | string[]
+  | Record<string, unknown>
   | import('../../services/reply-turn-cost.js').ReplyFooterCost>;
 
 // These companions share a write order with their source key: an older source
 // response must not restore a companion after a newer direct companion save.
 export const CARD_PREF_DERIVED_COMPANIONS: Record<string, readonly string[]> = {
-  replyCardMode: ['disableStreamingCard'],
+  replyCardMode: ['disableStreamingCard', 'cotEnabled'],
+  adaptiveReplies: ['cotEnabled'],
   codexBrowser: ['codexBrowserAutoApproveOrigins'],
 };
 
@@ -142,6 +144,9 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     silentTurnReactions: body.silentTurnReactions,
     suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
     silentTurnReceipt: body.silentTurnReceipt,
+    reactionEventTrigger: body.reactionEventTrigger === undefined
+      ? bot.reactionEventTrigger
+      : body.reactionEventTrigger,
     // A save response is a full, possibly older snapshot. An unrelated write
     // must not roll back privacy choices already received by a refresh.
     hideClosedCardWorkingDir: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardWorkingDir')
@@ -157,6 +162,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     followUpReply: body.followUpReply,
     foldBackgroundUpdates: body.foldBackgroundUpdates,
     privateCard: body.privateCard,
+    adaptiveReplies: submittedPatch && !Object.hasOwn(submittedPatch, 'adaptiveReplies')
+      ? bot.adaptiveReplies : body.adaptiveReplies === true,
     replyCardActions: body.replyCardActions,
     replyCardNextStep: body.replyCardNextStep,
     replyCardRecap: body.replyCardRecap,
@@ -164,7 +171,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     taskProgressInCard: body.taskProgressInCard,
     taskProgressMinSteps: body.taskProgressMinSteps,
     botToBotSerialInput: body.botToBotSerialInput,
-    cotEnabled: body.cotEnabled,
+    cotEnabled: submittedPatch && !cardPrefRequestFields(submittedPatch).includes('cotEnabled')
+      ? bot.cotEnabled : body.cotEnabled,
     cotShowThinking: body.cotShowThinking,
     replyCardShowTools: body.replyCardShowTools,
     replyCardNativeCot: body.replyCardNativeCot,

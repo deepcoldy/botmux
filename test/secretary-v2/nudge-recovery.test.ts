@@ -8,6 +8,7 @@ import {
   confirmNudgeSent,
   createTaskInStore,
   disableBinding,
+  dropNudgeAutoMention,
   enableBinding,
   ensureNodeInStore,
   exportRollbackNudgeManifest,
@@ -55,6 +56,25 @@ function setup() {
 }
 
 describe('Secretary v2 recoverable nudge protocol (SPEC r6 §2.4 + REVIEW.alex.r6)', () => {
+  it('does not rewrite auto-mentions for a stale claim or after crossing the send boundary', () => {
+    const { binding, ctx, task } = setup();
+    const claim = claimNudgeSend(ctx, {
+      turnId: 'turn', requestId: 'request', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: ['ou_alex'], bodyText: 'check status', by: 'owner', expectedBindingRevision: binding.revision,
+    });
+    if (claim.action !== 'send') throw new Error('expected send claim');
+    const fence = {
+      requestKey: claim.intent.requestKey, claimId: claim.intent.claimId!,
+      expectedBindingRevision: binding.revision, expectedTaskBatchId: task.taskBatchId,
+    };
+    expect(() => dropNudgeAutoMention(ctx, { ...fence, claimId: 'old' }, 'ou_alex')).toThrow(SecretaryV2Error);
+    markNudgeCrossed(ctx, fence);
+    expect(() => dropNudgeAutoMention(ctx, fence, 'ou_alex')).toThrow(SecretaryV2Error);
+    expect(loadSecretaryState(ctx).pendingNudges[0]).toMatchObject({
+      mentionOpenIds: ['ou_alex'], requestFingerprint: claim.intent.requestFingerprint,
+    });
+  });
+
   it('Fault A vs Fault B: sent_unknown never auto-reconciles/resends; confirmed+messageId auto-reconciles once; not_attempted allows takeover', () => {
     const { binding, ctx, task } = setup();
 

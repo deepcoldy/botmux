@@ -197,6 +197,31 @@ describe('secretary v2 IPC lineage proof', () => {
     expect(requests.quotedDecision('om_separate_message', true)).toMatchObject({ requestId: origin.requestId });
   }, 30000);
 
+  it('pins the internal audience of an ordinary CLI final reply before private approval', async () => {
+    const dataDir = config.session.dataDir;
+    const binding = enableBinding(dataDir, { secretaryAppId: APP, ownerUnionId: 'on_owner', ownerOpenId: 'ou_owner', dmChatId: ds.chatId });
+    const origin = { requestId: 'c'.repeat(24), revision: binding.revision, chatId: 'oc_group', messageId: 'om_question',
+      createdAt: Date.now(), allowPublicReply: true as const };
+    const turnId = `secretary_${origin.requestId}`;
+    const requests = new SecretaryRequests(dataDir, binding);
+    requests.open(origin); requests.admit(origin.requestId);
+    rememberSecretaryInbound(APP, turnId, { chatId: origin.chatId, openId: 'ou_owner', unionId: 'on_owner', senderType: 'user' });
+    mocks.detail.mockResolvedValue({ items: [{ chat_id: origin.chatId, deleted: false, message_id: origin.messageId }] });
+    mocks.reply.mockClear();
+    const output = await runOwnerCli(turnId, ['send', '--response-kind', 'final', '--no-mention', '内部确认稿'], true);
+    expect(mocks.reply).not.toHaveBeenCalled();
+    const writes = output.split('\n').filter(line => line.startsWith('CAPTURE_REPLY=')).map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)).body);
+    expect(writes).toEqual([expect.objectContaining({ receive_id: ds.chatId, msg_type: 'interactive' })]);
+    const decision = requests.quotedDecision('om_separate_message', true)!;
+    const sent = vi.fn();
+    await expect(requests.decide(decision.requestId, decision.proof, true, {
+      internalGroup: async () => false, isUserInChat: async () => true, isBotInChat: async () => true,
+      canOperate: () => true, topicRoot: async () => ({ chatId: origin.chatId }),
+      reply: async (_origin, body, _kind, _uuid, check) => { await check(); sent(body); return 'om_reply'; },
+    }, 'om_separate_message')).rejects.toThrow('secretary_audience_changed');
+    expect(sent).not.toHaveBeenCalled();
+  }, 30000);
+
   it('executes when the turn stays put during lineage verification', async () => {
     expect(await secretary()).toMatchObject({ status: 200, body: { ok: true, executed: true } });
     expect(mocks.execute).toHaveBeenCalledTimes(1);

@@ -7028,6 +7028,9 @@ describe('handleThreadReply existing chat-scope session — coalesced forwardSee
       'om_file_followup_id',
       [expect.objectContaining({ type: 'file', key: 'file_seed_key', name: 'design.pdf', messageId: 'om_file_seed_id' })],
       OWNER,
+      undefined,
+      'host',
+      expect.objectContaining({ senderType: 'user', senderIsBot: false }),
     );
     const secondInputs = send.mock.calls.map(call => (call as unknown[])[0] as any).filter(m => m?.type === 'message');
     expect(secondInputs).toHaveLength(2);

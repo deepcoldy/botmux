@@ -1,4 +1,4 @@
-import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
+import { matchesPersonalPeer, personalBridgeAudience } from './personal-substitute-reply-plan.js';
 import { createHash } from 'node:crypto';
 import { getBot } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -31,11 +31,14 @@ interface Turn extends Target {
 function target(appId: string, chatId: string, policy?: SubstituteOwnerTurnPolicy): Target | undefined {
   const bridge = policy?.personalBridge;
   const source = bridge?.source;
-  if (!policy?.personal || policy.transport !== 'platform' || !bridge || !source?.internal || !source.reactionPluginId
+  const audience = source ? personalBridgeAudience(source, true) : undefined;
+  if (!policy?.personal || policy.transport !== 'platform' || !bridge || !source || !audience || !source.reactionPluginId
     || (source.chatType !== 'group' && !source.ownerSelfChat && !source.p2pPeer)
     || (source.p2pPeer && (source.chatType !== 'p2p' || source.chatId !== chatId || bridge.providerChatId !== chatId
       || !matchesPersonalPeer(source.p2pPeer, chatId,
-      source.senderOpenId, policy.personalOwner?.openId, !!source.ownerSelfChat)))
+      source.senderOpenId, policy.personalOwner?.openId, !!source.ownerSelfChat, {
+        external: audience === 'external', allowExternal: true,
+      })))
     || (bridge.openChatId ?? bridge.providerChatId) !== chatId) return;
   return { appId, chatId, messageId: source.messageId, bridgePluginId: source.reactionPluginId };
 }

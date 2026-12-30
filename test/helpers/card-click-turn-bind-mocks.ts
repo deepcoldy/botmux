@@ -8,6 +8,8 @@ export const mocks = {
   closeSession: vi.fn(),
   updateSession: vi.fn(),
   isTeamBot: vi.fn(() => false),
+  evaluateTalk: vi.fn(() => ({ allowed: true, reason: 'allowedUser' })),
+  grantBlocked: vi.fn(() => false),
   secretPaths: [] as string[],
   assistantSpawn: { kind: 'off' } as { kind: 'off' } | { kind: 'unclaimed' } | { kind: 'owner'; openId: string; workDir: string },
   multiUserGroupsOff: false,

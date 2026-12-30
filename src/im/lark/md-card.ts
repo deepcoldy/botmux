@@ -1585,14 +1585,22 @@ function dedentMarkdownFragment(text: string): string {
 
 const LIST_MARKER_PREFIX = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
 
-/** Return a list marker that shares a line with a block (for example a table).
- *  The block token map only covers its own lines, so the marker must be
- *  emitted separately to keep ordered-list numbering in the card. */
-function leadingListMarker(line: string): string | null {
-  const match = LIST_MARKER_PREFIX.exec(line);
-  if (!match) return null;
-  const marker = dedentMarkdownFragment(match[0]).trim();
-  return marker || null;
+/** Consume one source marker per list item opened on the block's own line.
+ *  Further marker-like text can belong to a table header (e.g. `- 1. A | B`). */
+function leadingListMarker(line: string, tokens: Token[], block: number): string | null {
+  const start = tokens[block].map![0];
+  let length = 0;
+  for (let i = block - 1; i >= 0; i--) {
+    const parent = tokens[i];
+    if (parent.nesting !== 1 || parent.map?.[0] !== start) break;
+    if (parent.type !== 'list_item_open') continue;
+    const match = LIST_MARKER_PREFIX.exec(line.slice(length));
+    if (!match) break;
+    length += match[0].length;
+  }
+  if (!length) return null;
+  // A bare run of three or more identical bullets reparses as a thematic break.
+  return line.slice(0, length).trim().replace(/([-*])(?:[ \t]+\1){2,}$/, run => run.replace(/[-*]/g, '\\$&'));
 }
 
 /** Remove a list marker prefix from the first line of a lifted quote. Quotes
@@ -2100,7 +2108,7 @@ function buildMarkdownElements(
           const quoteEnd = findMatchingClose(tokens, nested);
           pushSourceSlice(startLine, code.map[0]);
           const quoteFirstLine = lines[code.map[0]] ?? '';
-          const listMarker = leadingListMarker(quoteFirstLine);
+          const listMarker = leadingListMarker(quoteFirstLine, tokens, nested);
           if (listMarker) buf.push(listMarker);
           flushBuf();
           // Strip the list-item indent so the quote starts at column 0; the
@@ -2123,7 +2131,7 @@ function buildMarkdownElements(
           pushSourceSlice(startLine, code.map[0]);
           if (tableElement) {
             const tableFirstLine = lines[code.map[0]] ?? '';
-            const listMarker = leadingListMarker(tableFirstLine);
+            const listMarker = leadingListMarker(tableFirstLine, tokens, nested);
             if (listMarker) buf.push(listMarker);
             flushBuf();
             elements.push(tableElement);
@@ -2143,6 +2151,10 @@ function buildMarkdownElements(
         }
         if ((code.type !== 'fence' && code.type !== 'code_block') || !code.map) continue;
         pushSourceSlice(startLine, code.map[0]);
+        // Preserve the full prefix when it contains a step number. Pure bullet
+        // lists already lift code-only items without a separate empty bullet.
+        const listMarker = leadingListMarker(lines[code.map[0]] ?? '', tokens, nested);
+        if (listMarker && /\d/.test(listMarker)) buf.push(listMarker);
         flushBuf();
         const info = (code.info || '').trim();
         if (code.type === 'fence' && VEGA_LITE_FENCE_LANGS.has(info.split(/\s+/)[0]!.toLowerCase())) {

@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  SECRETARY_ROLE,
+  BOT_REPORT_RULES,
   __resetSecretaryInboundForTest,
   __resetSecretaryV2HostCachesForTest,
   executeSecretaryV2Action,
@@ -17,11 +19,11 @@ import {
 import { hostedFederationRosters, secretaryFactsForInbound, secretaryFactsForLiveTurn, uniqueBotAppIdForUnionId } from '../../src/secretary-v2/daemon-wiring.js';
 import { registerDeployment } from '../../src/services/federation-store.js';
 import { FEDERATION_STALE_MS } from '../../src/services/federation-roster.js';
+import { boardDirFor } from '../../src/secretary-v2/bindings.js';
 import { writeFileSync } from 'node:fs';
 import { t } from '../../src/i18n/index.js';
 import { normalizeSecretaryV2Action, parseSecretaryV2Args } from '../../src/secretary-v2/cli.js';
 import { getBinding, loadSecretaryState, loadArchivedItems } from '../../src/secretary-v2/index.js';
-import { boardDirFor } from '../../src/secretary-v2/bindings.js';
 import { dispatchSecretaryInput, secretaryInput, SecretaryRequests, type SecretaryDelivery } from '../../src/secretary-v2/unified.js';
 
 const APP = 'cli_secretary';
@@ -48,7 +50,7 @@ interface FakeWorld {
   ownerChats: Set<string>;
   topics: Map<string, string>;
   sends: Array<{ chatId: string; topicId?: string; text: string; uuid: string }>;
-  sendImpl?: (input: { chatId: string; topicId?: string; text: string; uuid: string; beforeWrite: () => void | Promise<void> }) => Promise<string>;
+  sendImpl?: SecretaryV2HostDeps['send'];
   groupMessages: any[];
   topicMessages: any[];
   verifiedThread: boolean;
@@ -197,7 +199,19 @@ describe('secretary v2 turn injection', () => {
     expect(world.sends[1].text).not.toContain('<at');
   });
 
-  it('falls back to the no-mention template when the executor leaves during the final write fence', async () => {
+  it('classifies only executor-directed nudges as independent', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const task = await run(world, ownerFacts(GROUP), { action: 'task.new', title: 'task', assignee: EXEC_APP });
+    const ref = String(task.data!.ref);
+    const send = vi.spyOn(world.deps, 'send');
+    for (const mentions of [undefined, ['ou_exec_bot'], [OWNER_OPEN]]) {
+      await run(world, ownerFacts(DM), { action: 'nudge', ref, text: 'ping', mentions });
+    }
+    expect(send.mock.calls.map(([input]) => input.crossPrincipalAs)).toEqual(['independent', 'independent', undefined]);
+  });
+
+  it.each(['sent', 'timeout', 'empty'])('replays a no-mention fallback after the final write fence (%s)', async outcome => {
     const world = makeWorld(makeDataDir());
     bind(world);
     const facts = ownerFacts(GROUP, TOPIC);
@@ -212,14 +226,25 @@ describe('secretary v2 turn injection', () => {
         throw new Error('write fence should reject the removed executor');
       }
       await input.beforeWrite();
+      expect(input.crossPrincipalAs).toBeUndefined();
       world.sends.push({ chatId: input.chatId, topicId: input.topicId, text: input.text, uuid: input.uuid });
+      if (outcome === 'timeout') throw new Error('timeout');
+      if (outcome === 'empty') return '';
       return `om_sent_${attempts}`;
     };
     const scheduledFacts = scheduleFacts();
-    const result = await codeOf(executeSecretaryV2Action({
+    const nudge = () => executeSecretaryV2Action({
       deps: world.deps, sessionChatId: DM, liveFacts: () => scheduledFacts,
-    }, { action: 'nudge', ref, text: 'remind' }));
-    expect(result).toBe('ok');
+    }, { action: 'nudge', ref, text: 'remind', requestId: 'fallback' });
+    if (outcome === 'sent') {
+      expect((await nudge()).data?.messageId).toBe('om_sent_2');
+      expect((await nudge()).data?.messageId).toBe('om_sent_2');
+    } else {
+      expect(await codeOf(nudge())).toBe('delivery_unknown');
+      expect(await codeOf(nudge())).toBe('delivery_unknown');
+      const state = loadSecretaryState({ dataDir: world.deps.dataDir, secretaryAppId: APP, ownerUnionId: OWNER_UNION });
+      expect(state.pendingNudges).toMatchObject([{ mentionOpenIds: [], crossedAt: expect.any(String) }]);
+    }
     expect(attempts).toBe(2);
     expect(world.sends).toHaveLength(1);
     expect(world.sends[0]!.text).toBe(`请更新任务 ${ref} 的进展。`);
@@ -279,11 +304,160 @@ describe('secretary v2 turn injection', () => {
     bind(world);
     await run(world, ownerFacts(DM), { action: 'task.new', title: 'exec job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
     await run(world, ownerFacts(DM), { action: 'task.new', title: 'someone else', assignee: 'cli_other', chat: GROUP, topic: TOPIC });
-    const board = await secretaryBoardContextForTurn(world.deps, execFacts(GROUP, TOPIC));
+    const board = await secretaryBoardContextForTurn(world.deps, execFacts(GROUP, TOPIC), { groupBotSender: true });
     expect(board).toContain('scope=executor_task');
+    expect(board).toContain('BOTMUX_NOTHING_TO_SEND');
     expect(board).toContain('exec job');
     expect(board).not.toContain('someone else');
     expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP, SIBLING_TOPIC))).toBe('');
+  });
+
+  it('gives a group bot outside its task only role rules, without granting board access', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    await run(world, ownerFacts(DM), { action: 'task.new', title: 'private job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const sibling = execFacts(GROUP, SIBLING_TOPIC);
+    const peer = { ...execFacts(GROUP), caller: { senderType: 'bot' as const, unionId: 'on_unknown' } };
+    for (const facts of [sibling, peer]) {
+      const prompt = await secretaryBoardContextForTurn(world.deps, facts, { groupBotSender: true });
+      expect(prompt).toContain('<secretary_rules>');
+      expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
+      expect(prompt).toContain(`botmux send --mention ${OWNER_OPEN}`);
+      expect(prompt).not.toContain('<secretary_board>');
+      expect(prompt).not.toContain('private job');
+      expect(prompt).not.toContain(DM);
+      expect(prompt).not.toContain(OWNER_UNION);
+      expect(await codeOf(run(world, facts, { action: 'node.show' }))).toBe('secretary_unauthorized');
+    }
+    world.ownerChats.delete(GROUP);
+    const afterLeave = await secretaryBoardContextForTurn(world.deps, peer, { groupBotSender: true });
+    expect(afterLeave).toContain('<secretary_rules>');
+    expect(afterLeave).not.toContain(OWNER_OPEN);
+    expect(afterLeave).not.toContain('<secretary_board>');
+    world.deps.isUserInChat = async () => { throw new Error('lookup unavailable'); };
+    const unavailable = await secretaryBoardContextForTurn(world.deps, peer, { groupBotSender: true });
+    expect(unavailable).not.toContain(OWNER_OPEN);
+    expect(unavailable).not.toContain('<secretary_board>');
+  });
+
+  it('normalizes a known peer bot stamped as user before the role fallback', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    await run(world, ownerFacts(DM), { action: 'task.new', title: 'private job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const event = {
+      message: { message_id: 'om_mislabeled', chat_id: GROUP, chat_type: 'group', thread_id: 'omt_x', root_id: SIBLING_TOPIC },
+      sender: { sender_type: 'user', sender_id: { union_id: 'on_unknown_peer', open_id: 'ou_unknown_peer' } },
+    };
+    const raw = secretaryFactsForInbound({ data: event, chatId: GROUP, scope: 'thread', anchor: SIBLING_TOPIC });
+    expect(raw.caller?.senderType).toBe('user');
+    const facts = secretaryFactsForInbound({
+      data: event, chatId: GROUP, scope: 'thread', anchor: SIBLING_TOPIC, senderIsBot: true,
+    });
+    expect(facts.caller?.senderType).toBe('bot');
+    const prompt = await secretaryBoardContextForTurn(world.deps, facts, { groupBotSender: true });
+    expect(prompt).toContain('<secretary_rules>');
+    expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(prompt).toContain(`botmux send --mention ${OWNER_OPEN}`);
+    expect(prompt).not.toContain('<secretary_board>');
+    expect(prompt).not.toContain('private job');
+    expect(prompt).not.toContain(DM);
+    expect(prompt).not.toContain(OWNER_UNION);
+    expect(await codeOf(run(world, facts, { action: 'node.show' }))).toBe('secretary_unauthorized');
+  });
+
+  it('does not promote cross-ref-only app and union ids into executor credentials', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const created = await run(world, ownerFacts(DM), { action: 'task.new', title: 'private job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const ref = String(created.data!.ref);
+    const event = {
+      message: { message_id: 'om_crossref_only', chat_id: GROUP, chat_type: 'group', thread_id: 'omt_x', root_id: TOPIC },
+      sender: {
+        sender_type: 'user',
+        sender_id: { union_id: EXEC_UNION, open_id: 'ou_exec_bot', app_id: EXEC_APP },
+      },
+    };
+    const facts = secretaryFactsForInbound({
+      data: event, chatId: GROUP, scope: 'thread', anchor: TOPIC, senderIsBot: true,
+    });
+    expect(facts.caller).toMatchObject({ senderType: 'bot', openId: 'ou_exec_bot' });
+    expect(facts.caller?.unionId).toBeUndefined();
+    expect(facts.caller?.appId).toBeUndefined();
+    const prompt = await secretaryBoardContextForTurn(world.deps, facts, { groupBotSender: true });
+    expect(prompt).toContain('<secretary_rules>');
+    expect(prompt).not.toContain('<secretary_board>');
+    expect(prompt).not.toContain('private job');
+    expect(await codeOf(run(world, facts, { action: 'task.update', ref, note: 'must not write' }))).toBe('secretary_unauthorized');
+
+    const platformEvent = {
+      ...event,
+      message: { ...event.message, message_id: 'om_platform_stamped' },
+      sender: { ...event.sender, sender_type: 'app' },
+    };
+    const platformFacts = secretaryFactsForInbound({
+      data: platformEvent, chatId: GROUP, scope: 'thread', anchor: TOPIC, senderIsBot: true,
+    });
+    expect(platformFacts.caller).toMatchObject({ senderType: 'bot', unionId: EXEC_UNION, appId: EXEC_APP });
+    const platformPrompt = await secretaryBoardContextForTurn(world.deps, platformFacts, { groupBotSender: true });
+    expect(platformPrompt).toContain('<secretary_board>');
+    expect(platformPrompt).toContain('private job');
+    expect(await codeOf(run(world, platformFacts, { action: 'task.update', ref, note: 'platform bot may write' }))).toBe('ok');
+  });
+
+  it('keeps host automation on ledger-only rules without the unauthorized role fallback', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    await run(world, ownerFacts(DM), { action: 'task.new', title: 'automation job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    for (const facts of [ownerFacts(GROUP, TOPIC), execFacts(GROUP, TOPIC)]) {
+      const prompt = await secretaryBoardContextForTurn(world.deps, facts, { groupBotSender: true, hostAutomation: true });
+      expect(prompt).toContain('<secretary_board>');
+      expect(prompt).not.toContain(SECRETARY_ROLE);
+      for (const rule of BOT_REPORT_RULES) expect(prompt).not.toContain(rule);
+    }
+    const unknown = { ...execFacts(GROUP), caller: { senderType: 'bot' as const, unionId: 'on_unknown' } };
+    expect(await secretaryBoardContextForTurn(world.deps, unknown, { groupBotSender: true, hostAutomation: true })).toBe('');
+  });
+
+  it('keeps board-independent role rules when the ledger cannot be read', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    await run(world, ownerFacts(DM), { action: 'task.new', title: 'private job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    writeFileSync(join(boardDirFor(world.deps.dataDir, APP, OWNER_UNION), 'state.json'), '{not-json', 'utf8');
+    const facts = { ...execFacts(GROUP), caller: { senderType: 'bot' as const, unionId: 'on_unknown' } };
+    const prompt = await secretaryBoardContextForTurn(world.deps, facts, { groupBotSender: true });
+    expect(prompt).toContain('<secretary_rules>');
+    expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(prompt).toContain(`botmux send --mention ${OWNER_OPEN}`);
+    expect(prompt).not.toContain('<secretary_board>');
+    expect(prompt).not.toContain('private job');
+  });
+
+  it('keeps the group bot fallback out of DMs, human turns and zero-injection mode', async () => {
+    const world = makeWorld(makeDataDir());
+    const opts = { groupBotSender: true };
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP), opts)).toBe('');
+    bind(world);
+    const stranger = { ...ownerFacts(GROUP), caller: { senderType: 'user' as const, unionId: 'on_stranger' } };
+    expect(await secretaryBoardContextForTurn(world.deps, stranger, opts)).toBe('');
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(DM), opts)).toBe('');
+    const quiet = execFacts(GROUP);
+    expect(await secretaryBoardContextForTurn(world.deps, quiet, { ...opts, inject: false })).toBe('');
+    expect(secretaryInboundFor(APP, quiet.turnId)).toMatchObject({ senderType: 'bot', chatId: GROUP });
+  });
+
+  it('drops the role prompt when the owner disables the binding during membership lookup', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    world.deps.isUserInChat = async () => {
+      handleSecretaryBindingCommand(world.deps, {
+        action: 'off', chatType: 'p2p', chatId: DM, senderType: 'user', senderOpenId: OWNER_OPEN, senderUnionId: OWNER_UNION,
+      });
+      return true;
+    };
+    const opts = { groupBotSender: true };
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP), opts)).toBe('');
+    expect(getBinding(world.deps.dataDir, APP)?.status).toBe('off');
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP), opts)).toBe('');
   });
 });
 

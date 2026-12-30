@@ -769,3 +769,158 @@ describe('imUserBridge gateway plugin identity whitelist isolation and beforeSen
     expect(request).not.toHaveBeenCalled();
   });
 });
+
+describe('imUserBridge shared deadlines (#6715)', () => {
+  const timeout = { ok: false, status: 504, code: 'plugin_im_user_bridge_timeout' };
+  const explicit = { enabledPluginIds: ['bridge-a'], bridgePluginId: 'bridge-a', timeoutMs: 100 };
+
+  it.each(['deadline', 'abort'] as const)('stops a pending beforeSend on %s without dispatching', async cause => {
+    vi.useFakeTimers();
+    const parent = new AbortController();
+    const request = vi.fn(async () => jsonResponse({}));
+    let clock = 0;
+    const gateway = makeGateway(request, {
+      now: () => clock,
+      resolveTarget: () => { clock += 30; return makeTarget(); },
+    });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let fenceSignal: AbortSignal | undefined;
+    try {
+      const sent = gateway.send('lark', BASE_SEND, {
+        ...explicit, signal: parent.signal,
+        beforeSend: signal => { fenceSignal = signal; entered(); return stalled; },
+      });
+      await started;
+      if (cause === 'abort') {
+        parent.abort(new Error('caller cancelled'));
+      } else {
+        // Preflight consumed 30 of the original 100 ms.
+        await vi.advanceTimersByTimeAsync(69);
+        expect(fenceSignal?.aborted).toBe(false);
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fenceSignal?.aborted).toBe(true);
+      expect(await sent).toMatchObject({ ...timeout, providerAttempted: false, pluginId: 'bridge-a' });
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
+  });
+
+  it('propagates an authority denial before the deadline', async () => {
+    const request = vi.fn(async () => jsonResponse({}));
+    const denied = new Error('authority changed');
+    await expect(makeGateway(request).send('lark', BASE_SEND, {
+      ...explicit, beforeSend: async () => { throw denied; },
+    })).rejects.toBe(denied);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('counts registry and target lookup against one deadline for all candidates', async () => {
+    let clock = 0;
+    const request = vi.fn(async () => jsonResponse(readyStatusBody()));
+    const resolveTarget = vi.fn(() => { clock += 70; return makeTarget(); });
+    const gateway = makeGateway(request, {
+      now: () => clock, resolveTarget,
+      readRegistry: () => {
+        clock += 30;
+        return makeRegistry({ 'bridge-a': makeBridgeRecord('bridge-a'), 'bridge-b': makeBridgeRecord('bridge-b') });
+      },
+    });
+    const result = await gateway.send('lark', BASE_SEND, {
+      enabledPluginIds: ['bridge-a', 'bridge-b'], timeoutMs: 100,
+    });
+    expect(result).toMatchObject(timeout);
+    expect(resolveTarget).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each(['send', 'react', 'members', 'poll'] as const)(
+    'discards a ready response arriving at the status cutoff before %s', async operation => {
+      let clock = 0;
+      const request = vi.fn(async () => {
+        clock = 30;
+        return jsonResponse(readyStatusBody());
+      });
+      const gateway = makeGateway(request, { now: () => clock, statusTimeoutMs: 30 });
+      const opts = { enabledPluginIds: ['bridge-a'], timeoutMs: 100 };
+      const result = await (operation === 'send' ? gateway.send('lark', BASE_SEND, opts)
+        : operation === 'react' ? gateway.react('lark', BASE_REACT, opts)
+        : operation === 'members' ? gateway.members('lark', BASE_MEMBERS, opts)
+        : gateway.pollInbound('lark', BASE_POLL, opts));
+      expect(result).toMatchObject(timeout);
+      expect(request).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps the same status budget for a feature probe on an explicit plugin', async () => {
+    let clock = 0;
+    const request = vi.fn(async () => jsonResponse(readyStatusBody()));
+    const gateway = makeGateway(request, {
+      now: () => clock, statusTimeoutMs: 30,
+      readRegistry: () => {
+        clock += 30;
+        return makeRegistry({ 'bridge-a': makeBridgeRecord('bridge-a') });
+      },
+    });
+    const outcome = await gateway.send('lark', { ...BASE_SEND, mentions: [] }, explicit);
+    expect(outcome).toMatchObject(timeout);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('releases the reader when a probe exceeds the byte cap and cancellation stalls', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const cancelStarted = new Promise<void>(resolve => { entered = resolve; });
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(32)); },
+      cancel() { entered(); return stalled; },
+    }));
+    const gateway = makeGateway(async () => response, { responseMaxBytes: 8, statusTimeoutMs: 100 });
+    try {
+      const result = gateway.probeStatus('lark', ['bridge-a']);
+      await cancelStarted;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(response.body?.locked).toBe(false);
+      expect((await result).bridges[0]?.ready).toBe(false);
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases selection even if transport ignores cancellation, then discards its late body', async () => {
+    vi.useFakeTimers();
+    let respond!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { respond = resolve; });
+    const request = vi.fn(() => pending);
+    let clock = 0;
+    const gateway = makeGateway(request, {
+      statusTimeoutMs: 20, now: () => clock,
+      resolveTarget: () => { clock += 5; return makeTarget(); },
+    });
+    const late = makeSlowlorisResponse({});
+    try {
+      const result = gateway.send('lark', BASE_SEND, { enabledPluginIds: ['bridge-a'], timeoutMs: 100 });
+      await vi.advanceTimersByTimeAsync(14);
+      expect(await Promise.race([result, Promise.resolve('pending')])).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await Promise.race([result, Promise.resolve('pending')])).toMatchObject(timeout);
+      respond(late.response);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(late.getCancelCount()).toBe(1);
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      respond(late.response);
+      vi.useRealTimers();
+    }
+  });
+});

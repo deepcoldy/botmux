@@ -128,7 +128,26 @@ describe('resolveInboundAudio', () => {
     expect(mocks.transcribeAudioFile).not.toHaveBeenCalled();
   });
 
-  it('授权在写前取消：当前轮不再补旧提示或任何后续文本', async () => {
+  it('bot sender uses app-token-only download and never requests human OAuth', async () => {
+    mocks.resolveAsrConfig.mockReturnValue(cfg);
+    mocks.downloadMessageResource.mockRejectedValue(new UserTokenMissingError('no token, send /login'));
+    const requestAuthorization = vi.fn(async () => 'delivered' as const);
+    const { fn, calls } = makeReply();
+    const r = await resolveInboundAudio(
+      APP, MSG, 'audio', AUDIO_CONTENT, '[语音]', fn, 'ou_bot',
+      { senderType: 'app', senderIsBot: true, requestAuthorization },
+    );
+    expect(r.kind).toBe('failed');
+    expect(mocks.downloadMessageResource).toHaveBeenCalledWith(
+      APP, MSG, 'file_vc_123', 'file', expect.stringContaining('voice.ogg'), 'ou_bot',
+      { allowUserTokenFallback: false },
+    );
+    expect(requestAuthorization).not.toHaveBeenCalled();
+    expect(calls.some(text => text.includes('/login'))).toBe(false);
+    expect(mocks.transcribeAudioFile).not.toHaveBeenCalled();
+  });
+
+  it('authorization in-flight cancellation keeps the turn silent after placeholder', async () => {
     mocks.resolveAsrConfig.mockReturnValue(cfg);
     mocks.downloadMessageResource.mockRejectedValue(new UserTokenMissingError('no token'));
     const requestAuthorization = vi.fn(async () => 'cancelled' as const);
@@ -191,6 +210,7 @@ describe('resolveInboundAudio', () => {
     // 会取不到，然后报一句「请 /login」给一个刚 login 完的人。
     expect(mocks.downloadMessageResource).toHaveBeenCalledWith(
       APP, MSG, 'file_vc_123', 'file', expect.stringContaining('voice.ogg'), 'ou_speaker',
+      { allowUserTokenFallback: true },
     );
     expect(mocks.transcribeAudioFile).toHaveBeenCalledWith(cfg, expect.stringContaining('voice.ogg'));
   });

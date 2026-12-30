@@ -10,7 +10,7 @@ import {
   type ExecutableInspectionOptions,
 } from './executable-inspection.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
-import { wrapBracketedPaste } from './tui-input.js';
+import { pasteThenEnter } from './tui-input.js';
 import { PI_INITIAL_PROMPT_EXTENSION_BASENAME, preparePiInitialPromptArg } from './pi-initial-prompt.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from './pi-turn-boundary-extension-data.js';
 import { resolvePiModel } from './pi-model.js';
@@ -20,7 +20,6 @@ import type { CliAdapter, PtyHandle, StructuredBridgeSpec } from './types.js';
 import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import { clearBotmuxPromptEnv } from '../../skills/zero-injection.js';
 
-import { delay } from '../../utils/timing.js';
 import { logger } from '../../utils/logger.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
@@ -1140,6 +1139,7 @@ export function createPiAdapter(
       initialPrompt,
       nativeSessionTitle,
       model,
+      piLauncher,
       reasoningEffort,
       botName,
       botOpenId,
@@ -1211,9 +1211,12 @@ export function createPiAdapter(
         env.BOTMUX_APPEND_SYSTEM_PROMPT = botmuxAppendPrompt;
       }
 
-      // Resolve against the child env (per-bot env wins over daemon env), the
-      // same env pi sees, so an agent-dir overlay / HOME redirect is honored.
-      const resolvedModel = resolvePiModelForSpawn(model, { ...process.env, ...env });
+      // CJADK selects the model before starting Pi. Adding native Pi's
+      // defaultProvider here can turn a valid launcher id into an unknown one.
+      // Keep explicitly qualified ids intact on both paths.
+      const resolvedModel = piLauncher === 'cjadk'
+        ? model?.trim()
+        : resolvePiModelForSpawn(model, { ...process.env, ...env });
 
       // Same defense as the claude adapter's `--effort` filter: the saved
       // config only ever carries a level the service layer vouched for, but a
@@ -1288,15 +1291,7 @@ export function createPiAdapter(
       // line instead so the single Enter submits; Pi trims trailing whitespace
       // in submitValue(), preserving the original trailing backslash.
       const pastedContent = content.endsWith('\\') ? `${content}\n` : content;
-      if (pty.pasteText && pty.sendSpecialKeys) {
-        pty.pasteText(pastedContent);
-        await delay(200);
-        pty.sendSpecialKeys('Enter');
-      } else {
-        pty.write(wrapBracketedPaste(pastedContent));
-        await delay(1000);
-        pty.write('\r');
-      }
+      return pasteThenEnter(pty, pastedContent);
     },
 
     completionPattern: undefined,

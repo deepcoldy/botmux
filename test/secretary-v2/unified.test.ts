@@ -58,6 +58,15 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
+it('does not authorize external delivery from a legacy draft without an audience', async () => {
+  const { origin } = input();
+  const deps = delivery();
+  deps.internalGroup = async () => false;
+  requests.open(origin);
+  const proof = approveCode(origin.requestId);
+  await expect(requests.decide(origin.requestId, proof, true, deps)).rejects.toThrow('secretary_audience_changed');
+});
+
 it('rejects old buttons and quoted approvals after a group reply is edited', async () => {
   const { origin } = input();
   const deps = delivery();
@@ -491,6 +500,26 @@ describe('request-bound delivery', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one', text: '原文' }));
   });
 
+  it('recovers the original receipt after a rename without resolving the old name again', async () => {
+    const deps = delivery();
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_original'; });
+    deps.send = send;
+    const chat = { chatId: 'oc_one', name: '原项目群', chatMode: 'group' };
+    deps.listAuthorizedCandidateChats = async () => [chat];
+    const deliver = (name: string, text = '原文') => requests.deliver('om_dm', { revision: binding.revision },
+      { chat: name, text }, deps, () => {});
+    await deliver(chat.name);
+    chat.name = '新项目群';
+    const lookup = vi.fn(async () => [chat, { ...chat, chatId: 'oc_other', name: '原项目群' }]);
+    deps.listAuthorizedCandidateChats = lookup;
+    await expect(deliver('原项目群')).resolves.toContain('om_original');
+    await expect(deliver('oc_one')).resolves.toContain('om_original');
+    await expect(deliver('oc_other')).rejects.toThrow('本轮投送已锁定');
+    await expect(deliver('原项目群', '改写')).rejects.toThrow('本轮投送已锁定');
+    expect(lookup).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects a sent-receipt replay that changes target', async () => {
     const deps = delivery();
     const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
@@ -520,6 +549,17 @@ describe('request-bound delivery', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       text: '<at user_id="ou_exec"></at> 原文',
     }));
+  });
+
+  it('resolves a legacy owner mention without needing the bot roster', async () => {
+    const deps = delivery();
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    deps.selfOpenId = () => 'ou_self';
+    deps.listAuthorizedCandidateChats = async () => [{ chatId: 'oc_group', name: '群', chatMode: 'group' }];
+    await requests.deliver('om_dm', { revision: binding.revision }, { chat: 'oc_group', text: '原文' }, deps,
+      () => {}, { mentions: ['ou_owner:主人'] });
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: '<at user_id="ou_owner"></at> 原文' }));
   });
 
   it('allows an unnamed group when addressed by its exact chat id', async () => {

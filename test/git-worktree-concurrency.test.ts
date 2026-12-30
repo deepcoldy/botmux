@@ -231,7 +231,10 @@ function useGitShim(env: Record<string, string>): void {
     'if [ "$1" = worktree ] && [ "$2" = list ] && [ "$3" = --porcelain ] && [ -n "$WT_TEST_LIST_COUNT" ]; then',
     '  count=0; if [ -f "$WT_TEST_LIST_COUNT" ]; then read -r count < "$WT_TEST_LIST_COUNT"; fi',
     '  count=$((count+1)); printf "%s\\n" "$count" > "$WT_TEST_LIST_COUNT"',
-    '  if [ "$count" -eq "$WT_TEST_FAIL_LIST_CALL" ]; then exit 1; fi',
+    '  if [ "$count" -eq "$WT_TEST_FAIL_LIST_CALL" ]; then',
+    '    if [ -n "$WT_TEST_LIST_ERROR" ]; then printf "%s\\n" "$WT_TEST_LIST_ERROR" >&2; fi',
+    '    exit 1',
+    '  fi',
     'fi',
     'add_target=',
     'if [ "$1" = worktree ] && [ "$2" = add ]; then',
@@ -1123,6 +1126,66 @@ describe('createRepoWorktree concurrency', () => {
     expect(existsSync(probeFailure)).toBe(true);
     expect(readFileSync(join(target, 'hook-work.txt'), 'utf8')).toBe('work produced by hook\n');
     expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+  });
+
+  const vanishedLock = "fatal: failed to read '.git/worktrees/repo-wt-burst-3/locked': No such file or directory";
+
+  // The first list resolves the main checkout from a linked one. The second
+  // reserves a new path, taking offline registrations into account.
+  it.each(['1', '2'])('retries a vanished sibling locked file on list call %s (#5963)', async call => {
+    const { repo } = makeUpstreamAndClone();
+    const linked = join(tempRoot, 'linked');
+    git(repo, 'worktree', 'add', '-b', 'linked', linked);
+    const offline = join(tempRoot, 'repo-wt-1');
+    git(repo, 'worktree', 'add', '-b', 'user-offline', offline);
+    git(repo, 'worktree', 'lock', '--reason', 'offline drive', offline);
+    rmSync(offline, { recursive: true, force: true });
+    const listCount = join(tempRoot, 'list-count');
+    useGitShim({ WT_TEST_LIST_COUNT: listCount, WT_TEST_FAIL_LIST_CALL: call, WT_TEST_LIST_ERROR: vanishedLock });
+
+    const created = await createRepoWorktree(linked, {});
+    expect(Number(readFileSync(listCount, 'utf8'))).toBeGreaterThanOrEqual(3);
+    expect(created.path).toBe(join(tempRoot, 'repo-wt-2'));
+    expect(registeredWorktrees(repo)).toContain(offline);
+    expect(git(repo, 'worktree', 'list', '--porcelain')).toContain('locked offline drive');
+    expect(existsSync(offline)).toBe(false);
+  });
+
+  it('retries the branch lookup when a sibling locked file disappears during reuse (#5963)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const original = join(tempRoot, 'original');
+    git(repo, 'worktree', 'add', '-b', 'existing', original);
+    const target = join(tempRoot, 'new-target');
+    const attempted = join(tempRoot, 'attempted');
+    useGitShim({
+      // A late recovery after a failed add also returns the old checkout.
+      // Record any add to prove reuse succeeded during planning.
+      WT_TEST_FIRST_TARGET: target,
+      WT_TEST_FIRST_ADD_READY: attempted,
+      WT_TEST_FIRST_ADD_GO: original,
+      WT_TEST_LIST_COUNT: join(tempRoot, 'list-count'),
+      WT_TEST_FAIL_LIST_CALL: '3',
+      WT_TEST_LIST_ERROR: vanishedLock,
+    });
+
+    const reused = await createRepoWorktree(repo, { branch: 'existing', worktreePath: target, reuseExisting: true });
+    expect(reused).toMatchObject({ path: original, branch: 'existing', reused: true });
+    expect(existsSync(attempted)).toBe(false);
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('does not retry a permission error reading a sibling locked file (#5963)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const listCount = join(tempRoot, 'list-count');
+    useGitShim({
+      WT_TEST_LIST_COUNT: listCount,
+      WT_TEST_FAIL_LIST_CALL: '2',
+      WT_TEST_LIST_ERROR: "fatal: failed to read '.git/worktrees/repo-wt-burst-3/locked': Permission denied",
+    });
+
+    await expect(createRepoWorktree(repo, {})).rejects.toThrow(/Permission denied/);
+    expect(Number(readFileSync(listCount, 'utf8'))).toBe(2);
+    expect(git(repo, 'branch', '--list', 'wt/1')).toBe('');
   });
 
   it('keeps a pre-existing registration when its planning snapshot cannot be read', async () => {

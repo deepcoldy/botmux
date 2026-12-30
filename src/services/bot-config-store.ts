@@ -44,7 +44,7 @@ import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
 import { mermaidLimits, validMermaidLimit } from './reply-mermaid-settings.js';
-import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
+import { getBot, getOwnerOpenId, resolveCotConfig, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
 import { syncStewardBoardSyncHooks } from '../adapters/hook-installer.js';
 import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
@@ -238,7 +238,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'claudeAdvisorButtonModel', configKey: 'claudeAdvisorButtonModel', kind: 'string', effect: 'immediate', clearable: true, maxLen: 64, hint: 'Advisor 下拉框里「开」用的模型（如 fable、opus、sonnet 或完整模型 id），默认 opus；unset 回默认' },
   { key: 'streamingCardAutoTitle', configKey: 'streamingCardAutoTitle', kind: 'boolean', effect: 'immediate', clearable: false, hint: '实时卡片标题优先展示 CLI 自动总结标题 on|off（默认 off）：开启后优先显示手动重命名标题或 CLI 原生自动总结标题（Antigravity / Claude Code / Codex），并随 CLI 最新总结动态更新；尚未生成时回退本轮用户输入。立即生效' },
   { key: 'pinStreamingCard', configKey: 'pinStreamingCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '置顶当前公开实时卡片 on|off（失败不影响会话）' },
-  { key: 'cotEnabled', configKey: 'cotEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '思考过程消息 on|off（默认 on）：turn 进行中把模型思考过程以飞书原生 CoT 消息（message_cot）流式展示（客户端需 PC ≥7.70 / 移动端 ≥7.74；支持 claude-code / codex / traex / pi 等适配器）。动态单卡中控制卡内执行过程，默认模式中控制原生 CoT；单个群可用 /cot off 关闭' },
+  { key: 'cotEnabled', configKey: 'cotEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '思考过程消息 on|off（让模型选择回复格式时默认 off，其他情况默认 on）：turn 进行中把模型思考过程以飞书原生 CoT 消息（message_cot）流式展示（客户端需 PC ≥7.70 / 移动端 ≥7.74；支持 claude-code / codex / traex / pi 等适配器）。动态单卡中控制卡内执行过程，默认模式中控制原生 CoT；单个群可用 /cot off 关闭' },
   { key: 'cotShowThinking', configKey: 'cotShowThinking', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: 'CoT 过程消息是否显示内部 thinking 思考段落 on|off（默认 on）：off 时隐藏模型内部 thinking，保留工具调用/结果与中间旁白，且整轮仅有 thinking 时不创建空 CoT 气泡；对原生 CoT 与动态单卡均立即生效' },
   { key: 'thinkingCardToolResult', configKey: 'thinkingCardToolResult', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '思考气泡是否贴工具输出 on|off（默认 on）：off 时气泡只保留思考段落与工具节点标题（工具名 · 命令/路径），不再附带命令输出/文件内容代码块，与 Claude Code 自身界面一致' },
   { key: 'settledReplyCardProcess', configKey: 'settledReplyCardProcess', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['keep', 'strip', 'recall'], enumDefault: 'keep', hint: '动态单卡正常结束后的执行过程 keep|strip|recall（默认 keep）：strip=延迟后去掉卡里的执行过程区，只留答复和页脚；recall=延迟后撤回整张卡，仅当答复已作为独立消息发出或本轮无需回复，否则退化为 strip；失败、等待输入、带待操作按钮的卡不动；延迟见 settledReplyCardProcessDelayMs（默认 10 分钟），要整张撤回的卡用 settledReplyCardRecallDelayMs（默认 10 秒）；仅 replyCardMode=unified 生效' },
@@ -905,6 +905,8 @@ async function applyConfigFieldInternal(
   let committedQoderPermissionMode: QoderPermissionMode | undefined;
   let committedDisableCliBypass = false;
   let qoderMemoryPublish = false;
+  const updatesDisplay = spec.configKey === 'cotEnabled' || spec.configKey === 'replyCardMode';
+  let committedDisplay: Pick<BotConfig, 'cotEnabled' | 'replyCardMode'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
   // silentTurnReceipt is shared with the Dashboard card-prefs entry; publish
   // the locked committed value in onCommitted so cross-entry commits apply in
@@ -1247,6 +1249,8 @@ async function applyConfigFieldInternal(
       // false 删 key；默认 ON（defaultOn）的字段 false 才写、true 删 key。
       if (spec.configKey === 'codexRpcInput' || spec.configKey === 'archiveCodex' || spec.configKey === 'taskProgressInCard' || spec.configKey === 'botToBotSerialInput') {
         entry[spec.configKey] = effective === true;
+      } else if (spec.configKey === 'cotEnabled' && entry.adaptiveReplies === true) {
+        entry.cotEnabled = effective === true;
       } else if (spec.configKey === 'replyCardRecap') {
         // Explicit ON is meaningful to frozen/future isolated sessions even
         // when the current bot config is ordinary; never collapse it to absent.
@@ -1342,12 +1346,16 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'topicStartConfirm') {
       committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
     }
+    if (updatesDisplay) {
+      committedDisplay = { replyCardMode: entry.replyCardMode, cotEnabled: resolveCotConfig(entry) };
+    }
     if (spec.configKey === 'silentTurnReceipt') {
       committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
     }
     return { write: true, result: null };
   }, {
     onCommitted: () => {
+      if (committedDisplay) Object.assign(getBot(larkAppId).config, committedDisplay);
       if (spec.configKey === 'env' || spec.configKey === 'envUnset') {
         const current = getBot(larkAppId).config;
         if (spec.configKey === 'env') current.env = (effective ?? undefined) as Record<string, string> | undefined;
@@ -1412,7 +1420,7 @@ async function applyConfigFieldInternal(
   if (r.result) return { ok: false, reason: r.result };
 
   // 同步内存 config（与 oncall/grant-prefs store 一致，路由/spawn 不重启即生效）。
-  if (isClosedCardPrivacy) {
+  if (isClosedCardPrivacy || updatesDisplay) {
     // Published inside the write lock. A delayed older request must not
     // overwrite a newer committed privacy choice after unlocking.
   } else if (cliSelection) {

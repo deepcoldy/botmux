@@ -302,11 +302,11 @@ export async function runAntigravityAccountsCommand(
     case 'rm': {
       const id = pos[0];
       if (!id) throw new Error('用法：botmux agy-accounts remove <别名>');
-      const res = removeAntigravityAccount(id, storeOpts);
-      out(
-        `✅ 已移除账号 ${res.removedId}`
-        + (res.newActiveId ? `（当前活跃账号已切换为 ${res.newActiveId}）` : '（当前无剩余活跃托管账号）'),
-      );
+      const { removedId, newActiveId, wasActive } = removeAntigravityAccount(id, storeOpts);
+      const status = !newActiveId
+        ? '当前无剩余活跃托管账号'
+        : wasActive ? `当前活跃账号已切换为 ${newActiveId}` : `当前活跃账号仍为 ${newActiveId}`;
+      out(`✅ 已移除账号 ${removedId}（${status}）`);
       return;
     }
 

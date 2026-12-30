@@ -194,6 +194,7 @@ const APP = 'cli_dl_refusal_daemon';
 const BOT_OPEN_ID = 'ou_dl_refusal_bot';
 const CHAT = 'oc_dl_refusal_chat';
 const OWNER = 'ou_dl_refusal_owner';
+const PEER_BOT = 'ou_dl_refusal_peer_bot';
 const PNG_BYTES = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 
 type ResourceResponder = (
@@ -265,13 +266,14 @@ function postEventWithImageAndSibling(
   text: string,
   imageKeys: string[],
   rootId?: string,
+  sender: Record<string, unknown> = { sender_id: { open_id: OWNER }, sender_type: 'user' },
 ): any {
   const rows: any[][] = [[{ tag: 'text', text }]];
   for (const imageKey of imageKeys) {
     rows.push([{ tag: 'img', image_key: imageKey }]);
   }
   return {
-    sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
+    sender,
     message: {
       message_id: messageId,
       ...(rootId ? { root_id: rootId } : {}),
@@ -488,6 +490,171 @@ describe('daemon inbound download refusal (handleNewTopic & handleThreadReply)',
     const openingPrompt = String(forkedInputs[0]!.input?.content ?? forkedInputs[0]!.input ?? '');
     expect(openingPrompt).toContain('请看这张截图');
     expect(openingPrompt).not.toContain('<unavailable_attachments');
+  });
+
+  it('does not offer human OAuth or login text when a bot sender image download fails', async () => {
+    await startFixtureBot((_req, res) => {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 234002, msg: 'cross-app resource denied' }));
+    }, 'zh', { allowedChatGroups: [CHAT] });
+
+    const botSender = {
+      sender_id: { open_id: PEER_BOT, app_id: 'cli_dl_refusal_peer' },
+      sender_type: 'app',
+    };
+    const rootId = 'om_bot_sender_root';
+    await handleNewTopic(
+      postEventWithImageAndSibling(rootId, '机器人卡片正文', ['img_bot_cross_app'], undefined, botSender),
+      ctxFor(rootId),
+    );
+
+    expect(mocks.resolveUserTokenWithScopes).not.toHaveBeenCalled();
+    expect(mocks.offerResourceDownloadAuthorization).not.toHaveBeenCalled();
+    expect(replyTexts()).toEqual([]);
+    expect(forkedInputs).toHaveLength(1);
+    const openingPrompt = String(forkedInputs[0]!.input?.content ?? forkedInputs[0]!.input ?? '');
+    expect(openingPrompt).toContain('机器人卡片正文');
+    expect(openingPrompt).not.toContain('img_bot_cross_app');
+
+    const replyId = 'om_bot_sender_reply';
+    await handleThreadReply(
+      postEventWithImageAndSibling(replyId, '机器人续聊正文', ['img_bot_cross_app'], rootId, botSender),
+      ctxFor(replyId, rootId),
+    );
+
+    expect(mocks.resolveUserTokenWithScopes).not.toHaveBeenCalled();
+    expect(mocks.offerResourceDownloadAuthorization).not.toHaveBeenCalled();
+    expect(replyTexts()).toEqual([]);
+    expect(sentInputs).toHaveLength(1);
+    const followUpPrompt = String(sentInputs[0]!.input?.content ?? sentInputs[0]!.input ?? '');
+    expect(followUpPrompt).toContain('机器人续聊正文');
+    expect(followUpPrompt).not.toContain('img_bot_cross_app');
+  });
+
+  it.each([
+    ['app id without sender_type', { sender_id: { open_id: PEER_BOT, app_id: 'cli_dl_refusal_peer' } }],
+    ['self open id without sender_type', { sender_id: { open_id: BOT_OPEN_ID } }],
+  ])('classifies %s as a bot for resource downloads', async (_label, botSender) => {
+    await startFixtureBot((_req, res) => {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 234002, msg: 'cross-app resource denied' }));
+    }, 'zh', { allowedChatGroups: [CHAT] });
+
+    const rootId = `om_bot_missing_type_${_label.includes('self') ? 'self' : 'app'}`;
+    await handleNewTopic(
+      postEventWithImageAndSibling(rootId, '缺少 sender_type 的机器人正文', ['img_bot_missing_type'], undefined, botSender),
+      ctxFor(rootId),
+    );
+
+    expect(mocks.resolveUserTokenWithScopes).not.toHaveBeenCalled();
+    expect(mocks.offerResourceDownloadAuthorization).not.toHaveBeenCalled();
+    expect(forkedInputs).toHaveLength(1);
+    const prompt = String(forkedInputs[0]!.input?.content ?? forkedInputs[0]!.input ?? '');
+    expect(prompt).toContain('缺少 sender_type 的机器人正文');
+  });
+
+  it('treats a cancelled authorization offer as terminal without legacy login text', async () => {
+    await startFixtureBot((_req, res) => {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 234002, msg: 'unauthorized' }));
+    });
+    mocks.offerResourceDownloadAuthorization.mockResolvedValueOnce('cancelled');
+
+    const msgId = 'om_cancelled_auth';
+    await handleNewTopic(
+      postEventWithImageAndSibling(msgId, '取消授权后的正文', ['img_need_auth']),
+      ctxFor(msgId),
+    );
+
+    expect(mocks.offerResourceDownloadAuthorization).toHaveBeenCalledOnce();
+    expect(replyTexts()).toEqual([]);
+    expect(forkedInputs).toHaveLength(1);
+  });
+
+  it('suppresses bot audio notices in a silent message-listener thread reply', async () => {
+    const voice = await import('../src/services/voice/index.js');
+    const asrCfg = vi.spyOn(voice, 'resolveAsrConfig').mockReturnValue({
+      baseUrl: 'http://asr.example/v1', model: 'whisper-1', timeoutMs: 1000,
+    } as any);
+    try {
+      await startFixtureBot((_req, res) => {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234002, msg: 'cross-app resource denied' }));
+      });
+
+      const rootId = 'om_silent_audio_root';
+      await handleNewTopic(
+        postEventWithImageAndSibling(rootId, '静默监听话题正文', [], undefined),
+        ctxFor(rootId),
+      );
+      mocks.replyMessage.mockClear();
+
+      const replyId = 'om_silent_audio_reply';
+      const audioEvent = {
+        sender: { sender_id: { open_id: PEER_BOT, app_id: 'cli_dl_refusal_peer' }, sender_type: 'app' },
+        message: {
+          message_id: replyId,
+          root_id: rootId,
+          thread_id: rootId,
+          chat_id: CHAT,
+          chat_type: 'group',
+          message_type: 'audio',
+          content: JSON.stringify({ file_key: 'file_audio_bot', duration: 1000 }),
+          create_time: String(Date.now()),
+        },
+      };
+      await handleThreadReply(audioEvent, {
+        ...ctxFor(replyId, rootId),
+        messageListener: {
+          name: 'silent-audit', prompt: 'p', replyMode: 'none', sourceMessageId: rootId,
+        },
+      });
+
+      // Both the progress placeholder and the failure notice stay local.
+      expect(replyTexts()).toEqual([]);
+    } finally {
+      asrCfg.mockRestore();
+    }
+  });
+
+  it('delivers the bot audio failure notice in an ordinary group thread reply', async () => {
+    const voice = await import('../src/services/voice/index.js');
+    const asrCfg = vi.spyOn(voice, 'resolveAsrConfig').mockReturnValue({
+      baseUrl: 'http://asr.example/v1', model: 'whisper-1', timeoutMs: 1000,
+    } as any);
+    try {
+      await startFixtureBot((_req, res) => {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234002, msg: 'cross-app resource denied' }));
+      });
+
+      const rootId = 'om_audio_root';
+      await handleNewTopic(
+        postEventWithImageAndSibling(rootId, '普通话题正文', [], undefined),
+        ctxFor(rootId),
+      );
+      mocks.replyMessage.mockClear();
+
+      const replyId = 'om_audio_reply';
+      const audioEvent = {
+        sender: { sender_id: { open_id: PEER_BOT, app_id: 'cli_dl_refusal_peer' }, sender_type: 'app' },
+        message: {
+          message_id: replyId,
+          root_id: rootId,
+          thread_id: rootId,
+          chat_id: CHAT,
+          chat_type: 'group',
+          message_type: 'audio',
+          content: JSON.stringify({ file_key: 'file_audio_bot', duration: 1000 }),
+          create_time: String(Date.now()),
+        },
+      };
+      await handleThreadReply(audioEvent, ctxFor(replyId, rootId));
+
+      expect(replyTexts().some(text => text.includes('语音下载失败'))).toBe(true);
+    } finally {
+      asrCfg.mockRestore();
+    }
   });
 
   it('negative control: HTTP 503 transient failure does not trigger refusal notice or OAuth card', async () => {

@@ -35,6 +35,7 @@ import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { privateGuidance, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceIo } from '../src/services/private-guidance.js';
+import { deferred } from './helpers/feedback-deferred.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 import {
   decideFailureDispatcherMention,
@@ -398,6 +399,184 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     clearMessageListenerRunPreviewStore();
     linkRefRuntime.current = undefined;
     vi.useRealTimers();
+  });
+
+  it.each([['hello', 'text'], ['- first\n- second', 'post']])(
+    'keeps the first bubble across a timeout and a toggle (%s)', async (content, type) => {
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.larkAppId = 'app_test';
+      ds.chatType = ds.session.chatType = 'p2p';
+      const bot = getBot('app_test');
+      bot.config.adaptiveReplies = true;
+      const sessionReply = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValue('om_delivered');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), content, turnId: 'om_source' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      bot.config.adaptiveReplies = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(sessionReply.mock.calls.map(call => call[2])).toEqual([type, type]);
+      expect(sessionReply.mock.calls[0][1]).toBe(sessionReply.mock.calls[1][1]);
+      expect(ds.turnTerminalCarriers?.get('om_source')?.kind).toBe('non_patchable');
+    });
+
+  async function emitDshFollowUp(ds: DaemonSession, output: Record<string, unknown>): Promise<string> {
+    const msg = { ...finalOutputMsg(), ...output, sessionId: ds.session.sessionId } as any;
+    const snapshot = outputSnapshot(ds.larkAppId, msg);
+    (ds.worker as any).emit('message', {
+      ...msg,
+      handoff: { version: 2, token: 'tok-dsh-follow-up', id: snapshot.id, fingerprint: snapshot.fingerprint },
+    });
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    await vi.waitFor(() => {
+      expect(['settled', 'rejected']).toContain(journal.read(snapshot.id)?.state);
+    }, { timeout: 10_000, interval: 20 });
+    return snapshot.id;
+  }
+
+  function armDshFollowUp(turnId: string, appId = 'app_test', v2 = true) {
+    vi.useRealTimers();
+    const sessionReply = vi.fn()
+      .mockResolvedValueOnce('om_initial_answer')
+      .mockResolvedValueOnce('om_autonomous_answer');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.larkAppId = appId;
+    ds.session.larkAppId = appId;
+    ds.session.cliId = 'dsh';
+    ds.currentTurnId = turnId;
+    ds.initConfig = v2
+      ? { ...(ds.initConfig ?? {}), finalOutputHandoff: { version: 2, token: 'tok-dsh-follow-up' } } as any
+      : undefined;
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: appId, larkAppSecret: 'secret', cliId: 'dsh' },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    return { ds, sessionReply };
+  }
+
+  function dshFollowUpOutput(turnId: string, nativeTurn = 2) {
+    const followUpId = `session-test:${nativeTurn}`;
+    return {
+      turnId: `late-recovery-dsh-${followUpId}`, replyTurnId: turnId,
+      lastUuid: `dsh-follow-up:${followUpId}`, dshFollowUp: true as const,
+      content: 'AUTONOMOUS_FINAL',
+    };
+  }
+
+  it.each([false, true])('delivers DSH autonomous output with an independent IM receipt (v2=%s)', async v2 => {
+    const turnId = 'om_dsh_goal';
+    const { ds, sessionReply } = armDshFollowUp(turnId, 'app_test', v2);
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    const first = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, replyTurnId: turnId,
+      lastUuid: turnId, content: 'INITIAL_TRANSITION' };
+    let secondId: string;
+    if (v2) {
+      await emitDshFollowUp(ds, first);
+      secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+    } else {
+      (ds.worker as any).emit('message', first);
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      const second = { ...first, ...dshFollowUpOutput(turnId), sessionId: ds.session.sessionId };
+      secondId = outputSnapshot(ds.larkAppId, second).id;
+      (ds.worker as any).emit('message', second);
+      await vi.waitFor(() => expect(journal.read(secondId)?.state).toBe('settled'), { timeout: 10_000 });
+    }
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(String(sessionReply.mock.calls[1][1])).toContain('AUTONOMOUS_FINAL');
+    expect(journal.read(secondId)?.receipt).toMatchObject({ status: 'delivered', messageId: 'om_autonomous_answer' });
+  });
+
+  it('does not reuse an earlier protected receipt for a DSH autonomous effect', async () => {
+    const turnId = 'om_dsh_protected';
+    const appId = 'cli_test';
+    const { ds, sessionReply } = armDshFollowUp(turnId, appId);
+    ds.session.protectedResults = true;
+    const { ProtectedResultStore } = await import('../src/services/protected-result-store.js');
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const context = {
+      appId, pluginId: 'report', sessionId: ds.session.sessionId, turnId,
+      ownerUnionId: 'on_owner', chatId: 'oc_chat', rootMessageId: 'om_root', responseKind: 'final' as const,
+    };
+    store.begin(context, 'goal-first', 'a'.repeat(64));
+    store.update(context, 'goal-first', { message: { messageId: 'om_protected_first', kind: 'primary' }, status: 'delivered' });
+    await emitDshFollowUp(ds, { turnId, replyTurnId: turnId, lastUuid: turnId, content: 'INITIAL_TRANSITION' });
+    expect(sessionReply).not.toHaveBeenCalled();
+    const secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(String(sessionReply.mock.calls[0][1])).toContain('AUTONOMOUS_FINAL');
+    expect(outputDeliveryJournal(config.session.dataDir, appId).read(secondId)?.receipt?.messageId)
+      .not.toBe('om_protected_first');
+  });
+
+  it('does not resolve a completed HTTP wait again for DSH autonomous output', async () => {
+    const turnId = 'trg_dsh_wait';
+    const { ds, sessionReply } = armDshFollowUp(turnId);
+    outputDeliveryJournal(config.session.dataDir, ds.larkAppId)
+      .rememberSink(ds.session.sessionId, turnId, { kind: 'http', mode: 'wait' });
+    const resolutions: string[] = [];
+    ds.pendingWaitPromises = new Map([[turnId, {
+      resolve: (text: string) => {
+        resolutions.push(text);
+        ds.pendingWaitPromises?.delete(turnId);
+      },
+    }]]);
+    await emitDshFollowUp(ds, { turnId, replyTurnId: turnId, lastUuid: turnId, content: 'INITIAL_TRANSITION' });
+    const secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+    expect(resolutions).toEqual(['INITIAL_TRANSITION']);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(secondId)?.receipt?.status)
+      .toBe('suppressed');
+  });
+
+  it('does not let a V1 DSH follow-up resolve an HTTP wait left open by an empty first final', async () => {
+    const turnId = 'trg_dsh_wait_v1_empty';
+    const { ds, sessionReply } = armDshFollowUp(turnId, 'app_test', false);
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    journal.rememberSink(ds.session.sessionId, turnId, { kind: 'http', mode: 'wait' });
+    const resolutions: string[] = [];
+    ds.pendingWaitPromises = new Map([[turnId, {
+      resolve: (text: string) => {
+        resolutions.push(text);
+        ds.pendingWaitPromises?.delete(turnId);
+      },
+    }]]);
+    // An empty first final is suppressed before delivery, so the HTTP waiter
+    // is still open when the autonomous follow-up arrives.
+    const empty = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, replyTurnId: turnId,
+      lastUuid: turnId, content: '   ' };
+    const followUp = { ...empty, ...dshFollowUpOutput(turnId) };
+    (ds.worker as any).emit('message', empty);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    (ds.worker as any).emit('message', followUp);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(resolutions).toEqual([]);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(ds.pendingWaitPromises?.has(turnId)).toBe(true);
+  });
+
+  it('does not overwrite a completed HTTP async result or notify twice for DSH autonomous output', async () => {
+    const turnId = 'trg_dsh_goal';
+    const { ds, sessionReply } = armDshFollowUp(turnId);
+    ds.asyncTriggerResults = new Map([[turnId, { status: 'pending', createdAt: 1 }]]);
+    asyncTriggerStore.recordPending(ds.session.sessionId, turnId, 1, ds.larkAppId);
+    const transitions: any[] = [];
+    asyncTriggerStore.setAsyncTriggerSettlementObserver(event => { transitions.push(event); });
+    try {
+      await emitDshFollowUp(ds, { turnId, replyTurnId: turnId, lastUuid: turnId, content: 'INITIAL_TRANSITION' });
+      const secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+      expect(asyncTriggerStore.lookup(ds.session.sessionId, turnId)?.result)
+        .toMatchObject({ status: 'completed', content: 'INITIAL_TRANSITION' });
+      expect(transitions.map(event => event.content)).toEqual(['INITIAL_TRANSITION']);
+      expect(sessionReply).not.toHaveBeenCalled();
+      expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(secondId)?.receipt?.status)
+        .toBe('suppressed');
+    } finally {
+      asyncTriggerStore.setAsyncTriggerSettlementObserver(undefined);
+    }
   });
 
   it('routes a substitute final through the owner bridge without a duplicate Bot card', async () => {
@@ -1359,12 +1538,19 @@ describe('Bridge final_output delivery (P2 retry)', () => {
   });
 
   it('does not let an older reply card overwrite the target after a newer card completes first', async () => {
-    const pending = new Map<string, { card: string; resolve: (messageId: string) => void }>();
-    const sessionReply = vi.fn((_anchor: string, card: string) =>
-      new Promise<string>(resolve => {
-        const turnId = card.includes('old answer') ? 'om_old' : 'om_new';
-        pending.set(turnId, { card, resolve });
-      }));
+    vi.useRealTimers();
+    const delivery = () => ({
+      card: deferred<string>(),
+      reply: deferred<string>(),
+      complete: deferred<[boolean, string | undefined]>(),
+    });
+    const older = delivery();
+    const newer = delivery();
+    const sessionReply = vi.fn((_anchor: string, card: string) => {
+      const pending = card.includes('old answer') ? older : newer;
+      pending.card.resolve(card);
+      return pending.reply.promise;
+    });
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
     const ds = makeDs();
     ds.adoptedFrom = undefined;
@@ -1374,19 +1560,25 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     ds.activeReasoningEffort = 'medium';
     ds.workerReady = true;
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
-    const oldComplete = vi.fn();
-    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer' }, 'tag', 0, oldComplete);
-    await vi.advanceTimersByTimeAsync(0);
-    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
-    await vi.advanceTimersByTimeAsync(0);
-    expect([...pending.keys()]).toEqual(['om_old', 'om_new']);
-    expect(pending.get('om_old')!.card).toContain('reply_effort_nonce');
-    expect(pending.get('om_new')!.card).toContain('reply_effort_nonce');
-    pending.get('om_new')!.resolve('om_new');
-    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
-    pending.get('om_old')!.resolve('om_old');
-    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
-    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+    try {
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer' }, 'tag', 0,
+        (ok, id) => older.complete.resolve([ok, id]));
+      expect(await older.card.promise).toContain('reply_effort_nonce');
+      deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0,
+        (ok, id) => newer.complete.resolve([ok, id]));
+      expect(await newer.card.promise).toContain('reply_effort_nonce');
+      expect(sessionReply).toHaveBeenCalledTimes(2);
+
+      newer.reply.resolve('om_new');
+      expect(await newer.complete.promise).toEqual([true, 'om_new']);
+      expect(ds.replyEffortTarget?.messageId).toBe('om_new');
+      older.reply.resolve('om_old');
+      expect(await older.complete.promise).toEqual([true, 'om_old']);
+      expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+    } finally {
+      older.reply.resolve('om_old');
+      newer.reply.resolve('om_new');
+    }
   });
 
   it.each(['provider', 'prepare'] as const)('preserves the first delivery sequence across a LinkRef %s retry', async retryKind => {
@@ -5592,8 +5784,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
           expect(sessionReply).toHaveBeenCalledOnce();
           const card = String(sessionReply.mock.calls[0][1]);
           expect(card).not.toContain(`<at id=${openId}></at>`);
-          expect(warn).toHaveBeenCalledOnce();
-          expect(warn.mock.calls[0][0]).toContain('om_unknown');
+          // The process-wide logger can also receive a late journal warning
+          // from another turn. Count every warning for this exact turn.
+          expect(warn.mock.calls.filter(([message]) => String(message).includes('om_unknown'))).toHaveLength(1);
         } finally { warn.mockRestore(); }
       });
 
@@ -8984,23 +9177,31 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(outputDeliveryJournal(config.session.dataDir, 'app_test').read(snapshot.id)?.state).toBe('settled');
   });
 
+  // Lock retries interleave real file I/O and timers. Keep both on the real clock and
+  // give the competing send a turn while the provider reply is still held.
+  async function expectPendingSend(send: Promise<unknown>) {
+    const nextTurn = new Promise<void>(resolve => setImmediate(resolve));
+    expect(await Promise.race([send, nextTurn])).toBeUndefined();
+  }
+
   it('serializes a legacy automatic final with a later explicit send', async () => {
+    vi.useRealTimers();
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     getBot('app_test').config.replyCardMode = 'legacy';
     const turnId = 'om_legacy_explicit_race';
-    let automaticStarted = false;
-    let releaseAutomatic: ((messageId: string) => void) | undefined;
+    const automaticStarted = deferred<void>();
+    const automaticReply = deferred<string>();
     const sessionReply = vi.fn(async () => {
-      automaticStarted = true;
-      return new Promise<string>(resolve => { releaseAutomatic = messageId => resolve(messageId); });
+      automaticStarted.resolve();
+      return automaticReply.promise;
     });
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     __testOnly_setupWorkerHandlers(ds, ds.worker!);
     (ds.worker as any).emit('message', {
       ...finalOutputMsg(), sessionId: 'sid-final-out', turnId, content: 'Legacy automatic answer',
     });
-    await vi.waitFor(() => expect(automaticStarted).toBe(true));
+    await automaticStarted.promise;
 
     const ledger = new TurnSendLedger(config.session.dataDir);
     try {
@@ -9011,23 +9212,22 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         async () => { explicitDispatched = true; return 'om_forbidden_legacy_explicit'; },
         { fenced: true, providerUuid: 'brc_legacy_explicit_race', reuseExistingFinal: true },
       );
-      await vi.advanceTimersByTimeAsync(1_000);
+      await expectPendingSend(explicit);
       expect(explicitDispatched).toBe(false);
 
-      let explicitResult: Awaited<typeof explicit> | undefined;
-      void explicit.then(result => { explicitResult = result; });
-      releaseAutomatic?.('om_legacy_automatic_final');
-      await vi.waitFor(() => expect(explicitResult).toBeDefined());
+      automaticReply.resolve('om_legacy_automatic_final');
+      const explicitResult = await explicit;
       expect(explicitResult).toMatchObject({ messageId: 'om_legacy_automatic_final', replayed: true });
       expect(explicitDispatched).toBe(false);
       expect(sessionReply).toHaveBeenCalledTimes(1);
     } finally {
-      releaseAutomatic?.('om_legacy_automatic_cleanup');
+      automaticReply.resolve('om_legacy_automatic_cleanup');
       ledger.close();
     }
   });
 
   it('serializes an in-flight main IPC text fallback with an explicit ledger retry', async () => {
+    vi.useRealTimers();
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     getBot('app_test').config.replyCardMode = 'unified';
@@ -9041,23 +9241,23 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     }, async () => { throw { response: { status: 400, data: { code: 230099, msg: 'main explicit rejected' } } }; })).rejects.toBeDefined();
 
     const committed: string[] = [];
-    let releaseText!: (messageId: string) => void;
-    let textStarted = false;
+    const textStarted = deferred<void>();
+    const textReply = deferred<string>();
     let sentTextBody = '';
     initWorkerPool({
       sessionReply: async (_root: string, body: string, kind: string) => {
         if (kind === 'interactive') throw { response: { status: 400, data: { code: 230099, msg: 'main explicit rejected on replay' } } };
-        textStarted = true;
         sentTextBody = body;
-        return await new Promise<string>(resolve => {
-          releaseText = messageId => { committed.push(messageId); resolve(messageId); };
-        });
+        textStarted.resolve();
+        const messageId = await textReply.promise;
+        committed.push(messageId);
+        return messageId;
       },
       getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
     });
     __testOnly_setupWorkerHandlers(ds, ds.worker!);
     (ds.worker as any).emit('message', { ...finalOutputMsg(), sessionId: 'sid-final-out', turnId, content: 'Main automatic bridge B' });
-    await vi.waitFor(() => expect(textStarted).toBe(true));
+    await textStarted.promise;
 
     const ledger = new TurnSendLedger(config.session.dataDir);
     let explicitDispatched = false;
@@ -9072,18 +9272,17 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         },
         { fenced: true, providerUuid: 'brc_main_explicit_retry', reuseExistingFinal: true },
       );
-      await vi.advanceTimersByTimeAsync(1_000);
+      await expectPendingSend(explicit);
       expect(explicitDispatched).toBe(false);
-      let explicitResult: Awaited<typeof explicit> | undefined;
-      void explicit.then(result => { explicitResult = result; });
-      releaseText('om_main_serialized_text');
-      await vi.waitFor(() => expect(explicitResult).toBeDefined());
-      expect(explicitResult!.messageId).toBe('om_main_explicit_retry_card');
+      textReply.resolve('om_main_serialized_text');
+      const explicitResult = await explicit;
+      expect(explicitResult.messageId).toBe('om_main_explicit_retry_card');
       expect(explicitDispatched).toBe(true);
       expect(committed).toEqual(['om_main_serialized_text', 'om_main_explicit_retry_card']);
       expect(sentTextBody).not.toContain(explicitText);
       expect(sentTextBody).not.toContain('Main automatic bridge B');
     } finally {
+      textReply.resolve('om_main_serialized_cleanup');
       ledger.close();
     }
   });

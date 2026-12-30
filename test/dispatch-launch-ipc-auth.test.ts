@@ -435,6 +435,7 @@ describe('production CLI → loopback → daemon credential wiring (#5272)', () 
       const coordinator: DispatchLaunchTargetCoordinator = {
         query: () => undefined,
         prepare: async () => ({ ok: false, errorCode: 'BAD_REQUEST', message: 'authenticated wiring probe' }),
+        reserveRoot: async () => { throw new Error('unexpected root reservation beyond the auth probe'); },
         start: async () => { throw new Error('unexpected start beyond the auth probe'); },
         cancel: async () => { throw new Error('unexpected cancel beyond the auth probe'); },
         recover: async () => { throw new Error('unexpected recovery beyond the auth probe'); },

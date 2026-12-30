@@ -159,6 +159,40 @@ describe('generic imUserBridge inbound protocol', () => {
     ]) expect(() => parseImUserBridgeInboundMessage({ ...dm, ...patch })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
   });
 
+  it('accepts aligned internal and external peer evidence while rejecting contradictions', () => {
+    const internalPeer: ImUserBridgeInboundMessage = {
+      ...inboundMessage,
+      eventId: 'peer-internal', chatId: 'oc_dm', providerChatId: 'oc_dm', openChatId: 'oc_dm',
+      chatType: 'p2p', chatMode: 'direct', isExternal: false,
+      sender: { openId: 'ou_guest', senderType: 'user', isSelf: false }, mentions: [],
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_guest', isOwnerSelfChat: false, isExternal: false },
+    };
+    const externalPeer: ImUserBridgeInboundMessage = {
+      ...internalPeer, eventId: 'peer-external', isExternal: true,
+      p2pPeer: { ...internalPeer.p2pPeer!, isExternal: true },
+    };
+    expect(parseImUserBridgeInboundMessage(internalPeer)).toEqual(internalPeer);
+    expect(parseImUserBridgeInboundMessage(externalPeer)).toEqual(externalPeer);
+
+    for (const patch of [
+      { isExternal: false },
+      { p2pPeer: { ...externalPeer.p2pPeer!, isExternal: false } },
+      { p2pPeer: { ...externalPeer.p2pPeer!, isExternal: 'true' } },
+      { p2pPeer: { ...externalPeer.p2pPeer!, peerOpenId: 'ou_other' } },
+      { providerChatId: 'oc_other' },
+      { openChatId: 'oc_other' },
+      { chatType: 'group', chatMode: 'group' },
+      {
+        ownerSelfChat: { chatId: 'oc_dm', peerOpenId: 'ou_guest' },
+        sender: { ...externalPeer.sender, isSelf: true },
+        p2pPeer: { ...externalPeer.p2pPeer!, isOwnerSelfChat: true },
+      },
+    ]) {
+      expect(() => parseImUserBridgeInboundMessage({ ...externalPeer, ...patch }))
+        .toThrow('invalid_plugin_im_user_bridge_inbound_message');
+    }
+  });
+
   it('isolates malformed entries while preserving valid messages and the batch cursor', () => {
     const result = parseImUserBridgeInboundPollResponse(inboundResponse([
       { ...inboundMessage, eventId: 'bad-chat', chatId: 'https://attacker.invalid' },

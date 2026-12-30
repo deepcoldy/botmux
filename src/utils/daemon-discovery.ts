@@ -34,6 +34,7 @@ export interface OnlineDaemonInfo {
   dispatchLaunchTopicStartProtocol?: 'v1';
   sharedDispatchProtocol?: 'v1';
   dispatchTopicDefaultsProtocol?: 'v1';
+  dispatchDirectOrchestrationProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to its node sessions
    *  (design 2026-11-03 §15.4). Absent = an older daemon that ignores it. */
   workflowNodeWorkingDir?: 'v1';
@@ -128,6 +129,7 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
           ? { dispatchLaunchIpcProtocol: d.dispatchLaunchIpcProtocol }
           : {}),
         ...(d.sharedDispatchProtocol === 'v1' ? { sharedDispatchProtocol: 'v1' as const } : {}),
+        ...(d.dispatchDirectOrchestrationProtocol === 'v1' ? { dispatchDirectOrchestrationProtocol: 'v1' as const } : {}),
         ...(d.dispatchTopicDefaultsProtocol === 'v1' ? { dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
         ...(d.dispatchLaunchTopicStartProtocol === 'v1'
           ? { dispatchLaunchTopicStartProtocol: d.dispatchLaunchTopicStartProtocol }

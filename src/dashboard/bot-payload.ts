@@ -10,6 +10,7 @@ import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { normalizeDocCommentEditPolicy, parseDocCommentEditPolicy, type DocCommentEditPolicy } from '../core/doc-comment-edit-authority.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
+import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
@@ -99,6 +100,7 @@ export interface DashboardBotDescriptor {
   dshProfile?: string | null;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
   cliConfigDir?: string | null;
+  codexAdoptHistoryDir?: string | null;
   /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
    *  because the daemon oncall payload (`j`) is unavailable. */
   promptInjection?: 'none' | 'default';
@@ -267,6 +269,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(resolvedDisableCliBypass ? { disableCliBypass: true } : {}),
     ...(bot.dshProfile ? { dshProfile: bot.dshProfile } : {}),
     ...(bot.cliConfigDir ? { cliConfigDir: bot.cliConfigDir } : {}),
+    ...(bot.cliId === 'codex' && bot.codexAdoptHistoryDir ? { codexAdoptHistoryDir: bot.codexAdoptHistoryDir } : {}),
     // 「修改 CLI」下拉的当前选中项（cliId+wrapperCli → 选择键），wrapper 网关形态
     // （aiden×claude / ttadk×codex 等）据此才能高亮回对应选项，否则前端回落到裸
     // cliId、丢失 wrapper 语义（重载后下拉复位、再保存会把 wrapper 剥掉）。
@@ -323,6 +326,18 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     sandboxMode: j?.sandboxMode === 'off' || j?.sandboxMode === 'readonly' || j?.sandboxMode === 'oncall' || j?.sandboxMode === 'scratch'
       ? j.sandboxMode
       : (j?.sandbox === 'scratch' ? 'scratch' : j?.sandbox === 'readonly' ? 'readonly' : j?.sandbox === true || j?.sandbox === 'oncall' ? 'oncall' : 'off'),
+    guestLaunchSupported: j?.guestLaunchSupported === true,
+    guestToolPolicy: typeof j?.guestToolPolicy === 'string'
+      && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy)
+      ? { mode: j.guestToolPolicy, source: 'configured' }
+      : j?.guestToolPolicy && typeof j.guestToolPolicy === 'object'
+        && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy.mode)
+        ? {
+            mode: j.guestToolPolicy.mode,
+            source: ['configured', 'legacy-substitute', 'legacy-sandbox', 'default'].includes(j.guestToolPolicy.source)
+              ? j.guestToolPolicy.source : 'default',
+          }
+        : null,
     readOnlyTools: readOnlyToolsForClient(j?.readOnlyTools),
     scratchStorage: j?.scratchStorage === 'disk' || j?.scratchStorage === 'tmpfs' ? j.scratchStorage : null,
     // tmpfs-vs-disk selection exists only on Linux (full-root overlay). On
@@ -383,6 +398,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // An older daemon omits these fields. Only explicit null means the default.
     receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
     doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
+    reactionEventTrigger: normalizeReactionEventTriggerConfig(j?.reactionEventTrigger) ?? null,
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
     hideClosedCardWorkingDir: j?.hideClosedCardWorkingDir === true,
     hideClosedCardResumeCommand: j?.hideClosedCardResumeCommand === true,
@@ -397,6 +413,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     followUpReply: j?.followUpReply === true,
     foldBackgroundUpdates: j?.foldBackgroundUpdates !== false,
     privateCard: j?.privateCard === true,
+    adaptiveReplies: j?.adaptiveReplies === true,
     replyCardActions: j?.replyCardActions === true,
     // Next step defaults ON everywhere. Recap preserves the legacy opt-in
     // default for isolated sessions; the daemon supplies both resolved values.
@@ -577,6 +594,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  */
 export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPayloadAudience): ReplyFooterPreferences & {
   sandbox: BotConfig['sandbox'];
+  guestToolPolicy: BotConfig['guestToolPolicy'];
   readOnlyTools: ReadOnlyToolOptions | undefined;
   defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
@@ -592,6 +610,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   sessionKeyProof: boolean | undefined;
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
+  adaptiveReplies: boolean;
+  cotEnabled: boolean | undefined;
+  thinkingCard: boolean | undefined;
   disableStreamingCard: boolean;
   costDisplay: CostDisplayMode | undefined;
   replyCardMode: 'legacy' | 'unified';
@@ -607,6 +628,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   topicStartConfirm: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
+  reactionEventTrigger: ReactionEventTriggerConfig | null;
   hideClosedCardWorkingDir: boolean | undefined;
   hideClosedCardResumeCommand: boolean | undefined;
   askOptionLayout: any;
@@ -631,6 +653,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // Offline Bot Defaults must not turn a saved readonly mode or its sparse
     // deny choices back into the all-enabled defaults while the daemon is down.
     sandbox: rawEntry?.sandbox,
+    guestToolPolicy: rawEntry?.guestToolPolicy,
     readOnlyTools: rawEntry?.readOnlyTools,
     defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
@@ -653,6 +676,11 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? rawEntry.autoApprovePermissionRequests : undefined,
     // The privacy controls depend on this master switch, including offline
     // rows. Match the loader's migration of the retired final-only mode.
+    adaptiveReplies: rawEntry?.adaptiveReplies === true,
+    // Explicit CoT choices are no longer redundant once adaptive replies change
+    // the default; preserve both canonical and legacy values for offline rows.
+    cotEnabled: typeof rawEntry?.cotEnabled === 'boolean' ? rawEntry.cotEnabled : undefined,
+    thinkingCard: typeof rawEntry?.thinkingCard === 'boolean' ? rawEntry.thinkingCard : undefined,
     disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
     costDisplay: normalizeCostDisplay(rawEntry ?? {}) === DEFAULT_COST_DISPLAY
       ? undefined
@@ -682,6 +710,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? rawEntry.topicStartConfirm : undefined,
     receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
     doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
+    reactionEventTrigger: normalizeReactionEventTriggerConfig(rawEntry?.reactionEventTrigger) ?? null,
     hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'
       ? rawEntry.hideClosedCardWorkingDir : undefined,
     hideClosedCardResumeCommand: typeof rawEntry?.hideClosedCardResumeCommand === 'boolean'
@@ -729,6 +758,7 @@ export type ConfiguredBotAgentFields = Partial<Pick<BotConfig,
   'cliRuntime' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'model'
   | 'modelBackendVariant' | 'reasoningEffort' | 'codexProfile' | 'serviceTier' | 'nativeSubagentRuntime'
   | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'qoderPermissionMode' | 'disableCliBypass' | 'cliConfigDir' | 'apiOnly'
+  | 'codexAdoptHistoryDir'
 >> & { cliId?: string };
 
 /** Merge registry descriptors with config fallbacks without losing transport identity. */
@@ -759,6 +789,7 @@ export function withConfiguredCliId<T extends { larkAppId: string } & Configured
     qoderPermissionMode: bot.qoderPermissionMode ?? fallback?.qoderPermissionMode,
     disableCliBypass: bot.disableCliBypass ?? fallback?.disableCliBypass,
     cliConfigDir: bot.cliConfigDir ?? fallback?.cliConfigDir,
+    codexAdoptHistoryDir: bot.codexAdoptHistoryDir ?? fallback?.codexAdoptHistoryDir,
   };
 }
 

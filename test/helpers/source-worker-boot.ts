@@ -1,7 +1,8 @@
 /**
  * Start the real source worker and learn when it has finished LOADING.
  *
- * A source worker runs as `node --import tsx src/worker.ts`, and its start-up is
+ * Outside a full Bun-leg run (which emits src first; see spawnNodeTsScript) a
+ * source worker runs as `node --import tsx src/worker.ts`, and its start-up is
  * dominated by tsx compiling the worker's module graph. tsx caches compiled
  * modules under os.tmpdir(), and the Bun leg gives every test file a fresh
  * TMPDIR (scripts/run-bun-tests.mjs), so the first worker of each file compiles
@@ -18,13 +19,10 @@
  * worker-traex-startup-readiness use.
  */
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { attachTargetPersistenceAck, spawnBunScript, spawnNodeTsScript } from './ts-runner.js';
+import { attachTargetPersistenceAck, SOURCE_WORKER_BOOTSTRAP, spawnBunScript, spawnNodeTsScript } from './ts-runner.js';
 
 /** Upper bound for module loading alone; never part of a test's functional budget. */
 export const SOURCE_WORKER_LOAD_TIMEOUT_MS = 30_000;
-
-const BOOTSTRAP = fileURLToPath(new URL('./source-worker-bootstrap.ts', import.meta.url));
 
 export interface LoadingSourceWorker {
   child: ChildProcess;
@@ -39,8 +37,8 @@ export function spawnLoadedSourceWorker(
 ): LoadingSourceWorker {
   const { runtime = 'node', ...spawnOptions } = options;
   const child = runtime === 'bun'
-    ? spawnBunScript(BOOTSTRAP, [], spawnOptions)
-    : spawnNodeTsScript(BOOTSTRAP, [], spawnOptions);
+    ? spawnBunScript(SOURCE_WORKER_BOOTSTRAP, [], spawnOptions)
+    : spawnNodeTsScript(SOURCE_WORKER_BOOTSTRAP, [], spawnOptions);
   attachTargetPersistenceAck(child);
   const loaded = new Promise<void>((resolveLoaded, rejectLoaded) => {
     const onMessage = (message: unknown): void => {

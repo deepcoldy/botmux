@@ -19,7 +19,6 @@ function cfg(overrides: Record<string, unknown> = {}): any {
   return {
     enabled: true,
     targets: [{ openId: 'ou_target' }],
-    topicGroups: true,
     ...overrides,
   };
 }
@@ -51,25 +50,11 @@ describe('resolveSubstituteCardControl', () => {
     expect(resolveSubstituteCardControl(APP, CHAT, 'group', cfg({ chats: [CHAT] }))).toEqual({ enabled: true });
   });
 
-  it('topicGroups=false: shows only for a strictly known flat group', () => {
-    const disabledTopics = cfg({ topicGroups: false });
-    mockGetCachedChatModeStrict.mockReturnValue('group');
-    expect(resolveSubstituteCardControl(APP, CHAT, 'group', disabledTopics)).toEqual({ enabled: true });
-
-    mockGetCachedChatModeStrict.mockReturnValue('topic');
-    expect(resolveSubstituteCardControl(APP, CHAT, 'group', disabledTopics)).toBeUndefined();
-
-    mockGetCachedChatModeStrict.mockReturnValue(undefined);
-    expect(resolveSubstituteCardControl(APP, CHAT, 'group', disabledTopics)).toBeUndefined();
-
-    mockGetCachedChatModeStrict.mockReturnValue('p2p');
-    expect(resolveSubstituteCardControl(APP, CHAT, 'group', disabledTopics)).toBeUndefined();
-  });
-
-  it('topicGroups enabled: shows for group, topic and unknown strict cache', () => {
+  it('shows for group, topic and unknown strict cache even with the removed raw switch', () => {
+    const legacy = cfg({ topicGroups: false });
     for (const mode of ['group', 'topic', undefined]) {
       mockGetCachedChatModeStrict.mockReturnValue(mode as any);
-      expect(resolveSubstituteCardControl(APP, CHAT, 'group', cfg())).toEqual({ enabled: true });
+      expect(resolveSubstituteCardControl(APP, CHAT, 'group', legacy)).toEqual({ enabled: true });
     }
   });
 
