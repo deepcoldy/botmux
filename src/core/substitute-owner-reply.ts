@@ -4,8 +4,8 @@ import { PersonalSubstituteReminders, reminderEligible } from './personal-substi
 import { sanitizePersonalAnswer, signedPersonalText } from './personal-substitute-sanitize.js';
 import { personalFlatMarkdown } from './personal-substitute-card.js';
 import { outputDeliveryJournal, type PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
-import { matchesPersonalPeer, planPersonalReplyForAdmission, samePersonalTarget } from './personal-substitute-reply-plan.js';
-import type { BotConfig } from '../bot-registry.js';
+import { matchesPersonalPeer, personalBridgeAudience, planPersonalReplyForAdmission, samePersonalTarget } from './personal-substitute-reply-plan.js';
+import { getBot, type BotConfig } from '../bot-registry.js';
 import type { GlobalConfig } from '../global-config.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import { appendOwnerSendSignature } from './owner-send-signature.js';
@@ -20,7 +20,10 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, t
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PROGRESS_REMINDER_SEC,
+  hasFixedSelfChatSignature,
+  requiresPersonalSubstitutePrefix,
   personalSubstituteNativeP2pActive,
+  personalSubstituteNativeGroupActive,
   personalSubstituteScopeRejection,
   personalSubstituteTransport,
   tieredForScene,
@@ -40,6 +43,7 @@ import {
   type OwnerBotUserDeps,
 } from './owner-bot-user-send.js';
 import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.js';
+import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 
 export class SubstituteOwnerSendError extends Error {
@@ -56,7 +60,7 @@ export class SubstituteOwnerSendError extends Error {
 }
 
 export interface SubstituteOwnerFinalInput {
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion' | 'guestToolPolicy'>;
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion' | 'nativeOwnerSendEnabled' | 'guestToolPolicy'>;
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
   sessionId: string;
   chatId: string;
@@ -125,6 +129,15 @@ export function substituteOwnerTextRequestExceedsLimit(input: SubstituteOwnerFin
   return substituteOwnerTextRequestBytes(input) > PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES;
 }
 
+function liveNativeOwnerSendBotConfig(bot: SubstituteOwnerFinalInput['bot']): { nativeOwnerSendEnabled?: boolean } {
+  if (bot.nativeOwnerSendEnabled === false) return bot;
+  try {
+    return getBot(bot.larkAppId).config;
+  } catch {
+    return bot;
+  }
+}
+
 /** Automatic final-answer transport for substitute mode. Plugin selection is
  * entirely capability based; no bridge plugin id is baked into Botmux. */
 function assertOwnerSendEnabled(
@@ -157,14 +170,21 @@ function assertOwnerSendEnabled(
     const bridge = input.ownerPolicy.personalBridge;
     const source = bridge?.source;
     const nativeP2p = input.ownerPolicy.transport === 'private-bot' || source?.nativeP2p === true;
-    if (nativeP2p) {
+    const nativeGroup = source?.nativeGroup === true;
+    const nativeDirect = nativeP2p || nativeGroup;
+    if (nativeDirect) {
+      if (input.ownerPolicy.transport === 'private-bot'
+          && !evaluateNativeOwnerSendGate(liveNativeOwnerSendBotConfig(input.bot), 'personal_substitute_private_bot').allowed) {
+        throw new SubstituteOwnerSendError('native_owner_send_disabled');
+      }
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
       const owner = personalSubstituteNativeP2pOwner({ targets });
       const chatIds = new Set([input.chatId, bridge?.providerChatId,
         bridge?.openChatId].filter((id): id is string => !!id));
       const matches = (configured: readonly string[] | undefined) =>
         configured?.some(chatId => chatIds.has(chatId)) === true;
-      if (!personalSubstituteNativeP2pActive(personal)
+      if ((nativeP2p && !personalSubstituteNativeP2pActive(personal))
+          || (nativeGroup && (!personalSubstituteNativeGroupActive(personal) || source?.chatType !== 'group'))
           || (input.ownerPolicy.transport === 'platform' && personalSubstituteTransport(personal) !== 'platform')
           || !owner?.openId || owner.openId !== input.ownerPolicy.personalOwner?.openId
           || matches(personal.excludedChats)
@@ -177,14 +197,15 @@ function assertOwnerSendEnabled(
     // A grant can outlive a scene, ingress or chat policy edit.
     const chatIds = [...new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
       .filter((id): id is string => !!id))];
-    const separateDm = personal.dmScope !== undefined && personal.dmScope !== 'inherit';
-    if (bridge && separateDm && !source) throw new SubstituteOwnerSendError('inbound_changed');
-    if ((input.ownerPolicy.transport === 'platform' || (bridge && separateDm))
-        && (personalSubstituteScopeRejection(personal, source?.chatType ?? 'group', input.chatId, chatIds, source?.ownerSelfChat === true)
+    if ((input.ownerPolicy.transport === 'platform' || bridge)
+        && (personalSubstituteScopeRejection(personal, source?.chatType ?? 'group', input.chatId, chatIds)
           || (source?.chatType === 'group' && usesAllInternalGroups(personal) && source.internal !== true))) {
       throw new SubstituteOwnerSendError('not_enabled');
     }
     if (input.ownerPolicy.transport === 'platform') {
+      if (!evaluateNativeOwnerSendGate(liveNativeOwnerSendBotConfig(input.bot), 'personal_substitute_platform').allowed) {
+        throw new SubstituteOwnerSendError('native_owner_send_disabled');
+      }
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
       if (personal.tieredAccessEnabled) {
         const owner = input.ownerPolicy.personalOwner;
@@ -193,7 +214,7 @@ function assertOwnerSendEnabled(
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
       }
-      if (!nativeP2p) {
+      if (!nativeDirect) {
         const route = personalSubstituteInboundRoute(personal, source?.chatType ?? 'group');
         if (source ? route !== 'plugin' : route !== 'bot-ws') {
           throw new SubstituteOwnerSendError('inbound_changed');
@@ -205,6 +226,14 @@ function assertOwnerSendEnabled(
             && (!owner.openId || t.openId === owner.openId))) {
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
+        if (source.unprefixedRequest && (nativeDirect || source.prefixedRequest || !source.internal || !source.replyTarget
+            || !source.reactionPluginId || !source.senderOpenId || boundOwner(targets) !== owner.openId
+            || personal.allowExternal || requiresPersonalSubstitutePrefix(personal, source.chatType)
+            || (source.ownerSelfChat ? source.senderOpenId !== owner.openId || !hasFixedSelfChatSignature(personal)
+              || input.ownerPolicy.ownerSendSignature !== (personal.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE)
+              : source.senderOpenId === owner.openId || (source.chatType === 'p2p' && !source.p2pPeer)))) {
+          throw new SubstituteOwnerSendError('inbound_changed');
+        }
         if (source.replyTarget) {
           const planned = source.chatMode && planPersonalReplyForAdmission(personal, {
             ...source, chatId: input.chatId, chatMode: source.chatMode,
@@ -214,23 +243,20 @@ function assertOwnerSendEnabled(
             throw new SubstituteOwnerSendError('reply_target_mismatch');
           }
         }
-        if (!nativeP2p && (source.p2pPeer
-            || (source.chatType === 'p2p' && personal.dmScope === 'all_internal_human' && !source.ownerSelfChat))) {
-          const dmPeerScopeAllowed = source.ownerSelfChat === true
-            || personal.dmScope === 'all_internal_human'
-            || personal.dmScope === 'allowlist'
-            || personal.dmScope === undefined
-            || personal.dmScope === 'inherit';
-          if (source.chatType !== 'p2p' || !source.internal || bridge.providerChatId !== input.chatId
+        if (!nativeDirect && (source.p2pPeer
+            || (source.chatType === 'p2p' && personal.enableDm !== false && !source.ownerSelfChat))) {
+          const audience = personalBridgeAudience(source, personal.allowExternal === true);
+          if (source.chatType !== 'p2p' || !audience || bridge.providerChatId !== input.chatId
               || (bridge.openChatId && bridge.openChatId !== input.chatId)
-              || boundOwner(targets) !== owner.openId || !dmPeerScopeAllowed
-              || !matchesPersonalPeer(source.p2pPeer, input.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat)) {
+              || boundOwner(targets) !== owner.openId
+              || !matchesPersonalPeer(source.p2pPeer, input.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat, {
+                external: audience === 'external', allowExternal: personal.allowExternal === true,
+              })) {
             throw new SubstituteOwnerSendError('not_enabled');
           }
         }
         if (source.ownerSelfChat) {
           if (!owner.openId || boundOwner(targets) !== owner.openId) throw new SubstituteOwnerSendError('owner_identity_unavailable');
-          if (personal.dmScope !== 'all_internal_human' && personal.enableDm === false) throw new SubstituteOwnerSendError('not_enabled');
           if (source.chatType !== 'p2p' || (!source.replyTarget && input.target.mode !== (personal.dmReplyMode ?? 'plain'))
               || (input.target.mode === 'plain' && input.target.chatId !== input.chatId)
               || bridge.providerChatId !== input.chatId || (bridge.openChatId && bridge.openChatId !== input.chatId)) {
@@ -244,16 +270,6 @@ function assertOwnerSendEnabled(
       for (const chatId of chatIds) {
         if (!isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
             || (source && isPersonalSubstituteChatPaused(input.bot.larkAppId, chatId))) {
-          throw new SubstituteOwnerSendError('not_enabled');
-        }
-      }
-      if (input.ownerPolicy.ownerCommand) {
-        if ((!personal.tieredAccessEnabled && personal.readOnlyTools === false) || personal.ownerCommandEnabled === false
-            || !personal.ownerCommandChats?.some(id => chatIds.includes(id))
-            || personal.ignoreMentionsBetweenTargets === true
-            || targets.length !== 1 || !targets[0].openId || targets[0].appId
-            || personal.ignoredSenderOpenIds?.includes(targets[0].openId)
-            || targets[0].openId !== input.ownerPolicy.personalOwner?.openId) {
           throw new SubstituteOwnerSendError('not_enabled');
         }
       }
@@ -420,7 +436,9 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     try {
       // An outbox reply can outlive the authorization checked on save. Probe
       // the frozen owner, then still require the exact scoped grant below.
-      const checkCapabilities = personal
+      // Native P2P is authenticated owner intake, not the all-human guest lane;
+      // its exact scoped requestGrant below remains the send authority.
+      const checkCapabilities = personal && source?.nativeP2p !== true
         && tieredForScene(personal, source?.chatType ?? 'group') ? async () => {
         assertDeliveryCurrent();
         const transport = input.bot.larkTransport;
@@ -490,7 +508,8 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     const outcome = await gateway.send('lark', ownerSendPayload(input), {
       enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
       ...(input.signal ? { signal: input.signal } : {}),
-      beforeSend,
+      // Keep the bridge cancellation signal out of the provider identity slot.
+      beforeSend: () => beforeSend(),
     });
     if (!outcome.ok) {
       if (outcome.providerAttempted !== true) reportNotDelivered();

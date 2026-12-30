@@ -2,6 +2,7 @@ import type React from 'react';
 import { useState } from 'react';
 import { t } from '../ui.js';
 import { useDashboardLocale } from '../react-hooks.js';
+import { selectLocalizedCardText } from './native-owner-draft.js';
 import { renderFeishuMarkdownHtml } from './markdown.js';
 import { FeishuImageThumb, type LightboxImage } from './FeishuMediaRenderer.js';
 import {
@@ -557,7 +558,7 @@ export function FeishuCardRenderer(props: {
 }): React.JSX.Element {
   const card = props.card;
   const locale = useDashboardLocale();
-  const localized = (locale === 'en' && card?.localizedText?.en) || card?.localizedText?.default;
+  const localized = selectLocalizedCardText(card, locale);
   const ctx: CardRenderContext = {
     sessionId: props.sessionId,
     messageId: props.messageId,

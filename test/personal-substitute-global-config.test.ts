@@ -55,6 +55,25 @@ describe('personalSubstitute global persistence', () => {
     expect(raw.personalSubstitute.transport).toBe('platform');
   });
 
+  it('strips residual retired keys on save while preserving future keys', () => {
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    Object.assign(raw.personalSubstitute, {
+      dmScope: 'owner_self_only', ownerCommandEnabled: false, ownerCommandChats: ['oc_retired'],
+      ownerCommandPrefixes: ['!'], topicGroups: true, topicActiveSessionTrigger: false,
+    });
+    writeFileSync(path, JSON.stringify(raw));
+
+    expect(() => readGlobalConfig({ fresh: true, strict: true })).not.toThrow();
+    writePersonalSubstituteConfig({ enabled: false, customPrompt: 'Updated' });
+    const saved = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(saved.personalSubstitute).toMatchObject({ enabled: false, customPrompt: 'Updated' });
+    expect(saved.personalSubstitute.futureNested).toEqual({ keep: true });
+    for (const key of [
+      'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
+      'topicGroups', 'topicActiveSessionTrigger',
+    ]) expect(saved.personalSubstitute).not.toHaveProperty(key);
+  });
+
   it('retains the valid unique target when a later hand edit is semantically invalid', () => {
     writePersonalSubstituteConfig({
       enabled: true,

@@ -263,6 +263,28 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
   let previousGlobalConfig: string | undefined;
 
   const persistedBot = () => JSON.parse(readFileSync(configPath, 'utf8'))[0] as Record<string, unknown>;
+  it('round-trips the opt-in Codex adopt history directory without changing the launch home', async () => {
+    const home = join(dir, 'desktop');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(join(home, 'sessions'), { recursive: true });
+    const save = (fields: Record<string, unknown>) =>
+      put('/api/bot-agent', JSON.stringify({ cliId: 'codex', ...fields }));
+    const written = await save({ codexAdoptHistoryDir: home + '/' });
+    expect(await written.json()).toMatchObject({ ok: true, codexAdoptHistoryDir: home });
+    expect(getBot(APP_ID).config.codexAdoptHistoryDir).toBe(home);
+    expect(loadBotConfigs()[0].codexAdoptHistoryDir).toBe(home);
+    expect(persistedBot().cliConfigDir).toBeUndefined();
+    expect((await save({})).status).toBe(200); // Older clients preserve the field.
+    expect(persistedBot().codexAdoptHistoryDir).toBe(home);
+    for (const invalid of ['relative', join(home, 'sessions'), join(dir, 'missing')]) {
+      expect((await save({ codexAdoptHistoryDir: invalid })).status).toBe(400);
+      expect(persistedBot().codexAdoptHistoryDir).toBe(home);
+    }
+    expect(persistedBot().cliConfigDir).toBeUndefined();
+    expect(await (await save({ codexAdoptHistoryDir: null })).json()).toMatchObject({ ok: true, codexAdoptHistoryDir: null });
+    expect(persistedBot()).not.toHaveProperty('codexAdoptHistoryDir');
+    expect(getBot(APP_ID).config.codexAdoptHistoryDir).toBeUndefined();
+  });
   const put = (path: string, body?: string) => fetch(`http://127.0.0.1:${handle!.port}${path}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },

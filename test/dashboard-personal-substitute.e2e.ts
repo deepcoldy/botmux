@@ -89,6 +89,8 @@ describe('AI Twin settings visual evidence', () => {
     writeFileSync(join(dir, '.env'), '');
     writeFileSync(config, JSON.stringify({ personalSubstitute: {
       enabled: false, transport: 'platform', triggerPrefixes: ['ask'], targets: [{ openId: 'ou_fixture', unionId: 'on_fixture' }],
+      dmScope: 'inherit', ownerCommandEnabled: false, ownerCommandChats: ['oc_retired'],
+      ownerCommandPrefixes: ['!'], topicGroups: true, topicActiveSessionTrigger: true,
     } }));
     writeFileSync(html, await (await fetch(origin)).text());
     const token = loadOrCreatePersistedToken(join(dir, '.dashboard-token'));
@@ -118,16 +120,25 @@ describe('AI Twin settings visual evidence', () => {
         if (first) await page.goto(base + '/?loopback=1');
         else await page.reload();
         const response = await page.request.get(base + '/api/settings');
-        expect((await response.json()).settings.personalSubstitute.replyFormat).toBe(expected);
+        const personal = (await response.json()).settings.personalSubstitute;
+        expect(personal.replyFormat).toBe(expected);
+        for (const key of [
+          'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
+          'topicGroups', 'topicActiveSessionTrigger',
+        ]) expect(personal).not.toHaveProperty(key);
         await forceAllContentVisible(page);
         await expect.poll(() => format.inputValue({ timeout: 5000 })).toBe(expected);
       };
       await load('post', true);
+      await openAdvanced(page);
       expect(await reminder.inputValue()).toBe('0');
       await reminder.fill('7201');
+      await closeAdvanced(page);
       expect(await page.getByTestId('personal-substitute-save').isDisabled()).toBe(true);
       for (const [value, seconds] of [['card', '300'], ['post', '0'], ['legacy', '7200']]) {
+        await openAdvanced(page);
         await reminder.fill(seconds);
+        await closeAdvanced(page);
         await format.selectOption(value);
         expect(await format.inputValue()).toBe(value);
         const [saved] = await Promise.all([
@@ -135,7 +146,12 @@ describe('AI Twin settings visual evidence', () => {
           page.getByTestId('personal-substitute-save').click({ timeout: 5000 }),
         ]);
         expect(saved.status(), (await saved.json()).error).toBe(200);
-        expect(JSON.parse(readFileSync(config, 'utf8')).personalSubstitute.replyFormat).toBe(value);
+        const persisted = JSON.parse(readFileSync(config, 'utf8')).personalSubstitute;
+        expect(persisted.replyFormat).toBe(value);
+        for (const key of [
+          'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
+          'topicGroups', 'topicActiveSessionTrigger',
+        ]) expect(persisted).not.toHaveProperty(key);
         await load(value);
         expect(await reminder.inputValue()).toBe(seconds);
         expect(JSON.parse(readFileSync(config, 'utf8')).personalSubstitute.progressReminderSec).toBe(Number(seconds));
@@ -144,7 +160,9 @@ describe('AI Twin settings visual evidence', () => {
         const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
         if (value === 'card' && output) {
           mkdirSync(output, { recursive: true });
+          await openAdvanced(page);
           await reminder.locator('..').screenshot({ path: join(output, 'reminder_settings.png') });
+          await closeAdvanced(page);
           await format.locator('..').screenshot({ path: join(output, 'reply-format.png') });
         }
       }
@@ -173,8 +191,12 @@ describe('AI Twin settings visual evidence', () => {
       }, revision);
       await refresh('updated');
       await expect.poll(() => signature.inputValue()).toBe('updated');
-      expect(await page.getByTestId('personal-substitute-ownerCommandChats').inputValue()).toBe('oc_demo_engineering');
-      expect(await page.getByTestId('personal-substitute-ownerCommandPrefixes').inputValue()).toContain('！！');
+      await openAdvanced(page);
+      expect(await page.getByTestId('personal-substitute-owner-commands-legacy').count()).toBe(0);
+      expect(await page.getByTestId('personal-substitute-dm-legacy-scope').count()).toBe(0);
+      expect(await page.getByTestId('personal-substitute-ownerCommandChats').count()).toBe(0);
+      expect(await page.getByTestId('personal-substitute-ownerCommandPrefixes').count()).toBe(0);
+      await closeAdvanced(page);
       await signature.fill('draft');
       await refresh('latest');
       const card = page.locator('#settings-personal-substitute');
@@ -214,7 +236,7 @@ describe('AI Twin settings visual evidence', () => {
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
-      await page.goto(origin);
+      await page.goto(origin + '/?scenario=modern');
       await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
       await card.waitFor({ state: 'visible' });
@@ -223,20 +245,21 @@ describe('AI Twin settings visual evidence', () => {
       await expect.poll(() => page.locator('[data-action="toggle-personal-substitute"]').isChecked()).toBe(true);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-signature"]').inputValue())
         .toBe(DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE);
-      await expect.poll(() => page.locator('[data-testid="personal-substitute-legacy-warning"]').isVisible()).toBe(true);
+      expect(await page.locator('[data-testid="personal-substitute-legacy-warning"]').count()).toBe(0);
       expect(await page.locator('[data-testid="personal-substitute-custom-prompt"]').isVisible()).toBe(false);
       expect(await page.locator('[data-action="personal-substitute-tiered"]').count()).toBe(0);
       expect(await page.locator('[data-action="personal-substitute-read-only"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').count()).toBe(0);
       const policySummary = page.locator('[data-testid="personal-substitute-guest-policy"]:visible').first();
-      await expect.poll(() => policySummary.getAttribute('data-policy')).toBe('readonly');
+      await expect.poll(() => policySummary.getAttribute('data-policy')).toBe('tiered');
       expect(await policySummary.locator('[data-testid="personal-substitute-guest-policy-open"]').getAttribute('href'))
         .toBe('#/bot-defaults?bot=cli_demo_target&tab=security&section=guest-tool-policy');
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-count')).toBe('1');
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-inbound-count')).toBe('1');
-      // With inherited DM scope, the summary must describe all conversations.
+      // The summary describes the unified chat scope without a legacy DM mode.
       const summary = await page.getByTestId('personal-substitute-advanced-summary').textContent();
       for (const label of [zh['settings.personalSubstituteReplyModeQuote'], zh['settings.personalSubstituteChatScopeAllShort'],
-        zh['settings.personalSubstituteAdvancedMentionPrefix'], zh['settings.personalSubstituteAdvancedReadOnly']]) {
+        zh['settings.personalSubstituteAdvancedMentionPrefix'], zh['settings.personalSubstituteGuestPolicyTiered']]) {
         expect(summary).toContain(label);
       }
 
@@ -271,7 +294,7 @@ describe('AI Twin settings visual evidence', () => {
         };
       });
       expect(audit.scrollWidth).toBeLessThanOrEqual(audit.width + 1);
-      expect(audit.groups.map(group => group.name)).toEqual(['target', 'group', 'dm', 'core']);
+      expect(audit.groups.map(group => group.name)).toEqual(['target', 'group', 'dm', 'core', 'advanced']);
       for (const group of audit.groups) {
         expect(group.height, `${group.name} height`).toBeLessThan(1_200);
         expect(group.slack, `${group.name} slack`).toBeLessThan(100);
@@ -281,8 +304,10 @@ describe('AI Twin settings visual evidence', () => {
       const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
       if (output) {
         mkdirSync(output, { recursive: true });
-        await card.screenshot({ path: join(output, `ai-twin-main-${theme}.png`) });
-        await policySummary.screenshot({ path: join(output, `ai-twin-policy-readonly-${theme}.png`) });
+        const fullHeight = await card.evaluate(element => element.getBoundingClientRect().height);
+        await page.setViewportSize({ width: 1500, height: Math.ceil(fullHeight + 120) });
+        await card.screenshot({ path: join(output, `ai-twin-main-${theme}.png`), animations: 'disabled' });
+        await policySummary.screenshot({ path: join(output, `ai-twin-policy-tiered-${theme}.png`) });
       }
 
       const dialog = await openAdvanced(page);
@@ -320,6 +345,120 @@ describe('AI Twin settings visual evidence', () => {
       }
       await page.locator('[data-action="close-personal-substitute-advanced-footer"]').click();
       await dialog.waitFor({ state: 'hidden' });
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps all five simplified sections usable at 390px and captures mobile evidence', async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.goto(origin + '/?scenario=modern');
+      await forceAllContentVisible(page);
+      const card = page.locator('#settings-personal-substitute');
+      await card.waitFor({ state: 'visible' });
+      await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
+      const main = card.getByTestId('personal-substitute-main-grid');
+      expect(await main.locator(':scope > fieldset[data-group]').evaluateAll(groups =>
+        groups.map(group => group.getAttribute('data-group')))).toEqual(['target', 'group', 'dm', 'core', 'advanced']);
+      expect(await page.getByTestId('personal-substitute-advanced').isVisible()).toBe(false);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        const fullHeight = await card.evaluate(element => element.getBoundingClientRect().height);
+        await page.setViewportSize({ width: 390, height: Math.ceil(fullHeight + 100) });
+        await card.screenshot({ path: join(output, 'ai-twin-main-mobile-light.png'), animations: 'disabled' });
+      }
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('resolves sender chips by email and cached name, preserves legacy IDs, and saves normalized Open IDs', async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.goto(`${origin}/?scenario=modern`);
+      await forceAllContentVisible(page);
+      await openAdvanced(page);
+      const trusted = page.getByTestId('personal-substitute-trustedSenderOpenIds');
+      const existing = page.getByTestId('personal-substitute-trustedSenderOpenIds-chip-ou_demo_collaborator');
+      await expect.poll(() => existing.getAttribute('data-profile-state')).toBe('resolved');
+      expect(await existing.textContent()).toContain('示例协作者');
+      expect(await existing.textContent()).toContain('collaborator@example.invalid');
+      const ignored = page.getByTestId('personal-substitute-ignoredSenderOpenIds-chip-ou_demo_muted');
+      await expect.poll(() => ignored.getAttribute('data-profile-state')).toBe('resolved');
+      expect(await ignored.textContent()).toContain('示例忽略联系人');
+
+      const input = page.getByTestId('personal-substitute-trustedSenderOpenIds-input');
+      await input.fill('added@example.invalid');
+      await page.getByTestId('personal-substitute-trustedSenderOpenIds-add').click();
+      const added = page.getByTestId('personal-substitute-trustedSenderOpenIds-chip-ou_demo_added');
+      await added.waitFor({ state: 'visible' });
+      expect(await added.textContent()).toContain('新添加协作者');
+      expect(await added.textContent()).toContain('added@example.invalid');
+      await input.fill('示例新联系人');
+      await page.getByTestId('personal-substitute-trustedSenderOpenIds-add').click();
+      const named = page.getByTestId('personal-substitute-trustedSenderOpenIds-chip-ou_demo_named');
+      await named.waitFor({ state: 'visible' });
+      expect(await named.textContent()).toContain('示例新联系人');
+      expect(await page.locator('[data-testid$="-permission"]').count()).toBe(0);
+      expect(await trusted.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        await trusted.scrollIntoViewIfNeeded();
+        await trusted.screenshot({ path: join(output, 'ai-twin-sender-picker-light.png'), animations: 'disabled' });
+      }
+      await closeAdvanced(page);
+      await page.getByTestId('personal-substitute-save').click();
+      await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
+      const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
+      expect(saves[0].personalSubstitute.trustedSenderOpenIds).toEqual([
+        'ou_demo_collaborator', 'ou_demo_added', 'ou_demo_named',
+      ]);
+      expect(saves[0].personalSubstitute.ignoredSenderOpenIds).toEqual(['ou_demo_muted']);
+      const requests = await page.evaluate(() => (window as any).__personalSubstituteResolutions);
+      expect(requests.some((entry: any) => entry.body.target?.email === 'added@example.invalid')).toBe(true);
+      expect(requests.some((entry: any) => entry.body.target?.name === '示例新联系人')).toBe(true);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('shows contact-scope guidance without losing input and still allows a direct Open ID fallback', async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.goto(`${origin}/?scenario=modern&identity=denied`);
+      await openAdvanced(page);
+      const input = page.getByTestId('personal-substitute-ignoredSenderOpenIds-input');
+      await input.fill('denied@example.invalid');
+      await page.getByTestId('personal-substitute-ignoredSenderOpenIds-add').click();
+      const notice = page.getByTestId('personal-substitute-ignoredSenderOpenIds-permission');
+      await notice.waitFor({ state: 'visible' });
+      expect(await notice.textContent()).toContain('contact:user.id:readonly');
+      expect(await notice.textContent()).toContain('ou_');
+      expect(await input.inputValue()).toBe('denied@example.invalid');
+      expect(await page.getByTestId('personal-substitute-ignoredSenderOpenIds-chip-ou_demo_muted').count()).toBe(1);
+      await input.fill('ou_manual_fallback');
+      await page.getByTestId('personal-substitute-ignoredSenderOpenIds-add').click();
+      await page.getByTestId('personal-substitute-ignoredSenderOpenIds-chip-ou_manual_fallback').waitFor();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+      await closeAdvanced(page);
+      await page.getByTestId('personal-substitute-save').click();
+      await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
+      const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
+      expect(saves[0].personalSubstitute.ignoredSenderOpenIds).toEqual(['ou_demo_muted', 'ou_manual_fallback']);
       expect(errors).toEqual([]);
     } finally {
       await page.close();
@@ -514,14 +653,15 @@ describe('AI Twin settings visual evidence', () => {
   });
 });
 
-describe('AI Twin native private-Bot DM visual evidence', () => {
+describe('AI Twin native private-Bot P2P and group visual evidence', () => {
   const cases = (['light', 'dark'] as const).flatMap(theme => [
-    { scenario: 'native-ready', state: 'ready', granted: 3, theme, label: 'desktop', width: 1440, height: 1100 },
-    { scenario: 'native-unauthorized', state: 'missing', granted: 2, theme, label: 'narrow', width: 390, height: 844 },
+    { scenario: 'native-ready', state: 'ready', groupState: 'ready', granted: 3, groupGranted: 3, theme, label: 'desktop', width: 1440, height: 1100 },
+    { scenario: 'native-unauthorized', state: 'missing', groupState: 'missing', granted: 2, groupGranted: 1, theme, label: 'narrow', width: 390, height: 844 },
+    { scenario: 'native-group-upgrade', state: 'ready', groupState: 'missing', granted: 3, groupGranted: 2, theme, label: 'group-upgrade', width: 390, height: 844 },
   ] as const);
 
   it.each(cases)('renders $scenario in $theme $label without horizontal overflow', async testCase => {
-    const { scenario, state, granted, theme, width, height } = testCase;
+    const { scenario, state, groupState, granted, groupGranted, theme, width, height } = testCase;
     const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -531,8 +671,11 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
       await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
       const status = page.locator('[data-testid="personal-substitute-native-p2p-status"]');
+      const groupStatus = page.locator('[data-testid="personal-substitute-native-group-status"]');
       await status.waitFor({ state: 'visible' });
+      await groupStatus.waitFor({ state: 'visible' });
       await expect.poll(() => status.getAttribute('data-native-p2p-state')).toBe(state);
+      await expect.poll(() => groupStatus.getAttribute('data-native-group-state')).toBe(groupState);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-groupTriggerPrefixes"]').inputValue()).toBe('/group-ai');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-dmTriggerPrefixes"]').inputValue()).toBe('/dm-ai');
       expect(await page.locator('[data-action="personal-substitute-native-p2p"]').count()).toBe(0);
@@ -542,14 +685,17 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
       expect(await status.locator('[data-scope].is-ready').count()).toBe(granted);
       expect(await status.textContent()).toContain('im:message.p2p_msg:get_as_user');
       expect(await status.locator('[data-scope="im:message.send_as_user"]').count()).toBe(0);
-      expect(await status.textContent()).toContain('平台模式仅需 3 项零审批的读取/表情权限');
-      expect(await status.textContent()).toContain('复用上方中心化平台已授权的 im:message.send_as_user');
+      expect(await groupStatus.locator('[data-scope]').count()).toBe(3);
+      expect(await groupStatus.locator('[data-scope].is-ready').count()).toBe(groupGranted);
+      expect(await groupStatus.textContent()).toContain('im:message.group_msg:get_as_user');
+      expect(await groupStatus.locator('[data-scope="im:message.send_as_user"]').count()).toBe(0);
       expect(await card.textContent()).toContain('原生私聊不发送 Bot 流式/进度状态卡');
 
-      if (scenario === 'native-unauthorized') {
+      if (scenario !== 'native-ready') {
         await page.evaluate(() => { window.open = (() => null) as typeof window.open; });
-        await page.locator('[data-testid="personal-substitute-native-p2p-authorize"]').click();
-        const link = page.locator('[data-testid="personal-substitute-native-p2p-authorization-link"]');
+        const channel = scenario === 'native-group-upgrade' ? 'group' : 'p2p';
+        await page.locator(`[data-testid="personal-substitute-native-${channel}-authorize"]`).click();
+        const link = page.locator(`[data-testid="personal-substitute-native-${channel}-authorization-link"]`);
         await link.waitFor({ state: 'visible' });
         expect(await link.getAttribute('href')).toBe('https://platform.example/authorize?state=fixture');
       }
@@ -593,6 +739,7 @@ describe('AI Twin dual-transport visual evidence', () => {
     { scenario: 'platform-unauthorized', state: 'degraded', follow: false, supported: true, authorized: false, ownerComplete: true },
     { scenario: 'platform-probe-failed', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
     { scenario: 'platform-unsupported', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
+    { scenario: 'platform-unbound', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
   ] as const;
   const cases = scenarios.flatMap(scenario => (['light', 'dark'] as const).flatMap(theme => [
     { ...scenario, theme, label: 'desktop', width: 1440, height: 1200 },
@@ -611,15 +758,18 @@ describe('AI Twin dual-transport visual evidence', () => {
       const card = page.locator('#settings-personal-substitute');
       const platform = page.locator(`[data-testid="personal-substitute-platform"][data-platform-state="${state}"]`);
       await platform.waitFor({ state: 'visible' });
-      expect(await platform.getAttribute('data-platform-bound')).toBe('true');
+      expect(await platform.getAttribute('data-platform-bound')).toBe(String(scenario !== 'platform-unbound'));
       expect(await platform.getAttribute('data-platform-deployed')).toBe('true');
       expect(await platform.getAttribute('data-send-as-user')).toBe(String(supported));
       expect(await platform.getAttribute('data-user-authorized')).toBe(String(authorized));
       expect(await platform.getAttribute('data-owner-identity-complete')).toBe(String(ownerComplete));
-      expect(await platform.textContent()).toContain('不覆盖无 Bot 群和个人私聊');
+      expect(await platform.textContent()).toContain(zh['settings.personalSubstitutePlatformCoverage']);
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').count()).toBe(0);
-      expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').getAttribute('data-enabled')).toBe(String(follow));
-      if (!follow) expect(await page.locator('[data-testid="personal-substitute-follow-open"]').isVisible()).toBe(true);
+      expect(await card.getByTestId('personal-substitute-main-grid').locator('[data-testid="personal-substitute-owner-follow"]').count()).toBe(0);
+      const advanced = await openAdvanced(page);
+      expect(await advanced.locator('[data-testid="personal-substitute-owner-follow"]').getAttribute('data-enabled')).toBe(String(follow));
+      if (!follow) expect(await advanced.locator('[data-testid="personal-substitute-follow-open"]').isVisible()).toBe(true);
+      await closeAdvanced(page);
       if (!authorized) expect(await page.locator('[data-testid="personal-substitute-save"]').isDisabled()).toBe(true);
       if (scenario === 'platform-ready') {
         const toggle = card.locator('[data-action="personal-substitute-hours"]');
@@ -630,13 +780,17 @@ describe('AI Twin dual-transport visual evidence', () => {
         expect(await start.inputValue()).toBe('21:00');
         expect(await end.inputValue()).toBe('10:00');
         const groups = card.getByTestId('personal-substitute-alwaysOnChats');
+        await openAdvanced(page);
         await groups.fill('oc_example');
+        await closeAdvanced(page);
         await end.fill('09:30');
         await toggle.locator('xpath=..').click();
         expect(await end.count()).toBe(0);
         await toggle.locator('xpath=..').click();
         expect(await end.inputValue()).toBe('09:30');
+        await openAdvanced(page);
         expect(await groups.inputValue()).toBe('oc_example');
+        await closeAdvanced(page);
         const weekend = card.locator('[data-action="personal-substitute-weekend-all-day"]');
         expect(await weekend.isChecked()).toBe(false);
         await weekend.locator('xpath=..').click();
@@ -668,9 +822,16 @@ describe('AI Twin dual-transport visual evidence', () => {
         expect(await page.locator('[data-testid="personal-substitute-platform-retry"]').isVisible()).toBe(true);
         expect(await page.locator('[data-testid="personal-substitute-platform-error"]').textContent()).toContain('invalid_response');
         expect(await platform.textContent()).not.toContain('平台授权应用未开通 im:message.send_as_user');
+        expect(await page.locator('[data-testid="personal-substitute-group-reply-fallback"]').count()).toBe(0);
       }
-      if (scenario === 'platform-unsupported') {
+      if (scenario === 'platform-unsupported' || scenario === 'platform-unbound') {
+        const fallback = page.locator('[data-testid="personal-substitute-group-reply-fallback"]');
+        await fallback.waitFor({ state: 'visible' });
+        expect(await fallback.locator('[data-testid="personal-substitute-group-reply-fallback-open"]').getAttribute('href'))
+          .toBe('#/bot-defaults?bot=cli_demo_target&section=substitute');
         expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').count()).toBe(0);
+      } else {
+        expect(await page.locator('[data-testid="personal-substitute-group-reply-fallback"]').count()).toBe(0);
       }
       const geometry = await card.evaluate(element => {
         const rows = [...element.querySelectorAll<HTMLElement>('.personal-substitute-platform-probe > div')];
@@ -709,10 +870,11 @@ describe('AI Twin dual-transport visual evidence', () => {
 describe('AI Twin owner defaults and identity editing', () => {
   it('fills the selected Bot owner with zero typing and retargets the automatic identity', async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+    page.on('dialog', dialog => { void dialog.accept(); });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
-      await page.goto(`${origin}/?scenario=empty`);
+      await page.goto(`${origin}/?scenario=empty&policy=readonly`);
       await forceAllContentVisible(page);
       const toggle = page.locator('[data-action="toggle-personal-substitute"]');
       await toggle.waitFor();
@@ -799,10 +961,11 @@ describe('AI Twin owner defaults and identity editing', () => {
 
   it.each(['light', 'dark'] as const)('keeps email selected through real input, resolution and save in %s theme', async theme => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+    page.on('dialog', dialog => { void dialog.accept(); });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.stack ?? error.message));
     try {
-      await page.goto(origin);
+      await page.goto(origin + '/?policy=readonly');
       await forceAllContentVisible(page);
       await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
@@ -835,9 +998,10 @@ describe('AI Twin owner defaults and identity editing', () => {
       await expect.poll(() => resolution.textContent()).toContain('已解析为可匹配身份');
       await expect.poll(() => emailRow.locator('[data-input$=".name"]').inputValue()).toBe('示例邮箱身份');
       expect(await resolution.locator('img').evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
-      await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteResolutions.length)).toBe(1);
+      await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteResolutions
+        .filter((entry: any) => entry.body.target?.email === 'second@example.invalid').length)).toBe(1);
       const requests = await page.evaluate(() => (window as any).__personalSubstituteResolutions);
-      expect(requests[0]).toMatchObject({
+      expect(requests.find((entry: any) => entry.body.target?.email === 'second@example.invalid')).toMatchObject({
         url: '/api/bots/cli_demo_target/substitute-targets/resolve',
         body: { target: { email: 'second@example.invalid' } },
       });

@@ -15,6 +15,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/substitute-mode-store.js';
+import { migratePersonalSubstitute } from '../src/services/personal-substitute-migration.js';
+import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
+import { readGlobalConfig, writePersonalSubstituteConfig } from '../src/global-config.js';
 
 async function freshModules() {
   registry.__testOnly_resetBotRegistry();
@@ -68,8 +71,6 @@ describe('substitute-mode store', () => {
       expect(r.substituteMode).toEqual({
         enabled: true,
         disclosure: 'none',
-        topicGroups: true,
-        topicActiveSessionTrigger: true,
         targets: [
           { userId: 'u_alice', name: 'Alice' },
           { openId: 'ou_bob', email: 'bob@example.com' },
@@ -77,6 +78,28 @@ describe('substitute-mode store', () => {
       });
     }
     expect(readConfig().substituteMode).toEqual(registry.getBot('app_default').config.substituteMode);
+  });
+
+  it('strips retired topic keys while preserving future fields in the locked raw block', async () => {
+    writeConfig({
+      substituteMode: {
+        enabled: false, targets: [{ openId: 'ou_existing' }],
+        topicGroups: { malformed: true }, topicActiveSessionTrigger: ['malformed'],
+        futureNested: { keep: true },
+      },
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const result = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_new' }],
+    });
+    expect(result.ok).toBe(true);
+    const saved = readConfig().substituteMode;
+    expect(saved).toMatchObject({ enabled: true, targets: [{ openId: 'ou_new' }] });
+    expect(saved.futureNested).toEqual({ keep: true });
+    expect(saved).not.toHaveProperty('topicGroups');
+    expect(saved).not.toHaveProperty('topicActiveSessionTrigger');
   });
 
   it('persists owner delivery, read-only policy and signature across a reload', async () => {
@@ -161,7 +184,7 @@ describe('substitute-mode store', () => {
     });
     expect(r).toEqual({
       ok: true,
-      substituteMode: { enabled: false, disclosure: 'prefix', topicGroups: true, topicActiveSessionTrigger: true, targets: [{ openId: 'ou_bob', name: 'Bob' }] },
+      substituteMode: { enabled: false, disclosure: 'prefix', targets: [{ openId: 'ou_bob', name: 'Bob' }] },
     });
     expect(readConfig().substituteMode.enabled).toBe(false);
 
@@ -172,8 +195,6 @@ describe('substitute-mode store', () => {
     expect(reloaded.registry.getBot('app_default').config.substituteMode).toEqual({
       enabled: false,
       disclosure: 'prefix',
-      topicGroups: true,
-      topicActiveSessionTrigger: true,
       targets: [{ openId: 'ou_bob', name: 'Bob' }],
     });
   });
@@ -267,40 +288,34 @@ describe('substitute-mode store', () => {
     expect(readConfig().substituteMode).toBeUndefined();
   });
 
-  it('话题群开关：显式 false 才关，缺省/其它值一律落回开', async () => {
-    writeConfig();
+  it('ignores removed topic keys on load and strips them on the next save', async () => {
+    const legacy = {
+      enabled: true,
+      targets: [{ openId: 'ou_bob', name: 'Bob' }],
+      topicGroups: false,
+      topicActiveSessionTrigger: false,
+    };
+    writeConfig({ substituteMode: legacy });
     const { registry, store } = await freshModules();
     registry.loadBotConfigs().forEach(c => registry.registerBot(c));
 
-    // 显式关：持久化并在重载后保持 false。
-    const r = await store.updateBotSubstituteMode('app_default', {
-      enabled: true,
-      targets: [{ openId: 'ou_bob', name: 'Bob' }],
-      topicGroups: false,
-      topicActiveSessionTrigger: false,
-    });
+    const loaded = registry.getBot('app_default').config.substituteMode;
+    expect(loaded).toEqual({ enabled: true, disclosure: 'prefix', targets: legacy.targets });
+    expect(loaded).not.toHaveProperty('topicGroups');
+    expect(loaded).not.toHaveProperty('topicActiveSessionTrigger');
+
+    const r = await store.updateBotSubstituteMode('app_default', readConfig().substituteMode);
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(r.substituteMode?.topicGroups).toBe(false);
-      expect(r.substituteMode?.topicActiveSessionTrigger).toBe(false);
+      expect(r.substituteMode).not.toHaveProperty('topicGroups');
+      expect(r.substituteMode).not.toHaveProperty('topicActiveSessionTrigger');
     }
+    expect(readConfig().substituteMode).toEqual({ enabled: true, disclosure: 'prefix', targets: legacy.targets });
+
     const reloaded = await freshModules();
     reloaded.registry.loadBotConfigs().forEach(c => reloaded.registry.registerBot(c));
-    expect(reloaded.registry.getBot('app_default').config.substituteMode).toMatchObject({
-      topicGroups: false,
-      topicActiveSessionTrigger: false,
-    });
-
-    // 旧客户端 PUT（不带字段）→ 缺省开，不残留旧 false。
-    const r2 = await reloaded.store.updateBotSubstituteMode('app_default', {
-      enabled: true,
-      targets: [{ openId: 'ou_bob', name: 'Bob' }],
-    });
-    expect(r2.ok).toBe(true);
-    if (r2.ok) {
-      expect(r2.substituteMode?.topicGroups).toBe(true);
-      expect(r2.substituteMode?.topicActiveSessionTrigger).toBe(true);
-    }
+    expect(reloaded.registry.getBot('app_default').config.substituteMode)
+      .toEqual({ enabled: true, disclosure: 'prefix', targets: legacy.targets });
   });
 
   it('preserves substitute steer across older clients and clears it independently', async () => {
@@ -359,6 +374,74 @@ describe('substitute-mode store', () => {
     expect(readConfig()).not.toHaveProperty('substituteTopicSessions');
     expect(reloaded.registry.getBot('app_default').config.substituteIntentPlugin).toBeUndefined();
     expect(reloaded.registry.getBot('app_default').config.substituteTopicSessions).toBeUndefined();
+  });
+
+  it('preserves omitted legacy fields from the latest locked block and still allows explicit store cleanup', async () => {
+    writeConfig({
+      substituteMode: {
+        enabled: true, targets: [{ openId: 'ou_owner' }],
+        replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy',
+      },
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const saved = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }], keywords: ['after'],
+    });
+    expect(saved).toMatchObject({ ok: true, substituteMode: {
+      replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy', keywords: ['after'],
+    } });
+    expect(readConfig().substituteMode).toMatchObject({
+      replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy',
+    });
+
+    const cleared = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }],
+      replyAsOwner: false, readOnlyTools: false, ownerSendSignature: '',
+    });
+    expect(cleared.ok).toBe(true);
+    for (const key of ['replyAsOwner', 'readOnlyTools', 'ownerSendSignature']) {
+      expect(readConfig().substituteMode).not.toHaveProperty(key);
+      expect(registry.getBot('app_default').config.substituteMode).not.toHaveProperty(key);
+    }
+  });
+
+  it('does not resurrect owner delivery when an old editor saves after migration and global disable', async () => {
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', `${configPath}.global.json`);
+    writeConfig({
+      larkAppId: 'cli_default',
+      substituteMode: {
+        enabled: true, targets: [{ openId: 'ou_owner' }],
+        replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy',
+      },
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const migrated = await migratePersonalSubstitute({ targetBotAppId: 'cli_default' });
+    expect(migrated.failed).toEqual([]);
+    expect(readConfig().substituteMode).not.toHaveProperty('replyAsOwner');
+
+    // The new editor omits read-only legacy fields. The locked store must read
+    // the post-migration state rather than any props captured before migration.
+    const saved = await store.updateBotSubstituteMode('cli_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }], keywords: ['after-migration'],
+    });
+    expect(saved.ok).toBe(true);
+    expect(readConfig().substituteMode).toMatchObject({
+      keywords: ['after-migration'], readOnlyTools: true, ownerSendSignature: '— legacy',
+    });
+    expect(readConfig().substituteMode).not.toHaveProperty('replyAsOwner');
+
+    writePersonalSubstituteConfig({ ...migrated.config, enabled: false });
+    const effective = composeEffectiveSubstituteMode(
+      'cli_default', readConfig().substituteMode,
+      readGlobalConfig({ fresh: true }).personalSubstitute,
+      registry.getBot('cli_default').config,
+    );
+    expect(effective?.replyAsOwner).not.toBe(true);
+    expect(effective?.keywords).toEqual(['after-migration']);
   });
 
   it('rejects a forged intent plugin id instead of persisting it', async () => {

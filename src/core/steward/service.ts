@@ -26,6 +26,7 @@ import {
   type AckOwnerIdentity,
   type MessageAckView,
 } from './message-ack.js';
+import { evaluateNativeOwnerSendGate } from '../native-owner-send-policy.js';
 
 const SEND_TEXT_MAX_BYTES = 128 * 1024;
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
@@ -75,7 +76,7 @@ export interface StewardAckProbe {
   record?: MessageAckView;
 }
 
-export type StewardHostBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'steward'>;
+export type StewardHostBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'steward' | 'nativeOwnerSendEnabled'>;
 
 export interface StewardRequestContext {
   sessionId: string;
@@ -336,7 +337,7 @@ function parseMessages(body: Record<string, unknown>): StewardMessagesRequest {
 function sendFailure(outcome: Extract<OwnerPlatformSendOutcome, { ok: false }>, credentialsUrl: string | null): never {
   const code = outcome.code === 'platform_not_deployed' ? 'platform_send_as_user_unsupported' : outcome.code;
   const status = code === 'text_too_large' ? 413
-    : code === 'owner_not_authorized' || code === 'owner_not_teammate' || code === 'steward_session_required' ? 403
+    : code === 'owner_not_authorized' || code === 'owner_not_teammate' || code === 'steward_session_required' || code === 'native_owner_send_disabled' ? 403
       : code === 'platform_send_as_user_unsupported' ? 501
         : code === 'platform_unbound' || code === 'credential_grant_unavailable' ? 503
           : code === 'mention_bot_lookup_failed' || code === 'steward_send_timeout' ? 502
@@ -416,6 +417,8 @@ export class StewardHostService {
 
   private prepareSend(request: StewardSendRequest, ctx: StewardRequestContext) {
     const { bot } = this.authority(ctx);
+    const gate = evaluateNativeOwnerSendGate(bot, 'steward');
+    if (!gate.allowed) fail(gate.code, 403, { providerAttempted: false });
     const owner = this.readSessionOwner(ctx);
     if (!owner) fail('owner_identity_unavailable', 403);
     const signature = normalizeOwnerSendSignature(bot.steward?.ownerSendSignature ?? '');
@@ -454,7 +457,11 @@ export class StewardHostService {
     const ownerSnapshot = JSON.stringify(owner);
     const assertAuthority = (): void => {
       ctx.assertCurrent();
-      this.authority(ctx);
+      const current = this.authority(ctx);
+      const liveGate = evaluateNativeOwnerSendGate(current.bot, 'steward');
+      if (!liveGate.allowed) {
+        throw Object.assign(new Error(liveGate.code), { code: liveGate.code });
+      }
       if (ownerSnapshot !== JSON.stringify(this.readSessionOwner(ctx))) {
         throw Object.assign(new Error('steward_authority_changed'), { code: 'steward_authority_changed' });
       }
@@ -474,7 +481,7 @@ export class StewardHostService {
   private async sendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
     const { bot, owner, signature, safeBody, canonicalText } = this.prepareSend(request, ctx);
     const readOwner = (): { openId?: string; unionId?: string } | null | undefined => this.readSessionOwner(ctx);
-    const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature]);
+    const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature, bot.nativeOwnerSendEnabled === false]);
     const requestKey = `${ctx.sessionId}\0${request.clientRequestId}`;
     const fingerprint = createHash('sha256').update(JSON.stringify({
       bot: bot.larkAppId, owner, target: [request.chatId ?? '', request.replyToMessageId ?? '', request.replyInThread],
@@ -517,8 +524,11 @@ export class StewardHostService {
       const current = this.authority(ctx);
       const currentOwner = readOwner();
       const currentSignature = normalizeOwnerSendSignature(current.bot.steward?.ownerSendSignature ?? '');
+      if (!evaluateNativeOwnerSendGate(current.bot, 'steward').allowed) {
+        throw Object.assign(new Error('native_owner_send_disabled'), { code: 'native_owner_send_disabled' });
+      }
       if (snapshot !== JSON.stringify([
-        current.bot.larkAppId, currentOwner?.openId ?? '', currentOwner?.unionId ?? '', currentSignature,
+        current.bot.larkAppId, currentOwner?.openId ?? '', currentOwner?.unionId ?? '', currentSignature, current.bot.nativeOwnerSendEnabled === false,
       ])) {
         throw Object.assign(new Error('steward_authority_changed'), { code: 'steward_authority_changed' });
       }

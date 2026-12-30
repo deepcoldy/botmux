@@ -299,15 +299,18 @@ describe('XPI switch — adoption semantics against the real authority', () => {
 });
 
 describe('XPI switch — daemon.ts ingress gates (source-pinned)', () => {
-  // 源码结构护栏(K3)：同上（#1424），daemon 入口侧的两道关闭闸：开关是分流条件里先于任何身份比较的合取项；
+  // 源码结构护栏(K3)：同上（#1424），daemon 入口侧的两道关闭闸：开关经纯函数
+  // shouldDivertCrossPrincipalInput 的 enabled 实参传入（纯函数另有行为测试），
   // 关闭时 worker 回来的身份拒绝一律交回 worker-pool 重投，绝不暂存——关闭态下暂存记录没有出口，消息会滞留。
-  // daemon.ts 是进程入口，没有行为 seam。
+  // daemon.ts 是进程入口，完整路由没有行为 seam。
   it('never diverts or stages a second principal while the switch is off', () => {
     const activeAt = daemonSource.indexOf('const activePrincipalTurn = ds.activeInteractiveTurn;');
     expect(activeAt).toBeGreaterThan(-1);
-    const switchAt = daemonSource.indexOf('config.crossPrincipalInterruption', activeAt);
-    expect(switchAt).toBeGreaterThan(activeAt);
-    expect(switchAt).toBeLessThan(daemonSource.indexOf('sameTrustedPrincipal(', activeAt));
+    const diversionAt = daemonSource.indexOf('shouldDivertCrossPrincipalInput({', activeAt);
+    expect(diversionAt).toBeGreaterThan(activeAt);
+    const switchAt = daemonSource.indexOf('enabled: config.crossPrincipalInterruption', diversionAt);
+    expect(switchAt).toBeGreaterThan(diversionAt);
+    expect(switchAt).toBeLessThan(daemonSource.indexOf('serialGroupInput,', diversionAt));
 
     const start = daemonSource.indexOf('onOrdinaryImInputRejected(ds, context) {');
     expect(start).toBeGreaterThan(-1);

@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -9,7 +11,6 @@ import {
 import { Cron } from 'croner';
 import { nextCronAfter } from '../../utils/cron-time.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from '../../core/schedule-result-targets.js';
-import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
 import { parseEnglishSchedule } from '../../core/schedule-english-nl.js';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
@@ -49,22 +50,32 @@ import {
   buildExpressionFromVisual,
   cloneScheduleName,
   defaultScheduleBuilderState,
+  describeScheduleRule,
+  filterBatchRunnableSchedules,
   filterSchedules,
   formatScheduleRelativeTime,
   isOnceScheduleExpired,
+  isScheduleOnceFinished,
+  parseChineseScheduleRule,
+  parseChineseTimeHM,
   parseExpressionToVisual,
+  partitionSelectedSchedules,
   planCloneForwardConfig,
   previewNextScheduleRuns,
   reconcileBotSwitchChats,
+  runWithConcurrency,
   scheduleBotKey,
   summarizeBatchOutcome,
   summarizeSchedulePrompt,
+  type BatchRunSkipReason,
+  type BatchRunnablePartition,
   type ScheduleBuilderMode,
   type ScheduleBuilderState,
   type ScheduleFilters,
   type ScheduleRowBase,
   type ScheduleSortKey,
   type ScheduleStatusFilter,
+  type SelectedSchedulePartition,
   type CloneForwardPlan,
 } from './schedules-helpers.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
@@ -76,20 +87,30 @@ export {
   buildExpressionFromVisual,
   cloneScheduleName,
   defaultScheduleBuilderState,
+  describeScheduleRule,
+  filterBatchRunnableSchedules,
   filterSchedules,
   formatScheduleRelativeTime,
   isOnceScheduleExpired,
+  isScheduleOnceFinished,
+  parseChineseScheduleRule,
+  parseChineseTimeHM,
   parseExpressionToVisual,
+  partitionSelectedSchedules,
   planCloneForwardConfig,
   previewNextScheduleRuns,
   reconcileBotSwitchChats,
+  runWithConcurrency,
   summarizeBatchOutcome,
   summarizeSchedulePrompt,
+  type BatchRunSkipReason,
+  type BatchRunnablePartition,
   type ScheduleBuilderMode,
   type ScheduleBuilderState,
   type ScheduleFilters,
   type ScheduleSortKey,
   type ScheduleStatusFilter,
+  type SelectedSchedulePartition,
 };
 
 type ScheduleRow = Record<string, any> & {
@@ -134,6 +155,18 @@ function changeSchedule(s: ScheduleRow, action: ScheduleAction | 'delete', confi
 // filtered-out) WeCom row. Require selecting the new definition explicitly.
 function selectionKey(s: ScheduleRow): string {
   return s.wecom ? `${s.id}:${s.wecom.revision}` : s.id;
+}
+
+/** Resolve the latest safe form of a confirmed run target. This check is used
+ * both after the confirmation and at every concurrency worker start: a queued
+ * worker must not dispatch a one-shot that completed while earlier waves ran. */
+function refreshBatchRunTarget(
+  target: ScheduleRow,
+  latestRows: readonly ScheduleRow[],
+): ScheduleRow | undefined {
+  const latest = latestRows.find(row => row.id === target.id);
+  if (!latest || selectionKey(latest) !== selectionKey(target)) return undefined;
+  return filterBatchRunnableSchedules([latest]).runnable[0];
 }
 
 function readScheduleLogs(s: ScheduleRow, limit: number, offset: number, signal: AbortSignal): Promise<Response> {
@@ -207,6 +240,42 @@ type ScheduleRunLogPage = {
 export type PreconditionEditMode = 'keep' | 'inline' | 'file';
 type PreconditionHelpSource = 'inline' | 'file';
 const RUN_ACTION_MIN_PENDING_MS = 1000;
+const BATCH_RUN_CONCURRENCY = 3;
+
+const SCHEDULES_UX_COPY = {
+  zh: {
+    selectVisible: '全选可见',
+    unselectVisible: '取消全选',
+    batchRun: (count: number) => `立即运行 (${count})`,
+    batchRunTitle: '批量立即运行',
+    batchRunConfirmLabel: '立即运行',
+    batchRunConfirm: (runnable: number, skipped: number, hidden: number) => {
+      const base = `确定立即运行 ${runnable} 条任务？`;
+      const notes: string[] = [];
+      if (skipped > 0) notes.push(`将自动跳过 ${skipped} 条运行中、已完成或投递待确认任务`);
+      if (hidden > 0) notes.push(`其中包含 ${hidden} 条被当前筛选隐藏的已选任务`);
+      return notes.length > 0 ? `${base}（${notes.join('；')}）` : base;
+    },
+    hiddenSelectedNotice: (hidden: number) => `含 ${hidden} 条被当前筛选隐藏的已选项`,
+    keepVisibleOnly: (visible: number) => `仅保留可见项 (${visible})`,
+  },
+  en: {
+    selectVisible: 'Select visible',
+    unselectVisible: 'Unselect visible',
+    batchRun: (count: number) => `Run now (${count})`,
+    batchRunTitle: 'Run Selected Schedules Now',
+    batchRunConfirmLabel: 'Run now',
+    batchRunConfirm: (runnable: number, skipped: number, hidden: number) => {
+      const base = `Run ${runnable} selected schedule${runnable === 1 ? '' : 's'} now?`;
+      const notes: string[] = [];
+      if (skipped > 0) notes.push(`${skipped} running, finished, or delivery-uncertain item${skipped === 1 ? '' : 's'} will be skipped`);
+      if (hidden > 0) notes.push(`includes ${hidden} hidden by the current filter`);
+      return notes.length > 0 ? `${base} (${notes.join('; ')})` : base;
+    },
+    hiddenSelectedNotice: (hidden: number) => `Includes ${hidden} hidden by current filter`,
+    keepVisibleOnly: (visible: number) => `Keep visible only (${visible})`,
+  },
+} as const;
 /** Kept in sync with CODEX_REASONING_EFFORTS; which levels a given model
  *  actually offers is decided server-side, which 400s an unusable pairing. */
 const SCHEDULE_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
@@ -598,11 +667,43 @@ export function buildSchedulePreconditionFormFields(input: {
   return { ok: true, fields };
 }
 
+const SCHEDULE_DATE_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat | null>();
+const SCHEDULE_DATE_FORMATTER_CACHE_LIMIT = 32;
+
+function getScheduleDateFormatter(timeZone?: string): Intl.DateTimeFormat | null {
+  const key = timeZone ? `tz:${timeZone}` : 'local';
+  if (SCHEDULE_DATE_FORMATTER_CACHE.has(key)) {
+    return SCHEDULE_DATE_FORMATTER_CACHE.get(key) ?? null;
+  }
+  let formatter: Intl.DateTimeFormat | null = null;
+  try {
+    formatter = new Intl.DateTimeFormat(undefined, {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      ...(timeZone ? { timeZone, timeZoneName: 'short' } : {}),
+    });
+  } catch {
+    formatter = null;
+  }
+  if (SCHEDULE_DATE_FORMATTER_CACHE.size >= SCHEDULE_DATE_FORMATTER_CACHE_LIMIT) {
+    const oldest = SCHEDULE_DATE_FORMATTER_CACHE.keys().next().value;
+    if (oldest !== undefined) SCHEDULE_DATE_FORMATTER_CACHE.delete(oldest);
+  }
+  SCHEDULE_DATE_FORMATTER_CACHE.set(key, formatter);
+  return formatter;
+}
+
 export function fmtScheduleDate(s?: string, timeZone?: string): string {
   if (!s) return '—';
   try {
     const d = new Date(s);
-    return d.toLocaleString(undefined, timeZone ? { timeZone, timeZoneName: 'short' } : undefined);
+    if (Number.isNaN(d.getTime())) return s;
+    const formatter = getScheduleDateFormatter(timeZone);
+    return formatter ? formatter.format(d) : s;
   } catch { return s; }
 }
 
@@ -1224,64 +1325,6 @@ export function scheduleInputHasInstant(raw: string): boolean {
     || /[+-]\d{1,2}(?::?\d{2})?$/.test(core);
 }
 
-const CN_SCHEDULE_WEEKDAY_MAP: Record<string, number> = {
-  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0,
-};
-
-function parseChineseTimeHMForCheck(s: string): { hour: number; minute: number } | null {
-  let m = s.match(/^(\d{1,2})[:：](\d{2})$/);
-  if (m) {
-    const hour = parseInt(m[1], 10);
-    const minute = parseInt(m[2], 10);
-    return hour <= 23 && minute <= 59 ? { hour, minute } : null;
-  }
-  m = s.match(/^(\d{1,2})点(\d{1,2})分?$/);
-  if (m) {
-    const hour = parseInt(m[1], 10);
-    const minute = parseInt(m[2], 10);
-    return hour <= 23 && minute <= 59 ? { hour, minute } : null;
-  }
-  m = s.match(/^(\d{1,2})点$/);
-  if (m) {
-    const hour = parseInt(m[1], 10);
-    return hour <= 23 ? { hour, minute: 0 } : null;
-  }
-  return null;
-}
-
-function parseChineseScheduleForCheck(
-  s: string,
-): { kind: 'cron'; expr: string } | { kind: 'once' } | null {
-  let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.+)$/);
-  if (m) {
-    const t = parseChineseTimeHMForCheck(m[1]);
-    return t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * 1-5` } : null;
-  }
-  m = s.match(/^每[天日]\s*(.+)$/);
-  if (m) {
-    const t = parseChineseTimeHMForCheck(m[1]);
-    return t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * *` } : null;
-  }
-  m = s.match(/^每周([一二三四五六日天])\s*(.+)$/);
-  if (m) {
-    const dow = CN_SCHEDULE_WEEKDAY_MAP[m[1]];
-    const t = parseChineseTimeHMForCheck(m[2]);
-    return dow !== undefined && t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * ${dow}` } : null;
-  }
-  m = s.match(/^每月(\d{1,2})[号日]\s*(.+)$/);
-  if (m) {
-    const dom = parseInt(m[1], 10);
-    const t = parseChineseTimeHMForCheck(m[2]);
-    return dom >= 1 && dom <= 31 && t ? { kind: 'cron', expr: `${t.minute} ${t.hour} ${dom} * *` } : null;
-  }
-  const step = parseChineseCronStep(s);
-  if (step && !step.rest) return { kind: 'cron', expr: step.expr };
-  if (/^\d+\s*分钟后$/.test(s) || /^\d+\s*小时后$/.test(s)) return { kind: 'once' };
-  m = s.match(/^明天\s*(.+)$/);
-  if (m) return parseChineseTimeHMForCheck(m[1]) ? { kind: 'once' } : null;
-  return null;
-}
-
 export function checkSchedule(
   input: string,
   tr: ReturnType<typeof useT>,
@@ -1338,11 +1381,17 @@ export function checkSchedule(
     }
   }
 
-  // 中文自然语言：对齐服务端 parseChineseSchedule 的映射与 croner 校验，
+  // 中文自然语言：与 previewNextScheduleRuns 共用 parseChineseScheduleRule，
   // 防止越界步长（如每90分钟/每25小时/每0分钟）或非法钟点通过前端表单校验。
-  const zh = parseChineseScheduleForCheck(s);
+  const zh = parseChineseScheduleRule(s);
   if (zh) {
-    return zh.kind === 'cron' ? checkCronExpr(zh.expr) : { ok: true };
+    if (zh.kind === 'cron') return checkCronExpr(zh.expr);
+    if (zh.kind === 'once_offset') {
+      const runAt = new Date(Date.now() + zh.ms);
+      if (Number.isNaN(runAt.getTime())) return { ok: false, error: tr('schedules.form.errFormat') };
+      return { ok: true, preview: fmtScheduleDate(runAt.toISOString(), timeZone) };
+    }
+    return { ok: true };
   }
 
   // 英文自然语言：与服务端 parseEnglishSchedule 共用同一解析器。
@@ -1444,12 +1493,18 @@ export function scheduleChatPresentation(
   };
 }
 
-function ScheduleRowCard(props: {
+function normalizeRuleComparisonText(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').replace(/\b0(\d:\d{2})\b/g, '$1').toLowerCase();
+}
+
+export interface ScheduleRowCardProps {
   schedule: ScheduleRow;
   scheduleTimeZone?: string;
   resolveLabel?: NameAwareLabelResolver;
-  pending: string | null;
-  feedback: Record<string, ActionFeedback>;
+  runPending?: boolean;
+  togglePending?: boolean;
+  runFeedback?: ActionFeedback | null;
+  toggleFeedback?: ActionFeedback | null;
   selected?: boolean;
   batchBusy?: boolean;
   tr: ReturnType<typeof useT>;
@@ -1459,18 +1514,28 @@ function ScheduleRowCard(props: {
   onClone(schedule: ScheduleRow): void;
   onEdit(schedule: ScheduleRow): void;
   onDelete(schedule: ScheduleRow): void;
-}) {
+}
+
+export const ScheduleRowCard = memo(function ScheduleRowCard(props: ScheduleRowCardProps) {
   const { schedule: s, scheduleTimeZone, resolveLabel, tr } = props;
   const locale = useDashboardLocale();
   const chatPresentation = scheduleChatPresentation(s, tr, resolveLabel);
   const kind = String(s.parsed?.kind ?? 'unknown');
   const toggleOp: ScheduleAction = s.enabled ? 'pause' : 'resume';
-  const toggleKey = `${s.id}:${toggleOp}`;
-  const runKey = `${s.id}:run`;
   const repeat = formatScheduleRepeat(s.repeat);
   const promptSummary = summarizeSchedulePrompt(s.prompt);
   const hasError = s.lastStatus === 'error';
   const finished = wecomOnceFinished(s);
+  const ruleSource = s.parsed?.expr ?? s.schedule ?? s.parsed?.display;
+  const ruleDisplay = s.parsed?.display ?? s.schedule ?? '?';
+  const ruleSummary = useMemo(
+    () => describeScheduleRule(ruleSource, locale),
+    [ruleSource, locale],
+  );
+  const showRuleSummary = Boolean(
+    ruleSummary
+    && normalizeRuleComparisonText(ruleSummary) !== normalizeRuleComparisonText(String(ruleDisplay)),
+  );
   const nextFull = fmtScheduleDate(s.nextRunAt, scheduleTimeZone);
   const lastFull = fmtScheduleDate(s.lastRunAt, scheduleTimeZone);
   // Pausing keeps the task's last computed nextRunAt (the scheduler does not
@@ -1589,7 +1654,16 @@ function ScheduleRowCard(props: {
         <div className="schedule-row-meta">
           <span>{s.wecom ? s.botName : botNameForAppId(s.larkAppId) ?? s.botName ?? s.larkAppId ?? '-'}</span>
           <span>·</span>
-          <code>{s.parsed?.display ?? '?'}</code>
+          {showRuleSummary ? (
+            <span
+              className="schedule-rule-summary"
+              data-schedule-rule-summary=""
+              style={{ color: 'var(--text)', fontWeight: 500 }}
+            >
+              {ruleSummary}
+            </span>
+          ) : null}
+          <code>{ruleDisplay}</code>
           <span>·</span>
           <span title={`${tr('schedules.next')}: ${nextFull}`}>{tr('schedules.next')}: {s.wecom ? nextFull : nextRel}</span>
           <span>·</span>
@@ -1675,10 +1749,10 @@ function ScheduleRowCard(props: {
             <ActionButton
               op="run"
               label={s.lastStatus === 'running' ? tr('schedules.running') : tr('schedules.runNow')}
-              pending={props.pending === runKey}
+              pending={Boolean(props.runPending)}
               disabled={s.lastStatus === 'running' || props.batchBusy || finished}
               successLabel={s.wecom ? tr('schedules.wecom.accepted') : undefined}
-              feedback={props.feedback[runKey] ?? null}
+              feedback={props.runFeedback ?? null}
               onClick={() => props.onAction(s, 'run')}
             />
             <button
@@ -1694,8 +1768,8 @@ function ScheduleRowCard(props: {
             </button>
             {!(finished && !s.enabled) && <ScheduleEnabledSwitch
               checked={Boolean(s.enabled)}
-              pending={props.pending === toggleKey}
-              feedback={props.feedback[toggleKey] ?? null}
+              pending={Boolean(props.togglePending)}
+              feedback={props.toggleFeedback ?? null}
               tr={tr}
               onClick={() => props.onAction(s, toggleOp)}
             />}
@@ -1735,10 +1809,12 @@ function ScheduleRowCard(props: {
       </OverviewListTail>
     </OverviewListItem>
   );
-}
+});
 
 export function SchedulesPage() {
   const tr = useT();
+  const locale = useDashboardLocale();
+  const uxCopy = SCHEDULES_UX_COPY[locale];
   const { scheduleRows: larkRows, scheduleTimeZone, schedulesReady } = useStoreSelector(snapshot => ({
     scheduleRows: [...snapshot.schedules.values()] as ScheduleRow[],
     scheduleTimeZone: snapshot.scheduleTimeZone,
@@ -1784,6 +1860,9 @@ export function SchedulesPage() {
   const logTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
+  const batchInFlightRef = useRef(false);
+  const scheduleRowsRef = useRef(scheduleRows);
+  scheduleRowsRef.current = scheduleRows;
 
   useEffect(() => {
     fetch('/api/bots')
@@ -1945,18 +2024,32 @@ export function SchedulesPage() {
     }
   }
 
-  function toggleRowSelect(id: string, checked: boolean): void {
+  const toggleRowSelect = useCallback((id: string, checked: boolean): void => {
     setSelectedIds(current => {
       const next = new Set(current);
       if (checked) next.add(id);
       else next.delete(id);
       return next;
     });
-  }
+  }, []);
 
-  const visibleSelectedCount = rows.filter(r => selectedIds.has(selectionKey(r))).length;
+  const visibleSelectionKeys = useMemo(() => rows.map(selectionKey), [rows]);
+  const selectionPartition = useMemo(
+    () => partitionSelectedSchedules(selectedIds, visibleSelectionKeys),
+    [selectedIds, visibleSelectionKeys],
+  );
+  const visibleSelectedCount = selectionPartition.visibleSelectedCount;
+  const hiddenSelectedCount = selectionPartition.hiddenSelectedCount;
   const allVisibleSelected = rows.length > 0 && visibleSelectedCount === rows.length;
-  const selectedRows = scheduleRows.filter(s => selectedIds.has(selectionKey(s)));
+  const selectedRows = useMemo(
+    () => scheduleRows.filter(s => selectedIds.has(selectionKey(s))),
+    [scheduleRows, selectedIds],
+  );
+  const selectedRunnablePartition = useMemo(
+    () => filterBatchRunnableSchedules(selectedRows),
+    [selectedRows],
+  );
+  const selectedRunnableCount = selectedRunnablePartition.runnable.length;
   const selectedPausedCount = selectedRows.filter(s => !s.enabled && !wecomOnceFinished(s)).length;
   const selectedEnabledCount = selectedRows.filter(s => Boolean(s.enabled)).length;
 
@@ -1972,37 +2065,88 @@ export function SchedulesPage() {
     });
   }
 
-  async function handleBatchAction(op: 'resume' | 'pause' | 'delete'): Promise<void> {
-    if (batchBusy) return;
-    const targets = op === 'resume'
-      ? selectedRows.filter(s => !s.enabled && !wecomOnceFinished(s))
-      : op === 'pause'
-        ? selectedRows.filter(s => Boolean(s.enabled))
-        : selectedRows;
+  function keepOnlyVisibleSelected(): void {
+    setSelectedIds(current => new Set(partitionSelectedSchedules(current, visibleSelectionKeys).visibleSelectedIds));
+  }
+
+  async function handleBatchAction(op: 'run' | 'resume' | 'pause' | 'delete'): Promise<void> {
+    // State rendering is asynchronous; claim synchronously before any confirmation
+    // await so a second activation cannot queue another batch with the same rows.
+    if (batchInFlightRef.current) return;
+    let targets: ScheduleRow[];
+    let skippedRunCount = 0;
+    if (op === 'run') {
+      const { runnable, skipped } = filterBatchRunnableSchedules(selectedRows);
+      targets = runnable;
+      skippedRunCount = skipped.length;
+    } else if (op === 'resume') {
+      targets = selectedRows.filter(s => !s.enabled && !wecomOnceFinished(s));
+    } else if (op === 'pause') {
+      targets = selectedRows.filter(s => Boolean(s.enabled));
+    } else {
+      targets = selectedRows;
+    }
     if (targets.length === 0) return;
 
-    if (op === 'delete') {
-      const ok = await confirm({
-        title: tr('schedules.batch.deleteTitle'),
-        message: tr('schedules.batch.deleteConfirm', { count: targets.length }),
-        danger: true,
-        confirmLabel: tr('schedules.batch.delete'),
-      });
-      if (!ok) return;
-    }
-
+    batchInFlightRef.current = true;
     setBatchBusy(true);
+    let attempted = false;
     try {
-      const settled = await Promise.all(targets.map(async s => {
-        try {
-          const response = await changeSchedule(s, op);
-          const receipt = await readScheduleMutationReceipt(response);
-          return { id: selectionKey(s), kind: receipt.kind };
-        } catch {
-          return { id: selectionKey(s), kind: 'unconfirmed' as const };
+      if (op === 'run') {
+        const visibleKeySet = new Set(visibleSelectionKeys);
+        const hiddenTargetCount = targets.filter(s => !visibleKeySet.has(selectionKey(s))).length;
+        const ok = await confirm({
+          title: uxCopy.batchRunTitle,
+          message: uxCopy.batchRunConfirm(targets.length, skippedRunCount, hiddenTargetCount),
+          confirmLabel: uxCopy.batchRunConfirmLabel,
+          cancelLabel: tr('schedules.form.cancel'),
+        });
+        if (!ok) return;
+
+        // The confirmation can span a natural fire, settlement, or a WeCom edit.
+        // Re-read every target and repeat the safety filter before the first request.
+        // A changed WeCom revision needs an explicit re-selection; do not silently
+        // run the replacement definition. An unchanged key still picks up the newest
+        // expectedRevision / expectedLastRunId for the gateway's stale-run checks.
+        targets = targets.flatMap(target => {
+          const latest = refreshBatchRunTarget(target, scheduleRowsRef.current);
+          return latest ? [latest] : [];
+        });
+        if (targets.length === 0) return;
+      } else if (op === 'delete') {
+        const ok = await confirm({
+          title: tr('schedules.batch.deleteTitle'),
+          message: tr('schedules.batch.deleteConfirm', { count: targets.length }),
+          danger: true,
+          confirmLabel: tr('schedules.batch.delete'),
+        });
+        if (!ok) return;
+      }
+
+      const executeOne = async (s: ScheduleRow) => {
+        let target = s;
+        if (op === 'run') {
+          // A concurrency worker can wait behind earlier slow requests. Recheck at
+          // its actual start, not only at the beginning of the whole batch.
+          const latest = refreshBatchRunTarget(s, scheduleRowsRef.current);
+          if (!latest) return { id: selectionKey(s), kind: 'skipped' as const };
+          target = latest;
         }
-      }));
-      const summary = summarizeBatchOutcome(settled);
+        try {
+          const response = await changeSchedule(target, op);
+          const receipt = await readScheduleMutationReceipt(response);
+          return { id: selectionKey(target), kind: receipt.kind };
+        } catch {
+          return { id: selectionKey(target), kind: 'unconfirmed' as const };
+        }
+      };
+      attempted = true;
+      const settled = op === 'run'
+        ? await runWithConcurrency(targets, BATCH_RUN_CONCURRENCY, executeOne)
+        : await Promise.all(targets.map(executeOne));
+      // A worker skipped by the latest-state guard never produced a mutation
+      // receipt and must not be counted as either success or failure.
+      const summary = summarizeBatchOutcome(settled.flatMap(r => r.kind === 'skipped' ? [] : [r]));
       if (summary.rejected === 0 && summary.unconfirmed === 0) {
         toast(tr('schedules.batch.doneAll', { count: summary.confirmed }), { kind: 'success' });
         setSelectedIds(new Set());
@@ -2011,33 +2155,28 @@ export function SchedulesPage() {
           confirmed: summary.confirmed,
           failed: summary.rejected + summary.unconfirmed,
         }), { kind: summary.confirmed > 0 ? 'warning' : 'error' });
-        // Keep only non-confirmed items selected for easy retry.
-        const confirmedIds = new Set(settled.filter(r => r.kind === 'confirmed').map(r => r.id));
+        if (summary.unconfirmed > 0) {
+          toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        }
+        // Only definite rejections stay selected for one-click retry. An
+        // unconfirmed Lark run may already have executed and settled; keeping it
+        // selected would let the next batch mint a fresh run after a lost reply.
+        // Worker-side skips are likewise resolved against the latest live row.
+        const resolvedIds = new Set(settled.filter(r => r.kind !== 'rejected').map(r => r.id));
         setSelectedIds(current => {
           const next = new Set(current);
-          for (const id of confirmedIds) next.delete(id);
+          for (const id of resolvedIds) next.delete(id);
           return next;
         });
       }
     } finally {
-      if (targets.some(s => s.wecom)) void wecom.refresh();
+      if (attempted && targets.some(s => s.wecom)) void wecom.refresh();
+      batchInFlightRef.current = false;
       setBatchBusy(false);
     }
   }
 
-  function openCreate(): void {
-    openForm('create', null);
-  }
-
-  function openEdit(s: ScheduleRow): void {
-    openForm('edit', s);
-  }
-
-  function openClone(s: ScheduleRow): void {
-    openForm('clone', s);
-  }
-
-  function openForm(mode: 'create' | 'edit' | 'clone', row: ScheduleRow | null): void {
+  const openForm = useCallback((mode: 'create' | 'edit' | 'clone', row: ScheduleRow | null): void => {
     wecomCreateRequestId.current = '';
     setUnconfirmedCreateBot(undefined);
     setFormMode(mode);
@@ -2046,17 +2185,41 @@ export function SchedulesPage() {
     setFormError(null);
     setFormNonce(++formGeneration.current);
     setFormOpen(true);
-  }
+  }, []);
+
+  const openCreate = useCallback((): void => {
+    openForm('create', null);
+  }, [openForm]);
+
+  const openEdit = useCallback((s: ScheduleRow): void => {
+    openForm('edit', s);
+  }, [openForm]);
+
+  const openClone = useCallback((s: ScheduleRow): void => {
+    openForm('clone', s);
+  }, [openForm]);
 
   function closeForm(): void {
     formGeneration.current += 1;
     setFormOpen(false);
   }
 
-  function openLogs(s: ScheduleRow, trigger: HTMLButtonElement): void {
+  const openLogs = useCallback((s: ScheduleRow, trigger: HTMLButtonElement): void => {
     logTriggerRef.current = trigger;
     setLogSchedule(s);
-  }
+  }, []);
+
+  const runActionRef = useRef(runAction);
+  runActionRef.current = runAction;
+  const handleRowAction = useCallback((row: ScheduleRow, op: ScheduleAction): void => {
+    void runActionRef.current(row, op);
+  }, []);
+
+  const handleDeleteRef = useRef(handleDelete);
+  handleDeleteRef.current = handleDelete;
+  const handleRowDelete = useCallback((row: ScheduleRow): void => {
+    void handleDeleteRef.current(row);
+  }, []);
 
   async function handleDelete(s: ScheduleRow): Promise<void> {
     const ok = await confirm({
@@ -2343,6 +2506,16 @@ export function SchedulesPage() {
           </button>
         ) : null}
         <span className="schedules-toolbar-spacer" aria-hidden="true" />
+        <button
+          type="button"
+          className="schedules-filter-reset"
+          data-action="select-all-visible"
+          disabled={rows.length === 0 || batchBusy}
+          aria-pressed={allVisibleSelected}
+          onClick={toggleSelectAllVisible}
+        >
+          {allVisibleSelected ? uxCopy.unselectVisible : uxCopy.selectVisible}
+        </button>
         <span className="schedules-toolbar-count">{rows.length}/{scheduleRows.length}</span>
       </form>
       <section className="overview-block schedules-list-section">
@@ -2354,16 +2527,53 @@ export function SchedulesPage() {
         )}
         {selectedIds.size > 0 ? (
           <div className="schedules-batch-bar" role="region" aria-label={tr('schedules.batch.barLabel')}>
-            <label className="schedules-batch-select-all">
-              <input
-                type="checkbox"
-                checked={allVisibleSelected}
-                disabled={batchBusy}
-                onChange={toggleSelectAllVisible}
-              />
-              <span>{tr('schedules.batch.selectedCount', { count: selectedIds.size })}</span>
-            </label>
+            <div style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <label className="schedules-batch-select-all">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  disabled={batchBusy}
+                  onChange={toggleSelectAllVisible}
+                />
+                <span>{tr('schedules.batch.selectedCount', { count: selectedIds.size })}</span>
+              </label>
+              {hiddenSelectedCount > 0 ? (
+                <span
+                  className="schedules-batch-hidden-notice"
+                  data-batch-hidden-warning=""
+                  role="status"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '12px',
+                    color: 'var(--warn, var(--danger))',
+                  }}
+                >
+                  <span>{uxCopy.hiddenSelectedNotice(hiddenSelectedCount)}</span>
+                  <button
+                    type="button"
+                    className="schedule-action-button"
+                    data-batch-op="keep-visible"
+                    disabled={batchBusy}
+                    onClick={keepOnlyVisibleSelected}
+                    style={{ padding: '2px 8px', fontSize: '12px' }}
+                  >
+                    {uxCopy.keepVisibleOnly(visibleSelectedCount)}
+                  </button>
+                </span>
+              ) : null}
+            </div>
             <div className="schedules-batch-actions">
+              <button
+                type="button"
+                className="schedule-action-button"
+                data-batch-op="run"
+                disabled={batchBusy || selectedRunnableCount === 0}
+                onClick={() => void handleBatchAction('run')}
+              >
+                {uxCopy.batchRun(selectedRunnableCount)}
+              </button>
               <button
                 type="button"
                 className="schedule-action-button"
@@ -2409,25 +2619,32 @@ export function SchedulesPage() {
             <div id="schedules-tbody" className="empty schedules-list-empty">{tr('schedules.empty')}</div>
           ) : (
             <OverviewList id="schedules-tbody" className="schedules-list">
-              {rows.map(s => (
-                <ScheduleRowCard
-                  key={s.id}
-                  schedule={s}
-                  scheduleTimeZone={s.wecom?.timeZone ?? scheduleTimeZone}
-                  resolveLabel={scheduleLabelResolver}
-                  pending={pending}
-                  feedback={feedback}
-                  selected={selectedIds.has(selectionKey(s))}
-                  batchBusy={batchBusy}
-                  tr={tr}
-                  onToggleSelect={toggleRowSelect}
-                  onAction={(row, op) => void runAction(row, op)}
-                  onOpenLogs={openLogs}
-                  onClone={openClone}
-                  onEdit={openEdit}
-                  onDelete={s => void handleDelete(s)}
-                />
-              ))}
+              {rows.map(s => {
+                const toggleOp: ScheduleAction = s.enabled ? 'pause' : 'resume';
+                const runKey = `${s.id}:run`;
+                const toggleKey = `${s.id}:${toggleOp}`;
+                return (
+                  <ScheduleRowCard
+                    key={s.id}
+                    schedule={s}
+                    scheduleTimeZone={s.wecom?.timeZone ?? scheduleTimeZone}
+                    resolveLabel={scheduleLabelResolver}
+                    runPending={pending === runKey}
+                    togglePending={pending === toggleKey}
+                    runFeedback={feedback[runKey] ?? null}
+                    toggleFeedback={feedback[toggleKey] ?? null}
+                    selected={selectedIds.has(selectionKey(s))}
+                    batchBusy={batchBusy}
+                    tr={tr}
+                    onToggleSelect={toggleRowSelect}
+                    onAction={handleRowAction}
+                    onOpenLogs={openLogs}
+                    onClone={openClone}
+                    onEdit={openEdit}
+                    onDelete={handleRowDelete}
+                  />
+                );
+              })}
             </OverviewList>
           )}
         </div>
@@ -2985,6 +3202,11 @@ export function ScheduleFormModal(props: {
       ? previewNextScheduleRuns(schedule, 5, scheduleTimeZone, undefined, scheduleInputHasInstant)
       : []),
     [schedule, check.ok, check.ok ? check.usesHostClock : false, scheduleTimeZone],
+  );
+
+  const scheduleSummary = useMemo(
+    () => (check.ok ? describeScheduleRule(schedule, locale) : null),
+    [check.ok, schedule, locale],
   );
 
   // 只列出选中 Bot 已加入的群；编辑任务里不在当前 roster 的既有目标会在
@@ -3597,7 +3819,19 @@ export function ScheduleFormModal(props: {
           {scheduleInvalid ? (
             <small id={scheduleDescriptionId} className="schedule-form-error-inline">{check.error}</small>
           ) : schedulePreview ? (
-            <small id={scheduleDescriptionId} className="schedule-form-preview">✓ {tr('schedules.form.nextRun')}：{schedulePreview}</small>
+            <small id={scheduleDescriptionId} className="schedule-form-preview">
+              {scheduleSummary ? (
+                <span className="schedule-form-rule-summary" data-schedule-rule-summary="">
+                  {scheduleSummary}
+                  {' · '}
+                </span>
+              ) : null}
+              ✓ {tr('schedules.form.nextRun')}：{schedulePreview}
+            </small>
+          ) : scheduleSummary ? (
+            <small id={scheduleDescriptionId} className="schedule-form-preview" data-schedule-rule-summary="">
+              ✓ {scheduleSummary}
+            </small>
           ) : (
             <small id={scheduleDescriptionId} className="schedule-form-help">
               {tr(check.ok && check.usesHostClock ? 'schedules.form.hostClockHelp' : 'schedules.form.scheduleHelp')}

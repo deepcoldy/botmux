@@ -1,6 +1,6 @@
 import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
-import { normalizeSubstituteMode } from './substitute-mode-normalize.js';
+import { normalizeSubstituteMode, replaceSubstituteModeRawBlock } from './substitute-mode-normalize.js';
 import { isValidPluginId } from '../core/plugins/ids.js';
 import { OWNER_SEND_SIGNATURE_MAX, normalizeOwnerSendSignature } from '../core/owner-send-signature.js';
 import { substituteReadOnlySupportReason } from '../core/substitute-mode-policy.js';
@@ -60,7 +60,23 @@ export async function updateBotSubstituteMode(
   const mixedSteer = rec.codexAppMixedSubstituteSteer;
 
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
-    if (normalized) entry.substituteMode = normalized;
+    // Legacy owner fields are read-only on the Dashboard route. Preserve the
+    // latest values from the locked raw block when the request omits them, so a
+    // stale editor cannot resurrect an identity already removed by migration.
+    // Explicit values retain the store API's historical cleanup semantics.
+    const current = entry.substituteMode;
+    const lockedNormalized = normalized ? { ...normalized } : undefined;
+    if (current && lockedNormalized) {
+      if (rec.replyAsOwner === undefined && current.replyAsOwner === true) lockedNormalized.replyAsOwner = true;
+      if (rec.readOnlyTools === undefined && current.readOnlyTools === true) lockedNormalized.readOnlyTools = true;
+      if (rec.ownerSendSignature === undefined && typeof current.ownerSendSignature === 'string') {
+        lockedNormalized.ownerSendSignature = current.ownerSendSignature;
+      }
+    }
+    // Rebuild from the latest raw block under the file lock: current/retired
+    // fields are replaced, while fields owned by a future version survive.
+    const next = replaceSubstituteModeRawBlock(current, lockedNormalized);
+    if (next) entry.substituteMode = next as unknown as SubstituteModeConfig;
     else delete entry.substituteMode;
     if (intentPlugin !== undefined) {
       if (intentPlugin === '') delete entry.substituteIntentPlugin;
@@ -75,7 +91,7 @@ export async function updateBotSubstituteMode(
       if (topicSessions === true) entry.substituteTopicSessions = true;
       else delete entry.substituteTopicSessions;
     }
-    return { write: true, result: normalized ?? null };
+    return { write: true, result: lockedNormalized ?? null };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   bot.config.substituteMode = r.result ?? undefined;
@@ -101,7 +117,14 @@ export interface SubstituteTargetResolution {
   name?: string;
   avatarUrl?: string;
   /** Machine-readable failure reason when ok=false. */
-  reason?: 'cross_app_open_id' | 'not_visible' | 'resolve_failed' | 'unresolvable';
+  reason?: 'cross_app_open_id' | 'not_visible' | 'resolve_failed' | 'unresolvable' | 'ambiguous';
+}
+
+export interface SubstituteIdentitySearchCandidate {
+  openId: string;
+  name?: string;
+  email?: string;
+  avatarUrl?: string;
 }
 
 /** Injected Lark resolvers (real impls live in `im/lark/client`; tests mock). */
@@ -122,6 +145,13 @@ export interface SubstituteResolveDeps {
     | { status: 'invalid_id' }
     | { status: 'error' }
   >;
+  /** Local per-app identity/recent-contact search for a name-only keyword.
+   *  Implementations must not perform a tenant-wide contact search. */
+  searchByKeyword?: (
+    larkAppId: string,
+    keyword: string,
+  ) => Array<string | SubstituteIdentitySearchCandidate>
+    | Promise<Array<string | SubstituteIdentitySearchCandidate>>;
 }
 
 type RawTarget = { appId?: unknown; openId?: string; userId?: string; unionId?: string; email?: string; name?: string };
@@ -146,12 +176,19 @@ export async function resolveSubstituteTargets(
     : [];
 
   // The single identifier we resolve per target, preferring the most stable id.
-  const inputs = list.map(t => ({
-    t,
-    raw: String(t.appId ?? t.openId ?? t.unionId ?? t.email ?? t.userId ?? '').trim(),
-  }));
+  // `name` is an input only when no identifier field is present; on every other
+  // target it remains the display hint it was before name-keyword resolution.
+  const inputs = list.map(t => {
+    const nameSearch = t.appId === undefined && t.openId === undefined && t.unionId === undefined
+      && t.email === undefined && t.userId === undefined && typeof t.name === 'string';
+    return {
+      t,
+      nameSearch,
+      raw: String(t.appId ?? t.openId ?? t.unionId ?? t.email ?? t.userId ?? (nameSearch ? t.name : '') ?? '').trim(),
+    };
+  });
 
-  const rawList = inputs.filter(i => i.t.appId === undefined).map(i => i.raw).filter(Boolean);
+  const rawList = inputs.filter(i => !i.nameSearch && i.t.appId === undefined).map(i => i.raw).filter(Boolean);
   let map = new Map<string, string>();
   let resolveErrored = false;
   if (rawList.length) {
@@ -167,7 +204,7 @@ export async function resolveSubstituteTargets(
   const seen = new Set<string>();
   let invalidAppId = false;
 
-  for (const { t, raw } of inputs) {
+  for (const { t, raw, nameSearch } of inputs) {
     if (!raw && t.appId === undefined) continue;
     if (t.appId !== undefined) {
       const appId = raw.toLowerCase();
@@ -181,6 +218,40 @@ export async function resolveSubstituteTargets(
         seen.add(appId);
         targets.push({ appId, ...(t.name ? { name: t.name } : {}) });
       }
+      continue;
+    }
+    if (nameSearch) {
+      let found: Array<string | SubstituteIdentitySearchCandidate>;
+      try {
+        found = await deps.searchByKeyword?.(larkAppId, raw) ?? [];
+      } catch {
+        resolution.push({ input: raw, ok: false, reason: 'resolve_failed' });
+        continue;
+      }
+      const matches = new Map<string, SubstituteIdentitySearchCandidate>();
+      for (const candidate of found) {
+        const record = typeof candidate === 'string' ? { openId: candidate } : candidate;
+        if (!record || typeof record.openId !== 'string') continue;
+        const openId = record.openId.trim();
+        if (openId && !matches.has(openId)) matches.set(openId, { ...record, openId });
+      }
+      if (matches.size !== 1) {
+        resolution.push({ input: raw, ok: false, reason: matches.size === 0 ? 'unresolvable' : 'ambiguous' });
+        continue;
+      }
+      const match = [...matches.values()][0]!;
+      const name = typeof match.name === 'string' && match.name.trim() ? match.name.trim() : undefined;
+      const avatarUrl = typeof match.avatarUrl === 'string' && match.avatarUrl.trim()
+        ? match.avatarUrl.trim()
+        : undefined;
+      const openId = match.openId;
+      resolution.push({ input: raw, ok: true, openId, name, avatarUrl });
+      if (seen.has(openId)) continue;
+      seen.add(openId);
+      const out: SubstituteTarget = { openId };
+      if (name) out.name = name;
+      if (avatarUrl) out.avatarUrl = avatarUrl;
+      targets.push(out);
       continue;
     }
     const isRawOpenId = !!t.openId;

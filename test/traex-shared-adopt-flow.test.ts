@@ -209,4 +209,39 @@ describe('TRAE adopted shared-daemon result flow', () => {
     expect(await write('Lark task B', 'om-b')).toBe('completed');
     expect(notify).toHaveBeenCalledExactlyOnceWith(cliSessionId, { adoptRotationStartMs: writeAt });
   });
+
+  it('propagates the paste-unconfirmed marker into the adopt quarantine', async () => {
+    const h = workerSubmitHarness();
+    const { scope } = h;
+    scope.pendingMessages.splice(0);
+    const terminal = { cliPid: 43212, write: vi.fn() };
+    const fence = { backend: terminal };
+    const arm = vi.fn(() => null);
+    const schedule = vi.fn();
+    Object.assign(scope, {
+      backend: terminal,
+      lastInitConfig: { cliId: 'traex', adoptMode: true },
+      captureAdoptWriteFence: () => fence,
+      adoptWriteFenceIsCurrent: () => true,
+      rememberTurnLinkRefMode: vi.fn(),
+      adoptComposerConflict: () => undefined,
+      isStructuredBridgeAdoptInputCli: (id: string) => id === 'traex',
+      structuredBridgeIs: (id: string) => id === 'traex',
+      codexBridgeIngest: vi.fn(),
+      armInputDeliveryQuarantine: arm,
+      scheduleSubmitFailureNotify: schedule,
+    });
+    scope.cliAdapter.writeInput = vi.fn(async () => ({
+      submitted: false,
+      pasteUnconfirmed: true,
+      recheck: async () => false,
+    }));
+
+    const write = loadWorkerFunction('writeAdoptMessage', scope);
+    expect(await write('partial paste', 'om-paste')).toBe('completed');
+
+    expect(arm).toHaveBeenCalledTimes(1);
+    expect(arm.mock.calls[0]?.[4]).toBe(true);
+    expect(schedule).toHaveBeenCalledTimes(1);
+  });
 });

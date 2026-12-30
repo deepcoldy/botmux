@@ -1,5 +1,6 @@
 import type { Session } from '../types.js';
 import type { DaemonSession } from '../core/types.js';
+import { canonicalJson } from '../utils/canonical-input-hash.js';
 
 export type DurablePrimaryExistingTurnDisposition = 'committed' | 'retry' | 'ready';
 
@@ -26,6 +27,27 @@ export function tryDurableTakeover(
   return admit();
 }
 
+const REMOTE_ACTIVE_TURN_OWNER_LIMIT = 16;
+// Do not persist provenance. Only the live provider callback may vouch for
+// a sibling input when another message freezes the full Session first. The
+// Session target survives session-store Object.assign round-trips; entry
+// objects do not. Keep a bounded canonical fingerprint per observed turn so a
+// cloned entry must still match the exact authority seen by this process.
+const observedOwners = new WeakMap<Session, Map<string, string>>();
+
+function observeRemoteActiveTurnOwner(
+  session: Session,
+  entry: NonNullable<Session['activeTurnOwners']>[number],
+): void {
+  const observed = observedOwners.get(session) ?? new Map<string, string>();
+  observed.set(entry.turnId, canonicalJson(entry));
+  const retained = new Set((session.activeTurnOwners ?? []).map(owner => owner.turnId));
+  for (const turnId of observed.keys()) {
+    if (!retained.has(turnId)) observed.delete(turnId);
+  }
+  observedOwners.set(session, observed);
+}
+
 /** Persist only host-authenticated authority for a provider-committed turn.
  * The recovered-turn gate additionally requires the exact current commit proof,
  * so this record alone never authorizes execution. */
@@ -46,8 +68,40 @@ export function rememberRemoteActiveTurnOwner(
   ds.session.activeTurnOwners = [
     ...(ds.session.activeTurnOwners ?? []).filter(owner => owner.turnId !== active.turnId),
     entry,
-  ].slice(-16);
+  ].slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
+  observeRemoteActiveTurnOwner(ds.session, entry);
   return true;
+}
+
+/** Capture before JSON cloning strips the distinction between live owner
+ * observations and unrelated history restored from a stale snapshot. */
+export function providerOwnerCandidates(session: Session, messageId: string): ReadonlySet<string> {
+  const ids = new Set([messageId]);
+  const observed = observedOwners.get(session);
+  for (const owner of session.activeTurnOwners ?? []) {
+    if (observed?.get(owner.turnId) === canonicalJson(owner)) ids.add(owner.turnId);
+  }
+  return ids;
+}
+
+/** Add owners only alongside a new provider commit. Replaying a proof must
+ * never restore a retired owner, even when the original writer retries. */
+export function ownersWithNewProviderCommit(
+  current: Session, next: Session, candidates?: ReadonlySet<string>,
+): Session['activeTurnOwners'] {
+  const saved = current.activeTurnOwners;
+  if (!candidates || !current.larkAppId || !next.activeTurnOwners?.length) return saved;
+  const merged = [...(saved ?? [])];
+  for (const owner of next.activeTurnOwners) {
+    const { turnId } = owner;
+    if (!candidates.has(turnId) || merged.some(entry => entry.turnId === turnId)
+      || current.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
+      || !next.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
+      || owner.caller?.requestLarkAppId !== current.larkAppId
+      || (owner.controller && owner.controller.requestLarkAppId !== current.larkAppId)) continue;
+    merged.push(owner);
+  }
+  return merged.length === (saved?.length ?? 0) ? saved : merged.slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
 }
 
 /** Restore authority only for the exact provider-owned turn being recovered.
@@ -68,6 +122,9 @@ export function restoreRemoteActiveTurnOwner(ds: DaemonSession, turnId: string):
 
 /** Terminal evidence ends steer eligibility but leaves other bounded history. */
 export function forgetRemoteActiveTurnOwner(ds: DaemonSession, turnId: string): boolean {
+  const observed = observedOwners.get(ds.session);
+  observed?.delete(turnId);
+  if (observed?.size === 0) observedOwners.delete(ds.session);
   const previous = ds.session.activeTurnOwners;
   if (!previous?.some(owner => owner.turnId === turnId)) return false;
   const next = previous.filter(owner => owner.turnId !== turnId);

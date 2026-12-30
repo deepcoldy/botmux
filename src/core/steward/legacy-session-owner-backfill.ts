@@ -34,7 +34,7 @@ export function directLarkHumanMessageSender(
   if (ctx.chatType !== 'group'
     || ctx.secretaryOrigin || ctx.substituteTrigger || ctx.personalBridgeInbound
     || ctx.personalSubstituteSessionLane || ctx.messageListener || ctx.crossChatThreadFollowUp
-    || ctx.completionProposalContinuation || ctx.forwardSeedData || ctx.cascadeBodyReentry
+    || ctx.completionProposalContinuation || ctx.reactionEventTrigger || ctx.forwardSeedData || ctx.cascadeBodyReentry
     || ctx.effortTaskReentry || ctx.dormantRawPassthroughReentry || ctx.askTextReplyOnly
     || ctx.acceptedInput || ctx.sessionGroupBirth || ctx.ingressGapDelivery
     || ctx.oncallPrivateIntake || ctx.vcMeetingImTurnOrigin) return undefined;

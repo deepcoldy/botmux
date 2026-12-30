@@ -1,3 +1,4 @@
+import { adoptResumeKey } from '../../core/adopt-target.js';
 import { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
 export { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
@@ -4476,7 +4477,7 @@ export function buildAdoptEntries(
   const resume: AdoptPickerEntry[] = resumable.map((r, index) => {
     const project = r.cwd.split('/').pop() || r.cwd;
     return {
-      key: `resume:${r.cliSessionId}`,
+      key: adoptResumeKey(r),
       kind: 'resume' as const,
       cliId: resumeCliId,
       ...(customName ? { cliDisplayName: customName } : {}),

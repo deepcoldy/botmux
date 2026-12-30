@@ -96,6 +96,12 @@ describe('F3 已订阅线程直通的入口面边界', () => {
     }
   });
 
+  it.each(['', '  \t ', 17 as unknown as string])('空白或非字符串 chatId %j 不查 thread 订阅，也不直通已绑定的工单', chatId => {
+    const { decision, threadLookups } = decide(allowlist, chatId, 'group');
+    expect(decision.kind).toBe('not_surface');
+    expect(threadLookups).toBe(0);
+  });
+
   it('普通关联群的合法 group 消息仍可 F3 直通（证明订阅查询通道有效）', () => {
     const { decision, threadLookups } = decide(allowlist, 'oc_ordinary', 'group');
     expect(decision.kind).toBe('passthrough');

@@ -8,16 +8,14 @@ import {
   readGlobalConfig,
   type PersonalSubstituteGlobalConfig,
 } from '../global-config.js';
-import {
-  missingSelfChat,
-  normalizePersonalSubstituteConfig,
-} from '../core/personal-substitute-config.js';
+import { normalizePersonalSubstituteConfig } from '../core/personal-substitute-config.js';
 import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
 import { isActivePersonalSubstitute } from '../core/personal-substitute-runtime.js';
 import { guestToolPolicyChangeRequiresConfirmation, resolveGuestToolPolicy, type GuestToolPolicy } from '../core/guest-tool-policy.js';
 import { widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
 import { rmwBotEntry } from './config-store.js';
+import { stripRetiredSubstituteModeFields } from './substitute-mode-normalize.js';
 import { logger } from '../utils/logger.js';
 
 export interface PersonalSubstituteMigrationFailure {
@@ -56,8 +54,6 @@ function legacyToGlobal(bot: BotConfig): PersonalSubstituteGlobalConfig {
     allowExternal: false,
     ...(legacy?.targets?.length ? { targets: structuredClone(legacy.targets) } : {}),
     ...(legacy?.replyMode ? { replyMode: legacy.replyMode } : {}),
-    topicGroups: legacy?.topicGroups !== false,
-    topicActiveSessionTrigger: legacy?.topicActiveSessionTrigger !== false,
     ...(legacy?.disableControlCard !== undefined ? { disableControlCard: legacy.disableControlCard } : {}),
     ...(legacy?.keywords?.length ? { keywords: [...legacy.keywords] } : {}),
     ...(legacy?.ignoredSenderOpenIds?.length ? { ignoredSenderOpenIds: [...legacy.ignoredSenderOpenIds] } : {}),
@@ -74,7 +70,7 @@ async function clearLegacyOwnerProduction(larkAppId: string): Promise<void> {
   const result = await rmwBotEntry<boolean>(larkAppId, entry => {
     const mode = entry.substituteMode as Record<string, unknown> | undefined;
     if (!mode || mode.replyAsOwner !== true) return { write: false, result: false };
-    const nextMode = { ...mode };
+    const nextMode = stripRetiredSubstituteModeFields({ ...mode });
     delete nextMode.replyAsOwner;
     entry.substituteMode = nextMode;
     return { write: true, result: true };
@@ -128,7 +124,6 @@ export async function migratePersonalSubstitute(
     ...((candidate.targets === undefined || candidate.targets.length === 0)
       ? { targets: structuredClone(target.substituteMode?.targets ?? []) } : {}),
   }, { strict: true })!;
-  if (missingSelfChat(normalized)) throw new Error('personalSubstitute_self_chat_required');
 
   // Compare the actual pre-migration owner-reply policy with the post-migration
   // Bot projection. Copying readOnlyTools=true must not make an explicit Bot off
@@ -150,7 +145,6 @@ export async function migratePersonalSubstitute(
     enabled: legacyActive,
     targetBotAppId: target.larkAppId,
     enableDm: false,
-    dmScope: 'inherit',
   };
   if ((toolExpansion || widensPersonalSubstituteAudience(beforeAudience, normalized))
       && input.confirmAccessExpansion !== true) {

@@ -580,6 +580,7 @@ type AttachedRecovery = {
   dispose: () => void;
   persist: (state: OrdinaryTurnRecoveryState) => void;
   getPersistSeq: () => number;
+  getCancelledOwner: () => OrdinaryTurnRecoveryState | undefined;
 };
 
 const attachedRecoveries = new Map<string, AttachedRecovery>();
@@ -1336,13 +1337,18 @@ export function attachOrdinaryTurnRecovery<TTimer>(
   session: OrdinaryTurnRecoverySession,
   deps: OrdinaryTurnRecoveryDeps<TTimer>,
 ): void {
-  if (attachedRecoveries.get(session.sessionId)?.session === session) return;
-  disposeOrdinaryTurnRecovery(session);
+  const previous = attachedRecoveries.get(session.sessionId);
+  if (previous?.session === session) return;
+  if (previous) disposeOrdinaryTurnRecovery(previous.session);
   let coordinator!: OrdinaryTurnRecoveryCoordinator<TTimer>;
   let persistSeq = 0;
+  let cancelledOwner: OrdinaryTurnRecoveryState | undefined;
   const wrapped: OrdinaryTurnRecoveryDeps<TTimer> = {
     ...deps,
     retain: state => {
+      // Remember which durable owner a failed stop/supersession revoked.
+      // A new input can have a different id from the turn it supersedes.
+      cancelledOwner ??= session.ordinaryTurnRecovery;
       session.ordinaryTurnRecovery = structuredClone(state);
       deps.retain?.(state);
     },
@@ -1351,6 +1357,7 @@ export function attachOrdinaryTurnRecovery<TTimer>(
       session.ordinaryTurnRecovery = structuredClone(state);
       try {
         deps.persist(state);
+        cancelledOwner = undefined;
         persistSeq += 1;
       } catch (err) {
         session.ordinaryTurnRecovery = prior;
@@ -1392,6 +1399,7 @@ export function attachOrdinaryTurnRecovery<TTimer>(
     dispose: () => coordinator.dispose(),
     persist: wrapped.persist,
     getPersistSeq: () => persistSeq,
+    getCancelledOwner: () => cancelledOwner,
   });
   try {
     if (session.ordinaryTurnRecovery) {
@@ -1562,6 +1570,22 @@ export function ordinaryTurnRecoveryArmed(session: OrdinaryTurnRecoverySession):
   return attachedRecoveries.get(session.sessionId)?.session === session;
 }
 
+/** Stop may have reached the worker even when its cancellation write failed.
+ * A stale row must not re-arm that turn on the next live session refresh. */
+export function reapplyRetainedRecoveryCancellation(
+  row: OrdinaryTurnRecoverySession, live: OrdinaryTurnRecoverySession | undefined,
+): void {
+  const attached = attachedRecoveries.get(row.sessionId);
+  if (!attached || attached.session !== live) return;
+  const owner = attached.getCancelledOwner();
+  const current = row.ordinaryTurnRecovery;
+  const local = live.ordinaryTurnRecovery;
+  if (owner && local?.status === 'cancelled' && current?.logicalTurnId === owner.logicalTurnId
+      && current.currentTurnId === owner.currentTurnId && current.status === owner.status) {
+    row.ordinaryTurnRecovery = structuredClone(local);
+  }
+}
+
 /** The CLI of this session reached an idle prompt (worker `prompt_ready`).
  *  Arms the lost-continuation check when a delivered continuation is still
  *  waiting for its terminal; a no-op otherwise or when the attached policy
@@ -1573,10 +1597,10 @@ export function noteOrdinaryTurnRecoveryCliIdle(session: OrdinaryTurnRecoverySes
 }
 
 export function disposeOrdinaryTurnRecovery(
-  session: Pick<OrdinaryTurnRecoverySession, 'sessionId'>,
+  session: OrdinaryTurnRecoverySession,
 ): void {
   const attached = attachedRecoveries.get(session.sessionId);
-  if (!attached) return;
-  attached.dispose();
+  if (!attached || attached.session !== session) return;
   attachedRecoveries.delete(session.sessionId);
+  attached.dispose();
 }

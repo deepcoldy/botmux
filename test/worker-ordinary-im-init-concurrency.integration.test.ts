@@ -850,25 +850,20 @@ setInterval(() => {}, 1_000);
     const dataDir = join(root, 'session');
     mkdirSync(dataDir, { recursive: true });
     const inputLog = join(root, 'stdin.log');
+    // A tmux server from an earlier case can retain its HOME. Point the
+    // fake CLI and the worker at the same private history and rollout tree.
+    const codexHome = join(root, '.codex');
     const fakeCodex = join(root, 'fake-codex');
     writeFakeCli(fakeCodex, `#!/usr/bin/env node
 const fs = require('node:fs');
 if (process.argv.includes('app-server')) {
   setInterval(() => {}, 1_000);
 } else {
-  let initialTurnCompleted = false;
-  let observedInput = '';
-  const paintComposer = () => process.stdout.write('\\x1b[2J\\x1b[47;1H› Ask Codex to do anything\\r\\n\\r\\n custom-model · /tmp\\x1b[47;3H');
-  setTimeout(paintComposer, 200);
-  process.stdin.on('data', chunk => {
-    fs.appendFileSync(process.env.FAKE_INPUT_LOG, chunk);
-    observedInput += chunk.toString();
-    if (!initialTurnCompleted && observedInput.includes('INITIAL_ORDER_MARKER')) {
-      initialTurnCompleted = true;
-      setTimeout(paintComposer, 50);
-    }
-  });
-  setInterval(() => {}, 1_000);
+  process.env.CODEX_HOME = ${JSON.stringify(codexHome)};
+  // Record real bracketed pastes and publish the same history and rollout
+  // receipts the adapter waits for before advancing to the queued follow-up.
+  process.stdin.on('data', chunk => fs.appendFileSync(process.env.FAKE_INPUT_LOG, chunk));
+  require(${JSON.stringify(resolve('test/fixtures/fake-codex-rollout.cjs'))});
 }
 `);
     chmodSync(fakeCodex, 0o755);
@@ -880,6 +875,7 @@ if (process.argv.includes('app-server')) {
       env: {
         ...process.env,
         HOME: root,
+        CODEX_HOME: codexHome,
         SESSION_DATA_DIR: dataDir,
         BOTMUX_SESSION_ID: `sid-worker-init-order-${runId}`,
         // Keep the real 7s title-metadata await that opens the race window.
@@ -911,7 +907,7 @@ if (process.argv.includes('app-server')) {
       launchShell: '/bin/sh',
       prompt: 'INITIAL_ORDER_MARKER',
       resume: true,
-      cliSessionId: 'thread-existing',
+      cliSessionId: '019dd80d-d922-7a11-8339-0208d8c5b4ee', // fake-codex-rollout.cjs
       nativeSessionTitle: 'Existing title',
       env: { FAKE_INPUT_LOG: inputLog },
       larkAppId: 'app_test',
@@ -938,15 +934,19 @@ if (process.argv.includes('app-server')) {
     // 2. The window: `ready` is sent only once init has put the initial
     //    prompt at the queue head.
     await waitFor(() => messages.some(message => message.type === 'ready'), logs, titleBaselineReadMs + 8_000);
-    // 3. Both inputs reach the CLI.
+    // 3. Observe both writes and the adapter's submission receipts. Bytes
+    // alone can arrive even while the first submission is still unconfirmed.
+    const commits = () => messages.flatMap(m => m.type === 'turn_input_committed' ? [m.turnId] : []);
     await waitFor(() => {
       if (!existsSync(inputLog)) return false;
       const input = readFileSync(inputLog, 'utf8');
-      return input.includes('INITIAL_ORDER_MARKER') && input.includes('FOLLOWUP_ORDER_MARKER');
+      return input.includes('INITIAL_ORDER_MARKER') && input.includes('FOLLOWUP_ORDER_MARKER')
+        && commits().length >= 2;
     }, logs, 15_000);
 
     const input = readFileSync(inputLog, 'utf8');
     expect(input.indexOf('INITIAL_ORDER_MARKER')).toBeLessThan(input.indexOf('FOLLOWUP_ORDER_MARKER'));
+    expect(commits()).toEqual(['om_initial_order', 'om_followup_order']);
     expect(messages).not.toContainEqual(expect.objectContaining({
       type: 'turn_input_rejected',
       turnId: 'om_followup_order',

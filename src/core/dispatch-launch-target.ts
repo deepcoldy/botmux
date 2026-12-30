@@ -5,6 +5,7 @@ import {
   DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION,
   dispatchLaunchHasDirectoryOverride,
   dispatchLaunchIdentityDigest,
+  dispatchLaunchRequiresSourceProof,
   evaluateDispatchLaunchPolicy,
   resolveDispatchLaunchOverride,
   type DispatchLaunchFailure,
@@ -69,6 +70,9 @@ export interface DispatchLaunchTargetDependencies {
     operation: DispatchLaunchOperationV1;
     providerUuid: string;
   }): Promise<string>;
+  readDirectWorkerGeneration?(operation: StartingOperation): number | undefined;
+  settleDirectFailure?(operation: DispatchLaunchOperationV1): Promise<void>;
+  verifyDirectBinding?(operation: DispatchLaunchOperationV1, rootMessageId: string): boolean;
   ensureSession(input: {
     operation: DispatchLaunchOperationV1;
     rootMessageId: string;
@@ -171,6 +175,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       schemaVersion: DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION,
       dispatchId: request.dispatchId,
       owner: 'target',
+      ...(request.directProtocol ? { directProtocol: request.directProtocol } : {}),
       sourceLarkAppId: request.source.larkAppId,
       sourceSessionId: request.source.sessionId,
       sourceTurnId: request.source.turnId,
@@ -186,12 +191,12 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       state: 'preparing',
     };
     const created = deps.operationStore.create(initial).operation;
-    if (created.state === 'prepared' || created.state === 'starting' || created.state === 'awaiting_proof' || terminal(created)) {
+    if (created.state === 'prepared' || created.state === 'root_reserved' || created.state === 'starting' || created.state === 'awaiting_proof' || terminal(created)) {
       return { ok: true, operation: created };
     }
-    if (dispatchLaunchHasDirectoryOverride(created.kickoff.payload) && created.sourceProofVerified !== true) {
+    if (dispatchLaunchRequiresSourceProof(created) && created.sourceProofVerified !== true) {
       failOperation(created, 'UNAUTHORIZED_SOURCE');
-      return fail('UNAUTHORIZED_SOURCE', 'directory override launch requires verified source app proof');
+      return fail('UNAUTHORIZED_SOURCE', created.directProtocol ? 'direct launch requires verified source app proof' : 'directory override launch requires verified source app proof');
     }
 
     const targetDefaults = request.requestedOverride === null;
@@ -313,7 +318,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       quotaReceiptId: stableId('quota', request.dispatchId), workingDir,
       capacityReservationId: stableId('capacity', request.dispatchId),
       createdAt: existingAdmission?.createdAt ?? deps.now().toISOString(),
-    });
+    }, created.directProtocol);
     const prepared = deps.operationStore.transition({
       dispatchId: request.dispatchId, expectedState: ['created', 'preparing'],
       next: { ...created, state: 'prepared', effectiveOverride: resolved.effective, launchIdentity: identity, updatedAt: deps.now().toISOString() },
@@ -321,15 +326,33 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     return { ok: true, operation: prepared };
   };
 
-  const start = async (request: DispatchLaunchStartRequestV1): Promise<DispatchLaunchTargetResult> => {
+  const settleWorkerAttempt = (operation: StartingOperation): DispatchLaunchOperationV1 => {
+    const generation = operation.workerGeneration
+      ?? (operation.directProtocol ? deps.readDirectWorkerGeneration?.(operation) : undefined);
+    if (!generation || !Number.isSafeInteger(generation) || generation < 1) return failOperation(operation, 'DELIVERY_UNKNOWN');
+    return deps.operationStore.transition({
+      dispatchId: operation.dispatchId, expectedState: 'starting',
+      next: { ...operation, state: 'awaiting_proof', workerGeneration: generation, updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
+    });
+  };
+
+  const advance = async (
+    request: DispatchLaunchStartRequestV1,
+    phase: 'reserve-root' | 'start',
+  ): Promise<DispatchLaunchTargetResult> => {
     let operation = deps.operationStore.get(request.dispatchId);
     if (!operation) return fail('OPERATION_NOT_FOUND', 'operation does not exist');
+    if (phase === 'reserve-root' && !operation.directProtocol) return fail('OPERATION_CONFLICT', 'reserve-root requires direct orchestration');
     if (terminal(operation) || operation.state === 'awaiting_proof') return { ok: true, operation };
-    if (operation.state !== 'prepared' && operation.state !== 'starting') return fail('OPERATION_CONFLICT', `operation is ${operation.state}`);
+    if (operation.state !== 'prepared' && operation.state !== 'root_reserved' && operation.state !== 'starting') return fail('OPERATION_CONFLICT', `operation is ${operation.state}`);
     if (request.kickoffDigest !== operation.kickoff.digest
         || request.policyDigest !== operation.launchIdentity.policyDigest
         || request.launchIdentityDigest !== dispatchLaunchIdentityDigest(operation.launchIdentity)) {
       return fail('OPERATION_CONFLICT', 'start request does not match prepared operation');
+    }
+    if (phase === 'reserve-root' && operation.state !== 'prepared') return { ok: true, operation };
+    if (phase === 'start' && operation.directProtocol && operation.state === 'prepared') {
+      return fail('OPERATION_CONFLICT', 'direct launch requires a reserved root before start');
     }
     // A durable worker checkpoint is evidence about an external effect, not a
     // fresh authorization request. Settle it before expiry, live identity, or
@@ -337,18 +360,10 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     // generation the first topic kickoff may have been accepted, so its exact
     // delivery state is unknowable and it must never be injected again.
     if (operation.state === 'starting' && operation.kickoffTurnId
-        && (operation.kickoff.payload.topicStart || operation.workerGeneration)) {
-      if (!operation.workerGeneration) {
-        operation = failOperation(operation, 'DELIVERY_UNKNOWN');
-        return { ok: true, operation };
-      }
-      operation = deps.operationStore.transition({
-        dispatchId: operation.dispatchId, expectedState: 'starting',
-        next: { ...operation, state: 'awaiting_proof', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
-      });
-      return { ok: true, operation };
+        && (operation.directProtocol || operation.kickoff.payload.topicStart || operation.workerGeneration)) {
+      return { ok: true, operation: settleWorkerAttempt(operation) };
     }
-    if (dispatchLaunchHasDirectoryOverride(operation.kickoff.payload) && operation.sourceProofVerified !== true) {
+    if (dispatchLaunchRequiresSourceProof(operation) && operation.sourceProofVerified !== true) {
       operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
     }
@@ -381,6 +396,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         operation = failOperation(operation, 'DELIVERY_UNKNOWN');
         return { ok: true, operation };
       }
+      if (operation.directProtocol) failOperation(operation, 'LAUNCH_IDENTITY_CHANGED');
       return fail('LAUNCH_IDENTITY_CHANGED', 'target launch identity is unavailable');
     }
     if (dispatchLaunchIdentityDigest(currentIdentity) !== request.launchIdentityDigest) {
@@ -391,46 +407,84 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       operation = failOperation(operation, currentIdentity.policyDigest === request.policyDigest ? 'LAUNCH_IDENTITY_CHANGED' : 'POLICY_CHANGED');
       return { ok: true, operation };
     }
-    if (operation.state === 'prepared') {
-      operation = deps.operationStore.transition({
-        dispatchId: operation.dispatchId, expectedState: 'prepared',
-        next: { ...operation, state: 'starting', updatedAt: deps.now().toISOString() },
-      });
-    }
-    let starting = operation as StartingOperation;
-    const admission = deps.admissionStore.get(starting.dispatchId);
+    const admission = deps.admissionStore.get(operation.dispatchId);
     if (!admission || admission.state === 'released' || !admission.sourceOpenId) {
-      operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
+      operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
     }
-    if (!admissionSourceProofCompatible(starting, admission)) {
-      operation = failOperation(starting, 'UNAUTHORIZED_SOURCE');
+    if (!admissionSourceProofCompatible(operation, admission)) {
+      operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
     }
-    if (starting.kickoff.payload.topicStart) {
-      const checked = await deps.resolveTopicStart?.(starting, admission.sourceOpenId);
+    if (operation.kickoff.payload.topicStart) {
+      const checked = await deps.resolveTopicStart?.(operation, admission.sourceOpenId);
       if (!checked?.ok || checked.workingDir !== admission.workingDir) {
         const refusal = checked && !checked.ok ? checked : fail('WORKDIR_REQUIRED', 'target directory changed');
-        failOperation(starting, refusal.errorCode);
+        failOperation(operation, refusal.errorCode);
         return refusal;
       }
-    } else if (starting.kickoff.payload.workingDir) {
+    } else if (operation.kickoff.payload.workingDir) {
       const checked = await deps.resolveRequestedWorkingDir?.(
-        starting,
+        operation,
         admission.sourceOpenId,
         admission.chatType ?? 'group',
       );
       if (!checked?.ok || checked.workingDir !== admission.workingDir) {
         const refusal = checked && !checked.ok ? checked : fail('WORKDIR_REQUIRED', 'target directory changed');
-        failOperation(starting, refusal.errorCode);
+        failOperation(operation, refusal.errorCode);
         return refusal;
       }
     }
+    if (operation.directProtocol) {
+      if (!deps.capacityAvailable()) return { ok: true, operation: failOperation(operation, 'CAPACITY_UNAVAILABLE') };
+      if (await deps.resolveChatType(operation.chatId) !== admission.chatType) {
+        return { ok: true, operation: failOperation(operation, 'TARGET_CHAT_UNSUPPORTED') };
+      }
+      let sourceOpenId: string;
+      try { sourceOpenId = await deps.resolveSourceOpenId(operation.chatId, operation.sourceLarkAppId); }
+      catch { return { ok: true, operation: failOperation(operation, 'TARGET_NOT_IN_CHAT') }; }
+      if (sourceOpenId !== admission.sourceOpenId) return { ok: true, operation: failOperation(operation, 'UNAUTHORIZED_SOURCE') };
+      if (admission.state === 'authorized') {
+        const talk = deps.authorizeTalk(operation.chatId, sourceOpenId, operation.sourceLarkAppId, true);
+        if (!talk.allowed || talk.quotaKey !== admission.quotaKey || talk.grantChatId !== admission.grantChatId) {
+          return { ok: true, operation: failOperation(operation, 'UNAUTHORIZED_SOURCE') };
+        }
+      }
+      if (!operation.kickoff.payload.workingDir && await deps.resolveWorkingDir(operation.chatId) !== admission.workingDir) {
+        return { ok: true, operation: failOperation(operation, 'WORKDIR_REQUIRED') };
+      }
+      if (phase === 'reserve-root') {
+        // A lost provider response can only be retried while its UUID is still retained.
+        if (deps.now().getTime() - Date.parse(operation.updatedAt) >= DISPATCH_LAUNCH_PROVIDER_IDEMPOTENCY_MS) {
+          return { ok: true, operation: failOperation(operation, 'DELIVERY_UNKNOWN') };
+        }
+        const rootMessageId = await deps.ensureRoot({ operation, providerUuid: stableId('dl', operation.dispatchId) });
+        return { ok: true, operation: deps.operationStore.transition({
+          dispatchId: operation.dispatchId, expectedState: 'prepared',
+          next: { ...operation, directProtocol: 'v1', state: 'root_reserved', rootMessageId, updatedAt: deps.now().toISOString() },
+        }) };
+      }
+      if (!('rootMessageId' in operation) || !operation.rootMessageId
+          || !deps.verifyDirectBinding?.(operation, operation.rootMessageId)) {
+        return { ok: true, operation: failOperation(operation, 'OPERATION_CONFLICT') };
+      }
+    }
+    if (operation.state !== 'starting') {
+      operation = deps.operationStore.transition({
+        dispatchId: operation.dispatchId, expectedState: operation.state,
+        next: { ...operation, state: 'starting', updatedAt: deps.now().toISOString() },
+      });
+    }
+    let starting = operation as StartingOperation;
     if (admission.state === 'authorized') {
       if (admission.quotaKey) {
         const quota = await deps.consumeQuotaOnce({
           receiptId: admission.quotaReceiptId, quotaKey: admission.quotaKey,
-          grantChatId: admission.grantChatId, sourceOpenId: admission.sourceOpenId,
+          // A same-chat grant omits grantChatId; only inherited grants name
+          // their originating chat. The quota transaction needs the actual anchor.
+          grantChatId: starting.directProtocol && admission.talkReason === 'chatGrant'
+            ? admission.grantChatId ?? starting.chatId : admission.grantChatId,
+          sourceOpenId: admission.sourceOpenId,
         });
         if (!quota.allow) {
           deps.admissionStore.release(starting.dispatchId, deps.now().toISOString());
@@ -463,19 +517,25 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (!starting.kickoffTurnId || !starting.workerGeneration) {
       // The provider may have accepted the first turn just before the daemon
       // stopped. Once attempted, a topic kickoff must never be injected again.
-      if (starting.kickoff.payload.topicStart) {
+      if (starting.directProtocol || starting.kickoff.payload.topicStart) {
         if (starting.kickoffTurnId) {
           operation = failOperation(starting, 'DELIVERY_UNKNOWN');
           return { ok: true, operation };
         }
         starting = deps.operationStore.transition({
           dispatchId: starting.dispatchId, expectedState: 'starting',
-          next: { ...starting, kickoffTurnId: starting.sourceTurnId, updatedAt: deps.now().toISOString() },
+          next: { ...starting, kickoffTurnId: starting.directProtocol ? rootMessageId : starting.sourceTurnId, updatedAt: deps.now().toISOString() },
         }) as StartingOperation;
       }
-      const worker = await deps.ensureWorker({
-        operation: starting, rootMessageId, sessionId: starting.targetSessionId!, sourceOpenId: admission.sourceOpenId,
-      });
+      let worker: Awaited<ReturnType<typeof deps.ensureWorker>>;
+      try {
+        worker = await deps.ensureWorker({
+          operation: starting, rootMessageId, sessionId: starting.targetSessionId!, sourceOpenId: admission.sourceOpenId,
+        });
+      } catch (error) {
+        if (!starting.directProtocol) throw error;
+        return { ok: true, operation: settleWorkerAttempt(starting) };
+      }
       starting = deps.operationStore.transition({
         dispatchId: starting.dispatchId, expectedState: 'starting',
         next: { ...starting, kickoffTurnId: worker.kickoffTurnId, workerGeneration: worker.workerGeneration, updatedAt: deps.now().toISOString() },
@@ -488,16 +548,25 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     return { ok: true, operation };
   };
 
+  const start = (request: DispatchLaunchStartRequestV1) => advance(request, 'start');
+  const reserveRoot = (request: DispatchLaunchStartRequestV1) => advance(request, 'reserve-root');
+
   const cancel = async (dispatchId: string): Promise<DispatchLaunchTargetResult> => {
     const operation = deps.operationStore.get(dispatchId);
     if (!operation) return fail('OPERATION_NOT_FOUND', 'operation does not exist');
-    if (terminal(operation)) return { ok: true, operation };
+    if (terminal(operation)) {
+      // A previous cancellation may have become durable before its parent
+      // settlement failed. Replaying cancel must finish that parent write.
+      if (operation.directProtocol) await deps.settleDirectFailure?.(operation);
+      return { ok: true, operation };
+    }
     if (operation.state === 'awaiting_proof') {
       if (deps.cancelSession) await deps.cancelSession(dispatchId, operation.targetSessionId);
       const cancelled = deps.operationStore.transition({
         dispatchId, expectedState: 'awaiting_proof',
         next: { ...operation, state: 'cancelled', errorCode: 'CANCELLED', updatedAt: deps.now().toISOString() },
       });
+      if (cancelled.directProtocol) await deps.settleDirectFailure?.(cancelled);
       return { ok: true, operation: cancelled };
     }
     const admission = deps.admissionStore.get(dispatchId);
@@ -509,6 +578,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       dispatchId, expectedState: operation.state,
       next: { ...operation, state: 'cancelled', errorCode: 'CANCELLED', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
     });
+    if (cancelled.directProtocol) await deps.settleDirectFailure?.(cancelled);
     return { ok: true, operation: cancelled };
   };
 
@@ -518,10 +588,38 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     }
     for (const operation of deps.operationStore.listRecoverable()) {
       try {
+        if (operation.directProtocol && terminal(operation)) {
+          // The operation CAS may have committed just before a crash, leaving the
+          // registry/project write untouched. Terminal rows therefore retain one
+          // idempotent recovery obligation even though they never start again.
+          await deps.settleDirectFailure?.(operation);
+          continue;
+        }
+        if (operation.directProtocol) {
+          // Neither side can have started the direct worker from a pre-start source
+          // checkpoint. The source may have crashed between the two registry writes.
+          const source = operation.owner === 'source';
+          if (source || operation.state === 'prepared' || operation.state === 'root_reserved') {
+            if (expired(operation, deps.now())) {
+              // A source `starting` checkpoint may have sent start before the
+              // crash. Never auto-fork it here, but do not leave it forever:
+              // expiry is delivery-unknown unless the target later proves more.
+              const errorCode = operation.state === 'starting' ? 'DELIVERY_UNKNOWN' as const : 'OPERATION_EXPIRED' as const;
+              const next = { ...operation, state: errorCode === 'DELIVERY_UNKNOWN' ? 'delivery_unknown' as const : 'failed' as const,
+                errorCode, updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1;
+              // Parent projections first so a crash before the terminal CAS can replay this settlement.
+              await deps.settleDirectFailure?.(next);
+              if (source) deps.operationStore.transition({ dispatchId: operation.dispatchId, expectedState: operation.state, next });
+              else failOperation(operation, errorCode);
+            }
+            continue;
+          }
+        }
         if (operation.state === 'created' || operation.state === 'preparing') {
           const result = await prepare({
             schemaVersion: 1,
             protocol: 'v1',
+            ...(operation.directProtocol ? { directProtocol: operation.directProtocol } : {}),
             dispatchId: operation.dispatchId,
             source: {
               larkAppId: operation.sourceLarkAppId,
@@ -546,6 +644,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
             launchIdentityDigest: dispatchLaunchIdentityDigest(operation.launchIdentity),
           });
           if (!result.ok) deps.onRecoveryError?.(operation.dispatchId, result);
+          else if (operation.directProtocol && terminal(result.operation)) await deps.settleDirectFailure?.(result.operation);
         }
       } catch (error) {
         deps.onRecoveryError?.(operation.dispatchId, error);
@@ -554,7 +653,15 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
 
     for (const operation of deps.operationStore.listAwaitingProof()) {
       try {
+        if (operation.directProtocol && operation.owner === 'source') continue;
         if (deps.isLaunchSessionActive?.(operation) === false && expired(operation, deps.now())) {
+          if (operation.directProtocol) {
+            const next = { ...operation, state: 'delivery_unknown' as const, errorCode: 'DELIVERY_UNKNOWN' as const,
+              updatedAt: deps.now().toISOString() };
+            // Settle the parent before the terminal CAS; otherwise a crash in
+            // between removes this row from every future recovery scan.
+            await deps.settleDirectFailure?.(next);
+          }
           failOperation(operation, 'DELIVERY_UNKNOWN');
         }
       } catch (error) {
@@ -580,7 +687,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     }
   };
 
-  return { prepare, start, cancel, recover, query: (dispatchId: string) => deps.operationStore.get(dispatchId) };
+  return { prepare, reserveRoot, start, cancel, recover, query: (dispatchId: string) => deps.operationStore.get(dispatchId) };
 }
 
 export type DispatchLaunchTargetCoordinator = ReturnType<typeof createDispatchLaunchTargetCoordinator>;

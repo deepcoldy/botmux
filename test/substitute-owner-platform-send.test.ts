@@ -486,4 +486,45 @@ describe('substitute owner platform OpenAPI transport', () => {
       .toEqual({ ok: false, code: 'reply_target_missing', providerAttempted: false });
     expect(post).not.toHaveBeenCalled();
   });
+
+  it('quotes a native ordinary-group question as a Markdown post', async () => {
+    const post = successPost();
+    const source = {
+      chatType: 'group' as const, chatMode: 'group' as const, chatId: 'oc_group',
+      messageId: 'om_question', nativeGroup: true as const, internal: true as const,
+      senderOpenId: 'ou_guest', replyTarget: { mode: 'quote' as const, rootMessageId: 'om_question' },
+    };
+    const result = await sendSubstituteOwnerPlatform(input({
+      ownerPolicy: {
+        personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
+        personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source },
+      },
+      target: { mode: 'quote', rootMessageId: 'om_question' },
+    }), { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result).toEqual({ ok: true, messageId: 'om_platform' });
+    const [url, body] = post.mock.calls[0]!;
+    expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages/om_question/reply');
+    expect(body).toMatchObject({ msg_type: 'post', reply_in_thread: false });
+  });
+
+  it('keeps a native topic answer on its original root with reply_in_thread', async () => {
+    const post = successPost();
+    const source = {
+      chatType: 'group' as const, chatMode: 'topic' as const, chatId: 'oc_group',
+      messageId: 'om_topic_reply', rootMessageId: 'om_topic_root', parentMessageId: 'om_topic_parent',
+      threadId: 'omt_topic', nativeGroup: true as const, internal: true as const,
+      senderOpenId: 'ou_guest', replyTarget: { mode: 'thread' as const, rootMessageId: 'om_topic_root' },
+    };
+    const result = await sendSubstituteOwnerPlatform(input({
+      ownerPolicy: {
+        personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
+        personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source },
+      },
+      target: { mode: 'thread', rootMessageId: 'om_topic_root' },
+    }), { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result).toEqual({ ok: true, messageId: 'om_platform' });
+    const [url, body] = post.mock.calls[0]!;
+    expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages/om_topic_root/reply');
+    expect(body).toMatchObject({ msg_type: 'post', reply_in_thread: true });
+  });
 });

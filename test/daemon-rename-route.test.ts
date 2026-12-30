@@ -109,6 +109,8 @@ const mocks = vi.hoisted(() => {
     }),
     persistStreamCardState: vi.fn((impl: (...args: any[]) => any, ...args: any[]) => impl(...args)),
     consumeQuota: vi.fn(async () => ({ tracked: true, allow: true, exhausted: false, used: 1, limit: 100 })),
+    personalLanePolicyEnabled: false,
+    resolveSubstituteChatTrust: vi.fn(async () => ({ external: false, trust: 'internal' as const })),
   };
 });
 
@@ -241,6 +243,30 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
 vi.mock('../src/services/grant-store.js', async () => {
   const actual = await vi.importActual<any>('../src/services/grant-store.js');
   return { ...actual, consumeQuota: mocks.consumeQuota };
+});
+
+vi.mock('../src/services/substitute-chat-trust.js', async () => {
+  const actual = await vi.importActual<any>('../src/services/substitute-chat-trust.js');
+  return { ...actual, resolveSubstituteChatTrust: mocks.resolveSubstituteChatTrust };
+});
+
+vi.mock('../src/core/personal-substitute-runtime.js', async () => {
+  const actual = await vi.importActual<any>('../src/core/personal-substitute-runtime.js');
+  return {
+    ...actual,
+    resolveEffectiveSubstituteMode: (appId: string) => {
+      if (appId !== APP || !mocks.personalLanePolicyEnabled) return actual.resolveEffectiveSubstituteMode(appId);
+      const targets = [{ openId: OWNER, name: 'Owner' }];
+      return {
+        enabled: true,
+        targets,
+        readOnlyTools: false,
+        personalSubstitute: {
+          enabled: true, targetBotAppId: APP, targets, readOnlyTools: false, allowExternal: false,
+        },
+      };
+    },
+  };
 });
 
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
@@ -779,6 +805,7 @@ function seedConfiguredSiblingIdentity(): void {
 
 function resetRouteTestState(): void {
   vi.clearAllMocks();
+  mocks.personalLanePolicyEnabled = false;
   mocks.replyMessage.mockResolvedValue('om_reply');
   mocks.sendMessage.mockResolvedValue('om_top');
   mocks.getChatMode.mockResolvedValue('group');
@@ -2784,6 +2811,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
   it('command precreate keeps a selected runtime lane when no active session exists', async () => {
     mkdirSync(mocks.dataDir, { recursive: true });
+    mocks.personalLanePolicyEnabled = true;
     const topicRoot = 'om_personal_lane_precreate_topic';
     const messageId = 'om_personal_lane_precreate_command';
     const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'unrestricted');
@@ -2794,11 +2822,14 @@ describe('/rename production routing — must not pre-create a session (review P
       ...makeCtx(topicRoot, messageId),
       runtimeRoutingAnchor,
       personalSubstituteSessionLane: 'unrestricted',
+      personalSubstituteTrust: { external: false, trust: 'internal' },
+      botReadOnlySender: { openId: OWNER, senderType: 'user' },
       replyRootId: topicRoot,
     });
 
     const created = activeSessions.get(sessionKey(runtimeRoutingAnchor, APP));
     expect(created).toBeDefined();
+    expect(mocks.resolveSubstituteChatTrust).toHaveBeenCalledWith(APP, CHAT, { forceRefresh: true });
     expect(created?.session.personalSubstituteSessionLane).toBe('unrestricted');
     expect(activeSessions.has(sessionKey(topicRoot, APP))).toBe(false);
     expect(created?.runtimeRoutingAnchor).toBe(runtimeRoutingAnchor);

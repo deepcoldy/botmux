@@ -8,6 +8,16 @@ export const SUBSTITUTE_CHAT_TRUST_TTL_MS = 60_000;
 
 type CacheEntry = { policy: SubstituteReadOnlyTurnPolicy; expiresAt: number };
 type FetchFacts = (appId: string, chatId: string) => Promise<{ external: boolean; mode: 'group' | 'p2p' }>;
+type TrustRequest = {
+  id: number;
+  forced: boolean;
+  pending: boolean;
+  promise: Promise<SubstituteReadOnlyTurnPolicy>;
+};
+type ChatTrustState = {
+  cache?: CacheEntry;
+  latest?: TrustRequest;
+};
 
 export function createSubstituteChatTrustResolver(deps: {
   fetchFacts?: FetchFacts;
@@ -19,16 +29,40 @@ export function createSubstituteChatTrustResolver(deps: {
   const now = deps.now ?? Date.now;
   const ttlMs = deps.ttlMs ?? SUBSTITUTE_CHAT_TRUST_TTL_MS;
   const warn = deps.warn ?? ((message: string) => logger.warn(message));
-  const cache = new BoundedMap<string, CacheEntry>(1000);
-  const inFlight = new Map<string, Promise<SubstituteReadOnlyTurnPolicy>>();
+  // Cache and latest request share one eviction unit. Evicting only the request
+  // while retaining an older internal cache would let ordinary reads bypass the
+  // forced refresh already in flight for this chat.
+  const states = new BoundedMap<string, ChatTrustState>(1000);
+  // Keep the latest request after settlement too: an older request completing
+  // later must adopt the newer caller's result, not merely be blocked from
+  // overwriting the cache while its own stale policy escapes to admission.
+  let nextRequestId = 0;
 
-  return async (appId: string, chatId: string): Promise<SubstituteReadOnlyTurnPolicy> => {
+  return async (
+    appId: string,
+    chatId: string,
+    options: { forceRefresh?: boolean } = {},
+  ): Promise<SubstituteReadOnlyTurnPolicy> => {
     const key = `${appId}::${chatId}`;
-    const cached = cache.get(key);
-    if (cached && cached.expiresAt > now()) return cached.policy;
-    const existing = inFlight.get(key);
-    if (existing) return existing;
-    const pending = (async (): Promise<SubstituteReadOnlyTurnPolicy> => {
+    const forceRefresh = options.forceRefresh === true;
+    const state = states.get(key);
+    const latest = state?.latest;
+    if (!forceRefresh) {
+      // Once a forced refresh starts, even a previously cached/internal ordinary
+      // read waits for it. Never join a pre-refresh in-flight request.
+      if (latest?.pending && latest.forced) return latest.promise;
+      if (state?.cache && state.cache.expiresAt > now()) return state.cache.policy;
+      if (latest?.pending) return latest.promise;
+    }
+    const request = {
+      id: ++nextRequestId,
+      forced: forceRefresh,
+      pending: true,
+    } as TrustRequest;
+    const nextState = state ?? {};
+    nextState.latest = request;
+    states.set(key, nextState);
+    request.promise = (async (): Promise<SubstituteReadOnlyTurnPolicy> => {
       let policy: SubstituteReadOnlyTurnPolicy;
       try {
         const facts = await fetchFacts(appId, chatId);
@@ -41,16 +75,25 @@ export function createSubstituteChatTrustResolver(deps: {
         policy = { external: true, trust: 'unknown' };
         warn(`[substitute] chat trust unknown; using external read-only policy app=${appId} chat=${chatId}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      cache.set(key, { policy, expiresAt: now() + ttlMs });
+      const currentState = states.get(key);
+      const current = currentState?.latest;
+      if (!currentState || !current || current.id !== request.id) {
+        // A newer request owns the authorization answer. Its promise is retained
+        // after settlement, so out-of-order completion cannot resurrect the old
+        // internal result. If the whole chat state was evicted, fail closed.
+        if (current && current.id > request.id) return current.promise;
+        return { external: true, trust: 'unknown' };
+      }
+      currentState.cache = { policy, expiresAt: now() + ttlMs };
+      states.set(key, currentState);
       if (policy.external) {
         logger.info(`[substitute] read-only external MCP downgrade app=${appId} chat=${chatId} trust=${policy.trust}`);
       }
       return policy;
     })().finally(() => {
-      if (inFlight.get(key) === pending) inFlight.delete(key);
+      request.pending = false;
     });
-    inFlight.set(key, pending);
-    return pending;
+    return request.promise;
   };
 }
 

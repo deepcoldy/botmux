@@ -10840,6 +10840,10 @@ describe('PUT /api/bot-substitute-mode', () => {
         larkAppId: appId,
         larkAppSecret: 'secret',
         cliId: 'claude-code',
+        substituteMode: {
+          enabled: false, targets: [{ userId: 'u_alice', name: 'Alice' }],
+          replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+        },
       }], null, 2));
       loadBotConfigs().forEach((c: any) => registerBot(c));
       setLarkAppId(appId);
@@ -10857,6 +10861,8 @@ describe('PUT /api/bot-substitute-mode', () => {
           replyMode: 'quote',
           replyAsOwner: true,
           readOnlyTools: true,
+          topicGroups: false,
+          topicActiveSessionTrigger: false,
           ownerSendSignature: '— owner',
           excludedChats: ['oc_x', ' oc_y ', '', 'oc_x'],
           keywords: [' incident ', 'Oncall', '', 'incident'],
@@ -10881,13 +10887,31 @@ describe('PUT /api/bot-substitute-mode', () => {
         excludedChats: ['oc_x', 'oc_y'],
         keywords: ['incident', 'Oncall'],
       });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('topicGroups');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('topicActiveSessionTrigger');
+
+      // Simulate the dedicated migration landing before a stale browser save.
+      // The HTTP route must not forward the old editor's true/signature values.
+      const migrated = JSON.parse(readFileSync(configPath, 'utf-8'));
+      delete migrated[0].substituteMode.replyAsOwner;
+      writeFileSync(configPath, JSON.stringify(migrated, null, 2));
+
       const cleared = await fetch(`http://127.0.0.1:${handle.port}/api/bot-substitute-mode`, {
         method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ enabled: true, targets: [{ userId: 'u_alice' }], keywords: [] }),
+        body: JSON.stringify({
+          enabled: true, targets: [{ userId: 'u_alice' }], keywords: [],
+          replyAsOwner: true, readOnlyTools: false, ownerSendSignature: '— stale',
+        }),
       });
       expect(cleared.status).toBe(200);
-      expect((await cleared.json()).substituteMode).not.toHaveProperty('keywords');
+      const clearedMode = (await cleared.json()).substituteMode;
+      expect(clearedMode).not.toHaveProperty('keywords');
+      expect(clearedMode).not.toHaveProperty('replyAsOwner');
+      expect(clearedMode).toMatchObject({ readOnlyTools: true, ownerSendSignature: '— owner' });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('keywords');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('replyAsOwner');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode)
+        .toMatchObject({ readOnlyTools: true, ownerSendSignature: '— owner' });
       expect(getBot(appId).config.substituteMode).not.toHaveProperty('keywords');
       expect(getBot(appId).config.substituteMode).not.toHaveProperty('ignoredSenderOpenIds');
       expect(getBot(appId).config.substituteMode).not.toHaveProperty('ignoreMentionsBetweenTargets');
@@ -16525,6 +16549,8 @@ describe('group serial input configuration', () => {
       const before = readFileSync(configPath, 'utf8');
       for (const body of [null, {}, { enabled: 'false' }, []]) expect((await put(body)).status).toBe(400);
       expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect((await put({ enabled: 'others' })).status).toBe(200);
+      expect(await read()).toBe('others');
       expect((await put({ enabled: false })).status).toBe(200);
       expect(await read()).toBe(false);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].groupSerialInput.oc_model).toBe(false);

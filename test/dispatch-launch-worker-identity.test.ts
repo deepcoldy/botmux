@@ -40,6 +40,19 @@ describe('dispatch launch final worker identity fence', () => {
       next: { cliConfigDir: '/profile/b' },
     },
     {
+      kind: 'WorkingDirs',
+      initial: { cliId: 'claude-code', workingDir: '/default', workingDirs: ['/default', '/canonical'] },
+      next: { workingDirs: ['/default'] },
+    },
+    {
+      kind: 'OncallDefault',
+      initial: {
+        cliId: 'claude-code', workingDirs: ['/canonical', '/other'],
+        defaultOncall: { enabled: true, workingDir: '/canonical' },
+      },
+      next: { defaultOncall: { enabled: true, workingDir: '/other' } },
+    },
+    {
       kind: 'Qoder',
       initial: { cliId: 'qodercli', qoderPermissionMode: 'default' },
       next: { qoderPermissionMode: 'yolo' },

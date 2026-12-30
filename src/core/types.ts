@@ -335,6 +335,10 @@ export interface DaemonSession {
    *  across parked prompt_ready recovery; only an untouched receipt may restore
    *  the previous state. A worker exit/refork makes this generation stale. */
   inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
+  /** 当前会话进程还没报 ready 时，先记下这期间的重启和停止。 */
+  startingWorker?: import('./starting-worker-controls.js').StartingWorkerControls;
+  /** 会话进程新起的 CLI 还没画出第一个输入框（接回还活着的、接管外面在跑的都不算）。 */
+  firstPromptPending?: boolean;
   /** Last confirmed TraeX home of the running CLI generation (memory-only,
    *  never persisted). Updated only on confirmed spawn (`ready`) or correlated
    *  `restart_result: succeeded`, never optimistically on restart IPC send. */

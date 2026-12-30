@@ -371,7 +371,7 @@ export function formatSuperAgentResult(action: SuperAgentCliAction, data: Record
       const subs = Array.isArray(data.subscriptions) ? (data.subscriptions as SuperAgentSubscription[]) : [];
       const lines = [
         `${ticket.ticketId} [${ticket.status}] ${ticket.title}`,
-        `全局入口：${ticket.originChatId}`,
+        `全局入口：${ticket.originChatId}${ticket.originRootMessageId ? ` / ${ticket.originRootMessageId}` : ''}`,
         `Worker：${ticket.workerAppId ?? 'self'} / ${ticket.workerChatId ?? '-'} / ${ticket.workerThreadRoot ?? '-'}`,
         ...(ticket.summary ? [`摘要：${ticket.summary}`] : []),
         `订阅（${subs.length} 条）：`,

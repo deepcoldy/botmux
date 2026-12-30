@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpat
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { deferred } from './helpers/feedback-deferred.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { closeNativeExternalLease, nativeExternalLeaseProvider, nativeReceiverFetch } from './helpers/execution-capacity-v3-native-receiver.js';
 import { GOAL_COMMAND, GOAL_COMMAND_OBJECTIVE, type BotSnapshot, type RunNodeRequest, type RunNodeResult } from '../src/workflows/v3/contract.js';
@@ -575,28 +576,50 @@ describe('scheduler withdrawal retry ownership', () => {
     let release!: () => void, hit = false, grant!: CapacityGrant;
     const barrier = new Promise<void>(resolve => { release = resolve; });
     createDelivery = async g => { if (hit) return; hit = true; grant = g; await barrier; };
+    const resumeRecovery = deferred<void>();
+    let retryStarted = false;
     let writer: DatabaseSyncLike | undefined;
     try {
       await fixture('withdraw-retry', ['A'], { hold: false, swapReceivers: true });
       await ready(() => hit, 'real committed create ACK');
       const prepared = aPrepared()!, before = hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')));
+      // Cancellation may publish its terminal with a durable duty still pending.
+      // Pause the real owner retry until this test has inspected and removed
+      // the fault. Polling the journal alone can miss both retry opportunities.
+      const recover = capacity.recoverUnexecuted!.bind(capacity);
+      capacity.recoverUnexecuted = async request => {
+        if (request.requestId === prepared.requestId) {
+          retryStarted = true;
+          await resumeRecovery.promise;
+        }
+        return recover(request);
+      };
       writer = openDatabaseSyncOrThrow(join(receiver.sqliteDir, 'sessions.db'));
       writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON execution_capacity_records WHEN OLD.token = '${grant.token}' AND NEW.token IS NULL BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
       cut('cancel'); release();
-      await ready(() => events().some(e => e.type === 'nodeCapacityAdmissionWithdrawn'), 'scheduling-only withdrawal audit');
+      await ready(() => retryStarted, 'same-owner rollback retry entry');
+      expect(events().some(e => e.type === 'nodeCapacityAdmissionWithdrawn'), 'scheduling-only withdrawal audit').toBe(true);
       const duty = join(prepared.subject.attemptDir!, `execution-capacity-rollback-${hash(grant.token)}.json`);
       expect(existsSync(duty), 'withdrawn original must retain durable rollback duty').toBe(true);
       expect(JSON.parse(readFileSync(duty, 'utf8'))).toMatchObject({ status: 'pending', grant });
       expect(sqlState(observerB!)!.records[grant.subjectId].token).toBe(grant.token);
       expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
       await execSqlWithBusyRetry(writer, 'DROP TRIGGER withdraw_fault'); writer.close(); writer = undefined;
+      resumeRecovery.resolve();
       await ready(() => !sqlState(observerB!)!.records[grant.subjectId].token, 'same-owner durable rollback retry');
       expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
       expect(events().filter(e => ['nodeDispatched', 'nodeWorkerFenceArmed', 'nodeAttemptDrained'].includes(e.type))).toEqual([]);
       expect(sqlState(observerB!)!.records[grant.subjectId].history).toMatchObject([{ id: grant.requestId, outcome: 'not_started' }]);
       expect(hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')))).toBe(before);
       captureStartup('WITHDRAW-RETRY', prepared, { grant });
-    } finally { if (writer) { await execSqlWithBusyRetry(writer, 'DROP TRIGGER IF EXISTS withdraw_fault'); writer.close(); } release?.(); }
+    } finally {
+      release?.();
+      resumeRecovery.resolve();
+      if (writer) {
+        try { await execSqlWithBusyRetry(writer, 'DROP TRIGGER IF EXISTS withdraw_fault'); }
+        finally { writer.close(); }
+      }
+    }
   });
 });
 

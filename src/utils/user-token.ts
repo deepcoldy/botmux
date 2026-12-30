@@ -24,7 +24,7 @@ import { readFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, renameSyn
 import { atomicWriteFileSync } from './atomic-write.js';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { logger } from './logger.js';
 import { withFileLockSync } from './file-lock.js';
 import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
@@ -135,6 +135,12 @@ function readUserTokenEpoch(appId: string, openId: string): number {
   return readUserTokenEpochUnlocked(appId, openId);
 }
 
+/** Read-only per-person token revocation epoch for callers that bind previews
+ * or probes to a specific authorization generation. Never mutates disk. */
+export function getUserTokenEpoch(appId: string, openId?: string): number {
+  return isUsableOpenId(openId) ? readUserTokenEpoch(appId, openId) : 0;
+}
+
 /**
  * Test-only. Runs after the callback has read the clicker's epoch and before
  * the locked replace, so a test can advance that epoch in the gap a second
@@ -235,6 +241,11 @@ interface PendingLogin {
   scopes?: string[];
   /** 这条链接显式申请的按需权限；回调拿到后记进 token 的 onDemandScopes。 */
   onDemandScopes?: string[];
+  /** Specialized flows may intentionally drop a grant only for the same
+   * initiator whose exact token baseline was used to build this link. */
+  excludedScopes?: string[];
+  /** SHA-256 of that baseline grant; never persist a second copy of its tokens. */
+  excludedScopeBaseline?: { openId: string; tokenVersion: string | null };
   createdAt: number;
 }
 
@@ -508,6 +519,14 @@ function sameTokenVersion(left: TokenStore, right: TokenStore): boolean {
     && left.scope === right.scope;
 }
 
+function tokenAuthorizationBaseline(token: TokenStore | undefined): string | null {
+  if (!token) return null;
+  return createHash('sha256').update(JSON.stringify([
+    token.access_token, token.refresh_token, token.expires_at, token.refresh_expires_at,
+    token.scope, [...(token.onDemandScopes ?? [])].sort(),
+  ])).digest('hex');
+}
+
 /**
  * The only token-file writer. The lock makes the final re-read, monotonic
  * scope check and atomic rename one cross-process critical section shared by
@@ -526,6 +545,7 @@ function replaceTokenForApp(
   epoch?: number,
   beforeWrite?: () => boolean,
   expectedPath?: string,
+  allowedDroppedScopes?: { scopes: readonly string[]; openId: string; tokenVersion: string | null },
 ): TokenReplacementResult {
   const path = tokenPathForApp(appId, openId);
   const dir = dirname(path);
@@ -591,7 +611,12 @@ function replaceTokenForApp(
       // 旧 token 里随默认集带来的按需权限，后续授权不再连带申请，新 token 不带它不算降权；
       // 本人显式授权过的（记在 onDemandScopes）照样受保护——包括授权期间才拿到的那份。
       const marked = current?.token.onDemandScopes ?? [];
-      const blocking = droppedScopes.filter(scope => !ON_DEMAND_USER_SCOPES.includes(scope) || marked.includes(scope));
+      const allowedDropped = new Set(allowedDroppedScopes
+        && allowedDroppedScopes.openId === openId
+        && allowedDroppedScopes.tokenVersion === tokenAuthorizationBaseline(current?.token)
+        ? allowedDroppedScopes.scopes : []);
+      const blocking = droppedScopes.filter(scope => !allowedDropped.has(scope)
+        && (!ON_DEMAND_USER_SCOPES.includes(scope) || marked.includes(scope)));
       if (blocking.length > 0) {
         return {
           saved: false,
@@ -808,6 +833,87 @@ export function checkUserTokenScopes(
     };
   } catch {
     return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+}
+
+export interface UserTokenMetadataSnapshot {
+  exists: boolean;
+  accessValid: boolean;
+  refreshValid: boolean;
+  hasScopeMetadata: boolean;
+  grantedRequiredScopes: string[];
+  missingRequiredScopes: string[];
+  explicitlyRequestedOnDemand: boolean;
+  authEpoch: number;
+  expiresAt?: string;
+  refreshExpiresAt?: string;
+  userName?: string;
+}
+
+/**
+ * Pure read-only inspection of one person's local bot-app token metadata.
+ *
+ * Strictly per-person (never falls back to unattributed per-app/legacy files),
+ * performs zero network I/O, never mutates disk, and NEVER exposes access or
+ * refresh token material or unrelated granted scopes.
+ */
+export function inspectUserTokenMetadata(
+  appId: string,
+  brand: Brand = 'feishu',
+  openId: string | undefined,
+  requiredScopes: readonly string[],
+): UserTokenMetadataSnapshot | null {
+  if (!isUsableOpenId(openId)) return null;
+  const required = [...new Set(requiredScopes.filter(scope => typeof scope === 'string' && scope.length > 0))];
+  const authEpoch = readUserTokenEpoch(appId, openId);
+  try {
+    const loaded = loadTokenForApp(appId, brand, openId);
+    if (!loaded) {
+      return {
+        exists: false,
+        accessValid: false,
+        refreshValid: false,
+        hasScopeMetadata: false,
+        grantedRequiredScopes: [],
+        missingRequiredScopes: required,
+        explicitlyRequestedOnDemand: false,
+        authEpoch,
+      };
+    }
+    const { token } = loaded;
+    const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
+    const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
+    const accessExpiryValid = isValid(token.expires_at);
+    const accessValid = hasAccessToken && accessExpiryValid;
+    const refreshMetadataValid = hasRefreshToken
+      && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
+    const refreshValid = !accessExpiryValid && refreshMetadataValid;
+    const storedScopes = splitScopes(token.scope);
+    const hasScopeMetadata = storedScopes.length > 0;
+    const isGranted = (scope: string) => storedScopes.some(granted => larkScopeSatisfies(scope, granted));
+    const grantedRequiredScopes = hasScopeMetadata ? required.filter(isGranted) : [];
+    const missingRequiredScopes = hasScopeMetadata ? required.filter(scope => !isGranted(scope)) : required;
+    const onDemand = token.onDemandScopes ?? [];
+    const explicitlyRequestedOnDemand = required.every(scope =>
+      !ON_DEMAND_USER_SCOPES.includes(scope) || onDemand.includes(scope));
+    const expiresAt = reportedExpiry(token.expires_at);
+    const refreshExpiresAt = reportedExpiry(token.refresh_expires_at);
+    const userName = typeof token.userName === 'string' && token.userName.trim() ? token.userName.trim() : undefined;
+    return {
+      exists: true,
+      accessValid,
+      refreshValid,
+      hasScopeMetadata,
+      grantedRequiredScopes,
+      missingRequiredScopes,
+      explicitlyRequestedOnDemand,
+      authEpoch,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+      ...(userName ? { userName } : {}),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -1440,8 +1546,8 @@ function authorizationScopes(
   extraScopes: string[],
   openId: string,
   includeDefaultScopes = true,
+  existing: LoadedTokenStore | null | undefined = loadTokenForApp(appId, brand, openId),
 ): string[] {
-  const existing = loadTokenForApp(appId, brand, openId);
   return [...new Set([
     ...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []),
     ...extraScopes,
@@ -1740,7 +1846,7 @@ export function generateAuthUrl(
   openId?: string,
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
-  options: { redirectUri?: string; includeDefaultScopes?: boolean } = {},
+  options: { redirectUri?: string; includeDefaultScopes?: boolean; excludeScopes?: readonly string[] } = {},
 ): { authUrl: string; state: string; expiresAt?: number } {
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
@@ -1749,12 +1855,18 @@ export function generateAuthUrl(
   const redirectUri = options?.redirectUri ?? resolveOAuthRedirectUri();
 
   // By default, retain the ordinary login scopes and all existing user scopes.
-  // A specialized flow may omit only the default bundle; existing scopes still
-  // need to be carried forward to avoid silently downgrading its replacement token.
+  // A specialized flow may omit the default bundle or explicitly exclude a
+  // high-sensitivity grant that must never be requested on this channel.
   const includeDefaultScopes = options.includeDefaultScopes !== false;
-  const scopes = isUsableOpenId(openId)
-    ? authorizationScopes(appId, brand, extraScopes, openId, includeDefaultScopes)
-    : [...new Set([...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []), ...extraScopes])];
+  const excludedScopes = new Set(options.excludeScopes ?? []);
+  const verifiedOpenId = isUsableOpenId(openId) ? openId : undefined;
+  // Build inherited scopes and the exclusion authority from one exact snapshot.
+  const authorizationBaseline = verifiedOpenId
+    ? loadTokenForApp(appId, brand, verifiedOpenId) : undefined;
+  const scopes = (verifiedOpenId
+    ? authorizationScopes(appId, brand, extraScopes, verifiedOpenId, includeDefaultScopes, authorizationBaseline)
+    : [...new Set([...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []), ...extraScopes])])
+    .filter(scope => !excludedScopes.has(scope));
   const scope = scopes.join(' ');
   const params = new URLSearchParams({
     client_id: appId,
@@ -1778,11 +1890,18 @@ export function generateAuthUrl(
     ...(assertionConfig ? { clientAssertion: assertionConfig } : {}),
     brand,
     ...(openApiBaseUrl !== undefined ? { openApiBaseUrl } : {}),
-    ...(isUsableOpenId(openId) ? { openId, authEpoch: readUserTokenEpoch(appId, openId) } : {}),
+    ...(verifiedOpenId ? { openId: verifiedOpenId, authEpoch: readUserTokenEpoch(appId, verifiedOpenId) } : {}),
     scopes,
     ...(scopes.some(scope => ON_DEMAND_USER_SCOPES.includes(scope))
       ? { onDemandScopes: ON_DEMAND_USER_SCOPES.filter(scope => scopes.includes(scope)) }
       : {}),
+    ...(excludedScopes.size ? { excludedScopes: [...excludedScopes] } : {}),
+    ...(excludedScopes.size && verifiedOpenId ? {
+      excludedScopeBaseline: {
+        openId: verifiedOpenId,
+        tokenVersion: tokenAuthorizationBaseline(authorizationBaseline?.token),
+      },
+    } : {}),
     createdAt: Date.now(),
   });
   savePendingLogin(pendingLogins.get(state)!);
@@ -2055,33 +2174,203 @@ type AuthorizedUser =
    *  must say what failed rather than just "failed". */
   | { ok: false; reason: string };
 
-async function fetchAuthorizedUser(
+// user_info 是授权码被消费之后的纯只读幂等回读：重试它不会再次兑换 code，也不会
+// 改变「以实际授权人落盘」的判定。线上观察到 Bun 新建连接偶发 ECONNRESET（报错
+// 形如 "The socket connection was closed unexpectedly"），立即重试即可拿到 200；
+// 不重试会把已经换到的 access_token 白白丢弃。只对「结果未知」的传输/网关故障做
+// 有界重试；确定性失败（401/403、业务 code 非 0、缺 open_id、Abort）立即 fail-closed。
+const USER_INFO_MAX_ATTEMPTS = 3;
+/** 第 1、2 次失败后的退避；最后一次失败后不再等待。 */
+const USER_INFO_RETRY_DELAYS_MS = [300, 800] as const;
+const USER_INFO_RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const USER_INFO_TRANSPORT_CODES = new Set([
+  'ECONNABORTED', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND', 'EPIPE', 'ERR_NETWORK',
+]);
+// undici/Bun 会把结构化 code 放在顶层或 cause 链上；部分层只在 message 里保留文本
+// （Node: "fetch failed" + cause.code=UND_ERR_SOCKET；Bun: 顶层 code=ECONNRESET +
+// "socket connection was closed unexpectedly"）。刻意不匹配裸 "timeout"/"aborted"：
+// 前者可能是任意 API 错误，后者必须立即停止。
+const USER_INFO_TRANSPORT_TEXT_RE = /\b(?:ECONNABORTED|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EPIPE|ERR_NETWORK|UND_ERR_[A-Z0-9_]+)\b|socket (?:hang up|disconnected|connection was closed)|connection (?:reset|refused|timed out|closed)|network error|timeout of \d+ms exceeded|fetch failed/i;
+
+interface UserInfoErrorLayer {
+  name?: unknown;
+  code?: unknown;
+  status?: unknown;
+  response?: { status?: unknown } | null;
+  message?: unknown;
+  cause?: unknown;
+}
+
+/** Walk the bounded cause chain: fetch/SDK wrappers may hide the real code. */
+function userInfoErrorLayers(error: unknown): UserInfoErrorLayer[] {
+  const layers: UserInfoErrorLayer[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const layer = current as UserInfoErrorLayer;
+    layers.push(layer);
+    current = layer.cause;
+  }
+  return layers;
+}
+
+function userInfoLayerStatus(layer: UserInfoErrorLayer): number | undefined {
+  const status = layer?.status ?? layer?.response?.status;
+  return typeof status === 'number' && Number.isInteger(status) ? status : undefined;
+}
+
+export function isRetryableUserInfoHttpStatus(status: number): boolean {
+  return USER_INFO_RETRYABLE_HTTP_STATUSES.has(status);
+}
+
+/**
+ * 判定一次「抛异常」的 user_info 请求是否值得重试。HTTP 非 2xx 状态走 Response
+ * 分支（见 fetchAuthorizedUser），这里额外兼容把状态挂在 error 上的形态。
+ * 显式 HTTP 状态优先于传输文案：401/403/404 等是确定性裁决，不能被内层的
+ * ECONNRESET 文本翻成可重试；429/502/503/504 则按政策重试。Abort 一律不重试。
+ */
+export function isTransientUserInfoError(error: unknown): boolean {
+  const layers = userInfoErrorLayers(error);
+  if (layers.some(layer => layer?.name === 'AbortError')) return false;
+
+  const statuses = layers
+    .map(userInfoLayerStatus)
+    .filter((status): status is number => status !== undefined);
+  if (statuses.length > 0) {
+    const definitiveClientError = statuses.some(status =>
+      status >= 400 && status < 500 && !USER_INFO_RETRYABLE_HTTP_STATUSES.has(status));
+    if (definitiveClientError) return false;
+    return statuses.some(status => USER_INFO_RETRYABLE_HTTP_STATUSES.has(status));
+  }
+
+  if (layers.some(layer => {
+    const code = layer?.code;
+    return typeof code === 'string'
+      && (USER_INFO_TRANSPORT_CODES.has(code.toUpperCase())
+        || /^UND_ERR_[A-Z0-9_]+$/.test(code.toUpperCase()));
+  })) {
+    return true;
+  }
+  if (layers.some(layer => layer?.name === 'TimeoutError' || layer?.name === 'LarkCallTimeoutError')) {
+    return true;
+  }
+  return layers.some(layer => typeof layer?.message === 'string'
+    && USER_INFO_TRANSPORT_TEXT_RE.test(layer.message));
+}
+
+function userInfoErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function abortFailureReason(signal?: AbortSignal): string {
+  if (signal?.aborted) {
+    const reason = signal.reason;
+    return reason instanceof Error ? reason.message : '请求已中止';
+  }
+  return '请求已中止';
+}
+
+/** 可中断的退避等待；假时钟 harness 与真实定时器都能工作。 */
+function userInfoSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface FetchUserInfoOptions {
+  maxAttempts?: number;
+  /** 每次重试前的等待；缺省 300ms、800ms（最后一次失败后不等待）。 */
+  delaysMs?: readonly number[];
+  /** 注入等待（测试用记录型 no-op 可避免真实等待）。 */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** 回调链路无法从外部传参，用测试钩子注入短延迟；生产保持 null。 */
+let userInfoRetryOptionsForTest: FetchUserInfoOptions | null = null;
+export function __setUserInfoRetryOptionsForTest(options: FetchUserInfoOptions | null): void {
+  userInfoRetryOptionsForTest = options;
+}
+
+export async function fetchAuthorizedUser(
   accessToken: string,
   brand: Brand,
   signal?: AbortSignal,
   openApiBaseUrl?: string,
+  options?: FetchUserInfoOptions,
 ): Promise<AuthorizedUser> {
-  try {
-    const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v1/user_info`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      ...(signal ? { signal } : {}),
-    });
-    if (!res.ok) return { ok: false, reason: `user_info HTTP ${res.status}` };
-    const body = await res.json() as { code?: number; msg?: string; data?: { open_id?: string; name?: string } };
-    if (body.code !== 0 || !body.data) {
-      return { ok: false, reason: `user_info code ${body.code ?? 'unknown'}${body.msg ? `: ${body.msg}` : ''}` };
+  const config: FetchUserInfoOptions = { ...userInfoRetryOptionsForTest, ...options };
+  const maxAttempts = Math.max(1, config.maxAttempts ?? USER_INFO_MAX_ATTEMPTS);
+  const delays = config.delaysMs ?? USER_INFO_RETRY_DELAYS_MS;
+  const sleep = config.sleep ?? userInfoSleep;
+  let lastReason = 'user_info 请求失败';
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      return { ok: false, reason: abortFailureReason(signal) };
     }
-    if (!isUsableOpenId(body.data.open_id)) {
-      return { ok: false, reason: 'user_info 未返回可用的 open_id' };
+
+    let retryable = false;
+    try {
+      const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v1/user_info`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        ...(signal ? { signal } : {}),
+      });
+      if (res.ok) {
+        const body = await res.json() as { code?: number; msg?: string; data?: { open_id?: string; name?: string } };
+        if (body.code !== 0 || !body.data) {
+          return { ok: false, reason: `user_info code ${body.code ?? 'unknown'}${body.msg ? `: ${body.msg}` : ''}` };
+        }
+        if (!isUsableOpenId(body.data.open_id)) {
+          return { ok: false, reason: 'user_info 未返回可用的 open_id' };
+        }
+        return {
+          ok: true,
+          openId: body.data.open_id,
+          ...(body.data.name ? { userName: body.data.name } : {}),
+        };
+      }
+      lastReason = `user_info HTTP ${res.status}`;
+      retryable = isRetryableUserInfoHttpStatus(res.status);
+    } catch (error) {
+      // 中止（无论来自 signal 还是 fetch 自身）是调用方的明确决定，立即停止，
+      // 不能把 AbortError 当成瞬态网络故障重试。
+      if (signal?.aborted
+        || userInfoErrorLayers(error).some(layer => layer?.name === 'AbortError')) {
+        return { ok: false, reason: abortFailureReason(signal) || userInfoErrorMessage(error) };
+      }
+      lastReason = userInfoErrorMessage(error);
+      retryable = isTransientUserInfoError(error);
     }
-    return {
-      ok: true,
-      openId: body.data.open_id,
-      ...(body.data.name ? { userName: body.data.name } : {}),
-    };
-  } catch (e) {
-    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+
+    if (!retryable || attempt === maxAttempts - 1) {
+      return { ok: false, reason: lastReason };
+    }
+
+    logger.warn(
+      `[user-token] user_info 瞬时失败，将重试 ${attempt + 1}/${maxAttempts - 1}：${lastReason}`,
+    );
+    const delayMs = delays[attempt] ?? delays[delays.length - 1] ?? 0;
+    try {
+      await sleep(delayMs, signal);
+    } catch (error) {
+      return { ok: false, reason: abortFailureReason(signal) || userInfoErrorMessage(error) };
+    }
   }
+
+  return { ok: false, reason: lastReason };
 }
 
 /**
@@ -2269,7 +2558,8 @@ export async function handleCallbackUrlDetailed(
       logger.warn(`[user-token] 放弃保存：无法确认授权人（${authorized.reason}）`);
       return failed(
         `❌ 授权未完成：拿到了 token，但无法确认是谁完成的授权（${authorized.reason}），`
-          + `为避免记到错误的人名下，本次没有保存。请重新 /login。`,
+          + '为避免记到错误的人名下，本次没有保存。请重新发起授权（重新走一次授权链接，'
+          + '或在飞书发送 /login）。',
         'authorization_identity_unverified',
       );
     }
@@ -2322,6 +2612,10 @@ export async function handleCallbackUrlDetailed(
     const replacement = replaceTokenForApp(
       token, pending.appId, pending.brand, ownerOpenId, undefined, 'authorization', authEpoch,
       () => Date.now() - claim.pending.createdAt <= 5 * 60_000 && !authorizationCodeStateBlocked(state),
+      undefined,
+      samePerson && pending.excludedScopes && pending.excludedScopeBaseline
+        ? { scopes: pending.excludedScopes, ...pending.excludedScopeBaseline }
+        : undefined,
     );
     if (replacement.guardRefused) {
       return failed('❌ 授权已取消或已过期，本次没有保存。请由本人重新发起授权。', 'authorization_origin_changed');
