@@ -5500,16 +5500,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
 
       // Strict chat mode only. getChatMode()'s lenient unknown→group fallback is
-      // NOT proof that this is a flat group, so it cannot authorize the write.
+      // NOT proof of a supported group mode, so it cannot authorize the write.
       const strictMode = await getChatModeStrict(receivedAppId, receivedChatId);
       if (strictMode === 'unknown') {
         return reject(t('card.substitute.mode_unknown', undefined, loc));
       }
       if (strictMode === 'p2p') {
         return reject(t('cmd.substitute.unsupported', undefined, loc));
-      }
-      if (strictMode === 'topic' && resolveEffectiveSubstituteMode(receivedAppId)?.topicGroups === false) {
-        return reject(t('cmd.substitute.topic_disabled', undefined, loc));
       }
 
       // Final write section: no awaits inside. All external lookups above may
@@ -5548,9 +5545,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const liveStrictMode = getCachedChatModeStrict(receivedAppId, receivedChatId);
         if (!liveStrictMode) return { ok: false, key: 'card.substitute.mode_unknown' };
         if (liveStrictMode === 'p2p') return { ok: false, key: 'cmd.substitute.unsupported' };
-        if (liveStrictMode === 'topic' && liveCfg.topicGroups === false) {
-          return { ok: false, key: 'cmd.substitute.topic_disabled' };
-        }
         try {
           setSubstituteEnabledForChat(receivedAppId, receivedChatId, desired === 'on');
         } catch (err) {

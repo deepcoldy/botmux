@@ -61,13 +61,13 @@ async function invoke(identity: DashboardRequestIdentity | null, method = 'GET',
 }
 
 describe('personal substitute platform status API', () => {
-  it('rejects unsupported DM scopes before probing and still requires platform authorization for self chat', async () => {
+  it('ignores a residual DM scope before probing and still requires platform authorization for self chat', async () => {
     const ready = deps();
     const config = { ...ready.readPersonal()!, enableDm: true, chats: ['oc_self'], chatScope: 'all' as const,
       inboundTransport: 'plugin' as const, dmScope: 'owner_self_only' as const, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }] };
     expect(await validatePersonalSubstitutePlatformConfig({ ...config, dmScope: 'all' as never }, ready))
-      .toEqual({ ok: false, error: 'invalid_personalSubstitute_dmScope' });
-    expect(ready.probe).not.toHaveBeenCalled();
+      .toEqual({ ok: true });
+    expect(ready.probe).toHaveBeenCalled();
     expect(await validatePersonalSubstitutePlatformConfig(config, ready)).toEqual({ ok: true });
     expect(await validatePersonalSubstitutePlatformConfig(config, deps({ ...READY, userAuthorizedSendAsUser: false })))
       .toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });

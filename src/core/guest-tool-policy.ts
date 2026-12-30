@@ -19,7 +19,7 @@ export function normalizeGuestToolPolicy(raw: unknown): GuestToolPolicy | undefi
 
 type PolicyBot = Pick<BotConfig, 'larkAppId' | 'sandbox' | 'guestToolPolicy' | 'substituteMode'>;
 type LegacyPersonal = Pick<PersonalSubstituteGlobalConfig,
-  'enabled' | 'targetBotAppId' | 'tieredAccessEnabled' | 'readOnlyTools' | 'enableDm' | 'dmScope'>;
+  'enabled' | 'targetBotAppId' | 'tieredAccessEnabled' | 'readOnlyTools' | 'enableDm'>;
 
 function legacyPersonalTargetsBot(bot: PolicyBot, personal: LegacyPersonal | undefined): personal is LegacyPersonal {
   return personal?.enabled === true && personal.targetBotAppId === bot.larkAppId;
@@ -34,8 +34,7 @@ export function resolveGuestToolPolicy(
 ): ResolvedGuestToolPolicy {
   if (bot.guestToolPolicy !== undefined) return { mode: bot.guestToolPolicy, source: 'configured' };
   if (legacyPersonalTargetsBot(bot, personal)) {
-    if (personal.tieredAccessEnabled === true
-        || (personal.enableDm !== false && personal.dmScope === 'all_internal_human')) {
+    if (personal.tieredAccessEnabled === true || personal.enableDm !== false) {
       return { mode: 'tiered', source: 'legacy-substitute' };
     }
     if (personal.readOnlyTools !== false) return { mode: 'readonly', source: 'legacy-substitute' };

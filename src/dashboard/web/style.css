@@ -20010,27 +20010,6 @@ form.dashboard-toolbar > input[type="text"]:focus {
   gap: 8px;
 }
 
-.personal-substitute-legacy-owner-commands,
-.personal-substitute-legacy-scope {
-  display: grid;
-  justify-items: start;
-  gap: 8px;
-  min-width: 0;
-  padding: 12px;
-  border: 1px solid color-mix(in srgb, var(--warning) 38%, var(--border-soft));
-  border-radius: var(--radius-md, 10px);
-  background: color-mix(in srgb, var(--warning) 7%, var(--surface));
-}
-
-.personal-substitute-legacy-owner-commands {
-  margin: 14px 0;
-}
-
-.personal-substitute-legacy-owner-commands > p,
-.personal-substitute-legacy-scope > p {
-  margin: 0;
-}
-
 .personal-substitute-advanced-launcher {
   display: flex;
   align-items: center;
