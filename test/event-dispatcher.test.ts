@@ -10805,6 +10805,55 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(resolveSubstituteTrigger(MY_APP_ID, event.message, undefined, event.message.sender)).toBeUndefined();
   });
 
+  it('routes an all-internal owner command inside a group thread to the isolated lane', async () => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_other', messageId: 'om_command',
+      rootId: 'om_root', threadId: 'omt_thread', content: JSON.stringify({ text: '!再看下' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread', substituteTrigger: expect.objectContaining({
+        promptText: '再看下', sessionLane: 'read-only', personalEvidence: expect.objectContaining({ ownerBang: true }),
+      }),
+    }));
+  });
+
+  it.each([
+    { label: 'manual pause', paused: true, chatEnabled: true, excludedChats: undefined },
+    { label: 'excluded chat', paused: false, chatEnabled: true, excludedChats: ['oc_other'] },
+    { label: 'per-chat off', paused: false, chatEnabled: false, excludedChats: undefined },
+  ])('keeps a rejected ownerBang command silent instead of ordinary bot routing (%s)', async ({ paused, chatEnabled, excludedChats }) => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+      ...(excludedChats ? { excludedChats } : {}),
+    };
+    personalRuntimeFixture.paused = paused;
+    mockIsSubstituteEnabledForChat.mockReturnValue(chatEnabled);
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_other', messageId: `om_bang_silent_${paused}_${chatEnabled}`,
+      rootId: 'om_root', threadId: 'omt_thread', content: JSON.stringify({ text: '!再看下' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
   it('personalSubstitute: isolates a Codex App owner reply from the existing group runner', async () => {
     setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
     personalRuntimeFixture.global = {
