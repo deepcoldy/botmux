@@ -2013,7 +2013,7 @@ describe('native private-Bot P2P adaptive polling', () => {
     }
     const continuationPages = new Map<string, number>();
     let discoveries = 0;
-    let targetReads = 0;
+    const targetReadRounds: number[] = [];
     const get = vi.fn(async (urlText: string) => {
       const url = new URL(urlText);
       if (url.pathname.endsWith('/chats')) {
@@ -2024,7 +2024,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       }
       const chatId = url.searchParams.get('container_id')!;
       if (chatId === 'oc_intermittent') {
-        targetReads += 1;
+        targetReadRounds.push(discoveries);
         return { status: 200, json: { code: 0, data: { items: [
           { ...rawMessage('om_intermittent', NOW + 1, '/ai visible'), chat_id: chatId },
         ], has_more: false } } };
@@ -2035,14 +2035,23 @@ describe('native private-Bot P2P adaptive polling', () => {
         items: [], has_more: true, page_token: `${chatId}_page_${page}`,
       } } };
     });
-    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async () => {}));
+    // With no retries in this fixture, sleep marks the end of each round.
+    // Account for all six rounds even when continuation writes are slow.
+    const finished = deferred<void>();
+    let rounds = 0;
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async () => {}, {
+      sleep: async (_ms: number, signal: AbortSignal) => {
+        if (++rounds < 6) return true;
+        finished.resolve();
+        return waitForPollerStop(signal);
+      },
+    }));
     poller.start();
-    try {
-      await eventually(() => {
-        expect(discoveries).toBeGreaterThanOrEqual(6);
-        expect(targetReads).toBeGreaterThan(0);
-      });
-    } finally { await poller.stop(); }
+    try { await finished.promise; } finally { await poller.stop(); }
+    expect(discoveries).toBe(6);
+    expect(targetReadRounds).toEqual([1, 3, 5]);
+    expect(continuationPages.size).toBe(interrupted.length);
+    expect(store.listInterruptedChats('cli_native', 'ou_owner')).toHaveLength(interrupted.length);
   });
 
   it('scans an older deferred chat before fresh top-ranked promotions', async () => {
