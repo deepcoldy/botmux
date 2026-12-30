@@ -26,6 +26,7 @@ import {
   __testOnly_resetTurnTerminalReportingClis,
   resumeExecutionCapacityQueue,
 } from '../src/core/worker-pool.js';
+import { pendingStartingCardPublication } from '../src/core/starting-card-publication.js';
 import {
   codexAppSupersededHeadMatchesSuccessor,
   hasSupersededSameConversationFollowUpWithStores,
@@ -1569,6 +1570,9 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         } as WorkerToDaemon);
         await waitForCardPhase(ds, cmdTurnId, 'completed');
       }
+      // Drain any startup/status POST already started before clearing the counter;
+      // a deferred queued placeholder has no publication and is created by the terminal path.
+      await pendingStartingCardPublication(ds, { waitForSettlement: true });
       postedReplies = [];
 
       // Local terminal runs `/new` at t0 + 5s -> must NOT attribute to bare `/import` or `/resume`.
@@ -2026,6 +2030,8 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
       wh.retirePiBridgeTurnBeforeRotation(PI_FILE_A, { updatedAtMs: t0 + 1_500, reason });
       expect(wh.emittedTerminals[0]?.mergedMeta).toEqual({ supersededByTurnId: cmdTurn });
 
+      // Drain startup POSTs before resetting so a slow send cannot be counted as a terminal notice.
+      await pendingStartingCardPublication(ds, { waitForSettlement: true });
       postedReplies = [];
       worker.emit('message', {
         type: 'turn_terminal', sessionId: ds.session.sessionId,
