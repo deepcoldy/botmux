@@ -60,7 +60,7 @@ export interface ExecutionCapacityCompletedTurn {
   finalMessageId?: string;
 }
 export interface CapacityQueueNotice {
-  requestId: string; position: number; queuedAt: number; uuid: string;
+  requestId: string; position: number; activeCount?: number; queuedAt: number; uuid: string;
   state: 'pending' | 'unknown' | 'sent' | 'suppressed';
   messageId?: string;
 }
@@ -604,7 +604,22 @@ export function admitExecutionCapacity(args: {
       const aheadCount = Object.values(state.records).filter(other =>
         other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0
         && (!isWarm || other.warmContinuation === true)).length;
-      record.queueNotice = { requestId: input.id, position: 1 + aheadCount,
+      // Count other held slots that still represent work. A queued
+      // cold-replacement record keeps its old token but has no in-flight work;
+      // it is excluded only when zero background tasks were explicitly
+      // observed. An undefined background count means "unconfirmed" (terminal
+      // frames can precede the final background report), so fail closed and
+      // count it. The current record is excluded explicitly: on the
+      // cold-replacement path it still holds its own lease while this snapshot
+      // is built (its phase only flips to waiting below).
+      const activeCount = Object.values(state.records).filter(other => {
+        if (other === record || !held(other)) return false;
+        const confirmedIdleLease = other.phase === 'waiting_for_capacity'
+          && other.inFlight.length === 0
+          && other.backgroundTasks === 0;
+        return !confirmedIdleLease;
+      }).length;
+      record.queueNotice = { requestId: input.id, position: 1 + aheadCount, activeCount,
         queuedAt: input.admittedAt, uuid: randomUUID(), state: 'pending' };
     }
     if (transientUnspawnedRetry) record.pending.shift();

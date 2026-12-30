@@ -5,14 +5,16 @@
  *
  * 数据布局（依赖 scripts/run-e2e.ts 生成）：
  *   midscene_run/runs/<run-id>/report/*.html
+ *   midscene_run/runs/<run-id>/report/<case>/index.html + report.json
  *
  * 启动：
- *   pnpm report:dashboard          # :7788
- *   pnpm report:dashboard --port 8080 --host 0.0.0.0
+ *   bun run report:dashboard          # :7788
+ *   bun run report:dashboard --port 8080 --host 0.0.0.0
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -21,7 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createReadStream } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 
 // ──────────────────────────────────────────────────────── 配置 & 参数
 
@@ -44,8 +46,35 @@ function parseArgs(): Args {
 // ──────────────────────────────────────────────────────── Case 元数据
 
 type Status = 'pass' | 'fail' | 'unknown';
+interface TaskDump {
+  status?: string;
+  subType?: string;
+  error?: unknown;
+  errorMessage?: string;
+  output?: unknown;
+}
+interface GroupDump {
+  groupName?: string;
+  executions?: Array<{ name?: string; tasks?: TaskDump[] }>;
+}
+interface ReportManifest {
+  status?: string;
+  groups?: Array<{ status?: string }>;
+}
+const { loadReportDumps }: {
+  loadReportDumps(
+    html: string,
+    reportFile?: string,
+    options?: { tolerateErrors?: boolean },
+  ): Promise<{
+    dumps: Array<{ dump: GroupDump }>;
+    manifest: ReportManifest | null;
+    parseErrors: unknown[];
+  }>;
+} = await import(new URL('./midscene-report-evidence.mjs', import.meta.url).href);
+
 interface CaseMeta {
-  file: string;       // basename only
+  file: string;       // URL path relative to report/, including index.html
   size: number;
   mtime: number;      // ms
   ts: number;         // ms, from filename timestamp (falls back to mtime)
@@ -54,8 +83,8 @@ interface CaseMeta {
 }
 
 /** 磁盘缓存：key = "<runId>/<file>" */
-let cache: Record<string, CaseMeta & { _v: number }> = {};
-const CACHE_VERSION = 1;
+let cache: Record<string, CaseMeta & { _v: number; _inputs?: string }> = {};
+const CACHE_VERSION = 2;
 
 function loadCache(): void {
   if (!existsSync(CACHE_FILE)) return;
@@ -84,64 +113,138 @@ function tsFromName(name: string): number {
   return new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}`).getTime();
 }
 
-/** 从一个 midscene 报告 HTML 里提取首个 dump JSON */
-function extractDumpJson(html: string): any | null {
-  const re = /<script type="midscene_web_dump"[^>]*>([\s\S]*?)<\/script>/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html)) !== null) {
-    const body = m[1].trim();
-    if (!body.startsWith('{')) continue;
-    try { return JSON.parse(body); } catch { /* skip */ }
-  }
-  return null;
+/**
+ * Failure semantics mirror Midscene's deriveTaskStatus for the cases that can
+ * appear in a dump: an Assert task can finish with output:false without its
+ * orchestration throwing, and a finished task may still carry an error.
+ * Cancelled keeps the dashboard's historical "not a pass" grouping.
+ */
+function taskFailed(t: TaskDump): boolean {
+  const st = typeof t?.status === 'string' ? t.status.toLowerCase() : '';
+  if (st === 'failed' || st === 'error' || st === 'cancelled') return true;
+  if (st === 'finished' && (t.error || t.errorMessage)) return true;
+  if (st === 'finished' && t.subType === 'Assert' && t.output === false) return true;
+  return false;
 }
 
-function computeStatus(dump: any): Status {
-  if (!dump?.executions || !Array.isArray(dump.executions)) return 'unknown';
-  let sawTask = false;
+function taskUnfinished(t: TaskDump): boolean {
+  const st = typeof t?.status === 'string' ? t.status.toLowerCase() : '';
+  return st === 'running' || st === 'pending';
+}
+
+interface DumpVerdict {
+  failed: boolean;
+  unfinished: boolean;
+  sawTask: boolean;
+}
+
+function analyzeDump(dump: GroupDump): DumpVerdict {
+  const verdict: DumpVerdict = { failed: false, unfinished: false, sawTask: false };
+  if (!dump?.executions || !Array.isArray(dump.executions)) return verdict;
   for (const exec of dump.executions) {
     const tasks = exec?.tasks;
     if (!Array.isArray(tasks)) continue;
-    for (const t of tasks) {
-      sawTask = true;
-      const st = typeof t?.status === 'string' ? t.status.toLowerCase() : '';
-      if (st === 'failed' || st === 'error' || st === 'cancelled') return 'fail';
+    for (const task of tasks) {
+      verdict.sawTask = true;
+      if (taskFailed(task)) verdict.failed = true;
+      if (taskUnfinished(task)) verdict.unfinished = true;
     }
   }
-  return sawTask ? 'pass' : 'unknown';
+  return verdict;
 }
 
-function parseMeta(absPath: string, runId: string, file: string): CaseMeta {
-  const st = statSync(absPath);
+/** Directory reports publish running/complete on both the manifest and groups. */
+function manifestComplete(manifest: ReportManifest | null): boolean {
+  if (!manifest || manifest.status !== 'complete') return false;
+  return (manifest.groups ?? []).every(group => group?.status === 'complete');
+}
+
+// The HTML shell is static in directory mode. Count all its assets, and
+// invalidate cached case metadata when the manifest or a group changes.
+function reportStats(absPath: string, directory: boolean) {
+  if (!directory) {
+    const { size, mtimeMs } = statSync(absPath);
+    return { size, mtimeMs, inputs: undefined };
+  }
+  const root = dirname(absPath);
+  const inputs: string[] = [];
+  let size = 0, mtimeMs = 0;
+  function visit(dir: string) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) visit(path);
+      if (entry.isFile()) {
+        const st = statSync(path);
+        // A newer screenshot can hide a same-size edit from the aggregate mtime.
+        if (entry.name.endsWith('.json')) {
+          inputs.push(JSON.stringify([relative(root, path), st.size, st.mtimeMs, st.ctimeMs]));
+        }
+        size += st.size;
+        mtimeMs = Math.max(mtimeMs, st.mtimeMs);
+      }
+    }
+  }
+  visit(root);
+  return { size, mtimeMs, inputs: inputs.sort().join('\n') };
+}
+
+async function parseMeta(runId: string, file: string): Promise<CaseMeta> {
+  const absPath = join(RUNS_DIR, runId, 'report', file);
+  const directory = file.includes('/');
+  const st = reportStats(absPath, directory);
   const cacheKey = `${runId}/${file}`;
   const cached = cache[cacheKey];
-  if (cached && cached._v === CACHE_VERSION && cached.size === st.size && cached.mtime === st.mtimeMs) {
-    const { _v, ...clean } = cached;
+  if (cached && cached._v === CACHE_VERSION && cached.size === st.size && cached.mtime === st.mtimeMs && cached._inputs === st.inputs) {
+    const { _v, _inputs, ...clean } = cached;
     return clean;
   }
-  let title = file;
-  let status: Status = 'unknown';
-  try {
-    const html = readFileSync(absPath, 'utf8');
-    const dump = extractDumpJson(html);
-    if (dump) {
-      const firstExec = Array.isArray(dump.executions) ? dump.executions[0] : null;
-      if (firstExec?.name) title = String(firstExec.name);
-      else if (dump.groupName) title = String(dump.groupName);
-      status = computeStatus(dump);
-    }
-  } catch { /* leave defaults */ }
-
   const ts = tsFromName(file);
   const meta: CaseMeta = {
     file,
     size: st.size,
     mtime: st.mtimeMs,
     ts: Number.isFinite(ts) ? ts : st.mtimeMs,
-    title,
-    status,
+    title: file,
+    status: 'unknown',
   };
-  cache[cacheKey] = { ...meta, _v: CACHE_VERSION };
+  let complete = !directory;
+  let parseError = false;
+  try {
+    const loaded = directory
+      ? await loadReportDumps('', absPath, { tolerateErrors: true })
+      : await loadReportDumps(readFileSync(absPath, 'utf8'), undefined, { tolerateErrors: true });
+    const { dumps, manifest, parseErrors } = loaded;
+    parseError = parseErrors.length > 0;
+    complete = directory ? manifestComplete(manifest) : !parseError;
+
+    let failed = false;
+    let unfinished = false;
+    let sawTask = false;
+    for (const { dump } of dumps) {
+      const name = dump?.executions?.[0]?.name || dump?.groupName;
+      if (name && meta.title === file) meta.title = String(name);
+      const verdict = analyzeDump(dump);
+      if (verdict.failed) failed = true;
+      if (verdict.unfinished) unfinished = true;
+      if (verdict.sawTask) sawTask = true;
+    }
+
+    // A known failure stays visible even if another group is unreadable; an
+    // in-progress or partially readable report is never reported as pass.
+    if (failed) meta.status = 'fail';
+    else if (complete && !unfinished && sawTask) meta.status = 'pass';
+    else meta.status = 'unknown';
+  } catch {
+    // Partially written reports must be retried even when file times don't change.
+    return meta;
+  }
+  // Do not cache transient results (running manifests, truncated scripts,
+  // missing tasks): the next request re-reads them once the write finishes.
+  if (!complete || parseError || meta.status === 'unknown') return meta;
+  // Reading a group yields to other requests. A delete or replacement must
+  // not be undone by the older read publishing its result into the cache.
+  if (directory && reportStats(absPath, true).inputs !== st.inputs) return meta;
+  cache[cacheKey] = { ...meta, _v: CACHE_VERSION, _inputs: st.inputs };
   cacheDirty = true;
   scheduleCacheFlush();
   return meta;
@@ -162,21 +265,50 @@ interface BatchSummary {
 function listRuns(): string[] {
   if (!existsSync(RUNS_DIR)) return [];
   return readdirSync(RUNS_DIR, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
+    .filter((d) => d.isDirectory() && isSafeRunId(d.name))
     .map((d) => d.name)
     // 最新在前：run-id 是 YYYY-MM-DD_HH-MM-SS，字符串降序即时间降序
     .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
 }
 
-function listCasesInRun(runId: string): CaseMeta[] {
-  const reportDir = join(RUNS_DIR, runId, 'report');
-  if (!existsSync(reportDir)) return [];
-  const files = readdirSync(reportDir).filter((f) => f.endsWith('.html'));
-  return files.map((f) => parseMeta(join(reportDir, f), runId, f));
+function reportEntries(runId: string): string[] {
+  const root = join(RUNS_DIR, runId, 'report');
+  if (!isDirectory(root)) return [];
+  const entries: string[] = [];
+  function visit(prefix: string) {
+    const dir = join(root, prefix);
+    const files = readdirSync(dir, { withFileTypes: true });
+    const hasFile = (name: string) => files.some(f => f.name === name && f.isFile());
+    // A directory report is one unit. Its other HTML files are assets.
+    if (prefix && hasFile('index.html') && hasFile('report.json')) {
+      entries.push(prefix + 'index.html');
+      return;
+    }
+    for (const f of files) {
+      if (!isSafePart(f.name)) continue;
+      if (f.isDirectory()) visit(prefix + f.name + '/');
+      else if (!prefix && f.isFile() && f.name.endsWith('.html')) entries.push(f.name);
+    }
+  }
+  visit('');
+  return entries;
 }
 
-function summarizeBatch(runId: string): BatchSummary {
-  const cases = listCasesInRun(runId);
+async function listCasesInRun(runId: string): Promise<CaseMeta[]> {
+  const cases: CaseMeta[] = [];
+  for (const file of reportEntries(runId)) {
+    try {
+      cases.push(await parseMeta(runId, file));
+    } catch (error) {
+      // A concurrent delete may finish while we await another group.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return cases;
+}
+
+async function summarizeBatch(runId: string): Promise<BatchSummary> {
+  const cases = await listCasesInRun(runId);
   let pass = 0, fail = 0, unk = 0, size = 0, createdAt = 0;
   for (const c of cases) {
     if (c.status === 'pass') pass++;
@@ -213,15 +345,22 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
 
 /** run-id 校验：只允许字母数字和 `_` `-`，避免路径穿越 */
 function isSafeRunId(id: string): boolean {
-  return /^[A-Za-z0-9_.-]+$/.test(id) && !id.includes('..');
+  return /^[A-Za-z0-9_.-]+$/.test(id) && isSafePart(id);
 }
-function isSafeFileName(name: string): boolean {
-  return /^[A-Za-z0-9_.-]+\.html$/.test(name) && !name.includes('..');
+function isSafePart(name: string): boolean {
+  return !!name && name !== '.' && !name.includes('..') && !/[\\/:\0]/.test(name);
+}
+function isDirectory(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
-function handle(req: IncomingMessage, res: ServerResponse): void {
-  const url = new URL(req.url ?? '/', 'http://x');
-  const path = url.pathname;
+async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  let path: string;
+  try {
+    path = decodeURIComponent((req.url ?? '/').split('?')[0]);
+  } catch {
+    return sendJson(res, 400, { error: 'bad path' });
+  }
   const method = req.method ?? 'GET';
 
   if (path === '/' && method === 'GET') {
@@ -229,17 +368,27 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
   }
   if (path === '/api/batches' && method === 'GET') {
     const runs = listRuns();
-    const batches = runs.map(summarizeBatch).sort((a, b) => b.createdAt - a.createdAt);
+    const batches: BatchSummary[] = [];
+    for (const id of runs) {
+      const runDir = join(RUNS_DIR, id);
+      if (!isDirectory(runDir)) continue;
+      const summary = await summarizeBatch(id);
+      // A batch deleted while its cases were read must not reappear as an
+      // empty summary in this snapshot.
+      if (!isDirectory(runDir)) continue;
+      batches.push(summary);
+    }
+    batches.sort((a, b) => b.createdAt - a.createdAt);
     return sendJson(res, 200, { batches });
   }
 
   let m = path.match(/^\/api\/batches\/([^/]+)$/);
   if (m) {
-    const id = decodeURIComponent(m[1]);
+    const id = m[1];
     if (!isSafeRunId(id)) return sendJson(res, 400, { error: 'bad id' });
-    if (!existsSync(join(RUNS_DIR, id))) return sendJson(res, 404, { error: 'not found' });
+    if (!isDirectory(join(RUNS_DIR, id))) return sendJson(res, 404, { error: 'not found' });
     if (method === 'GET') {
-      const cases = listCasesInRun(id).sort((a, b) => b.ts - a.ts);
+      const cases = (await listCasesInRun(id)).sort((a, b) => b.ts - a.ts);
       return sendJson(res, 200, { id, cases });
     }
     if (method === 'DELETE') {
@@ -251,49 +400,47 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     }
   }
 
-  m = path.match(/^\/api\/reports\/([^/]+)\/([^/]+)$/);
-  if (m && method === 'DELETE') {
-    const id = decodeURIComponent(m[1]);
-    const file = decodeURIComponent(m[2]);
-    if (!isSafeRunId(id) || !isSafeFileName(file)) return sendJson(res, 400, { error: 'bad path' });
-    const abs = join(RUNS_DIR, id, 'report', file);
-    if (!existsSync(abs)) return sendJson(res, 404, { error: 'not found' });
-    rmSync(abs, { force: true });
-    delete cache[`${id}/${file}`];
-    cacheDirty = true; scheduleCacheFlush();
-    return sendJson(res, 200, { ok: true });
-  }
-
-  m = path.match(/^\/report\/([^/]+)\/([^/]+)$/);
-  if (m && method === 'GET') {
-    const id = decodeURIComponent(m[1]);
-    const file = decodeURIComponent(m[2]);
-    if (!isSafeRunId(id) || !isSafeFileName(file)) return send(res, 400, 'bad path', 'text/plain');
-    const abs = join(RUNS_DIR, id, 'report', file);
-    if (!existsSync(abs)) return send(res, 404, 'not found', 'text/plain');
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    createReadStream(abs).pipe(res);
-    return;
-  }
-
-  // 附带挂接 run 目录里的 screenshots / 其他 asset（html-and-external-assets 模式需要）
-  m = path.match(/^\/report\/([^/]+)\/(.+)$/);
-  if (m && method === 'GET') {
-    const id = decodeURIComponent(m[1]);
-    const rest = decodeURIComponent(m[2]);
-    if (!isSafeRunId(id) || rest.includes('..')) return send(res, 400, 'bad path', 'text/plain');
-    const abs = join(RUNS_DIR, id, 'report', rest);
-    if (!existsSync(abs) || !statSync(abs).isFile()) return send(res, 404, 'not found', 'text/plain');
-    const ext = rest.split('.').pop()?.toLowerCase();
-    const type =
-      ext === 'png' ? 'image/png' :
-      ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' :
-      ext === 'js' ? 'application/javascript' :
-      ext === 'css' ? 'text/css' :
-      'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': type });
-    createReadStream(abs).pipe(res);
-    return;
+  m = path.match(/^\/(api\/reports|report)\/([^/]+)\/(.+)$/);
+  if (m) {
+    const [, route, id, file] = m;
+    const parts = file.split('/');
+    if (!isSafeRunId(id) || !parts.every(isSafePart)) return sendJson(res, 400, { error: 'bad path' });
+    const run = join(RUNS_DIR, id);
+    const root = join(run, 'report');
+    if (!isDirectory(run) || !isDirectory(root)) return sendJson(res, 404, { error: 'not found' });
+    const abs = join(root, file);
+    if (route === 'api/reports' && method === 'DELETE') {
+      // Only entries returned by discovery are deletable. Never accept an asset
+      // or the report root as the target of a recursive removal.
+      if (!reportEntries(id).includes(file)) return sendJson(res, 404, { error: 'not found' });
+      if (parts.length === 1) rmSync(abs, { force: true });
+      else rmSync(dirname(abs), { recursive: true, force: true });
+      delete cache[`${id}/${file}`];
+      cacheDirty = true; scheduleCacheFlush();
+      return sendJson(res, 200, { ok: true });
+    }
+    if (route === 'report' && method === 'GET') {
+      let dir = root;
+      for (const part of parts.slice(0, -1)) {
+        dir = join(dir, part);
+        if (!isDirectory(dir)) return sendJson(res, 404, { error: 'not found' });
+      }
+      if (!lstatSync(abs, { throwIfNoEntry: false })?.isFile()) return sendJson(res, 404, { error: 'not found' });
+      const ext = file.split('.').pop()?.toLowerCase();
+      if (parts.length === 1 && ext !== 'html') return sendJson(res, 400, { error: 'bad path' });
+      const type =
+        ext === 'html' ? 'text/html; charset=utf-8' :
+        ext === 'json' ? 'application/json; charset=utf-8' :
+        ext === 'webp' ? 'image/webp' :
+        ext === 'png' ? 'image/png' :
+        ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' :
+        ext === 'js' ? 'application/javascript' :
+        ext === 'css' ? 'text/css' :
+        'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': type });
+      createReadStream(abs).on('error', () => res.destroy()).pipe(res);
+      return;
+    }
   }
 
   send(res, 404, 'not found', 'text/plain');
@@ -384,11 +531,16 @@ const fmtTimeShort = (ts) => {
 
 let state = { batches: [], activeId: null, cases: [], filter: '', sort: 'ts-desc' };
 
+let batchRequest = 0, caseRequest = 0;
 async function loadBatches() {
+  const request = ++batchRequest;
   const res = await fetch('/api/batches');
   const data = await res.json();
+  if (request !== batchRequest) return;
   state.batches = data.batches;
   if (!state.batches.length) {
+    state.activeId = null;
+    state.cases = [];
     document.getElementById('hint').textContent = '0 个批次';
     document.getElementById('batches').innerHTML = '<div class="empty">还没有测试报告。<br>运行 <code>pnpm test:e2e-browser</code> 生成。</div>';
     document.getElementById('cases').innerHTML = '';
@@ -434,26 +586,45 @@ function renderBatches() {
       e.stopPropagation();
       const id = btn.dataset.del;
       if (!confirm('删除批次 ' + id + ' ？此操作不可恢复')) return;
-      await fetch('/api/batches/' + encodeURIComponent(id), { method: 'DELETE' });
-      if (state.activeId === id) state.activeId = null;
+      const res = await fetch('/api/batches/' + encodeURIComponent(id), { method: 'DELETE' });
+      if (res.ok) {
+        // Invalidate list/case responses that were in flight before the delete.
+        batchRequest++;
+        caseRequest++;
+        if (state.activeId === id) {
+          // Search and sort can run before the new batch list arrives.
+          state.activeId = null;
+          state.cases = [];
+          document.getElementById('cases').innerHTML = '';
+        }
+      }
       loadBatches();
     });
   });
 }
 
 async function loadCases(id) {
-  document.getElementById('cases').innerHTML = '<div class="empty">加载中…</div>';
-  const res = await fetch('/api/batches/' + encodeURIComponent(id));
-  if (!res.ok) {
-    document.getElementById('cases').innerHTML = '<div class="empty">加载失败</div>';
-    return;
+  const request = ++caseRequest;
+  state.cases = [];
+  const root = document.getElementById('cases');
+  root.innerHTML = '<div class="empty">加载中…</div>';
+  try {
+    const res = await fetch('/api/batches/' + encodeURIComponent(id));
+    if (!res.ok) throw new Error('batch unavailable');
+    const data = await res.json();
+    if (request !== caseRequest || id !== state.activeId) return;
+    state.cases = data.cases;
+    renderCases();
+  } catch {
+    if (request === caseRequest && id === state.activeId) root.innerHTML = '<div class="empty">加载失败</div>';
   }
-  const data = await res.json();
-  state.cases = data.cases;
-  renderCases();
 }
 
+// Keep slashes in the URL so relative data/ and screenshots/ URLs resolve.
+const reportPath = file => file.split('/').map(encodeURIComponent).join('/');
+
 function renderCases() {
+  const runId = state.activeId;
   let cases = state.cases.slice();
   if (state.filter) {
     const q = state.filter.toLowerCase();
@@ -482,17 +653,25 @@ function renderCases() {
             <td><span class="dot \${c.status}"></span>\${c.status}</td>
             <td class="num">\${fmtTime(c.ts)}</td>
             <td class="num">\${fmtSize(c.size)}</td>
-            <td><a href="/report/\${encodeURIComponent(state.activeId)}/\${encodeURIComponent(c.file)}" target="_blank" title="\${c.file}">\${escapeHtml(c.title)}</a></td>
-            <td><button class="row-del" data-file="\${c.file}" title="删除">✕</button></td>
+            <td><a href="/report/\${encodeURIComponent(runId)}/\${reportPath(c.file)}" target="_blank" title="\${escapeHtml(c.file)}">\${escapeHtml(c.title)}</a></td>
+            <td><button class="row-del" data-file="\${escapeHtml(c.file)}" title="删除">✕</button></td>
           </tr>\`).join('')}
       </tbody>
     </table>\`;
   root.querySelectorAll('.row-del').forEach(btn => {
     btn.addEventListener('click', async () => {
       const file = btn.dataset.file;
-      if (!confirm('删除报告 ' + file + ' ？')) return;
-      await fetch('/api/reports/' + encodeURIComponent(state.activeId) + '/' + encodeURIComponent(file), { method: 'DELETE' });
-      loadCases(state.activeId);
+      const action = file.includes('/') ? '删除整份目录报告及其资源 ' : '删除报告 ';
+      if (!confirm(action + file + ' ？')) return;
+      const res = await fetch('/api/reports/' + encodeURIComponent(runId) + '/' + reportPath(file), { method: 'DELETE' });
+      // The user may have switched batches while the delete was in flight.
+      // Only mutate the rows that belong to the batch this button was rendered
+      // for; a same-named row in the new batch must stay untouched.
+      if (res.ok && state.activeId === runId) {
+        caseRequest++;
+        state.cases = state.cases.filter(c => c.file !== file);
+        renderCases();
+      }
       loadBatches();
     });
   });
@@ -517,9 +696,12 @@ function main(): void {
   if (!existsSync(ROOT)) mkdirSync(ROOT, { recursive: true });
   loadCache();
   const { port, host } = parseArgs();
-  const server = createServer(handle);
+  const server = createServer((req, res) => {
+    handle(req, res).catch(() => sendJson(res, 500, { error: 'report unavailable' }));
+  });
   server.listen(port, host, () => {
-    const url = `http://${host}:${port}/`;
+    const bound = server.address();
+    const url = `http://${host}:${bound && typeof bound !== 'string' ? bound.port : port}/`;
     console.log(`[report-dashboard] listening on ${url}`);
     console.log(`[report-dashboard] report root: ${RUNS_DIR}`);
   });

@@ -254,6 +254,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteControlCard',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
       'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.codexAppMixedSubstituteSteer', 'botDefaults.substituteIntentPlugin',
+    ],
+    legacyFieldKeys: [
       'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
     ],
   },
@@ -358,6 +360,12 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.groupChatPolicyBotRounds',
       'botDefaults.groupChatPolicyMaxRounds',
     ],
+  },
+  {
+    id: 'native-owner-send',
+    tab: 'security',
+    titleKey: 'botDefaults.sectionNativeOwnerSend',
+    fieldKeys: ['botDefaults.nativeOwnerSendToggle'],
   },
   { id: 'blocked-users', tab: 'security', titleKey: 'blocked.sectionTitle' },
   {
@@ -951,6 +959,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   botLoopBreakerDefault?: { enabled: boolean; limit: number };
   /** Per-bot default group free-talk & unattended bot-to-bot round policy. */
   groupChatPolicy?: import('../../core/group-chat-policy.js').GroupChatPolicyConfig | null;
+  /** Per-bot native Feishu send_as_user switch (tri-state: undefined/null = default off for new features, true = on, false = block all native paths). */
+  nativeOwnerSendEnabled?: boolean | null;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;
@@ -1213,6 +1223,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.grantRequestToOwnerDm || bot.p2pDeniedReply || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
     ['group-chat-policy', bot.groupChatPolicy != null],
+    ['native-owner-send', typeof bot.nativeOwnerSendEnabled === 'boolean'],
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length

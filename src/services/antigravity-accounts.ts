@@ -1500,7 +1500,7 @@ function deleteAntigravitySnapshotsOrThrow(paths: ResolvedPaths, id: string): bo
 export function removeAntigravityAccount(
   id: string,
   opts: AntigravityAccountStoreOptions = {},
-): { removedId: string; newActiveId: string | null } {
+): { removedId: string; newActiveId: string | null; wasActive: boolean } {
   assertValidAccountId(id);
   const paths = resolvePaths(opts);
   const nowMs = (opts.now ?? Date.now)();
@@ -1511,7 +1511,7 @@ export function removeAntigravityAccount(
     if (!state || idx < 0) {
       // 上次移除可能只提交了 state，失败导入也可能只留下 recovery。
       if (deleteAntigravitySnapshotsOrThrow(paths, id)) {
-        return { removedId: id, newActiveId: state?.activeId ?? null };
+        return { removedId: id, newActiveId: state?.activeId ?? null, wasActive: false };
       }
       if (!state) throw new Error('尚未托管任何 Antigravity 账号');
       throw new Error(`账号不存在: ${id}`);
@@ -1544,7 +1544,7 @@ export function removeAntigravityAccount(
 
     if (!wasActive || !newActiveId) writeStateLocked(paths, state);
     deleteAntigravitySnapshotsOrThrow(paths, id);
-    return { removedId: id, newActiveId };
+    return { removedId: id, newActiveId, wasActive };
   });
 }
 

@@ -5,7 +5,7 @@ import { sanitizePersonalAnswer, signedPersonalText } from './personal-substitut
 import { personalFlatMarkdown } from './personal-substitute-card.js';
 import { outputDeliveryJournal, type PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
 import { matchesPersonalPeer, personalBridgeAudience, planPersonalReplyForAdmission, samePersonalTarget } from './personal-substitute-reply-plan.js';
-import type { BotConfig } from '../bot-registry.js';
+import { getBot, type BotConfig } from '../bot-registry.js';
 import type { GlobalConfig } from '../global-config.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import { appendOwnerSendSignature } from './owner-send-signature.js';
@@ -20,6 +20,8 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, t
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PROGRESS_REMINDER_SEC,
+  hasFixedSelfChatSignature,
+  requiresPersonalSubstitutePrefix,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeGroupActive,
   personalSubstituteScopeRejection,
@@ -41,6 +43,7 @@ import {
   type OwnerBotUserDeps,
 } from './owner-bot-user-send.js';
 import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.js';
+import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 
 export class SubstituteOwnerSendError extends Error {
@@ -57,7 +60,7 @@ export class SubstituteOwnerSendError extends Error {
 }
 
 export interface SubstituteOwnerFinalInput {
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion' | 'guestToolPolicy'>;
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion' | 'nativeOwnerSendEnabled' | 'guestToolPolicy'>;
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
   sessionId: string;
   chatId: string;
@@ -126,6 +129,15 @@ export function substituteOwnerTextRequestExceedsLimit(input: SubstituteOwnerFin
   return substituteOwnerTextRequestBytes(input) > PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES;
 }
 
+function liveNativeOwnerSendBotConfig(bot: SubstituteOwnerFinalInput['bot']): { nativeOwnerSendEnabled?: boolean } {
+  if (bot.nativeOwnerSendEnabled === false) return bot;
+  try {
+    return getBot(bot.larkAppId).config;
+  } catch {
+    return bot;
+  }
+}
+
 /** Automatic final-answer transport for substitute mode. Plugin selection is
  * entirely capability based; no bridge plugin id is baked into Botmux. */
 function assertOwnerSendEnabled(
@@ -161,6 +173,10 @@ function assertOwnerSendEnabled(
     const nativeGroup = source?.nativeGroup === true;
     const nativeDirect = nativeP2p || nativeGroup;
     if (nativeDirect) {
+      if (input.ownerPolicy.transport === 'private-bot'
+          && !evaluateNativeOwnerSendGate(liveNativeOwnerSendBotConfig(input.bot), 'personal_substitute_private_bot').allowed) {
+        throw new SubstituteOwnerSendError('native_owner_send_disabled');
+      }
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
       const owner = personalSubstituteNativeP2pOwner({ targets });
       const chatIds = new Set([input.chatId, bridge?.providerChatId,
@@ -187,6 +203,9 @@ function assertOwnerSendEnabled(
       throw new SubstituteOwnerSendError('not_enabled');
     }
     if (input.ownerPolicy.transport === 'platform') {
+      if (!evaluateNativeOwnerSendGate(liveNativeOwnerSendBotConfig(input.bot), 'personal_substitute_platform').allowed) {
+        throw new SubstituteOwnerSendError('native_owner_send_disabled');
+      }
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
       if (personal.tieredAccessEnabled) {
         const owner = input.ownerPolicy.personalOwner;
@@ -206,6 +225,14 @@ function assertOwnerSendEnabled(
         if (!owner?.unionId || !targets.some(t => !t.appId && t.unionId === owner.unionId
             && (!owner.openId || t.openId === owner.openId))) {
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
+        }
+        if (source.unprefixedRequest && (nativeDirect || source.prefixedRequest || !source.internal || !source.replyTarget
+            || !source.reactionPluginId || !source.senderOpenId || boundOwner(targets) !== owner.openId
+            || personal.allowExternal || requiresPersonalSubstitutePrefix(personal, source.chatType)
+            || (source.ownerSelfChat ? source.senderOpenId !== owner.openId || !hasFixedSelfChatSignature(personal)
+              || input.ownerPolicy.ownerSendSignature !== (personal.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE)
+              : source.senderOpenId === owner.openId || (source.chatType === 'p2p' && !source.p2pPeer)))) {
+          throw new SubstituteOwnerSendError('inbound_changed');
         }
         if (source.replyTarget) {
           const planned = source.chatMode && planPersonalReplyForAdmission(personal, {

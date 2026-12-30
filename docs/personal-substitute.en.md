@@ -4,15 +4,19 @@ Personal substitute makes owner-identity replies a machine-wide capability: **at
 
 ## Setup
 
-Open **Global Settings → Personal substitute** in the Dashboard. Choose a target Bot, an outbound channel and an inbound source, then configure the triggers. The default plugin route needs one authenticated, ready `imUserBridge` with both `send` and `inbound`. You can save a disabled draft while setting up the bridge.
+Open **Global Settings → Personal substitute** in the Dashboard. Choose a target Bot, an outbound channel and an inbound source, then configure the triggers. This entry is exclusively for **replying as yourself**. The default plugin route needs one authenticated, ready `imUserBridge` with both `send` and `inbound`. You can save a disabled draft while setting up the bridge.
+
+For a shared team Bot, or when the platform is unbound or has not enabled `im:message.send_as_user`, use the target Bot's **Bot settings → Group auto-reply (as Bot)** instead. Add the Bot to the group and it answers under its own identity without `send_as_user`. The platform probe links directly to that Bot's group auto-reply section; without a selected target, the link opens Bot configuration. This navigation does not change configuration or downgrade a running owner-identity reply to the Bot identity.
+
+**Automatically follow the owner into new groups** lives under **Advanced options**. It only extends live-intake coverage: groups without the Bot can add incremental polling after group-read authorization, so adding the Bot to every new group is no longer a prerequisite.
 
 ### Receive through a plugin and reply through the platform
 
-1. For plugin group intake, enable one authenticated plugin with `inbound` for the target Bot and add the allowed group IDs to both allowlists. Native private-Bot DMs in platform mode do not require this plugin.
-2. Set `transport` to `platform`, bind the owner and check the platform's `send_as_user` authorization. Set `inboundTransport` to `plugin` and enable the desired scenes. The plugin receives substitute group messages with or without the Bot; platform-mode human DMs use native private-Bot intake. Direct Bot mentions and Bot DMs that do not meet substitute trigger conditions keep their ordinary routes.
-3. In `auto`, groups still require exactly one ready inbound plugin because the official group reader is unavailable; platform-mode DMs use independent native polling. Pinning `plugin` selects that reader without overriding automatic native DMs. Explicit `platform` pauses plugin/platform reader traffic but does not replace the native-DM `enableDm` switch.
+1. For plugin group intake, enable one authenticated plugin with `inbound` for the target Bot and add the allowed group IDs to both allowlists. Native group and DM intake in platform mode do not require this plugin.
+2. Set `transport` to `platform`, bind the owner and check the platform's `send_as_user` authorization. Unless the reader is pinned explicitly, platform mode activates native group and human-DM intake. Direct Bot mentions and Bot DMs that do not meet substitute trigger conditions keep their ordinary routes.
+3. Unless the reader is pinned explicitly, there is no manual “Bot present / absent” group mode. Groups containing the Bot use live WebSocket intake; groups without it use private-Bot incremental polling. An authoritative Bot-membership roster makes the routes mutually exclusive and a shared message ledger deduplicates overlap. Explicit `auto` or `plugin` intake through a plugin still requires exactly one ready reader; `plugin` selects only that intake source. Platform mode still polls native DMs independently: native intake handles prefixed internal DMs exclusively, and only a plugin synchronized with the current policy can additionally accept unprefixed questions. Explicit `platform` pauses plugin/platform reader traffic but does not replace the native-DM `enableDm` switch.
 
-Following the outbound channel removes `inboundTransport` and restores legacy behavior. Platform sends use Bot WebSocket intake in groups the Bot has joined. Plugin sends require the same bridge to receive and send. Changing the reader preserves the outbound channel. A failed platform grant or send stops delivery.
+Following the outbound channel removes `inboundTransport` and restores the default. Changing the reader preserves the outbound channel. A failed platform grant or send stops delivery.
 
 Equivalent `~/.botmux/config.json` example:
 
@@ -97,6 +101,23 @@ Modules run with daemon privileges. Administrators should load them only from tr
 - `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
 
+## Live intake with the Bot and polling without it
+
+With platform delivery, AI Twin and groups enabled, and no explicit `inboundTransport: "plugin"` pin, native group intake activates automatically. There is no separate group mode to choose:
+
+- **Bot in the group:** live WebSocket intake applies. `PersonalSubstituteNativeGroupMembership` maintains authoritative Bot membership from the group roster and WebSocket join/leave events.
+- **Bot absent:** the private Bot incrementally reads group messages with the owner's user token. Later joins/leaves switch the intake path. `PersonalSubstituteMessageDedupLedger` deduplicates across ingress paths so an overlap cannot answer twice.
+- **Private-Bot group read scopes** offers one incremental authorization for exactly four zero-approval scopes: `im:chat:read`, `im:message.p2p_msg:get_as_user`, `im:message.group_msg:get_as_user`, and `im:message.reactions:write_only`. It never requests `im:message.send_as_user`; final replies still use the central platform's owner-send grant. Missing read authorization prevents polling, while missing send authorization fails delivery closed.
+- **Automatically follow the owner into new groups** is under **Advanced options**. It extends live-intake coverage only and is not a prerequisite for polling groups without the Bot.
+
+These real browser captures use fictional Bot, identity and authorization data. They show the simplified main panel, the configuration-time alternative when `send_as_user` is unsupported, and per-Bot group auto-reply in light/dark themes:
+
+| Scene | Light | Dark |
+| --- | --- | --- |
+| AI Twin main panel (automatic follow is under Advanced) | ![AI Twin main panel (light)](./assets/ai-twin-config-ia/ai-twin-main-light.png) | ![AI Twin main panel (dark)](./assets/ai-twin-config-ia/ai-twin-main-dark.png) |
+| Group auto-reply guidance without send_as_user | ![Group auto-reply fallback (light)](./assets/ai-twin-config-ia/ai-twin-send-unsupported-light.png) | ![Group auto-reply fallback (dark)](./assets/ai-twin-config-ia/ai-twin-send-unsupported-dark.png) |
+| Per-Bot group auto-reply and legacy migration notice | ![Per-Bot group auto-reply (light)](./assets/ai-twin-config-ia/bot-group-auto-reply-light.png) | ![Per-Bot group auto-reply (dark)](./assets/ai-twin-config-ia/bot-group-auto-reply-dark.png) |
+
 ## Native private-Bot DMs
 
 Native DM separates **reading/reactions** from **final owner delivery**. The local daemon always uses the owner's `user_access_token` on the private Bot to read DMs and add/remove the processing reaction. Final replies use either the central platform or the private Bot according to the outbound mode, never falling back to the Bot identity after an authorization failure.
@@ -134,7 +155,7 @@ Polling and delivery guarantees:
 - The first authorized poll sets the owner's baseline. A chat discovered later starts there or at a more recent archived watermark. A daemon restart resumes the cursor. Disabling and re-enabling native DMs sets a new baseline. The server advances `nativeP2pEpoch` on activation, explicit `enableDm` disable, Bot changes and owner changes. Browsers cannot rewind it. A configuration read failure pauses polling and preserves backoff for the same epoch. The `0600` JSON file stores identifiers, chat metadata, timestamps and paging state. It excludes message bodies and access tokens.
 - The poller marks messages pending before daemon ingress. A native turn records `native_p2p_admissions` in the same SQLite transaction as the Session, FIFO or opening write. For a live worker, the frozen input first enters `queuedActivationTail`. The FIFO can recover admitted inputs in order even if the worker exits before IPC or a queue receipt.
 - The poller writes conclusive outcomes, including policy refusals, to `native_p2p_settlements` in SQLite before updating the JSON cursor. Recovery repairs the cursor if either an admission or a settlement exists. Redelivery requires both to be absent. Lookup failures stop processing. If an old delivery completes after restart, its settlement survives and the old round cannot write its message ID or page token to the new cursor.
-- Only `text` / `post` text turns execute today. Images, files, media, and messages containing those attachments settle explicitly as unsupported instead of creating an empty prompt. Attachments still pass through echo suppression, owner-presence, pause, and sender-policy observation, so an owner's attachment opens the same presence window as owner text. Native intake yields only in-scope, trigger-eligible Bot WebSocket DM candidates so one request cannot execute twice; other direct Bot DMs keep their ordinary route. Even when `dmRequirePrefix=false` lets colleagues omit a prefix, the owner's own native DMs always require a valid prefix, so ordinary owner-to-colleague conversations never become substitute turns by accident.
+- Only `text` / `post` text turns execute today. Images, files, media, and messages containing those attachments settle explicitly as unsupported instead of creating an empty prompt. Attachments still pass through echo suppression, owner-presence, pause, and sender-policy observation, so an owner's attachment opens the same presence window as owner text. Native intake yields only in-scope, trigger-eligible Bot WebSocket DM candidates so one request cannot execute twice; other direct Bot DMs keep their ordinary route. Both owners and colleagues need a valid prefix for native DMs to prevent ordinary conversations from triggering a turn.
 - Native direct-P2P keeps the legacy `replyMode`; `thread` maps to `plain` there. The newer `dmReplyMode` preference applies only to generic bridge DMs and cannot override the native choice. Direct DMs always use `chatId` as their session anchor: ordinary follow-ups without a root and follow-ups carrying quote/reply markers continue in the same chat session, including after a daemon restart. Only an explicit `chatMode=topic` is isolated by its topic root. Read-only/tiered access keeps its own lane without changing direct-DM continuity. Initial admission and daemon revalidation share one reply planner.
 - Message pagination persists the page token and keeps the original `start_time`. An invalid token resets only page progress, preserving pending and settled IDs. Settled IDs deduplicate the overlapping second, and `PersonalSubstituteMessageDedupLedger` covers duplicate arrivals across ingress paths. The JSON file normally keeps 200 cursors per owner. Interrupted work and the active window may temporarily exceed that limit. SQLite archives the watermark and remaining settled IDs before eviction.
 - Each round starts with the most active chats and reads at most one more discovery page if fewer than 20 DMs qualify. It checks up to 20 DMs serially, with at most two message pages per chat. Eligible chats keep their place until attempted. A chat in backoff uses no slot. If global rate limiting or exhausted network retries interrupts recovery, the round ends immediately. The next round with a ready active chat outside recovery reads one such chat first. If the same configuration is temporarily unreadable, the unread order and the reserved priority opportunity are preserved.
@@ -152,7 +173,7 @@ These browser captures use entirely fictional Bot, identity, and authorization d
 
 ## Reply format and progress reminders
 
-These options apply to verified internal requests matching `triggerPrefixes` when a plugin or native private-Bot reader receives messages and the platform sends as the owner. Eligible native no-prefix turns use the same default format. The same options work with any configured prefix. Self-chat replies answer directly. Before delivery, Botmux removes redundant introductions and raw mention tags and applies the configured signature once.
+These options apply to native intake and verified plugin questions with platform replies, including unprefixed requests allowed by policy. Self-chat replies answer directly. Before delivery, Botmux removes redundant introductions and raw mention tags and applies the configured signature once.
 
 The default reply format rendered in light and dark themes:
 
@@ -166,7 +187,7 @@ The default reply format rendered in light and dark themes:
 
 ## Trigger rules
 
-With plugin intake and platform delivery, the bound owner can ask a prefixed question directly in an eligible internal group. Bot WebSocket routing yields to the plugin for these requests. Explicit Bot mentions keep their ordinary route. With all internal groups enabled, other users must mention the owner and supply a complete prefix. The [bridge policy](plugin-im-user-bridge.md) can further restrict intake.
+With plugin intake and platform delivery, the bound owner can ask a prefixed question directly in an eligible internal group. Bot WebSocket routing yields to plugin questions. Explicit Bot mentions keep their ordinary route. When all internal groups are enabled, colleagues must start with a real mention of the owner and a complete prefix by default. Unprefixed questions still require the leading mention in an internal group. Older plugins only match shared prefixes. Use a reader supporting the [new policy fields](plugin-im-user-bridge.md) for independent scene rules and unprefixed questions.
 
 The platform sender records a claim for the original message and delivery phase before sending. Replays reuse confirmed receipts. Check the original conversation if a timeout, disconnect, server error or interrupted request leaves delivery uncertain. Botmux will neither resend automatically nor switch channels. Optional reactions remove only the current turn's acknowledged `OnIt` and mark `DONE` after confirmed final delivery.
 
@@ -179,12 +200,13 @@ A group trigger requires both an explicit owner mention and a prefix by default:
 The model receives `How should we answer this?` without `/ai`. A prefix must be a complete leading token: `/ai` matches neither `/aix` nor `/ai-pause`. Prefix removal affects only model input; `/ai /stop` cannot become a management command.
 
 - `requireMention`: require an owner mention in groups; default `true`. Set false to allow prefix-only routing.
-- `triggerPrefixes`: default `['/ai', '!ai']`; Dashboard accepts comma- or whitespace-separated values. Built-in management commands, `/substitute`, and pause/resume commands are reserved. An explicitly saved empty array `[]` means **no trigger prefix is required**: `groupRequirePrefix` / `dmRequirePrefix` are then inactive (their preferences are retained and take effect again once prefixes are added), while the group `requireMention`, allow/block lists, sender filters, keywords, and owner-presence pause still apply. Omitting the field keeps the default prefixes.
+- `triggerPrefixes` defaults to `['/ai', '!ai']`. Separate tokens with commas or whitespace. Built-in commands, `/substitute`, `/ok`, `/reject`, `/cancel` and pause/resume commands are reserved. Saving `[]` deactivates the corresponding requirement until prefixes are added again. Omitting the field retains the defaults.
 - `groupTriggerPrefixes` / `dmTriggerPrefixes`: independent group and DM overrides. An explicit `[]` relaxes only that scene. Legacy configurations without either split field fall back per scene to `triggerPrefixes`, preserving behavior.
 - `groupRequirePrefix`: require a prefix in groups; default `true`.
-- `dmRequirePrefix`: require a prefix in DMs; default `true`.
+- `dmRequirePrefix` defaults to `true`. With plugin intake and platform replies, clear DM prefixes or turn off the requirement to allow internal colleagues to ask directly with matching `p2pPeer` evidence. Ordinary owner-to-colleague messages do not qualify. For self chat, bind the chat ID, allow owner questions in the plugin and set the same fixed single-line signature on both sides. Ordinary notes may trigger a turn. Slash-prefixed self messages, pause/resume commands, approval commands and signature echoes are excluded.
+- Unprefixed plugin requests require internal chats and `allowExternal` turned off. Missing or stale policies, identity mismatches, forwards and attachments are rejected. Chat scope, sender filters, pauses, body keywords and guest approvals still apply. Keyword matching excludes leading mentions and the trigger prefix.
 - `keywords`: optional case-insensitive substring filter with the same semantics as legacy substitute keywords.
-- `trustedSenderOpenIds`: these senders may omit the prefix, but still need a mention when `requireMention=true`. This never bypasses authorization, read-only policy, deny-lists or external-chat boundaries.
+- `trustedSenderOpenIds` and duty windows can relax prefix requirements on Bot WebSocket. Mentions, permissions, read-only restrictions, exclusions and external chat limits still apply. Neither exemption overrides required scene prefixes for plugin intake with platform replies.
 - `ignoredSenderOpenIds`: always ignore these senders.
 - `ignoreMentionsBetweenTargets`: suppress trigger loops between configured targets.
 
@@ -205,7 +227,7 @@ The model receives `How should we answer this?` without `/ai`. A prefix must be 
 }
 ```
 
-- Duty mode can independently relax the group-mention prefix and DM prefix requirements. `until` is epoch milliseconds; the next message at or after that instant uses ordinary gates again, with no restart.
+- On Bot WebSocket, duty mode can independently relax the group-mention prefix and DM prefix requirements. `until` is epoch milliseconds; the next message at or after that instant uses ordinary gates again, with no restart.
 - `ownerPresencePauseMinutes=0` (the default) disables presence silence. A positive value silences that chat for the configured number of minutes after the owner speaks. Original event timestamps are used, so replaying history cannot create a new silence window.
 - `explicitPrefixBypassesPresencePause=true` (default) lets another person explicitly trigger during the window (mention + prefix in groups). It never bypasses manual pause, deny-lists, authorization or external-chat policy.
 - Pause/resume commands are optional and exact-match. They require both the configured owner identity and existing operate permission. Manual pause is persisted per Bot + chat and cannot be bypassed by an explicit prefix. Resume does not erase owner-presence history or other rules.
