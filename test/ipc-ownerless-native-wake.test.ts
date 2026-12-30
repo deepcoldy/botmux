@@ -1,17 +1,21 @@
 // A background task often settles after the turn that launched it has ended (a
 // scheduled turn never retains its authority). The isolated hook then has no
 // capability to present, and refusing it loses the completion notice for good.
-import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { BackgroundTurnAuthorityHold } from '../src/core/background-turn-authority.js';
 import * as attestation from '../src/core/current-actor-attestation.js';
 import { resetOriginAuthRefusalLogCache, setIpcAuthSecret, startIpcServer } from '../src/core/dashboard-ipc-server.js';
 import { readProcStart } from '../src/core/loopback-peer-process.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import { NATIVE_WAKE_CLAIM_RETRY_MS, NATIVE_WAKE_SYNC_WAIT_MS } from '../src/services/claude-native-wake.js';
 import { fingerprintPromptText, prefixOf, writePromptContext } from '../src/services/prompt-context-store.js';
+import { spawnTsEval } from './helpers/ts-runner.js';
+import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 const SID = 'ownerless-wake';
 const PROMPT = '<task-notification>\n<task-id>task-1</task-id>\n<status>completed</status>';
@@ -21,13 +25,14 @@ let root: string;
 let previous: string | undefined;
 let send: ReturnType<typeof vi.fn>;
 let ds: any;
+let worker: any;
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'botmux-ownerless-wake-'));
   previous = process.env.SESSION_DATA_DIR;
   process.env.SESSION_DATA_DIR = root;
   resetOriginAuthRefusalLogCache();
-  const worker = new EventEmitter();
+  worker = new EventEmitter();
   send = vi.fn((message: any) => {
     if (message.nativeWake) worker.emit('message', {
       type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
@@ -46,6 +51,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await handle.close();
   setIpcAuthSecret(null);
   vi.restoreAllMocks();
@@ -54,14 +60,28 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
+interface ClaimOptions {
+  requestId?: string;
+  deadlineAt?: number;
+  origin?: { turnId?: string; capability: string; dispatchAttempt?: number };
+}
 const url = () => `http://127.0.0.1:${handle.port}/api/sessions/${SID}/prompt-ctx/claim`;
-const payload = (native = true) => JSON.stringify({
+const payload = (native = true, opts: ClaimOptions = {}) => JSON.stringify({
   fingerprint: fingerprintPromptText(PROMPT), prefix: prefixOf(PROMPT),
-  ...(native ? { nativeWakeTaskIds: ['task-1'] } : {}),
+  ...(native ? {
+    nativeWakeTaskIds: ['task-1'],
+    ...(opts.requestId ? { nativeWakeRequestId: opts.requestId } : {}),
+    ...(opts.deadlineAt !== undefined ? { nativeWakeDeadlineAt: opts.deadlineAt } : {}),
+    ...(opts.origin ? {
+      originCapability: opts.origin.capability,
+      ...(opts.origin.turnId ? { originTurnId: opts.origin.turnId } : {}),
+      ...(opts.origin.dispatchAttempt !== undefined ? { originDispatchAttempt: opts.origin.dispatchAttempt } : {}),
+    } : {}),
+  } : {}),
 });
-/** Unsigned, like a sandboxed hook that cannot read the host secret. */
-async function claim(native = true): Promise<{ status: number; body: any }> {
-  const res = await fetch(url(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload(native) });
+/** Unsigned unless the case explicitly supplies a live-turn capability. */
+async function claim(native = true, opts: ClaimOptions = {}): Promise<{ status: number; body: any }> {
+  const res = await fetch(url(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload(native, opts) });
   return { status: res.status, body: await res.json() };
 }
 function memberOfSession(proven: boolean, duringLookup?: () => void): void {
@@ -72,11 +92,42 @@ function memberOfSession(proven: boolean, duringLookup?: () => void): void {
   vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockImplementation(() => (proven ? ds : null));
 }
 
+function installRealWorkerHandler(live = true) {
+  const authority = new ActiveTurnAuthority();
+  if (live) {
+    authority.reserve({ turnId: LIVE.turnId });
+    authority.markStarted({ turnId: LIVE.turnId });
+  }
+  const wire: any[] = [];
+  const publishScreenStatus = vi.fn();
+  const env: any = {
+    activeTurnAuthority: authority,
+    backgroundAuthorityHold: new BackgroundTurnAuthorityHold(),
+    isPromptReady: true,
+    promptReadinessRevision: 0,
+    revokePromptReadiness: () => { env.isPromptReady = false; },
+    idleDetector: { reset: vi.fn() },
+    idleTranscriptSettle: { cancel: vi.fn() },
+    cancelAllIdleTranscriptSettles: vi.fn(),
+    writtenInputs: { takeSubmittedIdentity: () => undefined },
+    inFlightKeepaliveFingerprints: new Map(),
+    KEEPALIVE_HOOK_CLAIM_MS: 10_000,
+    publishScreenStatus,
+    send: (message: any) => { wire.push(message); worker.emit('message', message); },
+    log: vi.fn(),
+  };
+  const handleMessage = loadWorkerMessageHandler('prompt_submitted', env);
+  return { authority, env, wire, publishScreenStatus, handleMessage };
+}
+const nativeEpisodes = (wire: any[]) => wire.filter(message => message.type === 'direct_submit_started');
+
 it('delivers the wake of an ended turn to the worker without naming an owner', async () => {
   memberOfSession(true);
   expect(await claim()).toEqual({ status: 200, body: { ok: true } });
   expect(send).toHaveBeenCalledTimes(1);
-  expect(send.mock.calls[0]![0].nativeWake).toEqual({ requestId: expect.any(String), taskIds: ['task-1'] });
+  expect(send.mock.calls[0]![0].nativeWake).toEqual({
+    requestId: expect.any(String), taskIds: ['task-1'], ownerlessAdmission: true,
+  });
   expect(ds.managedTurnOrigin).toBeUndefined();
 });
 
@@ -84,6 +135,31 @@ it('accepts a session that retains only its anonymous policy residue', async () 
   ds.managedTurnOrigin = { capability: 'c'.repeat(64), policyCapability: 'session-policy' };
   memberOfSession(true);
   expect((await claim()).status).toBe(200);
+});
+
+it('accepts the exact policy residue produced by an ownerless wake revocation', async () => {
+  ds.managedTurnOrigin = { capability: 'c'.repeat(64), policyCapability: 'session-policy' };
+  ds.managedTurnOriginContractOrder = { workerGeneration: 1, highestSequence: 1, publications: new Map() };
+  memberOfSession(true);
+  send.mockImplementation((message: any) => {
+    ds.managedTurnOriginContractOrder.highestSequence = 2;
+    ds.managedTurnOrigin = { capability: 'd'.repeat(64), policyCapability: 'session-policy' };
+    worker.emit('message', {
+      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked',
+    });
+  });
+  expect(await claim()).toEqual({ status: 200, body: { ok: true } });
+});
+
+it('rejects a revoked ownerless wake with an unrelated callerless residue', async () => {
+  memberOfSession(true);
+  send.mockImplementation((message: any) => {
+    ds.managedTurnOrigin = { capability: 'z'.repeat(64), policyCapability: 'session-policy' };
+    worker.emit('message', {
+      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked',
+    });
+  });
+  expect(await claim()).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
 });
 
 it('refuses a caller outside the session process tree', async () => {
@@ -107,10 +183,9 @@ it('refuses when a turn goes live during the peer lookup', async () => {
 
 it('refuses when a turn goes live during the worker round trip', async () => {
   memberOfSession(true);
-  // `revoked`: the worker already held that turn before the daemon saw it.
   send.mockImplementation((message: any) => {
     ds.managedTurnOrigin = LIVE;
-    ds.worker.emit('message', {
+    worker.emit('message', {
       type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked',
     });
   });
@@ -126,9 +201,162 @@ it('does not open ordinary claims or meeting receivers to process membership', a
   expect(send).not.toHaveBeenCalled();
 });
 
+it('fences a worker-ahead live authority before any native episode or readiness change', async () => {
+  memberOfSession(true);
+  const real = installRealWorkerHandler();
+  send.mockImplementation((message: any) => { void real.handleMessage(message); });
+  const response = await claim();
+  expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(real.authority.snapshot()?.turnId).toBe(LIVE.turnId);
+  expect(nativeEpisodes(real.wire)).toEqual([]);
+  expect(real.publishScreenStatus).not.toHaveBeenCalled();
+  expect(real.env.isPromptReady).toBe(true);
+  expect(real.wire).toContainEqual(expect.objectContaining({
+    type: 'prompt_submitted_processed', disposition: 'stale',
+  }));
+});
+
+it('rejects an ownerless-live-ownerless ABA through the worker fence, not a late 200', async () => {
+  memberOfSession(true);
+  const real = installRealWorkerHandler();
+  send.mockImplementation((message: any) => {
+    ds.managedTurnOrigin = LIVE;
+    void real.handleMessage(message);
+    ds.managedTurnOrigin = undefined;
+  });
+  const response = await claim();
+  expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(nativeEpisodes(real.wire)).toEqual([]);
+  expect(real.publishScreenStatus).not.toHaveBeenCalled();
+});
+
+it('rechecks a queued ownerless wake before its actual send', async () => {
+  memberOfSession(true);
+  const real = installRealWorkerHandler(false);
+  send.mockImplementation(() => undefined); // Hold the first ACK so the second wake queues.
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const firstPending = claim(true, { requestId: '1'.repeat(32), deadlineAt });
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  const secondPending = claim(true, { requestId: '2'.repeat(32), deadlineAt });
+  await vi.waitFor(() => expect(attestation.attestSessionProcessLoopbackPeer).toHaveBeenCalledTimes(2));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  real.authority.reserve({ turnId: LIVE.turnId });
+  real.authority.markStarted({ turnId: LIVE.turnId });
+  ds.managedTurnOrigin = LIVE;
+  worker.emit('message', {
+    type: 'prompt_submitted_processed', requestId: '1'.repeat(32), disposition: 'ordinary',
+  });
+  const [first, second] = await Promise.all([firstPending, secondPending]);
+  expect(first).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(second).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(nativeEpisodes(real.wire)).toEqual([]);
+});
+
+it('keeps ownerless admission on the attempt when a retry uses the new capability', async () => {
+  memberOfSession(true);
+  vi.useFakeTimers();
+  let announceSend!: () => void;
+  const firstSent = new Promise<void>(resolve => { announceSend = resolve; });
+  send.mockImplementation(() => { announceSend(); });
+  const requestId = '9'.repeat(32);
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const firstPending = claim(true, { requestId, deadlineAt });
+  await firstSent;
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
+  expect(await firstPending).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+
+  ds.managedTurnOrigin = LIVE;
+  worker.emit('message', {
+    type: 'prompt_submitted_processed', requestId, disposition: 'revoked',
+  });
+  const retry = await claim(true, { requestId, deadlineAt, origin: LIVE });
+  expect(retry).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('rejects a live-turn retry even while the ownerless attempt is still unconfirmed', async () => {
+  memberOfSession(true);
+  let announceSend!: () => void;
+  const firstSent = new Promise<void>(resolve => { announceSend = resolve; });
+  send.mockImplementation(() => { announceSend(); });
+  const requestId = '8'.repeat(32);
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const firstPending = claim(true, { requestId, deadlineAt });
+  await firstSent;
+  expect(await firstPending).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+
+  ds.managedTurnOrigin = LIVE;
+  const retry = await claim(true, { requestId, deadlineAt, origin: LIVE });
+  expect(retry).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('rejects an ordinary ACK after the authenticated owner order changes', async () => {
+  ds.managedTurnOriginContractOrder = { workerGeneration: 1, highestSequence: 1, publications: new Map() };
+  memberOfSession(true);
+  send.mockImplementation((message: any) => {
+    ds.managedTurnOriginContractOrder.highestSequence = 2;
+    worker.emit('message', {
+      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
+    });
+  });
+  expect(await claim()).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+});
+
+it('returns a retryable peer refusal instead of creating an expired attempt after a slow proof', async () => {
+  memberOfSession(true);
+  const now = vi.spyOn(Date, 'now').mockReturnValue(0);
+  const deadlineAt = NATIVE_WAKE_CLAIM_RETRY_MS;
+  vi.mocked(attestation.resolveLoopbackPeerProcesses).mockImplementation(async () => {
+    now.mockReturnValue(deadlineAt + 600);
+    return { ok: true, peer: { pid: 4242 } } as any;
+  });
+  const response = await claim(true, { requestId: 'a'.repeat(32), deadlineAt });
+  expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_peer_unconfirmed' } });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('times out a queued peer proof at the hook deadline without a terminal attempt', async () => {
+  memberOfSession(true);
+  vi.useFakeTimers();
+  let announceLookup!: () => void;
+  const lookup = new Promise<void>(resolve => { announceLookup = resolve; });
+  vi.mocked(attestation.resolveLoopbackPeerProcesses).mockImplementation(() => {
+    announceLookup();
+    return new Promise<any>(() => undefined);
+  });
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const pending = claim(true, { requestId: 'b'.repeat(32), deadlineAt });
+  await lookup;
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_CLAIM_RETRY_MS);
+  expect(await pending).toMatchObject({ status: 503, body: { error: 'native_wake_peer_unconfirmed' } });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('does not let a replacement worker inherit the peer proof', async () => {
+  memberOfSession(true);
+  const replacement: any = Object.assign(new EventEmitter(), {
+    pid: process.pid, connected: true, killed: false, send: vi.fn(),
+  });
+  vi.mocked(attestation.attestSessionProcessLoopbackPeer).mockImplementation(() => {
+    queueMicrotask(() => {
+      ds.worker = replacement;
+      ds.workerGeneration = 2;
+      ds.localProcessAttestation.workerGeneration = 2;
+    });
+    return ds;
+  });
+  const response = await claim();
+  expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unavailable' } });
+  expect(send).not.toHaveBeenCalled();
+  expect(replacement.send).not.toHaveBeenCalled();
+});
+
 // Real socket and process lineage: a child stands in for the hook.
 const viaChild = () => new Promise<number>((resolve, reject) => {
-  const child = spawn(process.execPath, ['-e', `fetch(process.argv[1],{method:'POST',headers:{'content-type':'application/json'},body:process.argv[2]}).then(async r=>{await r.text();process.stdout.write(String(r.status))})`, url(), payload()]);
+  const source = `fetch(${JSON.stringify(url())},{method:'POST',headers:{'content-type':'application/json'},body:${JSON.stringify(payload())}}).then(async r=>{await r.text();process.stdout.write(String(r.status))})`;
+  const child = spawnTsEval(source);
   let out = '';
   child.stdout.on('data', chunk => { out += chunk; });
   child.on('error', reject);

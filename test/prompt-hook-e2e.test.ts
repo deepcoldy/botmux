@@ -506,7 +506,10 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
   });
 
-  it.each(PROMPT_HOOK_ENTRIES)('retries an unconfirmed native wake with the same request id via $name', async ({ entry }) => {
+  it.each(PROMPT_HOOK_ENTRIES.flatMap(({ entry, name }) => [
+    { entry, name, error: 'native_wake_worker_unconfirmed' },
+    { entry, name, error: 'native_wake_peer_unconfirmed' },
+  ]))('retries $error with the same request id via $name', async ({ entry, error }) => {
     const sessionId = 'e2e-native-retry-request-id';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
     const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
@@ -523,7 +526,7 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
         const unconfirmed = requests.length === 1;
         res.writeHead(unconfirmed ? 503 : 200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(unconfirmed
-          ? { ok: false, error: 'native_wake_worker_unconfirmed' }
+          ? { ok: false, error }
           : { ok: true }));
       });
     });
