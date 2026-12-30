@@ -10107,6 +10107,7 @@ async function handlePrivateChatMenuClick(
     cliDisplayName: cliId => getCliDisplayName((cliId ?? 'claude-code') as CliId),
     canRunCommand: (command, openId, unionId, chat) =>
       humanCanRunDaemonCommand(larkAppId, chat?.chatId ?? '', openId, unionId, command, 'p2p'),
+    coordinationPrimary: coordinationModeIsPrimary(),
     reply: ({ openId, chat, content, msgType }) =>
       replyPrivateChatMenu(larkAppId, openId, chat, content, msgType),
     execute: input => executePrivateChatMenuCommand(larkAppId, input),
