@@ -680,7 +680,7 @@ describe('target daemon consumes signed message authority', () => {
     const { configuredCliExecutionMode } = await import('../src/core/cli-execution-mode.js');
     const { resolveNativeScheduledControlActor } = await import('../src/core/scheduled-control-actor.js');
     const { deliverDispatchWithUser, resolveDispatchUser, dispatchCallerFromReply } = await import('../src/core/dispatch-user-delegation.js');
-    const { pickTurnReplyTarget, registryTurnMayAuthenticateHuman, isHumanInboundTurnId } = await import('../src/core/reply-target.js');
+    const { pickTurnReplyTarget, registryTurnMayAuthenticateHuman, isHumanInboundTurnId, isPersonalSubstituteTurn } = await import('../src/core/reply-target.js');
     const { resolveScheduledRunIdentity } = await import('../src/core/schedule-identity-claim.js');
     const { isTalkerScheduledTask, authorizeTalkerScheduleRun, talkerSchedulePolicy, talkerScheduleChatType, effectiveTalkerSchedulePolicy } = await import('../src/core/schedule-talker.js');
     const { buildUntilDoneRunPrompt, isAutoCompletedSchedule } = await import('../src/services/schedule-until-done.js');
@@ -792,7 +792,7 @@ describe('target daemon consumes signed message authority', () => {
         const openId = session.identityPrincipalOpenId;
         return openId && scopeValues.canOperate(appId, chatId, openId) ? openId : undefined;
       },
-      noteSessionPrincipal: vi.fn(), startSessionPrincipal, isHumanInboundTurnId,
+      noteSessionPrincipal: vi.fn(), startSessionPrincipal, isHumanInboundTurnId, isPersonalSubstituteTurn,
       isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone, admitSubstituteRoute,
       scheduleStore: { effectiveScheduleChatIds: (task: any) => task.chatIds ?? [task.chatId] },
       // The PR routed prepareScheduledTurnCliIdentity through the execution
