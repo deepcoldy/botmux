@@ -1,6 +1,20 @@
+import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+
 /** Internal process-isolation lanes for the machine-wide personal substitute.
  * The visible Lark anchor remains unchanged; this suffix is routing identity only. */
 export type PersonalSubstituteSessionLane = 'unrestricted' | 'read-only' | 'owner';
+
+/** Preserve only the retired tiered scene boundary after two-mode migration.
+ * Explicit off/readonly policies never inherit the old default-DM isolation;
+ * migrated tiered provenance keeps it in every scene, as before. */
+export function legacyPersonalSubstituteOwnerOnlyForScene(
+  config: Pick<PersonalSubstituteGlobalConfig,
+    'legacyUniqueOwnerRequired' | 'effectiveGuestToolPolicy' | 'enableDm'>,
+  scene: 'group' | 'p2p',
+): boolean {
+  return config.legacyUniqueOwnerRequired === true
+    || (scene === 'p2p' && config.effectiveGuestToolPolicy === undefined && config.enableDm !== false);
+}
 
 export function personalSubstituteSessionLaneForReadOnly(
   readOnly: boolean,

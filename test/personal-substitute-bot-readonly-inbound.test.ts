@@ -24,7 +24,10 @@ import {
   substituteReadOnlySupportReason,
 } from '../src/core/substitute-mode-policy.js';
 import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
-import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
+  personalSubstituteSessionLaneForReadOnly,
+} from '../src/core/personal-substitute-session-lane.js';
 import { createSubstituteChatTrustResolver } from '../src/services/substitute-chat-trust.js';
 import * as sessionStore from '../src/services/session-store.js';
 import {
@@ -211,6 +214,7 @@ function loadAdmissionGate(options: {
     resolveEffectiveSubstituteMode: options.resolveMode ?? (() => mode()),
     isPersonalSubstituteOwnerSender,
     personalSubstituteTrustAdmission,
+    legacyPersonalSubstituteOwnerOnlyForScene,
     personalSubstituteSessionLaneForReadOnly,
     getBot,
     getStrictOwnerOpenId,
@@ -309,6 +313,22 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
   it('does not mark an owner bridge turn read-only under the legacy sandbox floor', async () => {
     const { ctx } = await deliver(groupMessage(OWNER));
     expect(ctx.botReadOnly).toMatchObject({ readOnly: false, lane: 'unrestricted' });
+  });
+
+  it('validates a migrated tiered bare owner command only on the owner lane', async () => {
+    const gate = loadAdmissionGate({
+      resolveMode: () => mode({ legacyUniqueOwnerRequired: true, enableDm: false }),
+    });
+    const ctx = {
+      larkAppId: APP,
+      chatId: 'oc_bare_legacy_owner',
+      personalSubstituteSessionLane: 'owner',
+      personalSubstituteTrust: { external: false, trust: 'internal' },
+      botReadOnlySender: { openId: OWNER, senderType: 'user' },
+    };
+    await expect(gate.validateBare(ctx)).resolves.toBeUndefined();
+    ctx.personalSubstituteSessionLane = 'unrestricted';
+    await expect(gate.validateBare(ctx)).resolves.toBe('personal_policy_changed');
   });
 
   it('passes the real daemon admission gate for unchanged legacy readonly config', async () => {

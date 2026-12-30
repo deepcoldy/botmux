@@ -41,6 +41,7 @@ import {
   botReadOnlySessionRoutingAnchor,
 } from './bot-read-only-admission.js';
 import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
@@ -970,7 +971,11 @@ export function createPersonalSubstituteInboundDelivery(
       const data = personalSubstituteInboundLarkEvent(message);
       const { scope, anchor } = admission.replyPlan;
       const topic = scope === 'thread';
-      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, !!message.ownerSelfChat);
+      const sessionLane = personalSubstituteSessionLaneForReadOnly(
+        admission.readOnly,
+        legacyPersonalSubstituteOwnerOnlyForScene(mode.personalSubstitute, message.chatType)
+          || !!message.ownerSelfChat,
+      );
       const personalRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
       const targetOpenId = nonEmptyId(target.openId);

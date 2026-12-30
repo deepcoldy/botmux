@@ -1122,6 +1122,9 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
     const { revision, confirmAccessExpansion, ...incoming } = raw as Record<string, unknown>;
+    // Runtime-only policy is never client authority. Only the server-side Bot
+    // resolver below may recreate it for the expansion comparison.
+    delete incoming.effectiveGuestToolPolicy;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
     if (incoming.progressReminderSec === null) return { ok: false, error: 'invalid_personalSubstitute_progressReminderSec' };
@@ -1132,6 +1135,9 @@ export async function applySettingsWrite(
     const apply = (current: unknown): Record<string, unknown> => {
       checkPersonalSubstituteRevision(current, revision, incoming);
       const currentBlock = mutableConfigBlock(current);
+      // A raw/competing write cannot smuggle runtime-only authority into the
+      // locked comparison either; it is stripped again before normalization.
+      delete currentBlock.effectiveGuestToolPolicy;
       const merged: Record<string, unknown> = {
         ...currentBlock,
         ...incoming,

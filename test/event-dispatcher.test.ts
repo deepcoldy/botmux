@@ -11231,6 +11231,58 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, lane));
   });
 
+  it('personalSubstitute WS: a migrated tiered owner turn keeps the isolated owner lane', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      readOnlyTools: true, enableDm: false, legacyUniqueOwnerRequired: true,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external: false, trust: 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const rootId = 'om_migrated_tiered_root';
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', chatId: 'oc_migrated_tiered', rootId, threadId: 'omt_migrated_tiered',
+      content: JSON.stringify({ text: '@_sub /ai legacy owner request' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    const ctx = handlers.handleThreadReply.mock.calls[0][1];
+    expect(ctx.substituteTrigger).toMatchObject({ sessionLane: 'owner' });
+    expect(ctx.substituteTrigger.readOnly).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBe('owner');
+    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, 'owner'));
+  });
+
+  it('personalSubstitute WS: a migrated tiered bare owner command keeps the owner lane through both checks', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      readOnlyTools: true, enableDm: false, legacyUniqueOwnerRequired: true,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external: false, trust: 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const rootId = 'om_migrated_tiered_bare_root';
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', chatId: 'oc_migrated_tiered_bare', rootId, threadId: 'omt_migrated_tiered_bare',
+      content: JSON.stringify({ text: '/status' }),
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    const ctx = handlers.handleThreadReply.mock.calls[0][1];
+    expect(ctx.substituteTrigger).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBe('owner');
+    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, 'owner'));
+  });
+
   describe('WS personal substitute keeps the legacy Bot readonly floor consistent', () => {
     const OWNER = 'ou_readonly_owner';
     const GUEST = 'ou_readonly_guest';

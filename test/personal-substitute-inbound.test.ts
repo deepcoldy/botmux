@@ -406,6 +406,27 @@ describe('personal bridge admission without a Bot in chat', () => {
     expect(deliver.mock.calls.map((call: any[]) => call[1].anchor)).toEqual(['oc_group', 'oc_group']);
   });
 
+  it('keeps a legacy default-DM native owner on the isolated owner lane', async () => {
+    const deliver = vi.fn(async () => {});
+    const inbound = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode({
+        transport: 'platform', inboundTransport: 'auto', enableDm: true, chatScope: 'all', readOnlyTools: false,
+      }),
+      ownsSession: () => false, handleNewTopic: deliver, handleThreadReply: deliver,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false, isPaused: () => false },
+    });
+    const sender = { senderType: 'user' as const, isSelf: true, openId: 'ou_owner', userId: 'owner-user' };
+    const dm = message({
+      eventId: 'native-owner-legacy', providerMessageId: 'native-owner-legacy', openMessageId: 'om_native_owner_legacy',
+      sender, chatMode: 'direct', chatType: 'p2p', text: '/botmux owner request', mentions: [],
+    });
+    await inbound(dm, { nativeP2p: true, self: { openId: 'ou_owner' } });
+    expect(deliver).toHaveBeenCalledOnce();
+    const trigger = deliver.mock.calls[0][1].substituteTrigger;
+    expect(trigger).toMatchObject({ sessionLane: 'owner' });
+    expect(trigger.readOnly).toBeUndefined();
+  });
+
   it('keeps external chats silent by default and forces cropped read-only when enabled', () => {
     const external = message({ isExternal: true });
     expect(admit(external)).toMatchObject({ ok: false, reason: 'external_blocked' });

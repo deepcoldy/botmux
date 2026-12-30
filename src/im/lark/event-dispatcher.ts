@@ -170,6 +170,7 @@ import {
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
 import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from '../../core/personal-substitute-session-lane.js';
@@ -12030,7 +12031,13 @@ export function createLarkEventDispatcherRuntime(
         // Keep an external-disabled candidate on the read-only slot; daemon
         // admission remains the authority that silently refuses the turn.
         const readOnly = evidence.ownerBang === true || !admission.allow || admission.readOnly;
-        substituteTrigger.sessionLane = personalSubstituteSessionLaneForReadOnly(readOnly);
+        substituteTrigger.sessionLane = personalSubstituteSessionLaneForReadOnly(
+          readOnly,
+          legacyPersonalSubstituteOwnerOnlyForScene(
+            substituteCfg.personalSubstitute,
+            evidence.chatType,
+          ),
+        );
       }
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
       let bareCommandTrust: import('../../core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy | undefined;
@@ -12147,7 +12154,10 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[personal-substitute:${larkAppId}] external chat disabled for bare command; dropping msg=${messageId}`);
           return;
         }
-        bareCommandSessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+        bareCommandSessionLane = personalSubstituteSessionLaneForReadOnly(
+          admission.readOnly,
+          legacyPersonalSubstituteOwnerOnlyForScene(currentPolicy, 'group'),
+        );
         bareCommandTrust = trust;
       }
       const isolateSubstituteTopics = substituteChatMode === 'group'
@@ -13187,7 +13197,10 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[personal-substitute:${larkAppId}] external chat disabled after bare command ownership probes; dropping msg=${messageId}`);
           return;
         }
-        const currentLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+        const currentLane = personalSubstituteSessionLaneForReadOnly(
+          admission.readOnly,
+          legacyPersonalSubstituteOwnerOnlyForScene(currentPolicy, 'group'),
+        );
         if (currentLane !== bareCommandSessionLane
             || trust.external !== bareCommandTrust.external || trust.trust !== bareCommandTrust.trust) {
           // The ownership probes already used the early lane. Do not dispatch a

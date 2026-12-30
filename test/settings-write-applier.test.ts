@@ -1790,6 +1790,44 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(composedLockedBlock(reset, 'personalSubstitute')).toEqual({ ...original, nativeGroupEpoch: 1 });
   });
 
+  it.each(['readonly', 'off'] as const)('ignores a forged runtime-only %s policy during expansion checks', async effectiveGuestToolPolicy => {
+    const original = {
+      enabled: true, targetBotAppId: 'cli_target', enableDm: false, readOnlyTools: true,
+    };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    expect(await applySettingsWrite({ personalSubstitute: {
+      readOnlyTools: false, effectiveGuestToolPolicy,
+    } }, deps)).toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+
+    expect((await applySettingsWrite({ personalSubstitute: {
+      readOnlyTools: false, effectiveGuestToolPolicy, confirmAccessExpansion: true,
+    } }, deps)).ok).toBe(true);
+    const saved = composedLockedBlock(deps, 'personalSubstitute') as Record<string, unknown>;
+    expect(saved).toMatchObject({ readOnlyTools: false });
+    expect(saved).not.toHaveProperty('effectiveGuestToolPolicy');
+  });
+
+  it('ignores a competing runtime-only off policy in the locked before state', async () => {
+    const initial = {
+      enabled: true, targetBotAppId: 'cli_target', enableDm: false, readOnlyTools: false,
+    };
+    let latest: Record<string, unknown> = initial;
+    const update = vi.fn((_key: keyof GlobalConfig, apply: (current: unknown) => any) => {
+      latest = { ...initial, readOnlyTools: true, effectiveGuestToolPolicy: 'off' };
+      return apply(latest);
+    });
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: initial }) as GlobalConfig),
+      updateGlobalConfigBlock: update as SettingsWriteApplierDeps['updateGlobalConfigBlock'],
+    });
+
+    expect(await applySettingsWrite({ personalSubstitute: { readOnlyTools: false } }, deps))
+      .toEqual({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect(update).toHaveBeenCalledOnce();
+    expect(latest).toMatchObject({ readOnlyTools: true, effectiveGuestToolPolicy: 'off' });
+  });
+
   it('requires fresh consent on enabling unrestricted access and changing its target', async () => {
     for (const current of [{ enabled: true }, { enabled: true, targetBotAppId: 'cli_other', readOnlyTools: false }]) {
       const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: current }) });

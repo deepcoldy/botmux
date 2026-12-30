@@ -17,6 +17,7 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from '../src/core/personal-substitute-config.js';
 import { botReadOnlyTurnDecision } from '../src/core/bot-read-only-admission.js';
+import { legacyPersonalSubstituteOwnerOnlyForScene } from '../src/core/personal-substitute-session-lane.js';
 import { botConfigSandboxMode } from '../src/adapters/cli/sandbox-mode.js';
 import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry, type BotConfig } from '../src/bot-registry.js';
 import { resolveRoutingBotReadOnly } from '../src/core/bot-read-only-routing.js';
@@ -162,6 +163,8 @@ describe('AI Twin inheritance of the Bot policy', () => {
     }, { strict: true })!;
     const migrated = composeEffectiveSubstituteMode(appId, legacy, normalized, bot()) as EffectivePersonalSubstituteMode;
     expect(migrated.personalSubstitute).toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true });
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(migrated.personalSubstitute, 'group')).toBe(true);
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(migrated.personalSubstitute, 'p2p')).toBe(true);
     for (const openId of ['ou_a', 'ou_b']) {
       const ownerSender = isPersonalSubstituteOwnerSender(migrated, { openId, senderType: 'user', isSelf: true });
       expect(ownerSender).toBe(false);
@@ -185,6 +188,8 @@ describe('AI Twin inheritance of the Bot policy', () => {
       targets, readOnlyTools: false,
     }), legacyBot) as EffectivePersonalSubstituteMode;
     expect(migrated.personalSubstitute).toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true });
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(migrated.personalSubstitute, 'group')).toBe(true);
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(migrated.personalSubstitute, 'p2p')).toBe(true);
     for (const openId of ['ou_a', 'ou_b']) {
       const ownerSender = isPersonalSubstituteOwnerSender(migrated, { openId, senderType: 'user' });
       expect(ownerSender).toBe(false);
@@ -194,7 +199,8 @@ describe('AI Twin inheritance of the Bot policy', () => {
 
     const ordinaryBot = parseBotConfigsFromText(JSON.stringify([{ ...entry, guestToolPolicy: 'readonly' }]))[0]!;
     expect(ordinaryBot).not.toHaveProperty('legacyUniqueOwnerRequired');
-    const ordinary = composeEffectiveSubstituteMode(appId, legacy, personal({ targets }), ordinaryBot) as EffectivePersonalSubstituteMode;
+    const ordinary = composeEffectiveSubstituteMode(appId, legacy, personal({ targets, enableDm: true }), ordinaryBot) as EffectivePersonalSubstituteMode;
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(ordinary.personalSubstitute, 'p2p')).toBe(false);
     expect(isPersonalSubstituteOwnerSender(ordinary, { openId: 'ou_a', senderType: 'user' })).toBe(true);
   });
 

@@ -13,7 +13,10 @@ import {
 import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
-import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
+  personalSubstituteSessionLaneForReadOnly,
+} from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
 
 // 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
@@ -74,6 +77,7 @@ async function admit(
     supportsSubstituteDelivery: () => true,
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
+    legacyPersonalSubstituteOwnerOnlyForScene,
     personalSubstituteSessionLaneForReadOnly,
     substituteReadOnlySupportReason: () => undefined,
     resolveBotCodexRpcInput: () => false,
@@ -307,6 +311,22 @@ describe('personal substitute admission source freeze', () => {
     const changedTrust = await admit(owner, mode(true, { readOnlyTools: true }));
     expect(changedTrust.rejection).toBe('personal_policy_changed');
     expect(changedTrust.trigger.readOnly).toBeUndefined();
+  });
+
+  it('keeps a migrated tiered owner on the isolated owner lane and rejects an unrestricted downgrade', async () => {
+    const settings: Partial<PersonalSubstituteGlobalConfig> = {
+      readOnlyTools: true, legacyUniqueOwnerRequired: true, enableDm: false,
+    };
+    const owner = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    owner.sessionLane = 'owner';
+    const result = await admit(owner, mode(true, settings));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.readOnly).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('owner');
+
+    const downgraded = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    downgraded.sessionLane = 'unrestricted';
+    expect((await admit(downgraded, mode(true, settings))).rejection).toBe('personal_policy_changed');
   });
 
   it('revalidates bound owner, authored text and allowlist when admitting a bridge owner question', async () => {

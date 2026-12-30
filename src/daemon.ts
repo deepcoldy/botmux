@@ -1688,7 +1688,11 @@ import {
 } from './core/personal-substitute-config.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
 import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
-import { personalSubstituteSessionLaneForReadOnly, personalSubstituteSessionLaneMatches } from './core/personal-substitute-session-lane.js';
+import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
+  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneMatches,
+} from './core/personal-substitute-session-lane.js';
 import {
   botReadOnlySessionLaneMatches,
   botReadOnlyTurnDecision,
@@ -5776,7 +5780,10 @@ async function validateBarePersonalSubstituteAdmission(ctx: RoutingContext): Pro
     scene: 'group',
   });
   if (!admission.allow) return 'external_chat_disabled';
-  const lane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+  const lane = personalSubstituteSessionLaneForReadOnly(
+    admission.readOnly,
+    legacyPersonalSubstituteOwnerOnlyForScene(policy, 'group'),
+  );
   if (lane !== ctx.personalSubstituteSessionLane
       || trust.external !== evidence.external || trust.trust !== evidence.trust) {
     return 'personal_policy_changed';
@@ -5990,7 +5997,10 @@ async function prepareSubstituteModeAdmission(
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
     const sessionLane = personalSubstituteSessionLaneForReadOnly(
       readOnly,
-      !!trigger.personalEvidence?.bridge?.ownerSelfChat,
+      legacyPersonalSubstituteOwnerOnlyForScene(
+        mode.personalSubstitute,
+        trigger.personalEvidence?.chatType ?? 'group',
+      ) || !!trigger.personalEvidence?.bridge?.ownerSelfChat,
     );
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
