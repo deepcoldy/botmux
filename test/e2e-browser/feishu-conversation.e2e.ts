@@ -108,17 +108,16 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * Ownership is established from the live topic panel, not the probe root
  * (whose messages Feishu virtualizes away):
  *  1. collect visible topic composers (hidden stale composers ignored);
- *  2. pick the lowest composer as the active surface; a same-bottom tie is
- *     resolved only between nested panels that all still render the probe
- *     tag, while independent sibling panels or multiple composers in one
- *     panel stay fail closed;
+ *  2. pick the lowest composer as the active surface; a same-bottom tie first
+ *     requires nested, locally tagged panels, then exactly one focused
+ *     composer. Neither DOM depth nor UUID newness proves panel ownership;
+ *     independent sibling panels or multiple composers stay fail closed;
  *  3. only accept visible `/status` echoes inside that panel.
  * If the header/panel cannot be established (or no panel echo is mounted),
  * return '' and fail closed; there is deliberately no global echo fallback
  * that could read a background or left-list conversation's UUID.
  */
-const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
-  const seen = new Set(seenIds.map((id) => id.toLowerCase()));
+const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   const width = document.documentElement.clientWidth || 1920;
   const height = document.documentElement.clientHeight || 1080;
   const edge = width * 0.3;
@@ -216,12 +215,6 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
     return { panel, titleEl: title };
   };
 
-  const depthOf = (el) => {
-    let depth = 0;
-    for (let node = el; node; node = node.parentElement) depth += 1;
-    return depth;
-  };
-
   // Select the active composer from ALL visible composers before requiring a
   // title panel: a lower composer without a 「话题」 ancestor must fail closed,
   // never be dropped so a higher titled background becomes the fallback.
@@ -252,10 +245,9 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
   let active = visibleTied[0];
   if (visibleTied.length > 1) {
     // Same-bottom layout (background conversation + current topic side panel).
-    // Absolute DOM depth is only meaningful between NESTED panels of one
-    // anchored surface (the shared outer area vs the topic side panel).
-    // Independent sibling panels can be reordered/deepened by meaningless
-    // wrappers, so they cannot be disambiguated by depth and fail closed.
+    // Panel nesting and local tags bound the evidence surface, but cannot say
+    // which surface received this command. Independent siblings still fail
+    // closed; a uniquely focused composer below supplies that separate signal.
     if (visibleTied.some((candidate) => !candidate.panel)) return '';
     if (tagNodes.length === 0) return '';
     // Panels virtualize independently: every tied panel must retain a LOCAL
@@ -274,34 +266,30 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
         }
       }
     }
-    // Depth is meaningful only between an untitled shared ancestor and one
-    // independently titled surface. Multiple titled nested panels are just as
-    // ambiguous as siblings: an outer tag can be inherited from the inner one.
+    // Multiple independently titled nested panels remain ambiguous: an outer
+    // tag can be inherited from the inner one.
     const panelsWithOwnTitle = tiedPanels.filter((panel) => titles.some((titleEl) =>
       panel.contains(titleEl) && !candidatePanels.some((other) =>
         other !== panel && panel.contains(other) && other.contains(titleEl))));
     if (panelsWithOwnTitle.length > 1) return '';
-    const viable = [];
-    for (const candidate of visibleTied) {
-      const text = readEvidence(candidate.panel, candidate.composer, candidate.titleEl);
-      const match = text.match(SESSION_RE);
-      if (match && !seen.has(match[1].toLowerCase())) {
-        viable.push({ candidate, text, id: match[1].toLowerCase() });
-      }
-    }
-    // Never use DOM depth as ownership proof. Exactly one unseen session may
-    // win a tie; zero or multiple distinct new ids remain ambiguous.
-    if (viable.length === 0 || new Set(viable.map((entry) => entry.id)).size !== 1) return '';
-    active = viable[0].candidate;
+    const focused = visibleTied.filter((candidate) => {
+      const activeElement = document.activeElement;
+      return activeElement && (candidate.composer === activeElement
+        || candidate.composer.contains(activeElement));
+    });
+    // UUID newness is not ownership evidence. Only the uniquely focused
+    // composer may disambiguate a same-bottom tie; otherwise fail closed.
+    if (focused.length !== 1) return '';
+    active = focused[0];
   }
 
   if (!active.panel || !inViewport(active.composer)) return '';
-  // Transitive grouping may chain beyond 4px. Depth can disambiguate only a
+  // Transitive grouping may chain beyond 4px. Focus can disambiguate only a
   // final active that is still within the strict 4px span of the top composer.
   if (tied[0].bottom - active.bottom >= 4) return '';
   const remaining = candidates.filter((candidate) => !visibleTied.includes(candidate));
   // An offscreen composer outranking active is not safe to ignore. After a
-  // depth-based tie resolution, excluded candidates must match both active's
+  // focus-based tie resolution, excluded candidates must match both active's
   // bottom and panel ownership; otherwise a lower surface was skipped.
   if (remaining.some((candidate) => !inViewport(candidate.composer)
     && candidate.bottom > active.bottom)) return '';
@@ -366,12 +354,15 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
   const findSource = (el, needle) => {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     let fallback = null;
+    let matchNode = null;
     let textNode;
     while ((textNode = walker.nextNode())) {
       if (!fallback) fallback = textNode;
-      if (textNode.nodeValue && needle.test(textNode.nodeValue)) return textNode;
+      // replyAfterCommand uses the last echo. Validate that exact source, not
+      // an older /status text node in the same rendered container.
+      if (textNode.nodeValue && needle.test(textNode.nodeValue)) matchNode = textNode;
     }
-    return fallback;
+    return matchNode || fallback;
   };
   const latestCommand = commands[commands.length - 1];
   const commandSource = findSource(latestCommand, /status/i);
@@ -408,12 +399,10 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
   return readEvidence(active.panel, active.composer, active.titleEl);
 })`;
 
-async function readStatusTopicText(page: Page, rootMessage: string, seen: Set<string>): Promise<string> {
+async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
   const tag = messageTag(rootMessage);
   try {
-    const text = await page.evaluate(
-      `${STATUS_TOPIC_PANEL_TEXT}(${JSON.stringify(tag)}, ${JSON.stringify([...seen])})`,
-    );
+    const text = await page.evaluate(`${STATUS_TOPIC_PANEL_TEXT}(${JSON.stringify(tag)})`);
     return typeof text === 'string' ? text : '';
   } catch {
     // empty so the caller keeps its reopen and fail-closed behavior.
@@ -439,7 +428,7 @@ export async function waitForNewStatusSession(
 ): Promise<string> {
   const match = await awaitCommandReply(
     {
-      read: () => rootMessage ? readStatusTopicText(page, rootMessage, seen) : page.locator('body').innerText(),
+      read: () => rootMessage ? readStatusTopicText(page, rootMessage) : page.locator('body').innerText(),
       nudge: () => scrollConversation(page),
       reopen,
       isPageClosed: () => page.isClosed(),

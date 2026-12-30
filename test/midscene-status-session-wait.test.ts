@@ -110,7 +110,7 @@ if (hasChromium) {
 
     async function openPage(
       bodyHtml: string,
-      { injectTitle = true }: { injectTitle?: boolean } = {},
+      { injectTitle = true, focusCurrent = true }: { injectTitle?: boolean; focusCurrent?: boolean } = {},
     ): Promise<Page> {
       const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
       await page.setContent(`<style>
@@ -131,10 +131,20 @@ if (hasChromium) {
           });
         });
       }
+      if (focusCurrent) {
+        // typeThreadReply leaves the current composer focused. Model that
+        // independent ownership signal without scrolling offscreen fixtures.
+        await page.evaluate(() => {
+          const composer = document.querySelector<HTMLElement>(
+            '#sidePanel [contenteditable="true"], #topicPanel [contenteditable="true"]',
+          );
+          composer?.focus({ preventScroll: true });
+        });
+      }
       return page;
     }
 
-    async function expectResolves(bodyHtml: string, seen = new Set<string>([HISTORICAL_SESSION, OLD_SESSION])) {
+    async function expectResolves(bodyHtml: string, seen = new Set<string>()) {
       const page = await openPage(bodyHtml);
       try {
         await expect(
@@ -145,11 +155,11 @@ if (hasChromium) {
       }
     }
 
-    async function expectRejects(bodyHtml: string) {
+    async function expectRejects(bodyHtml: string, seen = new Set<string>()) {
       const page = await openPage(bodyHtml);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, seen, 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
@@ -218,7 +228,7 @@ if (hasChromium) {
           }, 600);
         }, NEW_SESSION);
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set<string>(), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -261,7 +271,7 @@ if (hasChromium) {
       }, TAG);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set<string>(), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -297,7 +307,7 @@ if (hasChromium) {
       }, TAG);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set<string>(), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
@@ -324,7 +334,7 @@ if (hasChromium) {
       });
       try {
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set<string>(), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -345,7 +355,7 @@ if (hasChromium) {
         </div>`);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set<string>(), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
@@ -367,7 +377,7 @@ if (hasChromium) {
         </div>`);
       try {
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set<string>(), 10_000, undefined, ROOT_MESSAGE),
         ).resolves.toBe(NEW_SESSION);
       } finally {
         await page.close();
@@ -392,7 +402,7 @@ if (hasChromium) {
           </div>
         </div>`);
       let settled: { id?: string; error?: unknown } | undefined;
-      const observed = waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 10_000, undefined, ROOT_MESSAGE)
+      const observed = waitForNewStatusSession(page, new Set<string>(), 10_000, undefined, ROOT_MESSAGE)
         .then((id) => ({ id }), (error: unknown) => ({ error }))
         .then((result) => { settled = result; return result; });
       try {
@@ -1086,7 +1096,7 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
-    it('uses bare seen UUIDs to exclude background history in a same-bottom tie', async () => {
+    it('keeps seen background history out of a focused same-bottom tie', async () => {
       await expectResolves(`
         <div id="main">
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
@@ -1105,7 +1115,7 @@ if (hasChromium) {
         </div>`, new Set([HISTORICAL_SESSION]));
     }, 30_000);
 
-    it('does not accept a seen background UUID when the current panel has no new reply', async () => {
+    it('does not accept an unseen background UUID when the current panel has no new reply', async () => {
       await expectRejects(`
         <div id="main">
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
@@ -1120,6 +1130,65 @@ if (hasChromium) {
             <div id="late"></div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('reads the placeholder session after close and a second status command', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${HISTORICAL_SESSION}<br>Status: 运行中</div>
+            <div class="msg">/close<br>会话已关闭</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 未启动</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`, new Set([HISTORICAL_SESSION]));
+    }, 30_000);
+
+    it('fails closed for a same-bottom tie without a focused composer', async () => {
+      const page = await openPage(`
+        <div id="main">
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`, { focusCurrent: false });
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION]), 1_000, undefined, ROOT_MESSAGE),
+        ).rejects.toThrow(/No \/status reply with a new session id/);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('validates the last status echo within one rendered container', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            /status<br>Session: ${NEW_SESSION}<br>Status: 运行中<br>
+            ${COMPOSER}
+            /status<br>Session: ${NEW_SESSION}<br>Status: 运行中
           </div>
         </div>`);
     }, 30_000);
@@ -1176,7 +1245,7 @@ if (hasChromium) {
           }, 600);
         }, NEW_SESSION);
         await expect(
-          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION, OLD_SESSION]), 1_000, undefined, ROOT_MESSAGE),
+          waitForNewStatusSession(page, new Set<string>(), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
       } finally {
         await page.close();
