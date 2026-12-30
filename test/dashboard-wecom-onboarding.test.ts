@@ -66,8 +66,9 @@ function connections(start: (id: string) => unknown = vi.fn(async () => undefine
     },
   } as unknown as NonNullable<WecomOnboardingOptions['manager']>;
 }
+const onboardingWait = { timeout: 10_000, interval: 15 };
 async function settle(service: WecomOnboardingManager, id: string, status: string) {
-  await vi.waitFor(() => expect(service.get(id, actor)?.status).toBe(status), {timeout: 10_000, interval: 15});
+  await vi.waitFor(() => expect(service.get(id, actor)?.status).toBe(status), onboardingWait);
   await new Promise(done => setImmediate(done));
 }
 function fixture(extra: Partial<WecomOnboardingOptions> = {}) {
@@ -399,11 +400,28 @@ it('a cancel after the configuration was saved but before any start stops nothin
   await new Promise(done => setTimeout(done, 50));
   expect(stop).not.toHaveBeenCalled();
 });
+
+// starting_bot is published before the wizard even waits for the connection to
+// be idle. Hold it at the gateway check so cancellation follows the start command.
+async function startUntilGatewayCheck(
+  manager: NonNullable<WecomOnboardingOptions['manager']>,
+  stopRetryDelaysMs?: readonly number[],
+) {
+  const ready = deferred<void>();
+  const waitForReady = vi.fn((_id: string) => ready.promise);
+  const f = fixture({ manager, waitForReady, stopRetryDelaysMs });
+  const job = await f.service.start({}, actor);
+  const connectionId = await createdConnectionId(f.root);
+  await vi.waitFor(() => expect(waitForReady).toHaveBeenCalled(), onboardingWait);
+  expect(waitForReady.mock.calls[0][0]).toBe(connectionId);
+  expect(f.service.get(job.id, actor)).toMatchObject({ status: 'starting_bot', connectionId });
+  return { f, job, connectionId, ready };
+}
+
 it('a Dashboard restarted mid-wizard still stops, on cancel, the connection the earlier process asked to start', async () => {
-  const ready = deferred<void>(), start = vi.fn(async (_id: string) => undefined);
-  const f = fixture({ manager: connections(start), waitForReady: async () => ready.promise }), job = await f.service.start({}, actor);
-  await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-  const connectionId = f.service.get(job.id, actor)!.connectionId!;
+  const start = vi.fn(async (_id: string) => undefined);
+  const { f, job, connectionId, ready } = await startUntilGatewayCheck(connections(start));
+  expect(start).toHaveBeenCalledExactlyOnceWith(connectionId);
   const stop = vi.fn(async (_id: string) => undefined);
   const restarted = new WecomOnboardingManager({ ...f.options, manager: connections(undefined, { stop }) });
   expect(restarted.get(job.id, actor)).toMatchObject({ status: 'failed', error: 'wecom_onboarding_interrupted', saved: true, retryable: true });
@@ -678,7 +696,7 @@ async function createdConnectionId(root: string): Promise<string> {
 /** A connections manager whose idle() answers come from `idles` in order (then resolve at once). */
 function recordingConnections(idles: Array<Promise<void>> = [], list: () => Promise<any[]> = async () => []) {
   const begun: Array<{ action: string; id: string; options: any }> = [];
-  const idle = vi.fn(async () => idles.shift());
+  const idle = vi.fn(async (_id: string) => idles.shift());
   const manager = {
     connection: async (id: string) => (await list()).find(row => row.id === id),
     idle,
@@ -704,30 +722,36 @@ it('still starts a connection the fleet holds but that is recorded as stopped', 
   expect(start).toHaveBeenCalledExactlyOnceWith(id);
 });
 
-it('waits for another action on the connection to end before starting it', async () => {
+it.each([false, true])('waits for another action before deciding to start the connection (already running after wait: %s)', async (alreadyRunning) => {
   const other = deferred<void>();
-  const r = recordingConnections([other.promise]);
+  let runningId: string | undefined;
+  const r = recordingConnections([other.promise], async () => runningId
+    ? [{ id: runningId, ownership: 'fleet', desired: 'running', gateway: 'running' }]
+    : []);
   const f = fixture({ manager: r.manager }), job = await f.service.start({}, actor);
-  await vi.waitFor(() => expect(r.idle).toHaveBeenCalledTimes(1));
-  await new Promise(done => setTimeout(done, 30));
+  const id = await createdConnectionId(f.root);
+  await vi.waitFor(() => expect(r.idle).toHaveBeenCalled(), onboardingWait);
+  expect(r.idle).toHaveBeenCalledExactlyOnceWith(id);
   expect(r.begun).toEqual([]);
+  // Another action can start this very connection while the wizard waits.
+  if (alreadyRunning) runningId = id;
   other.resolve();
   await settle(f.service, job.id, 'completed');
-  expect(r.begun.map(item => item.action)).toEqual(['start']);
+  expect(r.begun).toEqual(alreadyRunning ? [] : [expect.objectContaining({ action: 'start', id })]);
 });
 
 it('rolls back with a stop that is forced, after the action still running on the connection ends', async () => {
-  const ready = deferred<void>(), running = deferred<void>();
+  const running = deferred<void>();
   const r = recordingConnections([Promise.resolve(), running.promise]);
-  const f = fixture({ manager: r.manager, waitForReady: async () => ready.promise }), job = await f.service.start({}, actor);
-  await vi.waitFor(() => expect(r.begun.map(item => item.action)).toEqual(['start']));
+  const { f, job, connectionId, ready } = await startUntilGatewayCheck(r.manager);
+  expect(r.begun).toEqual([expect.objectContaining({ action: 'start', id: connectionId })]);
   await f.service.action(job.id, 'cancel', actor);
-  await vi.waitFor(() => expect(r.idle).toHaveBeenCalledTimes(2));
-  await new Promise(done => setTimeout(done, 30));
+  await vi.waitFor(() => expect(r.idle).toHaveBeenCalledTimes(2), onboardingWait);
+  expect(r.idle.mock.calls).toEqual([[connectionId], [connectionId]]);
   expect(r.begun.map(item => item.action)).toEqual(['start']);
   running.resolve();
   await vi.waitFor(() => expect(r.begun.map(item => item.action)).toEqual(['start', 'stop']));
-  expect(r.begun[1]).toMatchObject({ id: f.service.get(job.id, actor)!.connectionId, options: { force: true } });
+  expect(r.begun[1]).toMatchObject({ id: connectionId, options: { force: true } });
   ready.resolve();
 });
 
@@ -803,17 +827,13 @@ describe('the stop a cancel owes the connection it started', () => {
   }, 20_000);
 
   it('retries a stop that fails, says so on the connection after the last attempt, and the next Dashboard tries again', async () => {
-    const ready = deferred<void>();
     const stop = vi.fn(async (_id: string) => ({ ok: false, reason: 'fleet_busy', message: 'another fleet operation holds the lock' }));
     const noted: Array<{ id: string; action: string; reason: string }> = [];
     const manager = {
       ...connections(undefined, { stop }),
       noteFailure: (id: string, failure: { action: string; reason: string; message: string }) => noted.push({ id, ...failure }),
     } as unknown as NonNullable<WecomOnboardingOptions['manager']>;
-    const f = fixture({ manager, waitForReady: async () => ready.promise, stopRetryDelaysMs: [10, 10] });
-    const job = await f.service.start({}, actor);
-    await vi.waitFor(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
-    const connectionId = f.service.get(job.id, actor)!.connectionId!;
+    const { f, job, connectionId, ready } = await startUntilGatewayCheck(manager, [10, 10]);
 
     await f.service.action(job.id, 'cancel', actor);
 
@@ -827,17 +847,13 @@ describe('the stop a cancel owes the connection it started', () => {
   });
 
   it('leaves be a start a person made after the stop was given up on', async () => {
-    const ready = deferred<void>();
     const stop = vi.fn(async (_id: string) => ({ ok: false, reason: 'fleet_busy', message: 'busy' }));
     const noted: unknown[] = [];
     const manager = {
       ...connections(undefined, { stop }),
       noteFailure: (_id: string, failure: unknown) => noted.push(failure),
     } as unknown as NonNullable<WecomOnboardingOptions['manager']>;
-    const f = fixture({ manager, waitForReady: async () => ready.promise, stopRetryDelaysMs: [10] });
-    const job = await f.service.start({}, actor);
-    await vi.waitFor(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
-    const connectionId = f.service.get(job.id, actor)!.connectionId!;
+    const { f, job, connectionId, ready } = await startUntilGatewayCheck(manager, [10]);
     await f.service.action(job.id, 'cancel', actor);
     await vi.waitFor(() => expect(noted).toHaveLength(1));
     ready.resolve();
