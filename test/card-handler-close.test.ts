@@ -105,6 +105,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
   withActiveSessionKeyLock: vi.fn(async (_map: any, _key: string, action: () => any) => action()),
   buildStreamingCardJson: (...args: any[]) => buildStreamingCardJsonMock(...(args as [])),
   substituteCardControlFor: vi.fn(() => undefined),
+  streamCardLabel: vi.fn(() => undefined),
+  codexAppStopCardTarget: vi.fn(() => undefined),
+  sendWorkerSessionInput: vi.fn(),
   dshRuntimeForSession: vi.fn(() => undefined),
 }));
 
@@ -116,6 +119,15 @@ vi.mock('../src/core/session-manager.js', () => ({
   resumeSession: vi.fn(),
   rememberLastCliInput: vi.fn(),
   ensureSessionWhiteboard: vi.fn(),
+}));
+
+vi.mock('../src/core/terminal-url.js', async importOriginal => ({
+  ...await importOriginal(),
+  platformTerminalReadEntryActive: vi.fn(() => true),
+}));
+vi.mock('../src/core/dashboard-url.js', async importOriginal => ({
+  ...await importOriginal(),
+  buildPlatformDashboardLoginUrl: vi.fn((next: string) => `https://platform.example/open?next=${encodeURIComponent(next)}`),
 }));
 
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
@@ -144,9 +156,10 @@ vi.mock('../src/services/local-cli-opener.js', () => ({
   preflightLocalCliOpen: vi.fn(() => ({ ok: false })),
 }));
 
+const globalConfigState = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 vi.mock('../src/global-config.js', () => ({
-  readGlobalConfig: vi.fn(() => ({})),
-  readGlobalConfigBestEffort: vi.fn(() => ({})),
+  readGlobalConfig: vi.fn(() => globalConfigState.value),
+  readGlobalConfigBestEffort: vi.fn(() => globalConfigState.value),
 }));
 
 const legacyDelivery = vi.hoisted(() => ({
@@ -169,6 +182,7 @@ import {
   updateMessage,
 } from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+import { sendWorkerSessionInput } from '../src/core/worker-pool.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { createSessionRotation } from '../src/core/session-rotate.js';
@@ -300,6 +314,8 @@ function botWith(extraConfig: Record<string, unknown>) {
 }
 
 beforeEach(() => {
+  globalConfigState.value = {};
+  vi.mocked(sendWorkerSessionInput).mockClear();
   closeSessionMock.mockClear();
   deliverEphemeralOrReplyMock.mockClear();
   for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
@@ -784,6 +800,160 @@ describe('session rotation card', () => {
     await click('session_rotate_cancel', OWNER);
     expect(ds.session.rotation).toBeUndefined();
     expect((await click('session_rotate_confirm', OWNER)).toast.type).toBe('warning');
+    expect(closeSessionMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('personal substitute owner-DM streaming card actions', () => {
+  const turnId = 'om_personal_owner_card';
+  const nonce = 'owner-card-nonce';
+
+  function clickOwnerCard(action: string, clicker: string, mutate?: (ds: DaemonSession, data: any) => void) {
+    globalConfigState.value = {
+      personalSubstitute: {
+        enabled: true,
+        targetBotAppId: LARK_APP_ID,
+        targets: [{ openId: OWNER }],
+      },
+    };
+    const ds = makeDs({
+      currentTurnId: turnId,
+      streamCardNonce: nonce,
+      sessionOverrides: {
+        replyTargets: {
+          [turnId]: {
+            updatedAt: new Date().toISOString(),
+            substituteOwnerPolicy: {
+              personal: true,
+              personalOwner: { openId: OWNER, unionId: 'on_owner_user' },
+              ownerDmCard: { chatType: 'group', chatName: 'Example Group', senderName: 'Example Sender' },
+            },
+          },
+        },
+      },
+    });
+    const card = JSON.parse(buildStreamingCard(
+      { sessionId: SID, personalSubstituteOwnerDm: { chatType: 'group', chatName: 'Example Group', senderName: 'Example Sender' } },
+      ROOT,
+      'https://example.com/term',
+      'Owner DM task',
+      '',
+      action === 'stop_turn' ? 'working' : 'idle',
+      'claude-code',
+      action === 'toggle_keys_panel' || action === 'export_text' ? 'screenshot' : 'hidden',
+      nonce,
+      action === 'toggle_keys_panel' ? 'img_example' : undefined,
+      false,
+      false,
+      'zh',
+    ));
+    let buttonValue: any;
+    const visit = (node: any): void => {
+      if (!node || typeof node !== 'object') return;
+      if (node.value?.action === action) buttonValue = node.value;
+      for (const value of Object.values(node)) {
+        if (Array.isArray(value)) value.forEach(visit);
+        else if (value && typeof value === 'object') visit(value);
+      }
+    };
+    visit(card);
+    expect(buttonValue).toMatchObject({
+      action,
+      root_id: ROOT,
+      session_id: SID,
+      card_nonce: nonce,
+      personal_substitute_owner_dm: '1',
+    });
+    const data = {
+      operator: { open_id: clicker },
+      action: { value: structuredClone(buttonValue) },
+      context: { open_message_id: ds.streamCardId },
+    };
+    mutate?.(ds, data);
+    return { ds, result: handleCardAction(data, depsWith(ds), LARK_APP_ID) };
+  }
+
+  it('rejects an ordinary operator who is not the personal owner, then routes close for the owner', async () => {
+    const denied = clickOwnerCard('close', ADMIN);
+    expect((await denied.result).toast.type).toBe('warning');
+    expect(closeSessionMock).not.toHaveBeenCalled();
+
+    botWith({ privateCard: true });
+    const allowed = clickOwnerCard('close', OWNER);
+    await allowed.result;
+    expect(closeSessionMock).toHaveBeenCalledTimes(1);
+    expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
+    expect(sendEphemeralCard).not.toHaveBeenCalled();
+  });
+
+  it('checks the same owner boundary for stop and toggle actions', async () => {
+    const deniedStop = clickOwnerCard('stop_turn', ADMIN);
+    expect((await deniedStop.result).toast.type).toBe('warning');
+    expect(sendWorkerSessionInput).not.toHaveBeenCalled();
+
+    const allowedStop = clickOwnerCard('stop_turn', OWNER);
+    const stopResult = await allowedStop.result;
+    expect(stopResult.toast.type).toBe('success');
+    expect(sendWorkerSessionInput).toHaveBeenCalledWith(allowedStop.ds, { type: 'term_action', key: 'ctrlc' });
+
+    const deniedToggle = clickOwnerCard('toggle_keys_panel', ADMIN);
+    expect((await deniedToggle.result).toast.type).toBe('warning');
+    expect(deniedToggle.ds.keysPanelOpen).not.toBe(true);
+
+    const allowedToggle = clickOwnerCard('toggle_keys_panel', OWNER);
+    await allowedToggle.result;
+    expect(allowedToggle.ds.keysPanelOpen).toBe(true);
+  });
+
+  it('delivers write-terminal links only through the owner DM', async () => {
+    const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
+      ds.workerPort = 9123;
+      ds.workerToken = 'fixture-write-token';
+    });
+    const result = await allowed.result;
+    expect(result.toast.type).toBe('success');
+    expect(sendUserMessage).toHaveBeenCalledWith(
+      LARK_APP_ID,
+      OWNER,
+      expect.stringContaining('twinTurn'),
+      'interactive',
+      undefined,
+      undefined,
+      { beforeWrite: expect.any(Function) },
+    );
+    const cardJson = vi.mocked(sendUserMessage).mock.calls[0][2];
+    expect(cardJson).not.toContain('fixture-write-token');
+    expect(cardJson).not.toContain('viewToken');
+    expect(cardJson).not.toContain('botmuxSession');
+    expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
+    const beforeWrite = vi.mocked(sendUserMessage).mock.calls[0][6]!.beforeWrite!;
+    globalConfigState.value = {
+      personalSubstitute: { enabled: true, targetBotAppId: LARK_APP_ID, targets: [{ openId: ADMIN }] },
+    };
+    await expect(beforeWrite()).rejects.toThrow('authorization changed');
+  });
+
+  it('keeps exported terminal text in the owner DM instead of the source chat', async () => {
+    const allowed = clickOwnerCard('export_text', OWNER, ds => {
+      ds.lastScreenContent = 'private terminal output';
+    });
+    await allowed.result;
+    expect(sendUserMessage).toHaveBeenCalledWith(
+      LARK_APP_ID,
+      OWNER,
+      'private terminal output',
+      undefined,
+      undefined,
+      undefined,
+      { beforeWrite: expect.any(Function) },
+    );
+  });
+
+  it('refuses an owner click with a stale card nonce', async () => {
+    const stale = clickOwnerCard('close', OWNER, (_ds, data) => {
+      data.action.value.card_nonce = 'stale-nonce';
+    });
+    expect((await stale.result).toast.type).toBe('warning');
     expect(closeSessionMock).not.toHaveBeenCalled();
   });
 });

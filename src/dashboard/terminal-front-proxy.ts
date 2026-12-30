@@ -46,6 +46,9 @@ export interface TerminalFrontProxyOptions {
    * yields to a live owner elsewhere and otherwise still cold-starts locally. */
   isLocalTerminalLive?(sessionId: string): boolean;
   resolveActor(req: IncomingMessage): TerminalDashboardActor | null;
+  /** Exact personal-substitute turn owner for token-free owner-DM terminal
+   * links. Missing union identity is always fail-closed. */
+  personalOwnerDmUnionId?(sessionId: string, turnId: string): string | undefined;
   control: TerminalControlManager;
   /** P1-5: resolve which auth session a bound `?viewToken=` read capability
    * belongs to (null for anything that is not a valid bound capability for
@@ -240,6 +243,18 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
     if (!parsed) return null;
     const port = options.resolvePort(parsed.sessionId);
     const actor = options.resolveActor(req);
+    // A token-free personal owner-DM link carries only the exact turn. The
+    // platform-injected principal must match that turn's frozen owner union;
+    // forwarding to a teammate/guest therefore grants neither read nor write.
+    const twinTurns = url.searchParams.getAll('twinTurn');
+    if (twinTurns.length > 0) {
+      const ownerUnionId = twinTurns.length === 1 && twinTurns[0]
+        ? options.personalOwnerDmUnionId?.(parsed.sessionId, twinTurns[0])
+        : undefined;
+      if (!ownerUnionId || actor?.principalUnionId !== ownerUnionId) {
+        return { ...parsed, port, revoked: true };
+      }
+    }
     // An explicit `?token=` / `?viewToken=` query capability — no matter who
     // carries it, platform/H5 actors included — is the SOLE authorization basis
     // for the request (P1-6). No internal grant is injected next to it: a

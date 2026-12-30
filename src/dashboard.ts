@@ -23,6 +23,7 @@ import {
 } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
+import * as sessionStore from './services/session-store.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
 import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
 import { groupSerialInputOrOff } from './core/group-serial-input.js';
@@ -1560,6 +1561,10 @@ const terminalFrontProxy = createTerminalFrontProxy({
       }
     : {}),
   resolveActor: dashboardRequestIdentity,
+  personalOwnerDmUnionId: (sessionId, turnId) => {
+    const policy = sessionStore.getSession(sessionId)?.replyTargets?.[turnId]?.substituteOwnerPolicy;
+    return policy?.personal === true ? policy.personalOwner?.unionId : undefined;
+  },
   control: terminalControl,
   // P1-5: bound `?viewToken=` capabilities are refused once the auth session
   // they were minted under ended, and their bridged sockets are indexed so
@@ -2802,6 +2807,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       // Leave the field absent for existing installations with legacy DM behavior.
       dmReplyMode: personalSubstitute?.dmReplyMode,
       disableControlCard: personalSubstitute?.disableControlCard === true,
+      ownerDmStreamingCard: personalSubstitute?.ownerDmStreamingCard !== false
+        && personalSubstitute?.disableControlCard !== true,
       requireMention: personalSubstitute?.requireMention !== false,
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,

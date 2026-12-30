@@ -348,6 +348,11 @@ export function replyTargetPinnedTurnIds(
   for (const key of ds.settledInputTurns?.keys() ?? []) {
     pinned.add(key.split('\0', 1)[0]!);
   }
+  for (const [turnId, entry] of Object.entries(ds.session.replyTargets ?? {})) {
+    // An unsettled owner-DM close receipt is a live write, not history. ACK
+    // cleanup removes it from this pin set on the next ordinary prune.
+    if (entry.ownerDmCardSettlement) pinned.add(turnId);
+  }
   if (ds.managedTurnOrigin?.turnId) pinned.add(ds.managedTurnOrigin.turnId);
   return pinned;
 }

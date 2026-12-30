@@ -322,6 +322,7 @@ import { personalSubstituteReactions } from './personal-substitute-reactions.js'
 import { personalSubstituteReminders, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { personalSubstituteOwnerDmFrozenCard, personalSubstituteOwnerDmTarget } from './personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
@@ -2533,6 +2534,59 @@ export interface WorkerSessionReplyOptions {
   meetingTopicKey?: VcMeetingListenerTopicKey;
 }
 
+type LiveStreamingCardReply = (
+  content: string,
+  turnId: string | undefined,
+  opts: WorkerSessionReplyOptions,
+) => Promise<string>;
+
+const ownerDmCardPublications = new WeakMap<DaemonSession, {
+  messageId: string;
+  turnId: string;
+  ownerOpenId: string;
+}>();
+
+/** Publish the one live card for this turn. A personal-substitute owner card
+ * has exactly one recipient and NEVER falls back to the source conversation.
+ * Ordinary turns retain the existing scope-aware sessionReply route. */
+export async function publishLiveStreamingCard(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  cardJson: string,
+  opts: WorkerSessionReplyOptions,
+  reply: LiveStreamingCardReply,
+): Promise<string> {
+  const deliveryOpts = { ...opts, sourceSessionId: opts.sourceSessionId ?? ds.session.sessionId };
+  ownerDmCardPublications.delete(ds);
+  const owner = personalSubstituteOwnerDmTarget(ds, turnId);
+  if (!owner) {
+    if (isPersonalSubstituteTurn(ds, turnId)) {
+      throw new Error('personal substitute owner card recipient unavailable');
+    }
+    return reply(cardJson, turnId, deliveryOpts);
+  }
+  if (deliveryOpts.sourceSessionId !== ds.session.sessionId) {
+    throw new Error('personal substitute owner card source session mismatch');
+  }
+  const messageId = await sendUserMessage(
+    ds.larkAppId,
+    owner.openId,
+    cardJson,
+    'interactive',
+    deliveryOpts.uuid,
+    undefined,
+    { beforeWrite: async () => {
+      await deliveryOpts.beforeWrite?.();
+      const current = personalSubstituteOwnerDmTarget(ds, turnId);
+      if (current?.openId !== owner.openId) {
+        throw new Error('personal substitute owner card recipient changed or disabled');
+      }
+    } },
+  );
+  if (turnId) ownerDmCardPublications.set(ds, { messageId, turnId, ownerOpenId: owner.openId });
+  return messageId;
+}
+
 export interface WorkerPoolCallbacks {
   /** Bot-owner diagnostics, separate from any task's conversation output. */
   onOwnerDiagnostic?: (ds: DaemonSession, diagnostic: WorkerOwnerDiagnostic) => void;
@@ -3874,7 +3928,7 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
-  if (isPersonalSubstituteTurn(ds, turnId)) return true;
+  if (isPersonalSubstituteTurn(ds, turnId)) return !personalSubstituteOwnerDmTarget(ds, turnId);
   if (ds.streamingCardForced) return false;
   try {
     return streamingCardConfigSuppressed(ds)
@@ -3882,6 +3936,12 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
       // Callers with a turnId (screen updates) get an exact per-turn answer.
       || isSubstituteTurn(ds, turnId);
   } catch { return false; }
+}
+
+/** Source-chat semantics for business routing. The owner-DM card may be live
+ * while the source turn remains card-off for reactions, receipts and previews. */
+function sourceStreamingCardDisabled(ds: DaemonSession, turnId?: string): boolean {
+  return isPersonalSubstituteTurn(ds, turnId) || streamingCardDisabled(ds, turnId);
 }
 
 /** This turn posts no live card at all, so nothing will ever clear its pending mark. */
@@ -4204,6 +4264,13 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
   const rows = deliveryRows(ds);
   const deliveries = rows && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)
     && !silentTurnReactions(ds) && !isSessionTransferring(ds) ? rows : undefined;
+  const ownerDelivery = ds.personalOwnerDmDelivery;
+  if (ownerDelivery && ds.lastScreenStatus === 'idle' && ownerDelivery.turnId === ds.currentTurnId) {
+    return {
+      ownerDelivery: { status: ownerDelivery.status, ...(ownerDelivery.reason ? { reason: ownerDelivery.reason } : {}) },
+      ...(todos ? { todos } : {}),
+    };
+  }
   if (ds.backgroundTaskCount && (ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'idle')) {
     return { backgroundTasks: ds.backgroundTaskCount,
       ...(deliveries ? { deliveries } : {}), ...(todos ? { todos } : {}) };
@@ -9520,6 +9587,12 @@ export function parkStreamCard(ds: DaemonSession): void {
       return label ? { idleLabel: label, ...(label === 'silent' ? { silentIdle: true } : {}) } : {};
     })(),
     ...(() => {
+      const delivery = ds.personalOwnerDmDelivery;
+      return delivery && delivery.turnId === ds.currentTurnId
+        ? { ownerDelivery: { status: delivery.status, ...(delivery.reason ? { reason: delivery.reason } : {}) } }
+        : {};
+    })(),
+    ...(() => {
       const badge = codexServiceTierBadge(
         sessionCliId(ds, getBot(ds.larkAppId).config),
         ds.codexServiceTier,
@@ -9861,6 +9934,20 @@ export function rememberPublishedStreamingCardIdentity(
   publishedGeneration: number = ds.streamCardTurnGeneration ?? 0,
 ): void {
   if (!isRealStreamingCardId(messageId) || ds.streamCardId !== messageId || !ds.streamCardNonce) return;
+  const ownerPublication = ownerDmCardPublications.get(ds);
+  if (ownerPublication?.messageId === messageId) {
+    ds.session.ownerDmStreamCard = {
+      messageId,
+      turnId: ownerPublication.turnId,
+      ownerOpenId: ownerPublication.ownerOpenId,
+      nonce: ds.streamCardNonce,
+    };
+    ownerDmCardPublications.delete(ds);
+  } else if (ds.session.ownerDmStreamCard?.messageId !== messageId) {
+    // A fresh ordinary publication or a different restored card is not an
+    // owner-DM settlement target. Never infer this from the current turn alone.
+    ds.session.ownerDmStreamCard = undefined;
+  }
   ds.lastPublishedStreamingCardIdentity = {
     messageId, nonce: ds.streamCardNonce,
     sessionId: ds.session.sessionId, larkAppId: ds.larkAppId,
@@ -9923,7 +10010,8 @@ export function screenshotSourceSuppressed(
   turnId?: string,
   dispatchAttempt?: number,
 ): boolean {
-  return !!ds.session.dutyPrivateTranscript || managedAuxUiSuppressedFor(ds, turnId, dispatchAttempt) || isSubstituteTurn(ds, turnId);
+  return !!ds.session.dutyPrivateTranscript || managedAuxUiSuppressedFor(ds, turnId, dispatchAttempt)
+    || (isSubstituteTurn(ds, turnId) && !personalSubstituteOwnerDmTarget(ds, turnId));
 }
 
 type CaptureTuple = { turnId?: string; dispatchAttempt?: number };
@@ -10376,6 +10464,8 @@ export function restoreStreamingCardIdentityFromProof(
 }
 
 function pinStreamingCardEnabled(ds: DaemonSession): boolean {
+  // A DM card does not belong to the source chat's pin namespace.
+  if (personalSubstituteOwnerDmTarget(ds)) return false;
   return pinStreamingCardEnabledFor(ds.larkAppId, ds.chatId);
 }
 
@@ -11035,6 +11125,9 @@ export async function reconcileRestoredStreamingCardStatus(larkAppId: string): P
       || (!!join && ownsJoin(ds, join.messageId));
   }));
   const reconcileOne = async (ds: DaemonSession): Promise<void> => {
+    // Owner-DM settlement recovery is independent of the live new-card config
+    // and of the stale-working sweep. It only resumes an exact durable receipt.
+    restorePersonalSubstituteOwnerDmDeliverySettlement(ds);
     if (!cliGone.has(ds)) return;
     const streamId = ds.streamCardId;
     if (isRealStreamingCardId(streamId)) {
@@ -12502,8 +12595,10 @@ async function postTurnStartingStatusCard(
   let enteredTransport = false;
   let abortedInBeforeWrite = false;
   try {
-    const messageId = slot.readyFallback?.messageId ?? await sessionReply(
-      displayAnchorAtPost, cardJson, 'interactive', larkAppIdAtPost, cardReplyTarget.turnId,
+    const messageId = slot.readyFallback?.messageId ?? await publishLiveStreamingCard(
+      ds,
+      cardReplyTarget.turnId,
+      cardJson,
       { sourceSessionId: sessionAtPost.sessionId, replyTarget: cardReplyTarget.target, uuid: slot.uuid, beforeWrite: () => {
         if (!stillOwnsPost()) {
           abortedInBeforeWrite = true;
@@ -12511,6 +12606,7 @@ async function postTurnStartingStatusCard(
         }
         enteredTransport = true;
       } },
+      (body, turn, opts) => sessionReply(displayAnchorAtPost, body, 'interactive', larkAppIdAtPost, turn, opts),
     );
     const dedupStale = hasDivergentUnknownOutcomeBody(slot, bodyHash);
     const priorUnknownStatus = slot.firstUnknownOutcomeStatus;
@@ -12746,8 +12842,10 @@ export async function postFreshStreamingCard(
   let enteredTransport = false;
   let abortedInBeforeWrite = false;
   try {
-    const messageId = await sessionReply(
-      displayAnchorAtPost, cardJson, 'interactive', appIdAtPost, cardReplyTarget.turnId,
+    const messageId = await publishLiveStreamingCard(
+      ds,
+      cardReplyTarget.turnId,
+      cardJson,
       { sourceSessionId: sessionAtPost.sessionId, replyTarget: cardReplyTarget.target, uuid: slot.uuid, beforeWrite: () => {
         if (!stillOwnsPost()) {
           abortedInBeforeWrite = true;
@@ -12755,6 +12853,7 @@ export async function postFreshStreamingCard(
         }
         enteredTransport = true;
       } },
+      (body, turn, opts) => sessionReply(displayAnchorAtPost, body, 'interactive', appIdAtPost, turn, opts),
     );
     const dedupStale = hasDivergentUnknownOutcomeBody(slot, bodyHash);
     const priorUnknownStatus = slot.firstUnknownOutcomeStatus;
@@ -13144,6 +13243,10 @@ function buildSubstituteControlCard(ds: DaemonSession): string | null {
  * Guards against duplicate sends via `session.substituteControlCardSent`.
  */
 export async function deliverSubstituteControlCard(ds: DaemonSession): Promise<SubstituteControlCardDelivery> {
+  // Personal AI Twin turns use the per-turn owner-DM live card instead. Never
+  // fan a second static control card out to the broader operator audience.
+  if (ds.pendingSubstituteTrigger?.personalSubstitute === true
+    || isPersonalSubstituteTurn(ds, ds.currentTurnId)) return { sent: 0, total: 0 };
   if (ds.session.substituteControlCardSent) return { sent: 0, total: 0 };
   const cardJson = buildSubstituteControlCard(ds);
   if (!cardJson) {
@@ -13345,6 +13448,9 @@ export function scheduleCardPatch(
       cardId: string;
       owns: () => boolean;
     };
+    /** Only an exact detached card whose authoritative final outcome is being
+     * closed may bypass the new-card suppression gate. Never usable for POST. */
+    allowSuppressedSettlement?: boolean;
   },
 ): boolean {
   // A late screen/config callback must not repaint a closed session as working.
@@ -13357,8 +13463,9 @@ export function scheduleCardPatch(
   // Bot opted out of the streaming card — never patch one into existence.
   // Turn-exact when the caller has turn context (screen updates): a substitute
   // turn arriving mid-PATCH must not suppress a normal turn's card (or vice
-  // versa) just because it overwrote the latest-turn slot.
-  if (streamingStatusCardSuppressed(ds, turnId)) return false;
+  // versa) just because it overwrote the latest-turn slot. An exact detached
+  // terminal settlement is the sole exception: it closes a card that already exists.
+  if (streamingStatusCardSuppressed(ds, turnId) && !(opts?.allowSuppressedSettlement && opts.detachedCard)) return false;
   const cardId = opts?.detachedCard?.cardId ?? ds.streamCardId;
   if (!cardId || cardId === CARD_POSTING_SENTINEL) return false;
   const userOnSettled = opts?.onSettled;
@@ -21421,11 +21528,12 @@ export function buildStreamingCardJson(
   ds: DaemonSession,
   status?: StreamStatus,
   closeBusy?: SessionCloseBusyState,
+  options?: { turnId?: string; existingOwnerDmCard?: boolean },
 ): string {
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
   return buildStreamingCard(
-    streamingCardSession(ds),
+    streamingCardSession(ds, options),
     sessionAnchorId(ds),
     liveReadableTerminalUrlFor(ds),
     streamingCardTitleFor(ds, botCfg),
@@ -29482,7 +29590,7 @@ function sendWorkerInputUnmetered(
   if (!transferGate && !opts.foreignBotSender && replyContext.requesterIsBot !== true
     && !replyContext.crossChatOrigin && effectiveTurnId?.startsWith('om_')
     && messageDeliveryCliSupported(effectiveCliId)
-    && !silentTurnReactions(ds) && !streamingCardDisabled(ds, effectiveTurnId)
+    && !silentTurnReactions(ds) && !sourceStreamingCardDisabled(ds, effectiveTurnId)
     && beginDelivery(ds, message, replyTargetKey(replyContext.target), opts.deliveryPreview)) publishWaitingStateChange(ds);
   return true;
 }
@@ -34430,7 +34538,7 @@ function forkWorkerPrepared(
     // Opt-in replies to follow-ups the CLI folded into its running turn: read
     // at worker start; the daemon also checks the live value before posting.
     ...(botCfg.followUpReply === true ? { followUpReply: true as const } : {}),
-    ...(agentCfg.cliId === 'antigravity' && botCfg.followUpReply && isBotTaskProgressEnabled(ds.larkAppId) && cotEnabled(ds) && !streamingCardDisabled(ds)
+    ...(agentCfg.cliId === 'antigravity' && botCfg.followUpReply && isBotTaskProgressEnabled(ds.larkAppId) && cotEnabled(ds) && !sourceStreamingCardDisabled(ds)
       ? { publicProgressCard: true as const } : {}),
     // Default ON: fold intermediate waiting updates from bounded background
     // Monitors into the thinking/progress fold unless explicitly disabled.
@@ -39610,12 +39718,10 @@ function setupWorkerHandlers(
             restoreFreshReadyPrePostIdentityForRetirement();
             break;
           }
-          const readyPost = slot.readyFallback?.messageId ? Promise.resolve(slot.readyFallback.messageId) : scopedReplyTo(
-            postingDisplayAnchor,
-            postingAppId,
-            streamCardJson,
-            'interactive',
+          const readyPost = slot.readyFallback?.messageId ? Promise.resolve(slot.readyFallback.messageId) : publishLiveStreamingCard(
+            ds,
             cardReplyTarget.turnId,
+            streamCardJson,
             { replyTarget: cardReplyTarget.target, uuid: slot.uuid, beforeWrite: () => {
               if (!ownsLifecycleMutation() || !stillOwnsFreshReadyPost()) {
                 abortedInBeforeWrite = true;
@@ -39623,6 +39729,7 @@ function setupWorkerHandlers(
               }
               enteredTransport = true;
             } },
+            (body, turn, opts) => scopedReplyTo(postingDisplayAnchor, postingAppId, body, 'interactive', turn, opts),
           );
           trackStartingCardPublication(ds, readyPost);
           const postedCardId = await readyPost;
@@ -39726,9 +39833,10 @@ function setupWorkerHandlers(
           }
           const hasSurvivingLiveCard = !!previousReadyCardId && previousReadyCardId !== CARD_POSTING_SENTINEL;
           const readySuperseded = (ds.streamCardTurnGeneration ?? 0) !== postingGeneration;
+          const personalOwnerDmOnly = isPersonalSubstituteTurn(ds, msg.turnId);
           const uncertainStreamingPost = hasUnknownOutcomeHistory(slot)
             && (!slot.readyFallback || slot.firstUnknownOutcomeStatus !== undefined);
-          if (disposition.suppressStaticFallback || uncertainStreamingPost || hasSurvivingLiveCard || readySuperseded) {
+          if (disposition.suppressStaticFallback || uncertainStreamingPost || hasSurvivingLiveCard || readySuperseded || personalOwnerDmOnly) {
             if (readySuperseded) {
               retireStreamingCardPostSlot(ds, slot);
             } else {
@@ -39740,7 +39848,7 @@ function setupWorkerHandlers(
             clearPendingLocalCliOpenReadinessPatch(ds);
             ds.pendingCodexTierCardRefresh = undefined;
             persistStreamCardState(ds);
-            logger.warn(`[${t}] Skipping static fallback card (${disposition.suppressStaticFallback ? 'transient/retryable' : uncertainStreamingPost ? 'commit-unknown slot history' : hasSurvivingLiveCard ? 'surviving live card' : 'superseded turn'}): ${err}`);
+            logger.warn(`[${t}] Skipping static fallback card (${personalOwnerDmOnly ? 'personal owner DM only' : disposition.suppressStaticFallback ? 'transient/retryable' : uncertainStreamingPost ? 'commit-unknown slot history' : hasSurvivingLiveCard ? 'surviving live card' : 'superseded turn'}): ${err}`);
             if (readySuperseded && ds.streamCardPendingTurnId) {
               void postTurnStartingCard(ds, cb.sessionReply, ds.streamCardPendingTurnId);
             }
@@ -42488,12 +42596,10 @@ function setupWorkerHandlers(
           }
           let enteredTransport = false;
           let abortedInBeforeWrite = false;
-          const screenPost = slot.readyFallback?.messageId ? Promise.resolve(slot.readyFallback.messageId) : scopedReplyTo(
-            postingDisplayAnchor,
-            postingAppId,
-            cardJson,
-            'interactive',
+          const screenPost = slot.readyFallback?.messageId ? Promise.resolve(slot.readyFallback.messageId) : publishLiveStreamingCard(
+            ds,
             cardReplyTarget.turnId,
+            cardJson,
             { replyTarget: cardReplyTarget.target, uuid: slot.uuid, beforeWrite: () => {
               if (!ownsLifecycleMutation() || !stillOwnsFreshScreenPost()) {
                 abortedInBeforeWrite = true;
@@ -42501,6 +42607,7 @@ function setupWorkerHandlers(
               }
               enteredTransport = true;
             } },
+            (body, turn, opts) => scopedReplyTo(postingDisplayAnchor, postingAppId, body, 'interactive', turn, opts),
           );
           trackStartingCardPublication(ds, screenPost);
           screenPost
@@ -42748,7 +42855,7 @@ function setupWorkerHandlers(
                 && ds.streamCardId !== CARD_POSTING_SENTINEL
                 && workerHasInitialized(ds)
                 && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-                && !isSubstituteTurn(ds, msg.turnId);
+                && (!isSubstituteTurn(ds, msg.turnId) || !!personalSubstituteOwnerDmTarget(ds, msg.turnId));
               if (canPatchPreview && (ds.displayMode ?? 'hidden') === 'screenshot') {
                 scheduleCardPatch(ds, buildStreamingCardJson(ds, previewStatus), target.turnId, {
                   visibleStatus: previewStatus,
@@ -42825,13 +42932,15 @@ function setupWorkerHandlers(
         } else if (ds.lastScreenStatus !== 'working') {
           workersWithLiveWorkingStatus.delete(worker);
         }
-        const shotCardSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+        const shotBusinessSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
           || isSubstituteTurn(ds, msg.turnId);
+        const shotCardSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+          || (isSubstituteTurn(ds, msg.turnId) && !personalSubstituteOwnerDmTarget(ds, msg.turnId));
         ds.lastScreenStatusFromSuppressedFrame = shotCardSuppressed || streamingStatusCardSuppressed(ds, msg.turnId);
         // Record liveness for a newer-turn / newer-attempt screenshot so the
         // settle and self-heal treat it as live work (screenshot frames carry
         // no direct-submit marker; untagged ones are keepalive and stay stale).
-        if (!stalePostTerminalShot && !shotCardSuppressed && POST_TERMINAL_BUSY_STATUSES.has(ds.lastScreenStatus)) {
+        if (!stalePostTerminalShot && !shotBusinessSuppressed && POST_TERMINAL_BUSY_STATUSES.has(ds.lastScreenStatus)) {
           notePostTerminalLiveWork(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt });
         }
         const startingCardRecovered = !stalePostTerminalShot
@@ -42905,9 +43014,10 @@ function setupWorkerHandlers(
         // uploading during a suppressed managed/silent turn — letting that
         // frame into ds.currentImageKey would paste it onto the next visible
         // card render (the same leak class the comment above names).
-        // A chat-scope substitute (分身) turn's frames must not reach the
-        // visible card cache either; streamingCardForced does not lift this.
-        if (isSubstituteTurn(ds, msg.turnId)) {
+        // A source-chat substitute turn's frames stay out of its public card
+        // cache. An enabled owner-DM turn instead accepts the exact same frames
+        // into its one private live card; streamingCardForced never lifts this.
+        if (isSubstituteTurn(ds, msg.turnId) && !personalSubstituteOwnerDmTarget(ds, msg.turnId)) {
           persistStreamCardState(ds);
           break;
         }
@@ -46732,7 +46842,7 @@ function setupWorkerHandlers(
           : recoveryHandled ? 'recovery'
           : managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) ? 'managed'
           : ds.session.vcMeetingReceiver ? 'vc_meeting'
-          : streamingCardDisabled(ds, msg.turnId) ? 'card_off'
+          : sourceStreamingCardDisabled(ds, msg.turnId) ? 'card_off'
           : botCfg.privateCard ? 'private_card'
           : replyCardModeFor(ds, msg.turnId) !== 'legacy' ? 'unified'
           // 按本会话冻结沙箱判：续轮信封与回执口径必须同源于该 worker 的真实
@@ -48138,6 +48248,17 @@ function setupWorkerHandlers(
         const replyTarget = isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
           ? undefined
           : frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.turnId)).target;
+        const skipPersonalAbsorbedReply = () => {
+          if (!isPersonalSubstituteTurn(ds, msg.turnId)) return false;
+          // Standalone progress/final carriers belong to the public source chat.
+          // Release Antigravity's preview barrier without claiming delivery; the
+          // authoritative owner-authored final still follows its existing path.
+          if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
+            type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
+          });
+          return true;
+        };
+        if (skipPersonalAbsorbedReply()) break;
         const backgroundReceipt = backgroundProgress
           ? beginAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid, msg.antigravityPreservedFinal === true) : undefined;
         const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, backgroundReceipt?.replyUuid ?? msg.replyUuid);
@@ -50944,6 +51065,146 @@ function markTurnReplyDelivered(
   if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
 }
 
+type PersonalOwnerDmDelivery = NonNullable<DaemonSession['personalOwnerDmDelivery']>;
+const personalOwnerDmDeliveryRetries = new WeakMap<DaemonSession, { timer: ReturnType<typeof setTimeout> }>();
+
+function clearPersonalOwnerDmDeliveryRetry(ds: DaemonSession): void {
+  const active = personalOwnerDmDeliveryRetries.get(ds);
+  if (active) clearTimeout(active.timer);
+  personalOwnerDmDeliveryRetries.delete(ds);
+}
+
+function acknowledgePersonalOwnerDmDelivery(ds: DaemonSession, delivery: PersonalOwnerDmDelivery): void {
+  const entry = ds.session.replyTargets?.[delivery.turnId];
+  const pending = entry?.ownerDmCardSettlement;
+  if (!entry || !pending || pending.cardId !== delivery.cardId || pending.status !== delivery.status) return;
+  const previous = entry.ownerDmCardSettlement;
+  entry.ownerDmCardSettlement = undefined;
+  try { sessionStore.updateSession(ds.session); }
+  catch (error) {
+    // The provider already accepted the PATCH. Keeping the pending receipt can
+    // only cause a harmless idempotent repeat after restart, never a new answer.
+    entry.ownerDmCardSettlement = previous;
+    logger.warn(`[${tag(ds)}] Could not clear owner-DM card settlement receipt: ${String(error)}`);
+  }
+}
+
+/** Close the exact already-published owner-DM card with the authoritative final
+ * outcome. This is deliberately independent of the CURRENT new-card config:
+ * disabling the feature or changing owners cannot erase an existing receipt. */
+function settlePersonalOwnerDmDelivery(ds: DaemonSession, delivery: PersonalOwnerDmDelivery, retryIndex = 0): void {
+  const cardId = delivery.cardId;
+  if (!cardId) return;
+  clearPersonalOwnerDmDeliveryRetry(ds);
+  const owns = () => ds.personalOwnerDmDelivery === delivery
+    && ds.session.status === 'active'
+    && ds.streamCardId === cardId
+    && ds.session.ownerDmStreamCard?.messageId === cardId
+    && ds.session.ownerDmStreamCard.turnId === delivery.turnId
+    && ds.session.ownerDmStreamCard.ownerOpenId === delivery.ownerOpenId
+    && (delivery.cardNonce === undefined || ds.streamCardNonce === delivery.cardNonce)
+    && (!activeSessionsRegistry || activeSessionsRegistry.get(activeSessionKey(ds)) === ds);
+  const cardJson = buildStreamingCardJson(ds, 'idle', undefined, {
+    turnId: delivery.turnId,
+    existingOwnerDmCard: true,
+  });
+  const retry = () => {
+    if (!owns() || retryIndex >= DEDUP_RECONCILE_RETRY_DELAYS_MS.length) return;
+    const timer = setTimeout(() => {
+      if (personalOwnerDmDeliveryRetries.get(ds)?.timer === timer) personalOwnerDmDeliveryRetries.delete(ds);
+      settlePersonalOwnerDmDelivery(ds, delivery, retryIndex + 1);
+    }, DEDUP_RECONCILE_RETRY_DELAYS_MS[retryIndex]);
+    timer.unref?.();
+    personalOwnerDmDeliveryRetries.set(ds, { timer });
+  };
+  const accepted = scheduleCardPatch(ds, cardJson, delivery.turnId, {
+    detachedCard: { cardId, owns },
+    allowSuppressedSettlement: true,
+    onSettled: delivered => {
+      if (delivered) {
+        clearPersonalOwnerDmDeliveryRetry(ds);
+        acknowledgePersonalOwnerDmDelivery(ds, delivery);
+      } else retry();
+    },
+  });
+  if (!accepted) retry();
+}
+
+/** Record only the authoritative owner-authored final delivery outcome. A late
+ * result from an older turn must never relabel the current live card. */
+export function markPersonalSubstituteOwnerDmDelivery(
+  ds: DaemonSession,
+  turnId: string,
+  status: 'delivered' | 'failed',
+  reason?: string,
+): void {
+  const frozen = personalSubstituteOwnerDmFrozenCard(ds, turnId);
+  if ((ds.currentTurnId && ds.currentTurnId !== turnId) || !frozen) return;
+  clearPersonalOwnerDmDeliveryRetry(ds);
+  const safeReason = reason?.replace(/[\r\n\t]+/gu, ' ').trim().slice(0, 80) || undefined;
+  const publication = ds.session.ownerDmStreamCard;
+  const cardId = publication?.turnId === turnId
+    && publication.ownerOpenId === frozen.openId
+    && isRealStreamingCardId(publication.messageId)
+    && ds.streamCardId === publication.messageId
+    ? publication.messageId
+    : undefined;
+  const delivery: PersonalOwnerDmDelivery = {
+    turnId,
+    status,
+    ownerOpenId: frozen.openId,
+    ...(safeReason ? { reason: safeReason } : {}),
+    ...(cardId ? { cardId } : {}),
+    ...(cardId && (publication?.nonce ?? ds.streamCardNonce)
+      ? { cardNonce: publication?.nonce ?? ds.streamCardNonce } : {}),
+  };
+  ds.personalOwnerDmDelivery = delivery;
+  if (cardId) {
+    const entry = ds.session.replyTargets?.[turnId];
+    if (entry) {
+      const previous = entry.ownerDmCardSettlement;
+      entry.ownerDmCardSettlement = {
+        status,
+        cardId,
+        ownerOpenId: delivery.ownerOpenId,
+        ...(delivery.cardNonce ? { cardNonce: delivery.cardNonce } : {}),
+        ...(safeReason ? { reason: safeReason } : {}),
+      };
+      try { sessionStore.updateSession(ds.session); }
+      catch (error) {
+        entry.ownerDmCardSettlement = previous;
+        logger.warn(`[${tag(ds)}] Could not persist owner-DM card settlement; in-memory retry remains active: ${String(error)}`);
+      }
+    }
+  }
+  settlePersonalOwnerDmDelivery(ds, delivery);
+}
+
+/** Rehydrate a pending exact-card close after daemon restart. Pending receipts
+ * are intentionally retained after live retry exhaustion; only an identical
+ * publication proof may resume them, and no new card or owner answer is sent. */
+export function restorePersonalSubstituteOwnerDmDeliverySettlement(ds: DaemonSession): void {
+  if (ds.personalOwnerDmDelivery) return;
+  const publication = ds.session.ownerDmStreamCard;
+  if (!publication) return;
+  const settlement = ds.session.replyTargets?.[publication.turnId]?.ownerDmCardSettlement;
+  if (!settlement || settlement.cardId !== publication.messageId
+    || settlement.ownerOpenId !== publication.ownerOpenId
+    || (publication.nonce && settlement.cardNonce && publication.nonce !== settlement.cardNonce)) return;
+  if (ds.currentTurnId && ds.currentTurnId !== publication.turnId) return;
+  ds.currentTurnId ??= publication.turnId;
+  const delivery: PersonalOwnerDmDelivery = {
+    turnId: publication.turnId,
+    status: settlement.status,
+    ownerOpenId: settlement.ownerOpenId,
+    cardId: settlement.cardId,
+    ...(settlement.cardNonce ? { cardNonce: settlement.cardNonce } : {}),
+    ...(settlement.reason ? { reason: settlement.reason } : {}),
+  };
+  ds.personalOwnerDmDelivery = delivery;
+  settlePersonalOwnerDmDelivery(ds, delivery);
+}
+
 function rememberHttpTerminal(ds: DaemonSession, turnId: string): void {
   const turns = ds.settledHttpTerminalTurns ??= new Set<string>();
   turns.add(turnId);
@@ -53014,6 +53275,7 @@ function deliverFinalOutput(
       }
       ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
       markTurnReplyDelivered(ds, msg, effectiveCliId);
+      if (substituteOwnerDelivery) markPersonalSubstituteOwnerDmDelivery(ds, msg.turnId, 'delivered');
       logger.info(`[${t}] Bridge final_output forwarded (turn ${msg.turnId.substring(0, 8)}, ${msg.content.length} chars, kind=${msg.kind ?? 'bridge'}, attempt ${attempt + 1})`);
       if (messageId && !managedReceiver) {
         // Normal fallback final only; managed VC receivers have their own
@@ -53208,6 +53470,7 @@ function deliverFinalOutput(
           }
         }
         const reason = 'substitute_owner_send_failed';
+        markPersonalSubstituteOwnerDmDelivery(ds, msg.turnId, 'failed', err.code);
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
           resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
         settleScheduledWaitOrigin(false);
