@@ -1333,8 +1333,8 @@ function setInternalUsageField(
 // on worker status transitions. Transcripts can be tens of MB, so the reader
 // (a) short-circuits on unchanged stat, (b) reparses a changing file at most
 // once per throttle interval, (c) folds non-Codex append-only JSONL from the
-// durable frontier, and (d) for Codex changes replays the bounded tracked
-// source interval or falls back to a normal rebuild / oversized tail rebuild.
+// durable frontier, and (d) rechecks the normal or bounded oversized window
+// for changed Codex transcripts, even when the same inode grew.
 
 type CachedUsageKind = UsageKind | 'aiden';
 
@@ -1380,7 +1380,6 @@ export const MAX_USAGE_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
  *  card from it. Real 150MiB+ rollouts almost always carry a token_count
  *  snapshot in the last 4MiB, so this window is the common-case fast path. */
 export const CODEX_USAGE_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
-const CODEX_USAGE_REPLAY_BYTES = 4 * 1024 * 1024;
 /** When the last tail window is missing a metric (a single huge turn can push
  *  the newest token_count snapshot — or the model line — out of it), do ONE
  *  bounded widen to this size and re-scan that whole window. It is the width of
@@ -1504,10 +1503,6 @@ function isJsonlLineBoundaryFd(fd: number, offset: number): boolean {
   return !!probe && probe.length === 1 && probe[0] === 0x0a;
 }
 
-function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
-  return !!agg.latestCodexUsage || !!agg.latestContextUsage;
-}
-
 /** Cumulative usage, context, and model can sit on different lines. A
  *  positive token_count that landed ahead of the first model line in a tail
  *  slice also needs the bounded widen to check for an earlier model line. */
@@ -1588,6 +1583,13 @@ function cacheUsageRead(
   });
 }
 
+// A failed read or concurrent append cannot disprove earlier mixed usage.
+// Keep the last verified snapshot for its probes. A retry still checks the
+// file identity, frontier and original source lines before carrying evidence.
+function discardUsageCacheUnlessCodexEvidence(key: string): void {
+  if (!usageFileCache.get(key)?.codexHistory?.length) usageFileCache.delete(key);
+}
+
 function readCodexTokenAggregateCached(
   key: string,
   path: string,
@@ -1609,44 +1611,29 @@ function readCodexTokenAggregateCached(
   } catch (error) {
     if (fd !== null) closeSync(fd);
     logger.error(`Failed to open Codex transcript ${path}: ${error instanceof Error ? error.message : String(error)}`);
-    usageFileCache.delete(key);
+    discardUsageCacheUnlessCodexEvidence(key);
     return null;
   }
   if (fdStat.dev !== st.dev || fdStat.ino !== st.ino || fdStat.size !== st.size) {
     closeSync(fd);
-    usageFileCache.delete(key);
+    discardUsageCacheUnlessCodexEvidence(key);
     if (retryOnRace) {
-      return readCodexTokenAggregateCached(key, path, fdStat, undefined, now, false);
+      return readCodexTokenAggregateCached(key, path, fdStat, cached, now, false);
     }
     return { agg: newTokenUsageAggregate(), result: null };
   }
   let state: TokenUsageAggregate;
   let seenMessageIds: Set<string>;
   let baseOffset = 0;
-  const previousAgg = cached?.previewAgg ? cloneAggregate(cached.previewAgg) : undefined;
   const sameOpenFileAsCache = !!cached
     && cached.dev === fdStat.dev
     && cached.ino === fdStat.ino;
-  // A degraded entry whose model recovery failed on a read error must not take
-  // the small tracked-replay window: that window only covers recent metric
-  // sources and cannot reach the model line inside the back-scan region. Force
-  // the bounded tail + one widen path so the model recovery is retried.
-  const modelRecoveryPending = cached?.modelRecoveryIncomplete === true;
   // A residual-only entry has no reusable cursor, but an append still
   // needs its attribution. Neither the inode nor the frontier proves that
   // this is an append: the writer may have truncated and regrown the file.
   const sameFrontier = sameOpenFileAsCache && cached.offset > 0 && fdStat.size >= cached.offset;
   const history = sameFrontier ? cached.codexHistory ?? [] : [];
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
-  const metricsStart = sameFrontier && fdStat.size > cached.size
-    && cached.canReadIncrementally && !modelRecoveryPending
-    ? earliestCodexReplaySourceOffset(previousAgg)
-    : null;
-  // Replay the original evidence as well as the latest metrics when it
-  // fits. Otherwise use the normal full scan or bounded oversized path.
-  const replayStart = metricsStart !== null ? Math.min(metricsStart, history[0]?.from ?? metricsStart) : null;
-  const replayBaseOffset = replayStart !== null && fdStat.size - replayStart <= CODEX_USAGE_REPLAY_BYTES
-    && isJsonlLineBoundaryFd(fd, replayStart) ? replayStart : null;
 
   // Scan one [from, size) window into a fresh aggregate. Codex token_count is a
   // cumulative snapshot (latest wins), so a wider window that re-includes older
@@ -1659,24 +1646,18 @@ function readCodexTokenAggregateCached(
     scanned: JsonlCursor;
     completeBytes: number;
     previewAgg: TokenUsageAggregate;
-    pendingTailIsInitialResidualLine: boolean;
   }
-  const scanFromWindow = (from: number, knownLineBoundary: boolean): WindowScan | null => {
+  const scanFromWindow = (from: number): WindowScan | null => {
     const windowState = newTokenUsageAggregate();
     const windowSeen = new Set<string>();
-    // Replay/full-file reads start on a proven line boundary (offset 0, or an
-    // offset already validated by isJsonlLineBoundaryFd), so they need no extra
-    // probe. Only a widened bounded-tail window lands at an arbitrary byte and
-    // must drop the partial leading record.
-    let dropResidual = !knownLineBoundary && from > 0 && !isJsonlLineBoundaryFd(fd, from);
-    let droppedResidual = false;
+    // A bounded window can start in the middle of a JSONL record.
+    let dropResidual = from > 0 && !isJsonlLineBoundaryFd(fd, from);
     let windowScanError: unknown = null;
     const windowScanned = scanJsonlFromFd(fd, from, {
       endOffset: fdStat.size,
       onLine: (line, lineStart) => {
         if (dropResidual) {
           dropResidual = false;
-          droppedResidual = true;
           return;
         }
         foldUsageJsonLine('codex', windowState, windowSeen, line, lineStart);
@@ -1693,8 +1674,7 @@ function readCodexTokenAggregateCached(
     // once the record is terminated. JSON.parse tolerates surrounding spaces.
     const windowTailRaw = windowScanned.pendingTail;
     const windowTail = windowTailRaw.trim();
-    const residualTailPending = dropResidual && !droppedResidual;
-    if (windowTail && !residualTailPending) {
+    if (windowTail && !dropResidual) {
       windowPreview = cloneAggregate(windowState);
       // Fold the pending tail with its real line start so an actual model/usage
       // record gets a source record; a non-metric fragment creates no source and
@@ -1707,35 +1687,25 @@ function readCodexTokenAggregateCached(
       scanned: windowScanned,
       completeBytes: windowScanned.newOffset - from,
       previewAgg: windowPreview,
-      pendingTailIsInitialResidualLine: residualTailPending,
     };
   };
 
   let completeBytes: number;
   let previewAgg: TokenUsageAggregate;
-  let pendingTailIsInitialResidualLine: boolean;
   // Set when the tail is kept after a failed model back-scan: the cached entry
   // must carry modelRecoveryIncomplete so the next read retries the widen.
   let cacheModelRecoveryIncomplete = false;
   const codexHistory: CodexAttributionEvidence[] = [];
-  if (replayBaseOffset !== null) {
-    baseOffset = replayBaseOffset;
-    const win = scanFromWindow(baseOffset, true);
+  // Even a valid line boundary at every old metric can hide a new model
+  // before those metrics. Use the same scan window as a cold read.
+  if (!oversized) {
+    const win = scanFromWindow(baseOffset);
     if (!win) {
       closeSync(fd);
-      usageFileCache.delete(key);
+      discardUsageCacheUnlessCodexEvidence(key);
       return null;
     }
-    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
-  } else if (!oversized) {
-    baseOffset = 0;
-    const win = scanFromWindow(baseOffset, true);
-    if (!win) {
-      closeSync(fd);
-      usageFileCache.delete(key);
-      return null;
-    }
-    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    ({ state, seenMessageIds, completeBytes, previewAgg } = win);
   } else {
     // Oversized cold/bounded read. Fast path: scan the last tail window. Widen
     // ONCE to the back-scan budget and re-scan that whole window when the fast
@@ -1756,17 +1726,17 @@ function readCodexTokenAggregateCached(
       ? history.flatMap(item => item.sources).reduce((n, source) => n + source.byteLength + 2, 0)
       : 0;
     baseOffset = tailStart + probeBudget;
-    let win = scanFromWindow(baseOffset, false);
+    let win = scanFromWindow(baseOffset);
     if (!win) {
       closeSync(fd);
-      usageFileCache.delete(key);
+      discardUsageCacheUnlessCodexEvidence(key);
       return null;
     }
     const fastPathIncomplete = !aggregateHasAllCodexMetrics(win.previewAgg);
     if (fastPathIncomplete && baseOffset > 0) {
       const widenedBaseOffset = Math.max(0, fdStat.size - CODEX_USAGE_MAX_BACKSCAN_BYTES);
       if (widenedBaseOffset < baseOffset) {
-        const widened = scanFromWindow(widenedBaseOffset, false);
+        const widened = scanFromWindow(widenedBaseOffset);
         if (!widened) {
           // The widen is best-effort enrichment. When the fast tail already
           // recovered both billing metrics (cumulative + context), the only
@@ -1779,7 +1749,7 @@ function readCodexTokenAggregateCached(
             && !!win.previewAgg.latestContextUsage;
           if (!tailHasAllUsage) {
             closeSync(fd);
-            usageFileCache.delete(key);
+            discardUsageCacheUnlessCodexEvidence(key);
             return null;
           }
           logger.warn(`Codex transcript back-scan failed for ${path}; keeping the tail window without a recovered model`);
@@ -1812,7 +1782,7 @@ function readCodexTokenAggregateCached(
         // The new generation may start inside the space reserved for probes.
         // Recover it with the one remaining widen, not a second tail scan.
         baseOffset = rebuildStart;
-        const rebuilt = scanFromWindow(baseOffset, false);
+        const rebuilt = scanFromWindow(baseOffset);
         if (!rebuilt) {
           // Retain the last good evidence so a retry cannot price the tail alone.
           closeSync(fd);
@@ -1825,7 +1795,7 @@ function readCodexTokenAggregateCached(
         }
       }
     }
-    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    ({ state, seenMessageIds, completeBytes, previewAgg } = win);
   }
 
   // A failed model recovery is preventive only. Keep at most the first
@@ -1849,13 +1819,13 @@ function readCodexTokenAggregateCached(
     state.modelAttributionIncomplete = true;
     previewAgg.modelAttributionIncomplete = true;
   }
-  const nextOffset = pendingTailIsInitialResidualLine ? baseOffset : baseOffset + completeBytes;
+  const nextOffset = baseOffset + completeBytes;
   let endStat: Stats;
   try {
     endStat = fstatSync(fd);
   } catch {
     closeSync(fd);
-    usageFileCache.delete(key);
+    discardUsageCacheUnlessCodexEvidence(key);
     return { agg: newTokenUsageAggregate(), result: null };
   }
   if (
@@ -1866,9 +1836,9 @@ function readCodexTokenAggregateCached(
     || endStat.ctimeMs !== fdStat.ctimeMs
   ) {
     closeSync(fd);
-    usageFileCache.delete(key);
+    discardUsageCacheUnlessCodexEvidence(key);
     if (retryOnRace) {
-      return readCodexTokenAggregateCached(key, path, endStat, undefined, now, false);
+      return readCodexTokenAggregateCached(key, path, endStat, cached, now, false);
     }
     return { agg: newTokenUsageAggregate(), result: null };
   }
@@ -1878,7 +1848,7 @@ function readCodexTokenAggregateCached(
     pathStat = statSync(path);
   } catch {
     closeSync(fd);
-    usageFileCache.delete(key);
+    discardUsageCacheUnlessCodexEvidence(key);
     return { agg: newTokenUsageAggregate(), result: null };
   }
   if (
@@ -1889,35 +1859,15 @@ function readCodexTokenAggregateCached(
     || pathStat.ctimeMs !== fdStat.ctimeMs
   ) {
     closeSync(fd);
-    usageFileCache.delete(key);
+    discardUsageCacheUnlessCodexEvidence(key);
     if (retryOnRace) {
-      return readCodexTokenAggregateCached(key, path, pathStat, undefined, now, false);
+      return readCodexTokenAggregateCached(key, path, pathStat, cached, now, false);
     }
     return { agg: newTokenUsageAggregate(), result: null };
   }
 
-  if (pendingTailIsInitialResidualLine) {
-    // The bounded window starts in the middle of a JSONL record and no newline
-    // has arrived yet. Cache safe stat/throttle metadata only; the stored
-    // offset is not a reusable durable cursor, so any later change reboots from
-    // a bounded tail instead of turning that suffix into a fake complete line.
-    const result = finalizeTokenUsage(previewAgg);
-    cacheUsageRead(key, fdStat, {
-      offset: nextOffset,
-      state,
-      seenMessageIds,
-      previewAgg,
-      result,
-      parsedAtMs: now,
-      canReadIncrementally: false,
-      codexHistory,
-    });
-    closeSync(fd);
-    return { agg: previewAgg, result };
-  }
   const result = finalizeTokenUsage(previewAgg);
   if (result && cacheModelRecoveryIncomplete) setInternalUsageField(result, 'modelRecoveryIncomplete', true);
-  const canReadIncrementally = aggregateHasCodexUsage(previewAgg);
   cacheUsageRead(key, fdStat, {
     offset: nextOffset,
     state,
@@ -1925,7 +1875,7 @@ function readCodexTokenAggregateCached(
     previewAgg,
     result,
     parsedAtMs: now,
-    canReadIncrementally,
+    canReadIncrementally: false,
     modelRecoveryIncomplete: cacheModelRecoveryIncomplete,
     codexHistory,
   });
@@ -1950,7 +1900,7 @@ function readSessionTokenAggregateCached(
   if (retryAfter && !sameFileGrew(retryAfter, st)) return null;
 
   if (!st) {
-    usageFileCache.delete(key);
+    discardUsageCacheUnlessCodexEvidence(key);
     if (kind === 'codex') {
       return { agg: newTokenUsageAggregate(), result: null };
     }
@@ -1984,11 +1934,7 @@ function readSessionTokenAggregateCached(
   }
 
   if (kind === 'codex') {
-    // Growth on the same inode can hide an earlier model switch even
-    // when the tracked lines still match. If the entire file fits the
-    // replay budget, reconstruct attribution from the beginning.
-    const replayCache = st.size > CODEX_USAGE_REPLAY_BYTES ? cached : undefined;
-    return readCodexTokenAggregateCached(key, path, st, replayCache, now);
+    return readCodexTokenAggregateCached(key, path, st, cached, now);
   }
 
   const cachedPrefixVerified = !opts?.verifyContent || !cached || cached.offset <= 0 || !canReuseUsageCache(cached, st)
