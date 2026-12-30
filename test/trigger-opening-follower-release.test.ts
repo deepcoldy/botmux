@@ -268,6 +268,17 @@ describe('messages that arrive before a new session has forked its opening', () 
     .filter(message => message.type === 'message')
     .map(message => message.turnId);
 
+  // Each follower waits for the previous worker ACK. Start the retry
+  // observation window only after the last submission has been acknowledged.
+  async function settleDeferredFollowers(ds: DaemonSession, count: number) {
+    await vi.waitFor(() => {
+      expect(deliveredTurns()).toHaveLength(count);
+      expect(ds.session.queuedActivationPending).toBeFalsy();
+      expect(ds.initialStartPending).toBe(false);
+    }, { timeout: 3000 });
+    await settle();
+  }
+
   const say = (messageId: string, text: string) =>
     handleThreadReply(humanMessage(messageId, text), chatCtx(messageId));
 
@@ -353,7 +364,7 @@ describe('messages that arrive before a new session has forked its opening', () 
       expect(ds.session.queuedActivationTail?.map(entry => entry.turnId))
         .toEqual(['om_in_window', 'om_while_held']);
       letStart();
-      await settle();
+      await settleDeferredFollowers(ds, 2);
 
       expect(mocks.spawnWorker).toHaveBeenCalledTimes(1);
       const init = received.find(message => message.type === 'init');
@@ -449,7 +460,7 @@ describe('messages that arrive before a new session has forked its opening', () 
     await settle();
     expect(ds.session.queuedActivationPending).toBeFalsy();
     letStart();
-    await settle();
+    await settleDeferredFollowers(ds, 1);
 
     expect(received.find(message => message.type === 'init').queuedActivationToken).toBeUndefined();
     expect(deliveredTurns()).toEqual(['om_in_window']);
