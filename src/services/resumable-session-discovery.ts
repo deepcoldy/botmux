@@ -928,6 +928,8 @@ export interface RolloutSessionMetadata {
 }
 
 export interface RolloutDiscoveryOptions {
+  /** Exact Codex history lookup, independent of the picker's display limit. */
+  targetId?: string;
   /** `traex` enables the TraeX rules below; the default is Codex's parser. */
   dialect?: 'codex' | 'traex';
   /** Native index metadata keyed by session id. TraeX's state DB title wins
@@ -1096,7 +1098,7 @@ async function parseRolloutTranscript(
       if (isFirstMetaId) {
         sawSessionMetaId = true;
         const metaId = payload.id as string;
-        if (!isSafeCliSessionId(metaId)) {
+        if (!isSafeCliSessionId(metaId) || (!traex && options.targetId !== undefined && metaId !== options.targetId)) {
           invalidMeta = true;
           return true;
         }
@@ -1107,7 +1109,10 @@ async function parseRolloutTranscript(
         // Guardian / subagent helpers are not the user's task, whatever their
         // user records say — reject before trusting any metadata (same rule as
         // the pid lookup's rollout classification).
-        if (traex && isInternalCodexSessionMeta(payload)) { acc.rejected = true; return true; }
+        if ((traex || options.targetId !== undefined) && isInternalCodexSessionMeta(payload)) {
+          acc.rejected = true;
+          return true;
+        }
         nativeMetadata = lookupMetadata(metaId);
         if (nativeMetadata?.botmuxOrigin) { acc.botmux = true; return true; } // botmux-origin → drop
       }
@@ -1251,11 +1256,27 @@ export async function discoverRolloutSessions(
 ): Promise<ResumableSession[]> {
   const safeLimit = normalizeLimit(limit);
   if (safeLimit === 0) return [];
-  // The resume id is inside the file (not the filename), so we can't pre-filter
-  // by name. Instead walk most-recent-first within a bounded candidate cap and
-  // parse until `safeLimit` non-excluded sessions are collected — excluded ones
-  // cost only a first-line read, so a host with many live sessions doesn't
-  // starve the picker.
+  const target = options.dialect === 'traex' ? undefined : options.targetId;
+  if (target !== undefined) {
+    if (!isSafeCliSessionId(target) || exclude?.has(target)) return [];
+    // An id is established by session_meta, not the filename. In particular,
+    // skipping a renamed, newer rejection could revive an older copy. Inspect
+    // bounded batches in mtime order; other ids stop at their first metadata.
+    const files = await collectRecentJsonl(sessionsRoot, MAX_SCANNED_FILES, 5);
+    for (let i = 0; i < files.length; i += COLLECT_CONCURRENCY) {
+      const batch = files.slice(i, i + COLLECT_CONCURRENCY);
+      const results = await Promise.all(batch.map(f =>
+        parseRolloutTranscript(f.path, f.mtimeMs, exclude, options, undefined, sessionsRoot)));
+      for (const parsed of results) {
+        if (parsed.kind === 'rejected' && parsed.cliSessionId === target) return [];
+        if (parsed.kind === 'session' && parsed.session.cliSessionId === target) return [parsed.session];
+      }
+    }
+    return [];
+  }
+
+  // The picker needs only the newest eligible sessions. Keep collecting past
+  // excluded and inconclusive files within the existing bounded overfetch.
   const candidateLimit = Math.min(
     MAX_SCANNED_FILES,
     Math.max(safeLimit * 20 + (exclude?.size ?? 0), 200),

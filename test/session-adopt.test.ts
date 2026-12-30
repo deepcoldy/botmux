@@ -11,7 +11,7 @@
  * Run:  pnpm vitest run test/session-adopt.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -686,6 +686,60 @@ describe('Adopt card actions', () => {
       expect(confirm).toBeDefined();
       return click(confirm!);
     }
+
+    describe.each(['direct', 'confirm'] as const)('Codex exact history ID via %s', path => {
+      function addRollout(index: number) {
+        const id = '019ebfca-4b59-7131-a924-' + String(index).padStart(12, '0');
+        const file = join(desktopHome, 'sessions', '2026', '12', '29', `rollout-2026-12-29T00-00-00-${id}.jsonl`);
+        writeFileSync(file, [
+          { type: 'session_meta', payload: { id, cwd: desktopHome } },
+          { type: 'event_msg', payload: { type: 'user_message', message: 'external task ' + index } },
+        ].map(row => JSON.stringify(row)).join('\n') + '\n');
+        const stamp = 1_750_000_000 + index;
+        utimesSync(file, stamp, stamp);
+        return id;
+      }
+
+      async function select(deps: CardHandlerDeps, id: string) {
+        if (path === 'confirm') {
+          const button = await confirmButton(deps, id);
+          return () => handleCardAction(button, deps, APP_ID);
+        }
+        const { handleCommand } = await import('../src/core/command-handler.js');
+        return () => handleCommand('/adopt', ROOT_ID, { messageId: 'om_direct', rootId: ROOT_ID,
+          senderId: 'ou_user', senderType: 'user', msgType: 'text', content: '/adopt ' + id, createTime: '0' },
+        { ...deps, getActiveCount: () => 1 }, APP_ID);
+      }
+
+      it.each([false, true])('imports a session beyond the newest 20 (explicit home=%s)', async explicit => {
+        const { ds, deps } = setup(explicit ? desktopHome : undefined);
+        // Include the existing fixture in the ordering so the target lands at position 21.
+        utimesSync(join(desktopHome, 'sessions', '2026', '12', '29', 'rollout-desktop-only.jsonl'), 1, 1);
+        const target = addRollout(1);
+        const submit = await select(deps, target);
+        for (let i = 2; i <= 21; i++) addRollout(i);
+        const listed = await render(deps, false);
+        expect(listed).toHaveLength(20);
+        expect(listed).not.toContain(target);
+
+        await submit();
+        expect(ds.session.cliSessionId).toBe(target);
+        expect(ds.session.workingDir).toBe(desktopHome);
+        expect(forkWorker).toHaveBeenCalledTimes(1);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.anything());
+      });
+
+      it('still excludes a history ID that became managed before admission', async () => {
+        const { ds, deps } = setup(desktopHome);
+        const target = addRollout(1);
+        const submit = await select(deps, target);
+        vi.mocked(sessionStore.collectBotmuxSessionIdentities).mockReturnValueOnce(new Set([target]));
+        await submit();
+        expect(ds.session.cliSessionId).toBeUndefined();
+        expect(forkWorker).not.toHaveBeenCalled();
+      });
+    });
+
     it.each([false, true])('does not relabel an in-flight scan after clearing the override (callback=%s)', async callback => {
       const { deps } = setup(overrideHome);
       const started = Promise.withResolvers<void>();

@@ -21,7 +21,7 @@ import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
 import { codexAdoptHistorySource } from '../../services/codex-adopt-history.js';
-import { adoptResumeKey } from '../../core/adopt-target.js';
+import { adoptResumeId, adoptResumeKey, supportsExactAdoptId } from '../../core/adopt-target.js';
 import { applySharedCodexModel, hasSharedCodexEndpoint } from './shared-codex-models.js';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels, authorizeSessionPinModel } from './session-model-picker.js';
 import { TOPIC_START_ACTION, TOPIC_START_DEFAULT, topicStartCanChooseModel, topicStartInheritedModelLabel, topicStartModelTarget, topicStartRawInputSelectsModel } from './topic-start-card.js';
@@ -5136,7 +5136,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
     // ── Resume-import path (key = "resume:<cliSessionId>") ──────────────
     if (entryKey.startsWith('resume:')) {
-      const cliSessionId = entryKey.slice('resume:'.length);
+      const cliSessionId = botCfg.cliId === 'codex'
+        ? adoptResumeId(entryKey, historySource)
+        : entryKey.slice('resume:'.length);
       const { adoptHistoryDiscovery, startResumeImportSession, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
       const discoverResumableSessionsForBot = adoptHistoryDiscovery(botCfg.cliId, historySource);
       // Re-query with the same live-session exclusion the card was rendered
@@ -5147,13 +5149,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      const resumable = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
-        ? await discoverResumableSessionsForBot(
-            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv, cliSessionId,
-          )
-        : await discoverResumableSessionsForBot(
-            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
-          );
+      const resumable = cliSessionId === undefined ? [] : await discoverResumableSessionsForBot(
+        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
+        supportsExactAdoptId(botCfg.cliId) ? cliSessionId : undefined,
+      );
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
         || activeSessions.get(sKey) !== ds || isSessionTransferring(ds)
