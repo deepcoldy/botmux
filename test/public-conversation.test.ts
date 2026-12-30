@@ -17,14 +17,14 @@ const parent = row('parent', 50, { thread_id: turn.thread, root_id: turn.root,
   msg_type: 'post', body: { content: JSON.stringify({ title: '', content: [[
     { tag: 'text', text: 'Traceback' + 'x'.repeat(5200) + 'ConnectError' }, { tag: 'img', image_key: 'img_post' },
   ]] }) } });
-function fixtures() {
+function fixtures(senderType = 'app') {
   const answer = buildTurnReplyCard({
     larkAppId: turn.app, sessionId: 's', turnId: 't', mode: 'unified',
     chatId: turn.chat, rootId: turn.root, version: 1, phase: 'working', createdAtMs: 1,
     progress: ['private-progress'], tools: [{ id: 't', name: 'Read', result: 'private-result' }],
     finalCard: buildCanonicalFinalReplyCard({ markdown: 'visible-answer' }),
   }, { showProcess: true, showToolResults: true, canStop: true, showLiveUsage: true });
-  const bot = row('bot', 34, { thread_id: turn.thread, sender: { sender_type: 'app', id: turn.app },
+  const bot = row('bot', 34, { thread_id: turn.thread, sender: { sender_type: senderType, id: turn.app },
     msg_type: 'interactive', body: { content: answer } });
   return {
     detail: vi.fn(async (id: string) => [root, parent, bot].find(m => m.message_id === id)),
@@ -207,4 +207,37 @@ it.each([230011, 230050, 230110])('respects provider denial %i in both history w
   const group = await publicConversation({ ...turn, root: undefined, thread: undefined }, async () => true, () => api);
   expect(group.body).toContain('ordinary');
   expect(group.body).not.toContain('parent');
+});
+
+it('keeps discussion between a main timeline quote and the current question', async () => {
+  const api = fixtures();
+  api.detail.mockResolvedValue(row('root', 20));
+  const memory = await publicConversation({ ...turn, thread: undefined, parent: turn.root }, async () => true, () => api);
+  expect(api.group).toHaveBeenCalledWith(turn.time);
+  expect(memory.body).toContain('"text":"root"');
+  expect(memory.body).toContain('late');
+  expect(api.thread).not.toHaveBeenCalled();
+});
+
+it('includes bot replies by app or open ID but excludes other bots', async () => {
+  const api = fixtures('bot');
+  api.group.mockResolvedValue([
+    row('own-text', 10, { sender: { sender_type: 'bot', id: 'ou_self' } }),
+    row('foreign-text', 11, { sender: { sender_type: 'bot', id: 'ou_other' } }),
+  ]);
+  const memory = await publicConversation({ ...turn, bot: 'ou_self' }, async () => true, () => api);
+  expect(memory.body).toContain('visible-answer');
+  expect(memory.body).toContain('own-text');
+  expect(memory.body).not.toMatch(/foreign-text|private-progress|private-result/);
+});
+
+it('attaches public images and post illustrations only from the target bot or users', async () => {
+  const api = fixtures();
+  const sender = { sender_type: 'app', id: turn.app };
+  api.detail.mockResolvedValueOnce({ ...root, sender }).mockResolvedValueOnce({ ...parent, sender });
+  api.group.mockResolvedValue([{ ...root, message_id: 'om_foreign', create_time: '10',
+    thread_id: undefined, sender: { sender_type: 'bot', id: 'ou_other' } }]);
+  const memory = await publicConversation(turn, async () => true, () => api);
+  expect(api.image.mock.calls).toEqual([['om_parent', 'img_post'], ['om_root', 'img_root']]);
+  expect(memory.images.map(i => i.name)).toEqual(['img_post', 'img_root']);
 });

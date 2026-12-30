@@ -135,7 +135,9 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
     const origin = [root, ...topic].find(m => sameThread(m) && (m.message_id === turn.root
       || (!turn.root && !m.root_id && !m.parent_id)));
     // A missing topic root must not move the ambient window to the current time.
-    const before = origin ? Number(origin.create_time) : turn.root ? undefined : turn.time;
+    // A main timeline quote is not a topic boundary.
+    const before = thread && origin ? Number(origin.create_time)
+      : turn.root && !origin ? undefined : turn.time;
 
     const seen = new Set<string>();
     const rows: { source: string; sender: string; text: string; time: number; images: string[] }[] = [];
@@ -146,7 +148,7 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
     async function add(m: any, source: string, limit: number) {
       if (budget < 128 || signal.aborted || !visible(m, turn) || seen.has(m.message_id)) return;
       const user = m.sender?.sender_type === 'user';
-      const self = m.sender?.sender_type === 'app' && m.sender.id
+      const self = (m.sender?.sender_type === 'app' || m.sender?.sender_type === 'bot') && m.sender.id
         && (m.sender.id === turn.app || m.sender.id === turn.bot);
       if (!user && !self) return;
       let text: string;
@@ -163,7 +165,7 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
       }
       seen.add(m.message_id);
       const refs: string[] = [];
-      if (user && (m.msg_type === 'post' || m.msg_type === 'image')) {
+      if (m.msg_type === 'post' || m.msg_type === 'image') {
         for (const res of extractResources(m.msg_type, m.body?.content ?? '')) {
           if (pending.length >= 5) break;
           if (res.type !== 'image' || !/^img_[a-zA-Z0-9_-]+$/.test(res.key)) continue;
