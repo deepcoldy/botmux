@@ -2796,5 +2796,23 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     const texts = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
     expect(texts).toEqual(['visible step', '…']);
   });
+
+  it('closes an open reasoning span before the cap ellipsis after a live thinking hide', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('reasoning')]));
+    await flush();
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    // Cumulative snapshot: only the new terminal marker (index 1) is pumped.
+    handleCotThinkingUpdate(ds, upd([think('reasoning'), think('…')]));
+    await flush();
+    const events = pushedEvents();
+    const ellipsisContent = events.findIndex(e =>
+      e.type === 'TEXT_MESSAGE_CONTENT' && e.content.delta === '…');
+    expect(ellipsisContent).toBeGreaterThanOrEqual(0);
+    expect(events.slice(0, ellipsisContent).some(e => e.type === 'REASONING_END')).toBe(true);
+    // The ellipsis must not reopen a reasoning node.
+    expect(events.slice(ellipsisContent).some(e => e.type.startsWith('REASONING_'))).toBe(false);
+  });
 });
 

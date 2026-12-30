@@ -1797,12 +1797,18 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       // still see that the timeline reached its size cap instead of freezing silently.
       if (entry.text !== '…') return [];
       const mid = textId(state, index);
+      const events: CotEvent[] = [];
+      if (state.reasoningOpenId) {
+        events.push(ev('REASONING_END', { messageId: state.reasoningOpenId }, state));
+        state.reasoningOpenId = undefined;
+      }
       state.lastParentId = mid;
-      return [
+      events.push(
         ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),
         ...contentDeltaEvents('TEXT_MESSAGE_CONTENT', mid, '…', state),
         ev('TEXT_MESSAGE_END', { messageId: mid }, state),
-      ];
+      );
+      return events;
     }
     const mid = reasoningId(state, index);
     const events: CotEvent[] = [];
