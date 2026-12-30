@@ -1,0 +1,608 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PersonalSubstituteNativeGroupPoller } from '../src/core/personal-substitute-native-group-poller.js';
+import { PersonalSubstituteNativeGroupMembership } from '../src/core/personal-substitute-native-group-membership.js';
+import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
+import { GROUP_MSG_GET_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
+import { composeEffectiveSubstituteMode, type EffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
+import {
+  createPersonalSubstituteInboundDelivery,
+  PersonalSubstituteMessageDedupLedger,
+} from '../src/core/personal-substitute-inbound.js';
+import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
+import {
+  hasNativeP2pSettlement,
+  recordNativeP2pSettlement,
+} from '../src/services/session-store.js';
+
+const NOW = Date.parse('2026-12-29T08:00:00.000Z');
+const APP = 'cli_native_group';
+const BOT = { larkAppId: APP, larkAppSecret: 'fixture-secret', brand: 'feishu' as const };
+const OWNER = { openId: 'ou_owner', unionId: 'on_owner', userId: 'owner-user', name: 'Owner' };
+const GROUP_SCOPES = ['im:chat:read', ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES, 'im:message.reactions:write_only'];
+const directories: string[] = [];
+
+function directory(): string {
+  const value = mkdtempSync(join(tmpdir(), 'botmux-native-group-'));
+  directories.push(value);
+  return value;
+}
+
+afterEach(() => {
+  while (directories.length) rmSync(directories.pop()!, { recursive: true, force: true });
+});
+
+function nativeMode(patch: Record<string, unknown> = {}): EffectiveSubstituteMode {
+  return composeEffectiveSubstituteMode(APP, undefined, {
+    enabled: true,
+    targetBotAppId: APP,
+    transport: 'platform',
+    targets: [OWNER],
+    enableGroup: true,
+    enableDm: true,
+    triggerPrefixes: ['/ai'],
+    ...patch,
+  });
+}
+
+function rawMessage(
+  id: string,
+  text: string,
+  chatId = 'oc_group',
+  options: { createdAtMs?: number; senderOpenId?: string; senderType?: string; root?: string; parent?: string; thread?: string } = {},
+) {
+  const senderOpenId = options.senderOpenId ?? 'ou_guest';
+  return {
+    message_id: id,
+    chat_id: chatId,
+    msg_type: 'text',
+    create_time: String(options.createdAtMs ?? NOW + 1),
+    sender: {
+      sender_type: options.senderType ?? 'user',
+      sender_id: { open_id: senderOpenId, union_id: senderOpenId === 'ou_owner' ? 'on_owner' : 'on_guest' },
+    },
+    body: { content: JSON.stringify({ text }) },
+    ...(options.root ? { root_id: options.root } : {}),
+    ...(options.parent ? { parent_id: options.parent } : {}),
+    ...(options.thread ? { thread_id: options.thread } : {}),
+  };
+}
+
+function platformReady() {
+  return {
+    bound: true as const,
+    endpointDeployed: true as const,
+    sendAsUserSupported: true,
+    larkUserScopesStatus: 'known',
+    userAuthorizedSendAsUser: true,
+    readGroupAsUserSupported: true,
+    readP2pAsUserSupported: true,
+  };
+}
+
+function optionsFor(
+  store: PersonalSubstituteNativeP2pStore,
+  get: (url: string, options: { signal?: AbortSignal; freshConnection?: boolean }) => Promise<{ status: number; json: unknown }>,
+  deliver: (message: ImUserBridgeInboundMessage) => Promise<void>,
+  patch: Record<string, unknown> = {},
+) {
+  const settled = new Set<string>();
+  const membership = patch.membership ?? new PersonalSubstituteNativeGroupMembership({
+    larkAppId: APP,
+    get: async () => ({ code: 0, data: { items: [], has_more: false } }),
+    now: () => NOW,
+    log: { warn: vi.fn() },
+  });
+  return {
+    larkAppId: APP,
+    readMode: () => nativeMode(),
+    bot: () => BOT,
+    store,
+    membership,
+    managedChatIds: () => new Set<string>(),
+    deliver,
+    get,
+    checkScopes: () => ({ state: 'ready' as const, grantedScopes: GROUP_SCOPES, missingScopes: [] }),
+    resolveToken: async () => ({ accessToken: 'fixture-user-token', scopes: GROUP_SCOPES }),
+    probeCapabilities: async () => platformReady(),
+    hasPersistedAdmission: () => false,
+    hasPersistedSettlement: (_chat: string, message: string) => settled.has(message),
+    recordPersistedSettlement: (_chat: string, message: string) => { settled.add(message); },
+    now: () => NOW,
+    minIntervalMs: 10,
+    maxIntervalMs: 40,
+    reconcileIntervalMs: 10,
+    sleep: async () => {
+      await new Promise(resolve => setTimeout(resolve, 2));
+      return true;
+    },
+    log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    ...patch,
+    ...(patch.membership ? {} : { membership }),
+  };
+}
+
+async function eventually(assertion: () => void): Promise<void> {
+  const deadline = Date.now() + 4_000;
+  while (Date.now() < deadline) {
+    try { assertion(); return; } catch { /* retry observable behavior */ }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assertion();
+}
+
+function persistedChatIds(store: PersonalSubstituteNativeP2pStore): string[] {
+  const persisted = JSON.parse(readFileSync(store.filename, 'utf8'));
+  return Object.keys(persisted.bots[APP]?.ou_owner?.chats ?? {});
+}
+
+describe('native group adaptive polling', () => {
+  it('uses one Top-20 page, excludes Bot/managed/scope chats, and settles owner/Bot messages locally', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const membership = new PersonalSubstituteNativeGroupMembership({
+      larkAppId: APP,
+      get: async () => ({ code: 0, data: { items: [{ chat_id: 'oc_bot' }], has_more: false } }),
+      now: () => NOW,
+      log: { warn: vi.fn() },
+    });
+    const messageChats: string[] = [];
+    const discoveryTokens: Array<string | null> = [];
+    const delivered: ImUserBridgeInboundMessage[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        discoveryTokens.push(url.searchParams.get('page_token'));
+        expect(url.searchParams.get('types')).toBe('group');
+        expect(url.searchParams.get('page_size')).toBe('20');
+        return { status: 200, json: { code: 0, data: {
+          items: [
+            { chat_id: 'oc_group', chat_mode: 'group', external: false },
+            { chat_id: 'oc_topic', chat_mode: 'topic', external: false },
+            { chat_id: 'oc_bot', chat_mode: 'group', external: false },
+            { chat_id: 'oc_managed', chat_mode: 'group', external: false },
+            { chat_id: 'oc_excluded', chat_mode: 'group', external: false },
+            { chat_id: 'oc_direct', chat_mode: 'p2p', external: false },
+          ],
+          has_more: true,
+          page_token: 'must-not-follow',
+        } } };
+      }
+      const chatId = url.searchParams.get('container_id')!;
+      messageChats.push(chatId);
+      return { status: 200, json: { code: 0, data: {
+        items: chatId === 'oc_group' ? [
+          rawMessage('om_old', '/ai old', chatId, { createdAtMs: NOW - 1 }),
+          rawMessage('om_owner', '/ai owner', chatId, { senderOpenId: 'ou_owner' }),
+          rawMessage('om_bot_message', '/ai bot', chatId, { senderType: 'app', senderOpenId: 'ou_other_bot' }),
+          rawMessage('om_guest', '/ai guest', chatId),
+        ] : [],
+        has_more: false,
+      } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async message => {
+      delivered.push(message);
+    }, {
+      membership,
+      managedChatIds: () => new Set(['oc_managed']),
+      readMode: () => nativeMode({ excludedChats: ['oc_excluded'] }),
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered.map(message => message.openMessageId)).toEqual(['om_guest']));
+      expect(messageChats).not.toContain('oc_bot');
+      expect(messageChats).not.toContain('oc_managed');
+      expect(messageChats).not.toContain('oc_excluded');
+      expect(messageChats).not.toContain('oc_direct');
+      expect(persistedChatIds(store)).toEqual(['oc_group', 'oc_topic']);
+      expect(discoveryTokens.every(token => token === null)).toBe(true);
+      expect(delivered[0]).toMatchObject({ chatType: 'group', chatMode: 'group', text: '/ai guest' });
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not discover groups while centralized owner delivery is unavailable', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const get = vi.fn();
+    const membershipGet = vi.fn();
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {}, {
+      probeCapabilities: async () => ({ ...platformReady(), userAuthorizedSendAsUser: false }),
+      membership: new PersonalSubstituteNativeGroupMembership({ larkAppId: APP, get: membershipGet, log: { warn: vi.fn() } }),
+    }));
+    poller.start();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await poller.stop();
+    expect(get).not.toHaveBeenCalled();
+    expect(membershipGet).not.toHaveBeenCalled();
+  });
+
+  it('requires the group grant without changing the P2P scope bundle', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const get = vi.fn();
+    const checkScopes = vi.fn(() => ({
+      state: 'missing' as const,
+      grantedScopes: ['im:chat:read', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:write_only'],
+      missingScopes: ['im:message.group_msg:get_as_user'],
+    }));
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {}, { checkScopes }));
+    poller.start();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await poller.stop();
+    expect(get).not.toHaveBeenCalled();
+    expect(checkScopes).toHaveBeenCalledWith(APP, 'feishu', 'ou_owner', GROUP_SCOPES);
+    expect(checkScopes.mock.calls[0]![3]).not.toContain('im:message.p2p_msg:get_as_user');
+    expect(checkScopes.mock.calls[0]![3]).not.toContain('im:message.send_as_user');
+  });
+
+  it('reads at most eight chats per tick and drains the deferred FIFO on the next tick', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const chats = Array.from({ length: 12 }, (_, index) => ({
+      chat_id: `oc_${index}`, chat_mode: 'group', external: false,
+    }));
+    const messageChats: string[] = [];
+    const discoveryTokens: Array<string | null> = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        discoveryTokens.push(url.searchParams.get('page_token'));
+        return { status: 200, json: { code: 0, data: { items: chats, has_more: true, page_token: 'unused' } } };
+      }
+      messageChats.push(url.searchParams.get('container_id')!);
+      return { status: 200, json: { code: 0, data: { items: [], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {}));
+    poller.start();
+    try {
+      await eventually(() => expect(messageChats.length).toBeGreaterThanOrEqual(12));
+      expect(messageChats.slice(0, 8)).toEqual(chats.slice(0, 8).map(chat => chat.chat_id));
+      expect(messageChats.slice(8, 12)).toEqual(chats.slice(8).map(chat => chat.chat_id));
+      expect(discoveryTokens.every(token => token === null)).toBe(true);
+      expect(persistedChatIds(store)).toHaveLength(12);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('prioritizes a group whose active rank rises', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    let order = ['oc_a', 'oc_b'];
+    const messageChats: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: order.map(chat_id => ({ chat_id, chat_mode: 'group', external: false })), has_more: false,
+        } } };
+      }
+      const chatId = url.searchParams.get('container_id')!;
+      messageChats.push(chatId);
+      if (messageChats.length === 2) order = ['oc_b', 'oc_a'];
+      return { status: 200, json: { code: 0, data: { items: [], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {}));
+    poller.start();
+    try {
+      await eventually(() => expect(messageChats.length).toBeGreaterThanOrEqual(4));
+      expect(messageChats.slice(0, 4)).toEqual(['oc_a', 'oc_b', 'oc_b', 'oc_a']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('bounds transient retries and isolates a failed chat without a global backoff storm', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const delivered: string[] = [];
+    let failedAttempts = 0;
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: { items: [
+          { chat_id: 'oc_bad', chat_mode: 'group', external: false },
+          { chat_id: 'oc_good', chat_mode: 'group', external: false },
+        ], has_more: false } } };
+      }
+      if (url.searchParams.get('container_id') === 'oc_bad') {
+        failedAttempts += 1;
+        throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      }
+      return { status: 200, json: { code: 0, data: {
+        items: [rawMessage('om_good', '/ai good', 'oc_good')], has_more: false,
+      } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async message => {
+      delivered.push(message.openMessageId!);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toEqual(['om_good']));
+      expect(failedAttempts).toBe(3);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('revalidates Bot membership after a blocked discovery response', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const membership = new PersonalSubstituteNativeGroupMembership({
+      larkAppId: APP, get: async () => ({ code: 0, data: { items: [], has_more: false } }),
+      now: () => NOW, log: { warn: vi.fn() },
+    });
+    let release!: () => void;
+    const discovery = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const startedPromise = new Promise<void>(resolve => { started = resolve; });
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        started();
+        await discovery;
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
+        } } };
+      }
+      throw new Error('message read must be suppressed after the Bot joins');
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {
+      throw new Error('delivery must be suppressed after the Bot joins');
+    }, { membership }));
+    poller.start();
+    await startedPromise;
+    membership.noteBotAdded('oc_group');
+    release();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await poller.stop();
+    expect(get.mock.calls.filter(call => new URL(call[0]).pathname.endsWith('/messages'))).toHaveLength(0);
+    expect(get).toHaveBeenCalled();
+  });
+
+  it.each(['bot', 'managed'] as const)('stops the next delivery when %s exclusion appears mid-chat', async kind => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const membership = new PersonalSubstituteNativeGroupMembership({
+      larkAppId: APP, get: async () => ({ code: 0, data: { items: [], has_more: false } }),
+      now: () => NOW, log: { warn: vi.fn() },
+    });
+    const managed = new Set<string>();
+    const delivered: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let firstStarted!: () => void;
+    const started = new Promise<void>(resolve => { firstStarted = resolve; });
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
+        } } }
+        : { status: 200, json: { code: 0, data: {
+          items: [rawMessage('om_first', '/ai first'), rawMessage('om_second', '/ai second')], has_more: false,
+        } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async message => {
+      delivered.push(message.openMessageId!);
+      if (delivered.length === 1) { firstStarted(); await gate; }
+    }, { membership, managedChatIds: () => managed }));
+    poller.start();
+    await started;
+    if (kind === 'bot') membership.noteBotAdded('oc_group');
+    else managed.add('oc_group');
+    release();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await poller.stop();
+    expect(delivered).toEqual(['om_first']);
+  });
+
+  it('defers an interrupted chat after its allowlist scope is revoked without settling it', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    store.ensureOwner(APP, 'ou_owner', 0, NOW);
+    store.registerDiscoveredChats({
+      larkAppId: APP, ownerOpenId: 'ou_owner', discoveredAtMs: NOW,
+      chats: [{ chatId: 'oc_revoked', chatMode: 'group', isExternal: false }],
+    });
+    store.claimMessage(APP, 'ou_owner', 'oc_revoked', 'om_pending');
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (!url.pathname.endsWith('/chats')) throw new Error('revoked interrupted chat must not be read');
+      return { status: 200, json: { code: 0, data: { items: [], has_more: false } } };
+    });
+    const recordSettlement = vi.fn();
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {
+      throw new Error('revoked interrupted chat must not be delivered');
+    }, {
+      readMode: () => nativeMode({ chatScope: 'allowlist', chats: [] }),
+      recordPersistedSettlement: recordSettlement,
+    }));
+    poller.start();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await poller.stop();
+    expect(get).toHaveBeenCalled();
+    expect(recordSettlement).not.toHaveBeenCalled();
+    expect(store.cursor(APP, 'ou_owner', 'oc_revoked')?.pendingMessageIds.has('om_pending')).toBe(true);
+  });
+
+  it('aborts a hung delivery during stop without recording a conclusive settlement', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const startedPromise = new Promise<void>(resolve => { started = resolve; });
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
+        } } }
+        : { status: 200, json: { code: 0, data: { items: [rawMessage('om_hung', '/ai hung')], has_more: false } } };
+    });
+    const recordSettlement = vi.fn();
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {
+      started();
+      await gate;
+    }, { recordPersistedSettlement: recordSettlement }));
+    poller.start();
+    await startedPromise;
+    const stopped = await Promise.race([
+      poller.stop().then(() => true),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 200)),
+    ]);
+    release();
+    expect(stopped).toBe(true);
+    expect(recordSettlement).not.toHaveBeenCalled();
+    expect(store.cursor(APP, 'ou_owner', 'oc_group')?.pendingMessageIds.has('om_hung')).toBe(true);
+  });
+
+  it('caps a noisy chat at ten deliveries per tick and resumes its continuation', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const delivered: string[] = [];
+    const messageChats: string[] = [];
+    const pageSizes: number[] = [];
+    const continuationTokens: Array<string | null> = [];
+    const items = Array.from({ length: 12 }, (_, index) =>
+      rawMessage(`om_noisy_${index + 1}`, `/ai ${index + 1}`, 'oc_noisy', { createdAtMs: NOW + index + 1 }));
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: { items: [
+          { chat_id: 'oc_noisy', chat_mode: 'group', external: false },
+          { chat_id: 'oc_other', chat_mode: 'group', external: false },
+        ], has_more: false } } };
+      }
+      const chatId = url.searchParams.get('container_id')!;
+      messageChats.push(chatId);
+      if (chatId === 'oc_other') return { status: 200, json: { code: 0, data: { items: [], has_more: false } } };
+      const token = url.searchParams.get('page_token');
+      continuationTokens.push(token);
+      pageSizes.push(Number(url.searchParams.get('page_size')));
+      return { status: 200, json: { code: 0, data: token
+        ? { items: items.slice(10), has_more: false }
+        : { items: items.slice(0, 10), has_more: true, page_token: 'next-page' } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async message => {
+      delivered.push(message.openMessageId!);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toHaveLength(12));
+      expect(delivered.slice(0, 10)).toEqual(items.slice(0, 10).map(item => item.message_id));
+      expect(delivered.slice(10)).toEqual(['om_noisy_11', 'om_noisy_12']);
+      expect(messageChats.slice(0, 4)).toEqual(['oc_noisy', 'oc_other', 'oc_noisy', 'oc_other']);
+      expect(pageSizes.slice(0, 2)).toEqual([10, 10]);
+      expect(continuationTokens.slice(0, 2)).toEqual([null, 'next-page']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not replay a settled message after its cursor is capacity-evicted and rediscovered', async () => {
+    const dataDir = directory();
+    const store = new PersonalSubstituteNativeP2pStore(dataDir, 'group');
+    store.ensureOwner(APP, 'ou_owner', 0, NOW);
+    store.registerDiscoveredChats({
+      larkAppId: APP, ownerOpenId: 'ou_owner', discoveredAtMs: NOW,
+      chats: [{ chatId: 'oc_old', chatMode: 'group', isExternal: false }],
+    });
+    store.claimMessage(APP, 'ou_owner', 'oc_old', 'om_settled');
+    store.settleMessage(APP, 'ou_owner', 'oc_old', 'om_settled', NOW + 1);
+    recordNativeP2pSettlement(APP, 'oc_old', 'om_settled', dataDir);
+    for (let index = 0; index < 201; index += 1) {
+      store.registerDiscoveredChats({
+        larkAppId: APP, ownerOpenId: 'ou_owner', discoveredAtMs: NOW + 2 + index,
+        chats: [{ chatId: `oc_fill_${index}`, chatMode: 'group', isExternal: false }],
+      });
+    }
+    expect(persistedChatIds(store)).toHaveLength(200);
+    expect(persistedChatIds(store)).not.toContain('oc_old');
+
+    const delivered = vi.fn(async () => {});
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_old', chat_mode: 'group', external: false }], has_more: false } } }
+        : { status: 200, json: { code: 0, data: { items: [rawMessage('om_settled', '/ai settled', 'oc_old')], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, delivered, {
+      hasPersistedSettlement: (chat: string, message: string) => hasNativeP2pSettlement(APP, chat, message, dataDir),
+      recordPersistedSettlement: (chat: string, message: string) => recordNativeP2pSettlement(APP, chat, message, dataDir),
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(store.cursor(APP, 'ou_owner', 'oc_old')?.settledMessageIds.has('om_settled')).toBe(true));
+      expect(delivered).not.toHaveBeenCalled();
+    } finally {
+      await poller.stop();
+    }
+  });
+});
+
+describe('native group reply anchors', () => {
+  function inbound(chatMode: 'group' | 'topic'): ImUserBridgeInboundMessage {
+    return {
+      eventId: `native-group:om_${chatMode}`,
+      providerMessageId: `om_${chatMode}`,
+      openMessageId: `om_${chatMode}`,
+      chatId: 'oc_group', providerChatId: 'oc_group', openChatId: 'oc_group',
+      chatType: 'group', chatMode, isExternal: false,
+      ...(chatMode === 'topic' ? {
+        rootMessageId: 'om_topic_root', parentMessageId: 'om_topic_parent', threadId: 'omt_topic',
+      } : {}),
+      sender: { senderType: 'user', openId: 'ou_guest', isSelf: false },
+      mentions: [{ openId: 'ou_owner', name: 'Owner', isSelf: true }],
+      text: '@Owner /ai investigate',
+      hasAttachments: false,
+      createdAtMs: NOW,
+    };
+  }
+
+  it('opens a new topic at its own root instead of suppressing the first question', async () => {
+    const opening = inbound('topic');
+    delete opening.rootMessageId;
+    delete opening.parentMessageId;
+    const handleNewTopic = vi.fn(async (_data: unknown, ctx: any) => { ctx.ingressAdmission.admitted = true; });
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: APP,
+      resolveMode: () => nativeMode(),
+      ownsSession: () => false,
+      handleNewTopic,
+      handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+      },
+    });
+    await deliver(opening, { nativeGroup: true, self: OWNER, ownerOutboundEcho: false });
+    expect(handleNewTopic).toHaveBeenCalledOnce();
+    const ctx = handleNewTopic.mock.calls[0]![1];
+    expect(ctx.scope).toBe('thread');
+    expect(ctx.anchor).toBe('om_topic');
+    expect(ctx.substituteTrigger.personalEvidence.bridge.replyPlan.target).toEqual({
+      mode: 'thread', rootMessageId: 'om_topic',
+    });
+  });
+
+  it.each([
+    { chatMode: 'group' as const, scope: 'chat', target: { mode: 'quote', rootMessageId: 'om_group' } },
+    { chatMode: 'topic' as const, scope: 'thread', target: { mode: 'thread', rootMessageId: 'om_topic_root' } },
+  ])('keeps $chatMode delivery on the original reply anchor', async ({ chatMode, scope, target }) => {
+    const handleNewTopic = vi.fn(async (_data: unknown, ctx: any) => { ctx.ingressAdmission.admitted = true; });
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: APP,
+      resolveMode: () => nativeMode(),
+      ownsSession: () => false,
+      handleNewTopic,
+      handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+      },
+    });
+    await deliver(inbound(chatMode), { nativeGroup: true, self: OWNER, ownerOutboundEcho: false });
+    expect(handleNewTopic).toHaveBeenCalledOnce();
+    const ctx = handleNewTopic.mock.calls[0]![1];
+    expect(ctx.scope).toBe(scope);
+    expect(ctx.nativeGroupSubstituteInbound).toBe(true);
+    expect(ctx.substituteTrigger.ownerPolicy.transport).toBe('platform');
+    expect(ctx.substituteTrigger.personalEvidence.bridge.nativeGroup).toBe(true);
+    expect(ctx.substituteTrigger.personalEvidence.bridge.replyPlan.target).toEqual(target);
+  });
+});

@@ -5681,6 +5681,8 @@ export interface RoutingContext {
   personalBridgeInbound?: true;
   /** Direct user-token P2P polling on the selected private Bot. */
   nativeP2pSubstituteInbound?: true;
+  /** Direct user-token group polling; Bot-dependent chat/message reads are forbidden. */
+  nativeGroupSubstituteInbound?: true;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
   /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
@@ -8304,6 +8306,9 @@ export interface EventHandlers {
   /** Primary-only: resolve the exact canonical Session after the ordinary
    * handler crossed its local admission boundary. Absent in legacy/shadow. */
   resolveDurableSession?: (ctx: RoutingContext) => Session | undefined;
+  /** Synchronous membership observation, independent of join hooks and
+   * silent-join policy. Native intake uses it to prevent WS/poll dual ownership. */
+  observeBotMembership?: (chatId: string, larkAppId: string, member: boolean) => void;
   /** 主动开工 — 场景①: fired when this bot is added to a chat
    *  (`im.chat.member.bot.added_v1`). The daemon decides whether to auto-start
    *  based on the bot's `autoStartOnGroupJoin` toggle + allowedUser membership.
@@ -13966,6 +13971,7 @@ export function createLarkEventDispatcherRuntime(
 
   const scheduleChatGone = (eventType: string, data: any, reason: 'disbanded' | 'bot_removed'): void => {
     const chatId: unknown = data?.chat_id;
+    if (typeof chatId === 'string' && chatId) handlers.observeBotMembership?.(chatId, larkAppId, false);
     const handleChatGone = handlers.handleChatGone;
     if (typeof chatId !== 'string' || !chatId || !handleChatGone) return;
     scheduleAckSafeEvent(
@@ -14011,7 +14017,10 @@ export function createLarkEventDispatcherRuntime(
       // 时本 bot 此前若恰有该群条目（曾被移出又拉回),避免带着上轮陈旧数放行。
       // 「拉了别的 bot 进群→存量 bot 陈旧」方向无事件信号,靠「消息 @ 了别的
       // 成员时 revalidateSolo 重查人数」+ TTL 兜底。
-      if (chatIdForKey) invalidateChatStats(larkAppId, chatIdForKey);
+      if (chatIdForKey) {
+        invalidateChatStats(larkAppId, chatIdForKey);
+        handlers.observeBotMembership?.(chatIdForKey, larkAppId, true);
+      }
       scheduleAckSafeEvent(eventKey, async () => {
       try {
         const chatId: string | undefined = data?.chat_id;

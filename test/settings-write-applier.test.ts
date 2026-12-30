@@ -1958,6 +1958,29 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }
   });
 
+  it('advances an independent native group epoch on group-only edges', async () => {
+    const current = {
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      targets: [{ openId: 'ou_owner' }], enableDm: false, enableGroup: true,
+      nativeP2pEpoch: 77, nativeGroupEpoch: 100,
+    };
+    for (const testCase of [
+      { patch: { nativeGroupEpoch: 1, customPrompt: 'unchanged activation' }, advance: false },
+      { current: { ...current, enableGroup: false }, patch: { enableGroup: true }, advance: true },
+      { patch: { enableGroup: false }, advance: true },
+      { patch: { targets: [{ openId: 'ou_other' }] }, advance: true },
+      { patch: { targetBotAppId: 'cli_other' }, advance: true },
+    ]) {
+      const existing = testCase.current ?? current;
+      const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: existing }) });
+      expect((await applySettingsWrite({ personalSubstitute: testCase.patch }, deps)).ok).toBe(true);
+      const saved = composedLockedBlock(deps, 'personalSubstitute');
+      if (testCase.advance) expect(saved?.nativeGroupEpoch).toBeGreaterThan(100);
+      else expect(saved?.nativeGroupEpoch).toBe(100);
+      expect(saved?.nativeP2pEpoch).toBe(77);
+    }
+  });
+
   it('keeps the native P2P epoch stable across async validation and locked recomposition', async () => {
     const current = {
       enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
@@ -2100,7 +2123,8 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }, deps);
     expect(result).toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });
     expect(validatePersonalSubstitutePlatform).toHaveBeenCalledWith({
-      enabled: true, targetBotAppId: 'cli_target', transport: 'platform', nativeP2pEpoch: expect.any(Number),
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform',
+      nativeP2pEpoch: expect.any(Number), nativeGroupEpoch: expect.any(Number),
     });
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();

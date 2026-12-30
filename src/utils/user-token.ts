@@ -235,6 +235,10 @@ interface PendingLogin {
   scopes?: string[];
   /** 这条链接显式申请的按需权限；回调拿到后记进 token 的 onDemandScopes。 */
   onDemandScopes?: string[];
+  /** Specialized flows may intentionally drop a grant (for example, forbid
+   * send_as_user on a read-only channel). Only these exact scopes bypass the
+   * callback's ordinary anti-downgrade fence. */
+  excludedScopes?: string[];
   createdAt: number;
 }
 
@@ -526,6 +530,7 @@ function replaceTokenForApp(
   epoch?: number,
   beforeWrite?: () => boolean,
   expectedPath?: string,
+  allowedDroppedScopes?: readonly string[],
 ): TokenReplacementResult {
   const path = tokenPathForApp(appId, openId);
   const dir = dirname(path);
@@ -591,7 +596,9 @@ function replaceTokenForApp(
       // 旧 token 里随默认集带来的按需权限，后续授权不再连带申请，新 token 不带它不算降权；
       // 本人显式授权过的（记在 onDemandScopes）照样受保护——包括授权期间才拿到的那份。
       const marked = current?.token.onDemandScopes ?? [];
-      const blocking = droppedScopes.filter(scope => !ON_DEMAND_USER_SCOPES.includes(scope) || marked.includes(scope));
+      const allowedDropped = new Set(allowedDroppedScopes ?? []);
+      const blocking = droppedScopes.filter(scope => !allowedDropped.has(scope)
+        && (!ON_DEMAND_USER_SCOPES.includes(scope) || marked.includes(scope)));
       if (blocking.length > 0) {
         return {
           saved: false,
@@ -1740,7 +1747,7 @@ export function generateAuthUrl(
   openId?: string,
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
-  options: { redirectUri?: string; includeDefaultScopes?: boolean } = {},
+  options: { redirectUri?: string; includeDefaultScopes?: boolean; excludeScopes?: readonly string[] } = {},
 ): { authUrl: string; state: string; expiresAt?: number } {
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
@@ -1749,12 +1756,14 @@ export function generateAuthUrl(
   const redirectUri = options?.redirectUri ?? resolveOAuthRedirectUri();
 
   // By default, retain the ordinary login scopes and all existing user scopes.
-  // A specialized flow may omit only the default bundle; existing scopes still
-  // need to be carried forward to avoid silently downgrading its replacement token.
+  // A specialized flow may omit the default bundle or explicitly exclude a
+  // high-sensitivity grant that must never be requested on this channel.
   const includeDefaultScopes = options.includeDefaultScopes !== false;
-  const scopes = isUsableOpenId(openId)
+  const excludedScopes = new Set(options.excludeScopes ?? []);
+  const scopes = (isUsableOpenId(openId)
     ? authorizationScopes(appId, brand, extraScopes, openId, includeDefaultScopes)
-    : [...new Set([...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []), ...extraScopes])];
+    : [...new Set([...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []), ...extraScopes])])
+    .filter(scope => !excludedScopes.has(scope));
   const scope = scopes.join(' ');
   const params = new URLSearchParams({
     client_id: appId,
@@ -1783,6 +1792,7 @@ export function generateAuthUrl(
     ...(scopes.some(scope => ON_DEMAND_USER_SCOPES.includes(scope))
       ? { onDemandScopes: ON_DEMAND_USER_SCOPES.filter(scope => scopes.includes(scope)) }
       : {}),
+    ...(excludedScopes.size ? { excludedScopes: [...excludedScopes] } : {}),
     createdAt: Date.now(),
   });
   savePendingLogin(pendingLogins.get(state)!);
@@ -2493,6 +2503,8 @@ export async function handleCallbackUrlDetailed(
     const replacement = replaceTokenForApp(
       token, pending.appId, pending.brand, ownerOpenId, undefined, 'authorization', authEpoch,
       () => Date.now() - claim.pending.createdAt <= 5 * 60_000 && !authorizationCodeStateBlocked(state),
+      undefined,
+      pending.excludedScopes,
     );
     if (replacement.guardRefused) {
       return failed('❌ 授权已取消或已过期，本次没有保存。请由本人重新发起授权。', 'authorization_origin_changed');

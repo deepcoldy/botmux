@@ -1292,9 +1292,12 @@ describe('PersonalSubstituteSettingsEditor', () => {
     });
   });
 
-  it('auto-expands three-scope native DM settings in platform mode without the redundant switch', async () => {
+  it('auto-expands native platform settings with independent P2P and group readiness', async () => {
     const requiredScopes = [
       'im:chat:read', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:write_only',
+    ];
+    const groupRequiredScopes = [
+      'im:chat:read', 'im:message.group_msg:get_as_user', 'im:message.reactions:write_only',
     ];
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -1302,6 +1305,10 @@ describe('PersonalSubstituteSettingsEditor', () => {
         return Response.json({
           ok: true, state: 'ready', ready: true,
           requiredScopes, grantedScopes: requiredScopes, missingScopes: [],
+          group: {
+            state: 'ready', ready: true, requiredScopes: groupRequiredScopes,
+            grantedScopes: groupRequiredScopes, missingScopes: [],
+          },
         });
       }
       if (url.startsWith('/api/settings/personal-substitute/platform-status')) return platformResponse();
@@ -1322,6 +1329,11 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(scopes.map(node => node.props['data-scope'])).toEqual(requiredScopes);
     expect(scopes).toHaveLength(3);
     expect(scopes.some(node => node.props['data-scope'] === 'im:message.send_as_user')).toBe(false);
+    const groupStatus = renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-group-status' });
+    expect(groupStatus.props['data-native-group-state']).toBe('ready');
+    expect(groupStatus.findAll(node => typeof node.props['data-scope'] === 'string')
+      .map(node => node.props['data-scope'])).toEqual(groupRequiredScopes);
+    expect(groupStatus.findAll(node => typeof node.props['data-scope'] === 'string')).toHaveLength(3);
 
     act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-emoji' })
       .props.onChange({ currentTarget: { value: 'THUMBSUP' } }));
@@ -1330,6 +1342,99 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
       enabled: true, transport: 'platform', enableDm: true, nativeP2pEnabled: false,
     }));
+  });
+
+  it('keeps a legacy three-scope P2P grant ready while offering the missing group grant', async () => {
+    const p2pScopes = ['im:chat:read', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:write_only'];
+    const groupScopes = ['im:chat:read', 'im:message.group_msg:get_as_user', 'im:message.reactions:write_only'];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({
+          ok: true, state: 'ready', ready: true,
+          requiredScopes: p2pScopes, grantedScopes: p2pScopes, missingScopes: [],
+          group: {
+            state: 'missing', ready: false, requiredScopes: groupScopes,
+            grantedScopes: ['im:chat:read', 'im:message.reactions:write_only'],
+            missingScopes: ['im:message.group_msg:get_as_user'],
+          },
+        });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) return platformResponse();
+      return bridgeResponse([]);
+    }));
+    const { renderer } = await mountEditor(value({
+      enabled: true, transport: 'platform', enableDm: true, enableGroup: true,
+      targets: [{ openId: 'ou_owner', unionId: 'on_owner' }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-status' })
+      .props['data-native-p2p-state']).toBe('ready');
+    const group = renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-group-status' });
+    expect(group.props['data-native-group-state']).toBe('missing');
+    expect(group.findAllByProps({ 'data-scope': 'im:message.group_msg:get_as_user' })[0]!.props.className)
+      .toBe('is-unavailable');
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-group' })
+        .props.onChange({ currentTarget: { checked: false } });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-native-group-status' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-status' })
+      .props['data-native-p2p-state']).toBe('ready');
+  });
+
+  it('shows group readiness without requiring an active or granted P2P reader', async () => {
+    const p2pScopes = ['im:chat:read', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:write_only'];
+    const groupScopes = ['im:chat:read', 'im:message.group_msg:get_as_user', 'im:message.reactions:write_only'];
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({
+          ok: true, state: 'missing', ready: false,
+          requiredScopes: p2pScopes, grantedScopes: ['im:chat:read', 'im:message.reactions:write_only'],
+          missingScopes: ['im:message.p2p_msg:get_as_user'],
+          group: { state: 'ready', ready: true, requiredScopes: groupScopes, grantedScopes: groupScopes, missingScopes: [] },
+        });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) return platformResponse();
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer } = await mountEditor(value({
+      enabled: true, transport: 'platform', enableDm: false, enableGroup: true,
+      targets: [{ openId: 'ou_owner', unionId: 'on_owner' }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-native-p2p-status' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-group-status' })
+      .props['data-native-group-state']).toBe('ready');
+    expect(fetcher.mock.calls.some(([url]) => String(url)
+      .startsWith('/api/settings/personal-substitute/private-bot-p2p-status'))).toBe(true);
+  });
+
+  it.each([
+    { label: 'disabled substitute', overrides: { enabled: false, transport: 'platform' } },
+    { label: 'plugin transport', overrides: { enabled: true, transport: 'plugin', nativeP2pEnabled: true } },
+    { label: 'disabled group scene', overrides: { enabled: true, transport: 'platform', enableGroup: false } },
+    { label: 'owner without a saved Open ID', overrides: { enabled: true, transport: 'platform', targets: [{ unionId: 'on_owner' }] } },
+  ])('hides native group OAuth for $label', async ({ overrides }) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) return platformResponse();
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({ ok: true, state: 'ready', ready: true, requiredScopes: [], grantedScopes: [], missingScopes: [] });
+      }
+      return bridgeResponse([]);
+    }));
+    const { renderer } = await mountEditor(value({
+      targets: [{ openId: 'ou_owner', unionId: 'on_owner' }], ...overrides,
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-native-group-status' })).toHaveLength(0);
   });
 
   it.each([
@@ -1371,6 +1476,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(authorize.props.disabled).toBe(true);
     expect(status().props['data-native-p2p-state']).toBe('idle');
     expect(status().findAll(node => typeof node.props['data-scope'] === 'string')).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-native-group-status' })).toHaveLength(0);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-save-required' })).toBeTruthy();
     await act(async () => authorize.props.onClick());
     expect(fetcher.mock.calls.filter(([url]) => String(url)

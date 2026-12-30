@@ -641,14 +641,15 @@ describe('AI Twin settings visual evidence', () => {
   });
 });
 
-describe('AI Twin native private-Bot DM visual evidence', () => {
+describe('AI Twin native private-Bot P2P and group visual evidence', () => {
   const cases = (['light', 'dark'] as const).flatMap(theme => [
-    { scenario: 'native-ready', state: 'ready', granted: 3, theme, label: 'desktop', width: 1440, height: 1100 },
-    { scenario: 'native-unauthorized', state: 'missing', granted: 2, theme, label: 'narrow', width: 390, height: 844 },
+    { scenario: 'native-ready', state: 'ready', groupState: 'ready', granted: 3, groupGranted: 3, theme, label: 'desktop', width: 1440, height: 1100 },
+    { scenario: 'native-unauthorized', state: 'missing', groupState: 'missing', granted: 2, groupGranted: 1, theme, label: 'narrow', width: 390, height: 844 },
+    { scenario: 'native-group-upgrade', state: 'ready', groupState: 'missing', granted: 3, groupGranted: 2, theme, label: 'group-upgrade', width: 390, height: 844 },
   ] as const);
 
   it.each(cases)('renders $scenario in $theme $label without horizontal overflow', async testCase => {
-    const { scenario, state, granted, theme, width, height } = testCase;
+    const { scenario, state, groupState, granted, groupGranted, theme, width, height } = testCase;
     const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -658,8 +659,11 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
       await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
       const status = page.locator('[data-testid="personal-substitute-native-p2p-status"]');
+      const groupStatus = page.locator('[data-testid="personal-substitute-native-group-status"]');
       await status.waitFor({ state: 'visible' });
+      await groupStatus.waitFor({ state: 'visible' });
       await expect.poll(() => status.getAttribute('data-native-p2p-state')).toBe(state);
+      await expect.poll(() => groupStatus.getAttribute('data-native-group-state')).toBe(groupState);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-groupTriggerPrefixes"]').inputValue()).toBe('/group-ai');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-dmTriggerPrefixes"]').inputValue()).toBe('/dm-ai');
       expect(await page.locator('[data-action="personal-substitute-native-p2p"]').count()).toBe(0);
@@ -669,14 +673,17 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
       expect(await status.locator('[data-scope].is-ready').count()).toBe(granted);
       expect(await status.textContent()).toContain('im:message.p2p_msg:get_as_user');
       expect(await status.locator('[data-scope="im:message.send_as_user"]').count()).toBe(0);
-      expect(await status.textContent()).toContain('平台模式仅需 3 项零审批的读取/表情权限');
-      expect(await status.textContent()).toContain('复用上方中心化平台已授权的 im:message.send_as_user');
+      expect(await groupStatus.locator('[data-scope]').count()).toBe(3);
+      expect(await groupStatus.locator('[data-scope].is-ready').count()).toBe(groupGranted);
+      expect(await groupStatus.textContent()).toContain('im:message.group_msg:get_as_user');
+      expect(await groupStatus.locator('[data-scope="im:message.send_as_user"]').count()).toBe(0);
       expect(await card.textContent()).toContain('原生私聊不发送 Bot 流式/进度状态卡');
 
-      if (scenario === 'native-unauthorized') {
+      if (scenario !== 'native-ready') {
         await page.evaluate(() => { window.open = (() => null) as typeof window.open; });
-        await page.locator('[data-testid="personal-substitute-native-p2p-authorize"]').click();
-        const link = page.locator('[data-testid="personal-substitute-native-p2p-authorization-link"]');
+        const channel = scenario === 'native-group-upgrade' ? 'group' : 'p2p';
+        await page.locator(`[data-testid="personal-substitute-native-${channel}-authorize"]`).click();
+        const link = page.locator(`[data-testid="personal-substitute-native-${channel}-authorization-link"]`);
         await link.waitFor({ state: 'visible' });
         expect(await link.getAttribute('href')).toBe('https://platform.example/authorize?state=fixture');
       }

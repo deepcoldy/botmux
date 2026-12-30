@@ -78,7 +78,9 @@ import {
   missingSelfChat,
   normalizePersonalSubstituteConfig,
   nextPersonalSubstituteNativeP2pEpoch,
+  nextPersonalSubstituteNativeGroupEpoch,
   personalSubstituteNativeP2pActive,
+  personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
@@ -1161,6 +1163,13 @@ export async function applySettingsWrite(
       // unchanged active generation survives unrelated edits and restarts.
       if (isNativeActive !== wasNativeActive || (isNativeActive && nativeAuthorityChanged)) {
         merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
+      }
+      if (currentBlock.nativeGroupEpoch !== undefined) merged.nativeGroupEpoch = currentBlock.nativeGroupEpoch;
+      else delete merged.nativeGroupEpoch;
+      const wasNativeGroupActive = personalSubstituteNativeGroupActive(currentBlock as unknown as PersonalSubstituteGlobalConfig);
+      const isNativeGroupActive = personalSubstituteNativeGroupActive(merged as unknown as PersonalSubstituteGlobalConfig);
+      if (isNativeGroupActive !== wasNativeGroupActive || (isNativeGroupActive && nativeAuthorityChanged)) {
+        merged.nativeGroupEpoch = nextPersonalSubstituteNativeGroupEpoch(currentBlock.nativeGroupEpoch);
       }
       for (const [key, value] of Object.entries(incoming)) {
         if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'

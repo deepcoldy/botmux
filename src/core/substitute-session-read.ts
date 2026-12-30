@@ -1,6 +1,11 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { normalizeHistoryReadFilters } from './history-read-options.js';
+import {
+  executePersonalSubstituteNativeGroupRead,
+  type PersonalSubstituteNativeGroupContext,
+  type PersonalSubstituteNativeGroupReadDeps,
+} from './personal-substitute-native-group-read.js';
 import { readCurrentChatReadOnlyInfo, type ChatReadOnlyInfoOptions } from './chat-read-only.js';
 import { substituteReadOnlyAttachmentsRoot } from './substitute-read-only-files.js';
 import {
@@ -26,6 +31,10 @@ export interface SubstituteSessionReadContext {
   chatId: string;
   larkAppId: string;
   dataDir: string;
+  /** Authenticated owner user-token context for a native group whose Bot is not
+   * a chat member. Presence selects the direct user-token reader; no tool in
+   * that mode may fall back to the Bot-backed host reader. */
+  nativeGroup?: PersonalSubstituteNativeGroupContext;
 }
 
 export interface SubstituteSessionReadDeps {
@@ -35,6 +44,7 @@ export interface SubstituteSessionReadDeps {
     attachmentTransfer?: RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'],
   ) => Promise<RemoteRunnerSessionToolResult>;
   readChatInfo?: (appId: string, chatId: string, options: ChatReadOnlyInfoOptions) => Promise<unknown>;
+  nativeGroup?: PersonalSubstituteNativeGroupReadDeps;
 }
 
 class InputError extends Error {
@@ -257,6 +267,14 @@ export async function executeSubstituteSessionReadTool(input: {
 }): Promise<SubstituteSessionReadResult> {
   input.deps.assertCurrent();
   try {
+    if (input.context.nativeGroup) {
+      return await executePersonalSubstituteNativeGroupRead({
+        tool: input.tool,
+        arguments: input.arguments,
+        context: input.context as SubstituteSessionReadContext & { nativeGroup: PersonalSubstituteNativeGroupContext },
+        assertCurrent: input.deps.assertCurrent,
+      }, input.deps.nativeGroup);
+    }
     switch (input.tool) {
       case HOST_HISTORY_TOOL: return await history(input.arguments, input.context, input.deps);
       case HOST_QUOTED_TOOL: return await quoted(input.arguments, input.context, input.deps);

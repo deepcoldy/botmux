@@ -518,6 +518,44 @@ describe('handleCallbackUrl — attribution must be proven, never assumed', () =
     ]);
   });
 
+  it('excludes a high-sensitivity inherited grant from a restricted incremental flow', async () => {
+    files.set(perUserPath(APP, ALICE), tokenFor({
+      appId: APP,
+      brand: 'feishu',
+      openId: ALICE,
+      scope: 'offline_access im:message.send_as_user im:message.group_msg:get_as_user',
+      onDemandScopes: ['im:message.send_as_user', 'im:message.group_msg:get_as_user'],
+    }));
+    const mod = await fresh();
+    const { authUrl } = mod.generateAuthUrl(
+      APP,
+      'sec',
+      'feishu',
+      ['im:message.p2p_msg:get_as_user'],
+      ALICE,
+      undefined,
+      undefined,
+      { excludeScopes: ['im:message.send_as_user'] },
+    );
+    const scopes = new URL(authUrl).searchParams.get('scope')!.split(' ');
+    expect(scopes).not.toContain('im:message.send_as_user');
+    expect(scopes).toContain('im:message.group_msg:get_as_user');
+    expect(scopes).toContain('im:message.p2p_msg:get_as_user');
+
+    const requested = scopes.join(' ');
+    const state = new URL(authUrl).searchParams.get('state')!;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('/oauth/token')
+      ? { ok: true, json: async () => ({
+        access_token: 'AT', refresh_token: 'RT', token_type: 'Bearer',
+        expires_in: 7200, refresh_token_expires_in: 604800, scope: requested,
+      }) }
+      : { ok: true, status: 200, json: async () => ({ code: 0, data: { open_id: ALICE } }) }));
+    expect(await mod.handleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`)).toContain('✅');
+    const saved = JSON.parse(files.get(perUserPath(APP, ALICE))!);
+    expect(saved.scope).toBe(requested);
+    expect(saved.onDemandScopes).not.toContain('im:message.send_as_user');
+  });
+
   it('records an explicit /login --scope im:resource and keeps requesting it afterwards', async () => {
     const mod = await fresh();
     const { authUrl } = mod.generateAuthUrl(APP, 'sec', 'feishu', ['im:resource'], ALICE);

@@ -32103,6 +32103,22 @@ export function internalTaskWorkerBotConfig<T extends { triggerUserAuth?: import
     enabled: true, tools: ['lark-cli', 'bytedcli'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
 }
 
+export function nativeGroupReadContext(ds: DaemonSession): { ownerOpenId: string; threadId?: string } {
+  const latestPolicy = Object.values(ds.session.replyTargets ?? {})
+    .filter(entry => entry.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true)
+    .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt))
+    .at(-1)?.substituteOwnerPolicy;
+  const pendingOwner = ds.pendingSubstituteTrigger?.personalEvidence?.bridge?.nativeGroup === true
+    ? ds.pendingSubstituteTrigger.target.openId : undefined;
+  return {
+    // An empty value is deliberate fail-closed evidence: the worker must not
+    // fall back to Bot APIs when a legacy/corrupt native row lacks its owner.
+    ownerOpenId: pendingOwner ?? latestPolicy?.personalOwner?.openId
+      ?? ds.session.nativeGroupOwnerOpenId ?? '',
+    ...(ds.session.larkThreadId ? { threadId: ds.session.larkThreadId } : {}),
+  };
+}
+
 export function internalTaskWorkerInitFlags(ds: Pick<DaemonSession, 'session' | 'larkAppId'>): { internalTaskExecution?: true } {
   return Object.hasOwn(ds.session, 'internalTask')
     || hasInternalTaskWorkerSession(config.session.dataDir, ds.larkAppId, ds.session.sessionId)
@@ -33995,6 +34011,7 @@ function forkWorkerPrepared(
     structuredNoticeAck: true as const,
     chatId: ds.chatId,
     chatType: ds.chatType,
+    ...(ds.session.nativeGroupSubstitute ? { nativeGroupSubstitute: nativeGroupReadContext(ds) } : {}),
     rootMessageId: sessionAnchorId(ds),
     workingDir: cwd,
     ...(followsDefault ? { resumeInWorkingDir: true as const } : {}),
@@ -49822,8 +49839,12 @@ async function sendSubstituteOwnerFailureNotice(
   target: FrozenSessionReplyTarget | undefined,
   reply: WorkerPoolCallbacks['sessionReply'],
 ): Promise<void> {
-  // No auxiliary Bot message may expose delivery state in a personal DM.
-  if (ds.chatType === 'p2p' && ds.session.substitutePersonalBridge) return;
+  // No auxiliary Bot message may expose delivery state in a personal DM or in
+  // a native group where this Bot is deliberately absent.
+  const nativeGroup = ds.session.nativeGroupSubstitute === true
+    || ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]
+      ?.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true;
+  if (ds.session.substitutePersonalBridge && (ds.chatType === 'p2p' || nativeGroup)) return;
   const noticeUuid = `so_${createHash('sha256')
     .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
     .digest('hex').slice(0, 47)}`;
@@ -53539,6 +53560,7 @@ function forkAdoptWorkerUnmetered(
     sessionId: ds.session.sessionId,
     chatId: ds.chatId,
     chatType: ds.chatType,
+    ...(ds.session.nativeGroupSubstitute ? { nativeGroupSubstitute: nativeGroupReadContext(ds) } : {}),
     rootMessageId: sessionAnchorId(ds),
     structuredNoticeAck: true as const,
     terminalCardEpoch: ds.session.terminalCardEpoch,

@@ -117,6 +117,16 @@ export function personalSubstituteNativeP2pActive(
   return personalSubstituteTransport(config) === 'platform' || config.nativeP2pEnabled === true;
 }
 
+/** Native groups follow the existing group scene and platform transport. There
+ * is deliberately no second feature switch: group reads activate only where
+ * owner delivery already uses the centralized send_as_user grant. */
+export function personalSubstituteNativeGroupActive(
+  config: Pick<PersonalSubstituteGlobalConfig, 'enabled' | 'enableGroup' | 'transport'> | undefined,
+): boolean {
+  return config?.enabled === true && config.enableGroup !== false
+    && personalSubstituteTransport(config) === 'platform';
+}
+
 /** Native intake and owner delivery are independent choices. Platform mode
  * reuses its approved send_as_user grant; only plugin/native direct mode needs
  * the private Bot's own high-sensitivity send grant. */
@@ -201,6 +211,8 @@ export interface PersonalSubstituteGlobalConfig {
   nativeP2pEnabled?: boolean;
   /** Managed monotonic activation generation; 0/missing is the legacy draft. */
   nativeP2pEpoch?: number;
+  /** Independent group activation generation, advanced on both group edges. */
+  nativeGroupEpoch?: number;
   /** Default ON for active native P2P; never enables the poller by itself. */
   nativeP2pReactionReceipts?: boolean;
   nativeP2pReactionEmoji?: string;
@@ -228,7 +240,7 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode', 'topicGroups',
   'replyFormat', 'progressReminderSec', 'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix',
-  'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'keywords',
+  'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
   'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
   'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'tieredAccessEnabled',
@@ -363,9 +375,11 @@ export function normalizePersonalSubstituteConfig(
     && /^[A-Za-z0-9_]{1,128}$/.test(input.nativeP2pReactionEmoji.trim())
     ? input.nativeP2pReactionEmoji.trim() : undefined,
   value => { out.nativeP2pReactionEmoji = value; });
-  read('nativeP2pEpoch', typeof input.nativeP2pEpoch === 'number'
-    && Number.isSafeInteger(input.nativeP2pEpoch) && input.nativeP2pEpoch >= 0
-    ? input.nativeP2pEpoch : undefined, value => { out.nativeP2pEpoch = value; });
+  for (const key of ['nativeP2pEpoch', 'nativeGroupEpoch'] as const) {
+    read(key, typeof input[key] === 'number'
+      && Number.isSafeInteger(input[key]) && (input[key] as number) >= 0
+      ? input[key] as number : undefined, value => { out[key] = value; });
+  }
   read('ownerPresencePauseMinutes', typeof input.ownerPresencePauseMinutes === 'number'
     && Number.isSafeInteger(input.ownerPresencePauseMinutes)
     && input.ownerPresencePauseMinutes >= 0
@@ -466,14 +480,21 @@ export function personalSubstituteNativeP2pOwner(
   return openIds.size === 1 ? humans[0] : undefined;
 }
 
-export function nextPersonalSubstituteNativeP2pEpoch(current: unknown): number {
+function nextNativeEpoch(current: unknown, error: string): number {
   const previous = typeof current === 'number' && Number.isSafeInteger(current) && current >= 0 ? current : 0;
   // The settings writer evaluates its merge function once for validation and
-  // again under the write lock. A wall-clock value would make those candidates
-  // differ after an async capability probe. Equality is the only runtime check,
-  // so a deterministic monotonic generation is sufficient.
-  if (previous >= Number.MAX_SAFE_INTEGER) throw new Error('personalSubstitute_native_p2p_epoch_exhausted');
+  // again under the write lock. Equality is the only runtime check, so a
+  // deterministic monotonic generation is sufficient.
+  if (previous >= Number.MAX_SAFE_INTEGER) throw new Error(error);
   return previous + 1;
+}
+
+export function nextPersonalSubstituteNativeP2pEpoch(current: unknown): number {
+  return nextNativeEpoch(current, 'personalSubstitute_native_p2p_epoch_exhausted');
+}
+
+export function nextPersonalSubstituteNativeGroupEpoch(current: unknown): number {
+  return nextNativeEpoch(current, 'personalSubstitute_native_group_epoch_exhausted');
 }
 
 const PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR = /[\s,，]+/u;

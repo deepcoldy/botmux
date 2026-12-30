@@ -12,7 +12,8 @@ export function nativeP2pAdmissionWrite(
   const entry = session.replyTargets?.[turnId];
   const policy = entry?.substituteOwnerPolicy;
   return entry?.substituteOwnerDelivery === true
-    && (policy?.transport === 'private-bot' || policy?.personalBridge?.source?.nativeP2p === true)
+    && (policy?.transport === 'private-bot' || policy?.personalBridge?.source?.nativeP2p === true
+      || policy?.personalBridge?.source?.nativeGroup === true)
     ? { nativeP2pAdmission: { messageId: turnId } }
     : undefined;
 }
