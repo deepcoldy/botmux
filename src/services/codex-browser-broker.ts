@@ -651,6 +651,13 @@ async function loadBrowserPluginModules(root: string): Promise<BrowserPluginModu
   };
 }
 
+// The runner exits as soon as close() settles. A failing sibling must not
+// cut short the provider's EOF handshake, even if close throws synchronously.
+async function settleBrowserCleanup(...tasks: Array<() => Promise<void> | undefined>): Promise<void> {
+  const results = await Promise.allSettled(tasks.map(async task => task()));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+}
+
 interface ActiveExtension {
   tab: BrowserTab;
   turn: string;
@@ -872,8 +879,7 @@ export class CodexBrowserBroker {
     if (this.invalidation?.init === init) return this.invalidation.done;
     const modules = this.pluginModules;
     const done = Promise.resolve().then(async () => {
-      const results = await Promise.allSettled([modules?.close?.(), this.stopExtension()]);
-      for (const result of results) if (result.status === 'rejected') throw result.reason;
+      await settleBrowserCleanup(() => modules?.close?.(), () => this.stopExtension());
     }).finally(() => {
       if (this.invalidation?.done === done) this.invalidation = undefined;
       // Judge takeover by the actual runtime identity, not by init: an
@@ -1635,6 +1641,10 @@ export class CodexBrowserBroker {
       if (this.previousNodeRepl === undefined) delete (globalThis as Json).nodeRepl;
       else (globalThis as Json).nodeRepl = this.previousNodeRepl;
     }
-    await Promise.all([this.stopExtension(), this.pluginModules?.close?.(), this.authenticatedFetch?.close()]);
+    await settleBrowserCleanup(
+      () => this.stopExtension(),
+      () => this.pluginModules?.close?.(),
+      () => this.authenticatedFetch?.close(),
+    );
   }
 }

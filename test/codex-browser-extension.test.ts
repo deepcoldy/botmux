@@ -266,3 +266,24 @@ it.skipIf(process.platform === 'win32')('distinguishes a clean refusal from a fa
     await expect(broken.close()).rejects.toThrow(/^Browser extension cleanup not confirmed$/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+it.each(['reject', 'throw'])('waits for extension cleanup on shutdown after module %s', async mode => {
+  vi.useFakeTimers();
+  let released = false;
+  const h = setup(true, {
+    extensionClose: async () => {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      released = true;
+    },
+    moduleClose: () => {
+      if (mode === 'throw') throw new Error('module failed');
+      return Promise.reject(new Error('module failed'));
+    },
+  });
+  await h.call('claim_tab');
+  expect((await h.call(start)).success).toBe(true);
+  const result = broker.close().then(() => undefined, error => ({ error, released }));
+  await vi.advanceTimersByTimeAsync(200);
+  broker = undefined!;
+  expect(await result).toEqual({ error: new Error('module failed'), released: true });
+});
