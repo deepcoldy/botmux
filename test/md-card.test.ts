@@ -313,6 +313,40 @@ describe('buildCardBodyElements', () => {
     ]);
   });
 
+  it.each([
+    ['1.', '   ', '2. next'],
+    ['1. 2.', '      ', '2. next'],
+    ['1) 3. +', '        ', '2) next'],
+    ['- 2.', '     ', '- next'],
+    ['1.\t2.', '       ', '2. next'],
+  ])('keeps same-line numbering %s before a lifted code fence', (markers, indent, next) => {
+    const input = [markers + ' ```js', indent + '  run();', indent + '```', next].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([
+      { tag: 'markdown', content: markers },
+      { tag: 'markdown', content: '```js\n  run();\n```' },
+      { tag: 'markdown', content: next },
+    ]);
+  });
+
+  it('keeps same-line numbering on consecutive nested fences, including an empty one', () => {
+    const input = ['1. 2. ~~~js', '      run();', '      ~~~', '   3. ```', '      ```', '2. next'].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([
+      { tag: 'markdown', content: '1. 2.' },
+      { tag: 'markdown', content: '~~~js\nrun();\n~~~' },
+      { tag: 'markdown', content: '3.' },
+      { tag: 'markdown', content: '```\n```' },
+      { tag: 'markdown', content: '2. next' },
+    ]);
+  });
+
+  it('keeps same-line numbering before indented code without copying a marker from the code', () => {
+    expect(buildCardBodyElements('1. 2.     3. literal\n2. next')).toEqual([
+      { tag: 'markdown', content: '1. 2.' },
+      { tag: 'markdown', content: '```\n3. literal\n```' },
+      { tag: 'markdown', content: '2. next' },
+    ]);
+  });
+
   it('keeps code-only list items and empty code fences', () => {
     expect(buildCardBodyElements('- ```js\n  run();\n  ```\n- ```\n  ```')).toEqual([
       { tag: 'markdown', content: '```js\nrun();\n```' },
