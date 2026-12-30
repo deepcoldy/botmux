@@ -9977,6 +9977,7 @@ export const zh = {
   'nativeOwnerSend.err.confirmationStale': '预览已过期或与当前内容不一致，请重新预览确认。',
   'nativeOwnerSend.err.inProgress': '该条消息正在发送中，请勿重复点击。',
   'nativeOwnerSend.err.confirmationCapacity': '当前待确认或发送中的操作过多，请先完成或重试已有操作，再创建新预览。',
+  'nativeOwnerSend.err.channelSwitchBlocked': '该草稿此前在另一通道发出但回执不确定，10 分钟去重窗口内禁止切换通道重发以免飞书重复投递；请先核对群内消息、恢复原通道或复制草稿。',
   'nativeOwnerSend.err.targetBotMissing': '所选目标 Bot 不在该群实时成员列表中，已阻止误投。',
   'nativeOwnerSend.err.selfBotIdentityUnknown': '尚未获取到当前源 Bot 自身身份（open_id），为防误向自身派单已暂禁 @Bot 派单；可改用「在原话题回复」或复制草稿。',
   'nativeOwnerSend.err.platformCrossAppDispatchUnsupported': '当前平台通道与该 Bot 分属不同飞书应用，无法跨应用安全核验目标 Bot 身份，已阻止 @Bot 派单。请前往 Bot 设置为当前私有 Bot 授权 im:message.send_as_user 后直连派单，或改用「在原话题回复」/ 复制草稿。',

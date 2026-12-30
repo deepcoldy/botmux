@@ -192,6 +192,8 @@ beforeAll(async () => {
         items: [
           { botId: 'ou_demo_sender_bot', botName: '研发助手' },
           { botId: 'ou_bot_reviewer', botName: '评审助手' },
+          { botId: 'ou_bot_dup_a', botName: '同名助手' },
+          { botId: 'ou_bot_dup_b', botName: '同名助手' },
         ],
         hasMore: false,
       },
@@ -224,6 +226,7 @@ beforeAll(async () => {
     noteOwnerMessageAliases: () => {},
     listLocalDaemons: async () => [
       { botAppId: 'cli_bot_reviewer', ipcPort: 49990, botName: '评审助手' },
+      { botAppId: 'cli_bot_dup_a', ipcPort: 49991, botName: '同名助手' },
     ],
     readDaemonOwner: () => ({ openId: 'ou_demo_owner_reviewer', unionId: 'on_demo_owner' }),
     queryDaemonAck: async (_daemon, messageId) => ({
@@ -420,6 +423,8 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(initialDraft).toContain('排查结论');
       expect(initialDraft).not.toContain('INTERNAL_THOUGHT_SHOULD_NEVER_BE_COPIED');
       expect(initialDraft).not.toContain('1,820 tokens');
+      expect(initialDraft).not.toContain('已选择');
+      expect(initialDraft).not.toContain('继续或停止');
 
       // Preview origin-topic reply -> zero outbound sends; then cancel -> still zero sends!
       await panel.locator('[data-action="nos-preview-send"]').click();
@@ -435,11 +440,19 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       await useDraftBtn.click();
       await panel.waitFor({ state: 'visible' });
       await panel.locator('input[type="radio"][value="dispatch_group_bot"]').check();
+      const targetBotSelect = panel.locator('[data-input="nos-target-bot"]');
+      const optionTexts = await targetBotSelect.locator('option').allTextContents();
+      // Same-name bots MUST be distinguishable in selector by targetBotId!
+      expect(optionTexts.some(t => t.includes('同名助手') && t.includes('ou_bot_dup_a'))).toBe(true);
+      expect(optionTexts.some(t => t.includes('同名助手') && t.includes('ou_bot_dup_b'))).toBe(true);
+      await targetBotSelect.selectOption('ou_bot_reviewer');
       await textarea.fill('请评审助手复核退避改造与单测结果，确认无误后推进合并。');
       await panel.locator('[data-action="nos-preview-send"]').click();
       const previewCard = panel.locator('[data-testid="native-owner-send-preview"]');
       await previewCard.waitFor({ state: 'visible' });
-      expect(await previewCard.locator('[data-nos-preview-mention]').textContent()).toContain('@评审助手');
+      const mentionText = await previewCard.locator('[data-nos-preview-mention]').textContent();
+      expect(mentionText).toContain('@评审助手');
+      expect(mentionText).toContain('ou_bot_reviewer');
       expect(sentCalls).toHaveLength(0);
 
       await panel.locator('[data-action="nos-confirm-send"]').click();
@@ -450,6 +463,20 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(await resultCard.locator('[data-nos-ack-status="consumed"]').isVisible()).toBe(true);
       await snap('03-session-history-dispatch-ack.png', '[data-testid="session-history-shell"]');
 
+      // 2a-bis. Selecting same-name Bot ou_bot_dup_b displays exact targetBotId in preview and NEVER borrows cli_bot_dup_a's ACK!
+      await targetBotSelect.selectOption('ou_bot_dup_b');
+      await textarea.fill('定向派单给同名助手 B 验证真实身份区分与未确认回执。');
+      await panel.locator('[data-action="nos-preview-send"]').click();
+      await previewCard.waitFor({ state: 'visible' });
+      const dupMentionText = await previewCard.locator('[data-nos-preview-mention]').textContent();
+      expect(dupMentionText).toContain('@同名助手');
+      expect(dupMentionText).toContain('ou_bot_dup_b');
+      await panel.locator('[data-action="nos-confirm-send"]').click();
+      await resultCard.waitFor({ state: 'visible' });
+      expect(sentCalls).toHaveLength(2);
+      expect(sentCalls[1]?.mentions).toEqual([{ openId: 'ou_bot_dup_b', name: '同名助手' }]);
+      expect(await resultCard.locator('[data-nos-ack-status="unconfirmed_timeout"]').isVisible()).toBe(true);
+
       // 2b. Uncertain network receipt -> simulated daemon restart -> original preview retry reuses exact same Feishu uuid!
       await textarea.fill('验证不确定回执后重启守护进程并沿用原请求键重试。');
       await panel.locator('input[type="radio"][value="reply_origin_topic"]').check();
@@ -459,17 +486,17 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       await panel.locator('[data-action="nos-confirm-send"]').click();
       const retryBtn = panel.locator('[data-action="nos-retry-same-request"]');
       await retryBtn.waitFor({ state: 'visible' });
-      expect(sentCalls).toHaveLength(2);
-      const uncertainUuid = sentCalls[1]?.providerUuid;
+      expect(sentCalls).toHaveLength(3);
+      const uncertainUuid = sentCalls[2]?.providerUuid;
       expect(uncertainUuid).toMatch(/^bm1_[a-f0-9]{46}$/);
 
       // Wipe in-memory service state (simulating daemon restart sharing tempDir ledger).
       restartOwnerSendService();
       await retryBtn.click();
       await resultCard.waitFor({ state: 'visible' });
-      expect(sentCalls).toHaveLength(3);
-      expect(sentCalls[2]?.clientRequestId).toBe(sentCalls[1]?.clientRequestId);
-      expect(sentCalls[2]?.providerUuid).toBe(uncertainUuid);
+      expect(sentCalls).toHaveLength(4);
+      expect(sentCalls[3]?.clientRequestId).toBe(sentCalls[2]?.clientRequestId);
+      expect(sentCalls[3]?.providerUuid).toBe(uncertainUuid);
 
       // 2c. Cross-app platform @Bot dispatch blocked -> renders clear guidance + Bot Settings link, 0 POSTs, draft stays editable/copyable!
       await panel.locator('input[type="radio"][value="dispatch_group_bot"]').check();
@@ -481,13 +508,14 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(await crossAppBanner.textContent()).toContain('不同飞书应用');
       expect(await crossAppBanner.locator('[data-action="nos-open-settings-from-error"]').isVisible()).toBe(true);
       expect(await panel.locator('[data-action="nos-copy-draft"]').isEnabled()).toBe(true);
-      expect(sentCalls).toHaveLength(3);
+      expect(sentCalls).toHaveLength(4);
 
-      // 2d. Localized card draft extraction in English UI matches rendered card, preserves edited draft across locale switch, and updates only on explicit re-click!
+      // 2d. Localized card draft extraction in English UI matches rendered card, filters button labels, preserves edited draft across locale switch, and updates only on explicit re-click!
       await page.locator('[data-set-locale="en"]').click();
       const bilingualRow = page.locator('[data-message-id="om_ai_bilingual_300"]');
       await bilingualRow.waitFor({ state: 'visible' });
       expect(await bilingualRow.textContent()).toContain('English bilingual diagnosis: gateway connection pool is healthy.');
+      expect(await bilingualRow.textContent()).toContain('Open terminal');
       expect(await bilingualRow.textContent()).not.toContain('中文双语排查结论');
 
       const bilingualUseDraftBtn = page.locator('[data-action="use-as-owner-draft"][data-source-message-id="om_ai_bilingual_300"]');
@@ -507,10 +535,10 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       await expect.poll(() => bilingualRow.textContent()).toContain('中文双语排查结论：网关连接池已恢复正常。');
       expect(await textarea.inputValue()).toBe('Owner customized English draft before locale toggle');
 
-      // Explicitly clicking "用作草稿" after switching to zh reloads Chinese visible card text!
+      // Explicitly clicking "用作草稿" after switching to zh reloads Chinese visible card text (excluding button label)!
       await bilingualUseDraftBtn.click();
       await expect.poll(() => textarea.inputValue()).toBe('中文双语排查结论：网关连接池已恢复正常。');
-      expect(sentCalls).toHaveLength(3);
+      expect(sentCalls).toHaveLength(4);
 
       // 3. Toggle switch OFF -> reload confirms persisted OFF -> Session History preserves editable & copyable draft fallback with zero sends!
       await page.locator('[data-tab="bot-settings"]').click();
@@ -528,7 +556,7 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(await panel.locator('[data-action="nos-preview-send"]').isDisabled()).toBe(true);
       expect(await panel.locator('[data-action="nos-copy-draft"]').isEnabled()).toBe(true);
       await textarea.fill('开关关闭时仍可自由编辑并复制草稿手动发送。');
-      expect(sentCalls).toHaveLength(3);
+      expect(sentCalls).toHaveLength(4);
       await snap('04-session-history-disabled-fallback.png', '[data-testid="session-history-shell"]');
 
       expect(pageErrors).toEqual([]);

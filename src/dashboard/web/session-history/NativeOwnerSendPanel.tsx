@@ -48,6 +48,8 @@ function errorLabel(code: string, tr: ReturnType<typeof useT>): string {
       return tr('nativeOwnerSend.err.inProgress');
     case 'confirmation_capacity_exceeded':
       return tr('nativeOwnerSend.err.confirmationCapacity');
+    case 'channel_switch_blocked_uncertain_operation':
+      return tr('nativeOwnerSend.err.channelSwitchBlocked');
     case 'target_bot_not_in_chat':
       return tr('nativeOwnerSend.err.targetBotMissing');
     case 'self_bot_identity_unknown':
@@ -59,6 +61,7 @@ function errorLabel(code: string, tr: ReturnType<typeof useT>): string {
       return tr('nativeOwnerSend.err.targetBotBindingUnavailable');
     case 'mention_bot_ambiguous':
       return tr('nativeOwnerSend.err.targetBotAmbiguous');
+    case 'echo_evidence_unavailable':
     case 'provenance_unavailable':
     case 'native_owner_send_ledger_unavailable':
       return tr('nativeOwnerSend.err.storageUnavailable');
@@ -352,7 +355,11 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
         outcomeUnknown?: boolean;
       }) | null;
       if (!res.ok || body?.ok !== true) {
-        const isUncertain = (body?.outcomeUnknown === true && body?.error !== 'confirmation_repreview_required')
+        const isUncertain = (
+          body?.outcomeUnknown === true
+          && body?.error !== 'confirmation_repreview_required'
+          && body?.error !== 'channel_switch_blocked_uncertain_operation'
+        )
           || res.status === 502
           || res.status === 504;
         if (isUncertain) {
@@ -555,8 +562,8 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
               >
                 {context.targetBots.map(bot => (
                   <option key={bot.targetBotId} value={bot.targetBotId}>
-                    {bot.displayName}
-                    {bot.sameMachineAckSupported ? ` (${tr('nativeOwnerSend.ackSupportedTag')})` : ''}
+                    {bot.displayName} ({bot.targetBotId})
+                    {bot.sameMachineAckSupported ? ` · ${tr('nativeOwnerSend.ackSupportedTag')}` : ''}
                   </option>
                 ))}
               </select>
@@ -629,7 +636,19 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
             <div>
               <dt>{tr('nativeOwnerSend.previewMention')}</dt>
               <dd data-nos-preview-mention>
-                {preview.explicitMentionText ?? tr('nativeOwnerSend.previewMentionNone')}
+                {preview.target.targetBot ? (
+                  <>
+                    {preview.explicitMentionText ?? `@${preview.target.targetBot.displayName}`}
+                    {' '}
+                    <code>({preview.target.targetBot.targetBotId})</code>
+                    {preview.target.targetBot.localBotAppId ? (
+                      <>
+                        {' · '}
+                        <code>{preview.target.targetBot.localBotAppId}</code>
+                      </>
+                    ) : null}
+                  </>
+                ) : (preview.explicitMentionText ?? tr('nativeOwnerSend.previewMentionNone'))}
               </dd>
             </div>
           </dl>
@@ -687,6 +706,12 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
               {result.mode === 'dispatch_group_bot'
                 ? tr('nativeOwnerSend.sentDispatchHeadline', { bot: result.targetBot?.displayName ?? '' })
                 : tr('nativeOwnerSend.sentTopicHeadline')}
+              {result.mode === 'dispatch_group_bot' && result.targetBot?.targetBotId ? (
+                <>
+                  {' '}
+                  <code>({result.targetBot.targetBotId})</code>
+                </>
+              ) : null}
             </strong>
             <span className="nos-result-id">
               {tr('nativeOwnerSend.feishuMessageIdLabel')}: <code>{result.messageId}</code>

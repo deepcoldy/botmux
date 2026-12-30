@@ -308,6 +308,7 @@ describe('nativeOwnerSendEnabled tri-state policy & server-side enforcement', ()
       larkAppId: 'cli_sub',
       larkAppSecret: 'sec',
       cliId: 'claude-code',
+      model: 'fixture',
       nativeOwnerSendEnabled: false,
       allowedUsers: ['ou_owner'],
     } as any;
@@ -338,6 +339,16 @@ describe('nativeOwnerSendEnabled tri-state policy & server-side enforcement', ()
       targets: [{ openId: 'ou_owner' }],
     });
     expect(pluginAllowed).toEqual({ ok: true });
+
+    const pluginGroupOnlyAllowed = validatePersonalSubstituteTargetBot(disabledBot, {
+      enabled: true,
+      targetBotAppId: 'cli_sub',
+      transport: 'plugin',
+      enableDm: false,
+      nativeP2pEnabled: false,
+      targets: [{ openId: 'ou_owner' }],
+    });
+    expect(pluginGroupOnlyAllowed).toEqual({ ok: true });
   });
 
   it('stops PersonalSubstituteNativeP2pPoller when target Bot has nativeOwnerSendEnabled set to false', async () => {

@@ -255,6 +255,10 @@ interface StoredConfirmation {
   state: 'pending' | 'in_flight' | 'succeeded' | 'uncertain';
   /** RAM mirror of the durable claim timestamp, used to recover stale leases in this process. */
   inFlightClaimedAt?: number;
+  /** Unique per-invocation claim ID owning the current RAM `in_flight` state. */
+  inFlightOwnerId?: string;
+  /** State to restore if an in-memory pre-claim check stalls past lease before any durable claim or POST. */
+  ramPreClaimRestoreState?: 'pending' | 'uncertain';
   appId: string;
   sessionId: string;
   ownerOpenId: string;
@@ -418,31 +422,29 @@ function computeOperationKey(input: {
   appId: string;
   sessionId: string;
   ownerOpenId: string;
-  ownerUnionId?: string;
-  channel: NativeOwnerSendChannel;
   mode: NativeOwnerSendMode;
   chatId: string;
   originRootMessageId?: string;
   targetBotId?: string;
   targetBotName?: string;
-  platformAppId?: string;
-  platformBotId?: string;
   safeBodyText: string;
 }): string {
+  // Channel-agnostic logical operation key: prevents switching between
+  // `private-bot` and `platform` after an uncertain attempt from minting a
+  // second clientRequestId/uuid for the exact same logical send.
+  // Intentionally omits `ownerUnionId` because `appId + ownerOpenId` already
+  // uniquely identifies the owner in that Feishu app, and `ownerUnionId` may
+  // transition `undefined -> on_*` when switching from `private-bot` to `platform`.
   return createHash('sha256').update(JSON.stringify([
-    'native-owner-send-op-v1',
+    'native-owner-send-op-v2',
     input.appId,
     input.sessionId,
     input.ownerOpenId,
-    input.ownerUnionId ?? '',
-    input.channel,
     input.mode,
     input.chatId,
     input.originRootMessageId ?? '',
     input.targetBotId ?? '',
     input.targetBotName ?? '',
-    input.platformAppId ?? '',
-    input.platformBotId ?? '',
     input.safeBodyText,
   ])).digest('hex');
 }
@@ -498,6 +500,11 @@ function computePayloadDigest(input: {
 }
 
 function sessionScopeAndRoot(session: Session): { scope: 'thread' | 'chat'; rootMessageId?: string } {
+  // Chat-scoped sessions may carry an audit seed in `rootMessageId` that is
+  // NOT an actual Feishu thread root; never treat it as `reply_origin_topic`.
+  if (session.scope === 'chat') {
+    return { scope: 'chat' };
+  }
   const root = nonEmptyString(session.rootMessageId);
   if (root && MESSAGE_ID_RE.test(root)) {
     return { scope: 'thread', rootMessageId: root };
@@ -527,6 +534,7 @@ function mapSendFailureStatus(code: string, providerAttempted: boolean): number 
     || code === 'target_bot_binding_unavailable'
     || code === 'platform_cross_app_bot_dispatch_unsupported'
     || code === 'self_bot_identity_unknown'
+    || code === 'channel_switch_blocked_uncertain_operation'
   ) {
     return 409;
   }
@@ -587,10 +595,13 @@ export class NativeOwnerSendService {
       || now - claimedAt > NATIVE_OWNER_SEND_IN_FLIGHT_LEASE_MS
       || now < claimedAt - 30_000;
     if (stale) {
-      // Durable lease recovery also applies to this process: an old unresolved
-      // promise must not monopolize capacity or block the same-key retry forever.
-      record.state = 'uncertain';
+      // If the invocation stalled in pre-claim checks (before durable claim /
+      // provider POST), restore its prior state rather than turning a fresh
+      // pending ticket into a phantom 10-minute uncertain block.
+      record.state = record.ramPreClaimRestoreState ?? 'uncertain';
       delete record.inFlightClaimedAt;
+      delete record.inFlightOwnerId;
+      delete record.ramPreClaimRestoreState;
     }
   }
 
@@ -1053,23 +1064,37 @@ export class NativeOwnerSendService {
       appId: bot.larkAppId,
       sessionId,
       ownerOpenId: owner.openId,
-      ownerUnionId: owner.unionId,
-      channel,
       mode: parsed.mode,
       chatId,
       originRootMessageId: resolved.rootMessageId,
       targetBotId: verifiedTargetBot?.targetBotId,
       targetBotName: verifiedTargetBot?.displayName,
-      platformAppId: verifiedTargetBot?.platformAppId,
-      platformBotId: verifiedTargetBot?.platformBotId,
       safeBodyText,
     });
     // Reuse the original clientRequestId & immutable retention deadline when an
     // active uncertain/in_flight/succeeded attempt for this exact logical
     // operation already exists (including across daemon restarts). Never
-    // extends the 10-minute window and never auto-sends.
-    const existingOp = this.findInMemoryActiveOperation(operationKey, now)
-      ?? this.ledger?.findActiveByOperation(operationKey, now);
+    // extends the 10-minute window and never auto-sends. Prefer an authoritative
+    // durable `succeeded` receipt over stale RAM `uncertain` so another instance's
+    // settlement unblocks idempotent replay.
+    const ramOp = this.findInMemoryActiveOperation(operationKey, now);
+    const diskOp = this.ledger?.findActiveByOperation(operationKey, now);
+    const existingOp = diskOp?.state === 'succeeded'
+      ? diskOp
+      : (ramOp?.state === 'succeeded' ? ramOp : (diskOp ?? ramOp));
+    if (existingOp && existingOp.state !== 'succeeded' && existingOp.channel !== channel) {
+      // Feishu uuid dedupe does NOT span different calling apps/channels.
+      // Explicitly block cross-channel re-preview/resend while the prior
+      // uncertain/in-flight attempt is still within its immutable 10m window.
+      throw new NativeOwnerSendError('channel_switch_blocked_uncertain_operation', 409, {
+        providerAttempted: false,
+        outcomeUnknown: true,
+        existingChannel: existingOp.channel,
+        requestedChannel: channel,
+        clientRequestId: existingOp.clientRequestId,
+        retentionExpiresAt: existingOp.retentionExpiresAt,
+      });
+    }
     if (!existingOp && this.ledger) {
       let atCapacity = false;
       try {
@@ -1280,6 +1305,24 @@ export class NativeOwnerSendService {
           };
         }
         // Persisted uncertain attempt across daemon restart: never persisted plaintext on disk.
+        // Reject stale reply_origin_topic tickets whose live session is chat-scope or moved.
+        if (persisted.mode === 'reply_origin_topic') {
+          const liveSession = this.deps.findSession(persisted.sessionId);
+          const { scope: liveScope, rootMessageId: liveRoot } = liveSession
+            ? sessionScopeAndRoot(liveSession)
+            : { scope: 'chat' as const, rootMessageId: undefined };
+          if (
+            !liveSession
+            || (liveSession.larkAppId && liveSession.larkAppId !== persisted.appId)
+            || nonEmptyString(liveSession.chatId) !== persisted.chatId
+            || liveScope !== 'thread'
+            || !liveRoot
+            || liveRoot !== persisted.originRootMessageId
+          ) {
+            this.ledger.revokeTicket(tokenHash, this.now());
+            throw new NativeOwnerSendError('session_not_current', 409, { providerAttempted: false });
+          }
+        }
         // Require verified source Bot self open_id before retrying any @Bot dispatch ticket.
         if (persisted.mode === 'dispatch_group_bot') {
           const selfBotOpenId = this.resolveSelfBotOpenId();
@@ -1394,7 +1437,22 @@ export class NativeOwnerSendService {
     if (record.state === 'in_flight') {
       throw new NativeOwnerSendError('send_in_progress', 409, { providerAttempted: false });
     }
+    const assertReplayIdentity = (appId: string, ownerOpenId: string, ownerUnionId?: string): void => {
+      const liveBot = this.deps.readBot();
+      if (!liveBot || liveBot.larkAppId !== appId || liveBot.apiOnly === true) {
+        throw new NativeOwnerSendError('session_not_current', 409, { providerAttempted: false });
+      }
+      const liveOwner = this.deps.readOwner();
+      if (
+        liveOwner.state !== 'resolved'
+        || liveOwner.openId !== ownerOpenId
+        || (ownerUnionId && liveOwner.unionId !== ownerUnionId)
+      ) {
+        throw new NativeOwnerSendError('owner_changed', 409, { providerAttempted: false });
+      }
+    };
     if (record.state === 'succeeded' && record.messageId) {
+      assertReplayIdentity(record.appId, record.ownerOpenId, record.ownerUnionId);
       const ack = record.mode === 'dispatch_group_bot'
         ? await this.observeAck({
             appId: record.appId,
@@ -1427,27 +1485,36 @@ export class NativeOwnerSendService {
         ack,
       };
     }
-    // If RAM still shows `uncertain` (or `pending`) after another instance
-    // already settled this logical operation on disk, replay that authoritative
-    // durable receipt BEFORE running mutable authority checks (matching
-    // post-restart behavior even if the switch was later toggled off).
+    // If RAM still shows `uncertain` after another instance already settled
+    // this logical operation on disk, replay that authoritative durable receipt
+    // BEFORE running mutable switch checks (matching post-restart behavior even
+    // if the switch was later toggled off), while still verifying bot/owner identity.
     if (this.ledger && record.state === 'uncertain') {
-      let latestPersisted: ReturnType<NativeOwnerSendLedger['findByTicket']>;
+      let latestSettled: DurableOwnerSendRecord | undefined;
       try {
-        latestPersisted = this.ledger.findByTicket(tokenHash, this.now());
+        const byTicket = this.ledger.findByTicket(tokenHash, this.now());
+        if (byTicket?.record.state === 'succeeded' && byTicket.record.messageId) {
+          latestSettled = byTicket.record;
+        } else {
+          const byOp = this.ledger.findActiveByOperation(record.operationKey, this.now());
+          if (byOp?.state === 'succeeded' && byOp.messageId) {
+            latestSettled = byOp;
+          }
+        }
       } catch {
-        latestPersisted = undefined;
+        latestSettled = undefined;
       }
-      if (latestPersisted?.record.state === 'succeeded' && latestPersisted.record.messageId) {
-        const settled = latestPersisted.record;
+      if (latestSettled?.messageId) {
+        assertReplayIdentity(record.appId, record.ownerOpenId, record.ownerUnionId);
         record.state = 'succeeded';
-        record.messageId = settled.messageId;
-        record.providerClientRequestId = settled.clientRequestId;
+        record.messageId = latestSettled.messageId;
+        record.channel = latestSettled.channel;
+        record.providerClientRequestId = latestSettled.clientRequestId;
         const ack = record.mode === 'dispatch_group_bot'
           ? await this.observeAck({
               appId: record.appId,
               chatId: record.chatId,
-              messageId: settled.messageId!,
+              messageId: latestSettled.messageId,
               ownerOpenId: record.ownerOpenId,
               ownerUnionId: record.ownerUnionId,
               targetBotName: record.targetBot?.displayName,
@@ -1459,10 +1526,10 @@ export class NativeOwnerSendService {
         return {
           sent: true,
           replayed: true,
-          messageId: settled.messageId!,
-          channel: record.channel,
+          messageId: latestSettled.messageId,
+          channel: latestSettled.channel,
           mode: record.mode,
-          clientRequestId: settled.clientRequestId,
+          clientRequestId: latestSettled.clientRequestId,
           chatId: record.chatId,
           ...(record.originRootMessageId ? { originRootMessageId: record.originRootMessageId } : {}),
           ...(record.targetBot ? {
@@ -1514,8 +1581,11 @@ export class NativeOwnerSendService {
       ) {
         throw Object.assign(new Error('session_not_current'), { code: 'session_not_current' });
       }
-      const { rootMessageId: liveRoot } = sessionScopeAndRoot(liveSession);
-      if (record.mode === 'reply_origin_topic' && liveRoot !== record.originRootMessageId) {
+      const { scope: liveScope, rootMessageId: liveRoot } = sessionScopeAndRoot(liveSession);
+      if (
+        record.mode === 'reply_origin_topic'
+        && (liveScope !== 'thread' || !liveRoot || liveRoot !== record.originRootMessageId)
+      ) {
         throw Object.assign(new Error('session_not_current'), { code: 'session_not_current' });
       }
       if (record.mode === 'dispatch_group_bot' && record.targetBot) {
@@ -1547,9 +1617,124 @@ export class NativeOwnerSendService {
       throw new NativeOwnerSendError(code, mapSendFailureStatus(code, false), { providerAttempted: false });
     }
 
+    const existingActiveRam = this.findInMemoryActiveOperation(record.operationKey, this.now());
+    if (existingActiveRam && existingActiveRam.confirmationToken !== record.confirmationToken) {
+      let diskSettled: DurableOwnerSendRecord | undefined;
+      if (existingActiveRam.state !== 'succeeded' && this.ledger) {
+        try {
+          const byOp = this.ledger.findActiveByOperation(record.operationKey, this.now());
+          if (byOp?.state === 'succeeded' && byOp.messageId) {
+            diskSettled = byOp;
+          }
+        } catch {
+          diskSettled = undefined;
+        }
+      }
+      if (diskSettled?.messageId) {
+        record.state = 'succeeded';
+        record.messageId = diskSettled.messageId;
+        record.channel = diskSettled.channel;
+        record.providerClientRequestId = diskSettled.clientRequestId;
+        if (existingActiveRam.state !== 'in_flight') {
+          existingActiveRam.state = 'succeeded';
+          existingActiveRam.messageId = diskSettled.messageId;
+          existingActiveRam.channel = diskSettled.channel;
+          existingActiveRam.providerClientRequestId = diskSettled.clientRequestId;
+        }
+        const ack = record.mode === 'dispatch_group_bot'
+          ? await this.observeAck({
+              appId: record.appId,
+              chatId: record.chatId,
+              messageId: diskSettled.messageId,
+              ownerOpenId: record.ownerOpenId,
+              ownerUnionId: record.ownerUnionId,
+              targetBotName: record.targetBot?.displayName,
+              targetBotAppId: record.targetBot?.localBotAppId,
+              signal: options.signal,
+              singleShot: true,
+            })
+          : null;
+        return {
+          sent: true,
+          replayed: true,
+          messageId: diskSettled.messageId,
+          channel: diskSettled.channel,
+          mode: record.mode,
+          clientRequestId: diskSettled.clientRequestId,
+          chatId: record.chatId,
+          ...(record.originRootMessageId ? { originRootMessageId: record.originRootMessageId } : {}),
+          ...(record.targetBot ? {
+            targetBot: {
+              targetBotId: record.targetBot.targetBotId,
+              displayName: record.targetBot.displayName,
+              ...(record.targetBot.localBotAppId ? { localBotAppId: record.targetBot.localBotAppId } : {}),
+            },
+          } : {}),
+          ack,
+        };
+      }
+      if (existingActiveRam.state === 'succeeded' && existingActiveRam.messageId) {
+        record.state = 'succeeded';
+        record.messageId = existingActiveRam.messageId;
+        record.channel = existingActiveRam.channel;
+        record.providerClientRequestId = existingActiveRam.providerClientRequestId ?? existingActiveRam.clientRequestId;
+        const ack = record.mode === 'dispatch_group_bot'
+          ? await this.observeAck({
+              appId: record.appId,
+              chatId: record.chatId,
+              messageId: existingActiveRam.messageId,
+              ownerOpenId: record.ownerOpenId,
+              ownerUnionId: record.ownerUnionId,
+              targetBotName: record.targetBot?.displayName,
+              targetBotAppId: record.targetBot?.localBotAppId,
+              signal: options.signal,
+              singleShot: true,
+            })
+          : null;
+        return {
+          sent: true,
+          replayed: true,
+          messageId: existingActiveRam.messageId,
+          channel: existingActiveRam.channel,
+          mode: record.mode,
+          clientRequestId: existingActiveRam.providerClientRequestId ?? existingActiveRam.clientRequestId,
+          chatId: record.chatId,
+          ...(record.originRootMessageId ? { originRootMessageId: record.originRootMessageId } : {}),
+          ...(record.targetBot ? {
+            targetBot: {
+              targetBotId: record.targetBot.targetBotId,
+              displayName: record.targetBot.displayName,
+              ...(record.targetBot.localBotAppId ? { localBotAppId: record.targetBot.localBotAppId } : {}),
+            },
+          } : {}),
+          ack,
+        };
+      }
+      if (existingActiveRam.state !== 'succeeded' && existingActiveRam.channel !== record.channel) {
+        throw new NativeOwnerSendError('channel_switch_blocked_uncertain_operation', 409, {
+          providerAttempted: false,
+          outcomeUnknown: true,
+          existingChannel: existingActiveRam.channel,
+          requestedChannel: record.channel,
+          clientRequestId: existingActiveRam.providerClientRequestId ?? existingActiveRam.clientRequestId,
+          retentionExpiresAt: existingActiveRam.retentionExpiresAt,
+        });
+      }
+    }
+
+    const claimOwnerId = `${this.instanceId}:${randomBytes(8).toString('hex')}`;
+    const stillOwnsRamClaim = (): boolean =>
+      this.confirmations.get(parsed.confirmationToken) === record
+      && record.inFlightOwnerId === claimOwnerId;
+    const clearRamInFlightMeta = (): void => {
+      delete record.inFlightClaimedAt;
+      delete record.inFlightOwnerId;
+      delete record.ramPreClaimRestoreState;
+    };
     record.state = 'in_flight';
     record.inFlightClaimedAt = this.now();
-    const claimOwnerId = `${this.instanceId}:${randomBytes(8).toString('hex')}`;
+    record.inFlightOwnerId = claimOwnerId;
+    record.ramPreClaimRestoreState = previousState === 'uncertain' ? 'uncertain' : 'pending';
     let providerAttempted = false;
     let claimedClientRequestId: string | undefined;
     let claimedPreviousState: 'none' | 'uncertain' = 'none';
@@ -1562,6 +1747,9 @@ export class NativeOwnerSendService {
           { state: 'resolved', openId: record.ownerOpenId, unionId: record.ownerUnionId },
           options.signal,
         );
+        if (!stillOwnsRamClaim()) {
+          throw new NativeOwnerSendError('send_in_progress', 409, { providerAttempted: false });
+        }
         if (!roster.ok) {
           throw new NativeOwnerSendError(
             roster.error,
@@ -1590,8 +1778,23 @@ export class NativeOwnerSendService {
             });
           }
         }
+        // Refresh same-machine ACK binding from the live roster so a newly joined
+        // same-name Bot immediately clears any stale `localBotAppId` instead of
+        // borrowing another daemon's ACK.
+        record.targetBot = {
+          ...record.targetBot,
+          sameMachineAckSupported: match.sameMachineAckSupported,
+        };
+        if (match.localBotAppId) {
+          record.targetBot.localBotAppId = match.localBotAppId;
+        } else {
+          delete record.targetBot.localBotAppId;
+        }
       }
 
+      if (!stillOwnsRamClaim()) {
+        throw new NativeOwnerSendError('send_in_progress', 409, { providerAttempted: false });
+      }
       const liveBot = assertLiveAuthority();
       if (this.now() > record.retentionExpiresAt) {
         this.confirmations.delete(parsed.confirmationToken);
@@ -1659,9 +1862,13 @@ export class NativeOwnerSendService {
             });
           }
           const settled: DurableOwnerSendRecord = claim.record;
-          record.state = 'succeeded';
-          record.messageId = settled.messageId;
-          record.providerClientRequestId = settled.clientRequestId;
+          if (this.confirmations.get(parsed.confirmationToken) === record && (stillOwnsRamClaim() || record.state !== 'in_flight')) {
+            record.state = 'succeeded';
+            record.messageId = settled.messageId;
+            record.channel = settled.channel;
+            record.providerClientRequestId = settled.clientRequestId;
+            clearRamInFlightMeta();
+          }
           const ack = record.mode === 'dispatch_group_bot'
             ? await this.observeAck({
                 appId: record.appId,
@@ -1679,7 +1886,7 @@ export class NativeOwnerSendService {
             sent: true,
             replayed: true,
             messageId: settled.messageId!,
-            channel: record.channel,
+            channel: settled.channel,
             mode: record.mode,
             clientRequestId: settled.clientRequestId,
             chatId: record.chatId,
@@ -1697,6 +1904,16 @@ export class NativeOwnerSendService {
         if (claim.status === 'in_flight') {
           throw new NativeOwnerSendError('send_in_progress', 409, { providerAttempted: false });
         }
+        if (claim.status === 'channel_mismatch') {
+          throw new NativeOwnerSendError('channel_switch_blocked_uncertain_operation', 409, {
+            providerAttempted: false,
+            outcomeUnknown: true,
+            existingChannel: claim.record.channel,
+            requestedChannel: record.channel,
+            clientRequestId: claim.record.clientRequestId,
+            retentionExpiresAt: claim.record.retentionExpiresAt,
+          });
+        }
         effectiveClientRequestId = claim.record.clientRequestId;
         record.providerClientRequestId = effectiveClientRequestId;
         record.createdAt = claim.record.createdAt;
@@ -1710,6 +1927,18 @@ export class NativeOwnerSendService {
           clientRequestId: effectiveClientRequestId,
         });
       }
+
+      // Past durable claim (or entering direct provider send): any lease stall
+      // from here onward must recover to `uncertain`, never back to `pending`.
+      delete record.ramPreClaimRestoreState;
+      record.inFlightClaimedAt = this.now();
+
+      const assertLiveAuthorityAndClaim = (): NativeOwnerSendBotConfig => {
+        if (!stillOwnsRamClaim()) {
+          throw Object.assign(new Error('send_in_progress'), { code: 'send_in_progress' });
+        }
+        return assertLiveAuthority();
+      };
 
       let messageId: string;
       let openMessageId: string | undefined;
@@ -1742,10 +1971,10 @@ export class NativeOwnerSendService {
             required: true,
           },
           beforeEcho: () => {
-            assertLiveAuthority();
+            assertLiveAuthorityAndClaim();
           },
           beforeSend: () => {
-            assertLiveAuthority();
+            assertLiveAuthorityAndClaim();
           },
           ...(options.signal ? { signal: options.signal } : {}),
         }, this.deps.privateBotDeps);
@@ -1847,10 +2076,10 @@ export class NativeOwnerSendService {
           },
           ...(options.signal ? { signal: options.signal } : {}),
           beforeGrant: () => {
-            assertLiveAuthority();
+            assertLiveAuthorityAndClaim();
           },
           beforeSend: () => {
-            assertLiveAuthority();
+            assertLiveAuthorityAndClaim();
           },
         }, this.deps.platformDeps);
         if (!outcome.ok) {
@@ -1883,6 +2112,7 @@ export class NativeOwnerSendService {
 
       let keepInMemoryReceipt = true;
       let authoritativeMessageId = messageId;
+      let authoritativeChannel: NativeOwnerSendChannel = record.channel;
       if (this.ledger && claimedClientRequestId) {
         const settle = this.ledger.settleSucceeded(
           claimedClientRequestId,
@@ -1897,6 +2127,7 @@ export class NativeOwnerSendService {
             // preserve that authoritative receipt in RAM for all future replays,
             // while still returning this completed call's own messageId.
             authoritativeMessageId = settle.authoritativeRecord.messageId;
+            authoritativeChannel = settle.authoritativeRecord.channel;
           } else if (settle.reason === 'storage_error' || settle.reason === 'invalid_record') {
             // Feishu accepted the send and no ownership takeover was observed:
             // retain RAM receipt so same-process retries do not re-POST.
@@ -1910,9 +2141,13 @@ export class NativeOwnerSendService {
         }
       }
       if (keepInMemoryReceipt) {
-        record.state = 'succeeded';
-        record.messageId = authoritativeMessageId;
-      } else {
+        if (this.confirmations.get(parsed.confirmationToken) === record && (stillOwnsRamClaim() || record.state !== 'in_flight')) {
+          record.state = 'succeeded';
+          record.messageId = authoritativeMessageId;
+          record.channel = authoritativeChannel;
+          clearRamInFlightMeta();
+        }
+      } else if (stillOwnsRamClaim()) {
         this.confirmations.delete(parsed.confirmationToken);
       }
       const sentMeta = {
@@ -1968,17 +2203,29 @@ export class NativeOwnerSendService {
         ack,
       };
     } catch (error) {
+      const ownsRam = stillOwnsRamClaim();
       if (providerAttempted) {
         const settleUncertainRes = this.ledger && claimedClientRequestId
           ? this.ledger.settleUncertain(claimedClientRequestId, claimOwnerId, this.now())
           : { updated: true };
-        if (!settleUncertainRes.updated && settleUncertainRes.authoritativeRecord?.state === 'succeeded' && settleUncertainRes.authoritativeRecord.messageId) {
-          record.state = 'succeeded';
-          record.messageId = settleUncertainRes.authoritativeRecord.messageId;
-        } else if (!settleUncertainRes.updated && settleUncertainRes.authoritativeRecord?.state === 'in_flight') {
-          this.confirmations.delete(parsed.confirmationToken);
-        } else {
-          record.state = 'uncertain';
+        if (
+          !settleUncertainRes.updated
+          && settleUncertainRes.authoritativeRecord?.state === 'succeeded'
+          && settleUncertainRes.authoritativeRecord.messageId
+        ) {
+          if (this.confirmations.get(parsed.confirmationToken) === record && (ownsRam || record.state !== 'in_flight')) {
+            record.state = 'succeeded';
+            record.messageId = settleUncertainRes.authoritativeRecord.messageId;
+            record.channel = settleUncertainRes.authoritativeRecord.channel;
+            clearRamInFlightMeta();
+          }
+        } else if (ownsRam) {
+          if (!settleUncertainRes.updated && settleUncertainRes.authoritativeRecord?.state === 'in_flight') {
+            this.confirmations.delete(parsed.confirmationToken);
+          } else {
+            record.state = 'uncertain';
+            clearRamInFlightMeta();
+          }
         }
       } else {
         const code = error instanceof NativeOwnerSendError
@@ -1995,22 +2242,38 @@ export class NativeOwnerSendService {
               this.now(),
             )
           : { updated: true };
-        if (!releaseRes.updated && releaseRes.authoritativeRecord?.state === 'succeeded' && releaseRes.authoritativeRecord.messageId) {
-          record.state = 'succeeded';
-          record.messageId = releaseRes.authoritativeRecord.messageId;
-        } else if (terminalAuthority) {
-          this.confirmations.delete(parsed.confirmationToken);
-          this.ledger?.revokeTicket(tokenHash, this.now());
-        } else if (!releaseRes.updated && releaseRes.authoritativeRecord?.state === 'in_flight') {
-          this.confirmations.delete(parsed.confirmationToken);
-        } else if (!releaseRes.updated && releaseRes.authoritativeRecord?.state === 'uncertain') {
-          record.state = 'uncertain';
-        } else {
-          record.state = previousState;
+        if (
+          !releaseRes.updated
+          && releaseRes.authoritativeRecord?.state === 'succeeded'
+          && releaseRes.authoritativeRecord.messageId
+        ) {
+          if (this.confirmations.get(parsed.confirmationToken) === record && (ownsRam || record.state !== 'in_flight')) {
+            record.state = 'succeeded';
+            record.messageId = releaseRes.authoritativeRecord.messageId;
+            record.channel = releaseRes.authoritativeRecord.channel;
+            clearRamInFlightMeta();
+          }
+        } else if (ownsRam) {
+          if (terminalAuthority) {
+            this.confirmations.delete(parsed.confirmationToken);
+            this.ledger?.revokeTicket(tokenHash, this.now());
+          } else if (!releaseRes.updated && releaseRes.authoritativeRecord?.state === 'in_flight') {
+            this.confirmations.delete(parsed.confirmationToken);
+          } else if (!releaseRes.updated && releaseRes.authoritativeRecord?.state === 'uncertain') {
+            record.state = 'uncertain';
+            clearRamInFlightMeta();
+          } else {
+            record.state = claimedPreviousState === 'uncertain' ? 'uncertain' : previousState;
+            clearRamInFlightMeta();
+          }
         }
       }
       if (error instanceof NativeOwnerSendError) {
-        if (previousState === 'uncertain' && !providerAttempted && !isTerminalOwnerSendAuthority(error.code)) {
+        if (
+          (previousState === 'uncertain' || claimedPreviousState === 'uncertain')
+          && !providerAttempted
+          && !isTerminalOwnerSendAuthority(error.code)
+        ) {
           // The previous provider attempt is still uncertain even if this
           // pre-POST retry failed. Preserve that fact so the UI keeps the
           // same-request-key retry instead of misreporting a fresh hard failure.
@@ -2023,9 +2286,11 @@ export class NativeOwnerSendService {
         throw error;
       }
       const code = (error as { code?: string })?.code ?? 'native_owner_send_failed';
+      const keepUncertain = providerAttempted
+        || ((previousState === 'uncertain' || claimedPreviousState === 'uncertain') && !isTerminalOwnerSendAuthority(code));
       throw new NativeOwnerSendError(code, mapSendFailureStatus(code, providerAttempted), {
         providerAttempted,
-        ...(providerAttempted ? { outcomeUnknown: true, retryHint: 'reuse_confirmation' } : {}),
+        ...(keepUncertain ? { outcomeUnknown: true, retryHint: 'reuse_confirmation' } : {}),
       });
     }
   }
@@ -2126,17 +2391,32 @@ export class NativeOwnerSendService {
       const sameOwner = allDaemons.filter(daemon =>
         daemon.botAppId !== input.appId
         && sameAckOwnerIdentity(this.deps.readDaemonOwner!(daemon.botAppId) ?? {}, claim));
-      let targets: StewardLocalDaemon[];
-      if (input.targetBotAppId) {
-        targets = sameOwner.filter(daemon => daemon.botAppId === input.targetBotAppId);
-      } else if (input.targetBotName) {
-        targets = sameOwner.filter(daemon => daemon.botName?.trim() === input.targetBotName);
-      } else {
-        targets = sameOwner.filter(daemon => daemon.chatIds?.includes(input.chatId));
+      // Strict ACK identity binding: only attribute local ACK when the target
+      // Bot was uniquely bound to a concrete `localBotAppId`. Never fall back
+      // to display-name or chat-wide matching, which could borrow another
+      // same-name local daemon's receipt.
+      if (!input.targetBotAppId) {
+        const hasSameNameLocalDaemon = Boolean(
+          input.targetBotName
+          && sameOwner.some(daemon => daemon.botName?.trim() === input.targetBotName),
+        );
+        return {
+          ...base,
+          status: hasSameNameLocalDaemon ? 'unconfirmed_timeout' : 'no_local_daemon',
+          ...(hasSameNameLocalDaemon ? { reason: 'target_bot_unbound' } : {}),
+          waitedMs: Math.max(0, this.now() - startedAt),
+          checkedDaemons: 0,
+        };
       }
+      const targets = sameOwner.filter(daemon => daemon.botAppId === input.targetBotAppId);
       checkedDaemons = targets.length;
-      if (targets.length === 0) {
-        return { ...base, status: 'no_local_daemon', waitedMs: Math.max(0, this.now() - startedAt) };
+      if (targets.length !== 1) {
+        return {
+          ...base,
+          status: targets.length === 0 ? 'no_local_daemon' : 'unconfirmed_timeout',
+          waitedMs: Math.max(0, this.now() - startedAt),
+          checkedDaemons: 0,
+        };
       }
 
       const sleep = this.deps.ackSleep ?? ((ms, signal) => this.defaultAckSleep(ms, signal));

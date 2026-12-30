@@ -1,6 +1,12 @@
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import {
-  beginPersonalCardPost, notePersonalSubstituteOwnerMessageAliases, notePersonalSubstituteOwnerOutbound, personalCardEvidence,
+  beginPersonalCardPost,
+  commitPersonalSubstituteOwnerOutbound,
+  notePersonalSubstituteOwnerMessageAliases,
+  notePersonalSubstituteOwnerOutbound,
+  personalCardEvidence,
+  rollbackPersonalSubstituteOwnerOutbound,
+  type OwnerOutboundRollbackHandle,
 } from '../services/personal-substitute-state-store.js';
 import { resolveSignatureBot } from './substitute-signature-bot.js';
 import { getAllBots } from '../bot-registry.js';
@@ -30,9 +36,11 @@ import { markdownLiteralRanges } from '../services/markdown-literal-ranges.js';
 import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 import { config } from '../config.js';
 import {
-  clearOwnerSendProvenancePending,
+  commitOwnerSendProvenancePrePost,
   noteOwnerSendProvenanceMessageId,
   noteOwnerSendProvenancePrePost,
+  rollbackOwnerSendProvenancePrePost,
+  type ProvenancePrePostRollbackHandle,
 } from '../services/owner-send-provenance-store.js';
 
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'nativeOwnerSendEnabled'>;
@@ -953,6 +961,23 @@ async function sendOwnerTextViaPlatformInner(
   if (input.signal?.aborted) {
     return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
   }
+  let outboxRollback: OwnerOutboundRollbackHandle | undefined;
+  let provenanceRollback: ProvenancePrePostRollbackHandle | undefined;
+  const provenanceDataDir = overrides.provenanceDataDir !== undefined
+    ? overrides.provenanceDataDir
+    : config.session.dataDir;
+  const rollbackPrePostEvidence = (): void => {
+    if (outboxRollback) {
+      const handle = outboxRollback;
+      outboxRollback = undefined;
+      rollbackPersonalSubstituteOwnerOutbound(handle);
+    }
+    if (provenanceRollback && provenanceDataDir !== null) {
+      const handle = provenanceRollback;
+      provenanceRollback = undefined;
+      rollbackOwnerSendProvenancePrePost(provenanceDataDir, handle);
+    }
+  };
   if (input.personalPost) {
     // Validate and persist before the journal claim. Never switch payloads
     // after beforeSend, including on a timeout or ambiguous receipt.
@@ -963,12 +988,12 @@ async function sendOwnerTextViaPlatformInner(
       signatureBot?.openId && signatureBot.echoIds?.length ? { [signatureBot.openId]: signatureBot.echoIds } : undefined,
     );
     try {
-      recordBody(request.body);
+      outboxRollback = recordBody(request.body);
     } catch {
       if (request.body.msg_type === 'interactive') {
         request = prepareRequest(mentions, true);
         if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
-        try { recordBody(request.body); }
+        try { outboxRollback = recordBody(request.body); }
         catch { return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false }; }
       } else if (input.personalPost.reminder || input.personalPost.nativeP2p) {
         // A native poller can observe the provider message before its receipt
@@ -989,7 +1014,7 @@ async function sendOwnerTextViaPlatformInner(
       if (echoRequired) return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
     } else {
       try {
-        notePersonalSubstituteOwnerOutbound(
+        outboxRollback = notePersonalSubstituteOwnerOutbound(
           input.bot.larkAppId,
           input.clientRequestId,
           request.body.msg_type,
@@ -1004,15 +1029,11 @@ async function sendOwnerTextViaPlatformInner(
       }
     }
   }
-  const provenanceDataDir = overrides.provenanceDataDir !== undefined
-    ? overrides.provenanceDataDir
-    : config.session.dataDir;
   const provenanceChats = [...new Set(
     [...(input.personalPost?.chatIds ?? []), ...(input.echo?.chatIds ?? []), input.target.chatId]
       .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
       .map(id => id.trim()),
   )];
-  let provenanceWritten = false;
   if (provenanceDataDir !== null && provenanceChats.length > 0) {
     const prov = noteOwnerSendProvenancePrePost(provenanceDataDir, {
       requestKey: input.clientRequestId,
@@ -1025,10 +1046,11 @@ async function sendOwnerTextViaPlatformInner(
       ...(overrides.provenanceLockMaxWaitMs !== undefined ? { lockMaxWaitMs: overrides.provenanceLockMaxWaitMs } : {}),
     });
     if (!prov.ok) {
+      rollbackPrePostEvidence();
       logger.warn(`[platform-owner-send] refusing send before POST: provenance persistence failed (${prov.reason})`);
       return { ok: false, code: 'provenance_unavailable', providerAttempted: false };
     }
-    provenanceWritten = true;
+    provenanceRollback = prov.rollback;
   }
 
   const requestIdentity: OutputProviderRequestIdentity = {
@@ -1039,9 +1061,7 @@ async function sendOwnerTextViaPlatformInner(
   try {
     input.beforeSend?.(requestIdentity);
   } catch (error) {
-    if (provenanceWritten && provenanceDataDir !== null) {
-      clearOwnerSendProvenancePending(provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-    }
+    rollbackPrePostEvidence();
     // Journal fence errors are control-plane evidence, not a provider/session
     // outcome. Preserve them so the worker can fail closed as delivery_uncertain.
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
@@ -1056,17 +1076,15 @@ async function sendOwnerTextViaPlatformInner(
     // but can exhaust the whole-operation budget before the event loop gets a
     // chance to fire the outer timer. Never start the provider after that point.
     if (Date.now() >= deadlineAt) {
-      if (provenanceWritten && provenanceDataDir !== null) {
-        clearOwnerSendProvenancePending(provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-      }
+      rollbackPrePostEvidence();
       return { ok: false, code: 'steward_send_timeout', providerAttempted: false };
     }
     if (input.signal?.aborted) {
-      if (provenanceWritten && provenanceDataDir !== null) {
-        clearOwnerSendProvenancePending(provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-      }
+      rollbackPrePostEvidence();
       return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
     }
+    commitPersonalSubstituteOwnerOutbound(outboxRollback);
+    commitOwnerSendProvenancePrePost(provenanceRollback);
     let response: { status: number; json: unknown };
     const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
     const postStartedAt = Date.now();

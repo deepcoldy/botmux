@@ -42,29 +42,19 @@ const SKIPPED_CARD_TAGS = new Set([
   'chart',
 ]);
 
-const SKIPPED_ELEMENT_IDS = new Set([
-  'botmux_turn_thinking',
-  'botmux_turn_tools',
-  'botmux_turn_status',
-  'botmux_turn_stage',
-  'botmux_turn_process',
-  'botmux_turn_usage',
-  'botmux_reply_footer',
-  'botmux_reply_actions',
-  'botmux_turn_queued_failed_notice',
-  'botmux_failed_prompt',
-  'botmux_delivery_history',
-  'botmux_next_step',
-  'botmux_turn_recap',
+const BOTMUX_HEADING_ELEMENT_ID_RE = /^botmux_md_h[12]_\d+$/;
+const BOTMUX_RUNTIME_ELEMENT_ID_RE = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control|plan(?:_details|_activity|_summary)?|stage|error|queued_failed_notice|recap|progress|options|question)(?:_[A-Za-z0-9_-]+)?|botmux_stream_(?:plan|waiting|activity)(?:_[A-Za-z0-9_-]+)?|botmux_feedback(?:_[A-Za-z0-9_-]+)?|botmux_oncall(?:_[A-Za-z0-9_-]+)?|botmux_reply_(?:footer|actions)(?:_[A-Za-z0-9_-]+)?|botmux_delivery(?:_history)?|botmux_failed_prompt|botmux_next_step(?:_[A-Za-z0-9_-]+)?|botmux_remote_turn_todos|botmux_completion_proposal|botmux_audit_redacted|botmux_wf_entry|botmux_topic_v1|botmux_wire_v1|botmux_internal_v1)$/;
+const BOT_ROUND_CONTROL_ACTIONS = new Set([
+  'bot_round_continue',
+  'bot_round_exempt',
+  'bot_round_stop',
 ]);
 
-const SKIPPED_ELEMENT_ID_PREFIXES = [
-  'botmux_turn_progress_',
-  'botmux_turn_thinking',
-  'botmux_turn_tools',
-  'botmux_reply_footer',
-  'botmux_reply_actions',
-];
+export function isBotmuxRuntimeCardElementId(elementId: string | undefined): boolean {
+  const id = typeof elementId === 'string' ? elementId.trim() : '';
+  if (!id || BOTMUX_HEADING_ELEMENT_ID_RE.test(id)) return false;
+  return BOTMUX_RUNTIME_ELEMENT_ID_RE.test(id);
+}
 
 const ELIGIBLE_MSG_TYPES = new Set(['text', 'post', 'interactive']);
 const PLACEHOLDER_ONLY_RE = /^\[(?:卡片|卡片消息|图片|文件|语音|视频|表情|合并转发消息|消息|card|message)\]$/i;
@@ -79,9 +69,36 @@ function isSkippedElementId(raw: Record<string, unknown>): boolean {
     : typeof raw.elementId === 'string'
       ? raw.elementId.trim()
       : '';
-  if (!id) return false;
-  if (SKIPPED_ELEMENT_IDS.has(id)) return true;
-  return SKIPPED_ELEMENT_ID_PREFIXES.some(prefix => id.startsWith(prefix));
+  return isBotmuxRuntimeCardElementId(id);
+}
+
+function hasBotRoundControlAction(node: unknown, depth: number): boolean {
+  if (depth > MAX_CARD_DEPTH || !node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) {
+    return node.some(item => hasBotRoundControlAction(item, depth + 1));
+  }
+  const rec = node as Record<string, unknown>;
+  const directAction = isRecord(rec.value) && typeof rec.value.action === 'string' ? rec.value.action : '';
+  if (BOT_ROUND_CONTROL_ACTIONS.has(directAction)) return true;
+  if (Array.isArray(rec.behaviors)) {
+    for (const behavior of rec.behaviors) {
+      if (isRecord(behavior) && isRecord(behavior.value) && typeof behavior.value.action === 'string'
+          && BOT_ROUND_CONTROL_ACTIONS.has(behavior.value.action)) {
+        return true;
+      }
+    }
+  }
+  if (Array.isArray(rec.actions) && hasBotRoundControlAction(rec.actions, depth + 1)) return true;
+  if (Array.isArray(rec.elements) && hasBotRoundControlAction(rec.elements, depth + 1)) return true;
+  if (Array.isArray(rec.columns) && hasBotRoundControlAction(rec.columns, depth + 1)) return true;
+  return false;
+}
+
+function isSkippedLocalizedBlock(block: HistoryLocalizedCardText['blocks'][number]): boolean {
+  if (typeof block.sourceTag === 'string' && SKIPPED_CARD_TAGS.has(block.sourceTag.trim().toLowerCase())) {
+    return true;
+  }
+  return isBotmuxRuntimeCardElementId(block.elementId);
 }
 
 function readCardTextObj(value: unknown): string {
@@ -191,25 +208,32 @@ export function selectLocalizedCardText(
 
 function extractVisibleCardText(card: HistoryCardData, locale?: string): string {
   // When structured card elements exist, treat them as authoritative: if all
-  // elements were runtime chrome / CoT / tool panels, return empty instead of
-  // falling back to flattened fallbackText that may include skipped panels.
+  // elements were runtime chrome / CoT / tool panels or a bot-round control card,
+  // return empty instead of falling back to flattened fallbackText.
   if (Array.isArray(card.elements) && card.elements.length > 0) {
+    if (hasBotRoundControlAction(card.elements, 0)) return '';
     const chunks: string[] = [];
     collectVisibleCardElements(card.elements, chunks, 0);
     return chunks.join('\n\n').trim();
   }
-  const chunks: string[] = [];
   const selected = selectLocalizedCardText(card, locale);
   if (selected?.blocks?.length) {
+    if (selected.isBotRoundControl) return '';
+    // Structured localized blocks are authoritative: skip buttons and runtime
+    // elements, and never fall back to flattened fallbackText when all blocks
+    // were non-prose controls.
+    const chunks: string[] = [];
     for (const block of selected.blocks) {
+      if (isSkippedLocalizedBlock(block)) continue;
       const text = String(block.text ?? '').trim();
       if (hasVisibleCardText(text)) chunks.push(text);
     }
+    return chunks.join('\n\n').trim();
   }
-  if (chunks.length === 0 && typeof card.fallbackText === 'string' && hasVisibleCardText(card.fallbackText)) {
-    chunks.push(card.fallbackText.trim());
+  if (typeof card.fallbackText === 'string' && hasVisibleCardText(card.fallbackText)) {
+    return card.fallbackText.trim();
   }
-  return chunks.join('\n\n').trim();
+  return '';
 }
 
 function extractVisiblePartsText(parts: readonly HistoryMessagePart[], depth = 0): string {

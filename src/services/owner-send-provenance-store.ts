@@ -19,7 +19,7 @@
  *   receipt or definite rejection), a canonical SHA-256 content digest.
  * - Bounded size + TTL + file lock + atomic write.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -48,6 +48,29 @@ interface PendingProvenanceEntry {
   ownerOpenId?: string;
   ownerUnionId?: string;
   createdAt: number;
+  /** Earliest createdAt across same-key retries so an earlier uncertain attempt's event remains matchable. */
+  earliestCreatedAt?: number;
+  attemptId?: string;
+}
+
+export interface ProvenancePrePostRollbackHandle {
+  readonly dataDir: string;
+  readonly originAppId: string;
+  readonly requestKey: string;
+  readonly attemptId: string;
+  readonly chatIds: readonly string[];
+  readonly writtenEntries: Record<string, PendingProvenanceEntry>;
+  readonly previousEntries: Record<string, PendingProvenanceEntry>;
+}
+
+const uncommittedProvenanceMap = new Map<string, {
+  committedAncestors: Record<string, PendingProvenanceEntry>;
+  liveAttempts: Set<string>;
+  waveAttempts: Set<string>;
+}>();
+
+function uncommittedProvenanceKey(dataDir: string, originAppId: string, requestKey: string): string {
+  return `${dataDir}\0${originAppId}\0${requestKey}`;
 }
 
 interface ProvenanceStoreFile {
@@ -217,6 +240,10 @@ function parseStore(raw: unknown, now: number): ProvenanceStoreFile {
           ...(typeof entry.ownerOpenId === 'string' && SAFE_ID_RE.test(entry.ownerOpenId) ? { ownerOpenId: entry.ownerOpenId } : {}),
           ...(typeof entry.ownerUnionId === 'string' && SAFE_ID_RE.test(entry.ownerUnionId) ? { ownerUnionId: entry.ownerUnionId } : {}),
           createdAt: entry.createdAt,
+          ...(typeof entry.earliestCreatedAt === 'number' && Number.isFinite(entry.earliestCreatedAt) && entry.earliestCreatedAt <= entry.createdAt
+            ? { earliestCreatedAt: entry.earliestCreatedAt }
+            : {}),
+          ...(typeof entry.attemptId === 'string' && SAFE_ID_RE.test(entry.attemptId) ? { attemptId: entry.attemptId } : {}),
         };
       }
     }
@@ -294,7 +321,7 @@ function retirePendingPrefix(store: ProvenanceStoreFile, originAppId: string, re
 }
 
 export type ProvenancePrePostResult =
-  | { ok: true }
+  | { ok: true; rollback: ProvenancePrePostRollbackHandle }
   | { ok: false; reason: string };
 
 export function noteOwnerSendProvenancePrePost(
@@ -319,10 +346,33 @@ export function noteOwnerSendProvenancePrePost(
   const chats = [...new Set(input.chatIds.filter(id => typeof id === 'string' && SAFE_ID_RE.test(id)))];
   if (chats.length === 0) return { ok: false, reason: 'missing_chat_id' };
   const keyBase = pendingKeyBase(input.originAppId, input.requestKey);
+  const attemptId = randomBytes(8).toString('hex');
+  const trackKey = uncommittedProvenanceKey(dataDir, input.originAppId, input.requestKey);
+  const previousEntries: Record<string, PendingProvenanceEntry> = {};
+  const writtenEntries: Record<string, PendingProvenanceEntry> = {};
   try {
     mutateStore(dataDir, now, store => {
+      const tracked = uncommittedProvenanceMap.get(trackKey);
+      const inheritingUncommitted = Boolean(tracked && tracked.liveAttempts.size > 0);
+      const ancestorSnapshot: Record<string, PendingProvenanceEntry> = {};
       for (const chatId of chats) {
-        store.pending[`${keyBase}:${chatId}`] = {
+        const key = `${keyBase}:${chatId}`;
+        const prev = store.pending[key];
+        const prevUnexpired = prev && now - prev.createdAt <= PENDING_TTL_MS ? { ...prev } : undefined;
+        if (inheritingUncommitted) {
+          const anc = tracked!.committedAncestors[key];
+          if (anc && now - anc.createdAt <= PENDING_TTL_MS) {
+            previousEntries[key] = { ...anc };
+          }
+        } else if (prevUnexpired) {
+          previousEntries[key] = prevUnexpired;
+          ancestorSnapshot[key] = prevUnexpired;
+        }
+        const ancestorOrPrev = previousEntries[key] ?? prevUnexpired;
+        const earliestCreatedAt = ancestorOrPrev
+          ? Math.min(ancestorOrPrev.earliestCreatedAt ?? ancestorOrPrev.createdAt, now)
+          : undefined;
+        const nextEntry: PendingProvenanceEntry = {
           chatId,
           originAppId: input.originAppId,
           kind: input.kind,
@@ -331,10 +381,35 @@ export function noteOwnerSendProvenancePrePost(
           ...(input.owner?.openId && SAFE_ID_RE.test(input.owner.openId) ? { ownerOpenId: input.owner.openId } : {}),
           ...(input.owner?.unionId && SAFE_ID_RE.test(input.owner.unionId) ? { ownerUnionId: input.owner.unionId } : {}),
           createdAt: now,
+          ...(earliestCreatedAt !== undefined && earliestCreatedAt < now ? { earliestCreatedAt } : {}),
+          attemptId,
         };
+        store.pending[key] = nextEntry;
+        writtenEntries[key] = { ...nextEntry };
+      }
+      if (inheritingUncommitted) {
+        tracked!.liveAttempts.add(attemptId);
+        tracked!.waveAttempts.add(attemptId);
+      } else {
+        uncommittedProvenanceMap.set(trackKey, {
+          committedAncestors: ancestorSnapshot,
+          liveAttempts: new Set([attemptId]),
+          waveAttempts: new Set([attemptId]),
+        });
       }
     }, input.lockMaxWaitMs);
-    return { ok: true };
+    return {
+      ok: true,
+      rollback: {
+        dataDir,
+        originAppId: input.originAppId,
+        requestKey: input.requestKey,
+        attemptId,
+        chatIds: chats,
+        writtenEntries,
+        previousEntries,
+      },
+    };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     const message = err instanceof Error ? err.message : String(err);
@@ -344,6 +419,73 @@ export function noteOwnerSendProvenancePrePost(
         ? 'lock_timeout'
         : 'write_failed';
     return { ok: false, reason };
+  }
+}
+
+/**
+ * Mark a pre-POST provenance entry as committed right before contacting Feishu
+ * (in-memory O(1) update) so concurrent pre-POST rollbacks preserve it.
+ */
+export function commitOwnerSendProvenancePrePost(
+  handle: ProvenancePrePostRollbackHandle | undefined,
+): void {
+  if (!handle) return;
+  const trackKey = uncommittedProvenanceKey(handle.dataDir, handle.originAppId, handle.requestKey);
+  const tracked = uncommittedProvenanceMap.get(trackKey);
+  if (!tracked) return;
+  tracked.liveAttempts.delete(handle.attemptId);
+  tracked.waveAttempts.delete(handle.attemptId);
+  if (tracked.liveAttempts.size === 0) {
+    uncommittedProvenanceMap.delete(trackKey);
+  } else {
+    for (const [key, entry] of Object.entries(handle.writtenEntries)) {
+      tracked.committedAncestors[key] = { ...entry };
+    }
+  }
+}
+
+/**
+ * Roll back ONLY the specific pre-POST pending provenance entries written by an
+ * attempt that failed before contacting Feishu. Preserves prior unexpired
+ * committed uncertain/in-flight entries on same-key retries and never mutates
+ * entries overwritten by a newer live attempt or already settled by a receipt.
+ */
+export function rollbackOwnerSendProvenancePrePost(
+  dataDir: string,
+  handle: ProvenancePrePostRollbackHandle | undefined,
+  now = Date.now(),
+): void {
+  if (!dataDir || !handle || !SAFE_ID_RE.test(handle.originAppId) || !handle.requestKey) return;
+  const trackKey = uncommittedProvenanceKey(handle.dataDir, handle.originAppId, handle.requestKey);
+  const tracked = uncommittedProvenanceMap.get(trackKey);
+  let ancestorsToRestore = handle.previousEntries;
+  let allowedAttemptIds: Set<string> = new Set([handle.attemptId]);
+  if (tracked) {
+    tracked.liveAttempts.delete(handle.attemptId);
+    ancestorsToRestore = tracked.committedAncestors;
+    if (tracked.liveAttempts.size > 0) {
+      return;
+    }
+    allowedAttemptIds = new Set(tracked.waveAttempts);
+    uncommittedProvenanceMap.delete(trackKey);
+  }
+  const keyBase = pendingKeyBase(handle.originAppId, handle.requestKey);
+  try {
+    mutateStore(dataDir, now, store => {
+      for (const chatId of handle.chatIds) {
+        const key = `${keyBase}:${chatId}`;
+        const current = store.pending[key];
+        if (!current || !current.attemptId || !allowedAttemptIds.has(current.attemptId)) continue;
+        const prev = ancestorsToRestore[key];
+        if (prev && now - prev.createdAt <= PENDING_TTL_MS) {
+          store.pending[key] = { ...prev };
+        } else {
+          delete store.pending[key];
+        }
+      }
+    });
+  } catch {
+    // Best-effort cleanup.
   }
 }
 
@@ -449,11 +591,12 @@ export function isRecordedOwnerSendProvenance(
   const openId = sender?.sender_id?.open_id;
   const unionId = sender?.sender_id?.union_id;
   return Object.values(store.pending).some(entry => {
+    const lowerBoundAt = entry.earliestCreatedAt ?? entry.createdAt;
     if (
       entry.chatId !== chatId
       || entry.msgType !== msgType
       || entry.contentSha256 !== digest
-      || eventAt - entry.createdAt < -PENDING_CLOCK_SKEW_MS
+      || eventAt - lowerBoundAt < -PENDING_CLOCK_SKEW_MS
       || eventAt - entry.createdAt > PENDING_TTL_MS
     ) {
       return false;

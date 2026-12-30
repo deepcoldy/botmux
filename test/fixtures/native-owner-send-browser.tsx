@@ -41,6 +41,16 @@ const HISTORY_MESSAGES: HistoryMessageItem[] = [
           content: '排查结论：重试队列在网关 504 后缺少退避，导致连接池耗尽。\n\n建议变更：增加指数退避并限制单批并发为 8，补充超时单测后再合入。',
         },
         {
+          tag: 'markdown',
+          element_id: 'botmux_feedback_status',
+          content: '已选择：**有帮助**',
+        },
+        {
+          tag: 'markdown',
+          element_id: 'botmux_turn_control',
+          content: '继续或停止',
+        },
+        {
           tag: 'note',
           elements: [{ tag: 'plain_text', content: 'demo-model · 1,820 tokens · internal footer' }],
         },
@@ -59,10 +69,16 @@ const HISTORY_MESSAGES: HistoryMessageItem[] = [
       elements: [],
       localizedText: {
         default: {
-          blocks: [{ kind: 'markdown', text: '中文双语排查结论：网关连接池已恢复正常。' }],
+          blocks: [
+            { kind: 'markdown', text: '中文双语排查结论：网关连接池已恢复正常。', sourceTag: 'markdown' },
+            { kind: 'plain', text: '打开终端', sourceTag: 'button' },
+          ],
         },
         en: {
-          blocks: [{ kind: 'markdown', text: 'English bilingual diagnosis: gateway connection pool is healthy.' }],
+          blocks: [
+            { kind: 'markdown', text: 'English bilingual diagnosis: gateway connection pool is healthy.', sourceTag: 'markdown' },
+            { kind: 'plain', text: 'Open terminal', sourceTag: 'button' },
+          ],
         },
       },
     },

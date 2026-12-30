@@ -38,12 +38,19 @@ import {
 import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 import { config } from '../config.js';
 import {
-  clearOwnerSendProvenancePending,
+  commitOwnerSendProvenancePrePost,
   noteOwnerSendProvenanceMessageId,
   noteOwnerSendProvenancePrePost,
+  rollbackOwnerSendProvenancePrePost,
   type OwnerSendProvenanceKind,
+  type ProvenancePrePostRollbackHandle,
 } from '../services/owner-send-provenance-store.js';
-import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import {
+  commitPersonalSubstituteOwnerOutbound,
+  notePersonalSubstituteOwnerOutbound,
+  rollbackPersonalSubstituteOwnerOutbound,
+  type OwnerOutboundRollbackHandle,
+} from '../services/personal-substitute-state-store.js';
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 
 export type OwnerBotUserBot = Pick<
@@ -217,7 +224,8 @@ export interface OwnerBotUserDeps {
   resolveToken?: typeof resolveUserTokenWithScopes;
   post?: typeof postJson;
   del?: typeof deleteJson;
-  noteOutbound?: typeof notePersonalSubstituteOwnerOutbound;
+  noteOutbound?: (...args: Parameters<typeof notePersonalSubstituteOwnerOutbound>) => OwnerOutboundRollbackHandle | void;
+  rollbackOutbound?: typeof rollbackPersonalSubstituteOwnerOutbound;
   provenanceDataDir?: string | null;
   provenanceLockMaxWaitMs?: number;
 }
@@ -227,7 +235,8 @@ interface ResolvedDeps {
   resolveToken: typeof resolveUserTokenWithScopes;
   post: typeof postJson;
   del: typeof deleteJson;
-  noteOutbound: typeof notePersonalSubstituteOwnerOutbound;
+  noteOutbound: (...args: Parameters<typeof notePersonalSubstituteOwnerOutbound>) => OwnerOutboundRollbackHandle | void;
+  rollbackOutbound: typeof rollbackPersonalSubstituteOwnerOutbound;
   provenanceDataDir: string | null;
   provenanceLockMaxWaitMs?: number;
 }
@@ -239,6 +248,7 @@ function resolveDeps(overrides: OwnerBotUserDeps): ResolvedDeps {
     post: overrides.post ?? postJson,
     del: overrides.del ?? deleteJson,
     noteOutbound: overrides.noteOutbound ?? notePersonalSubstituteOwnerOutbound,
+    rollbackOutbound: overrides.rollbackOutbound ?? rollbackPersonalSubstituteOwnerOutbound,
     provenanceDataDir: overrides.provenanceDataDir !== undefined
       ? overrides.provenanceDataDir
       : config.session.dataDir,
@@ -502,7 +512,20 @@ export async function sendOwnerTextViaPrivateBot(
       .map(id => id.trim()),
   )];
   const provenanceKind: OwnerSendProvenanceKind = input.provenanceKind ?? 'private_bot';
-  let provenanceWritten = false;
+  let provenanceRollback: ProvenancePrePostRollbackHandle | undefined;
+  let outboxRollback: OwnerOutboundRollbackHandle | undefined;
+  const rollbackPrePostEvidence = (): void => {
+    if (outboxRollback) {
+      const handle = outboxRollback;
+      outboxRollback = undefined;
+      deps.rollbackOutbound(handle);
+    }
+    if (provenanceRollback && deps.provenanceDataDir !== null) {
+      const handle = provenanceRollback;
+      provenanceRollback = undefined;
+      rollbackOwnerSendProvenancePrePost(deps.provenanceDataDir, handle);
+    }
+  };
   if (deps.provenanceDataDir !== null && provenanceChats.length > 0) {
     const prov = noteOwnerSendProvenancePrePost(deps.provenanceDataDir, {
       requestKey: input.clientRequestId,
@@ -523,7 +546,7 @@ export async function sendOwnerTextViaPrivateBot(
       logger.warn(`[owner-bot-user-send] refusing send before POST: provenance persistence failed (${prov.reason})`);
       return { ok: false, code: 'provenance_unavailable', providerAttempted: false };
     }
-    provenanceWritten = true;
+    provenanceRollback = prov.rollback;
   }
 
   // Register the exact provider body before the journal claim and POST, mirroring
@@ -538,9 +561,7 @@ export async function sendOwnerTextViaPrivateBot(
     )];
     if (echoChatIds.length === 0) {
       if (echoRequired) {
-        if (provenanceWritten && deps.provenanceDataDir !== null) {
-          clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-        }
+        rollbackPrePostEvidence();
         return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
       }
     } else {
@@ -553,7 +574,7 @@ export async function sendOwnerTextViaPrivateBot(
           : {}),
       };
       try {
-        deps.noteOutbound(
+        const handle = deps.noteOutbound(
           input.bot.larkAppId,
           input.clientRequestId,
           payload.msg_type,
@@ -562,11 +583,10 @@ export async function sendOwnerTextViaPrivateBot(
           registeredOwner,
           Date.now(),
         );
+        if (handle) outboxRollback = handle;
       } catch {
         if (echoRequired) {
-          if (provenanceWritten && deps.provenanceDataDir !== null) {
-            clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-          }
+          rollbackPrePostEvidence();
           return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
         }
       }
@@ -581,19 +601,17 @@ export async function sendOwnerTextViaPrivateBot(
   try {
     input.beforeSend?.(requestIdentity);
   } catch (error) {
-    if (provenanceWritten && deps.provenanceDataDir !== null) {
-      clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-    }
+    rollbackPrePostEvidence();
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
     return { ok: false, code: mapBeforeHookErrorCode(error), providerAttempted: false };
   }
 
   if (input.signal?.aborted) {
-    if (provenanceWritten && deps.provenanceDataDir !== null) {
-      clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-    }
+    rollbackPrePostEvidence();
     return { ok: false, code: 'request_cancelled', providerAttempted: false };
   }
+  commitPersonalSubstituteOwnerOutbound(outboxRollback);
+  commitOwnerSendProvenancePrePost(provenanceRollback);
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let response: { status: number; json: unknown };
   try {

@@ -9966,6 +9966,7 @@ export const en: Record<keyof typeof zh, string> = {
   'nativeOwnerSend.err.confirmationStale': 'Preview expired or no longer matches the edited draft; please preview again.',
   'nativeOwnerSend.err.inProgress': 'This send is already in progress.',
   'nativeOwnerSend.err.confirmationCapacity': 'Too many pending or in-flight sends. Complete or retry an existing operation before creating a new preview.',
+  'nativeOwnerSend.err.channelSwitchBlocked': 'An earlier send of this exact draft on another channel has an unknown delivery outcome. Switching channels within the 10-minute window is blocked to avoid duplicate Feishu messages; restore the original channel, check the group, or copy the draft.',
   'nativeOwnerSend.err.targetBotMissing': 'The selected target Bot is no longer verified in this group; send blocked.',
   'nativeOwnerSend.err.selfBotIdentityUnknown': 'The source Bot open_id is not yet available, so @Bot dispatch is disabled to avoid dispatching to self. Use Reply in origin topic or Copy draft instead.',
   'nativeOwnerSend.err.platformCrossAppDispatchUnsupported': 'The platform channel uses a different Feishu app from this Bot and cannot reliably verify the target Bot identity across apps, so @Bot dispatch was blocked. Authorize im:message.send_as_user on this private Bot in Bot Settings for direct dispatch, or use Reply in origin topic / Copy draft.',

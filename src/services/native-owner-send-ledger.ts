@@ -303,7 +303,8 @@ export interface ClaimInFlightInput {
 export type ClaimInFlightResult =
   | { status: 'claimed'; record: DurableOwnerSendRecord; previousState: 'none' | 'uncertain' }
   | { status: 'already_succeeded'; record: DurableOwnerSendRecord }
-  | { status: 'in_flight'; record: DurableOwnerSendRecord };
+  | { status: 'in_flight'; record: DurableOwnerSendRecord }
+  | { status: 'channel_mismatch'; record: DurableOwnerSendRecord };
 
 export type SettleSucceededResult =
   | { settled: true; authoritativeRecord: DurableOwnerSendRecord }
@@ -605,6 +606,16 @@ export class NativeOwnerSendLedger {
           return {
             write: dirty,
             result: { status: 'in_flight', record: structuredClone(existing) },
+          };
+        }
+        // Feishu uuid deduplication is NOT guaranteed across different calling
+        // apps/channels (private-bot vs platform). Block cross-channel resend
+        // while the original uncertain operation is still within its 10-minute
+        // retention window rather than risking duplicate delivery.
+        if (existing.channel !== input.channel) {
+          return {
+            write: dirty,
+            result: { status: 'channel_mismatch', record: structuredClone(existing) },
           };
         }
         // Transition `uncertain` -> `in_flight`, preserving original createdAt & retentionExpiresAt!
