@@ -24,7 +24,11 @@ import { mutateBotsJsonAtomic } from '../../../setup/bots-store.js';
 import { assertUniqueBotProcessNames, hasOwnerEntry } from '../../../setup/bot-config-editor.js';
 import { validateCredentials } from '../../../setup/verify-permissions.js';
 import { parseBotConfigsFromText } from '../../../bot-registry.js';
-import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
+import {
+  DEFAULT_OPEN_API_BASE_URLS,
+  normalizeOpenApiBaseUrl,
+  type OpenApiBaseUrlBrand,
+} from '../open-api-base-url.js';
 import {
   normalizeHostedCredential,
   normalizeHostedGenerationState,
@@ -292,6 +296,36 @@ export function parseHostedBotEnrollmentRequest(raw: unknown): HostedBotEnrollme
     ...(value.forceCrossPlatformOverride !== undefined
       ? { forceCrossPlatformOverride: value.forceCrossPlatformOverride as boolean } : {}),
   };
+}
+
+/**
+ * Persistence decision for the per-Bot OpenAPI origin carried by an enrollment
+ * request.
+ *
+ * The official origin is the lowest-priority fallback, not a Bot override:
+ * pinning it into bots.json would shadow the brand env / user config /
+ * bound-platform default layers for every direct OpenAPI call made on the
+ * host. An enrollment payload that explicitly carries the official origin for
+ * the bot's brand therefore clears any residual Bot-level value (including a
+ * previous custom gateway), so the row follows the normal inheritance chain.
+ * A non-official origin is an intentional gateway and is persisted. When the
+ * payload omits the field, the existing row value is preserved (older
+ * platforms); the parser only ever yields a normalized origin here.
+ */
+export type HostedEnrollmentOpenApiBaseUrlAction = 'preserve' | 'clear' | 'set';
+
+export interface HostedEnrollmentOpenApiBaseUrlDecision {
+  action: HostedEnrollmentOpenApiBaseUrlAction;
+  value?: string;
+}
+
+export function hostedEnrollmentOpenApiBaseUrlDecision(
+  brand: OpenApiBaseUrlBrand,
+  requested: string | undefined,
+): HostedEnrollmentOpenApiBaseUrlDecision {
+  if (requested === undefined) return { action: 'preserve' };
+  if (requested === DEFAULT_OPEN_API_BASE_URLS[brand]) return { action: 'clear' };
+  return { action: 'set', value: requested };
 }
 
 function responseRecord(value: unknown): Record<string, unknown> {
@@ -934,13 +968,28 @@ export class HostedEnrollmentService {
       if (sourceBrand !== request.brand) {
         throw new HostedEnrollmentError('enrollment_brand_conflict', '目标 Bot 的飞书品牌与托管身份不一致', 409);
       }
+      const openApiBaseUrlDecision = hostedEnrollmentOpenApiBaseUrlDecision(
+        request.brand,
+        request.openApiBaseUrl,
+      );
       const nextRecord: Record<string, unknown> = {
         ...source,
         larkAppId: request.appId,
         larkTransport: transport,
         ...(request.brand === 'lark' ? { brand: 'lark' } : {}),
-        ...(request.openApiBaseUrl ? { openApiBaseUrl: request.openApiBaseUrl } : {}),
       };
+      if (openApiBaseUrlDecision.action === 'set') {
+        nextRecord.openApiBaseUrl = openApiBaseUrlDecision.value;
+      } else if (openApiBaseUrlDecision.action === 'clear') {
+        // Remove both an enrollment-pinned official origin and a stale custom
+        // gateway so the Bot falls back to env/user/platform/official layers.
+        // Enrollment treats this field as platform-owned and does not validate
+        // credentials against it, so unlike revert-to-direct it intentionally
+        // does not guard against a human edit made during the exchange wait;
+        // the latest on-disk row is re-read inside the locked mutation but the
+        // platform decision still wins.
+        delete nextRecord.openApiBaseUrl;
+      }
       // Hosted runtime never consumes direct credentials. Remove them from the
       // committed hosted row rather than carrying old secrets into the new mode.
       delete nextRecord.larkAppSecret;
