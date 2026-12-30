@@ -74,6 +74,7 @@ const personalSubstitute = {
   nativeP2pEnabled: false,
   nativeP2pReactionReceipts: true,
   nativeP2pReactionEmoji: 'Get',
+  nativeP2pDoneReactionEmoji: 'DONE',
   keywords: ['请代答', '帮忙回复'],
   trustedSenderOpenIds: ['ou_demo_collaborator'],
   ignoredSenderOpenIds: ['ou_demo_muted'],
