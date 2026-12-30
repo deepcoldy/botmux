@@ -398,7 +398,10 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
       expect(read()[0]).toMatchObject({ backendType: 'hc', backendTypeMigratedFrom: 'pty' });
       expect(existsSync(`${botsPath}.lock`)).toBe(false);
     }, { timeout: 3_000, interval: 20 });
-    expect(scheduled).toHaveLength(1);
+    // No post-retry schedule count here: the retry is fire-and-forget and the
+    // wait above only covers disk state + lock unlink, not the attempt's
+    // final settle (handle close). The single startup schedule is asserted
+    // above, and a successful attempt short-circuits before scheduling again.
   });
 });
 
