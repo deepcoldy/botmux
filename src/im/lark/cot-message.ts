@@ -69,6 +69,7 @@ import type { TurnReplyCardMode } from '../../services/turn-reply-card.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-address-policy.js';
 import { localAddressContextForBot } from './local-address-context.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { LARK_CODE_MESSAGE_DELETED, LARK_CODE_MESSAGE_WITHDRAWN } from './lark-errors.js';
 import { normalizeBrand, type Brand } from './lark-hosts.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type { CotEntry, WorkerToDaemon } from '../../types.js';
@@ -750,7 +751,9 @@ export async function sweepOrphanCotMessages(
         } as any);
         if (!cotAlreadyTerminal(completeResponse)) {
           assertCotResponse(rec.larkAppId, completeResponse);
-          if (rec.version === 2 && completeResponse?.code != null && completeResponse.code !== 0) {
+          const legacyInterruption = rec.finishStatus !== 'done'
+            && !rec.resumable && !rec.nativeSessionId && !rec.targetKey;
+          if (rec.version === 2 && cotCompletionRejected(completeResponse?.code, legacyInterruption)) {
             throw new Error(`CoT completion rejected: ${completeResponse.code}`);
           }
         }
@@ -1202,8 +1205,16 @@ async function deliverNoticeEvents(
   return response?.code === 0;
 }
 
-/** Explicit completion when the normal event stream cannot close the bubble. */
-async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<void> {
+/** Apply after the topic-policy check. A vanished bubble needs no further
+ * interruption cleanup, but recovery-bound and successful closes stay strict. */
+function cotCompletionRejected(code: unknown, legacyInterruption: boolean): boolean {
+  if (code == null || code === 0) return false;
+  return !legacyInterruption || (code !== LARK_CODE_MESSAGE_WITHDRAWN && code !== LARK_CODE_MESSAGE_DELETED);
+}
+
+/** Return false on a legacy business rejection: keep the orphan for the
+ * next sweep without triggering the pump's immediate transport fallback. */
+async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<boolean> {
   if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
     await assertCotWriteAllowed(ds, state, state.messageId);
   }
@@ -1214,12 +1225,13 @@ async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 
     params: { message_id: state.messageId!, reason },
     timeout: COT_REQUEST_TIMEOUT_MS,
   } as any);
-  if (cotAlreadyTerminal(response)) return;
+  if (cotAlreadyTerminal(response)) return true;
   assertCotResponse(ds.larkAppId, response, state);
-  // Keep a successful terminal pending until Feishu accepts it, including in legacy mode.
-  if (reason === 'done' && response?.code != null && response.code !== 0) {
-    throw new Error(`CoT completion rejected: ${response.code}`);
+  if (cotCompletionRejected(response?.code, reason === 'error' && !state.recovery)) {
+    logger.warn(`[cot] completion rejected (code=${response.code}); retained for retry`);
+    return false;
   }
+  return true;
 }
 
 /** Remove a recovery marker only after a confirmed completion response. */
@@ -1229,8 +1241,7 @@ async function completeAndClear(ds: DaemonSession, state: CotState, reason: 'don
     return;
   }
   try {
-    await apiComplete(ds, state, reason);
-    clearCotOrphanMarker(state);
+    if (await apiComplete(ds, state, reason)) clearCotOrphanMarker(state);
   } catch (error) {
     logger.warn(`[cot] completion retained for retry: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1866,8 +1877,9 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (!state.workerDisconnected && state.reasoningOpenId) state.reasoningOpenId = undefined;
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
-        if (state.finishStatus === 'interrupted') await apiComplete(ds, state, 'error');
+        const closed = state.finishStatus !== 'interrupted' || await apiComplete(ds, state, 'error');
         state.settled = true;
+        if (!closed) break;
         clearCotOrphanMarker(state);
         logger.info(`[cot] finished cot=${state.cotId} turn=${state.turnId.substring(0, 24)} status=${state.finishStatus}`);
       }
