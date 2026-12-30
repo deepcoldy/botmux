@@ -169,6 +169,19 @@ describe('signed submission after the previous warm final committed without a PI
     await expect(submit()).resolves.toBe(false);
   });
 
+  it.each([true, false])('recovers a quoted reply when target metadata differs (%s requester)', async requesterIsBot => {
+    const { submit, entry, scope, authority } = successor();
+    entry.requesterIsBot = requesterIsBot;
+    entry.replyTargetSenderOpenId = 'ou_quoted_author';
+    entry.replyTargetSenderIsBot = !requesterIsBot;
+    await expect(submit()).resolves.toBe(true);
+    expect(authority.snapshot()).toMatchObject({
+      turnId: 'om_original', dispatchAttempt: 3,
+      caller: { senderType: requesterIsBot ? 'bot' : 'user', requestUserOpenId: 'ou_original' },
+    });
+    expect(scope.publishSandboxRelayCapability).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['seq', 'generation', 'attempt', 'dispatch', 'other chat', 'unknown', 'cancelled', 'settled', 'queued', 'active'])(
     'cannot replace a conflicting or unproven successor (%s)', async reason => {
       const { submit, entry, scope, authority } = successor();

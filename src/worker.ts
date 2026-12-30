@@ -39982,8 +39982,8 @@ async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: stri
         || !entry.turnId.startsWith('om_') || (entry.replyTurnId && entry.replyTurnId !== entry.turnId)
         || entry.crossChatOrigin || entry.vcMeetingImTurnOrigin || entry.codexAppSubstituteKey
         || !entry.requesterOpenId?.startsWith('ou_') || typeof entry.requesterIsBot !== 'boolean'
-        || (entry.replyTargetSenderOpenId !== undefined && entry.replyTargetSenderOpenId !== entry.requesterOpenId)
-        || (entry.replyTargetSenderIsBot !== undefined && entry.replyTargetSenderIsBot !== entry.requesterIsBot)
+        // replyTargetSender* describes the quoted/root message author and may
+        // differ from the authoritative requester; it is not an identity gate.
         || codexAppRecoveredDispatches.some(other => other !== entry && other.turnId === entry.turnId)) return false;
     adoptInitialActiveTurn({
       turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt, linkRefMode: entry.linkRefMode,
