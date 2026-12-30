@@ -279,6 +279,18 @@ describe('parseNativeInboundMentions', () => {
     ], undefined, 'text')).toEqual([]);
   });
 
+  it.each([
+    ['app_id', { id: OWNER.openId, id_type: 'app_id' }],
+    ['unknown type', { id: OWNER.openId, id_type: 'tenant_key' }],
+    ['name-only app', { id: OWNER.openId, id_type: 'app_id', name: 'Bot' }],
+  ])('blocks inline recovery from a keyless denied %s entry', (_label, raw) => {
+    const content = JSON.stringify({
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: 'Owner' }]],
+    });
+    const mentions = parseNativeInboundMentions([raw], content, 'post');
+    expect(mentions.every(mention => !mention.openId)).toBe(true);
+  });
+
   it('treats JSON null content as no mentions instead of throwing', () => {
     expect(parseNativeInboundMentions([], 'null', 'post')).toEqual([]);
   });

@@ -291,6 +291,15 @@ export function parseNativeInboundMentions(
   const crossNamespaceOpenIds = new Set<string>();
 
   for (const item of parsedTopLevel) {
+    // Keyless denied entries still carry identity candidates; they must block
+    // a later inline post node from re-promoting the same raw ID.
+    for (const token of item.candidates) {
+      if (item.denied) deniedTokens.add(token);
+      if (token.startsWith('user:') || token.startsWith('union:')) {
+        const id = token.slice(token.startsWith('user:') ? 5 : 6);
+        if (id.startsWith('ou_')) crossNamespaceOpenIds.add(id);
+      }
+    }
     const key = item.mention?.key;
     if (!key) {
       if (item.mention) keyless.push(item.mention);
