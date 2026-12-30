@@ -50883,14 +50883,15 @@ function settleDeferredBackgroundReactions(
  *
  * A real working→idle edge with no deferral keeps the historical whole-batch
  * settlement. Same-status idle frames (instant text turns whose working edge
- * was never sampled) settle only an identity-proven current turn, so a
- * bare undefined→idle frame cannot DONE a pending receipt. While a background
- * wait is active the deferred snapshot keeps protecting exactly its own
- * message ids (including a rebound batch that merged the current turn). An old
- * background-wake edge must not settle a newer admitted-but-unstarted type-ahead
- * turn: without an explicit frame identity we only trust the current turn when
- * it is also the latest acknowledged turn (the same identity proof as the
- * rebind gate). */
+ * was never sampled) may settle only when the frame carries an explicit turn
+ * identity: the frame itself is execution evidence. Background task count or
+ * a held CoT bubble means work is still running, so neither identified nor
+ * anonymous frames may DONE acks while those signals are live (an idle→idle
+ * frame does not create the deferral snapshot that an edge would). An
+ * anonymous idle continuation proves neither that the current turn executed
+ * nor that an admitted type-ahead started — `currentTurnId` only proves
+ * admission — so it fails closed; the terminal delivery path and the
+ * admission reconcile remain the fallback release evidence. */
 function settleIdleFrameTurnReactions(
   ds: DaemonSession,
   screenTurnId: string | undefined,
@@ -50905,6 +50906,14 @@ function settleIdleFrameTurnReactions(
   // Outcome-based CLIs settle only after terminal/delivery evidence; a screen
   // idle frame (even an idle→idle continuation) must never claim DONE for them.
   if (usesOutcomeBasedTurnReactions(ds)) return;
+  // Live background work / CoT hold owns the batch. The edge snapshot and the
+  // per-frame deferred settle already handle its release; do not let an
+  // identified continuation (which skips snapshot creation) DONE the ack.
+  if (ds.backgroundTaskCount
+    || ds.cotHeldForBackground
+    || ds.lastScreenCotHoldForBackground) {
+    return;
+  }
   if (opts.isEdge && !opts.hadDeferred && !opts.protectedMessageIds) {
     void finishTurnReactions(ds);
     return;
@@ -50913,23 +50922,14 @@ function settleIdleFrameTurnReactions(
   // undefined/starting→idle first frame belongs to a freshly attached worker
   // and must not release a previous generation's acks (cold resume).
   if (!opts.isEdge && !opts.isIdleContinuation) return;
-  const latestPendingAck = ds.pendingAckReactions?.at(-1);
-  const latestPendingAckTurnId = latestPendingAck?.turnId ?? latestPendingAck?.messageId;
-  let targetTurnId: string | undefined;
-  if (screenTurnId) {
-    // An explicit frame identity is authoritative; protected snapshot ids
-    // are filtered below, so an old background-wake frame cannot settle the
-    // newer type-ahead turn's ack.
-    targetTurnId = screenTurnId;
-  } else if (!opts.hadDeferred && !opts.protectedMessageIds) {
-    // Anonymous frames inside (or immediately after) a deferral window may be
-    // the old turn's background wake and cannot prove the current turn started.
-    // Only a deferral-free continuation with no remaining background signal is
-    // trusted to settle the latest acknowledged turn.
-    if (ds.backgroundTaskCount || ds.lastScreenCotHoldForBackground) return;
-    if (ds.currentTurnId === latestPendingAckTurnId) targetTurnId = ds.currentTurnId;
-  }
-  if (!targetTurnId) return;
+  // No explicit turn identity: an anonymous frame cannot distinguish an old
+  // background wake from a newer admitted-but-unstarted type-ahead. Fail closed
+  // rather than treating admission identity as completion evidence.
+  if (!screenTurnId) return;
+  // An explicit frame identity is authoritative; protected snapshot ids are
+  // filtered below, so an old background-wake frame cannot settle the newer
+  // type-ahead turn's ack.
+  const targetTurnId = screenTurnId;
   const protectedIds = opts.protectedMessageIds;
   const pending = ds.pendingAckReactions ?? [];
   const batch = pending.filter(ack =>
@@ -50952,7 +50952,11 @@ function settleIdleFrameTurnReactions(
  * The terminal outcome is async (delivery drain can take seconds); a newer
  * type-ahead turn may rebind the batch meanwhile. Only the exact snapshot
  * observed at terminal entry may be released, so this turn's outcome can never
- * settle a newer turn's ack ids. */
+ * settle a newer turn's ack ids. The callback runs after the drain: if the
+ * worker lifecycle was replaced in between, the old callback must not mutate
+ * the current session's latch or ack list (and must not clear a latch the new
+ * generation created), even when the replacement kept the same generation
+ * number — ownership is the `owns()` predicate, not generation equality alone. */
 function settleLegacyTurnReactionsOnTerminal(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
@@ -50962,6 +50966,12 @@ function settleLegacyTurnReactionsOnTerminal(
   shouldSkip: boolean,
   capturedDeferred: DeferredBackgroundReactionBatch | undefined,
 ): void {
+  // The drain callback is delayed: a worker/session replacement or refusal
+  // replay can end this lifecycle's ownership before it runs. Neither the
+  // turn-scoped swap nor the snapshot release below may touch the new owner's
+  // reaction state; the generation-mismatch cleanup would otherwise wipe a
+  // latch the replacement worker just created.
+  if (!owns()) return;
   if (shouldSkip) return;
   const deferred = ds.turnReactionsDeferredForBackground;
   if (deferred && deferred.workerGeneration !== workerGeneration) {
