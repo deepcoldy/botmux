@@ -178,6 +178,19 @@ describe('schedule-card-model · computeNextNRuns', () => {
     },
   );
 
+  it('ignores the retained interval plan while paused and keeps the previous cadence', () => {
+    const task = makeTask({
+      enabled: false,
+      parsed: interval(30),
+      lastRunAt: '2025-04-15T07:50:00.000Z',
+      nextRunAt: '2025-04-15T08:30:00.000Z',
+    });
+    expect(computeNextNRuns(task, 2, { nowMs: FIXED_NOW, timezone: TZ })).toEqual([
+      '2025-04-15T08:20:00.000Z',
+      '2025-04-15T08:50:00.000Z',
+    ]);
+  });
+
   it('skips the first pass of the repeated hour when previewing cron during a clock rollback', () => {
     const task = makeTask({ parsed: cron('* * * * *') });
     const runs = computeNextNRuns(task, 2, {
