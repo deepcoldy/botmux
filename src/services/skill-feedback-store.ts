@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { resolveSafeFeedbackPaths } from './feedback-sqlite-paths.js';
 import { openDatabaseSync, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
 import { FEEDBACK_SQLITE_SCHEMA_VERSION } from './feedback-tables.js';
+import { containsFeedbackElement } from '../im/lark/skill-feedback-card.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 import { normalizeFeedbackPolicy, type FeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination, type FrozenWebhookDestination } from './feedback-outbox.js';
@@ -248,7 +249,7 @@ function feedbackCardTemplate(baseCard: Record<string, unknown> | undefined): Re
   if (!body || typeof body !== 'object') return undefined;
   const elements = (body as { elements?: unknown }).elements;
   if (!Array.isArray(elements)) return undefined;
-  const feedbackIndex = elements.findIndex((element: any) => element?.element_id === 'botmux_feedback');
+  const feedbackIndex = elements.findIndex((element: any) => containsFeedbackElement(element));
   if (feedbackIndex < 0) return undefined;
   // The platform already owns the answer body. Clone only the outer shell and
   // the feedback tail so large answer elements are never duplicated.

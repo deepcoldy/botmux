@@ -108,7 +108,7 @@ describe('secretary guard vs assistantMode in the real CLI', () => {
     }
   });
 
-  it('keeps the preview/draft transform for a no-redirect secretary_ turn even in assistantMode', () => {
+  it('keeps the private preview in assistantMode without granting external delivery', async () => {
     const { root, dataDir } = setup(true);
     try {
       const binding = getBinding(dataDir, APP)!;
@@ -125,14 +125,22 @@ describe('secretary guard vs assistantMode in the real CLI', () => {
       const writes = captureWrites(result);
       expect(writes).toHaveLength(1);
       const write = writes[0]!;
-      // 无改投参数：草稿预览只能回到绑定私聊。final 会被渲染成卡片，正文在
-      // content（JSON 字符串）的 markdown 元素里，故对原始 content 断言关键文本。
       expect(write.body.receive_id).toBe(DM);
-      const rawContent = typeof write.body.content === 'string'
-        ? write.body.content
-        : JSON.stringify(write.body.content ?? {});
-      expect(rawContent).toContain('仅发送以下正文');
-      expect(rawContent).toContain('预览原稿内容 ZQX77');
+      expect(write.body.msg_type).toBe('interactive');
+      const card = typeof write.body.content === 'string' ? JSON.parse(write.body.content) : write.body.content;
+      expect(card.config.enable_forward).toBe(false);
+      expect(card.elements).toContainEqual(expect.objectContaining({ text: { tag: 'plain_text', content: '预览原稿内容 ZQX77' } }));
+      const actions = card.elements.find((element: { tag: string }) => element.tag === 'action').actions;
+      expect(actions.map((button: { value: unknown }) => button.value)).toEqual(['send', 'cancel'].map(choice =>
+        expect.objectContaining({ action: 'secretary_review', requestId, choice, proof: expect.any(String) })));
+      expect(requests.quotedDecision('om_separate_message', true)).toMatchObject({ requestId, proof: actions[0].value.proof });
+      let sent = false;
+      await expect(requests.decide(requestId, actions[0].value.proof, true, {
+        internalGroup: async () => false, isUserInChat: async () => true, isBotInChat: async () => true,
+        canOperate: () => true, topicRoot: async () => ({ chatId: GROUP }),
+        reply: async (_origin, _body, _kind, _uuid, check) => { await check(); sent = true; return 'om_reply'; },
+      }, 'om_separate_message')).rejects.toThrow('secretary_audience_changed');
+      expect(sent).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

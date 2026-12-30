@@ -12,7 +12,7 @@ import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
 import { executableBasename, type CliRuntimeSnapshot } from '../adapters/cli/runtime.js';
 import { readClaudeSessionMeta } from '../services/claude-transcript.js';
-import { findCodexRolloutByPid } from '../services/codex-transcript.js';
+import { readCodexLiveSessionId } from '../services/codex-transcript.js';
 import { isZombieProcess } from './session-scope.js';
 import { findCocoSessionByPid } from '../services/coco-transcript.js';
 import { findTraexRolloutByPid, readTraexThreadTitle } from '../services/traex-transcript.js';
@@ -1372,7 +1372,7 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
       let sessionId = herdrAgentSessionId(agent);
       if (!sessionId && cliPid) {
         if (cliId === 'traex') sessionId = findTraexRolloutByPid(cliPid)?.cliSessionId;
-        else if (cliId === 'codex') sessionId = findCodexRolloutByPid(cliPid)?.cliSessionId;
+        else if (cliId === 'codex') sessionId = readCodexLiveSessionId(cliPid);
         else if (cliId === 'coco') sessionId = findCocoSessionByPid(cliPid)?.sessionId;
       }
       const claudeMeta = cliId === 'claude-code'
@@ -1427,7 +1427,7 @@ function discoverHerdrAdoptableSessions(filterCliId?: CliId, filterExecutable?: 
       if (!cwd) continue;
       let sessionId: string | undefined;
       if (process.cliId === 'traex') sessionId = findTraexRolloutByPid(process.pid)?.cliSessionId;
-      else if (process.cliId === 'codex') sessionId = findCodexRolloutByPid(process.pid)?.cliSessionId;
+      else if (process.cliId === 'codex') sessionId = readCodexLiveSessionId(process.pid);
       else if (process.cliId === 'coco') sessionId = findCocoSessionByPid(process.pid)?.sessionId;
       const claudeMeta = process.cliId === 'claude-code' ? readClaudeSessionMeta(process.pid) : undefined;
       const grid = herdrPaneGrid(rawInfo);
@@ -1554,8 +1554,8 @@ function resolveAdoptableSessionForPane(
     // Codex has no per-pid state file — bind via the native process's open
     // rollout fd. Missing is acceptable: the worker keeps polling cliPid
     // and attaches when the first post-adopt turn creates/opens the file.
-    const rollout = findCodexRolloutByPid(cliPid);
-    if (rollout) sessionId = rollout.cliSessionId;
+    const liveSessionId = readCodexLiveSessionId(cliPid);
+    if (liveSessionId) sessionId = liveSessionId;
   } else if (match.cliId === 'coco') {
     // CoCo: probe /proc/<pid>/fd for an open file under the session dir
     // (session.log / traces.jsonl). events.jsonl itself is opened-written-

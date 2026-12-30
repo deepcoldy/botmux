@@ -68,6 +68,7 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '40': 'onlyloops',
   '41': 'linbo',
   '42': 'dsh-web',
+  '43': 'arkloop',
 };
 
 const VALID_CLI_IDS: ReadonlySet<string> = new Set(Object.values(CLI_ID_CHOICES));

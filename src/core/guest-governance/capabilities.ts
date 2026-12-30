@@ -25,6 +25,7 @@ export const guestProfiles = {
   linbo: prompt('Linbo', 'linbo'), doubao: partial('Doubao', 'acp', 'doubao'),
   atomcode: partial('AtomCode', 'acp'), qodercli: partial('Qoder CLI', 'acp'),
   onlyloops: partial('OnlyLoops', 'acp'), minimax: partial('MiniMax Code', 'acp'),
+  arkloop: partial('ArkLoop', 'acp'),
   'kiro-cli': prompt('Kiro CLI'), kimi: prompt('Kimi'), copilot: prompt('Copilot'),
   cursor: prompt('Cursor'), seed: partial('Seed', 'claude', 'family'), relay: partial('Relay', 'claude', 'family'), aiden: prompt('Aiden'),
   genius: partial('Genius', 'claude', 'family'), mimocode: partial('MiMo Code', 'open'), mtr: prompt('MTR Agent'),
@@ -54,6 +55,7 @@ export function guestCredentialLayout(cli: string): { dir: string; files: readon
     case 'oh-my-pi': return { dir: '.omp/agent', files: ['auth.json'] };
     case 'dsh': case 'dsh-tui': return { dir: '.dsh', files: ['.credentials.yaml'] };
     case 'linbo': return { dir: '.linbo', files: ['auth.json'] };
+    case 'arkloop': return { dir: '.ark-agent-loop', files: [] };
     default: return { dir: '.' + cli, files: [] };
   }
 }

@@ -69,6 +69,11 @@ import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-sw
 import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
 import { checkFinalOnlyRouterDelivery } from '../../src/core/superagent/final-delivery-guard.js';
 import { getBotBrand } from '../../src/bot-registry.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from '../../src/core/managed-turn-epoch.js';
 
 /** Partial bot-registry mocks can omit getBotBrand; accessing the missing mock
  * export throws even under typeof, so resolve it defensively. */
@@ -296,6 +301,9 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;
+  if (key === 'noteManagedTurnPublication') return noteManagedTurnPublication;
+  if (key === 'beginManagedTurnOriginPending') return beginManagedTurnOriginPending;
+  if (key === 'settleManagedTurnOriginPending') return settleManagedTurnOriginPending;
   if (key === 'sameRuntime') return sameRuntime;
   if (key === 'decideCodexAppSettlementActivationToken') return decideCodexAppSettlementActivationToken;
   if (key === 'isOrdinaryImExecutionConsumed') return isOrdinaryImExecutionConsumed;

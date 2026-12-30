@@ -42,7 +42,7 @@ import video_v3_adopt_relay from '../../static/img/video-v3-adopt-relay.mp4';
 - **只列本 Bot 绑定的 CLI**：Pi Bot 不会列出 Codex 或 TRAE 的 pane，避免接入后 Bot 背后的 CLI 被悄悄换掉。
 - **不列 Botmux 自己的会话**：`bmx-*` 开头的常驻会话、Botmux 已经管理（不管是否已关闭）的会话都不会出现。自己关掉的 Botmux 会话请用会话卡片上的「恢复会话」。
 - **运行中的不会重复出现在历史里**。
-- **历史最多列最近 20 条**，更早的用搜索缩小范围，或者直接 `/adopt <会话 ID>`。
+- **历史最多列最近 20 条**。要恢复更早的 Codex 终端会话，发送 `/adopt <完整会话 ID>`。Botmux 会在当前机器人的 Codex 历史目录里查找。卡片上选过的会话即使被新记录挤出列表，仍可点击确认恢复。
 - **卡片只有发起人能点**。别人想用，自己发一条 `/adopt`。
 
 支持「历史」的 CLI：Claude Code、Codex、TRAE CLI、Grok、OpenCode / OpenCode 2、Antigravity、Genius。其它 CLI 的卡片只显示运行中的会话。
