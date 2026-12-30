@@ -4933,10 +4933,14 @@ function sameNativeWakePayload(
     && attempt.taskIds.every((taskId, index) => taskId === input.taskIds[index]);
 }
 
+function findNativeWakeSession(sessionId: string): DaemonSession | undefined {
+  return findActiveBySessionId(sessionId) ?? findV3EphemeralLarkIdentity(sessionId);
+}
+
 function isCurrentNativeWakeWorker(attempt: NativeWakeAttempt): boolean {
   const ds = attempt.session;
   const worker = attempt.worker;
-  return findActiveBySessionId(ds.session.sessionId) === ds && ds.worker === worker
+  return findNativeWakeSession(ds.session.sessionId) === ds && ds.worker === worker
     && ds.workerGeneration === attempt.generation && ds.session.status === 'active'
     && !worker.killed && worker.connected === true;
 }
@@ -5130,7 +5134,7 @@ async function ownerlessNativeWakeProven(
     if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
   if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
     const member = peer.ok ? attestSessionProcessLoopbackPeer({
-      sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+      sessionId, peer: peer.peer, findSession: findNativeWakeSession,
       onRefusal: reason => { proofRefusal = reason; },
     }) : null;
     // The peer lookup awaited: a turn that went live meanwhile must be proven by
@@ -5216,7 +5220,7 @@ const CODEX_SUBMISSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-
 ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, params) => {
   // Stamp the hook and its successor epoch before any async processing.
   const at = Date.now();
-  const requestDs = findActiveBySessionId(params.sessionId);
+  const requestDs = findNativeWakeSession(params.sessionId);
   const requestTurnEpoch = managedTurnEpochValue(requestDs);
   const body = await readJsonBody<{
     fingerprint?: unknown;
@@ -5239,7 +5243,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     codexSubmissionId?: unknown;
     codexExtraCopy?: unknown;
   } & Record<string, unknown>);
-  const ds = findActiveBySessionId(params.sessionId);
+  const ds = findNativeWakeSession(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
   // 也允许（allowReceiver: true）；close/slash/cd 等 managed action 仍默认拒绝。
   // Presence of this field is native intent. Invalid native input must never
