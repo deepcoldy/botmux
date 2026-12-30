@@ -261,6 +261,9 @@ function postInlineMentions(
         mention.openId = target;
       }
       if (name) mention.name = name;
+      // Preserve unresolved placeholder keys so repeated at nodes can be
+      // deduplicated and their display names can render consistently.
+      if (target.startsWith('@_') && !mention.key) mention.key = target;
       // `cli_` ids and unresolvable placeholder keys stay name/key-only.
       if (!mention.openId && !mention.userId && !mention.unionId && !mention.name && !mention.key) continue;
       out.push(mention);
@@ -380,6 +383,14 @@ export function parseNativeInboundMentions(
         // The top-level entry often carries stable IDs while the post node
         // supplies the display name. Merge metadata instead of dropping it.
         if (mention.name && !existingByKey.name) existingByKey.name = mention.name;
+        continue;
+      }
+      const existingByInlineKey = key
+        ? merged.find(existing => existing.key === key)
+        : undefined;
+      if (existingByInlineKey) {
+        if (mention.name && !existingByInlineKey.name) existingByInlineKey.name = mention.name;
+        if (mention.openId && !existingByInlineKey.openId) existingByInlineKey.openId = mention.openId;
         continue;
       }
       const tokens = identityTokens(mention);
