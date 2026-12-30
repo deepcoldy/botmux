@@ -378,6 +378,7 @@ if (hasChromium) {
       const page = await openPage(`
         <div id="main">
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
             <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
@@ -627,6 +628,7 @@ if (hasChromium) {
       await expectResolves(`
         <div id="main">
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
             <div class="msg">background one /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
@@ -654,6 +656,7 @@ if (hasChromium) {
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
           </div>
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
             <div class="msg">background one /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
@@ -800,11 +803,29 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
-    it('rejects nested independently titled panels when the outer tag is virtualized', async () => {
+    it('rejects a nested titled panel when the shared outer tag is virtualized', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            <div id="staleNested">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">${TAG} probe</div>
+              <div class="msg">stale /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects nested independently titled panels even when both keep the tag', async () => {
       await expectRejects(`
         <div id="main">
           <div id="outerPanel" style="position:absolute;left:0;top:0;width:900px;height:100%;">
             <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
             <div contenteditable="true" data-placeholder="回复话题"
               style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
             <div id="staleNested">

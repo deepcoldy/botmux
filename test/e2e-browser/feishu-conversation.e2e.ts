@@ -249,12 +249,13 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     // wrappers, so they cannot be disambiguated by depth and fail closed.
     if (tied.some((candidate) => !candidate.panel)) return '';
     if (tagNodes.length === 0) return '';
-    // Panels virtualize independently: a surviving tag copy in one panel does
-    // not prove that panel is current once the other copy is gone. Require the
-    // tag to still render in EVERY tied panel before using nesting/depth.
-    if (tied.some((candidate) =>
-      !tagNodes.some((node) => candidate.panel.contains(node)))) return '';
+    // Panels virtualize independently: every tied panel must retain a LOCAL
+    // tag copy. A tag contained only by a deeper tied panel belongs to that
+    // descendant surface and cannot satisfy an ancestor's ownership evidence.
     const tiedPanels = tied.map((candidate) => candidate.panel);
+    if (tied.some((candidate) => !tagNodes.some((node) =>
+      candidate.panel.contains(node) && !tiedPanels.some((other) =>
+        other !== candidate.panel && candidate.panel.contains(other) && other.contains(node))))) return '';
     for (let i = 0; i < tiedPanels.length; i += 1) {
       for (let j = i + 1; j < tiedPanels.length; j += 1) {
         const panelA = tiedPanels[i];
