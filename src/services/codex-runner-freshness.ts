@@ -75,9 +75,12 @@ export class CodexRunnerFreshnessInputQueue<TNormal, TRaw> {
   readonly normal: TNormal[] = [];
   readonly raw: TRaw[] = [];
 
+  private deferredPromptGeneration?: number;
+
   constructor(
     private readonly getState: () => CodexRunnerFreshnessState,
     private readonly setState: (state: CodexRunnerFreshnessState) => void,
+    private readonly initializingGeneration?: () => number | undefined,
   ) {}
 
   enqueueNormal(input: TNormal): void {
@@ -108,8 +111,23 @@ export class CodexRunnerFreshnessInputQueue<TNormal, TRaw> {
 
   onPromptReady(): 'publish_ready' | 'reload' | 'ignore' {
     const transition = transitionOnCodexRunnerPrompt(this.getState());
+    // Reloading inside spawnCli supersedes the init that owns the opening
+    // input and its commit receipts. Keep the stale input fence intact.
+    if (transition.action === 'reload') {
+      const generation = this.initializingGeneration?.();
+      if (generation !== undefined) {
+        this.deferredPromptGeneration = generation;
+        return 'ignore';
+      }
+    }
     this.setState(transition.state);
     return transition.action;
+  }
+
+  takeDeferredPrompt(generation: number): boolean {
+    const pending = this.deferredPromptGeneration;
+    this.deferredPromptGeneration = undefined;
+    return pending === generation && this.getState() === 'stale_waiting_idle';
   }
 
   onReplacementFailed(): void {
