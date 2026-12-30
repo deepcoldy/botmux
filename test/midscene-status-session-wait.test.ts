@@ -1086,6 +1086,44 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
+    it('uses bare seen UUIDs to exclude background history in a same-bottom tie', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`, new Set([HISTORICAL_SESSION]));
+    }, 30_000);
+
+    it('does not accept a seen background UUID when the current panel has no new reply', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div id="late"></div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
     it('fails closed when the lowest composer has no title panel instead of falling back to background', async () => {
       // Body-level siblings (LCA is the excluded body): the lower current
       // composer has no 话题 header, while the higher background panel does.

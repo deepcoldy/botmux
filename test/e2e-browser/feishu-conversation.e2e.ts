@@ -125,7 +125,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
   const TOPIC_RE = /回复话题|Reply to topic|同时发送到|Also send to/i;
   const PRECEDING = Node.DOCUMENT_POSITION_PRECEDING;
   const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
-  const SESSION_RE = /Session:\\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const SESSION_RE = /Session:\\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 
   const visibleMain = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
@@ -249,8 +249,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
 
   const visibleTied = tied.filter((candidate) => inViewport(candidate.composer));
   if (visibleTied.length === 0) return '';
-  let active = visibleTied[0];
-  if (visibleTied.length > 1) {
+  let active = visibleTied[0];  if (visibleTied.length > 1) {
     // Same-bottom layout (background conversation + current topic side panel).
     // Absolute DOM depth is only meaningful between NESTED panels of one
     // anchored surface (the shared outer area vs the topic side panel).
@@ -285,8 +284,8 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
     for (const candidate of visibleTied) {
       const text = readEvidence(candidate.panel, candidate.composer, candidate.titleEl);
       const match = text.match(SESSION_RE);
-      if (match && !seen.has(match[0].toLowerCase())) {
-        viable.push({ candidate, text, id: match[0].toLowerCase() });
+      if (match && !seen.has(match[1].toLowerCase())) {
+        viable.push({ candidate, text, id: match[1].toLowerCase() });
       }
     }
     // Never use DOM depth as ownership proof. Exactly one unseen session may
@@ -358,7 +357,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag, seenIds) => {
   };
   const elements = [titlePanel, ...titlePanel.querySelectorAll('*')];
   const commandMatches = elements.filter((el) => (el.innerText || '').indexOf('/status') !== -1
-    && visibleMain(renderedContainer(el)));
+    && visibleMain(renderedContainer(el)) && !inNestedSurface(el));
   const deepest = (matches) => matches.filter((el) =>
     !matches.some((other) => other !== el && el.contains(other)));
   const commands = deepest(commandMatches);
