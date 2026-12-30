@@ -601,18 +601,18 @@ function runAdversarialInterveneInitial(sessionId, messageId) {
         nativeTurnEnd(sessionId, turn);
         notify('session.status', { sessionId, status: 'idle' });
       };
-      // Queue the timeline in one write. A delayed reader must process the
-      // original deadline before seeing the next summary, even in a batch.
+      // End the control stream exactly at the deadline. In the merge case
+      // also send late frames to expose a runner that resets its budget.
+      const merge = process.env.FAKE_DSH_ADV_TIMER_NO_MERGE !== '1';
       for (let at = 100; at <= 2_200; at += 100) {
         if (at === 800) notify('fixture/clock', { at: 799 });
         notify('fixture/clock', { at });
+        if (!merge && at === 800) break;
         notify('subagent.started', {
           parentSessionId: sessionId, childSessionId: 'adv-keepalive-' + at,
         });
-        if (process.env.FAKE_DSH_ADV_TIMER_NO_MERGE !== '1') {
-          if (at === 600) emitSummary(3);
-          if (at === 1_200) emitSummary(4);
-        }
+        if (merge && at === 600) emitSummary(3);
+        if (merge && at === 1_200) emitSummary(4);
       }
       flushOutputBatch();
       return;

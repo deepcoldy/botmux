@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, readlinkSync, existsSync, writeFileSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -927,13 +928,17 @@ describe('dsh-runner', () => {
       ...(merged ? {} : { FAKE_DSH_ADV_TIMER_NO_MERGE: '1' }),
     }, home);
     await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    // close follows exit and drains both pipes before inspecting the transcript.
+    const closed = once(h.child, 'close', { signal: AbortSignal.timeout(5_000) });
     h.child.stdin.write(makeFrame('周期 Goal 事件与合并', 'om_timer_chain_origin'));
-    await waitFor(() => h!.child.exitCode !== null, { label: 'original hard deadline', timeout: 5000 });
+    await closed;
     expect(h.child.exitCode).toBe(1);
     expect(h.stderr).toContain('hard limit');
     const ticks = [...h.stderr.split('hard limit')[0].matchAll(/\[clock (\d+)\]/g)];
     expect(ticks.at(-1)?.[1]).toBe('800');
-    // Count receipt by the runner, not writes already queued by the engine.
+    // Receiving turn/start does not prove the runner accepted the continuation.
+    const accepted = [...h.stdout.matchAll(/\[dsh\] autonomous continuation turn (\d+)/g)];
+    expect(accepted.map(match => Number(match[1]))).toEqual(merged ? [2, 3] : [2]);
     expect(readLog(h).filter(r => r.advTimerSummaryTurn))
       .toEqual(merged ? [{ advTimerSummaryTurn: 3, at: 600 }] : []);
   });
