@@ -396,6 +396,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.streamingCardFoldedLayout',
       'botDefaults.claudeEffortApplyNow', 'botDefaults.claudeAdvisorButton',
       'botDefaults.streamingCardAutoTitle',
+      'botDefaults.streamingCardSharedTopicAiTitle',
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
@@ -917,6 +918,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   claudeEffortApplyNow?: boolean;
   claudeAdvisorButton?: boolean;
   streamingCardAutoTitle?: boolean;
+  streamingCardSharedTopicAiTitle?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
   receivedReactionEmoji?: string | null;
@@ -1228,7 +1230,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.silentTurnRecheck || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.reactionEventTrigger || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.streamingCardSharedTopicAiTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.silentTurnRecheck || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.reactionEventTrigger || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')

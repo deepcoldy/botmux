@@ -61,6 +61,28 @@ describe('dashboard grant defaults', () => {
     vi.restoreAllMocks();
   });
 
+  it('keeps the quota override on invalid numeric input, but allows a deliberate clear', async () => {
+    const requests = installServer({ quota: 5 });
+    const validity = { badInput: true };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(GrantSection, {
+        bot: { larkAppId: 'app_grant', messageQuotaDefaultLimit: 5 }, patchBot: vi.fn(),
+      }), {
+        createNodeMock: el => (el.props as { 'data-input'?: string })['data-input'] === 'quotaLimit' ? { validity } : null,
+      });
+    });
+    const input = renderer.root.findByProps({ 'data-input': 'quotaLimit' });
+    act(() => input.props.onChange({ currentTarget: { value: '' } }));
+    await flushAction(() => input.props.onBlur());
+    expect(requests).toHaveLength(0);
+    expect(input.props['aria-invalid']).toBe(true);
+    validity.badInput = false;
+    await flushAction(() => input.props.onBlur());
+    expect(requests.map(req => req.body)).toEqual([{ messageQuotaDefaultLimit: null }]);
+    act(() => renderer.unmount());
+  });
+
   it('shows the built-in values without save or reset buttons', () => {
     const requests = installServer();
     const { root } = renderGrantSection();

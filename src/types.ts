@@ -339,6 +339,16 @@ export interface ReplyTargetsPrunedRecord {
   evictedAt?: Record<string, string>;
 }
 
+export type SharedTopicTitleSource = 'manual' | 'cli' | 'ai' | 'request';
+
+export interface SharedTopicTitleEntry {
+  title: string;
+  source: SharedTopicTitleSource;
+  /** Native CLI episode that produced a `cli` title; ignored after /clear, /resume, or fork. */
+  nativeSessionId?: string;
+  updatedAt: string;
+}
+
 export interface ReplyTargetEntry {
   rootMessageId?: string;
   updatedAt: string;
@@ -931,6 +941,10 @@ export interface Session {
    *  Card rendering must not promote those titles after /clear, /resume or a
    *  native fork; the canonical session.title itself remains untouched. */
   cliTitleNativeSessionId?: string;
+  /** Per-topic card titles for chat-scoped shared sessions (`regularGroupReplyMode: 'shared'`),
+   *  keyed by Feishu topic `rootMessageId` (`om_...`). Bounded (oldest pruned). Keeps distinct
+   *  topics inside one shared session from leaking an earlier topic's session-level title. */
+  sharedTopicTitles?: Record<string, SharedTopicTitleEntry>;
   /** Lower bound for Dashboard request previews after a native /clear or /resume.
    * The routing queue itself spans native conversations. */
   dashboardTaskSinceMs?: number;
@@ -1924,6 +1938,23 @@ export interface Session {
    *  are the persisted idle-stretch bookkeeping that lets the timer survive a
    *  daemon restart; only written while the feature is on. */
   idleAutoCompact?: import('./core/idle-auto-compact.js').IdleAutoCompactSetting;
+  /** A compaction status card this daemon posted and has not settled yet
+   *  (core/compact-status.ts). Persisted on purpose: the card lives in the IM
+   *  topic, so a daemon that restarts mid-compaction must still be able to
+   *  close it instead of leaving it on "compacting" forever. The message id
+   *  is filled in once the post resolves. */
+  pendingCompactStatus?: {
+    /** The topic the status card belongs to. */
+    anchor: string;
+    larkAppId: string;
+    /** The passthrough turn that carried the `/compact`, when there was one. */
+    turnId?: string;
+    startedAtMs: number;
+    /** Absolute deadline after which the status must be closed as interrupted. */
+    deadlineMs: number;
+    /** The IM message id of the posted card, once it is known. */
+    messageId?: string;
+  };
   /** Per-session opt-in 缓存过期自动压缩 (Kimi Code only): when Kimi's "cache
    *  expired" menu parks a turn, press "Compact and continue" instead of
    *  raising the stuck card. Absent = off. See core/kimi-cache-expiry.ts. */
@@ -3348,7 +3379,7 @@ type DaemonToWorkerBase =
    *  raw_input branch awaits 200ms between sendText and Enter, a window where
    *  a separate `message` IPC could write into the PTY first. */
   | { type: 'terminal_effort_writeback_ack'; nonce: string; preference: string }
-  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpDisplayText?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number }
+  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpDisplayText?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number ; compactCardAction?: true }
   | { type: 'antigravity_btw'; question: string; messageId: string; nativeSessionId: string }
   | { type: 'codex_app_btw'; question: string; messageId: string; nativeSessionId: string }
   /** Rename the current CLI-native interactive session. The worker queues this

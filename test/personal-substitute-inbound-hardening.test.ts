@@ -116,7 +116,8 @@ describe('personal substitute inbound identity & privilege hardening', () => {
     expect(setPaused).not.toHaveBeenCalled();
     expect(noteOwnerSpoke).not.toHaveBeenCalled();
 
-    // Partial match with a conflicting secondary stable ID must also fail closed.
+    // Partial match with a conflicting secondary stable ID is rejected as a
+    // sender identity rather than promoted to owner or admitted as a guest.
     const partialConflict = makeAdmit(
       makeMessage({
         eventId: 'spoof-partial',
@@ -125,7 +126,7 @@ describe('personal substitute inbound identity & privilege hardening', () => {
       { readOnlyTools: true },
       { noteOwnerSpoke },
     );
-    expect(partialConflict).toMatchObject({ ok: true, readOnly: true });
+    expect(partialConflict).toMatchObject({ ok: false, reason: 'sender_ignored' });
     expect(noteOwnerSpoke).not.toHaveBeenCalled();
   });
 

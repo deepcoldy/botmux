@@ -30,7 +30,7 @@ import { authorizeSessionScopedIpc } from '../src/core/daemon-ipc-session-auth.j
 import { readJsonBody, JsonBodyTooLargeError } from '../src/core/dashboard-ipc-server.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
-import { narrowFramedPassthroughCommands } from '../src/core/passthrough-commands.js';
+import { narrowFramedPassthroughCommands, isCompactCommandContent } from '../src/core/passthrough-commands.js';
 import { buildDispatchKickoffDelivery } from '../src/core/dispatch.js';
 
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -179,6 +179,9 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     // The delivery fence resolves narrow framed /compact support from the same
     // table as production; this harness session has no cliId, so it returns [].
     narrowFramedPassthroughCommands,
+    // The extracted delivery function classifies `/compact` for the
+    // noAnswerRequired branch; production import is the same leaf module.
+    isCompactCommandContent,
 
     logger: { info: vi.fn(), warn: vi.fn() },
   });
