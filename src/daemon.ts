@@ -1692,6 +1692,7 @@ import {
   personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
+  resolveNativePersonalSubstituteSenderOpenId,
   resolveEffectiveSubstituteMode,
 } from './core/personal-substitute-runtime.js';
 import {
@@ -5978,6 +5979,10 @@ async function prepareSubstituteModeAdmission(
   }
   const nativeDirectSource = trigger.personalEvidence?.bridge?.nativeP2p === true
     || trigger.personalEvidence?.bridge?.nativeGroup === true;
+  const frozenNativeSenderOpenId = trigger.personalEvidence?.bridge?.nativeP2p === true
+    ? resolveNativePersonalSubstituteSenderOpenId(
+      mode?.targets ?? [], trigger.personalEvidence.sender, trigger.personalEvidence.bridge.p2pPeer?.peerOpenId)
+    : trigger.personalEvidence?.sender.openId;
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
@@ -6023,7 +6028,7 @@ async function prepareSubstituteModeAdmission(
             rootMessageId: trigger.personalEvidence.bridge.rootMessageId,
             ...(trigger.personalEvidence.bridge.replyPlan ? {
               chatId, chatMode: trigger.personalEvidence.bridge.chatMode,
-              senderOpenId: trigger.personalEvidence.sender.openId,
+              senderOpenId: frozenNativeSenderOpenId,
               parentMessageId: trigger.personalEvidence.bridge.parentMessageId,
               threadId: trigger.personalEvidence.bridge.threadId,
               ...(trigger.personalEvidence.bridge.nativeTopicRoot ? { nativeTopicRoot: true as const } : {}),

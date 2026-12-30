@@ -25,7 +25,7 @@ import {
 } from '../services/session-store.js';
 import type { OwnerBotUserBot } from './owner-bot-user-send.js';
 import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
-import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { resolveNativePersonalSubstituteSenderOpenId, type EffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
@@ -651,8 +651,9 @@ export class PersonalSubstituteNativeP2pPoller {
     const text = nativeRoutingText(messageType, content, projection, mentions);
     const self = ownerIsSender(active.owner, sender);
     const peerOpenId = chat.peerType === 'user' ? chat.peerOpenId : undefined;
+    const senderOpenId = resolveNativePersonalSubstituteSenderOpenId(active.mode.targets, sender, peerOpenId);
     const isOwnerSelfChat = !chat.isExternal && peerOpenId === active.owner.openId
-      && sender.openId === active.owner.openId && self;
+      && senderOpenId === active.owner.openId && self;
     const ownerOutboundEcho = self && isPersonalSubstituteOwnerOutboundEcho(
       this.options.larkAppId,
       {

@@ -10,6 +10,7 @@ import {
   personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
+  resolveNativePersonalSubstituteSenderOpenId,
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
@@ -89,6 +90,7 @@ async function admit(
     personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
+    resolveNativePersonalSubstituteSenderOpenId,
     personalSubstituteNativeGroupActive,
     personalSubstituteNativeP2pActive,
     personalSubstituteNativeP2pOwner,

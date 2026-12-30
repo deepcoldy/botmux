@@ -183,6 +183,21 @@ export function personalSubstituteOwnerTargetMatch(
   return compared > 0 && !mismatched ? canonical : undefined;
 }
 
+/** Resolve a native sender's open_id without ever copying it from the peer.
+ * Existing sender IDs pass through unchanged; a missing open_id is recoverable
+ * only when all supplied aliases match the canonical owner whose open_id is
+ * also attested by the provider peer. Guests and conflicting aliases stay closed. */
+export function resolveNativePersonalSubstituteSenderOpenId(
+  targets: readonly SubstituteTarget[],
+  sender: PersonalSubstituteSenderIdentity,
+  peerOpenId?: string,
+): string | undefined {
+  const direct = sender.openId?.trim();
+  if (direct) return direct;
+  const matchedOwner = personalSubstituteOwnerTargetMatch(targets, sender);
+  return matchedOwner?.openId && matchedOwner.openId === peerOpenId ? matchedOwner.openId : undefined;
+}
+
 /**
  * True when the identity is fully consistent with at least one configured
  * human target. Unlike `personalSubstituteOwnerIdentityConflict`, an unrelated
@@ -556,10 +571,8 @@ export function evaluatePersonalSubstituteGate(
   // A user/union-only owner may recover open_id only from the canonical owner
   // target that matches every supplied sender ID and the provider-verified peer.
   // Never copy peer.openId directly: guests and contradictory aliases stay closed.
-  const matchedNativeOwner = nativeDirectP2p && !senderOpenId
-    ? personalSubstituteOwnerTargetMatch(mode.targets, sender) : undefined;
-  const nativePeerSenderOpenId = senderOpenId ?? (matchedNativeOwner?.openId
-    && matchedNativeOwner.openId === peer?.peerOpenId ? matchedNativeOwner.openId : undefined);
+  const nativePeerSenderOpenId = nativeDirectP2p
+    ? resolveNativePersonalSubstituteSenderOpenId(mode.targets, sender, peer?.peerOpenId) : senderOpenId;
   if (nativeDirectP2p && (input.bridge?.external !== false || input.bridge.forwarded
       || input.bridge.leadingMention || input.hasAttachments || sender.senderType !== 'user'
       || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)

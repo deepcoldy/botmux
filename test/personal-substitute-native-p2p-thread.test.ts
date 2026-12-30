@@ -168,6 +168,35 @@ it('opens a self DM thread, rediscovers only its children and continues the same
   }
 });
 
+it('delivers a userId-only owner self DM through the real poller and frozen final policy', async () => {
+  fixture.settings.targets = [{ ...owner, userId: 'owner-user' }];
+  chats = [{
+    ...message('om_user_id_owner'),
+    sender: { id_type: 'user_id', sender_type: 'user', id: 'owner-user' },
+  }];
+  await tick();
+
+  expect(turns.map(turn => turn.messageId)).toEqual(['om_user_id_owner']);
+  const ownerPolicy = turns[0]!.substituteTrigger!.ownerPolicy!;
+  expect(ownerPolicy.personalBridge?.source).toMatchObject({
+    nativeP2p: true,
+    senderOpenId: owner.openId,
+    p2pPeer: { chatId: chat, peerOpenId: owner.openId, isOwnerSelfChat: true, isExternal: false },
+  });
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(hasNativeP2pSettlement(app, chat, 'om_user_id_owner', directory)).toBe(true);
+
+  // Replaying the same frozen final request must use the recovered identity and
+  // return the durable receipt without another provider POST.
+  await sendSubstituteOwnerFinal({
+    bot: { larkAppId: app, larkAppSecret: 'fixture' },
+    global: { personalSubstitute: fixture.settings }, sessionId: 'fixture', chatId: chat,
+    target: ownerPolicy.personalBridge!.source!.replyTarget!, ownerPolicy,
+    clientRequestId: 'om_user_id_owner', text: 'ask must not loop',
+  });
+  expect(fixture.post).toHaveBeenCalledOnce();
+});
+
 it('admits a prefixed first-seen topic root exactly once across restarts', async () => {
   chats = [{ ...message('om_root', 'ask investigate'), thread_id: 'omt_topic', thread_message_position: '-1' }];
   await tick();
