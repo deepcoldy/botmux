@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { chromium, type Browser, type Page } from 'playwright';
 import { botPersonalSubstituteOwnerTarget } from '../src/dashboard/personal-substitute-owner-defaults.js';
+import { settingsHref } from '../src/dashboard/web/command-palette-sources.js';
 import { zh } from '../src/dashboard/web/i18n-zh.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from '../src/core/personal-substitute-config.js';
 import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
@@ -210,6 +211,32 @@ describe('AI Twin settings visual evidence', () => {
       await page.close();
     }
   });
+  it.each([
+    ['settings.personalSubstituteReplyMode', '[data-testid="personal-substitute-reply-mode"]'],
+    ['settings.personalSubstituteTargets', '.personal-substitute-targets'],
+    ['settings.personalSubstituteCustomPrompt', '[data-testid="personal-substitute-custom-prompt"]'],
+  ])('opens the advanced dialog for a ⌘K field deep link: %s', async (fieldKey, selector) => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
+    try {
+      await page.goto(origin + '/?scenario=platform-ready' + settingsHref('settings-personal-substitute', fieldKey));
+      await forceAllContentVisible(page);
+      const dialog = page.locator('[data-testid="personal-substitute-advanced"]');
+      await dialog.waitFor({ state: 'visible', timeout: 10_000 });
+      const target = page.locator(selector).first();
+      await target.waitFor({ state: 'visible', timeout: 5_000 });
+      // Deep-link focus must scroll the row into the dialog's visible area.
+      await dialog.locator('.palette-target-flash').first().waitFor({ state: 'visible', timeout: 5_000 });
+      await page.waitForTimeout(700);
+      const box = await target.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.y).toBeGreaterThanOrEqual(0);
+      expect(box!.y + box!.height).toBeLessThanOrEqual(1100);
+      await closeAdvanced(page);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(['light', 'dark'] as const)('defaults the platform reply format to Markdown post in %s theme', async theme => {
     const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
     try {
