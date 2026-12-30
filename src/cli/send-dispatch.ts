@@ -8,6 +8,7 @@ import {
 export { normalizeInteractiveCardInput, type NormalizedInteractiveCardResult } from '../core/interactive-card-input.js';
 import type { ManagedHookOrigin } from '../services/hook-runner.js';
 import type { OutboundMessageOptions, UploadFileOptions } from '../im/lark/client.js';
+import { isLarkOutboundCancelledError, isLarkTransportDisabledError } from '../im/lark/outbound-cancel.js';
 import type { GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 
 export type SendMessageFn = (
@@ -130,18 +131,32 @@ export async function sendFileAttachments(
   const sent: string[] = [];
   const failed: { path: string; error: string }[] = [];
   const trackingErrors: { index: number; error: string }[] = [];
+  const uploadOpts: UploadFileOptions = deps.beforeEffect
+    ? { msgType: 'file', beforeWrite: deps.beforeEffect }
+    : { msgType: 'file' };
+  let cancelledError: string | undefined;
   for (const [index, fp] of files.entries()) {
+    if (cancelledError !== undefined) {
+      failed.push({ path: fp, error: cancelledError });
+      try { await deps.onResult?.(index, { failed: true }); }
+      catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
+      continue;
+    }
     let outcome: { messageId: string } | { failed: true };
     try {
       await deps.beforeEffect?.();
-      const fileKey = await deps.uploadFile(appId, fp, { msgType: 'file' });
+      const fileKey = await deps.uploadFile(appId, fp, uploadOpts);
       await deps.beforeEffect?.();
       const messageId = await deps.dispatch(JSON.stringify({ file_key: fileKey }), 'file');
       sent.push(messageId);
       outcome = { messageId };
     } catch (err: unknown) {
-      failed.push({ path: fp, error: describeSendFailure(err) });
+      const errorText = describeSendFailure(err);
+      failed.push({ path: fp, error: errorText });
       outcome = { failed: true };
+      if (isLarkOutboundCancelledError(err) || isLarkTransportDisabledError(err)) {
+        cancelledError = errorText;
+      }
     }
     try { await deps.onResult?.(index, outcome); }
     catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
@@ -262,7 +277,11 @@ export function validateVideoAttachments(
 
 export type SendVideoAttachmentsDeps = {
   uploadFile: (appId: string, path: string, opts?: UploadFileOptions) => Promise<string>;
-  uploadImage: (appId: string, path: string) => Promise<string>;
+  uploadImage: (
+    appId: string,
+    path: string,
+    opts?: { sensitive?: boolean; signal?: AbortSignal; beforeWrite?: () => void | Promise<void> },
+  ) => Promise<string>;
   dispatch: (content: string, msgType: string) => Promise<string>;
   // Optional: dispatch used for the FIRST successfully-sent video only. A
   // pure-video send (no text/card primary) has no other message to carry the
@@ -302,13 +321,29 @@ export async function sendVideoAttachments(
   // every later one uses plain `dispatch`. Tracked on success only, so if the
   // first video's upload fails the next one inherits the primary slot.
   let primaryUsed = false;
+  const videoUploadOpts: UploadFileOptions = deps.beforeEffect
+    ? { msgType: 'media', beforeWrite: deps.beforeEffect }
+    : { msgType: 'media' };
+  let cancelledError: string | undefined;
   for (const [index, video] of videos.entries()) {
+    if (cancelledError !== undefined) {
+      failed.push({
+        path: video.videoPath,
+        coverPath: video.coverPath,
+        error: cancelledError,
+      });
+      try { await deps.onResult?.(index, { failed: true }); }
+      catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
+      continue;
+    }
     let outcome: { messageId: string } | { failed: true };
     try {
       await deps.beforeEffect?.();
-      const fileKey = await deps.uploadFile(appId, video.videoPath, { msgType: 'media' });
+      const fileKey = await deps.uploadFile(appId, video.videoPath, videoUploadOpts);
       await deps.beforeEffect?.();
-      const imageKey = await deps.uploadImage(appId, video.coverPath);
+      const imageKey = deps.beforeEffect
+        ? await deps.uploadImage(appId, video.coverPath, { beforeWrite: deps.beforeEffect })
+        : await deps.uploadImage(appId, video.coverPath);
       const content = JSON.stringify({
         file_key: fileKey,
         image_key: imageKey,
@@ -321,12 +356,16 @@ export async function sendVideoAttachments(
       sent.push(messageId);
       outcome = { messageId };
     } catch (err: unknown) {
+      const errorText = describeSendFailure(err);
       failed.push({
         path: video.videoPath,
         coverPath: video.coverPath,
-        error: describeSendFailure(err),
+        error: errorText,
       });
       outcome = { failed: true };
+      if (isLarkOutboundCancelledError(err) || isLarkTransportDisabledError(err)) {
+        cancelledError = errorText;
+      }
     }
     try { await deps.onResult?.(index, outcome); }
     catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
@@ -356,6 +395,8 @@ export type DispatchPrimaryOptions = {
   beforeQuoteFallback?: () => void | Promise<void>;
   /** Passed into the transport gate, including its queued retries. */
   beforeWrite?: () => void | Promise<void>;
+  /** Invoked when a wire message POST succeeds or ends in a commit-unknown outcome. */
+  onPossibleCommit?: () => void;
   /** Revalidate managed authority immediately before each provider call. */
   beforeEffect?: () => void | Promise<void>;
   onQuoteWithdrawn?: (messageId: string) => void;
@@ -380,7 +421,7 @@ export async function dispatchPrimaryMessage(
     };
   }
 
-  const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin || opts.beforeWrite
+  const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin || opts.beforeWrite || opts.onPossibleCommit
     ? {
         ...(opts.suppressHook ? { suppressHook: true } : opts.beforeHook ? {
           beforeHook: opts.beforeHook,
@@ -388,6 +429,7 @@ export async function dispatchPrimaryMessage(
         } : {}),
         ...(opts.groupContextAuthorOrigin ? { groupContextAuthorOrigin: opts.groupContextAuthorOrigin } : {}),
         ...(opts.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
+        ...(opts.onPossibleCommit ? { onPossibleCommit: opts.onPossibleCommit } : {}),
       }
     : undefined;
   try {

@@ -213,6 +213,7 @@ import {
   registerAwaySummaryFocusRevocationHandler,
 } from '../services/away-summary-focus-revocation.js';
 import { getMessageDetail as getTopicMessageDetail, patchCardStreamElement, resolveCardKitId, uploadImage, uploadFile } from '../im/lark/client.js';
+import { isLarkOutboundCancelledError, LarkOutboundCancelledError } from '../im/lark/outbound-cancel.js';
 import { commitTriggerStreamingCard, discardTriggerStreamingCard, hasPendingTriggerStreamingCard } from './trigger-streaming-card.js';
 import { modelPinMatchesCli, modelPinView, retainPinEffort, samePinModel, validateModelPin, type ModelPin } from './model-pin.js';
 import { sessionPromptInjection, type PromptInjection } from './prompt-injection.js';
@@ -1219,7 +1220,13 @@ function prepareLocalReplyImages(
     allowTemporaryImages: codexApp || doubao,
     maxImages: doubao ? 16 : 8,
     owns: () => owns() && ds.session.status !== 'closed',
-    upload: bytes => uploadImage(ds.larkAppId, bytes),
+    upload: bytes => uploadImage(ds.larkAppId, bytes, {
+      beforeWrite: () => {
+        if (!owns() || ds.session.status === 'closed') {
+          throw new LarkOutboundCancelledError('session_closed', 'Session closed or no longer owned before image upload');
+        }
+      },
+    }),
   });
 }
 
@@ -44676,8 +44683,8 @@ function setupWorkerHandlers(
               deliveryId: msg.deliveryId, markdown: artifacts.readSummary(manifest) ?? '',
               files: files.map(file => ({ name: file.name, data: file.data })),
               assertAuthority,
-              upload: (name, bytes) => uploadFile(ds.larkAppId, { name, bytes }, { sensitive: true }),
-              uploadImage: bytes => uploadImage(ds.larkAppId, bytes, { sensitive: true }),
+              upload: (name, bytes) => uploadFile(ds.larkAppId, { name, bytes }, { sensitive: true, beforeWrite: assertAuthority }),
+              uploadImage: bytes => uploadImage(ds.larkAppId, bytes, { sensitive: true, beforeWrite: assertAuthority }),
               send: (content, type, uuid) => scopedReply(content, type, msg.turnId, {
                 uuid, replyTarget: frozen.target, beforeWrite: assertAuthority,
               }),
@@ -49733,7 +49740,9 @@ async function deliverAntigravityBackgroundCarriers(
       localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir), state.file);
     const afterPrepare = check();
     if (afterPrepare?.status === 'delivered') return afterPrepare.messageId!;
-    state.file.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: state.file.bytes });
+    state.file.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: state.file.bytes }, {
+      beforeWrite: () => { check(); },
+    });
     const afterUpload = check();
     if (afterUpload?.status === 'delivered') return afterUpload.messageId!;
     await post(JSON.stringify({ file_key: state.file.key }), 'file', identity.turnId,
@@ -51864,13 +51873,22 @@ function deliverFinalOutput(
         // lookup or rendering. The card scrubber cannot inspect PNG pixels.
         const displayText = sanitizeLocalAddressText(renderedAssistantText,
           localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
+        const mermaidOwns = () => isStillOwned() && ds.session.status !== 'closed' && !replyCardSandboxBlocked(ds)
+          && getBot(ds.larkAppId).config.replyCardMermaid === true;
         renderedAssistantText = await renderReplyMermaid(displayText, {
           mermaidWidths,
           get settings() { return getBot(ds.larkAppId).config; },
           appId: ds.larkAppId, dataDir: config.session.dataDir,
-          owns: () => isStillOwned() && ds.session.status !== 'closed' && !replyCardSandboxBlocked(ds)
-            && getBot(ds.larkAppId).config.replyCardMermaid === true,
-          upload: (png, signal) => uploadImage(ds.larkAppId, png, { sensitive: true, signal }),
+          owns: mermaidOwns,
+          upload: (png, signal) => uploadImage(ds.larkAppId, png, {
+            sensitive: true,
+            signal,
+            beforeWrite: () => {
+              if (!mermaidOwns()) {
+                throw new LarkOutboundCancelledError('session_closed', 'Session no longer eligible for mermaid upload');
+              }
+            },
+          }),
         });
       }
       if (!isStillOwned()) { onComplete?.(false); return; }
@@ -52444,7 +52462,18 @@ function deliverFinalOutput(
         imageFallback.replyFile = fileState;
         if (!ownsOpenSession()) { onComplete?.(false); return; }
         if (!substituteOwnerTurn) {
-          fileState.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: fileState.bytes });
+          try {
+            fileState.key ??= await uploadFile(ds.larkAppId, { name: 'reply.md', bytes: fileState.bytes }, {
+              beforeWrite: () => {
+                if (!ownsOpenSession()) {
+                  throw new LarkOutboundCancelledError('session_closed', 'Session closed before reply file upload');
+                }
+              },
+            });
+          } catch (err) {
+            if (isLarkOutboundCancelledError(err) && !ownsOpenSession()) { onComplete?.(false); return; }
+            throw err;
+          }
           if (!ownsOpenSession()) { onComplete?.(false); return; }
           const file = { msgType: 'file', content: JSON.stringify({ file_key: fileState.key }),
             providerUuid: deliveryReplyOptions.uuid };

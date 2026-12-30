@@ -304,6 +304,8 @@ import {
   FLEET_DAEMON_EXIT_WAIT_MS,
 } from './core/shutdown-budgets.js';
 import { describeSendFailure, dispatchPrimaryMessage, findStdinAliasAttachment, normalizeInteractiveCardInput, primaryCardBodyMissing, sendBodyRequiredMessage, sendFileAttachments, sendVideoAttachments, shouldSendAsPureFile, shouldSendAsPureVideo, validateSlashSend, validateVideoAttachments } from './cli/send-dispatch.js';
+import { captureCliSendBotSnapshot, createCliSendLivenessGuard } from './cli/send-liveness.js';
+import { isLarkOutboundCancelledError, isLarkTransportDisabledError } from './im/lark/outbound-cancel.js';
 import { dispatchDurableSessionMessage, durablePrimaryFinalProviderUuid } from './cli/durable-session-send.js';
 import { assertCardPatchChat, buildCardPatchSuccessOutput, CARD_COMMAND_USAGE, CARD_PATCH_USAGE, cardPatchArgsWantHelp, executeCardPatch, parseCardPatchArgs, readCardPatchInput } from './cli/card-dispatch.js';
 import {
@@ -16150,6 +16152,11 @@ async function cmdSend(
   // local parsing/card preparation cannot carry an old capability across a
   // worker restart, turn rotation, or Codex ledger settlement.
   let checkSendTopics: ((lookup?: TopicMessageLookup) => Promise<void>) | undefined;
+  let checkSendLiveness: (() => Promise<void>) | undefined;
+  let primaryMessageMayHaveCommitted = false;
+  const markPrimaryMessageMayHaveCommitted = (): void => {
+    primaryMessageMayHaveCommitted = true;
+  };
   let arbitraryMentionRequired = false;
   let scheduledProviderEffectStarted = false;
   const knownPreProviderRejections = new Set<unknown>();
@@ -16220,6 +16227,13 @@ async function cmdSend(
     lookup?: TopicMessageLookup,
   ): Promise<ManagedOriginAttestation | undefined> => {
     await checkSendTopics?.(lookup);
+    if (checkSendLiveness) {
+      try { await checkSendLiveness(); }
+      catch (error) {
+        if (!scheduledProviderEffectStarted) knownPreProviderRejections.add(error);
+        throw error;
+      }
+    }
     const origin = await revalidateIsolatedOrigin();
     await beginFeedbackEffect?.(feedbackSendLeaseRelay());
     return origin;
@@ -16271,6 +16285,7 @@ async function cmdSend(
         : undefined;
     return {
       beforeWrite: fenceScheduledProviderWrite,
+      onPossibleCommit: markPrimaryMessageMayHaveCommitted,
       ...(hookOptions ?? {}),
       ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}),
     };
@@ -17326,6 +17341,7 @@ async function cmdSend(
     marker?: import('./services/turn-send-ledger.js').TurnSendLedgerMarkerSource,
     legacyRenderedContent?: string,
   ): Promise<{ messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean }> => {
+    primaryMessageMayHaveCommitted = false;
     return turnSendKey
       ? turnSendLedger.execute(turnSendKey, effectiveResponseKind, renderedContent, dispatch, {
           ...(sentAtMs !== undefined ? { sentAtMs } : {}),
@@ -17340,8 +17356,10 @@ async function cmdSend(
             || sendTopLevel || !!overrideChatId || !!sendInto || explicitQuote !== undefined
             || !!vcMeetingManagedSendOrigin || isOriginDocCommentTurn || isSlashSend
             || !!scheduleRemoveSelfTaskId || !!scheduledOriginRun,
-          ...(scheduledSendAttempt ? { noSideEffect: (error: unknown) =>
-            !scheduledProviderEffectStarted && knownPreProviderRejections.has(error) } : {}),
+          noSideEffect: scheduledSendAttempt
+            ? (error: unknown) => !scheduledProviderEffectStarted && knownPreProviderRejections.has(error)
+            : (error: unknown) => !primaryMessageMayHaveCommitted
+                && (isLarkOutboundCancelledError(error) || isLarkTransportDisabledError(error)),
         })
       : (async () => {
           // No-turn sends have no ledger to validate, but the same pre-provider
@@ -17722,6 +17740,22 @@ async function cmdSend(
   // envPinnedRiffBot is re-registered LAST so a remote env credential is never
   // clobbered by a stale bots.json entry for the same app.
   const { registerBot, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
+  const sendBotLivenessSnapshot = captureCliSendBotSnapshot(appId, {
+    skip: envPinnedRiffBot?.larkAppId === appId,
+    loadConfigs: loadBotConfigs,
+  });
+  const trackedActiveSessions: Array<{ sessionId: string; larkAppId?: string }> = [];
+  if (!envPinnedRiffBot && s.status === 'active') {
+    trackedActiveSessions.push({ sessionId: s.sessionId, larkAppId: s.larkAppId });
+  }
+  if (!envPinnedRiffBot && originSession && originSession.sessionId !== s.sessionId && originSession.status === 'active') {
+    trackedActiveSessions.push({ sessionId: originSession.sessionId, larkAppId: originSession.larkAppId });
+  }
+  checkSendLiveness = createCliSendLivenessGuard({
+    botSnapshot: sendBotLivenessSnapshot,
+    activeSessions: trackedActiveSessions,
+    dataDir: resolveDataDir(),
+  });
   try {
     for (const cfg of loadBotConfigs()) {
       if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
@@ -17887,7 +17921,11 @@ async function cmdSend(
         voiceDurationMs = out.durationMs;
         await revalidateIsolatedOriginBeforeEffect();
         beginScheduledProviderEffect();
-        const fileKey = await uploadFile(appId, out.path, { msgType: 'audio', duration: out.durationMs });
+        const fileKey = await uploadFile(appId, out.path, {
+          msgType: 'audio',
+          duration: out.durationMs,
+          beforeWrite: fenceIsolatedOriginBeforeEffect,
+        });
         const proposedOutput = {
           targetChatId,
           msgType: 'audio',
@@ -17916,7 +17954,7 @@ async function cmdSend(
           const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
           const privateMessageId = !sendInto && !overrideChatId
             ? await sendPrivateReply(s, currentTurnId, canonicalOutput.content, canonicalOutput.msgType, deliveryUuid,
-                { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind })
+                { beforeWrite: fenceScheduledProviderWrite, onPossibleCommit: markPrimaryMessageMayHaveCommitted, responseKind: effectiveResponseKind })
             : undefined;
           if (privateMessageId !== undefined) {
             privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
@@ -18723,7 +18761,7 @@ async function cmdSend(
     if (!sendInto && !overrideChatId) {
       const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
       const privateMessageId = await sendPrivateReply(s, currentTurnId, content, msgType, uuid,
-        { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind });
+        { beforeWrite: fenceScheduledProviderWrite, onPossibleCommit: markPrimaryMessageMayHaveCommitted, responseKind: effectiveResponseKind });
       if (privateMessageId !== undefined) {
         privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
         return privateMessageId;
@@ -18941,6 +18979,7 @@ async function cmdSend(
     if (publicOrigin) {
       if (msgType !== 'text' || currentTurnId !== `secretary_${publicOrigin.requestId}`) throw new Error('secretary_public_turn_invalid');
       await fenceScheduledProviderWrite();
+      markPrimaryMessageMayHaveCommitted();
       const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
       const response = await postCurrentSessionDaemonRoute({
         path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: appId, requireOriginClaim: true,
@@ -18995,6 +19034,7 @@ async function cmdSend(
         throw new Error('durable primary send requires the owning daemon IPC port');
       }
       beginScheduledProviderEffect();
+      markPrimaryMessageMayHaveCommitted();
       const messageId = await dispatchDurableSessionMessage({
         post: (sessionId, route, payload) => postSessionCliIpc(
           durableIpcPort,
@@ -19080,6 +19120,7 @@ async function cmdSend(
             }
           : dispatchAfterOriginGate,
         beforeWrite: fenceScheduledProviderWrite,
+        onPossibleCommit: markPrimaryMessageMayHaveCommitted,
         beforeEffect: originAlreadyRevalidated
           ? undefined
           : fenceIsolatedOrigin,
@@ -19308,7 +19349,11 @@ async function cmdSend(
     if (images.length > 0) {
       for (const imagePath of images) {
         await revalidateIsolatedOriginBeforeEffect();
-        imageKeys.push(preview && isPreviewImageKey(imagePath) ? imagePath : await uploadImage(appId, imagePath));
+        imageKeys.push(
+          preview && isPreviewImageKey(imagePath)
+            ? imagePath
+            : await uploadImage(appId, imagePath, { beforeWrite: fenceIsolatedOriginBeforeEffect }),
+        );
       }
     }
 
@@ -19758,7 +19803,10 @@ async function cmdSend(
       // duplicate, and never emit an empty interactive card first.
       const fileDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
         await revalidateIsolatedOriginBeforeEffect();
-        const fileKey = await uploadFile(appId, files[0], { msgType: 'file' });
+        const fileKey = await uploadFile(appId, files[0], {
+          msgType: 'file',
+          beforeWrite: fenceIsolatedOriginBeforeEffect,
+        });
         return dispatchPrimaryUnlocked(
           JSON.stringify({ file_key: fileKey }),
           'file',
@@ -19858,7 +19906,11 @@ async function cmdSend(
                 appId, dataDir: resolveDataDir(), owns: () => true,
                 upload: async (png, signal) => {
                   await revalidateIsolatedOriginBeforeEffect();
-                  return uploadImage(appId, png, { sensitive: true, signal });
+                  return uploadImage(appId, png, {
+                    sensitive: true,
+                    signal,
+                    beforeWrite: fenceIsolatedOriginBeforeEffect,
+                  });
                 },
               });
             })()
@@ -20126,6 +20178,8 @@ async function cmdSend(
                 ...(pluginCardActionId ? { senderPluginId: pluginCardActionId } : {}) }
             : { kind: 'progress', text, requireMessageId: remoteRunnerOutbound }, {
             beforeEffect: async () => { await revalidateIsolatedOriginBeforeEffect(); revalidateVcMeetingManagedSend(); },
+            isPreWireCancellation: error => !primaryMessageMayHaveCommitted
+              && (isLarkOutboundCancelledError(error) || isLarkTransportDisabledError(error)),
             beforeCreate: async () => {
               const port = findDaemon(appId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
               if (!port) throw new Error('Native thinking publication requires the live daemon');
@@ -20154,7 +20208,7 @@ async function cmdSend(
                 await revalidateIsolatedOriginBeforeEffect(lookup);
                 revalidateVcMeetingManagedSend();
                 beginScheduledProviderEffect();
-              });
+              }, { onPossibleCommit: markPrimaryMessageMayHaveCommitted });
             },
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
@@ -20188,7 +20242,7 @@ async function cmdSend(
               const path = join(replyStore.directory, `${replyStore.id(replyKey)}-reply.md`);
               writeFileSync(path, fullText, { mode: 0o600 });
               await revalidateIsolatedOriginBeforeEffect();
-              const fileKey = await uploadFile(appId, path);
+              const fileKey = await uploadFile(appId, path, { beforeWrite: fenceIsolatedOriginBeforeEffect });
               return dispatchAfterOriginGate(JSON.stringify({ file_key: fileKey }), 'file', uuid);
             },
           });

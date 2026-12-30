@@ -102,6 +102,9 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
    *  time, invalidating the ask (and any stashed answer nobody can claim).
    *  Cleared on re-attach or settle. */
   reclaimHandle?: NodeJS.Timeout;
+  /** Aborted immediately when `settle()` runs so in-flight upload/retry
+   *  backoff sleeps exit without waiting out long Retry-After windows. */
+  dispatchAbort?: AbortController;
   /**
    * 按问题序号（questionIndex）累积的勾选 key 集合。
    */
@@ -713,12 +716,15 @@ const CARD_DISPATCH_BACKOFF_CAP_MS = 4_000;
  *  (deterministic 4xx / withdrawn) — or a plain untyped throw (fail closed) —
  *  invalidates immediately. */
 function sendCardForAsk(ask: InternalPending): void {
+  ask.dispatchAbort?.abort();
+  const dispatchAbort = new AbortController();
+  ask.dispatchAbort = dispatchAbort;
   void (async () => {
     for (let attempt = 1; attempt <= CARD_DISPATCH_MAX_ATTEMPTS; attempt++) {
       // Bail if the ask settled out from under us (timeout / invalidate / a click
       // on a restored dormant card) — nothing left to dispatch.
       const live = pending.get(ask.askId);
-      if (!live || live.settled) return;
+      if (!live || live.settled || dispatchAbort.signal.aborted) return;
       try {
         // The displayed deadline is a best estimate made immediately before
         // dispatch. Correctness does not depend on it: the broker clock below
@@ -726,7 +732,11 @@ function sendCardForAsk(ask: InternalPending): void {
         if (live.timeoutMs !== 0 && live.timeoutStartsAfterDelivery && live.timeoutStartedAt === undefined) {
           live.deadlineAt = Date.now() + live.timeoutMs;
         }
-        const { messageId } = await dispatcher!.send(snapshot(ask), () => pending.get(ask.askId) === live && !live.settled);
+        const { messageId } = await dispatcher!.send(
+          snapshot(ask),
+          () => pending.get(ask.askId) === live && !live.settled,
+          dispatchAbort.signal,
+        );
         const cur = pending.get(ask.askId);
         if (cur) {
           cur.cardMessageId = messageId;
@@ -758,7 +768,7 @@ function sendCardForAsk(ask: InternalPending): void {
           logger.warn?.(
             `ask-broker: ${ask.askId} card dispatch attempt ${attempt} failed (transient): ${msg} — retrying in ${backoff}ms`,
           );
-          await sleep(backoff);
+          await sleep(backoff, dispatchAbort.signal);
           continue;
         }
         // Deterministic failure, exhausted retries, or an untyped throw (fail
@@ -792,10 +802,16 @@ function armAskTimeout(ask: InternalPending, timeoutMs: number, startedAt: numbe
 }
 
 /** Promise-based sleep whose timer never keeps the process alive (unref). */
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const h = setTimeout(resolve, ms);
+    if (signal?.aborted) { resolve(); return; }
+    const onAbort = () => { clearTimeout(h); resolve(); };
+    const h = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
     h.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -1926,6 +1942,7 @@ function settle(askId: string, result: AskResult): void {
     ask.settledAt = Date.now();
     ask.answeredResult = result;
     ask.terminalResult = result;
+    ask.dispatchAbort?.abort();
     clearTimeout(ask.timeoutHandle);
     publishPermissionPromptActive(ask);
     persistFromInternal(ask); // re-persist WITH answeredResult + answeredAt (kept until claimed)
@@ -1943,6 +1960,7 @@ function settle(askId: string, result: AskResult): void {
   ask.settled = true;
   ask.settledAt = Date.now();
   ask.terminalResult = result; // retained for a same-requestId replay in the ambiguous window
+  ask.dispatchAbort?.abort();
   // Terminal non-answers must replay directly instead of reattaching a waiter.
   // The answered-stash branch above keeps dormant until its answer is claimed.
   ask.dormant = false;
@@ -2053,7 +2071,7 @@ function snapshot(ask: InternalPending): PendingAsk {
   const {
     // Runtime-only / broker-internal fields excluded from the IM contract:
     waiters: _w, timeoutHandle: _t, settledAt: _sat, selections: _sel,
-    handoffExpiryHandle: _he, reclaimHandle: _rh,
+    handoffExpiryHandle: _he, reclaimHandle: _rh, dispatchAbort: _da,
     timeoutMs: _tm, timeoutStartsAfterDelivery: _td, timeoutStartedAt: _ts,
     askKey: _ak, requestId: _rid, resumable: _rs,
     dormant: _dm, answeredResult: _ar, terminalResult: _tr,
@@ -2217,6 +2235,7 @@ export function _allAskIds(): string[] {
  *  so tests must not call this while real CLI processes might be waiting. */
 export function _resetForTest(): void {
   for (const ask of pending.values()) {
+    ask.dispatchAbort?.abort();
     clearTimeout(ask.timeoutHandle);
     clearTimeout(ask.handoffExpiryHandle);
     clearTimeout(ask.reclaimHandle);

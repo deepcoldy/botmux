@@ -482,8 +482,8 @@ export function isCustomReply(result: AskResult): boolean {
 /** Card dispatcher contract. The im/lark side registers a dispatcher via
  *  `setCardDispatcher`; the broker is otherwise IM-agnostic. */
 export interface AskCardDispatcher {
-  /** Multi-step dispatchers can recheck after each await before sending more messages. */
-  send(ask: PendingAsk, isLive?: () => boolean): Promise<{ messageId: string }>;
+  /** Multi-step dispatchers can recheck after each await before sending more messages, and abort retry sleeps via `signal`. */
+  send(ask: PendingAsk, isLive?: () => boolean, signal?: AbortSignal): Promise<{ messageId: string }>;
   /** Called when an ask settles (answered / timedOut / invalidated). Card
    *  builder uses this to PATCH the card into a terminal state. Best-effort —
    *  the broker does not block on it. */

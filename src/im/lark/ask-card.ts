@@ -25,14 +25,16 @@ import {
   type AskDensity,
 } from './ask-card-look.js';
 import { formValueTypes, parseAskChoiceFormValue } from './ask-choice-form.js';
+import { getBot } from '../../bot-registry.js';
 import { replyMessage, sendMessage, sendUserMessage, updateMessage, uploadFile } from './client.js';
+import { isLarkOutboundCancelledError, isLarkTransportDisabledError } from './outbound-cancel.js';
 import { TRANSIENT_LARK_CODES } from './api-gate.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import { larkCodeFromMessage, structuredLarkCode } from './lark-errors.js';
 import { requestGrantForAskClicker } from './ask-grant-request.js';
 import { getIdentity } from './identity-cache.js';
 import { isBotAdmin } from './grant-owner.js';
-import { publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
+import { hasPublishedReplyCardForAsk, publishReplyCardAsk, replyCardAskCanAct } from '../../core/turn-reply-ask.js';
 import {
   isHookPermissionAsk,
   isPermissionApprovalAsk,
@@ -131,11 +133,44 @@ export function createLarkAskCardDispatcher(
   // Deliver the full question + diff attachment to the same recipient/thread as
   // the card. The attachment uuid is derived from the stable dispatchUuid, so a
   // retry or a settle-time make-up send is idempotent (Feishu dedupes the uuid).
-  const deliverFullAttachment = async (a: PendingAsk, beforeDeliver?: () => void): Promise<void> => {
+  const deliverFullAttachment = async (
+    a: PendingAsk,
+    beforeDeliver?: () => void,
+    attachBeforeWrite = false,
+    signal?: AbortSignal,
+  ): Promise<void> => {
     const replyRoot = resolveReplyRoot(a);
     const canReplyToRoot = !a.deliveryTarget && replyRoot !== undefined;
-    await sendPromptAttachment(a, upload, (content, fileUuid) => {
+    const uploadAttachment: typeof uploadFile = attachBeforeWrite && beforeDeliver
+      ? (appId, source, opts) => upload(appId, source, {
+          ...opts,
+          beforeWrite: beforeDeliver,
+          ...(signal ? { signal } : {}),
+        })
+      : upload;
+    await sendPromptAttachment(a, uploadAttachment, (content, fileUuid) => {
       beforeDeliver?.();
+      if (attachBeforeWrite && beforeDeliver) {
+        return canReplyToRoot
+          ? reply(a.larkAppId, replyRoot!, content, 'file', true, fileUuid, undefined, {
+              beforeWrite: beforeDeliver,
+              ...(signal ? { signal } : {}),
+            })
+          : a.deliveryTarget
+            ? sendUser(
+                a.larkAppId,
+                a.deliveryTarget.openId,
+                content,
+                'file',
+                fileUuid,
+                undefined,
+                { beforeWrite: beforeDeliver, ...(signal ? { signal } : {}) },
+              )
+            : send(a.larkAppId, a.chatId, content, 'file', fileUuid, undefined, {
+                beforeWrite: beforeDeliver,
+                ...(signal ? { signal } : {}),
+              });
+      }
       return canReplyToRoot
         ? reply(a.larkAppId, replyRoot!, content, 'file', true, fileUuid)
         : a.deliveryTarget
@@ -145,7 +180,7 @@ export function createLarkAskCardDispatcher(
   };
 
   return {
-    async send(ask, isLive) {
+    async send(ask, isLive, signal) {
       if (ask.chatId.startsWith('doc:') && !ask.deliveryTarget) {
         throw new AskDispatchError('Confirmation card cannot be delivered: document session has no verified recipient', false);
       }
@@ -157,8 +192,10 @@ export function createLarkAskCardDispatcher(
         throw new AskDispatchError('Exact-intent confirmation requires a standalone choice card', false);
       }
       if (ask.replyCardTarget) {
-        try { return { messageId: await publishReplyCardAsk(ask) }; }
+        try { return { messageId: await publishReplyCardAsk(ask, undefined, false, false, isLive, signal) }; }
         catch (err) {
+          if (err instanceof AskDispatchError) throw err;
+          if (isLive && !isLive()) throw new AskDispatchError('Ask no longer pending', false, { releasedBySettle: true });
           const { retryable, detail } = classifyAskDispatchError(err);
           throw new AskDispatchError(detail, retryable);
         }
@@ -207,9 +244,6 @@ export function createLarkAskCardDispatcher(
           ? ask.rootMessageId
           : undefined;
       const canReplyToRoot = !ask.deliveryTarget && replyRoot !== undefined;
-      const sendToRecipient = (content: string, type: string, uuid?: string) => ask.deliveryTarget
-        ? sendUser(ask.larkAppId, ask.deliveryTarget.openId, content, type, uuid)
-        : send(ask.larkAppId, ask.chatId, content, type, uuid);
       // Pass the ask's stable dispatchUuid as the Feishu message uuid so a
       // re-send after a daemon restart (restart-resume) dedupes server-side and
       // returns the ORIGINAL message_id instead of posting a second card.
@@ -226,10 +260,71 @@ export function createLarkAskCardDispatcher(
       if (permissionApproval && truncated && !fits) {
         throw new AskDispatchError('Permission approval card cannot show the full operation', false);
       }
-      const ensureLiveReview = () => {
-        if (review && isLive && !isLive()) throw new AskDispatchError('Review no longer pending', false, { releasedBySettle: true });
+      let hasRegisteredBot = false;
+      let expectedBotClient: unknown;
+      let expectedBotUploadClient: unknown;
+      try {
+        const bot = getBot(ask.larkAppId);
+        if (bot && (bot.client || bot.uploadClient)) {
+          hasRegisteredBot = true;
+          expectedBotClient = bot.client;
+          expectedBotUploadClient = bot.uploadClient;
+        }
+      } catch {
+        // Pure unit tests with injected mock senders may not register a bot.
+      }
+      const shouldAttachBeforeWrite = Boolean(isLive || hasRegisteredBot);
+      const ensureLive = () => {
+        if (isLive && !isLive()) {
+          throw new AskDispatchError(
+            review ? 'Review no longer pending' : 'Ask no longer pending',
+            false,
+            { releasedBySettle: true },
+          );
+        }
+        if (hasRegisteredBot) {
+          let currentBot: ReturnType<typeof getBot>;
+          try {
+            currentBot = getBot(ask.larkAppId);
+          } catch {
+            throw new AskDispatchError('Ask bot client removed', false);
+          }
+          if (currentBot.config.apiOnly === true) {
+            throw new AskDispatchError('Ask bot transport disabled', false);
+          }
+          if (currentBot.client !== expectedBotClient || currentBot.uploadClient !== expectedBotUploadClient) {
+            throw new AskDispatchError('Ask bot client replaced', false);
+          }
+        }
       };
-      const sendAttachment = () => deliverFullAttachment(ask, ensureLiveReview);
+      const sendToRecipient = (content: string, type: string, uuid?: string) => {
+        if (shouldAttachBeforeWrite) {
+          return ask.deliveryTarget
+            ? sendUser(
+                ask.larkAppId,
+                ask.deliveryTarget.openId,
+                content,
+                type,
+                uuid,
+                undefined,
+                { beforeWrite: ensureLive, ...(signal ? { signal } : {}) },
+              )
+            : send(ask.larkAppId, ask.chatId, content, type, uuid, undefined, {
+                beforeWrite: ensureLive,
+                ...(signal ? { signal } : {}),
+              });
+        }
+        return ask.deliveryTarget
+          ? sendUser(ask.larkAppId, ask.deliveryTarget.openId, content, type, uuid)
+          : send(ask.larkAppId, ask.chatId, content, type, uuid);
+      };
+      const sendAttachment = () => deliverFullAttachment(ask, ensureLive, shouldAttachBeforeWrite, signal);
+      const isCancelledOrTransportStop = (err: unknown): boolean =>
+        (err instanceof AskDispatchError && (err.releasedBySettle || !err.retryable))
+        || (isLive !== undefined && !isLive())
+        || Boolean(signal?.aborted)
+        || isLarkOutboundCancelledError(err)
+        || isLarkTransportDisabledError(err);
       const attachmentFailed = (err: unknown) => logger.warn(`[ask:${ask.askId}] failed to send full-question attachment; sending truncated card only: ${
         err instanceof Error ? err.message : String(err)}`);
       try {
@@ -245,21 +340,45 @@ export function createLarkAskCardDispatcher(
         const attachBeforeCard = review || (truncated && fits);
         if (attachBeforeCard) {
           try { await sendAttachment(); } catch (err) {
-            if (permissionApproval || review || classifyAskDispatchError(err).retryable) throw err;
+            if (isCancelledOrTransportStop(err) || permissionApproval || review || classifyAskDispatchError(err).retryable) throw err;
             attachmentFailed(err);
           }
         }
-        ensureLiveReview();
+        ensureLive();
         const messageId = canReplyToRoot
-          ? await reply(ask.larkAppId, replyRoot!, cardJson, 'interactive', true, uuid)
+          ? (shouldAttachBeforeWrite
+              ? await reply(ask.larkAppId, replyRoot!, cardJson, 'interactive', true, uuid, undefined, {
+                  beforeWrite: ensureLive,
+                  ...(signal ? { signal } : {}),
+                })
+              : await reply(ask.larkAppId, replyRoot!, cardJson, 'interactive', true, uuid))
           : await sendToRecipient(cardJson, 'interactive', uuid);
         // 截到最小仍超预算的卡大概率被飞书拒收：附件改在卡片送达后发，避免话题里只留下一个孤立文件；
-        // 此时卡片已送达，附件失败只记日志。
-        if (truncated && !fits) await sendAttachment().catch(attachmentFailed);
+        // 此时卡片已送达，附件失败只记日志，且若期间取消/停用则跳过附件投递并照常回传 messageId 以更新已发卡片。
+        if (truncated && !fits) {
+          let stillLive = true;
+          try { ensureLive(); } catch { stillLive = false; }
+          if (stillLive) {
+            await sendAttachment().catch(err => {
+              if (isCancelledOrTransportStop(err)) {
+                logger.info(`[ask:${ask.askId}] skipped post-card attachment after cancel/disable`);
+                return;
+              }
+              attachmentFailed(err);
+            });
+          }
+        }
         if (review && !messageId) throw new AskDispatchError('Missing diff card receipt', false);
         return { messageId };
       } catch (err) {
         if (err instanceof AskDispatchError) throw err;
+        if (isLive && !isLive()) {
+          throw new AskDispatchError(
+            review ? 'Review no longer pending' : 'Ask no longer pending',
+            false,
+            { releasedBySettle: true },
+          );
+        }
         // Re-throw as a typed AskDispatchError so the broker's bounded retry can
         // decide transient-vs-deterministic without importing HTTP types
         // (codex P1-3). The same uuid is reused on retry → server-side dedupe.
@@ -268,7 +387,11 @@ export function createLarkAskCardDispatcher(
       }
     },
     async onSettle(ask, result) {
-      if (ask.replyCardTarget) { await publishReplyCardAsk(ask, result); return; }
+      if (ask.replyCardTarget) {
+        if (!ask.cardMessageId && !hasPublishedReplyCardForAsk(ask)) return;
+        await publishReplyCardAsk(ask, result);
+        return;
+      }
       if (!ask.cardMessageId) return;
       if (
         result.kind === 'answered'
