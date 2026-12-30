@@ -145,6 +145,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     silentTurnReactions: body.silentTurnReactions,
     suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
     silentTurnReceipt: body.silentTurnReceipt,
+    silentTurnRecheck: body.silentTurnRecheck,
     reactionEventTrigger: body.reactionEventTrigger === undefined
       ? bot.reactionEventTrigger
       : body.reactionEventTrigger,

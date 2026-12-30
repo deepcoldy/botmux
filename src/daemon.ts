@@ -6720,6 +6720,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (!reauthorizeTalkerOnly && identityPublicationConflicted(ds)) return;
   const taskId = parseScheduledTurnId(turnId);
   if (!taskId) throw new Error('invalid scheduled turn');
+  if (!principalOnly) ds.silentRecheck?.cancel();
   const authority = scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId);
   if (!reauthorizeTalkerOnly && !principalOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) {
     // Delegated schedule actors are exact-turn authority, not a durable session principal.
@@ -6997,6 +6998,10 @@ async function prepareDelegatedScheduledTurnIdentity(
 
 async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, principalOnly = false): Promise<void> {
   const principalWorkerGeneration = ds.workerGeneration;
+  // Captured before any await: an abandoned silent-turn recheck must not publish late.
+  const recheck = ds.silentRecheck?.turnId === turnId ? ds.silentRecheck : undefined;
+  // Another turn is about to publish its own: a recheck still preparing gives way.
+  if (!recheck && !principalOnly) ds.silentRecheck?.cancel();
   let botConfig;
   try { botConfig = getBot(ds.larkAppId).config; } catch { return; }
   if (!botConfig.triggerUserAuth?.enabled) return;
@@ -7266,9 +7271,9 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
     && ds.session.ordinaryTurnRecovery?.status === 'dispatching'
     && ds.session.ordinaryTurnRecovery.currentTurnId === turnId
     : undefined;
-  const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation
+  const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation || recheck
     ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true)
-      && (listenerPreparationValidation?.() ?? true) : undefined;
+      && (listenerPreparationValidation?.() ?? true) && !recheck?.abandoned() : undefined;
   const recordPreparedPrincipal = () => {
     noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
       if (ds.workerGeneration !== principalWorkerGeneration) return false;
@@ -7310,6 +7315,7 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
     storageModel,
     privateChat: ds.chatType === 'p2p',
     ...(publicationValidation ? { validateBeforeWrite: publicationValidation } : {}),
+    ...(recheck ? { abandoned: () => recheck.abandoned() } : {}),
     afterPublication: (_outcomes, revoked) => {
       if (validateBeforeWrite && !validateBeforeWrite()) {
         // Clear this invocation's baseline so a later live origin may retry, but

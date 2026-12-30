@@ -2779,6 +2779,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * The required-reply-missing warning is NOT affected by this flag.
    */
   silentTurnReceipt?: boolean;
+  /**
+   * When a person addressed this bot directly (an @ or a DM) and the turn
+   * ended with BOTMUX_NOTHING_TO_SEND without any send, run one more turn that
+   * asks the model to look at that message again. At most once per message. Default off: it costs an extra turn.
+   */
+  silentTurnRecheck?: boolean;
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /** Main controls omitted from live streaming cards. Missing means show all. */
@@ -6353,6 +6359,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       // Default ON: only an explicit false silences the explicit-@ no-reply auto receipt.
       silentTurnReceipt: entry.silentTurnReceipt === false ? false : undefined,
+      silentTurnRecheck: entry.silentTurnRecheck === true || undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),

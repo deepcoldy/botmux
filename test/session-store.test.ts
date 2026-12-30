@@ -190,6 +190,29 @@ describe('shared new topic persistence', () => {
     expect(composeRowFromClosed({ ...restored, status: 'closed' }, { includeTokenUsage: false })).toMatchObject(expected);
   });
 
+  it('persists silent recheck pending and terminal state across store reloads', () => {
+    init('silent-recheck-state');
+    const sourceTurnId = 'om_recheck_source';
+    const continuation = `bmx-silent-recheck:${sourceTurnId}`;
+    const session = createSession('oc_recheck', sourceTurnId, 'recheck', 'group', 'thread');
+    session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId, state: 'pending', at: 100 },
+    };
+    updateSession(session);
+
+    init('silent-recheck-state');
+    expect(getSession(session.sessionId)?.silentRecheckTurns?.[continuation])
+      .toMatchObject({ sourceTurnId, state: 'pending', at: 100 });
+
+    session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId, state: 'silent', at: 200 },
+    };
+    updateSession(session);
+    init('silent-recheck-state');
+    expect(getSession(session.sessionId)?.silentRecheckTurns?.[continuation])
+      .toMatchObject({ sourceTurnId, state: 'silent', at: 200 });
+  });
+
   it('keeps creation attribution across stale writes, bot config changes and restart, and excludes copied sessions', async () => {
     const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
     init('entry-stats-bot');

@@ -14,6 +14,7 @@ import {
 } from '../../src/core/superseded-turn-origin.js';
 import { hasCompletedTurn, latestTurnOutcomeStatus } from '../../src/core/turn-outcome.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { finalDeliveryEvidence, settleSilentRecheck, silentRecheckSourceState, unresolvedFinalDeliveryEvidence } from '../../src/core/silent-recheck-state.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
 import { taskProgressDigest } from '../../src/services/session-task-progress.js';
@@ -88,6 +89,13 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
+  // Keep the external turn-id protocol local: importing the full recheck module
+  // would pull its ledger/drain graph into suites that only partially mock it.
+  if (!('silentRecheckTurnId' in scope)) scope.silentRecheckTurnId = (turnId: string) => `bmx-silent-recheck:${turnId}`;
+  if (!('silentRecheckSourceState' in scope)) scope.silentRecheckSourceState = silentRecheckSourceState;
+  if (!('finalDeliveryEvidence' in scope)) scope.finalDeliveryEvidence = finalDeliveryEvidence;
+  if (!('unresolvedFinalDeliveryEvidence' in scope)) scope.unresolvedFinalDeliveryEvidence = unresolvedFinalDeliveryEvidence;
+  if (!('settleSilentRecheck' in scope)) scope.settleSilentRecheck = settleSilentRecheck;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
   // Card/reply builders resolve the sending bot's Lark/Feishu platform brand via
   // getBotBrand (sidebar AppLink host). Sliced clauses cannot see the module

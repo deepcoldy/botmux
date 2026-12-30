@@ -396,6 +396,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // Default ON: only an explicit false from the daemon is off; an older daemon
     // omits the key and the toggle still renders its default-on state.
     silentTurnReceipt: j?.silentTurnReceipt !== false,
+    // Default-off opt-in; only an explicit true is exposed.
+    silentTurnRecheck: j?.silentTurnRecheck === true,
     // An older daemon omits these fields. Only explicit null means the default.
     receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
     doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
@@ -628,6 +630,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   suppressResumeSuccessNotice: boolean | undefined;
   /** Default-on opt-out: an explicit false must survive offline aggregation. */
   silentTurnReceipt: boolean | undefined;
+  /** Default-off opt-in: an explicit true must survive offline aggregation. */
+  silentTurnRecheck: boolean | undefined;
   topicStartConfirm: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
@@ -711,6 +715,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // 默认开的 opt-out：显式 false 必须原样带回，否则离线行会显示成默认开。
     silentTurnReceipt: typeof rawEntry?.silentTurnReceipt === 'boolean'
       ? rawEntry.silentTurnReceipt : undefined,
+    // 默认关的 opt-in：显式 true 必须原样带回，否则离线行会显示成默认关。
+    silentTurnRecheck: typeof rawEntry?.silentTurnRecheck === 'boolean'
+      ? rawEntry.silentTurnRecheck : undefined,
     // Offline rows must retain this opt-in just like the live card-prefs projection.
     topicStartConfirm: typeof rawEntry?.topicStartConfirm === 'boolean'
       ? rawEntry.topicStartConfirm : undefined,

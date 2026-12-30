@@ -148,6 +148,16 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).silentTurnReceipt).toBe(true);
   });
 
+  it('preserves explicit silentTurnRecheck true in offline sparse recovery and defaults off', () => {
+    const explicitOn = sparseOverridesFromRawBotConfig({ silentTurnRecheck: true });
+    expect(explicitOn.silentTurnRecheck).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, explicitOn).silentTurnRecheck).toBe(true);
+
+    expect(sparseOverridesFromRawBotConfig({ silentTurnRecheck: false }).silentTurnRecheck).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({}).silentTurnRecheck).toBeUndefined();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).silentTurnRecheck).toBe(false);
+  });
+
   it('exposes folded layout as default-on and preserves explicit classic layout', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).streamingCardFoldedLayout).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { streamingCardFoldedLayout: false }).streamingCardFoldedLayout).toBe(false);

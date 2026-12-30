@@ -11073,6 +11073,7 @@ export function CardBehaviorSection(props: {
   };
   const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
   const [silentReceipt, setSilentReceipt] = useState(bot.silentTurnReceipt !== false);
+  const [silentRecheck, setSilentRecheck] = useState(bot.silentTurnRecheck === true);
   const [reactionTriggerEnabled, setReactionTriggerEnabled] = useState(bot.reactionEventTrigger?.enabled === true);
   const [reactionTriggerEmojis, setReactionTriggerEmojis] = useState(
     bot.reactionEventTrigger?.emojis?.join(', ') ?? '',
@@ -11124,6 +11125,7 @@ export function CardBehaviorSection(props: {
     setSilentReactions(bot.silentTurnReactions === true);
     setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
     setSilentReceipt(bot.silentTurnReceipt !== false);
+    setSilentRecheck(bot.silentTurnRecheck === true);
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
@@ -11139,7 +11141,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.streamingCardSharedTopicAiTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.streamingCardSharedTopicAiTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.silentTurnRecheck, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   useEffect(() => {
     setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
@@ -11482,6 +11484,20 @@ export function CardBehaviorSection(props: {
               const previous = silentReceipt;
               setSilentReceipt(checked);
               void savePatch({ silentTurnReceipt: checked }, 'silent-turn-receipt', () => setSilentReceipt(previous));
+            }}
+          />
+          <ToggleRow
+            checked={silentRecheck}
+            disabled={busy !== null}
+            supported={supports('silentTurnRecheck')}
+            dataAction="toggle-silent-turn-recheck"
+            title={tr('botDefaults.silentTurnRecheck')}
+            description={tr('botDefaults.silentTurnRecheckDescription')}
+            help={tr('botDefaults.silentTurnRecheckHelp')}
+            onChange={checked => {
+              const previous = silentRecheck;
+              setSilentRecheck(checked);
+              void savePatch({ silentTurnRecheck: checked }, 'silent-turn-recheck', () => setSilentRecheck(previous));
             }}
           />
           <ToggleRow
