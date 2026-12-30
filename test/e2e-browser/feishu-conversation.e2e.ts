@@ -227,6 +227,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     bottom: composerEl.getBoundingClientRect().bottom,
   }));
   if (candidates.length === 0) return '';
+  const candidatePanels = candidates.map((candidate) => candidate.panel).filter(Boolean);
 
   candidates.sort((a, b) => b.bottom - a.bottom);
   // Build the top cluster transitively: consecutive edges less than 4px apart
@@ -254,7 +255,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     // descendant surface and cannot satisfy an ancestor's ownership evidence.
     const tiedPanels = visibleTied.map((candidate) => candidate.panel);
     if (visibleTied.some((candidate) => !tagNodes.some((node) =>
-      candidate.panel.contains(node) && !tiedPanels.some((other) =>
+      candidate.panel.contains(node) && !candidatePanels.some((other) =>
         other !== candidate.panel && candidate.panel.contains(other) && other.contains(node))))) return '';
     for (let i = 0; i < tiedPanels.length; i += 1) {
       for (let j = i + 1; j < tiedPanels.length; j += 1) {
@@ -269,7 +270,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     // independently titled surface. Multiple titled nested panels are just as
     // ambiguous as siblings: an outer tag can be inherited from the inner one.
     const panelsWithOwnTitle = tiedPanels.filter((panel) => titles.some((titleEl) =>
-      panel.contains(titleEl) && !tiedPanels.some((other) =>
+      panel.contains(titleEl) && !candidatePanels.some((other) =>
         other !== panel && panel.contains(other) && other.contains(titleEl))));
     if (panelsWithOwnTitle.length > 1) return '';
     // Compute the maximum depth first: several composers can share a shallow
@@ -287,12 +288,12 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   if (tied[0].bottom - active.bottom >= 4) return '';
   const remaining = candidates.filter((candidate) => !visibleTied.includes(candidate));
   // An offscreen composer outranking active is not safe to ignore. After a
-  // depth-based tie resolution, every excluded candidate must share active's
-  // bottom; otherwise a lower outside candidate was skipped without checks.
+  // depth-based tie resolution, excluded candidates must match both active's
+  // bottom and panel ownership; otherwise a lower surface was skipped.
   if (remaining.some((candidate) => !inViewport(candidate.composer)
     && candidate.bottom > active.bottom)) return '';
-  if (visibleTied.length > 1
-    && remaining.some((candidate) => candidate.bottom !== active.bottom)) return '';
+  if (tied.length > 1 && remaining.some((candidate) =>
+    candidate.bottom !== active.bottom || candidate.panel !== active.panel)) return '';
 
   // Only composers owned by the selected panel itself count as ambiguity;
   // descendant panels and off-screen stale editors have their own surfaces.
@@ -310,26 +311,34 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     }
   }
   const inNestedSurface = (el) => nestedPanels.some((panel) => panel.contains(el));
-  const panelTagNode = tagNodes.find((node) =>
-    titlePanel.contains(node) && !inNestedSurface(node)) || null;
+  const panelTagNodes = tagNodes.filter((node) => titlePanel.contains(node)
+    && !inNestedSurface(node) && (composer.compareDocumentPosition(node) & PRECEDING));
+  const panelTagNode = panelTagNodes[panelTagNodes.length - 1] || null;
 
-  // Parse only this surface's visible text before the composer. Nested owned
-  // panels, background tags and post-composer replies cannot supply evidence.
-  const texts = [];
-  let hasStatusEcho = false;
-  const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  let echoText;
-  while ((echoText = echoWalker.nextNode())) {
-    if (!echoText.nodeValue) continue;
-    const el = echoText.parentElement;
-    if (!visibleMain(el) || !titlePanel.contains(el) || inNestedSurface(el)) continue;
-    if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
-    if (panelTagNode && !(panelTagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
-    texts.push(echoText.nodeValue);
-    if (echoText.nodeValue.indexOf('/status') !== -1) hasStatusEcho = true;
+  // Use the browser's rendered text, not per-node joins: inline elements and
+  // display:contents must preserve their actual /status and UUID formatting.
+  const scoped = titlePanel.cloneNode(true);
+  const originalNodes = [titlePanel, ...titlePanel.querySelectorAll('*')];
+  const scopedNodes = [scoped, ...scoped.querySelectorAll('*')];
+  for (let i = originalNodes.length - 1; i >= 0; i -= 1) {
+    const original = originalNodes[i];
+    const cloned = scopedNodes[i];
+    if (nestedPanels.includes(original) || original === composer
+      || (composer.compareDocumentPosition(original) & FOLLOWING)) {
+      cloned.remove();
+      continue;
+    }
+    if (panelTagNode && (panelTagNode.compareDocumentPosition(original) & PRECEDING)
+      && !original.contains(panelTagNode)) cloned.remove();
   }
-  if (!hasStatusEcho) return '';
-  return texts.join('\\n');
+  scoped.style.position = 'fixed';
+  scoped.style.left = '-10000px';
+  scoped.style.top = '0';
+  document.body.appendChild(scoped);
+  const text = scoped.innerText || '';
+  scoped.remove();
+  if (text.indexOf('/status') === -1) return '';
+  return text;
 })`;
 
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
