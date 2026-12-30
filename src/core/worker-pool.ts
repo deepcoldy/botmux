@@ -33722,6 +33722,10 @@ function forkWorkerPrepared(
   const workerGeneration = opts.bytedcliPreparedWorkerGeneration ?? reserveWorkerGenerationForSpawnAttempt(
     ds, opts.executionCapacityReceipt?.unspawnedWorkerGeneration,
   );
+  // Pre-spawn generation reservation has not spawned a child yet. Cleared
+  // right before invoking `spawnWorker`, and restored only if `spawnWorker`
+  // throws synchronously (proving zero child processes were created).
+  provenUnspawnedWorkerGenerations.set(ds, workerGeneration);
   resolveSharedResumeImportGeneration(ds, workerGeneration, resume);
   const bytedcliLayout = ds.session.bytecloudBrokerStrict ? freezeBytedcliHostLayout() : undefined;
   const bytedcliContainment = bytedcliLayout ? {
@@ -34074,6 +34078,7 @@ function forkWorkerPrepared(
   }
   if (opts.executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
     opts.executionCapacityReceipt.token, ds.workerGeneration ?? ds.session.workerGeneration ?? 0, opts.executionCapacityReceipt.ownerEpoch);
+  provenUnspawnedWorkerGenerations.delete(ds);
   try {
     worker = (workerSpawnerImpl ?? spawnWorker)({
     distDir: join(__dirname, '..'),
@@ -34097,6 +34102,7 @@ function forkWorkerPrepared(
     } as NodeJS.ProcessEnv,
   });
   } catch (error) {
+    provenUnspawnedWorkerGenerations.set(ds, workerGeneration);
     noteUnspawnedWorkerGenerationForRetry(ds.session.sessionId, workerGeneration);
     const transientSpawnCode = markTransientWorkerSpawnError(error);
     const retryFenceCode = isTransientWorkerSpawnRetryOwned()
@@ -53898,6 +53904,15 @@ function bindPreparedGroupContextWorker(ds: DaemonSession, turnId: string | unde
       bindGroupContextWorkerGeneration(binding, workerGeneration);
     }
   } catch { logger.warn('[group-context] reserved worker binding unavailable; background may repeat'); }
+}
+
+/** Exact workerGeneration whose pre-spawn or synchronous spawn failure proved
+ *  zero child processes were created. Cleared immediately before invoking the
+ *  underlying spawner, and restored only in its synchronous catch block. */
+const provenUnspawnedWorkerGenerations = new WeakMap<DaemonSession, number>();
+
+export function lastProvenUnspawnedWorkerGeneration(ds: DaemonSession): number | undefined {
+  return provenUnspawnedWorkerGenerations.get(ds);
 }
 
 export function reserveWorkerGeneration(ds: DaemonSession): number {
