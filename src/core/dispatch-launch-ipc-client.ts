@@ -26,10 +26,13 @@ export class DispatchLaunchIpcTransportError extends Error {
 }
 
 export function dispatchLaunchIpcTarget(
-  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchTopicDefaultsProtocol'>,
+  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchTopicDefaultsProtocol' | 'dispatchDirectOrchestrationProtocol'>,
   allowTopicDefaults = false,
+  directProtocol?: 'v1',
 ): DispatchLaunchIpcTarget {
-  if ((daemon.dispatchLaunchIpcProtocol !== 'v1' && !(allowTopicDefaults && daemon.dispatchTopicDefaultsProtocol === 'v1')) || !daemon.bootInstanceId) {
+  const supported = directProtocol ? daemon.dispatchDirectOrchestrationProtocol === directProtocol
+    : daemon.dispatchLaunchIpcProtocol === 'v1' || (allowTopicDefaults && daemon.dispatchTopicDefaultsProtocol === 'v1');
+  if (!supported || !daemon.bootInstanceId) {
     throw new DispatchLaunchIpcTransportError(
       `daemon ${daemon.larkAppId} does not advertise dispatch launch IPC v1`,
     );
@@ -51,9 +54,10 @@ export function dispatchLaunchIpcPath(dispatchId: string, action?: DispatchLaunc
 
 /** One authenticated attempt. Callers reconcile an uncertain response through GET query. */
 export async function requestDispatchLaunchIpc(input: {
-  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchTopicDefaultsProtocol'>;
+  daemon: Pick<OnlineDaemonInfo, 'larkAppId' | 'ipcPort' | 'bootInstanceId' | 'dispatchLaunchIpcProtocol' | 'dispatchTopicDefaultsProtocol' | 'dispatchDirectOrchestrationProtocol'>;
   dispatchId: string;
   action?: DispatchLaunchIpcMutation;
+  directProtocol?: 'v1';
   body?: unknown;
   secret?: string;
   secretPath?: string;
@@ -62,7 +66,7 @@ export async function requestDispatchLaunchIpc(input: {
   nonce?: string;
   sourceCredential?: DispatchLaunchIpcSourceCredential;
 }): Promise<DispatchLaunchIpcResponse> {
-  const target = dispatchLaunchIpcTarget(input.daemon, true);
+  const target = dispatchLaunchIpcTarget(input.daemon, true, input.directProtocol);
   const secret = input.secret ?? loadDispatchLaunchIpcSecret(input.secretPath);
   const pathWithQuery = dispatchLaunchIpcPath(input.dispatchId, input.action);
   const method = input.action ? 'POST' : 'GET';

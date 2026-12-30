@@ -111,16 +111,16 @@ These commands are mostly run by the bots themselves; you rarely type them. For 
 | Command | What it does |
 |---|---|
 | `botmux dispatch --title "<title>" --bot-app <appId[:role]> --brief-file <file>` | Open a new sub-project topic and send bots in; repeat `--bot-app` for more bots |
-| `botmux dispatch ... --repo <dir>` | Preset the child bot's working directory |
+| `botmux dispatch ... --repo <dir>` | For a new topic with one `--bot-app`, the target daemon validates and pins the absolute directory. You can also specify `--model`. The legacy `--bot` form posts `/repo` in the topic |
 | `botmux dispatch ... --repo <dir> --standby` | Only start the bot in that directory and keep it on standby, no task yet |
 | `botmux dispatch --into <topic root message ID> --bot-app <appId> --brief "<text>"` | Append to an existing child topic (follow up, add work, wake a standby bot) |
 | `botmux dispatch ... --kind review` | Mark the child topic as a review in the task tree (default is task) |
 | `botmux dispatch ... --task-id <id> --task-url <https link>` | Show a requirement ID / link in the task-tree card header |
-| `botmux dispatch ... --model <model> --reasoning-effort <level>` | Pick the model and reasoning effort for a new child topic (single bot, new topic only, and the target bot's CLI must support choosing a model) |
+| `botmux dispatch ... --model <model> --reasoning-effort <level>` | Set the model and reasoning effort for a new topic with one `--bot-app`. Both daemons must support three-phase dispatch, and the target CLI must support the requested settings |
 | `botmux dispatch tree [--root <dispatch root message ID>] [--json]` | Refresh the task-tree card manually and print a text version; `--json` prints the structured tree (nodes, per-state summary, requirement); `--root` shows one child task in both text and JSON modes — with the card switch off the text mode still filters read-only and appends the enablement hint, and a missing dispatch root exits non-zero; without `--root`, the plain text command only shows where to enable the feature when it is off, while `--json` always reads the tree |
 | `botmux report --status <status> "<progress>"` | A child bot reports progress to the main bot; status is one of `pending` `in_progress` `blocked` `completed` `failed` |
 
-Run `botmux dispatch --help` for all options.
+In a three-phase dispatch, the root message also identifies the first kickoff. After the worker starts, the CLI reads the topic ID once as the target bot. In a regular group, a root with no topic reply can yield `success: true` and `threadId: null`. Model dispatch without `--repo` supports relay delivery and task-tree options. With `--repo`, dispatch uses the default task-tree settings. Run `botmux dispatch --help` for all options.
 
 `botmux dispatch tree --json` returns a structured task tree on `stdout` for scripts:
 
