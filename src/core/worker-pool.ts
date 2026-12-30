@@ -511,6 +511,7 @@ import {
   frozenReplyContextForTurnOrigin,
   frozenReplyTargetForTurnOrigin,
   hasSupersededSameConversationFollowUpWithStores,
+  isNonImFailureCardTurnId,
   isSupersededFinalDeliveryEligible,
   scopeCodexAppSteerPolicyForSession,
   turnHasOwnDurableFinal,
@@ -38146,7 +38147,7 @@ function setupWorkerHandlers(
                 }),
                 ownsLifecycleMutation,
               ).catch(error => logger.warn(`[${t}] reply-card interrupted HOL drop: ${error.message}`));
-            } else {
+            } else if (!isNonImFailureCardTurnId(msg.turnId)) {
               const releaseClaim = claimSupersededLegacyFailureCard(ds, msg.turnId);
               if (releaseClaim) {
                 void deliverTurnFailureCard(
@@ -41462,7 +41463,7 @@ function setupWorkerHandlers(
                 ...(supersededOriginReplyTarget ? { replyTarget: supersededOriginReplyTarget } : {}),
               }),
               ownsLifecycleMutation).catch(error => logger.warn(`[${t}] reply-card interrupted supersede: ${error.message}`));
-          } else {
+          } else if (!isNonImFailureCardTurnId(msg.turnId)) {
             const releaseClaim = claimSupersededLegacyFailureCard(ds, msg.turnId);
             if (releaseClaim) {
               void deliverTurnFailureCard(
@@ -44742,7 +44743,7 @@ function setupWorkerHandlers(
           const turnId = msg.turnId;
           const noticeId = msg.noticeId;
           if (!ownsLifecycleMutation()) break;
-          if (managedAuxUiSuppressed(turnId, msg.dispatchAttempt)) {
+          if (managedAuxUiSuppressed(turnId, msg.dispatchAttempt) || turnId.startsWith('board:')) {
             // Intentional suppression is terminal; unlike ownership loss it must
             // ACK without UI so the worker can clear its pendingNotice.
             worker.send({ type: 'structured_turn_not_collected_ack', turnId, noticeId });
@@ -44769,6 +44770,7 @@ function setupWorkerHandlers(
           }
           break;
         }
+        if (msg.kind === 'structured_turn_not_collected' && msg.turnId?.startsWith('board:')) break;
         if (msg.kind === 'queued_behind_other_sender') {
           // Good news for the person waiting, not an attention event: no hook.
           if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
@@ -45990,6 +45992,7 @@ function setupWorkerHandlers(
           && !structuredFailedOwnsNotice
           && !nonLarkFailureHandled
           && !recoveryHandled
+          && !isNonImFailureCardTurnId(msg.turnId)
           && replyCardModeFor(ds, msg.turnId) === 'legacy'
           && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
         if (shouldPostFailureCard) {
@@ -48935,6 +48938,7 @@ function setupWorkerHandlers(
               : settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay);
           await historicalSettlement.catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
           if (historicalLegacy
+            && !isNonImFailureCardTurnId(turnId)
             && historicalSupersededCode
             && historicalSupersededFollowUpActive === false
             && !historicalOwnFinal
