@@ -149,7 +149,13 @@ import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicit
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
-import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
+import {
+  canSafelyReclaimWorkerForInstallChange,
+  lastProvenUnspawnedWorkerGeneration,
+  replacementStartReadiness,
+  suspendWorkerAsync,
+  cancelQueuedWorkerTurn,
+} from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
@@ -1362,7 +1368,12 @@ import {
   validateDispatchLaunchBindingTarget,
 } from './core/dispatch-launch-identity.js';
 import { directDispatchOpeningInput, readDirectDispatchContext, settleDirectDispatchFailure } from './core/dispatch-direct-registration.js';
-import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordinator } from './core/dispatch-launch-target.js';
+import {
+  createDispatchLaunchTargetCoordinator,
+  DispatchLaunchCapacityUnavailableError,
+  type DispatchLaunchSessionEvidence,
+  type DispatchLaunchTargetCoordinator,
+} from './core/dispatch-launch-target.js';
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
 import { handleDispatchLaunchIpcAction } from './core/dispatch-launch-ipc-action.js';
 import {
@@ -1482,6 +1493,9 @@ import {
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
+  hasCapacityForLiveWorker,
+  hasImmediateLiveWorkerSlot,
+  reclaimIdleWorkersForLiveCapAfterTurnDrain,
   sweepIdleWorkersAfterTurnDrain,
   DEFAULT_MAX_LIVE_WORKERS,
   IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS,
@@ -8858,7 +8872,7 @@ function tag(ds: DaemonSession): string {
 async function retryWorkerSpawn<T>(
   ds: DaemonSession,
   operation: (attempt: number) => T,
-  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'retryDelaysMs'> = {},
+  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'afterBackoff' | 'retryDelaysMs'> = {},
 ): Promise<T> {
   return withWorkerSpawnRetry(ds, operation, {
     ...options,
@@ -12270,6 +12284,97 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
     }
     return registration.owner;
   };
+  const reclaimDispatchLaunchCapacity = async (excludeSessionId?: string): Promise<boolean> => {
+    const result = await reclaimIdleWorkersForLiveCapAfterTurnDrain(cfg.larkAppId, activeSessions, {
+      get maxLiveWorkers() { return getBot(cfg.larkAppId).config.maxLiveWorkers; },
+      excludeSessionId,
+    });
+    if (result.suspended.length > 0) {
+      logger.info(
+        `[dispatch-launch] reclaimed ${result.suspended.length} idle session(s) for launch capacity `
+        + `[cap-limit=${getBot(cfg.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}; `
+        + `sessions=${result.suspended.map(entry => entry.sessionId).join(',')}]`,
+      );
+      for (const entry of result.suspended) {
+        autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration);
+      }
+    }
+    return result.available;
+  };
+  const inspectDispatchLaunchSession = (operation: import('./core/dispatch-launch-contract.js').DispatchLaunchOperationV1): DispatchLaunchSessionEvidence => {
+    const rootMessageId = 'rootMessageId' in operation ? operation.rootMessageId : undefined;
+    const targetSessionId = 'targetSessionId' in operation ? operation.targetSessionId : undefined;
+    const ownershipMatches = (candidate: Session): boolean =>
+      candidate.larkAppId === cfg.larkAppId
+      && candidate.dispatchLaunchId === operation.dispatchId
+      && candidate.chatId === operation.chatId
+      && (!rootMessageId || candidate.rootMessageId === rootMessageId);
+    let persisted: Session | undefined;
+    if (targetSessionId) {
+      const byId = sessionStore.getSession(targetSessionId);
+      if (byId && byId.status === 'active') {
+        if (!ownershipMatches(byId)) {
+          return { kind: 'conflict', reason: `session ${targetSessionId} does not match operation ownership` };
+        }
+        persisted = byId;
+      }
+    }
+    const byDispatch = sessionStore.listSessionsStrict().filter(candidate =>
+      candidate.status === 'active' && candidate.dispatchLaunchId === operation.dispatchId);
+    if (byDispatch.length > 1) {
+      return { kind: 'conflict', reason: `multiple active sessions share dispatchLaunchId ${operation.dispatchId}` };
+    }
+    if (byDispatch.length === 1) {
+      const found = byDispatch[0];
+      if (!ownershipMatches(found)) {
+        return { kind: 'conflict', reason: `session ${found.sessionId} does not match operation ownership` };
+      }
+      if (persisted && persisted.sessionId !== found.sessionId) {
+        return { kind: 'conflict', reason: `dispatchLaunchId ${operation.dispatchId} resolves to a different session` };
+      }
+      persisted = found;
+    }
+    if (!persisted) return { kind: 'absent' };
+    const ds = findActiveBySessionId(persisted.sessionId);
+    const gen = ds?.workerGeneration ?? persisted.workerGeneration;
+    const hasGen = typeof gen === 'number' && Number.isSafeInteger(gen) && gen >= 1;
+    const liveWorker = !!(ds?.worker && !ds.worker.killed);
+    // Concrete post-spawn / child-process runtime evidence only.
+    // `workerGeneration` and `cliLaunchSnapshot` can be persisted BEFORE
+    // `spawnWorker` creates a child process, so neither proves launch by itself.
+    const hasChildProcessEvidence = liveWorker
+      || !!persisted.cliSessionId
+      || !!persisted.lastCliInputTurnId
+      || !!persisted.pid
+      || !!persisted.suspendedColdResume
+      || !!persisted.persistentBackendTarget
+      || !!(persisted.dispatchInputReceipts && Object.keys(persisted.dispatchInputReceipts).length > 0)
+      || !!persisted.sessionLifecycle
+      || !!ds?.lastSuspendReason
+      || !!ds?.workerReady
+      || !!ds?.cliReady
+      || !!ds?.hasHistory
+      || !!ds?.managedTurnOrigin
+      || !!ds?.activeInteractiveTurn;
+    if (hasChildProcessEvidence) {
+      return { kind: 'started', sessionId: persisted.sessionId, ...(hasGen ? { workerGeneration: gen } : {}) };
+    }
+    if (hasGen) {
+      // If `forkWorker` reserved this exact generation and then failed before
+      // creating a child (e.g. synchronous spawn ETXTBSY), it is provably unstarted.
+      // Otherwise (e.g. crash after generation reservation before PID/IPC write),
+      // launch status cannot be disproved — preserve the session as uncertain.
+      if (ds && lastProvenUnspawnedWorkerGeneration(ds) === gen) {
+        return { kind: 'unstarted', sessionId: persisted.sessionId };
+      }
+      return {
+        kind: 'uncertain',
+        sessionId: persisted.sessionId,
+        reason: `reserved workerGeneration=${gen} without child-process evidence or unspawned proof`,
+      };
+    }
+    return { kind: 'unstarted', sessionId: persisted.sessionId };
+  };
   return createDispatchLaunchTargetCoordinator({
     target: {
       larkAppId: cfg.larkAppId, cliId: cfg.cliId, model: cfg.model,
@@ -12347,10 +12452,16 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
       const mode = await getChatModeStrict(cfg.larkAppId, chatId);
       return mode === 'unknown' ? undefined : mode === 'p2p' ? 'p2p' : 'group';
     },
-    capacityAvailable: () => {
-      const cap = cfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-      return cap <= 0 || [...activeSessions.values()].filter(ds => !!ds.worker && !ds.worker.killed).length < cap;
-    },
+    isCapacityUnlimited: () => (getBot(cfg.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS) <= 0,
+    capacityAvailable: (input) => hasCapacityForLiveWorker(activeSessions, {
+      maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+      reservedSlots: input?.reservedSlots,
+      reservedSessionIds: input?.reservedSessionIds,
+      larkAppId: cfg.larkAppId,
+      excludeSessionId: input?.excludeSessionId,
+    }),
+    ensureLaunchCapacity: (input) => reclaimDispatchLaunchCapacity(input?.excludeSessionId),
+    inspectLaunchSession: inspectDispatchLaunchSession,
     resolveSourceOpenId: async (chatId, sourceLarkAppId) => {
       const resolved = await resolveCurrentChatBotOpenIdsByLarkAppIds(cfg.larkAppId, chatId, [sourceLarkAppId]);
       const mapping = resolved.ok ? resolved.mappings[0] : undefined;
@@ -12455,6 +12566,19 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
           return { kickoffTurnId: turnId, workerGeneration: ds.workerGeneration };
         }
         const availableBots = await getAvailableBots(cfg.larkAppId, operation.chatId);
+        // Live maxLiveWorkers may have been lowered or another session may have
+        // started while awaiting quota / ensureRoot / getAvailableBots. Reclaim
+        // once under the mutation gate if needed before entering the zero-await
+        // pre-fork fence.
+        if (!hasImmediateLiveWorkerSlot(activeSessions, {
+          maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+          larkAppId: cfg.larkAppId,
+          excludeSessionId: sessionId,
+        })) {
+          if (!await reclaimDispatchLaunchCapacity(sessionId)) {
+            throw new DispatchLaunchCapacityUnavailableError();
+          }
+        }
         const prompt = [
           operation.kickoff.payload.role ? `角色：${operation.kickoff.payload.role}` : '',
           operation.kickoff.payload.brief,
@@ -12470,8 +12594,18 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
         const liveCfg = liveBot.config;
         // No await is allowed between this final fence and forkWorker: config
         // hot reload mutates the registry in place, so the synchronous section
-        // is what makes the checked identity the one actually frozen at fork.
+        // is what makes the checked identity and capacity the ones frozen at fork.
         assertDispatchLaunchWorkerIdentity(operation, liveCfg);
+        const assertImmediateCapacityBeforeFork = (): void => {
+          if (!hasImmediateLiveWorkerSlot(activeSessions, {
+            maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+            larkAppId: cfg.larkAppId,
+            excludeSessionId: sessionId,
+          })) {
+            throw new DispatchLaunchCapacityUnavailableError();
+          }
+        };
+        assertImmediateCapacityBeforeFork();
         const dispatchCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? liveCfg.cliId;
         const dispatchCliPathOverride = sessionCliPathOverride(ds.session, liveCfg);
         const promptInjection = sessionPromptInjection(ds);
@@ -12498,15 +12632,32 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
         });
         sessionStore.updateSession(ds.session);
         let workerAdmission: 'accepted' | 'deferred' | 'rejected' | undefined;
-        const spawn = () => forkWorker(ds, input, {
-          turnId,
-          trustedCaller: input.trustedCaller,
-          ...(direct || operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
-        }, {
-          deferDuringDeviceIsolation: false,
-          onAdmission: admission => { workerAdmission = admission; },
-        });
-        const forkAccepted = direct ? spawn() : await retryWorkerSpawn(ds, spawn);
+        const spawn = () => {
+          assertImmediateCapacityBeforeFork();
+          return forkWorker(ds, input, {
+            turnId,
+            trustedCaller: input.trustedCaller,
+            ...(direct || operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
+          }, {
+            deferDuringDeviceIsolation: false,
+            onAdmission: admission => { workerAdmission = admission; },
+          });
+        };
+        const forkAccepted = direct
+          ? spawn()
+          : await retryWorkerSpawn(ds, spawn, {
+            afterBackoff: async () => {
+              if (!hasImmediateLiveWorkerSlot(activeSessions, {
+                maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+                larkAppId: cfg.larkAppId,
+                excludeSessionId: sessionId,
+              })) {
+                if (!await reclaimDispatchLaunchCapacity(sessionId)) {
+                  throw new DispatchLaunchCapacityUnavailableError();
+                }
+              }
+            },
+          });
         const workerGeneration = ds.workerGeneration;
         if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
           throw new Error('dispatch launch worker was not synchronously admitted');
@@ -12537,12 +12688,14 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
       const persisted = sessionId
         ? sessionStore.getSession(sessionId)
         : sessionStore.listSessions().find(session => session.status === 'active' && session.dispatchLaunchId === dispatchId);
-      if (!persisted) return;
+      if (!persisted) return true;
       const ds = findActiveBySessionId(persisted.sessionId);
       if (ds) {
-        await closeSessionForBackgroundCleanup(persisted.sessionId, 'dispatch launch cancel');
+        const result = await closeSessionForBackgroundCleanup(persisted.sessionId, 'dispatch launch cancel');
+        return result.ok;
       }
-      else sessionStore.closeSession(persisted.sessionId);
+      sessionStore.closeSession(persisted.sessionId);
+      return true;
     },
   });
 }

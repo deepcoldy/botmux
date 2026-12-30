@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { holdTerminalWakeForHandshake, recordTerminalViewerPresence } from '../src/core/terminal-viewer-presence.js';
+import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/services/session-store.js', () => ({
@@ -24,6 +25,9 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 import {
+  hasCapacityForLiveWorker,
+  reclaimIdleWorkersForLiveCapAsync,
+  reclaimIdleWorkersForLiveCapAfterTurnDrain,
   selectIdleSuspendCandidates,
   sweepIdleWorkers,
   sweepIdleWorkersAsync,
@@ -1537,6 +1541,7 @@ describe('reclaimIdleWorkersForAdmission (marginal-admission rescue)', () => {
     const { worker } = controller.bindWorker(1);
     controller.reserveBinding('binding', worker);
     controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: '111:start', proof: 'process_start' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
     registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
     return { candidate, controller };
   }
@@ -1930,6 +1935,342 @@ describe('idle sweep generation token for auto-compact teardown (PR #4650 R2)', 
       expect(trigger).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('live-cap capacity check and reclaim for dispatch launch', () => {
+  beforeEach(() => {
+    __testOnly_resetBotTurnMutationGates();
+  });
+
+  it('reclaims only the oldest eligible idle worker when at cap and leaves newer idle and busy workers live', async () => {
+    const oldestIdle = ds('oldest-idle', 'tmux', now - 90 * 60_000);
+    oldestIdle.workerGeneration = 4;
+    const newerIdle = ds('newer-idle', 'herdr', now - 30 * 60_000);
+    const busy = { ...ds('busy', 'tmux', now - 120 * 60_000), lastScreenStatus: 'working' };
+    const sessions = new Map<string, any>([
+      ['busy', busy],
+      ['newer', newerIdle],
+      ['oldest', oldestIdle],
+    ]);
+
+    expect(hasCapacityForLiveWorker(sessions, { maxLiveWorkers: 3, larkAppId: 'cli_test', now })).toBe(true);
+    // Read-only check must not suspend any session.
+    expect(oldestIdle.worker).not.toBeNull();
+    expect(newerIdle.worker).not.toBeNull();
+    expect(busy.worker).not.toBeNull();
+
+    const result = await reclaimIdleWorkersForLiveCapAsync(
+      sessions,
+      { maxLiveWorkers: 3, larkAppId: 'cli_test', now },
+      () => Promise.resolve(),
+    );
+    expect(result).toEqual({
+      available: true,
+      suspended: [{ sessionId: 'oldest-idle', reason: 'live_worker_cap', workerGeneration: 4 }],
+    });
+    expect(oldestIdle.worker).toBeNull();
+    expect(newerIdle.worker).not.toBeNull();
+    expect(busy.worker).not.toBeNull();
+  });
+
+  it('returns unavailable and suspends zero sessions when all workers at cap are busy or protected', async () => {
+    const working = { ...ds('working', 'tmux', now - 90 * 60_000), lastScreenStatus: 'working' };
+    const adoptedRuntime = { ...ds('adopted-rt', 'tmux', now - 85 * 60_000), adoptedFrom: { tmuxTarget: 'u:0.1' } };
+    const adoptedPersisted = ds('adopted-p', 'tmux', now - 80 * 60_000);
+    adoptedPersisted.session.adoptedFrom = { tmuxTarget: 'u:0.2' };
+    const adoptMode = ds('adopt-mode', 'tmux', now - 78 * 60_000);
+    adoptMode.initConfig.adoptMode = true;
+    const nonResumable = ds('non-resumable', 'pty', now - 75 * 60_000);
+    const viewer = ds('viewer', 'tmux', now - 70 * 60_000);
+    recordTerminalViewerPresence(viewer.worker, true);
+    const bgTask = { ...ds('bg-task', 'tmux', now - 65 * 60_000), backgroundTaskCount: 1 };
+    const authHold = ds('auth-hold', 'tmux', now - 60 * 60_000);
+    authHold.authorizationContinuationUntil = now + 10_000;
+    const delivering = ds('delivering', 'tmux', now - 55 * 60_000);
+    const finishDelivery = beginFinalOutputDelivery(delivering, 'turn-delivering');
+    const protectedMutation = ds('protected-mut', 'tmux', now - 50 * 60_000);
+    protectedMutation.session.codexAppDispatchLedger = [
+      { dispatchId: 'd-1', turnId: 't-1', state: 'accepted', content: 'owned' },
+    ];
+    const locked = ds('locked', 'tmux', now - 45 * 60_000);
+    locked.session.locked = true;
+    const notReady = { ...ds('not-ready', 'tmux', now - 40 * 60_000), workerReady: false };
+    const tuiPrompt = ds('tui-prompt', 'tmux', now - 35 * 60_000);
+    tuiPrompt.tuiPromptCardId = 'om_prompt';
+    const attention = ds('attention', 'tmux', now - 30 * 60_000);
+    attention.agentAttention = { kind: 'decision', reason: 'pick one', at: now };
+    const deferredSched = ds('deferred-sched', 'tmux', now - 25 * 60_000);
+    deferredSched.session.deferredScheduleRun = {
+      taskId: 'task', turnId: 'turn', routingAnchor: 'a', createdAt: 'x',
+    };
+
+    const allProtected = [
+      working, adoptedRuntime, adoptedPersisted, adoptMode, nonResumable,
+      viewer, bgTask, authHold, delivering, protectedMutation, locked,
+      notReady, tuiPrompt, attention, deferredSched,
+    ];
+    const sessions = new Map<string, any>(allProtected.map(entry => [entry.session.sessionId, entry]));
+
+    try {
+      const checkNow = Date.now();
+      authHold.authorizationContinuationUntil = checkNow + 10_000;
+      expect(hasCapacityForLiveWorker(sessions, {
+        maxLiveWorkers: allProtected.length, larkAppId: 'cli_test', now: checkNow,
+      })).toBe(false);
+      const result = await reclaimIdleWorkersForLiveCapAsync(
+        sessions,
+        { maxLiveWorkers: allProtected.length, larkAppId: 'cli_test', now: checkNow },
+        () => Promise.resolve(),
+      );
+      expect(result).toEqual({ available: false, suspended: [] });
+      for (const entry of allProtected) {
+        expect(entry.worker).not.toBeNull();
+      }
+    } finally {
+      finishDelivery();
+    }
+  });
+
+  it('refuses to suspend any idle worker when cap was lowered and reclaiming all idles still cannot reach below cap', async () => {
+    const busy1 = { ...ds('busy-1', 'tmux', now - 90 * 60_000), lastScreenStatus: 'working' };
+    const busy2 = { ...ds('busy-2', 'tmux', now - 80 * 60_000), lastScreenStatus: 'working' };
+    const idle1 = ds('idle-1', 'tmux', now - 70 * 60_000);
+    const sessions = new Map<string, any>([['b1', busy1], ['b2', busy2], ['i1', idle1]]);
+
+    // 3 live, cap=2 → need 2 freed to drop below 2, but only 1 idle exists.
+    expect(hasCapacityForLiveWorker(sessions, { maxLiveWorkers: 2, larkAppId: 'cli_test', now })).toBe(false);
+    const result = await reclaimIdleWorkersForLiveCapAsync(
+      sessions,
+      { maxLiveWorkers: 2, larkAppId: 'cli_test', now },
+      () => Promise.resolve(),
+    );
+    expect(result).toEqual({ available: false, suspended: [] });
+    expect(idle1.worker).not.toBeNull();
+  });
+
+  it('reclaims multiple oldest idle workers when cap was lowered and enough idle sessions exist', async () => {
+    const busy = { ...ds('busy', 'tmux', now - 90 * 60_000), lastScreenStatus: 'working' };
+    const idleOld = ds('idle-old', 'tmux', now - 80 * 60_000);
+    const idleMid = ds('idle-mid', 'tmux', now - 70 * 60_000);
+    const sessions = new Map<string, any>([['b', busy], ['i1', idleOld], ['i2', idleMid]]);
+
+    expect(hasCapacityForLiveWorker(sessions, { maxLiveWorkers: 2, larkAppId: 'cli_test', now })).toBe(true);
+    const result = await reclaimIdleWorkersForLiveCapAsync(
+      sessions,
+      { maxLiveWorkers: 2, larkAppId: 'cli_test', now },
+      () => Promise.resolve(),
+    );
+    expect(result.available).toBe(true);
+    expect(result.suspended.map(entry => entry.sessionId)).toEqual(['idle-old', 'idle-mid']);
+    expect(idleOld.worker).toBeNull();
+    expect(idleMid.worker).toBeNull();
+    expect(busy.worker).not.toBeNull();
+  });
+
+  it('accounts for reservedSlots and already-live excludeSessionId without over-committing or double-evicting', async () => {
+    const busy = { ...ds('busy', 'tmux', now - 90 * 60_000), lastScreenStatus: 'working' };
+    const idle = ds('idle', 'tmux', now - 80 * 60_000);
+    const sessions = new Map<string, any>([['b', busy], ['i', idle]]);
+
+    expect(hasCapacityForLiveWorker(sessions, { maxLiveWorkers: 2, reservedSlots: 0, larkAppId: 'cli_test', now })).toBe(true);
+    expect(hasCapacityForLiveWorker(sessions, { maxLiveWorkers: 2, reservedSlots: 1, larkAppId: 'cli_test', now })).toBe(false);
+    // Retrying an operation whose targetSessionId already owns a live worker needs zero new slots.
+    expect(hasCapacityForLiveWorker(sessions, {
+      maxLiveWorkers: 2, reservedSlots: 1, larkAppId: 'cli_test', excludeSessionId: 'busy', now,
+    })).toBe(true);
+    const retryResult = await reclaimIdleWorkersForLiveCapAsync(
+      sessions,
+      { maxLiveWorkers: 2, larkAppId: 'cli_test', excludeSessionId: 'busy', now },
+      () => Promise.resolve(),
+    );
+    expect(retryResult).toEqual({ available: true, suspended: [] });
+    expect(idle.worker).not.toBeNull();
+  });
+
+  it('revalidates live state across yields and falls through to the next idle candidate if the oldest wakes up', async () => {
+    const oldest = ds('oldest', 'tmux', now - 90 * 60_000);
+    const second = ds('second', 'tmux', now - 80 * 60_000);
+    const sessions = new Map<string, any>([['o', oldest], ['s', second]]);
+    let yields = 0;
+
+    const result = await reclaimIdleWorkersForLiveCapAsync(
+      sessions,
+      { maxLiveWorkers: 2, larkAppId: 'cli_test', now },
+      async () => {
+        yields++;
+        if (yields === 1) oldest.lastScreenStatus = 'working';
+      },
+    );
+
+    expect(result).toEqual({
+      available: true,
+      suspended: [{ sessionId: 'second', reason: 'live_worker_cap', workerGeneration: undefined }],
+    });
+    expect(oldest.worker).not.toBeNull();
+    expect(second.worker).toBeNull();
+  });
+
+  it('respects a live maxLiveWorkers getter that raises cap during a yield without suspending anyone', async () => {
+    let liveCap = 1;
+    const idle = ds('idle', 'tmux', now - 90 * 60_000);
+    const sessions = new Map<string, any>([['i', idle]]);
+
+    const result = await reclaimIdleWorkersForLiveCapAsync(
+      sessions,
+      {
+        get maxLiveWorkers() { return liveCap; },
+        larkAppId: 'cli_test',
+        now,
+      },
+      async () => { liveCap = 2; },
+    );
+
+    expect(result).toEqual({ available: true, suspended: [] });
+    expect(idle.worker).not.toBeNull();
+  });
+
+  it('reclaims inside an active bot turn mutation and fails closed if the gate times out', async () => {
+    const appId = 'cli_live_cap_gate';
+    const idle = { ...ds('idle', 'tmux', now - 90 * 60_000), larkAppId: appId };
+    const sessions = new Map<string, any>([['i', idle]]);
+
+    await withBotTurnMutation(appId, async () => {
+      const result = await reclaimIdleWorkersForLiveCapAfterTurnDrain(appId, sessions, {
+        maxLiveWorkers: 1,
+        now,
+      });
+      expect(result.available).toBe(true);
+      expect(result.suspended.map(entry => entry.sessionId)).toEqual(['idle']);
+      expect(idle.worker).toBeNull();
+    });
+
+    const blockedIdle = { ...ds('blocked', 'tmux', now - 90 * 60_000), larkAppId: 'cli_live_cap_wedged' };
+    const blockedSessions = new Map<string, any>([['b', blockedIdle]]);
+    let release!: () => void;
+    const started = Promise.withResolvers<void>();
+    const admission = withBotTurnAdmission('cli_live_cap_wedged', async () => {
+      started.resolve();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    await started.promise;
+    const timedOut = await reclaimIdleWorkersForLiveCapAfterTurnDrain('cli_live_cap_wedged', blockedSessions, {
+      maxLiveWorkers: 1,
+      now,
+      mutationAcquireTimeoutMs: 5,
+    });
+    expect(timedOut).toEqual({ available: false, suspended: [] });
+    expect(blockedIdle.worker).not.toBeNull();
+    release();
+    await admission;
+  });
+
+  it('aborts multi-slot reclaim without suspending early candidates if a later candidate wakes up during the yield', async () => {
+    const busy = { ...ds('busy', 'tmux', now - 100 * 60_000), lastScreenStatus: 'working' };
+    const idleOld = ds('idle-old', 'tmux', now - 90 * 60_000);
+    const idleMid = ds('idle-mid', 'tmux', now - 80 * 60_000);
+    const sessions = new Map<string, any>([['b', busy], ['o', idleOld], ['m', idleMid]]);
+
+    const result = await reclaimIdleWorkersForLiveCapAsync(
+      sessions,
+      { maxLiveWorkers: 2, larkAppId: 'cli_test', now },
+      async () => {
+        // While yielding before suspending idleOld, idleMid wakes up so reaching < 2 is impossible.
+        idleMid.lastScreenStatus = 'working';
+      },
+    );
+
+    expect(result).toEqual({ available: false, suspended: [] });
+    expect(idleOld.worker).not.toBeNull();
+    expect(idleMid.worker).not.toBeNull();
+    expect(busy.worker).not.toBeNull();
+  });
+
+  it('protects freshly accepted input before any CLI terminal and long-running final deliveries past 600s', async () => {
+    // 1. Freshly accepted turn on a CLI that has never reported a turn terminal yet:
+    //    `lastScreenStatus` is still 'idle' and CLI input backlog is empty,
+    //    yet `acceptedInputTurns` is unsettled -> must NOT reclaim or clear it.
+    const acceptedOnly = ds('accepted-unsettled', 'tmux', now - 90 * 60_000);
+    acceptedOnly.workerGeneration = 1;
+    acceptedOnly.acceptedInputTurns = new Map([
+      ['turn-1:1', { workerGeneration: 1, turnId: 'turn-1', phase: 'native-submit', at: now - 1_000 }],
+    ]);
+    acceptedOnly.latestAcceptedInputKey = 'turn-1:1';
+
+    // 2. Final output delivery still in flight even past the legacy 600s grace window:
+    const longDelivery = ds('long-delivery', 'tmux', now - 90 * 60_000);
+    const finishDelivery = beginFinalOutputDelivery(longDelivery, 'turn-long');
+    const pastLegacyGraceNow = Date.now() + 601_000;
+
+    // 3. Enabled idle auto-compact & prompt-cache keepalive must also be protected.
+    const compactArm = ds('compact-arm', 'tmux', now - 90 * 60_000);
+    compactArm.idleAutoCompactArm = { at: now, busy: false };
+    const keepalive = ds('keepalive', 'tmux', now - 90 * 60_000);
+    keepalive.promptCacheKeepalive = { pings: 1, idleSinceAt: now - 60_000 };
+
+    const sessions = new Map<string, any>([
+      ['a', acceptedOnly],
+      ['b', longDelivery],
+      ['c', compactArm],
+      ['d', keepalive],
+    ]);
+
+    try {
+      expect(hasCapacityForLiveWorker(sessions, {
+        maxLiveWorkers: 4, larkAppId: 'cli_test', now: pastLegacyGraceNow,
+      })).toBe(false);
+      const result = await reclaimIdleWorkersForLiveCapAsync(
+        sessions,
+        { maxLiveWorkers: 4, larkAppId: 'cli_test', now: pastLegacyGraceNow },
+        () => Promise.resolve(),
+      );
+      expect(result).toEqual({ available: false, suspended: [] });
+      for (const entry of sessions.values()) {
+        expect(entry.worker).not.toBeNull();
+      }
+      expect(acceptedOnly.acceptedInputTurns.size).toBe(1);
+    } finally {
+      finishDelivery();
+    }
+  });
+
+  it('revokes durable primary suspend permission when flush stalls past effect timeout', async () => {
+    const appId = 'cli_primary_live_cap_stuck';
+    const candidate = { ...ds('primary-oldest', 'tmux', now - 90 * 60_000), larkAppId: appId };
+    const controller = controllerForSession(candidate, true)!;
+    const { worker } = controller.bindWorker(1);
+    controller.reserveBinding('binding', worker);
+    controller.bindRuntime('binding', worker, { backend: 'tmux', physicalId: '111:start', proof: 'process_start' });
+    controller.store.apply(controller.ref, { type: 'worker_online', worker });
+    registerSessionContractPrimary(appId, {} as Parameters<typeof registerSessionContractPrimary>[1], () => {});
+    const started = Promise.withResolvers<void>();
+    const allowFlush = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary')
+      .mockImplementationOnce(() => { started.resolve(); return allowFlush.promise; })
+      .mockImplementationOnce(async () => { completed.resolve(); });
+    const sessions = new Map<string, any>([['a', candidate]]);
+
+    const result = reclaimIdleWorkersForLiveCapAfterTurnDrain(appId, sessions, {
+      maxLiveWorkers: 1,
+      now,
+      mutationEffectTimeoutMs: 150,
+    });
+    try {
+      await started.promise;
+      const operationId = controller.operation()!.operationId;
+      await expect(result).resolves.toEqual({ available: false, suspended: [] });
+      allowFlush.resolve();
+      await completed.promise;
+      expect(controller.operation(operationId)?.phase).toBe('failed_before_effect');
+      expect(candidate.worker).not.toBeNull();
+      await vi.waitFor(() => expect(hasPendingPrimarySuspendForBot(appId)).toBe(false));
+    } finally {
+      allowFlush.resolve();
+      await result;
+      if (flush.mock.calls.length > 0) await vi.waitFor(() => expect(hasPendingPrimarySuspendForBot(appId)).toBe(false));
+      flush.mockRestore();
     }
   });
 });
