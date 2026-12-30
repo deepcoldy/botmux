@@ -277,6 +277,29 @@ describe('worker startup blocker IPC', () => {
     expect(h.restarts).toHaveLength(2);
   });
 
+  it('does not restart when the spawn generation moved on before backoff fired', () => {
+    const h = antigravityAuthHarness([
+      'I1230 18:12:55.317871     440 keyring.go:60] keyringAuth: loaded unified token (scopeSet=consumer), expiry=2026-12-23 22:52:00.425355662 +0800 CST expired=true',
+      'W1230 18:13:00.337392     440 browser.go:402] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF',
+    ]);
+    h.probe('First prompt timeout');
+    // Another restart lineage took over while the backoff timer was pending.
+    h.scope.cliSpawnGeneration = 2;
+    vi.advanceTimersByTime(1_500);
+    expect(h.restarts).toEqual([]);
+  });
+
+  it('does not restart when teardown/restart is already in progress at fire time', () => {
+    const h = antigravityAuthHarness([
+      'I1230 18:12:55.317871     440 keyring.go:60] keyringAuth: loaded unified token (scopeSet=consumer), expiry=2026-12-23 22:52:00.425355662 +0800 CST expired=true',
+      'W1230 18:13:00.337392     440 browser.go:402] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF',
+    ]);
+    h.probe('First prompt timeout');
+    h.scope.cliRestartInProgress = true;
+    vi.advanceTimersByTime(1_500);
+    expect(h.restarts).toEqual([]);
+  });
+
   it('shows the antigravity login blocker without retrying on invalid_grant', () => {
     const h = antigravityAuthHarness([
       'I1230 18:12:55.317871     440 keyring.go:60] keyringAuth: loaded unified token (scopeSet=consumer), expiry=2026-12-23 22:52:00.425355662 +0800 CST expired=true',

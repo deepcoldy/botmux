@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -117,14 +117,44 @@ describe('startup auth log segment reader', () => {
     expect(segment).not.toContain('token refresh failed');
   });
 
-  it('re-reads from the start when the log was truncated or rotated', () => {
+  it('re-reads the whole file when an in-place truncate/rewrite reuses the inode', () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
     tempDirs.push(dir);
     const path = join(dir, 'session.log');
-    writeFileSync(path, 'old content that is longer than the new launch\n');
+    const oldContent = 'old content that is longer than the new launch\n';
+    writeFileSync(path, oldContent);
+    const baseline = captureAntigravityStartupAuthLogBaseline(path);
+    // Grow past the old offset with a fresh launch's full lines; the bytes at
+    // the old frontier no longer match, so the segment must start at byte 0.
+    writeFileSync(path, `${LOADED_EXPIRED}\n${REFRESH_EOF}\n`);
+    const segment = readAntigravityStartupAuthLogSegment(baseline);
+    expect(segment).toContain(LOADED_EXPIRED);
+    expect(segment).toContain(REFRESH_EOF);
+    expect(segment.startsWith('I1230')).toBe(true);
+  });
+
+  it('re-reads from the start when the log is rotated to a new inode', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'session.log');
+    writeFileSync(path, 'previous launch evidence\n');
+    const baseline = captureAntigravityStartupAuthLogBaseline(path);
+    renameSync(path, join(dir, 'session.log.1'));
+    writeFileSync(path, `${LOADED_EXPIRED}\n${REFRESH_EOF}\n`);
+    const segment = readAntigravityStartupAuthLogSegment(baseline);
+    expect(segment).toContain(LOADED_EXPIRED);
+    expect(segment).toContain(REFRESH_EOF);
+    expect(segment).not.toContain('previous launch evidence');
+  });
+
+  it('re-reads from the start when truncation shrinks the file below the offset', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'session.log');
+    writeFileSync(path, 'x'.repeat(10_000));
     const baseline = captureAntigravityStartupAuthLogBaseline(path);
     writeFileSync(path, `${LOADED_EXPIRED}\n${REFRESH_EOF}\n`);
-    expect(readAntigravityStartupAuthLogSegment(baseline)).toContain('token refresh failed');
+    expect(readAntigravityStartupAuthLogSegment(baseline)).toContain(LOADED_EXPIRED);
   });
 
   it('returns empty when the log is missing', () => {
