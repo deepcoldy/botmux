@@ -66,8 +66,11 @@ import {
 } from '../src/services/group-context-ingest.js';
 import {
   _resetGroupContextStoreForTest,
+  getGroupContextMessage,
   listGroupContextMessages,
+  upsertGroupContextMessage,
 } from '../src/services/group-context-store.js';
+import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.js';
 import {
   _resetCacheForTest as resetSeenMessages,
 } from '../src/services/seen-message-store.js';
@@ -337,6 +340,7 @@ describe('checkLateInboundMessageRecalled (unit)', () => {
 
 type FakeMessageBehavior =
   | { kind: 'item'; item: Record<string, unknown> }
+  | { kind: 'sequence'; items: Record<string, unknown>[] }
   | { kind: 'httpError'; status: number; code: number; msg: string }
   | { kind: 'codeError'; code: number; msg: string }
   | { kind: 'destroySocket' }
@@ -440,6 +444,13 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
           }
           if (behavior.kind === 'destroySocket') {
             req.socket.destroy();
+            return;
+          }
+          if (behavior.kind === 'sequence') {
+            const item = behavior.items.shift()
+              ?? { message_id: messageId, chat_id: '', deleted: false };
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 0, msg: 'ok', data: { items: [item] } }));
             return;
           }
           if (behavior.kind === 'hold') {
@@ -1255,7 +1266,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     expect(capturedPrimary).toEqual([]);
   });
 
-  it('prevents visible-thread-fallback and group-context leaks during lookup, on primary abort, and on standalone error', async () => {
+  it('prevents visible-thread-fallback and group-context leaks during lookup, on primary abort, and on persist failure', async () => {
     const grpChat = 'oc_grp_abort_safety';
     chatModes.set(grpChat, 'group');
     setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
@@ -1594,5 +1605,145 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     );
     expect(resAlive.kind).toBe('admitted');
     expect(bot.woke.map(w => w.messageId)).toEqual(['om_pri_alive']);
+  });
+
+  it('keeps deferred observations after a standalone routing error when readback confirms alive', async () => {
+    const bot = createBot({
+      handlersPatch: {
+        isSessionOwner: () => {
+          throw new Error('REVIEW_ROUTING_ERROR');
+        },
+      },
+    });
+    const grpChat = 'oc_grp_standalone_error';
+    chatModes.set(grpChat, 'topic');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    const messageId = 'om_standalone_error_alive';
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'item',
+      item: { message_id: messageId, chat_id: grpChat, msg_type: 'text', deleted: false },
+    });
+    const event = groupEvent(messageId, grpChat, 'alive after routing error', sentAgo(15 * 60_000), {
+      mentionBotOpenId: bot.botOpenId,
+    });
+
+    bot.receive(event);
+    await vi.waitFor(() => {
+      expect(lookupLog.map(l => l.messageId)).toContain(messageId);
+      expect(listGroupContextMessages(bot.appId, grpChat).messages.some(m => m.messageId === messageId && !m.deleted)).toBe(true);
+    });
+
+    const lookupsAfterFirst = lookupLog.length;
+    bot.receive(event);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(lookupLog).toHaveLength(lookupsAfterFirst);
+    expect(listGroupContextMessages(bot.appId, grpChat).messages).toHaveLength(1);
+  });
+
+  it('rechecks a pre-ACK present verdict after capture declines and the event queues', async () => {
+    const bot = createBot({
+      handlersPatch: {
+        hasPendingHumanInputCapture: () => true,
+        captureHumanInput: () => false,
+      },
+    });
+    const dmChat = 'oc_dm_verdict_queue';
+    chatModes.set(dmChat, 'p2p');
+    const messageId = 'om_verdict_queued';
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'sequence',
+      items: [
+        { message_id: messageId, chat_id: dmChat, msg_type: 'text', deleted: false },
+        { message_id: messageId, chat_id: dmChat, msg_type: 'text', deleted: true },
+      ],
+    });
+
+    bot.receive(dmEvent(messageId, dmChat, 'recalled while queued', sentAgo(15 * 60_000)));
+
+    await vi.waitFor(() => {
+      expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(2);
+    });
+    expect(bot.woke).toEqual([]);
+  });
+
+  it('checks recall before replying to an uncertain private-oncall receipt', async () => {
+    const bot = createBot();
+    const dmChat = 'oc_dm_receipt_unknown';
+    chatModes.set(dmChat, 'p2p');
+    const messageId = 'om_receipt_unknown_reply';
+    new OncallPrivateIntakeStore(config.session.dataDir).beginDelivery(
+      bot.appId,
+      USER_OPEN_ID,
+      'om_oncall_seed',
+    );
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'item',
+      item: { message_id: messageId, chat_id: dmChat, msg_type: 'text', deleted: true },
+    });
+    const event = dmEvent(messageId, dmChat, 'delayed follow-up', sentAgo(15 * 60_000));
+    event.message.root_id = 'om_oncall_root';
+    event.message.parent_id = 'om_oncall_root';
+
+    bot.receive(event);
+
+    await vi.waitFor(() => {
+      expect(lookupLog.map(l => l.messageId)).toContain(messageId);
+    });
+    expect(outboundCalls.filter(call => call.op === 'reply')).toEqual([]);
+  });
+
+  it('cleans an existing alive row when primary history recovery sees deleted=true', async () => {
+    const bot = createBot();
+    const grpChat = 'oc_grp_history_deleted';
+    const messageId = 'om_history_deleted_row';
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    upsertGroupContextMessage(bot.appId, {
+      messageId,
+      chatId: grpChat,
+      rootId: '',
+      threadId: '',
+      parentId: '',
+      senderId: USER_OPEN_ID,
+      senderName: 'User',
+      msgType: 'text',
+      sourceAppId: bot.appId,
+      text: 'cached while alive',
+      rawText: 'cached while alive',
+      createTime: Date.now() - 30_000,
+      updateTime: Date.now() - 30_000,
+    });
+    chatHistoryRows.set(grpChat, [{
+      message_id: messageId,
+      chat_id: grpChat,
+      chat_type: 'group',
+      msg_type: 'text',
+      create_time: String(Date.now() - 30_000),
+      deleted: true,
+      body: { content: JSON.stringify({ text: 'cached while alive' }) },
+    }]);
+
+    const enqueue = vi.fn();
+    const persistRecall = vi.fn(async () => undefined);
+    const summary = await __recoverDurablePrimaryIngressOnceForTest({
+      larkAppId: bot.appId,
+      enqueue,
+      signal: new AbortController().signal,
+      since: Date.now() - 60_000,
+      listChats: async () => [{ chatId: grpChat, chatMode: 'group' as const }],
+      persistPrimaryGroupContextRecall: persistRecall,
+    });
+
+    expect(summary.enqueued).toBe(0);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(persistRecall).toHaveBeenCalledWith(expect.objectContaining({
+      larkAppId: bot.appId,
+      chatId: grpChat,
+      messageId,
+    }));
+    const latest = getGroupContextMessage(bot.appId, grpChat, messageId);
+    expect(latest).toMatchObject({ messageId, deleted: true });
+    const rows = listGroupContextMessages(bot.appId, grpChat).messages;
+    expect(rows.filter(row => row.isLatest)).toHaveLength(1);
+    expect(rows.filter(row => row.isLatest).every(row => row.deleted)).toBe(true);
   });
 });
