@@ -1646,6 +1646,52 @@ describe('shouldSuppressBridgeEmit', () => {
     )).toBe(true);
   });
 
+  describe('full-body duplicate evidence', () => {
+    const prefix = 'Detailed verification results. '.repeat(200);
+    const progress = prefix + 'Result: pending';
+    const answer = prefix + 'Result: success';
+    const content = buildBridgeSendMarkerContent(progress)!;
+    const marker: BridgeSendMarker = { sentAtMs: 150, responseKind: 'progress', ...content };
+
+    it.each([
+      ['send', 'progress'], ['send', 'auxiliary'],
+      ['transcript', 'progress'], ['transcript', 'auxiliary'],
+    ] as const)('delivers different conclusions after the same preview (%s, %s)', (mode, responseKind) => {
+      const previous = { ...marker, responseKind };
+      const final = buildBridgeSendMarkerContent(answer)!;
+      expect(final.previewText).toBe(previous.previewText);
+      expect(final.contentLength).toBe(previous.contentLength);
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: answer }, 200, [previous], false, mode,
+      )).toBe(false);
+      // A later matching receipt still explains the reply, including formatting-only differences.
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: answer.replace('Result: ', 'Result:\n') },
+        200, [previous, { ...previous, sentAtMs: 170, ...final }], false, mode,
+      )).toBe(true);
+    });
+
+    it.each(['send', 'transcript'] as const)('checks the full body even without a preview (%s)', mode => {
+      const noPreview = { ...marker, previewText: undefined };
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: answer }, 200, [noPreview], false, mode,
+      )).toBe(false);
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: progress }, 200, [noPreview], false, mode,
+      )).toBe(true);
+    });
+
+    it('uses the old preview rule only when a legacy receipt lacks a digest', () => {
+      const legacy = { ...marker, contentHash: undefined };
+      const input = { ...turn(100), finalText: answer };
+      expect(shouldSuppressBridgeEmit(input, 200, [legacy], false, 'send')).toBe(true);
+      expect(shouldSuppressBridgeEmit(input, 200, [{ ...legacy, previewText: 'unrelated' }], false, 'send')).toBe(false);
+      const unclassified = { ...marker, responseKind: undefined };
+      expect(shouldSuppressBridgeEmit(input, 200, [unclassified], false, 'send')).toBe(true);
+      expect(shouldSuppressBridgeEmit(input, 200, [unclassified], false, 'transcript')).toBe(false);
+    });
+  });
+
   it('never lets a terminal-independent outbound message replace the turn final', () => {
     const final = 'final answer';
     const marker: BridgeSendMarker = {

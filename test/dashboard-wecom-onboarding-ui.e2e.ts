@@ -3,6 +3,7 @@ import {build} from 'esbuild';
 import {createServer, type Server} from 'node:http';
 import {readFileSync, existsSync, mkdirSync} from 'node:fs';
 import {chromium, type Browser, type Page} from 'playwright';
+import {zh} from '../src/dashboard/web/i18n-zh.js';
 
 // 非文本断言：真实生产 CSS 作为浏览器夹具，测试通过 DOM 操作及布局测量验证行为。
 const css = readFileSync(new URL('../src/dashboard/web/style.css', import.meta.url), 'utf8');
@@ -42,7 +43,7 @@ async function fixture(width = 1440, empty = false, capability: boolean | undefi
     let body:unknown;
     if(path==='/api/bots')body={bots:[]};
     else if(path==='/api/wecom/connections')body={connections:state.connections};
-    else if(path.startsWith('/api/wecom/connections/'))body=path.endsWith('/config')?{editable:true,revision:'r1',displayName:state.connections.find(item=>item.id===path.split('/')[4])?.label,cli:'codex',backend:'pty',model:'',workingDirectory:'/workspace/demo',requiresRestart:true}:{scope:'bot',rows:[],reserved:{keys:[],prefixes:[]},conflicts:[],sessions:[],redactedHostKeys:[],inherit:{mode:'inherit'},canReveal:false};
+    else if(path.startsWith('/api/wecom/connections/'))body=path.endsWith('/config')?{editable:true,revision:'r1',displayName:state.connections.find(item=>item.id===path.split('/')[4])?.label,cli:'codex',backend:'tmux',model:'',workingDirectory:'/workspace/demo',requiresRestart:true}:{scope:'bot',rows:[],reserved:{keys:[],prefixes:[]},conflicts:[],sessions:[],redactedHostKeys:[],inherit:{mode:'inherit'},canReveal:false};
     else if(path==='/api/cli-options'){if(state.optionsDelay)await state.optionsDelay;body={canCreateWecomBot:state.canCreateWecomBot,options:[{id:'codex',label:'Codex',available:true,modelChoices:['gpt-6.1']}],webSession:{status:'scan_required'}};}
     else if(path==='/api/bot-onboarding/wecom-jobs')body={jobs:state.restored};
     else if(path.includes('/api/cli-options/'))body={available:true,status:'available',models:[]};
@@ -56,7 +57,7 @@ async function fixture(width = 1440, empty = false, capability: boolean | undefi
   });
   page.setDefaultTimeout(4000);
   if(empty)state.connections=[];
-  await page.goto(origin);
+  await page.goto(`${origin}/#/bot-defaults`);
   await page.waitForTimeout(100);
   if(errors.length)throw new Error(errors.join('\n'));
   try {await page.locator('.add-bot-btn').click();} catch (error) {throw new Error(`${String(error)}\n${await page.locator('body').innerText()}\n${errors.join('\n')}`);}
@@ -79,7 +80,9 @@ describe('Unified bot creation in the real browser DOM', () => {
   for(const width of [1440,375]) it(`opens from a WeCom-only entry and completes QR pairing at ${width}px`, async () => {
     const {page,errors,calls,state}=await fixture(width);
     try {
+      expect(await page.locator('#ob-app-source').isVisible()).toBe(true);
       await chooseWecom(page);
+      expect(await page.locator('#ob-app-source, #ob-access-mode, .onboarding-session').count()).toBe(0);
       expect(await page.getByText('本地显示名',{exact:true}).isVisible()).toBe(true);
       await start(page);await expectNoOverflow(page);await screenshot(page,`qr-${width}`);
       state.job=job('needs_pairing',{externalBotCreated:true,retryable:true,pairingCode:'BOTMUX-ID-0123456789abcdef0123456789abcdef'});
@@ -95,7 +98,7 @@ describe('Unified bot creation in the real browser DOM', () => {
       await page.locator('#bd-bot-selector .bd-bot-choice strong').filter({ hasText: '新创建企微助理' }).waitFor();
       await page.locator('[data-bot-name]').filter({hasText:'新创建企微助理'}).waitFor();
       expect(await page.locator('#bd-bot-selector .bd-bot-choice strong').innerText()).toContain('新创建企微助理');
-      const write=calls.find(call=>call.url.endsWith('/start'))!;expect(write.body).toMatchObject({platform:'wecom',appName:'项目助理',backend:'pty',mode:'qr'});expect(write.csrf).toBe('fixture-csrf');expect(errors).toEqual([]);
+      const write=calls.find(call=>call.url.endsWith('/start'))!;expect(write.body).toMatchObject({platform:'wecom',appName:'项目助理',backend:'tmux',mode:'qr'});expect(write.csrf).toBe('fixture-csrf');expect(errors).toEqual([]);
     } finally {await page.close();}
   },20_000);
   it('invalidates old polls when refreshing, switching provider and closing', async () => {
@@ -116,6 +119,28 @@ describe('Unified bot creation in the real browser DOM', () => {
       expect(await page.locator('dialog.onboarding-dialog').evaluate((el:HTMLDialogElement)=>el.open)).toBe(false);expect(errors).toEqual([]);
     } finally {await page.close();}
   },15_000);
+  it('hides Feishu app settings in WeCom and restores the selected app on return', async () => {
+    const { page } = await fixture();
+    try {
+      const source = page.locator('#ob-app-source');
+      const existing = page.locator('#ob-existing-app');
+      const feishuFields = [source, page.locator('#ob-access-mode'), page.locator('.onboarding-session'), existing];
+      await source.click();
+      await page.getByRole('option', { name: zh['botOnboarding.appSourceExisting'], exact: true }).click();
+      await existing.fill('cli_existing1');
+
+      await chooseWecom(page);
+      for (const field of feishuFields) expect(await field.isVisible(), String(field)).toBe(false);
+      await page.locator('input[name="wecom-mode"][value="manual"]').check();
+      expect(await page.locator('#ob-wecom-bot-id').isVisible()).toBe(true);
+      for (const field of feishuFields) expect(await field.isVisible(), String(field)).toBe(false);
+
+      await backToLark(page);
+      for (const field of feishuFields) expect(await field.isVisible(), String(field)).toBe(true);
+      expect(await existing.inputValue()).toBe('cli_existing1');
+    } finally { await page.close(); }
+  });
+
   it('refreshes an expired QR in the same local job', async () => {
     const {page,state,calls}=await fixture();
     try {await chooseWecom(page);state.job=job('failed',{error:'qr_expired'});await page.getByRole('button',{name:'生成企业微信二维码',exact:true}).click();await page.getByRole('button',{name:'刷新二维码'}).click();await page.locator('[data-wecom-onboarding-status="waiting_for_scan"]').waitFor();expect(calls.filter(call=>call.url.endsWith('/start'))).toHaveLength(1);expect(calls.find(call=>call.url.endsWith('/refresh'))?.csrf).toBe('fixture-csrf');}finally{await page.close();}
