@@ -1537,20 +1537,52 @@ describe('native private-Bot P2P adaptive polling', () => {
     expect(reads).toEqual([[initial[0]], initial.slice(1)]);
   });
 
-  function storeWithPendingChat() {
+  it.each([0, 1])('preserves unread FIFO across a config read failure only in the same epoch (%i) (#6859)', async epoch => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const initial = Array.from({ length: 21 }, (_, i) => 'oc_wait_' + i);
+    const arrivals = Array.from({ length: 20 }, (_, i) => 'oc_new_' + i);
+    const { reads } = await pollRounds(store, [
+      { at: NOW, active: initial },
+      { at: NOW + 10, active: [], unreadable: true },
+      { at: NOW + 20, active: [...arrivals, ...initial], epoch },
+    ], id => id === initial[0] ? 429 : []);
+    expect(reads).toEqual([[initial[0]], [], epoch === 0 ? initial.slice(1) : arrivals]);
+  });
+
+  function storeWithPendingChats(ids = ['oc_pending']) {
     const store = new PersonalSubstituteNativeP2pStore(directory());
     store.ensureOwner('cli_native', 'ou_owner', 0, NOW);
     store.registerDiscoveredChats({
       larkAppId: 'cli_native', ownerOpenId: 'ou_owner', discoveredAtMs: NOW,
-      chats: [{ chatId: 'oc_pending', isExternal: false }],
+      chats: ids.map(chatId => ({ chatId, isExternal: false })),
     });
-    store.claimMessage('cli_native', 'ou_owner', 'oc_pending', 'om_pending');
+    for (const id of ids) store.claimMessage('cli_native', 'ou_owner', id, 'om_' + id);
     return store;
   }
 
+  it('gives active work the first read after interrupted chats hit transport failures (#6859)', async () => {
+    const pending = Array.from({ length: 20 }, (_, i) => 'oc_pending_' + i);
+    const rounds = [0, 10, 30].map(offset => ({ at: NOW + offset, active: ['oc_live'] }));
+    const { reads } = await pollRounds(storeWithPendingChats(pending), rounds, id => {
+      if (id !== 'oc_live') throw new Error('transport unavailable');
+      return [];
+    });
+    expect(reads.map(round => round[0])).toEqual([expect.stringMatching(/^oc_pending_/), 'oc_live', 'oc_live']);
+    expect(new Set(reads.flat().filter(id => id !== 'oc_live')).size).toBe(3);
+  });
+
+  it('retains an owed active read when configuration is temporarily unavailable (#6859)', async () => {
+    const { reads } = await pollRounds(storeWithPendingChats(), [
+      { at: NOW, active: [] },
+      { at: NOW + 10, active: [], unreadable: true },
+      { at: NOW + 20, active: ['oc_live'] },
+    ], () => 429);
+    expect(reads).toEqual([['oc_pending'], [], ['oc_live']]);
+  });
+
   it.each([false, true])('uses the next active slot after a rate-limited recovery (gap: %s) (#6838)', async gap => {
     let requests = 0;
-    const { reads } = await pollRounds(storeWithPendingChat(), [
+    const { reads } = await pollRounds(storeWithPendingChats(), [
       { at: NOW, active: ['oc_live'] },
       ...(gap ? [{ at: NOW + 10, active: [] }] : []),
       { at: NOW + (gap ? 30 : 10), active: ['oc_live'] },
@@ -1564,8 +1596,54 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('alternates recovery and active reads when each one hits the global limit (#6838)', async () => {
     const rounds = [0, 10, 30].map(offset => ({ at: NOW + offset, active: ['oc_live'] }));
-    const { reads } = await pollRounds(storeWithPendingChat(), rounds, () => 429);
+    const { reads } = await pollRounds(storeWithPendingChats(), rounds, () => 429);
     expect(reads).toEqual([['oc_pending'], ['oc_live'], ['oc_pending']]);
+  });
+
+  it.each([0, 1])('keeps a global retry deadline through a config gap only for the same epoch (%i) (#6859)', async epoch => {
+    const attempts: number[] = [];
+    const waits: number[] = [];
+    const done = deferred<void>();
+    let at = 0;
+    let currentEpoch = 0;
+    let unreadable = false;
+    const get = async () => {
+      attempts.push(at);
+      return { status: 429, json: { code: 1 } };
+    };
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(
+      new PersonalSubstituteNativeP2pStore(directory()), get, async () => {}, {
+        now: () => NOW + at,
+        random: () => 1,
+        readMode: () => {
+          if (unreadable) throw new Error('temporary config failure');
+          return nativeMode({ nativeP2pEpoch: currentEpoch });
+        },
+        sleep: async (ms: number, signal: AbortSignal) => {
+          waits.push(ms);
+          if (attempts.length === 4) {
+            done.resolve();
+            return waitForPollerStop(signal);
+          }
+          const until = at + ms;
+          if (attempts.length === 3) {
+            at += 1;
+            unreadable = true;
+            poller.reconcile();
+            at += 2;
+            unreadable = false;
+            currentEpoch = epoch;
+            poller.reconcile();
+          }
+          if (!signal.aborted) at = until;
+          return !signal.aborted;
+        },
+      },
+    ));
+    poller.start();
+    try { await done.promise; } finally { await poller.stop(); }
+    expect(attempts).toEqual([0, 10, 30, epoch === 0 ? 70 : 33]);
+    expect(waits).toEqual([10, 20, 40, epoch === 0 ? 80 : 10]);
   });
 
   it('clears chat backoff when the owner epoch changes (#6838)', async () => {
