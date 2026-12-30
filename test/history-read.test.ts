@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory } from '../src/cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, isHistoryResultIncomplete, parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory } from '../src/cli/history-read.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from '../src/cli/quoted-render.js';
 import type { GuidanceTurn } from '../src/services/private-guidance.js';
 
@@ -144,9 +144,54 @@ describe('history read views', () => {
     expect(d.resolveMergedCard).not.toHaveBeenCalled();
     expect(indexed.retrieval.detailsDeferred).toEqual(['om_btn_fallback']);
   });
+
+  it('bounds stalled optional card and merge_forward detail reads without losing listed messages, while still propagating caller cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const d = deps();
+      d.resolveMergedCard.mockImplementation(() => new Promise(() => {}));
+      d.expandMergeForward.mockImplementation(() => new Promise(() => {}));
+      const input = [
+        message('om_slow_card', 'interactive', { body: { elements: [{ tag: 'markdown', content: '请升级至最新版本客户端，以查看内容' }] } }, 1_000),
+        message('om_ok_text', 'text', { text: 'already fetched text survives' }, 2_000),
+        message('om_slow_fwd', 'merge_forward', {}, 3_000),
+      ];
+
+      const pending = readHistoryMessages('app', input, parseHistoryReadOptions([]), false, d, { detailTimeoutMs: 120 });
+      await vi.advanceTimersByTimeAsync(120);
+      const result = await pending;
+
+      expect(result.messages.map(m => m.messageId)).toEqual(['om_slow_card', 'om_ok_text', 'om_slow_fwd']);
+      expect(result.messages[1]).toMatchObject({ content: 'already fetched text survives' });
+      expect(result.retrieval.detailFailures).toEqual(['om_slow_card', 'om_slow_fwd']);
+      expect(result.retrieval.detailsDeferred).toEqual(['om_slow_card', 'om_slow_fwd']);
+
+      const caller = new AbortController();
+      const canceled = readHistoryMessages('app', input, parseHistoryReadOptions([]), false, d, {
+        detailTimeoutMs: 5_000,
+        signal: caller.signal,
+      });
+      const settled = canceled.then(() => ({ ok: true as const }), error => ({ ok: false as const, error }));
+      caller.abort(Object.assign(new Error('caller aborted'), { name: 'AbortError' }));
+      const outcome = await settled;
+      expect(outcome.ok).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('Dashboard-private history admission', () => {
+  it.each([
+    { detailFailureCount: 0, hasPartialGap: false, ambientRootUnavailable: false, expected: false },
+    { detailFailureCount: 1, hasPartialGap: false, ambientRootUnavailable: false, expected: true },
+    { detailFailureCount: 0, hasPartialGap: true, ambientRootUnavailable: false, expected: true },
+    { detailFailureCount: 0, hasPartialGap: false, ambientRootUnavailable: true, expected: true },
+    { detailFailureCount: 0, hasPartialGap: true, ambientRootUnavailable: true, expected: true },
+  ])('marks history incomplete when detail/pagination/ambient-root boundary is missing: %j', ({ expected, ...input }) => {
+    expect(isHistoryResultIncomplete(input)).toBe(expected);
+  });
+
   it.each([
     { scope: 'session', policy: 'normal', excluded: false, expected: true },
     { scope: 'session', policy: 'normal', excluded: true, expected: false },

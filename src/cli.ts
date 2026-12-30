@@ -78,8 +78,9 @@ import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
-import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
+import { buildHistoryPartialReadMetadata, dashboardHistoryMessages, DEFAULT_AMBIENT_ROOT_TIMEOUT_MS, DEFAULT_HISTORY_DETAIL_TIMEOUT_MS, DEFAULT_THREAD_ROOT_RESOLVE_TIMEOUT_MS, filterDashboardHistory, isHistoryResultIncomplete, parseHistoryReadOptions, parseQuotedReadOptions,
   readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { createMessageListPartialRecovery, isAbortCancellationError } from './im/lark/message-list-recovery.js';
 import { EXCLUDE_DASHBOARD_HISTORY_ENV } from './core/history-read-options.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
@@ -13197,25 +13198,45 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // Listener routes are internal; Lark reads require the frozen source message.
       const threadRootMessageId = s.messageListenerRun?.sourceMessageId ?? s.rootMessageId;
       let ambientBeforeCreateTime: string | undefined;
+      let ambientRootUnavailable = false;
       if (effectiveScope === 'ambient') {
         try {
-          const detail = await getMessageDetail(appId, threadRootMessageId, { userCardContent: false });
-          ambientBeforeCreateTime = detail?.items?.[0]?.create_time;
-        } catch {
+          const detail = await getMessageDetail(appId, threadRootMessageId, {
+            userCardContent: false,
+            timeoutMs: DEFAULT_AMBIENT_ROOT_TIMEOUT_MS,
+          });
+          const rootItem = detail?.items?.[0];
+          if (typeof rootItem?.chat_id === 'string' && rootItem.chat_id && rootItem.chat_id !== s.chatId) {
+            throw new Error(`Thread root message ${threadRootMessageId} belongs to a different chat`);
+          }
+          ambientBeforeCreateTime = rootItem?.create_time;
+          if (!ambientBeforeCreateTime) ambientRootUnavailable = true;
+        } catch (err) {
+          if (isAbortCancellationError(err)) throw err;
+          if (err && typeof err === 'object' && (err as { name?: unknown }).name === 'LarkTransportDisabledError') throw err;
+          if (err instanceof Error && err.message.includes('belongs to a different chat')) throw err;
           // Best-effort only: ambient history should still work if the root
-          // message was withdrawn or is otherwise unavailable; it will then fall
-          // back to the chat tail with current-thread messages filtered out.
+          // message was withdrawn or timed out; mark the missing boundary explicitly.
+          ambientRootUnavailable = true;
         }
       }
 
+      const partialRecovery = createMessageListPartialRecovery();
       const raw = effectiveScope === 'chat'
-        ? await listChatMessages(appId, s.chatId, limit)
+        ? await listChatMessages(appId, s.chatId, limit, { partialRecovery })
         : effectiveScope === 'ambient'
           ? await listAmbientChatMessages(appId, s.chatId, limit, {
               beforeCreateTime: ambientBeforeCreateTime,
               excludeRootMessageId: threadRootMessageId,
+              partialRecovery,
             })
-          : await listThreadMessages(appId, s.chatId, threadRootMessageId, limit);
+          : await listThreadMessages(appId, s.chatId, threadRootMessageId, limit, {
+              partialRecovery,
+              rootResolveTimeoutMs: DEFAULT_THREAD_ROOT_RESOLVE_TIMEOUT_MS,
+            });
+      const partialGap = partialRecovery.gap;
+      const ambientBoundaryIncomplete = effectiveScope === 'ambient' && ambientRootUnavailable;
+      const partialMeta = buildHistoryPartialReadMetadata(partialGap, ambientBoundaryIncomplete);
       // Expand merge_forward to <forwarded_messages> XML, mirroring the live event
       // path in daemon.ts. Each message gets its own numberer with resources
       // assigned BEFORE text extraction, so in-body [图片 N] placeholders match
@@ -13239,16 +13260,29 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // Only a window that actually retains Dashboard rows is a mixed result;
       // the tail can squeeze all Dashboard items out, leaving Feishu only.
       const dashboardInWindow = Boolean(window?.dashboard.length);
+      // When a mixed Feishu+Dashboard window already evicted older fetched
+      // Feishu rows from the head of the `--limit` window, any failed Feishu
+      // page >= 2 is strictly older than the requested window. Keep the original
+      // `partialGap` for the Feishu-only catch fallback below.
+      const mixedWindowEvictedOlderFeishu = Boolean(
+        window && dashboardInWindow && window.countLimitReached && window.feishu.length < raw.length,
+      );
+      const effectivePartialGap = mixedWindowEvictedOlderFeishu ? undefined : partialGap;
+      const effectivePartialMeta = mixedWindowEvictedOlderFeishu
+        ? buildHistoryPartialReadMetadata(undefined, effectiveScope === 'ambient' && ambientRootUnavailable)
+        : partialMeta;
       const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
-        expandMergeForward: async (botId, messageId, parsed, numberer) => {
-          const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
+        expandMergeForward: async (botId, messageId, parsed, numberer, _initialDetail, _initialFormat, requestOptions) => {
+          const getDetailWithBudget: typeof getMessageDetail = (targetAppId, targetId, opts) =>
+            getMessageDetail(targetAppId, targetId, { ...requestOptions, ...opts });
+          const { detail, format } = await getQuotedMessageDetail(botId, messageId, getDetailWithBudget);
           if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
           await assertMessageOriginsAllowed(detail.items, historyOriginBlocker);
           lookup.checkCurrent();
-          return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
+          return expandMergeForward(botId, messageId, parsed, numberer, detail, format, requestOptions);
         },
         resolveMergedCard: resolveMergedCardContent,
-      });
+      }, { detailTimeoutMs: DEFAULT_HISTORY_DETAIL_TIMEOUT_MS });
       const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
       // history. The decisive fact is `sessionScope` (this session's own scope),
@@ -13280,13 +13314,25 @@ async function cmdHistory(rest: string[]): Promise<void> {
             source: 'chat',
             beforeCreateTime: ambientBeforeCreateTime,
             excludeRootMessageId: threadRootMessageId,
+            ...(ambientRootUnavailable ? { rootTimestampUnavailable: true } : {}),
           },
         } : {}),
         messages,
         total: messages.length,
-        incomplete: retrieval.detailFailures.length > 0,
-        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: window?.countLimitReached ?? raw.length >= limit },
+        incomplete: isHistoryResultIncomplete({
+          detailFailureCount: retrieval.detailFailures.length,
+          hasPartialGap: Boolean(effectivePartialGap),
+          ambientRootUnavailable: ambientBoundaryIncomplete,
+        }),
+        retrieval: {
+          ...retrieval,
+          requestedLimit: limit,
+          countLimitReached: (effectivePartialGap || ambientBoundaryIncomplete)
+            ? false : (window?.countLimitReached ?? raw.length >= limit),
+          ...(effectivePartialMeta.partialRead ? { partialRead: effectivePartialMeta.partialRead, olderMessagesMayBeMissing: true } : {}),
+        },
         rangeHint,
+        ...(effectivePartialMeta.partialReadHint ? { partialReadHint: effectivePartialMeta.partialReadHint } : {}),
         // Discoverability: agents reading history often need the actual image
         // bytes (alert charts) or the raw card JSON — both live one command away.
         // In a mixed result the two sources have different follow-up keys: Feishu
@@ -13331,8 +13377,18 @@ async function cmdHistory(rest: string[]): Promise<void> {
             ...historyResult,
             messages: fallback.messages,
             total: fallback.messages.length,
-            incomplete: fallback.retrieval.detailFailures.length > 0,
-            retrieval: { ...fallback.retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+            incomplete: isHistoryResultIncomplete({
+              detailFailureCount: fallback.retrieval.detailFailures.length,
+              hasPartialGap: Boolean(partialGap),
+              ambientRootUnavailable: ambientBoundaryIncomplete,
+            }),
+            retrieval: {
+              ...fallback.retrieval,
+              requestedLimit: limit,
+              countLimitReached: (partialGap || ambientBoundaryIncomplete) ? false : raw.length >= limit,
+              ...(partialMeta.partialRead ? { partialRead: partialMeta.partialRead, olderMessagesMayBeMissing: true } : {}),
+            },
+            ...(partialMeta.partialReadHint ? { partialReadHint: partialMeta.partialReadHint } : {}),
           };
           const fallbackDecorated = readOptions.view === 'index' ? fallbackResult : await decorateSessionCliLinkRefResult({
             sessionId: sid, appId, sourceType: 'history', sourceId: `${effectiveScope}:${fallback.messages.length}`, value: fallbackResult,
