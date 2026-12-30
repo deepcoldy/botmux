@@ -641,11 +641,15 @@ describe('Adopt card actions', () => {
       trackedCacheKeys.add(key);
       return key;
     }
-    async function render(deps: CardHandlerDeps, callback: boolean) {
+    async function render(
+      deps: CardHandlerDeps,
+      callback: boolean,
+      sink: { response?: unknown } = {},
+    ) {
       const { getCachedAdoptCandidates, clearAdoptCandidates } = await import('../src/services/adopt-picker.js');
       if (callback) {
         clearAdoptCandidates(await cacheKey(deps));
-        await handleCardAction({
+        sink.response = await handleCardAction({
           action: { value: { action: 'adopt_page', root_id: ROOT_ID, page: 0 } },
           operator: { open_id: 'ou_user' }, context: { open_message_id: 'om_card_msg' },
         }, deps, APP_ID);
@@ -690,11 +694,19 @@ describe('Adopt card actions', () => {
       vi.mocked(enrichAdoptLiveSessions).mockImplementationOnce(async sessions => {
         started.resolve(); await release.promise; return sessions;
       });
-      const pending = render(deps, callback);
+      const responseSink: { response?: unknown } = {};
+      const pending = render(deps, callback, responseSink);
       await started.promise;
       delete getBot(APP_ID).config.codexAdoptHistoryDir;
       release.resolve();
       expect(await pending).toBeUndefined();
+      const changedMessage = /历史目录已变更|history directory changed/i;
+      if (callback) {
+        expect(responseSink.response).toMatchObject({ toast: { type: 'warning' } });
+        expect(JSON.stringify(responseSink.response)).toMatch(changedMessage);
+      } else {
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toMatch(changedMessage);
+      }
       expect(await render(deps, true)).toEqual(['desktop-only']);
     });
     it('refuses the original confirm button even when a newer card lists the same id in another store', async () => {
