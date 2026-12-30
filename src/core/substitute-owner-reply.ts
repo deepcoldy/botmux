@@ -28,6 +28,7 @@ import {
   ownerBangChatAllowed,
   personalSubstituteScopeRejection,
   personalSubstituteTransport,
+  personalSubstituteUniqueOwnerTarget,
   validProgressReminderSec,
 } from './personal-substitute-config.js';
 import { isPersonalSubstituteChatPaused, notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
@@ -211,10 +212,11 @@ function assertOwnerSendEnabled(
         throw new SubstituteOwnerSendError('native_owner_send_disabled');
       }
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
+      const canonicalOwner = personalSubstituteUniqueOwnerTarget(targets);
       if (input.ownerPolicy.ownerBang) {
         const id = input.ownerPolicy.personalOwner?.openId;
         if (bridge || !id || boundOwner(targets) !== id || personal.ignoredSenderOpenIds?.includes(id)
-            || targets[0]?.unionId !== input.ownerPolicy.personalOwner?.unionId
+            || canonicalOwner?.unionId !== input.ownerPolicy.personalOwner?.unionId
             || !ownerBangChatAllowed(personal, input.chatId)) throw new SubstituteOwnerSendError('not_enabled');
       }
       if (!nativeDirect) {
