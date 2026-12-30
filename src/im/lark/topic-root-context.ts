@@ -199,20 +199,64 @@ export function isMessageMentioningSelf(input: SelfMentionTargetInput): boolean 
 }
 
 /**
+ * Structured `mentions[]` plus inline `post` `at` participants. Some rich-text
+ * post events omit `mentions` while keeping the at node in `rawPostContent`;
+ * every self-mention identity check and address strip must use the same union
+ * so detection and removal can never disagree.
+ */
+export function resolveEffectiveMessageMentions(input: {
+  msgType?: string;
+  rawPostContent?: string;
+  mentions?: readonly LarkMention[];
+}): LarkMention[] {
+  const postAt = input.msgType === 'post' && input.rawPostContent
+    ? extractPostAtParticipants({ content: input.rawPostContent })
+    : [];
+  return [...(input.mentions ?? []), ...postAt];
+}
+
+/**
  * Detect a bare `@mention` addressing only this bot with no extra prose,
  * attachments, forward seed, or control/template rewrite.
  */
 export function isBareSelfMention(input: BareSelfMentionInput): boolean {
   if (input.resourceCount > 0 || input.hasForwardSeed || input.hasPromptRewrite) return false;
   if (input.msgType !== 'text' && input.msgType !== 'post') return false;
-  const postAt = input.msgType === 'post' && input.rawPostContent
-    ? extractPostAtParticipants({ content: input.rawPostContent })
-    : [];
-  const allMentions = [...(input.mentions ?? []), ...postAt];
+  const allMentions = resolveEffectiveMessageMentions(input);
   if (!messageMentionsBot({ mentions: allMentions, content: input.rawPostContent }, input.self.larkAppId, input.self.botOpenId)) {
     return false;
   }
   return stripBotMentions(input.content, allMentions, input.self).trim() === '';
+}
+
+/**
+ * Remove this bot's own addressing `@name` from the model-facing body of a turn
+ * that was classified as a bare self-mention AND for which the bare-mention
+ * guidance hint was actually delivered.
+ *
+ * Gating on the delivered hint is deliberate: suppressed lanes (zero prompt
+ * injection, cross-chat follow-up, command/continuation reentries) deliver no
+ * hint and must keep their literal body — never send an empty prompt or change
+ * the zero-injection contract. The strip itself is identity-based
+ * (`open_id`/`app_id` from structured mentions, incl. post `at` nodes) via
+ * {@link stripBotMentions}; other members'/bots' @mentions survive, and the
+ * bot display name is never used for a global string replacement.
+ *
+ * For a genuinely bare message the returned body is `''`; the quote/topic/
+ * bare-mention hints remain in the surrounding prompt.
+ */
+export function resolveBareSelfMentionPromptBody(input: {
+  content: string;
+  bareSelfMention: boolean;
+  bareMentionHint: string;
+  msgType?: string;
+  rawPostContent?: string;
+  mentions?: readonly LarkMention[];
+  self: { botOpenId?: string; larkAppId?: string };
+}): string {
+  if (!input.bareSelfMention || !input.bareMentionHint) return input.content;
+  const allMentions = resolveEffectiveMessageMentions(input);
+  return stripBotMentions(input.content, allMentions, input.self);
 }
 
 /**

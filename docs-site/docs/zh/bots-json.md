@@ -475,6 +475,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `allowedChatGroups` | 可对话的群（`oc_xxx`）。群里任何人都能和 bot 对话，管理操作仍只认 `allowedUsers` |
 | `groupChatPolicy` | 单个接收 Bot 的普通群/话题群默认策略：`{ "humans"?: "open" \| "restricted", "bots"?: "open" \| "restricted", "botRounds"?: { "mode": "unlimited" \| "confirm" \| "pause", "maxRounds"?: 1..1000 } }`。仅开放普通对话，不影响私聊和会话群，不扩张管理权限，防失控 `botLoopBreaker` 仍独立生效。配了自由对话时至少要有一个管理员。点过「继续 (+N)」后仅当 `maxRounds` 不变时延续该窗口；调高 `maxRounds` 立即按新上限放宽，调低 `maxRounds` 或切到 `pause` 立即按新上限收紧（不抹已完成轮数、不自动批准待确认消息） |
 | `chatGroupChatPolicies` | 按群覆盖的策略映射：`{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`。优先于 `groupChatPolicy`，支持按项继承或反向覆盖（如从 `open` 改回 `restricted`），清除对应键即恢复继承 |
+| `nativeOwnerSendEnabled` | 单 Bot 原生以本人身份发送（`im:message.send_as_user`）三态开关。缺省不启用新增的会话历史原生代发（即使已授权也不自动开启），但兼容保留已显式配置的管家 / AI 分身原生通道；设为 `true` 允许该 Bot 在本人预览确认后执行原生代发；显式设为 `false` 在服务端强制阻止该 Bot 作用域内所有原生 `send_as_user` 入口（会话历史、私有 Bot 直连、平台通道、管家与 AI 分身原生代发），不影响普通 Bot 回复、`imUserBridge` 插件或其它 Bot |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |
