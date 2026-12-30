@@ -803,6 +803,31 @@ describe("p2pMode='group' 建群前扣费点：命令判定必须早于扣费", 
       expect(mocks.consumeQuota).not.toHaveBeenCalled();
     });
 
+    it('tells the sender when the gate denies', async () => {
+      installGate(`console.log(JSON.stringify({ decision: 'deny', reason: 'nope' }));`);
+
+      await expect(enforceMessageQuotaForCliInput(
+        'quota_app', 'oc_1', 'ou_chat', 'om_gate_notice', 'om_anchor',
+        undefined, undefined, 'group', false, { promptContent: 'hello' },
+      )).resolves.toBe(false);
+
+      expect(JSON.stringify([...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls])).toContain('nope');
+    });
+
+    it('stays quiet and spends nothing when the gate says it already handled the message', async () => {
+      installGate(`console.log(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }));`);
+
+      await expect(enforceMessageQuotaForCliInput(
+        'quota_app', 'oc_1', 'ou_chat', 'om_gate_handled', 'om_anchor',
+        undefined, undefined, 'group', false, { promptContent: 'hello' },
+      )).resolves.toBe(false);
+
+      expect(mocks.replyMessage).not.toHaveBeenCalled();
+      expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(mocks.beginCharge).not.toHaveBeenCalled();
+      expect(mocks.consumeQuota).not.toHaveBeenCalled();
+    });
+
     it('allows the message and charges normally when the gate allows', async () => {
       installGate(`console.log(JSON.stringify({ decision: 'allow' }));`);
 

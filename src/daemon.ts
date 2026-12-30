@@ -8054,6 +8054,8 @@ export async function enforceMessageQuotaForCliInput(
       messageId, status: 'rejected', reason: 'prompt_submit_gate_denied',
       botAppId: larkAppId, chatId,
     });
+    // hook 声明自己接手了：消息没有丢，回执由它负责，再说「被拦截」反而误导。
+    if (gate.handled) return false;
     // 明确告诉用户被拦了。静默丢弃在这里是最坏选项：用户有权限、消息也没超额，
     // 却凭空消失，只能反复重发。（内置权限模型的静默丢弃是另一回事——那里
     // 沉默本身是为了不向未授权者泄露 bot 的存在。）

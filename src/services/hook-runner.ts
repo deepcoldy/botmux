@@ -783,6 +783,9 @@ export type PromptGateDecision = {
   source?: string;
   /** 该裁决是不是 hook 自身失败后的 onError 兜底，而非它真的表了态。 */
   fromError?: boolean;
+  /** hook 明确声明「这条消息我已经接手」（deny + handled:true）。照样不进 CLI，
+   *  但调用方不该再告诉用户「被拦截」。hook 坏了走 onError 时永远没有这一位。 */
+  handled?: true;
 };
 
 // Frozen: this single instance is handed to every allow path, so an in-place
@@ -791,7 +794,9 @@ const GATE_ALLOW: PromptGateDecision = Object.freeze({ allowed: true });
 /** 拒绝原因回显给用户前的长度上限——hook 的 stderr/stdout 不该变成刷屏面。 */
 const GATE_REASON_LIMIT = 300;
 
-function parseHookVerdict(stdout: string | undefined): { decision: 'allow' | 'deny'; reason?: string } | null {
+function parseHookVerdict(
+  stdout: string | undefined,
+): { decision: 'allow' | 'deny'; reason?: string; handled?: true } | null {
   if (!stdout) return null;
   const text = stdout.trim();
   if (!text) return null;
@@ -811,7 +816,8 @@ function parseHookVerdict(stdout: string | undefined): { decision: 'allow' | 'de
   const reason = typeof rec.reason === 'string' && rec.reason.trim()
     ? rec.reason.trim().slice(0, GATE_REASON_LIMIT)
     : undefined;
-  return { decision, reason };
+  // 只认布尔 true：这一位会让用户看不到提示，写错类型时宁可照旧提示。
+  return { decision, reason, ...(decision === 'deny' && rec.handled === true ? { handled: true as const } : {}) };
 }
 
 /** 单个 sync hook 的裁决。不抛异常。 */
@@ -835,7 +841,7 @@ async function evaluateOneGateHook(hook: HookConfig, payload: HookPayload): Prom
   if (verdict) {
     return verdict.decision === 'allow'
       ? { allowed: true, source }
-      : { allowed: false, reason: verdict.reason, source };
+      : { allowed: false, reason: verdict.reason, source, ...(verdict.handled ? { handled: true as const } : {}) };
   }
 
   // 没有 verdict 且 hook 没能正常跑完 → 这是「校验器坏了」，不是「用户没权限」。
