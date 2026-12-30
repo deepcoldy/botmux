@@ -723,7 +723,10 @@ import { decidePrincipalLaneRoute, lanePrincipalFromInbound, lanePrincipalKey } 
 import { readPrincipalLaneTurnBinding } from './core/principal-lane-turn.js';
 import { settlePrincipalLaneOutboundProvenance } from './core/principal-lane-outbound-provenance.js';
 import {
+  principalLaneRetryableCapacityRejectionNoticeId,
   terminalizePrincipalLaneAttemptingHead,
+  terminalizePrincipalLaneCapacityRejectionHead,
+  type PrincipalLaneCapacityRejectionStartupNotice,
   type PrincipalLaneDispatchUnknownStartupNotice,
   type PrincipalLaneRecoveryQuarantineStartupNotice,
   type PrincipalLaneStartupNotice,
@@ -864,6 +867,10 @@ import {
   rawInputFenceFor,
   type WorkerPoolCallbacks,
 } from './core/worker-pool.js';
+import {
+  executionCapacityRejectionNoticeKey,
+  type ExecutionCapacityRejection,
+} from './core/execution-capacity-rejection.js';
 import type { TransientWorkerSpawnRetryOptions } from './core/worker-spawn-retry.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
 import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
@@ -30020,6 +30027,57 @@ function settlePrincipalLaneDispatchUnknown(
   }
 }
 
+function terminalizePrincipalLaneCapacityRejection(
+  ds: DaemonSession,
+  turnId: string,
+  reason: string,
+): PrincipalLaneCapacityRejectionStartupNotice | undefined {
+  const { result, rows } = sessionStore.mutateOwnedSessionsAtomically(
+    [ds.session.sessionId],
+    fresh => terminalizePrincipalLaneCapacityRejectionHead(
+      fresh.get(ds.session.sessionId)!,
+      turnId,
+      reason,
+      new Date().toISOString(),
+    ),
+    { nonblocking: true },
+  );
+  syncXpiSession(ds, rows.get(ds.session.sessionId));
+  return result;
+}
+
+function settlePrincipalLaneCapacityRejection(
+  ds: DaemonSession,
+  turnId: string,
+  reason: string,
+): boolean {
+  try {
+    const notice = terminalizePrincipalLaneCapacityRejection(ds, turnId, reason);
+    if (!notice) return false;
+    if (ds.activeInteractiveTurn?.turnId === turnId) ds.activeInteractiveTurn = undefined;
+    queueMicrotask(() => {
+      if (notice.noticePending) void notifyPrincipalLaneCapacityRejection(ds.larkAppId, notice);
+      driveNextPrincipalLaneTurn(ds);
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof sessionStore.SessionStoreBusyError) {
+      scheduleXpiSessionStoreBusyRetry({
+        key: `principal-lane-capacity-rejection:${ds.session.sessionId}:${turnId}`,
+        operation: 'principal_lane_capacity_rejection',
+        sessionId: ds.session.sessionId,
+        turnId,
+      }, () => settlePrincipalLaneCapacityRejection(ds, turnId, reason));
+    } else {
+      logger.error(
+        `[${tag(ds)}] Failed to persist principal-lane capacity rejection `
+        + `turn=${turnId.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    return false;
+  }
+}
+
 const PRINCIPAL_LANE_DISPATCH_RETRY_BASE_MS = 100;
 const PRINCIPAL_LANE_DISPATCH_RETRY_MAX_MS = 5_000;
 
@@ -30082,6 +30140,23 @@ function schedulePrincipalLaneDispatchRetry(ds: DaemonSession, turnId: string): 
   retry.timer = timer;
 }
 
+function queuedPrincipalLaneCapacityNotice(
+  ds: DaemonSession,
+  head: PrincipalLaneQueuedTurn,
+): PrincipalLaneCapacityRejectionStartupNotice | undefined {
+  const notice = head.capacityRejectionNotice;
+  if (!notice) return undefined;
+  return {
+    kind: 'principal_lane_capacity_rejection',
+    sessionId: ds.session.sessionId,
+    recordId: principalLaneRetryableCapacityRejectionNoticeId(ds.session.sessionId, head.turnId),
+    turnId: head.turnId,
+    caller: structuredClone(head.caller),
+    reason: notice.reason,
+    noticePending: notice.noticePending,
+  };
+}
+
 /** Dispatch only the durable FIFO head.  The `attempting` write happens before
  * worker IPC, so a commit-unknown/restart can never replay a turn that may have
  * reached the CLI.  The head remains present until its exact terminal edge. */
@@ -30097,6 +30172,9 @@ function driveNextPrincipalLaneTurn(ds: DaemonSession): boolean {
   if (ds.principalLaneDispatchRetry?.turnId !== head.turnId) {
     clearPrincipalLaneDispatchRetry(ds);
   }
+  const pendingCapacityNotice = head.capacityRejectionNotice?.noticePending
+    ? queuedPrincipalLaneCapacityNotice(ds, head) : undefined;
+  if (pendingCapacityNotice) void notifyPrincipalLaneCapacityRejection(ds.larkAppId, pendingCapacityNotice);
 
   head.dispatchState = 'attempting';
   try {
@@ -30115,10 +30193,16 @@ function driveNextPrincipalLaneTurn(ds: DaemonSession): boolean {
   }
   let accepted = false;
   let ipcDispatchAttempted = false;
+  let capacityRejection: ExecutionCapacityRejection | undefined;
+  const onExecutionCapacityRejected = (rejection: ExecutionCapacityRejection): true => {
+    capacityRejection = rejection;
+    return true;
+  };
   try {
     if (ds.worker && !ds.worker.killed) {
       accepted = sendWorkerInput(ds, head.cliInput, head.turnId, {
         ...codexAppSteerFields(head),
+        onExecutionCapacityRejected,
         ...(head.caller ? { trustedCaller: head.caller } : {}),
       });
     } else if (ds.adoptedFrom) {
@@ -30126,6 +30210,7 @@ function driveNextPrincipalLaneTurn(ds: DaemonSession): boolean {
         payload: head.cliInput,
         turnId: head.turnId,
         atMostOnce: true,
+        onExecutionCapacityRejected,
         ...(head.caller ? { trustedCaller: head.caller } : {}),
         onWorkerGenerationReserved: workerGeneration => {
           ensurePrincipalLaneInboundTurnBinding(ds, head.turnId, workerGeneration);
@@ -30139,7 +30224,7 @@ function driveNextPrincipalLaneTurn(ds: DaemonSession): boolean {
         atMostOnce: true,
         ...(head.caller ? { trustedCaller: head.caller } : {}),
         onIpcDispatchAttempted: () => { ipcDispatchAttempted = true; },
-      });
+      }, { onExecutionCapacityRejected });
     }
   } catch (error) {
     if (!ipcDispatchAttempted) {
@@ -30170,12 +30255,28 @@ function driveNextPrincipalLaneTurn(ds: DaemonSession): boolean {
     return false;
   }
   if (!accepted) {
+    if (capacityRejection && !capacityRejection.retryable) {
+      clearPrincipalLaneDispatchRetry(ds, head.turnId);
+      settlePrincipalLaneCapacityRejection(ds, head.turnId, capacityRejection.reason);
+      return false;
+    }
     const durableHead = ds.session.principalLaneQueuedTurns?.[0];
     if (!durableHead || durableHead.turnId !== head.turnId) {
       throw new Error('principal-lane FIFO head changed during rejected dispatch rollback');
     }
     durableHead.dispatchState = 'queued';
+    if (capacityRejection?.retryable) {
+      durableHead.capacityRejectionNotice ??= {
+        version: 1,
+        reason: capacityRejection.reason,
+        detectedAt: new Date().toISOString(),
+        noticePending: true,
+      };
+    }
     sessionStore.updateSession(ds.session);
+    const capacityNotice = capacityRejection?.retryable
+      ? queuedPrincipalLaneCapacityNotice(ds, durableHead) : undefined;
+    if (capacityNotice) void notifyPrincipalLaneCapacityRejection(ds.larkAppId, capacityNotice);
     schedulePrincipalLaneDispatchRetry(ds, head.turnId);
     return false;
   }
@@ -30253,7 +30354,7 @@ type XpiSharedCwdTurnAdmission =
 type XpiSessionStoreBusyRetryContext = {
   key: string;
   operation: 'release' | 'close' | 'dispatch' | 'cross_principal_driver'
-    | 'principal_lane_dispatch_unknown';
+    | 'principal_lane_dispatch_unknown' | 'principal_lane_capacity_rejection';
   sessionId: string;
   groupId?: string;
   turnId?: string;
@@ -30661,6 +30762,94 @@ async function notifyPrincipalLaneDispatchUnknown(
   }
 }
 
+type PrincipalLaneCapacityNoticeDelivery = {
+  larkAppId: string;
+  notice: PrincipalLaneCapacityRejectionStartupNotice;
+  reply: typeof sessionReply;
+};
+const principalLaneCapacityRejectionNoticeInFlight = new Map<string, string>();
+const principalLaneCapacityRejectionNoticeNext = new Map<string, PrincipalLaneCapacityNoticeDelivery>();
+
+function principalLaneCapacityNoticeDeliveryKey(sessionId: string, turnId: string): string {
+  return JSON.stringify([sessionId, turnId]);
+}
+
+async function notifyPrincipalLaneCapacityRejection(
+  larkAppId: string,
+  notice: PrincipalLaneCapacityRejectionStartupNotice,
+  reply: typeof sessionReply = sessionReply,
+): Promise<void> {
+  if (!notice.noticePending) return;
+  const deliveryKey = principalLaneCapacityNoticeDeliveryKey(notice.sessionId, notice.turnId);
+  const inFlightRecordId = principalLaneCapacityRejectionNoticeInFlight.get(deliveryKey);
+  if (inFlightRecordId) {
+    if (inFlightRecordId !== notice.recordId) {
+      // A permanent refusal is a newer, distinct notification generation. Run
+      // it after the older provider attempt settles, preserving both order and
+      // the durable terminal notice even if the older reply fails or ACKs late.
+      principalLaneCapacityRejectionNoticeNext.set(deliveryKey, { larkAppId, notice, reply });
+    }
+    return;
+  }
+  const session = sessionStore.getOwnedSession(notice.sessionId);
+  const durable = session?.principalLaneCapacityRejectionNotices
+    ?.find(item => item.id === notice.recordId && item.noticePending === true);
+  const queuedHead = session?.principalLaneQueuedTurns?.[0];
+  const queued = queuedHead?.turnId === notice.turnId
+    && queuedHead.capacityRejectionNotice?.noticePending === true
+    ? queuedHead : undefined;
+  if (!session || (!durable && !queued)) return;
+  const caller = durable?.caller ?? queued?.caller ?? notice.caller;
+  const reason = durable?.reason ?? queued!.capacityRejectionNotice!.reason;
+  const callerAt = caller?.requestUserOpenId
+    ? `<at id=${caller.requestUserOpenId}></at> `
+    : (session.ownerOpenId ? `<at id=${session.ownerOpenId}></at> ` : '');
+  const providerUuid = `capacity_rejected_${createHash('sha256').update(notice.recordId).digest('hex').slice(0, 24)}`;
+  principalLaneCapacityRejectionNoticeInFlight.set(deliveryKey, notice.recordId);
+  try {
+    const noticeKey = executionCapacityRejectionNoticeKey(reason)
+      ?? 'worker.execution_capacity_rejected.principal_lane_terminal';
+    await reply(
+      storedSessionAnchorId(session),
+      `${callerAt}${tr(noticeKey, undefined, localeForBot(session.larkAppId ?? larkAppId))}`,
+      'text',
+      session.larkAppId ?? larkAppId,
+      undefined,
+      { uuid: providerUuid },
+    );
+    sessionStore.mutateOwnedSessionsAtomically([session.sessionId], fresh => {
+      const row = fresh.get(session.sessionId)!;
+      if (row.principalLaneCapacityRejectionNotices?.some(item => item.id === notice.recordId)) {
+        const remaining = row.principalLaneCapacityRejectionNotices
+          .filter(item => item.id !== notice.recordId);
+        row.principalLaneCapacityRejectionNotices = remaining.length ? remaining : undefined;
+        return;
+      }
+      const head = row.principalLaneQueuedTurns?.[0];
+      if (notice.recordId === principalLaneRetryableCapacityRejectionNoticeId(session.sessionId, notice.turnId)
+          && head?.turnId === notice.turnId && head.capacityRejectionNotice?.noticePending === true) {
+        head.capacityRejectionNotice.noticePending = false;
+      }
+    }, { nonblocking: true });
+  } catch (error) {
+    logger.warn(
+      `[principal-lane] capacity-rejection notice failed session=${notice.sessionId.slice(0, 8)} `
+      + `turn=${notice.turnId.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    if (principalLaneCapacityRejectionNoticeInFlight.get(deliveryKey) === notice.recordId) {
+      principalLaneCapacityRejectionNoticeInFlight.delete(deliveryKey);
+    }
+    const next = principalLaneCapacityRejectionNoticeNext.get(deliveryKey);
+    if (next) {
+      principalLaneCapacityRejectionNoticeNext.delete(deliveryKey);
+      queueMicrotask(() => {
+        void notifyPrincipalLaneCapacityRejection(next.larkAppId, next.notice, next.reply);
+      });
+    }
+  }
+}
+
 async function notifyPrincipalLaneRecoveryQuarantine(
   larkAppId: string,
   notice: PrincipalLaneRecoveryQuarantineStartupNotice,
@@ -30687,6 +30876,7 @@ async function notifyPrincipalLaneRecoveryQuarantine(
 }
 
 export const __testOnly_notifyPrincipalLaneDispatchUnknown = notifyPrincipalLaneDispatchUnknown;
+export const __testOnly_notifyPrincipalLaneCapacityRejection = notifyPrincipalLaneCapacityRejection;
 
 async function deliverLegacyTMatesRetirementOnce(
   larkAppId: string,
@@ -48901,6 +49091,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         void notifyLegacyTMatesRetirement(cfg.larkAppId, notice);
       } else if ('kind' in notice && notice.kind === 'principal_lane_dispatch_unknown') {
         void notifyPrincipalLaneDispatchUnknown(cfg.larkAppId, notice);
+      } else if ('kind' in notice && notice.kind === 'principal_lane_capacity_rejection') {
+        void notifyPrincipalLaneCapacityRejection(cfg.larkAppId, notice);
       } else if ('kind' in notice && notice.kind === 'principal_lane_recovery_quarantine') {
         void notifyPrincipalLaneRecoveryQuarantine(cfg.larkAppId, notice);
       } else if ('recordId' in notice) {

@@ -5055,7 +5055,8 @@ async function restoreActiveSessionsBeforeCapacityReady(
     const session = active[activeIndex]!;
     if (!session.principalLane
         || (!(session.principalLaneQueuedTurns?.length)
-          && !(session.principalLaneDispatchUnknownNotices?.length))) continue;
+          && !(session.principalLaneDispatchUnknownNotices?.length)
+          && !(session.principalLaneCapacityRejectionNotices?.length))) continue;
     try {
       let result: ReturnType<typeof reconcilePrincipalLaneRecovery> | undefined;
       let reconciledSession: Session | undefined;

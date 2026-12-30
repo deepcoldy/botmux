@@ -5444,6 +5444,10 @@ export async function handleCommand(
             await sessionReply(rootId, t('worker.agy_rotate.stop_cancelled', undefined, loc));
             break;
           }
+          if (ds.session.executionCapacity?.phase === 'reconciliation_required') {
+            await sessionReply(rootId, t('worker.execution_capacity_rejected.reconciliation_required', undefined, loc));
+            break;
+          }
           await sessionReply(rootId, t('cmd.stop.no_worker', undefined, loc));
           break;
         }
