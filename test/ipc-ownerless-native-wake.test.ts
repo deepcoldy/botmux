@@ -12,7 +12,7 @@ import { BackgroundTurnAuthorityHold } from '../src/core/background-turn-authori
 import * as attestation from '../src/core/current-actor-attestation.js';
 import { resetOriginAuthRefusalLogCache, setIpcAuthSecret, startIpcServer } from '../src/core/dashboard-ipc-server.js';
 import { readProcStart } from '../src/core/loopback-peer-process.js';
-import { noteManagedTurnPublication } from '../src/core/managed-turn-epoch.js';
+import { beginManagedTurnOriginPending, noteManagedTurnPublication, settleManagedTurnOriginPending } from '../src/core/managed-turn-epoch.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { NATIVE_WAKE_CLAIM_RETRY_MS, NATIVE_WAKE_SYNC_WAIT_MS } from '../src/services/claude-native-wake.js';
 import { fingerprintPromptText, prefixOf, writePromptContext } from '../src/services/prompt-context-store.js';
@@ -359,6 +359,51 @@ it('rejects an ownerless-live-ownerless ABA completed during peer lookup', async
   const response = await pending;
   expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
   expect(send).not.toHaveBeenCalled();
+});
+
+it('keeps the first admission epoch through pending and rejects the same requestId after it clears', async () => {
+  let releasePeer!: (value: any) => void;
+  let announceLookup!: () => void;
+  const peerPromise = new Promise<any>(resolve => { releasePeer = resolve; });
+  const lookup = new Promise<void>(resolve => { announceLookup = resolve; });
+  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementation(() => {
+    announceLookup();
+    return peerPromise;
+  });
+  vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockImplementation(() => ds);
+  const requestId = newWakeRequestId();
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const firstPending = claim(true, { requestId, deadlineAt });
+  await lookup;
+  const publication = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'publication');
+  const revoke = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin_revoked', turnId: LIVE.turnId }, 'revoke');
+  ds.managedTurnOrigin = undefined;
+  releasePeer({ ok: true, peer: { pid: 4242 } });
+  expect(await firstPending).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(send).not.toHaveBeenCalled();
+
+  settleManagedTurnOriginPending(ds, publication);
+  settleManagedTurnOriginPending(ds, revoke);
+  expect(await claim(true, { requestId, deadlineAt })).toMatchObject({
+    status: 503, body: { error: 'native_wake_owner_changed' },
+  });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('holds a deferred publication through replay and lets the stable retry proceed', async () => {
+  const deferred = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'deferred-event');
+  memberOfSession(true);
+  const requestId = newWakeRequestId();
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  expect(await claim(true, { requestId, deadlineAt })).toMatchObject({
+    status: 503, body: { error: 'native_wake_worker_unconfirmed' },
+  });
+  expect(send).not.toHaveBeenCalled();
+
+  expect(beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'deferred-event')).toBe(deferred);
+  settleManagedTurnOriginPending(ds, deferred);
+  expect(await claim(true, { requestId, deadlineAt })).toEqual({ status: 200, body: { ok: true } });
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it('returns a retryable peer refusal instead of creating an expired attempt after a slow proof', async () => {

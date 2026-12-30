@@ -49,8 +49,9 @@ it('advances the daemon epoch only for a distinct turn-bearing execution', async
 
 it('clears pending on out-of-order settlement without rolling back the epoch', () => {
   const ds = { session: { sessionId: 'pending-epoch' } } as DaemonSession;
-  const first = beginManagedTurnOriginPending(ds, { turnId: 'om_first' });
-  const second = beginManagedTurnOriginPending(ds, { turnId: 'om_second' });
+  const first = beginManagedTurnOriginPending(ds, { turnId: 'om_first' }, 'event-first');
+  const second = beginManagedTurnOriginPending(ds, { turnId: 'om_second' }, 'event-second');
+  expect(beginManagedTurnOriginPending(ds, { turnId: 'om_second' }, 'event-second')).toBe(second);
   expect(hasManagedTurnOriginPending(ds)).toBe(true);
   expect(managedTurnEpochValue(ds)).toBe(2);
 
@@ -63,8 +64,17 @@ it('clears pending on out-of-order settlement without rolling back the epoch', (
 
   // A rejected publication cannot strand later ownerless admissions either:
   // their baseline is the latest epoch, and pending reaches zero on every path.
-  const third = beginManagedTurnOriginPending(ds, { turnId: 'om_third' });
+  const third = beginManagedTurnOriginPending(ds, { turnId: 'om_third' }, 'event-third');
   settleManagedTurnOriginPending(ds, third);
+  expect(hasManagedTurnOriginPending(ds)).toBe(false);
+  expect(managedTurnEpochValue(ds)).toBe(3);
+
+  const oldRevoke = beginManagedTurnOriginPending(ds, {
+    type: 'managed_turn_origin_revoked', turnId: 'om_second',
+  }, 'event-old-revoke');
+  expect(hasManagedTurnOriginPending(ds)).toBe(true);
+  expect(managedTurnEpochValue(ds)).toBe(3);
+  settleManagedTurnOriginPending(ds, oldRevoke);
   expect(hasManagedTurnOriginPending(ds)).toBe(false);
   expect(managedTurnEpochValue(ds)).toBe(3);
 });

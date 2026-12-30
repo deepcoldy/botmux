@@ -48528,9 +48528,19 @@ function setupWorkerHandlers(
     };
     const suppressOutputProjection = msg.type === 'final_output' && journal && msg.sessionId === ds.session.sessionId
       && isInternalBridgeFinal(journal.sink(msg.sessionId, finalOutputPolicyTurnId(msg)), msg);
-    let admission = sessionController.ingest(msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
-      contractWorker, recoveredOrigin, suppressOutputProjection ? { suppressOutputProjection: true } : undefined);
+    const managedOriginPending = (msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked')
+      ? beginManagedTurnOriginPending(ds, msg, metadata?.eventId)
+      : undefined;
+    let admission: ReturnType<typeof sessionController.ingest>;
+    try {
+      admission = sessionController.ingest(msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
+        contractWorker, recoveredOrigin, suppressOutputProjection ? { suppressOutputProjection: true } : undefined);
+    } catch (error) {
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
+      throw error;
+    }
     if (admission.kind === 'reject') {
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       // A late native-consumption receipt stamped with a retired runtime is
       // refused by the scope gate for current-runtime callbacks, but its
       // envelope and exact execution were authenticated before that gate. It
@@ -48584,9 +48594,6 @@ function setupWorkerHandlers(
         return;
       }
     }
-    const managedOriginPending = (msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked')
-      ? beginManagedTurnOriginPending(ds, msg)
-      : undefined;
     if (msg.type === 'managed_turn_origin' && metadata?.version === 2
       && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1) {
       // Preserve the latest authenticated-ingest publication per execution
@@ -48646,7 +48653,8 @@ function setupWorkerHandlers(
       return;
     }
     if (admission.kind === 'defer') {
-      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
+      // Deferred is not delivered. Keep the eventId-keyed fence through replay;
+      // only definite rejection or actual deferred delivery may clear it.
       logDeferred('gateway');
       return;
     }

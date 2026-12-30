@@ -4907,12 +4907,18 @@ interface NativeWakeAttempt extends NativeWakeAttemptIdentity {
 
 /** Session + hook-generated wake id → the single worker submit of that wake. */
 const nativeWakeAttempts = new Map<string, NativeWakeAttempt>();
+/** First ownerless admission epoch for a requestId, including a proof that was
+ * interrupted by pending publication/revoke before any attempt was created. */
+const nativeWakeOwnerlessAdmissionEpochs = new Map<string, { epoch: number; startedAt: number }>();
 /** Per worker: the wake still waiting for its acknowledgement, in send order. */
 const nativeWakeWorkerTails = new WeakMap<NonNullable<DaemonSession['worker']>, Promise<void>>();
 
 function pruneNativeWakeAttempts(now: number): void {
   for (const [key, attempt] of nativeWakeAttempts) {
     if (now - attempt.startedAt >= NATIVE_WAKE_ATTEMPT_KEEP_MS) nativeWakeAttempts.delete(key);
+  }
+  for (const [key, admission] of nativeWakeOwnerlessAdmissionEpochs) {
+    if (now - admission.startedAt >= NATIVE_WAKE_ATTEMPT_KEEP_MS) nativeWakeOwnerlessAdmissionEpochs.delete(key);
   }
 }
 
@@ -5092,8 +5098,8 @@ async function ownerlessNativeWakeProven(
 ): Promise<OwnerlessNativeWakeProof> {
   const remainingMs = deadlineAt - Date.now();
   if (remainingMs <= 0) return { state: 'unconfirmed' };
-  if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
   if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
+  if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
   const waitMs = Math.min(remainingMs, NATIVE_WAKE_SYNC_WAIT_MS);
   let peerResolveDetail: string | undefined;
   let proofRefusal: string | undefined;
@@ -5120,8 +5126,8 @@ async function ownerlessNativeWakeProven(
     // The epoch was captured before the request's first await. A complete
     // ownerless → live → ownerless ABA is still a successor, even when the
     // final origin and any optional contract metadata look ownerless again.
-    if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
-  if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
+    if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
+  if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
     const member = peer.ok ? attestSessionProcessLoopbackPeer({
       sessionId, peer: peer.peer, findSession: findActiveBySessionId,
       onRefusal: reason => { proofRefusal = reason; },
@@ -5264,8 +5270,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   if (ownerlessCandidate && (ds !== requestDs || ds.localProcessAttestation?.nativeWakeOwnerlessFence !== true)) {
     return blockedNativeWake('native_wake_worker_unavailable');
   }
+  pruneNativeWakeAttempts(Date.now());
+  let ownerlessAdmissionEpoch = requestTurnEpoch;
+  if (ownerlessCandidate && typeof body.nativeWakeRequestId === 'string' && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)) {
+    const key = `${params.sessionId}:${body.nativeWakeRequestId}`;
+    const first = nativeWakeOwnerlessAdmissionEpochs.get(key);
+    if (first) ownerlessAdmissionEpoch = first.epoch;
+    else nativeWakeOwnerlessAdmissionEpochs.set(key, { epoch: requestTurnEpoch, startedAt: Date.now() });
+  }
   const ownerlessProof = ownerlessCandidate && ds
-    ? await ownerlessNativeWakeProven(req, ds, params.sessionId, clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, requestTurnEpoch)
+    ? await ownerlessNativeWakeProven(req, ds, params.sessionId, clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, ownerlessAdmissionEpoch)
     : null;
   if (ownerlessProof?.state === 'unconfirmed') {
     return blockedNativeWake('native_wake_worker_unconfirmed');
@@ -5313,7 +5327,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
       wakeRequestId = randomBytes(16).toString('hex');
     }
     const attemptKey = `${params.sessionId}:${wakeRequestId}`;
-    pruneNativeWakeAttempts(Date.now());
     const payloadIdentity = {
       fingerprint,
       ...(prefix ? { prefix } : {}),
@@ -5323,6 +5336,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     let attempt = nativeWakeAttempts.get(attemptKey);
     if (attempt && !sameNativeWakePayload(attempt, payloadIdentity)) {
       return blockedNativeWake('native_wake_request_conflict');
+    }
+    if (!attempt && ownerlessAdmission && managedTurnEpochValue(ds) !== ownerlessAdmissionEpoch) {
+      return blockedNativeWake('native_wake_owner_changed');
     }
     if (!attempt && hasManagedTurnOriginPending(ds)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
@@ -5335,7 +5351,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         owner,
         ownerSnapshot: owner ? { ...owner } : undefined,
         ownerlessAdmission: ownerlessAdmission !== null,
-        ownerlessTurnEpoch: requestTurnEpoch,
+        ownerlessTurnEpoch: ownerlessAdmissionEpoch,
         ...payloadIdentity,
         // A legacy hook has no retry after its first 503. All of its work
         // expires after that response window instead of running after exit 2.
@@ -5355,6 +5371,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (ownerlessNativeWakeHasLiveTurn(attempt)) {
       return blockedNativeWake('native_wake_owner_changed');
     }
+    if (ownerlessNativeWakeEpochChanged(attempt)) {
+      return blockedNativeWake('native_wake_owner_changed');
+    }
     if (hasManagedTurnOriginPending(attempt.session)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
@@ -5365,6 +5384,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     // A turn can begin during the worker wait. Check the attempt, not the HTTP
     // request that happens to observe the outcome.
     if (ownerlessNativeWakeHasLiveTurn(attempt)) {
+      return blockedNativeWake('native_wake_owner_changed');
+    }
+    if (ownerlessNativeWakeEpochChanged(attempt)) {
       return blockedNativeWake('native_wake_owner_changed');
     }
     if (hasManagedTurnOriginPending(attempt.session)) {
