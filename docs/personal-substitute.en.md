@@ -4,15 +4,19 @@ Personal substitute makes owner-identity replies a machine-wide capability: **at
 
 ## Setup
 
-Open **Global Settings → Personal substitute** in the Dashboard. Choose a target Bot, an outbound channel and an inbound source, then configure the triggers. The default plugin route needs one authenticated, ready `imUserBridge` with both `send` and `inbound`. You can save a disabled draft while setting up the bridge.
+Open **Global Settings → Personal substitute** in the Dashboard. Choose a target Bot, an outbound channel and an inbound source, then configure the triggers. This entry is exclusively for **replying as yourself**. The default plugin route needs one authenticated, ready `imUserBridge` with both `send` and `inbound`. You can save a disabled draft while setting up the bridge.
+
+For a shared team Bot, or when the platform is unbound or has not enabled `im:message.send_as_user`, use the target Bot's **Bot settings → Group auto-reply (as Bot)** instead. Add the Bot to the group and it answers under its own identity without `send_as_user`. The platform probe links directly to that Bot's group auto-reply section; without a selected target, the link opens Bot configuration. This navigation does not change configuration or downgrade a running owner-identity reply to the Bot identity.
+
+**Automatically follow the owner into new groups** lives under **Advanced options**. It only extends live-intake coverage: groups without the Bot can add incremental polling after group-read authorization, so adding the Bot to every new group is no longer a prerequisite.
 
 ### Receive through a plugin and reply through the platform
 
-1. For plugin group intake, enable one authenticated plugin with `inbound` for the target Bot and add the allowed group IDs to both allowlists. Native private-Bot DMs in platform mode do not require this plugin.
-2. Set `transport` to `platform`, bind the owner and check the platform's `send_as_user` authorization. Set `inboundTransport` to `plugin` and enable the desired scenes. The plugin receives substitute group messages with or without the Bot; platform-mode human DMs use native private-Bot intake. Direct Bot mentions and Bot DMs that do not meet substitute trigger conditions keep their ordinary routes.
-3. In `auto` or `plugin` mode, plugin intake requires exactly one ready reader. Platform mode still polls native DMs independently. Native intake handles prefixed internal DMs exclusively. Only a plugin synchronized with the current policy can additionally accept unprefixed questions. Explicit `platform` pauses the plugin while `enableDm` still controls native DMs.
+1. For plugin group intake, enable one authenticated plugin with `inbound` for the target Bot and add the allowed group IDs to both allowlists. Native group and DM intake in platform mode do not require this plugin.
+2. Set `transport` to `platform`, bind the owner and check the platform's `send_as_user` authorization. Unless the reader is pinned explicitly, platform mode activates native group and human-DM intake. Direct Bot mentions and Bot DMs that do not meet substitute trigger conditions keep their ordinary routes.
+3. Unless the reader is pinned explicitly, there is no manual “Bot present / absent” group mode. Groups containing the Bot use live WebSocket intake; groups without it use private-Bot incremental polling. An authoritative Bot-membership roster makes the routes mutually exclusive and a shared message ledger deduplicates overlap. Explicit `auto` or `plugin` intake through a plugin still requires exactly one ready reader; `plugin` selects only that intake source. Platform mode still polls native DMs independently: native intake handles prefixed internal DMs exclusively, and only a plugin synchronized with the current policy can additionally accept unprefixed questions. Explicit `platform` pauses plugin/platform reader traffic but does not replace the native-DM `enableDm` switch.
 
-Following the outbound channel removes `inboundTransport` and restores legacy behavior. Platform sends use Bot WebSocket intake in groups the Bot has joined. Plugin sends require the same bridge to receive and send. Changing the reader preserves the outbound channel. A failed platform grant or send stops delivery.
+Following the outbound channel removes `inboundTransport` and restores the default. Changing the reader preserves the outbound channel. A failed platform grant or send stops delivery.
 
 Equivalent `~/.botmux/config.json` example:
 
@@ -96,6 +100,23 @@ Modules run with daemon privileges. Administrators should load them only from tr
 - `replyMode` accepts `thread` or `quote` and defaults to `quote`.
 - `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
+
+## Live intake with the Bot and polling without it
+
+With platform delivery, AI Twin and groups enabled, and no explicit `inboundTransport: "plugin"` pin, native group intake activates automatically. There is no separate group mode to choose:
+
+- **Bot in the group:** live WebSocket intake applies. `PersonalSubstituteNativeGroupMembership` maintains authoritative Bot membership from the group roster and WebSocket join/leave events.
+- **Bot absent:** the private Bot incrementally reads group messages with the owner's user token. Later joins/leaves switch the intake path. `PersonalSubstituteMessageDedupLedger` deduplicates across ingress paths so an overlap cannot answer twice.
+- **Private-Bot group read scopes** offers one incremental authorization for exactly four zero-approval scopes: `im:chat:read`, `im:message.p2p_msg:get_as_user`, `im:message.group_msg:get_as_user`, and `im:message.reactions:write_only`. It never requests `im:message.send_as_user`; final replies still use the central platform's owner-send grant. Missing read authorization prevents polling, while missing send authorization fails delivery closed.
+- **Automatically follow the owner into new groups** is under **Advanced options**. It extends live-intake coverage only and is not a prerequisite for polling groups without the Bot.
+
+These real browser captures use fictional Bot, identity and authorization data. They show the simplified main panel, the configuration-time alternative when `send_as_user` is unsupported, and per-Bot group auto-reply in light/dark themes:
+
+| Scene | Light | Dark |
+| --- | --- | --- |
+| AI Twin main panel (automatic follow is under Advanced) | ![AI Twin main panel (light)](./assets/ai-twin-config-ia/ai-twin-main-light.png) | ![AI Twin main panel (dark)](./assets/ai-twin-config-ia/ai-twin-main-dark.png) |
+| Group auto-reply guidance without send_as_user | ![Group auto-reply fallback (light)](./assets/ai-twin-config-ia/ai-twin-send-unsupported-light.png) | ![Group auto-reply fallback (dark)](./assets/ai-twin-config-ia/ai-twin-send-unsupported-dark.png) |
+| Per-Bot group auto-reply and legacy migration notice | ![Per-Bot group auto-reply (light)](./assets/ai-twin-config-ia/bot-group-auto-reply-light.png) | ![Per-Bot group auto-reply (dark)](./assets/ai-twin-config-ia/bot-group-auto-reply-dark.png) |
 
 ## Native private-Bot DMs
 

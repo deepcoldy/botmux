@@ -5,6 +5,24 @@ import {
 } from './bot-read-only-admission.js';
 
 /**
+ * Whether ingress evidence must freeze this turn onto the Bot read-only
+ * snapshot. A personal-substitute turn owns that decision through its
+ * authenticated session lane; the composed mode's `readOnlyTools` default only
+ * applies to legacy per-Bot substitute triggers. Bare group slash commands have
+ * no trigger but can still carry a read-only personal lane.
+ */
+export function substituteRoutingReadOnly(input: {
+  substituteTrigger?: { personalSubstitute?: boolean } | undefined;
+  substituteMode?: { readOnlyTools?: boolean } | undefined;
+  personalSubstituteLane?: string | undefined;
+}): boolean {
+  if (input.personalSubstituteLane === 'read-only') return true;
+  return input.substituteTrigger !== undefined
+    && input.substituteTrigger.personalSubstitute !== true
+    && input.substituteMode?.readOnlyTools === true;
+}
+
+/**
  * Routing-time Bot read-only decision for the current sender.
  *
  * `substituteReadOnly` is the ingress-trust result that freezes a substitute

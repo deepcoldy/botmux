@@ -356,6 +356,31 @@ describe.sequential('TRAE adapter submit verification (history.jsonl)', () => {
     expect(pty.sendSpecialKeys).toHaveBeenCalledTimes(enters);
   });
 
+  it.each(['keyed', 'raw'] as const)('keeps a rejected %s paste read-only through a late receipt', async mode => {
+    const content = 'possible partial paste';
+    const writes: string[] = [];
+    const pty: PtyHandle = {
+      write: text => { writes.push(text); return false; },
+      ...(mode === 'keyed' ? {
+        pasteText: (text: string) => { writes.push(text); return false; },
+        sendSpecialKeys: (key: string) => { writes.push(key); },
+      } : {}),
+    };
+    const expected = mode === 'keyed' ? content : '\x1b[200~' + content + '\x1b[201~';
+    const result = await createTraexAdapter('/bin/traex').writeInput(pty, content);
+    expect(writes).toEqual([expected]);
+    expect(result).toMatchObject({ submitted: false, pasteUnconfirmed: true });
+    expect(result?.submissionDisposition).toBeUndefined();
+    expect(await result!.recheck!()).toBe(false);
+    seedHistory(SID_2, content);
+    expect(await result!.recheck!()).toBe(false);
+    pty.cliPid = await spawnRolloutHolder(SID_1);
+    expect(await result!.recheck!()).toBe(false);
+    seedHistory(SID_1, content);
+    expect(await result!.recheck!()).toEqual({ submitted: true, cliSessionId: SID_1, ownershipProven: true });
+    expect(writes).toEqual([expected]);
+  });
+
   // A tmux send-keys timeout makes sendSpecialKeys return false even though the
   // key may still have reached the pane. writeInput must treat only a thrown
   // error as failure: keep polling history, and still hand back a recheck

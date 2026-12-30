@@ -443,8 +443,13 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(platform.props['data-user-authorized']).toBe(true);
     // The platform panel must disclose the oversized-answer delivery limit.
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-long-text-warning' })).toBeTruthy();
+    // Automatic follow is an advanced option, not another main-panel mode.
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-main-grid' })
+      .findAllByProps({ 'data-testid': 'personal-substitute-owner-follow' })).toHaveLength(0);
+    openAdvanced(renderer);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-owner-follow' }).props['data-enabled']).toBe(false);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-follow-open' }).props.href).toContain('section=oncall-owner-group-follow');
+    closeAdvanced(renderer);
     expect(fetcher.mock.calls.map(call => String(call[0]))).toContain(
       '/api/settings/personal-substitute/platform-status?appId=cli_target&unionId=on_owner',
     );
@@ -733,6 +738,37 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(resolveCalls).toHaveLength(3);
   });
 
+  it.each([
+    {
+      label: 'unbound',
+      patch: { bound: false, sendAsUserSupported: false, userAuthorizedSendAsUser: false, reason: 'unbound' },
+      validation: 'platformUnavailable',
+    },
+    {
+      label: 'missing the machine token',
+      patch: { bound: true, sendAsUserSupported: false, userAuthorizedSendAsUser: false, reason: 'missing_machine_token' },
+      validation: 'platformUnavailable',
+    },
+    {
+      label: 'send_as_user unsupported',
+      patch: { sendAsUserSupported: false, userAuthorizedSendAsUser: false },
+      validation: 'platformUnsupported',
+    },
+  ])('offers an explicit Bot-identity group-reply route when the platform is $label', async ({ patch, validation }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => platformResponse(patch)));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, enableDm: false, transport: 'platform', targets: [{ unionId: 'on_owner', openId: 'ou_owner' }],
+    }));
+
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-group-reply-fallback' })).toBeTruthy();
+    const open = renderer.root.findByProps({ 'data-testid': 'personal-substitute-group-reply-fallback-open' });
+    expect(open.props.href).toBe('#/bot-defaults?bot=cli_target&section=substitute');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe(validation);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-transport-platform' }).props.checked).toBe(true);
+    expect(renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.checked).toBe(true);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('reports a failed probe as unknown rather than unsupported and retries to readiness', async () => {
     let attempts = 0;
     const fetcher = vi.fn(async () => {
@@ -750,6 +786,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-error' }).children.join(''))
       .toContain('timeout');
     expect(JSON.stringify(renderer.toJSON())).not.toContain('平台授权应用未开通 im:message.send_as_user');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-group-reply-fallback' })).toHaveLength(0);
     expect(renderer.root.findByProps({ 'data-probe': 'send' }).findByProps({
       className: 'personal-substitute-platform-badge',
     }).children.join('')).toBe('探测失败');
@@ -1762,6 +1799,8 @@ describe('PersonalSubstituteSettingsEditor', () => {
   it('gates invalid enable/presence states, integrates sender chips, and disables controls for read-only or pending views', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const invalid = await mountEditor(value({ targetBotAppId: null }));
+    expect(invalid.renderer.root.findByProps({ 'data-testid': 'personal-substitute-group-reply-fallback-open' }).props.href)
+      .toBe('#/bot-defaults?section=substitute');
     act(() => invalid.renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.onChange({ currentTarget: { checked: true } }));
     expect(invalid.renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
     expect(invalid.renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('target');
