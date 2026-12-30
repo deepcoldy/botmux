@@ -799,6 +799,7 @@ import { AntigravitySessionLog, antigravitySessionLogPath } from './services/ant
 import {
   AntigravityStartupAuthRetryController,
   captureAntigravityStartupAuthLogBaseline,
+  classifyAntigravityStartupAuthLog,
   readAntigravityStartupAuthLogSegment,
   type AntigravityStartupAuthLogBaseline,
 } from './services/antigravity-startup-auth-recovery.js';
@@ -7241,6 +7242,10 @@ function clearAntigravityStartupAuthRetryTimer(): void {
  *  suppress the sign-in notice); false lets the normal login blocker surface. */
 function maybeRetryAntigravityStartupAuth(source: string): boolean {
   if (lastInitConfig?.cliId !== 'antigravity' || lastInitConfig.adoptMode) return false;
+  // A shared agy server (agy-connect / app-server endpoint) is owned by more
+  // than this session and restartCliProcess deliberately rejects a restart
+  // without restartSharedClient; the normal login card must stay visible.
+  if (lastInitConfig.sharedServer || lastInitConfig.existingAppServerEndpoint) return false;
   if (!antigravityStartupAuthLogBaseline || cliRestartInProgress || closeRequested) return false;
   const generation = cliSpawnGeneration;
   if (antigravityStartupAuthRetryTimer !== undefined && antigravityStartupAuthRetryTimerGeneration === generation) {
@@ -7268,11 +7273,50 @@ function maybeRetryAntigravityStartupAuth(source: string): boolean {
     antigravityStartupAuthRetryTimerGeneration = -1;
     if (closeRequested || cliRestartInProgress || cliSpawnGeneration !== generation) return;
     if (!freshCliNeverReady()) return;
+    if (!antigravityStartupAuthLogBaseline) return;
+    // The user may have started the interactive OAuth flow (or the dialog may
+    // have changed) during the backoff. Re-validate against the newest log and
+    // viewport before killing the process.
+    const latestVerdict = classifyAntigravityStartupAuthLog(
+      readAntigravityStartupAuthLogSegment(antigravityStartupAuthLogBaseline),
+    );
+    if (!latestVerdict.retryable) {
+      const terminal = latestVerdict.reason !== 'no_evidence';
+      antigravityStartupAuthRetry.cancelPending(generation, terminal);
+      if (terminal) {
+        log(`Antigravity startup auth retry cancelled before restart (${latestVerdict.reason}${latestVerdict.evidence ? `: ${latestVerdict.evidence}` : ''}); showing the sign-in page`);
+      }
+      return;
+    }
+    if (backendScreenEvidenceIsAuthoritativeForMutation()) {
+      const screenBackend = backend;
+      if (screenBackend) {
+        let screen = '';
+        let screenCaptured = false;
+        try {
+          screen = captureBackendScreen(screenBackend);
+          screenCaptured = true;
+        } catch { screenCaptured = false; }
+        // A failed capture is inconclusive; the fresh log verdict still stands.
+        if (screenCaptured
+          && detectCliStartupBlocker(screen, lastInitConfig?.cliId)?.rule !== 'antigravity-login') {
+          antigravityStartupAuthRetry.cancelPending(generation, false);
+          log('Antigravity startup auth retry cancelled: login screen no longer present');
+          return;
+        }
+      }
+    }
     void restartCliProcess('antigravity startup auth transient network failure', {
       immediate: true,
       preservePending: true,
       skipRestartBudget: true,
-    });
+    }).then(() => {
+      // A restart that is rejected before bumping the spawn generation (e.g.
+      // shared/adopt mode) must not leave the generation permanently pending.
+      if (cliSpawnGeneration === generation) {
+        antigravityStartupAuthRetry.cancelPending(generation, false);
+      }
+    }).catch(() => { /* restartCliProcess handles its own fatal path */ });
   }, decision.delayMs);
   antigravityStartupAuthRetryTimer.unref?.();
   return true;
@@ -57055,6 +57099,8 @@ async function spawnCliBody(
     && agyTransport === 'terminal'
     && !willReattachPersistent
     && !cfg.adoptMode
+    && !cfg.sharedServer
+    && !cfg.existingAppServerEndpoint
     && !isRemoteBackendType(effectiveBackendType)
     ? captureAntigravityStartupAuthLogBaseline(antigravitySessionLogPath(effectiveAdapterSessionId))
     : undefined;

@@ -97,16 +97,24 @@ export interface AntigravityStartupAuthLogBaseline {
   /** Base64 of the bytes immediately before `offset`; detects an in-place
    *  truncate/rewrite that reuses the same inode. */
   readonly frontier?: string;
+  /** The file existed but its boundary could not be verified (e.g. the
+   *  frontier read failed): readers must fail closed instead of scanning
+   *  pre-existing content. */
+  readonly unsafe?: boolean;
 }
 
 const LOG_FRONTIER_BYTES = 64;
 
 /** Capture the native log position before a fresh spawn so prior launches in
- *  the same append-only file never count as this launch's evidence. */
+ *  the same append-only file never count as this launch's evidence. A missing
+ *  file is safe: it can only be created by the new launch. Any failure after
+ *  the file was known to exist is marked unsafe and never falls back to
+ *  scanning from offset 0. */
 export function captureAntigravityStartupAuthLogBaseline(path: string): AntigravityStartupAuthLogBaseline {
   let fd: number | undefined;
+  let stat: ReturnType<typeof statSync> | undefined;
   try {
-    const stat = statSync(path);
+    stat = statSync(path);
     if (!stat.isFile()) return { path, offset: 0 };
     let frontier: string | undefined;
     if (stat.size > 0) {
@@ -114,7 +122,10 @@ export function captureAntigravityStartupAuthLogBaseline(path: string): Antigrav
       const buffer = Buffer.allocUnsafe(length);
       fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
       const count = readSync(fd, buffer, 0, length, stat.size - length);
-      if (count === length) frontier = buffer.toString('base64');
+      if (count !== length) {
+        return { path, inode: `${stat.dev}:${stat.ino}`, offset: stat.size, unsafe: true };
+      }
+      frontier = buffer.toString('base64');
     }
     return {
       path,
@@ -122,8 +133,18 @@ export function captureAntigravityStartupAuthLogBaseline(path: string): Antigrav
       offset: stat.size,
       ...(frontier ? { frontier } : {}),
     };
-  } catch {
-    return { path, offset: 0 };
+  } catch (error) {
+    // A missing file cannot hold prior-launch evidence; anything else (EACCES,
+    // EMFILE, ...) after a possible successful stat must fail closed.
+    if (error && typeof error === 'object' && (error as { code?: string }).code === 'ENOENT' && !stat) {
+      return { path, offset: 0 };
+    }
+    return {
+      path,
+      offset: stat ? Number(stat.size) : 0,
+      ...(stat ? { inode: `${stat.dev}:${stat.ino}` } : {}),
+      unsafe: true,
+    };
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* ignore */ }
@@ -148,16 +169,35 @@ export function readAntigravityStartupAuthLogSegment(
 ): string {
   let fd: number | undefined;
   try {
+    if (baseline.unsafe) return '';
     fd = openSync(baseline.path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     const stat = fstatSync(fd);
     if (!stat.isFile()) return '';
     const size = stat.size;
     const inode = `${stat.dev}:${stat.ino}`;
-    const sameFile = baseline.inode !== undefined
-      && baseline.inode === inode
-      && size >= baseline.offset
-      && logFrontierMatches(fd, baseline.offset, baseline.frontier);
-    const start = sameFile ? baseline.offset : 0;
+    let start: number;
+    if (baseline.inode === undefined) {
+      // The file did not exist (or was not a regular file) at capture time, so
+      // anything readable now was created by this launch.
+      start = 0;
+    } else if (baseline.inode !== inode) {
+      // Rotation/replacement: the current inode is a fresh file for this launch.
+      start = 0;
+    } else if (size < baseline.offset) {
+      // Same inode but truncated below the baseline: old bytes are gone.
+      start = 0;
+    } else if (logFrontierMatches(fd, baseline.offset, baseline.frontier)) {
+      // Ordinary append: only bytes after the baseline belong to this launch.
+      start = baseline.offset;
+    } else if (baseline.frontier === undefined) {
+      // Same inode grew but continuity could not be verified (e.g. the frontier
+      // capture failed): never fall back to scanning pre-existing content.
+      return '';
+    } else {
+      // Frontier mismatch with a known frontier: in-place rewrite. The whole
+      // current file is this launch's new content.
+      start = 0;
+    }
     if (size <= start) return '';
     const length = Math.min(maxBytes, size - start);
     const buffer = Buffer.allocUnsafe(length);
@@ -209,7 +249,10 @@ export class AntigravityStartupAuthRetryController {
     }
     const verdict = classifyAntigravityStartupAuthLog(input.logText);
     if (!verdict.retryable) {
-      this.terminalGeneration = input.generation;
+      // `no_evidence` is unknown, not a terminal negative: the log may lag the
+      // screen, so leave the generation open for later probes to reclassify.
+      // Only explicit credential/logout/interactive-login verdicts latch.
+      if (verdict.reason !== 'no_evidence') this.terminalGeneration = input.generation;
       return {
         action: 'allow_blocker',
         reason: verdict.reason as Exclude<AntigravityStartupAuthLogReason, 'transient_network'>,
@@ -237,6 +280,15 @@ export class AntigravityStartupAuthRetryController {
       delayMs,
       ...(verdict.evidence ? { evidence: verdict.evidence } : {}),
     };
+  }
+
+  /** Cancel a scheduled retry for `generation` after timer-time revalidation
+   *  found the situation changed. `terminal` latches the generation so later
+   *  probes surface the blocker instead of re-evaluating. */
+  cancelPending(generation: number, terminal: boolean): void {
+    if (this.pendingGeneration !== generation) return;
+    this.pendingGeneration = undefined;
+    if (terminal) this.terminalGeneration = generation;
   }
 
   /** The CLI reached a real prompt: end the episode and report retries spent. */

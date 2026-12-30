@@ -1,7 +1,22 @@
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const failOpenPath = { current: '' };
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    openSync: (...args: unknown[]) => {
+      if (failOpenPath.current && String(args[0]) === failOpenPath.current) {
+        failOpenPath.current = '';
+        throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
+      }
+      return actual.openSync(...(args as Parameters<typeof actual.openSync>));
+    },
+  };
+});
 import { detectCliStartupBlocker } from '../src/core/cli-startup-blocker.js';
 import {
   ANTIGRAVITY_STARTUP_AUTH_MAX_RETRIES,
@@ -14,6 +29,7 @@ import {
 
 const tempDirs: string[] = [];
 afterEach(() => {
+  failOpenPath.current = '';
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -157,6 +173,29 @@ describe('startup auth log segment reader', () => {
     expect(readAntigravityStartupAuthLogSegment(baseline)).toContain(LOADED_EXPIRED);
   });
 
+  it('fails closed when the frontier cannot be captured after the file was known to exist', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'session.log');
+    writeFileSync(path, `${LOADED_EXPIRED}\n${REFRESH_EOF}\n`);
+    failOpenPath.current = path;
+    const baseline = captureAntigravityStartupAuthLogBaseline(path);
+    expect(baseline.unsafe).toBe(true);
+    // The old launch's evidence must never be scanned after the failure.
+    expect(readAntigravityStartupAuthLogSegment(baseline)).toBe('');
+  });
+
+  it('does not scan history when a grown same-inode baseline has no verifiable frontier', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'session.log');
+    writeFileSync(path, 'previous launch evidence\n');
+    const captured = captureAntigravityStartupAuthLogBaseline(path);
+    const baseline = { path, inode: captured.inode, offset: captured.offset };
+    writeFileSync(path, `${LOADED_EXPIRED}\n${REFRESH_EOF}\n`, { flag: 'a' });
+    expect(readAntigravityStartupAuthLogSegment(baseline)).toBe('');
+  });
+
   it('returns empty when the log is missing', () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
     tempDirs.push(dir);
@@ -181,6 +220,20 @@ describe('AntigravityStartupAuthRetryController', () => {
     expect(controller.notePromptReady()).toBe(1);
     // A later cold start gets the full retry budget again.
     expect(controller.evaluate({ generation: 2, logText: transientLog })).toMatchObject({ action: 'retry', attempt: 1 });
+  });
+
+  it('does not permanently latch a generation when the first read has no evidence', () => {
+    const controller = new AntigravityStartupAuthRetryController();
+    expect(controller.evaluate({ generation: 1, logText: '' })).toMatchObject({
+      action: 'allow_blocker',
+      reason: 'no_evidence',
+    });
+    // The screen can precede log flush; evidence arriving later in the same
+    // generation must still arm the retry.
+    expect(controller.evaluate({ generation: 1, logText: transientLog })).toMatchObject({
+      action: 'retry',
+      attempt: 1,
+    });
   });
 
   it('stops retrying at the cap and lets the sign-in blocker surface', () => {
