@@ -38,7 +38,8 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
 
 /** Whether two turns in a chat-scope session address the exact same Lark reply
  *  destination. Thread-scope sessions share one root thread and always return
- *  true; missing chat-scope metadata fails closed (false).
+ *  true; missing chat-scope metadata fails closed (false), except when both
+ *  turns are target-less daemon trigger turns (`trg_…`; see below).
  *
  *  Native gateways (WeCom/DingTalk/riff) drive http-virtual sessions whose
  *  synthetic chat id (`http_async_*`/`http_wait_*`/`headless_*`) is the whole

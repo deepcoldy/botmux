@@ -369,6 +369,34 @@ describe('merged/absorbed turn membership and deterministic coverage rules', () 
       } as any,
     });
     expect(sameChatReplyDestination(triggerTargetsDs, 'trg_a', 'trg_b')).toBe(false);
+    // 只有一边带回复目标、另一边缺失：即使两边都是 trg_ 也必须 fail-closed。
+    const triggerOneTargetDs = makeSession({
+      scope: 'chat',
+      session: {
+        sessionId: 'sid_trigger_one_target',
+        chatId: 'oc_real',
+        scope: 'chat',
+        turnReplyContexts: {
+          trg_a: { target: { mode: 'thread', rootMessageId: 'om_topic_1' } },
+        },
+      } as any,
+    });
+    expect(sameChatReplyDestination(triggerOneTargetDs, 'trg_a', 'trg_b')).toBe(false);
+    expect(sameChatReplyDestination(triggerOneTargetDs, 'trg_b', 'trg_a')).toBe(false);
+    // 两边都带相同回复目标时，仍按目标键判定为同一目的地。
+    const triggerSameTargetDs = makeSession({
+      scope: 'chat',
+      session: {
+        sessionId: 'sid_trigger_same_target',
+        chatId: 'oc_real',
+        scope: 'chat',
+        turnReplyContexts: {
+          trg_a: { target: { mode: 'thread', rootMessageId: 'om_topic_1' } },
+          trg_b: { target: { mode: 'thread', rootMessageId: 'om_topic_1' } },
+        },
+      } as any,
+    });
+    expect(sameChatReplyDestination(triggerSameTargetDs, 'trg_a', 'trg_b')).toBe(true);
   });
 });
 
