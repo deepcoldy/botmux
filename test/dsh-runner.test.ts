@@ -1075,19 +1075,25 @@ describe('dsh-runner', () => {
   });
 
   it('releases a new prompt when the native quiescence wait never answers', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-wait-hang-'));
     h = spawnRunner('subagent-yield', [], {
+      // A hung wait RPC does not stop the fake server's independent summary.
+      // Keep the children yielded until the user has interrupted the first turn.
+      FAKE_DSH_SUBAGENT_RELEASE: join(home, 'release-subagents'),
       FAKE_DSH_WAIT_HANG: '1',
       FAKE_DSH_COALESCE_EVENTS: '1',
       FAKE_DSH_FINAL_TEXT: 'wait 卡住时的新用户答复',
-    });
+    }, home);
     await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
     h.child.stdin.write(makeFrame('触发永不返回的 wait', 'om_wait_hang_origin'));
     await waitFor(() => readLog(h!).some(r => r.wait), { label: 'pending session/wait' });
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toEqual([]);
     h.child.stdin.write(makeFrame('人工中途介入', 'om_wait_hang_new_user'));
     await waitFor(() => readPrompts(h!).length === 2
       && parseMarkers(h!.stdout).some(m => m.kind === 'final' && m.payload.content === 'wait 卡住时的新用户答复'), {
       label: 'new prompt admitted and settled without a wait response',
     });
+    expect(readLog(h).some(r => r.subagentFinalized)).toBe(false);
     expect(parseMarkers(h.stdout).filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual([
       '正在等待两个子任务完成后汇总', 'wait 卡住时的新用户答复',
     ]);
