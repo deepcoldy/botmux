@@ -188,7 +188,7 @@ stdout must be **entirely** one JSON object to count. A few log lines on stdout 
 
 When denied, the user gets "🚫 This message was blocked by a pre-submit check and was not sent to the CLI" in the topic, followed by the reason.
 
-If the hook has already passed the message to another program, add `"handled": true` and this notice is not sent. Replying to the user is then up to the hook: setting `handled` without actually taking the message makes it look lost. A hook that times out or crashes never counts as handled; `onError` and the notice apply as before.
+If the hook has already passed the message to another program, add `"handled": true` and this notice is not sent. Replying to the user is then up to the hook: setting `handled` without actually taking the message makes it look lost. A hook that times out or terminates abnormally without an exit code (for example, on a signal) never counts as handled: an existing deny verdict still gets the ordinary block notice, while a missing verdict follows `onError`. An ordinary non-zero exit code does not override a JSON verdict already printed.
 
 ### When it runs
 

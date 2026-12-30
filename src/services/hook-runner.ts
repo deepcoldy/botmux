@@ -835,19 +835,25 @@ async function evaluateOneGateHook(hook: HookConfig, payload: HookPayload): Prom
       : { allowed: false, reason: 'permission check failed', source, fromError: true };
   }
 
-  // stdout 的 verdict 优先于退出码：一个 exit 1 但明说 decision:'allow' 的
-  // hook，意图是放行（退出码可能只是它内部某步没成功）。
+  // 没有 verdict 且 hook 没能正常跑完时才走 onError。普通非零退出码仍让
+  // stdout JSON 优先；但超时/信号崩溃后即使留下了 handled verdict，也只能按
+  // 普通 deny 处理——失败前的声明不足以证明消息已经完整交接。
+  const brokeDown = result.timedOut || result.code === undefined || result.code === null;
   const verdict = parseHookVerdict(result.stdout);
   if (verdict) {
     return verdict.decision === 'allow'
       ? { allowed: true, source }
-      : { allowed: false, reason: verdict.reason, source, ...(verdict.handled ? { handled: true as const } : {}) };
+      : {
+        allowed: false,
+        reason: verdict.reason,
+        source,
+        ...(verdict.handled && !brokeDown ? { handled: true as const } : {}),
+      };
   }
 
   // 没有 verdict 且 hook 没能正常跑完 → 这是「校验器坏了」，不是「用户没权限」。
   // 关键区分：超时 / spawn 失败（ENOENT）走 onError；命令正常跑完只是 exit 非 0
   // 的，那是它在用退出码表态 deny。
-  const brokeDown = result.timedOut || result.code === undefined || result.code === null;
   if (brokeDown) {
     const failOpen = (hook.onError ?? 'allow') === 'allow';
     logger.warn(

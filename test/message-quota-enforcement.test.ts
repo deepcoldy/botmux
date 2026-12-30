@@ -110,6 +110,7 @@ import {
   __testOnly_handleNewTopic as handleNewTopic,
 } from '../src/daemon.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
+import { resolveCardClickTurnQuota } from '../src/services/card-click-turn-runtime.js';
 
 function registerQuotaBot() {
   const bot = registerBot({
@@ -817,13 +818,29 @@ describe("p2pMode='group' 建群前扣费点：命令判定必须早于扣费", 
     it('stays quiet and spends nothing when the gate says it already handled the message', async () => {
       installGate(`console.log(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }));`);
 
-      await expect(enforceMessageQuotaForCliInput(
+      await expect(resolveCardClickTurnQuota(onHandled => enforceMessageQuotaForCliInput(
         'quota_app', 'oc_1', 'ou_chat', 'om_gate_handled', 'om_anchor',
-        undefined, undefined, 'group', false, { promptContent: 'hello' },
-      )).resolves.toBe(false);
+        undefined, undefined, 'group', false, { promptContent: 'hello', onPromptGateHandled: onHandled },
+      ))).resolves.toEqual({ outcome: 'handled' });
 
       expect(mocks.replyMessage).not.toHaveBeenCalled();
       expect(mocks.sendMessage).not.toHaveBeenCalled();
+      expect(mocks.beginCharge).not.toHaveBeenCalled();
+      expect(mocks.consumeQuota).not.toHaveBeenCalled();
+    });
+
+    it('keeps the denial notice when a handled verdict is followed by a signal crash', async () => {
+      installGate(`
+        process.stdout.write(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }) + '\\n',
+          () => process.kill(process.pid, 'SIGKILL'));
+      `, { onError: 'deny' });
+
+      await expect(resolveCardClickTurnQuota(onHandled => enforceMessageQuotaForCliInput(
+        'quota_app', 'oc_1', 'ou_chat', 'om_gate_handled_crash', 'om_anchor',
+        undefined, undefined, 'group', false, { promptContent: 'hello', onPromptGateHandled: onHandled },
+      ))).resolves.toEqual({ outcome: 'denied' });
+
+      expect(JSON.stringify([...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls])).toContain('forwarded');
       expect(mocks.beginCharge).not.toHaveBeenCalled();
       expect(mocks.consumeQuota).not.toHaveBeenCalled();
     });
