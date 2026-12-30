@@ -164,3 +164,71 @@ describe('resolveScheduleModelOverride — CLI gate', () => {
     expect(unsupportedEffort.warnings).toHaveLength(1);
   });
 });
+
+describe('resolveScheduleModelOverride — group-default launch models', () => {
+  const thread = (chatId: string) => ({ chatId, scope: 'thread' as const, chatType: 'group' as const });
+  const bot = (model: string, groupDefaultModels: Record<string, { antigravity: string }>) => ({
+    cliId: 'antigravity' as const, model, groupDefaultModels,
+  });
+
+  it('drops an effort that the actual tier-encoded group default cannot accept', () => {
+    const resolved = resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-3-pro', { oc_a: { antigravity: 'gemini-helium-low' } }),
+      [thread('oc_a')],
+    );
+    expect(resolved.reasoningEffort).toBeUndefined();
+    expect(resolved.warnings).toHaveLength(1);
+    expect(resolved.warnings[0]).toContain('gemini-helium-low');
+  });
+
+  it('keeps an effort supported by the group base model even when the bot model encodes a tier', () => {
+    expect(resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-helium-low', { oc_a: { antigravity: 'gemini-3-pro' } }),
+      [thread('oc_a')],
+    )).toEqual({ reasoningEffort: 'high', warnings: [] });
+  });
+
+  it('ignores group defaults for chat-scope and p2p sessions', () => {
+    const config = bot('gemini-3-pro', { oc_a: { antigravity: 'gemini-helium-low' } });
+    for (const target of [
+      { chatId: 'oc_a', scope: 'chat' as const, chatType: 'group' as const },
+      { chatId: 'oc_a', scope: 'thread' as const, chatType: 'p2p' as const },
+    ]) {
+      expect(resolveScheduleModelOverride({ reasoningEffort: 'high' }, config, [target]))
+        .toEqual({ reasoningEffort: 'high', warnings: [] });
+    }
+  });
+
+  it('requires the effort to be valid for every multi-chat target', () => {
+    const targets = [thread('oc_a'), thread('oc_b')];
+    const rejected = resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-3-pro', {
+        oc_a: { antigravity: 'gemini-4-neon' },
+        oc_b: { antigravity: 'gemini-helium-low' },
+      }),
+      targets,
+    );
+    expect(rejected.reasoningEffort).toBeUndefined();
+    expect(rejected.warnings[0]).toContain('gemini-helium-low');
+
+    expect(resolveScheduleModelOverride(
+      { reasoningEffort: 'high' },
+      bot('gemini-3-pro', {
+        oc_a: { antigravity: 'gemini-4-neon' },
+        oc_b: { antigravity: 'gemini-3-pro' },
+      }),
+      targets,
+    )).toEqual({ reasoningEffort: 'high', warnings: [] });
+  });
+
+  it('keeps an explicit task model ahead of the group default', () => {
+    expect(resolveScheduleModelOverride(
+      { model: 'gemini-3-pro', reasoningEffort: 'high' },
+      bot('gemini-helium-low', { oc_a: { antigravity: 'gemini-helium-low' } }),
+      [thread('oc_a')],
+    )).toEqual({ model: 'gemini-3-pro', reasoningEffort: 'high', warnings: [] });
+  });
+});
