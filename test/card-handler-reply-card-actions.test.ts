@@ -377,6 +377,17 @@ beforeEach(() => {
 
 // ─── toggle gate ──────────────────────────────────────────────────────────
 
+it('routes a Secretary review callback with its original operator and DM envelope', async () => {
+  const value = { action: 'secretary_review', choice: 'send', requestId: 'a'.repeat(24), proof: 'b'.repeat(16) };
+  const context = { open_message_id: 'om_review', open_chat_id: 'oc_dm' };
+  const operator = { open_id: 'ou_owner', union_id: 'on_owner' };
+  const secretaryReviewAction = vi.fn(async () => ({ toast: { type: 'info' } }));
+  await handleCardAction({ context, operator, action: { value } }, { ...depsWith(undefined), secretaryReviewAction }, LARK_APP_ID);
+  expect(secretaryReviewAction).toHaveBeenCalledWith(expect.objectContaining({
+    context: expect.objectContaining(context), operator: expect.objectContaining(operator), action: expect.objectContaining({ value }),
+  }), LARK_APP_ID);
+});
+
 describe('reply_card_menu toggle gate', () => {
   it.each(['terminal', 'model', 'close'])('refuses option %s with a toast when the toggle is off', async (option) => {
     const ds = makeDs();
