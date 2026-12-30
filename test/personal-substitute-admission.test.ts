@@ -221,6 +221,52 @@ describe('personal substitute admission source freeze', () => {
     }
   });
 
+  it('forces the ownerBang command onto the read-only lane and freezes the policy flag', async () => {
+    const bang = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    bang.sessionLane = 'read-only';
+    bang.ownerPolicy = { personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner_a' } };
+    bang.personalEvidence = {
+      ...bang.personalEvidence!,
+      targetMentioned: false,
+      gateText: '!do something',
+      ownerBang: true,
+    };
+    const settings: Partial<PersonalSubstituteGlobalConfig> = {
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+    };
+    const result = await admit(bang, mode(true, settings));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('read-only');
+    expect(result.trigger.readOnly).toEqual({ external: false });
+    expect(result.trigger.ownerPolicy).toMatchObject({ ownerBang: true, transport: 'platform' });
+  });
+
+  it('revalidates the ownerBang flag against the live config after trust lookup', async () => {
+    const bang = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    bang.sessionLane = 'read-only';
+    bang.ownerPolicy = { personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner_a' } };
+    bang.personalEvidence = {
+      ...bang.personalEvidence!,
+      targetMentioned: false,
+      gateText: '!do something',
+      ownerBang: true,
+    };
+    const bangSettings: Partial<PersonalSubstituteGlobalConfig> = {
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+    };
+    // Removing the bang scope keeps the ordinary no-mention path admissible,
+    // so the consistency guard (not a gate reason) is what must reject.
+    const relaxed: Partial<PersonalSubstituteGlobalConfig> = {
+      ...bangSettings, ownerBangChats: [], requireMention: false, groupRequirePrefix: false,
+    };
+    let calls = 0;
+    const result = await admit(bang, () =>
+      mode(true, ++calls === 1 ? bangSettings : relaxed));
+    expect(result.rejection).toBe('personal_policy_changed');
+  });
+
   it('keeps external owner turns read-only and never trusts display-name evidence', async () => {
     const externalOwner = await admit(
       personalTrigger({ openId: 'ou_owner_a', senderType: 'user' }),
