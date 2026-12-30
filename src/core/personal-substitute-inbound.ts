@@ -9,6 +9,8 @@ import {
   isPersonalSubstituteOwnerMessage,
   isPersonalSubstituteOwnerOutboundEcho,
   notePersonalSubstituteOwnerSpokeAliases,
+  getPersonalSubstituteOwnerPresenceObservation,
+  recordPersonalSubstituteOwnerPresenceObservation,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
 } from '../services/personal-substitute-state-store.js';
@@ -618,12 +620,19 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const nativeP2pSelfPresence = input.unprefixedRequest && message.ownerSelfChat
       ? dedup.nativePresence(resolvedChatId, resolvedMessageId)
       : undefined;
-    const nativeGroupSelfPresence = input.nativeGroup === true && ownerSender
-      ? {
-        at: Math.max(0, Math.min(now, Number.isFinite(message.createdAtMs) ? message.createdAtMs : now)),
-        previous: ownerSpokeAt,
-      }
-      : undefined;
+    let nativeGroupSelfPresence: { at: number; previous?: number } | undefined;
+    let nativeGroupPresenceToRecord: { at: number; previous?: number } | undefined;
+    if (input.nativeGroup === true && ownerSender) {
+      const at = Math.max(0, Math.min(
+        now,
+        Number.isFinite(message.createdAtMs) ? message.createdAtMs : now,
+      ));
+      const existing = getPersonalSubstituteOwnerPresenceObservation(
+        larkAppId, chatIds, resolvedMessageId,
+      );
+      nativeGroupSelfPresence = existing ?? { at, previous: ownerSpokeAt };
+      if (!existing) nativeGroupPresenceToRecord = nativeGroupSelfPresence;
+    }
     const selfPresence = nativeP2pSelfPresence ?? nativeGroupSelfPresence;
     const gate = evaluatePersonalSubstituteGate({
       mode,
@@ -659,6 +668,16 @@ export function admitPersonalSubstituteInboundMessage(input: {
       const spokeAt = Number.isFinite(message.createdAtMs) ? message.createdAtMs : now;
       if (deps.noteOwnerSpoke) deps.noteOwnerSpoke(chatIds, spokeAt);
       else notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
+      if (nativeGroupPresenceToRecord) {
+        recordPersonalSubstituteOwnerPresenceObservation(
+          larkAppId,
+          chatIds,
+          resolvedMessageId,
+          nativeGroupPresenceToRecord.at,
+          nativeGroupPresenceToRecord.previous,
+          now,
+        );
+      }
     }
     if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };
     if (!withinActiveScope) {
