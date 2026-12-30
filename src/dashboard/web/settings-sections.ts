@@ -86,6 +86,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     'settings.personalSubstituteTransportGroup',
     'settings.personalSubstituteInbound',
     'settings.personalSubstituteChatScope',
+    'settings.personalSubstituteOwnerDmStreamingCard',
     'settings.personalSubstituteTriggerPrefixes',
     'settings.personalSubstituteDutyEnabled',
     'settings.personalSubstitutePresence',

@@ -844,6 +844,7 @@ import {
   migrateMojoSessionIdentities,
   mojoLivePatchForSession,
   idleCardLabel,
+  streamCardLabel,
   dshRuntimeForSession,
   recordTurnExplicitMention,
   pruneSteerFanoutState,
@@ -1700,6 +1701,7 @@ import {
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteNativeGroupActive,
 } from './core/personal-substitute-config.js';
+import { freezePersonalSubstituteOwnerDmCardContext } from './core/personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
 import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
 import {
@@ -5995,6 +5997,8 @@ async function prepareSubstituteModeAdmission(
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
         ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
       },
+      ...(freezePersonalSubstituteOwnerDmCardContext(trigger)
+        ? { ownerDmCard: freezePersonalSubstituteOwnerDmCardContext(trigger) } : {}),
     } : {}),
     ...(mode?.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
     ...(trigger.personalEvidence?.bridge ? {
@@ -9830,7 +9834,7 @@ function runIdleAutoCompact(): void {
  */
 // The re-fork branches cannot call this (no live card to freeze) and share
 // core/refork-turn-start.ts instead: keep worker-independent steps in both.
-function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { unattended?: boolean; preserveIdleCompactRetry?: boolean } = {}): void {
+export function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { unattended?: boolean; preserveIdleCompactRetry?: boolean } = {}): void {
   noteTurnStarted(ds, turnId);
   // The previous turn's「下一步」row stops being the last card's.
   noteReplyCardTurnStarted(ds, turnId);
@@ -9870,6 +9874,10 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
     const prevMode = ds.displayMode ?? 'hidden';
     const previousCodexTierBadge = codexServiceTierBadge(effectiveCliId, ds.codexServiceTier);
     const previousIdleLabel = idleCardLabel(ds);
+    const previousStreamLabel = ds.personalOwnerDmDelivery
+      && ds.personalOwnerDmDelivery.turnId === ds.currentTurnId
+      ? streamCardLabel(ds)
+      : previousIdleLabel;
     const frozenCard = buildStreamingCard(
       streamingCardSession(ds), sessionAnchorId(ds), readUrl, prevTitle,
       ds.lastScreenContent ?? '', previousStatus, effectiveCliId,
@@ -9882,7 +9890,7 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
       previousCodexTierBadge,
       // A silently-closed previous turn freezes with its honest label
       // (「已处理 · 判定无需回复」/ transcript 模式「已完成」), not a misleading 「等待输入」.
-      previousIdleLabel,
+      previousStreamLabel,
       dshRuntimeForSession(ds),
       resolveHiddenStreamingCardButtons(getBot(ds.larkAppId).config),
       false,
@@ -9912,6 +9920,12 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
         ...(previousCodexTierBadge ? { codexServiceTierBadge: previousCodexTierBadge } : {}),
         // 新字段 idleLabel 为准；'silent' 同时写旧字段 silentIdle，旧版 daemon 读盘不退化。
         ...(previousIdleLabel ? { idleLabel: previousIdleLabel } : {}),
+        ...(ds.personalOwnerDmDelivery && ds.personalOwnerDmDelivery.turnId === ds.currentTurnId
+          ? { ownerDelivery: {
+              status: ds.personalOwnerDmDelivery.status,
+              ...(ds.personalOwnerDmDelivery.reason ? { reason: ds.personalOwnerDmDelivery.reason } : {}),
+            } }
+          : {}),
         ...(previousIdleLabel === 'silent' ? { silentIdle: true } : {}),
       });
       saveFrozenCards(ds.session.sessionId, ds.frozenCards);
@@ -9923,6 +9937,7 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
   ds.messageListenerCompletedTurnId = undefined;
   ds.silentIdleTurnId = undefined;
   ds.completedIdleTurnId = undefined;
+  ds.personalOwnerDmDelivery = undefined;
   ds.failedIdleTurnId = undefined;
   // Lineage anchor for the deliberate-silence label: a turn_terminal that lands
   // AFTER this point belongs to an older turn (type-ahead admits the follow-up
@@ -36910,6 +36925,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // substitute session. Topic-group substitute sessions (#475) are thread-scope
   // and keep their normal streaming card — no compensation needed there.
   const shouldSendSubstituteControlCard = substituteTrigger
+    && substituteTrigger.personalSubstitute !== true
     && scope === 'chat'
     && !(ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true)
     && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
@@ -41323,6 +41339,7 @@ async function handleThreadReplyAdmittedInner(
     // chat-scope only — see the handleNewTopic twin above (topic substitute
     // sessions keep their streaming card, no control-card compensation).
     const shouldSendSubstituteControlCard = substituteTrigger
+      && substituteTrigger.personalSubstitute !== true
       && scope === 'chat'
       && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
       && !session.substituteControlCardSent;

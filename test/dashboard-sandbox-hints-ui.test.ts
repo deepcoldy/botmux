@@ -481,7 +481,24 @@ describe('CardBehaviorSection — dynamic single card under a sandbox', () => {
   const blocked = (view: TestRenderer.ReactTestRenderer) =>
     view.root.findAll(node => typeof node.type === 'string' && node.props['data-reply-card-sandbox-blocked'] !== undefined);
 
+  it('shows the forced fallback for the current config without changing the unified example', () => {
+    const view = render({ cliId: 'codex', sandboxMode: 'off', sandboxEnvForce: 'oncall', replyCardMode: 'unified' });
+    expect(blocked(view)).toHaveLength(1);
+    expect(view.root.findAllByProps({ children: t('botDefaults.replyCardUnifiedDescription') })).toHaveLength(0);
+    const example = view.root.findByProps({ 'data-card-example': '' });
+    expect(example.findByProps({ 'data-example-reply': 'new' })).toBeDefined();
+    act(() => example.findByType('select').props.onChange({ currentTarget: { value: 'unified' } }));
+    expect(example.findByProps({ 'data-example-reply': 'updated' })).toBeDefined();
+  });
+
+  it('still describes unified replies without a sandbox', () => {
+    const view = render({ cliId: 'codex', sandboxMode: 'off', replyCardMode: 'unified' });
+    expect(view.root.findAllByProps({ children: t('botDefaults.replyCardUnifiedDescription') })).toHaveLength(1);
+  });
+
   it.each([
+    [{ sandboxMode: 'off' as const, effectiveSandboxMode: 'scratch' as const }],
+    [{ sandboxMode: 'off' as const, sandboxEnvForce: 'oncall' as const, localSandboxApplies: false, effectiveSandboxMode: 'off' as const }],
     [{ sandboxMode: 'oncall' as const }],
     [{ sandboxMode: 'scratch' as const }],
     [{ sandbox: true }],
@@ -492,6 +509,7 @@ describe('CardBehaviorSection — dynamic single card under a sandbox', () => {
 
   it.each([
     [{ sandboxMode: 'off' as const }],
+    [{ sandboxMode: 'readonly' as const, effectiveSandboxMode: 'readonly' as const }],
     [{}],
   ])('%j shows nothing extra', (over) => {
     expect(blocked(render(over))).toHaveLength(0);

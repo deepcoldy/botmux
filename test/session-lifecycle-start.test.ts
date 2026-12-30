@@ -382,7 +382,7 @@ import { prepareFollowUpReforkInput } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import { botLocale, t as tr } from '../src/i18n/index.js';
-import { invalidateGlobalConfigCache, readGlobalConfig } from '../src/global-config.js';
+import { invalidateGlobalConfigCache, readGlobalConfig, writePersonalSubstituteConfig } from '../src/global-config.js';
 import { setLinkRefRuntime, type LinkRefRuntime } from '../src/services/link-ref-runtime.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { retireCodexAppDispatchAfterBackingMissing } from '../src/utils/codex-app-dispatch-ledger.js';
@@ -15440,6 +15440,7 @@ describe('folded-turn reply relay', () => {
     config.session.dataDir = backgroundDataDir;
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     config.session.dataDir = previousDataDir;
     rmSync(backgroundDataDir, { recursive: true, force: true });
   });
@@ -15501,6 +15502,48 @@ describe('folded-turn reply relay', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'absorbed_reply_delivered', turnId: 'om_task', replyUuid: 'om_task-a1',
     }));
+  });
+
+  it('never posts standalone Antigravity progress or follow-up cards for a personal substitute turn', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(backgroundDataDir, 'config.json'));
+    const owner = 'ou_personal_antigravity_owner';
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_antigravity',
+      transport: 'platform',
+      targets: [{ openId: owner }],
+    });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      cliId: 'antigravity', larkAppId: 'cli_antigravity', followUpReply: true,
+    }));
+    const policy = { personal: true, personalOwner: { openId: owner } };
+    const sessionReply = vi.fn(async () => 'om_source_forbidden');
+    const { worker } = forkWithReply({
+      larkAppId: 'cli_antigravity',
+      session: {
+        ...makeDs().session,
+        cliId: 'antigravity',
+        replyTargets: {
+          om_task: { updatedAt: new Date().toISOString(), substituteOwnerPolicy: policy },
+          om_followup: { updatedAt: new Date().toISOString(), substituteOwnerPolicy: policy },
+        },
+      },
+    }, sessionReply);
+    sessionReply.mockClear();
+
+    worker.emit('message', { ...reply('om_task', 'PRIVATE PROGRESS'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    worker.emit('message', { ...reply('om_followup', 'PRIVATE FOLLOW UP'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sessionReply).not.toHaveBeenCalled();
+    for (const [turnId, replyUuid] of [['om_task', 'om_task-a1'], ['om_followup', 'om_followup-a1']]) {
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', turnId, replyUuid,
+      }));
+    }
+    expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
   });
 
   it('stops retrying an ordinary Antigravity progress reply once followUpReply is turned off', async () => {

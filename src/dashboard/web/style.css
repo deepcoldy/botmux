@@ -6999,6 +6999,27 @@ dialog.onboarding-dialog::backdrop {
   font-size: 12px;
 }
 
+/* 成员权限面板是网格子项。长 open_id 和机器人名称不能把整列撑出抽屉。 */
+#g-drawer .g-member-access,
+#g-drawer .g-member-access [data-action="bot-switch"] {
+  min-width: 0;
+}
+
+#g-drawer [data-member-row] .checkbox-row-main {
+  flex-wrap: wrap;
+}
+
+#g-drawer [data-member-row] .checkbox-row-main :is(strong, small) {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#g-drawer [data-member-row] > button {
+  flex: none;
+  white-space: nowrap;
+}
+
 /* 概览矩阵 */
 #g-drawer .g-matrix-wrap {
   overflow: auto;
@@ -7250,6 +7271,22 @@ dialog.onboarding-dialog::backdrop {
   }
   #g-drawer .g-manage-body {
     padding: 12px 14px 16px;
+  }
+  /* 首列留给勾选圆点，成员信息占满余宽，操作按钮并排放到下一行。 */
+  #g-drawer [data-member-row] {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    justify-items: start;
+    width: 100%;
+    margin-block: 6px;
+    padding-block: 8px;
+    border-radius: var(--radius-lg);
+  }
+  #g-drawer [data-member-row] .checkbox-row-main {
+    grid-column: 2 / -1;
+  }
+  #g-drawer [data-member-row] > button:first-of-type {
+    grid-column: 2;
   }
   #g-drawer .g-bots-panel:not([hidden]) {
     grid-template-columns: minmax(0, 1fr);

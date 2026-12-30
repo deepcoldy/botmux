@@ -130,6 +130,25 @@ describe('AI Twin settings visual evidence', () => {
         await expect.poll(() => format.inputValue({ timeout: 5000 })).toBe(expected);
       };
       await load('post', true);
+      for (const enabled of [false, true]) {
+        await openAdvanced(page);
+        const ownerCard = page.locator('[data-action="personal-substitute-owner-dm-streaming-card"]');
+        await ownerCard.scrollIntoViewIfNeeded();
+        await expect.poll(() => ownerCard.isChecked()).toBe(!enabled);
+        expect(await page.locator('[data-action="personal-substitute-disable-control-card"]').count()).toBe(0);
+        await ownerCard.evaluate((element: HTMLInputElement) => element.click());
+        await expect.poll(() => ownerCard.isChecked()).toBe(enabled);
+        await closeAdvanced(page);
+        const [saved] = await Promise.all([
+          page.waitForResponse(r => r.url() === base + '/api/settings' && r.request().method() === 'PUT'),
+          page.getByTestId('personal-substitute-save').click({ timeout: 5000 }),
+        ]);
+        expect(saved.status(), (await saved.json()).error).toBe(200);
+        const persisted = JSON.parse(readFileSync(config, 'utf8')).personalSubstitute;
+        expect(persisted.ownerDmStreamingCard).toBe(enabled);
+        expect(persisted.disableControlCard).toBe(!enabled);
+        await load('post');
+      }
       await openAdvanced(page);
       expect(await reminder.inputValue()).toBe('0');
       await reminder.fill('7201');
@@ -314,6 +333,16 @@ describe('AI Twin settings visual evidence', () => {
 
       const dialog = await openAdvanced(page);
       expect(await page.getByTestId('personal-substitute-guest-policy').count()).toBe(1);
+      const ownerCard = page.locator('[data-action="personal-substitute-owner-dm-streaming-card"]');
+      await ownerCard.scrollIntoViewIfNeeded();
+      await expect.poll(() => ownerCard.isChecked()).toBe(true);
+      expect(await page.locator('[data-action="personal-substitute-disable-control-card"]').count()).toBe(0);
+      if (output) {
+        await dialog.locator('fieldset[data-group="scopes"]').screenshot({
+          path: join(output, `ai-twin-owner-dm-card-${theme}.png`),
+          animations: 'disabled',
+        });
+      }
       await expect.poll(() => page.locator('[data-testid="personal-substitute-custom-prompt"]').inputValue())
         .toBe('仅回答已确认的事实；不确定时明确说明，不替本人作承诺。');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-duty-until"]').inputValue()).not.toBe('');
