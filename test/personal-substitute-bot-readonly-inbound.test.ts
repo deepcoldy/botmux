@@ -266,6 +266,21 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     expect(ctx.botReadOnlySender).toEqual({ openId: COLLEAGUE, senderType: 'user' });
   });
 
+  it('keeps legacy sandbox readonly evidence on native group ingress', async () => {
+    const { ctx } = await deliver(
+      groupMessage(COLLEAGUE),
+      { nativeGroup: true, self: { openId: OWNER } },
+      // Native group is deliberately unavailable on the explicit plugin lane.
+      { inboundTransport: undefined },
+    );
+    expect(ctx.nativeGroupSubstituteInbound).toBe(true);
+    expect(ctx.botReadOnly).toMatchObject({ active: true, readOnly: true, lane: 'read-only' });
+    expect(ctx.botReadOnlySender).toEqual({ openId: COLLEAGUE, senderType: 'user' });
+    prepareTriggerLikeDaemon(ctx);
+    const gate = loadAdmissionGate();
+    expect(gate.validate(ctx, undefined, ctx.substituteTrigger)).toBeUndefined();
+  });
+
   it('does not mark an owner bridge turn read-only under the legacy sandbox floor', async () => {
     const { ctx } = await deliver(groupMessage(OWNER));
     expect(ctx.botReadOnly).toMatchObject({ readOnly: false, lane: 'unrestricted' });
@@ -342,7 +357,10 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     expect(restoredAnchor).toBe(
       botReadOnlySessionRoutingAnchor(first.ctx.anchor, first.ctx.botReadOnly.lane),
     );
-    const second = await deliver(dmMessage(sender, { native: true }), context, {}, options);
+    // An ordinary native direct-P2P follow-up has no root. It must still reuse
+    // the durable chat-scoped lane after a restart instead of opening a session.
+    const followup = dmMessage(sender, { native: true });
+    const second = await deliver(followup, context, {}, options);
 
     expect(newTopicCount).toBe(1);
     expect(threadReply).toHaveBeenCalledTimes(1);

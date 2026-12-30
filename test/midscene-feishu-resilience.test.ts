@@ -4,6 +4,7 @@ import { BoundedSerialQueue } from './e2e-browser/load-queue.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import {
   closePageContextBounded,
+  DIRECT_START_LABEL,
   ensureMessengerVisionReady,
   isFeishuLoginUrl,
   isOnMessengerTarget,
@@ -600,6 +601,70 @@ describe('closed view recovery', () => {
         throw navigationError;
       },
     })).rejects.toBe(navigationError);
+  });
+});
+
+describe('reply wait vision budget', () => {
+  it('aborts a vision-only repo-card click at the shared reply deadline', async () => {
+    const anchor = 'e2e-vision-deadline-1234567890123';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const button = {
+      boundingBox: async () => null,
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {},
+    };
+    const locator = (onVisible: () => boolean, count: number): any => ({
+      count: async () => count,
+      nth: () => ({ ...button, isVisible: async () => onVisible() }),
+      last: () => ({ scrollIntoViewIfNeeded: async () => {} }),
+    });
+    const page = {
+      locator: (selector: string) => {
+        if (selector !== 'body') throw new Error(`unexpected locator: ${selector}`);
+        return { innerText: async () => anchor };
+      },
+      getByText: (selector: unknown) => {
+        const directStart = selector === DIRECT_START_LABEL;
+        return locator(() => {
+          if (!directStart) return false;
+          // Once the vision fallback is reached, no reply budget remains. The
+          // abort timer must therefore fire immediately instead of letting the
+          // action's own planning cycle outlive the wait.
+          if (now > 45_000) now = 90_000;
+          return true;
+        }, directStart || typeof selector === 'string' ? 1 : 0);
+      },
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      mouse: { move: async () => {}, wheel: async () => {}, click: async () => {} },
+      waitForTimeout: async (ms: number) => { now += ms; },
+      isClosed: () => false,
+    } as any;
+    let signal: AbortSignal | undefined;
+    const agent = {
+      aiAct: vi.fn((_prompt: string, options?: { abortSignal?: AbortSignal }) => {
+        signal = options?.abortSignal;
+        return new Promise<never>((_, reject) => {
+          const fallback = setTimeout(() => reject(new Error('planning cycle limit')), 20);
+          signal?.addEventListener('abort', () => {
+            clearTimeout(fallback);
+            reject(signal.reason);
+          }, { once: true });
+        });
+      }),
+      recordToReport: vi.fn(async () => {}),
+    } as any;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const outcome = await waitForReplyLine(page, `ACK-${anchor} reply`, {
+      timeoutMs: 90_000,
+      agent,
+    }).then(() => 'resolved' as const, (error: unknown) => error);
+
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toContain('within 90000ms');
+    expect(agent.aiAct).toHaveBeenCalledOnce();
+    expect(signal?.aborted).toBe(true);
   });
 });
 

@@ -117,7 +117,11 @@ import {
   initWorkerPool,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
-import { __resetPrincipalLaneAdmissions } from '../src/core/principal-lane-admission.js';
+import {
+  __resetPrincipalLaneAdmissions,
+  principalLanePendingAdmissionKey,
+  withPrincipalLaneAdmission,
+} from '../src/core/principal-lane-admission.js';
 import {
   activeSessionKey,
   sessionKey,
@@ -615,29 +619,63 @@ describe('principal lane production live acceptance', () => {
     }
   });
 
-  it('leaves the chat admission key free for a replacement source after a stale first read (#6834)', async () => {
+  function replaceSourceInChat(): DaemonSession {
     const key = sessionKey(chatId, appId);
-    const spy = duringSourceHydration(() => {
-      sessionStore.closeSession(sourceDs.session.sessionId, { cleanupBridgeMarkers: false });
-      activeSessions.delete(key);
-      const next = sessionStore.createSession(
-        chatId, 'om_new_source', 'replacement', 'group', 'chat', { source: 'ordinary-feishu' },
-      );
-      Object.assign(next, {
-        larkAppId: appId, ownerOpenId: 'ou_a', ownerUnionId: 'on_a',
-        creatorOpenId: 'ou_a', lastCallerOpenId: 'ou_a', workingDir: repo, workerGeneration: 1,
-      });
-      sessionStore.updateSession(next);
-      activeSessions.set(key, sourceDaemonSession(next));
+    sessionStore.closeSession(sourceDs.session.sessionId, { cleanupBridgeMarkers: false });
+    activeSessions.delete(key);
+    const next = sessionStore.createSession(
+      chatId, 'om_new_source', 'replacement', 'group', 'chat', { source: 'ordinary-feishu' },
+    );
+    Object.assign(next, {
+      larkAppId: appId, ownerOpenId: 'ou_a', ownerUnionId: 'on_a',
+      creatorOpenId: 'ou_a', lastCallerOpenId: 'ou_a', workingDir: repo, workerGeneration: 1,
     });
+    sessionStore.updateSession(next);
+    const replacement = sourceDaemonSession(next);
+    activeSessions.set(key, replacement);
+
+    return replacement;
+  }
+
+  it('leaves the chat admission key free for a replacement source after a stale first read (#6834)', async () => {
+    const spy = duringSourceHydration(replaceSourceInChat);
     try {
       await dispatch('a', 'om_stale_first');
       expect(mocks.workerInputs).toEqual([]);
-      await dispatch('a', 'om_fresh_first');
+      // Keep the retired queue busy so idle rebinding cannot conceal an
+      // alias published before the stale hydration was rejected.
+      const retired = principalLanePendingAdmissionKey({
+        larkAppId: appId,
+        sourceSessionId: sourceDs.session.sessionId,
+        principalKey: sourceDs.session.principalLane!.principalKey,
+      });
+      await withPrincipalLaneAdmission(retired, () => dispatch('a', 'om_fresh_first'));
       expect(mocks.workerInputs.map(row => row.turnId)).toEqual(['om_fresh_first']);
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it.each([false, true])('keeps turns in order after replacing a bound source in the same chat (ready=%s)', async ready => {
+    const initial = `om_before_close_${ready}`;
+    await dispatch('a', initial);
+    expect(sourceDs.activeInteractiveTurn?.turnId).toBe(initial);
+
+    const replacement = replaceSourceInChat();
+    const replacementId = replacement.session.sessionId;
+    if (ready) {
+      const result = sessionStore.bootstrapPrincipalLaneSourceForIngress({
+        sourceSessionId: replacementId, caller: { kind: 'union', senderType: 'user', unionId: 'on_a' },
+      });
+      expect(result.status).toBe('ready');
+    }
+
+    const turns = Array.from({ length: 5 }, (_, i) => `om_after_close_${ready}_${i}`);
+    await Promise.all(turns.map(id => dispatch('a', id)));
+    expect(mocks.workerInputs.map(row => row.turnId)).toEqual([initial, turns[0]]);
+    expect(replacement.activeInteractiveTurn?.turnId).toBe(turns[0]);
+    expect(replacement.session.sessionId).toBe(replacementId);
+    expect(replacement.session.principalLaneQueuedTurns?.map(row => row.turnId)).toEqual(turns.slice(1));
   });
 
   it('drives the real live handler through durable B/C lanes and isolated worker turns', async () => {

@@ -35,10 +35,15 @@ import {
   type LoadedAuthorizedV3Run,
 } from '../../workflows/v3/run-envelope.js';
 import { materialize } from '../../workflows/v3/state.js';
+import {
+  LARK_CODE_MESSAGE_UPDATE_EXPIRED,
+  extractLarkBusinessCode,
+} from './lark-errors.js';
 
 export const V3_PROGRESS_SIDECAR = 'lark-progress-card.json';
 const SIDECAR_SCHEMA_VERSION = 1 as const;
 const LARK_DEDUPE_WINDOW_MS = 60 * 60 * 1_000;
+const DEFAULT_MAX_EXPIRED_ROLLOVERS = 16;
 
 type ProgressTarget = { kind: 'reply' | 'chat'; id: string };
 type DeliveryState = 'pending' | 'active' | 'freeze_pending' | 'frozen' | 'withdrawn' | 'uncertain';
@@ -52,6 +57,7 @@ export interface V3ProgressCardSidecar {
   delivery: DeliveryState;
   messageId?: string;
   createdAt: string;
+  rolloverCount?: number;
   lastProjection?: {
     journalEventCount: number;
     cardSha256: string;
@@ -82,6 +88,7 @@ export interface V3ProgressCardManagerDeps {
   onError?: (runId: string, error: unknown) => void;
   now?: () => Date;
   pollIntervalMs?: number;
+  maxExpiredRollovers?: number;
 }
 
 interface RefreshState {
@@ -218,10 +225,19 @@ export class V3ProgressCardManager {
       ? { kind: 'reply', id: binding.rootMessageId }
       : { kind: 'chat', id: binding.chatId };
     const sidecarPath = join(runDir, V3_PROGRESS_SIDECAR);
-    const expectedUuid = deliveryUuid(runId, binding.larkAppId, target);
 
     return withFileLock(sidecarPath, async () => {
       let sidecar = await readSidecar(sidecarPath, runId);
+      // A pending sidecar loaded from disk means an earlier invocation may
+      // already have committed a different card body under the same UUID.
+      // A newly-created pending intent below has no such uncertainty.
+      const reconcilePendingAfterSend = sidecar?.delivery === 'pending';
+      const expectedUuid = deliveryUuid(
+        runId,
+        binding.larkAppId,
+        target,
+        sidecar?.rolloverCount ?? 0,
+      );
       if (sidecar) assertSidecarIdentity(sidecar, runId, binding.larkAppId, target, expectedUuid);
 
       // A terminal action owns the card from this point on. Check it before
@@ -290,32 +306,43 @@ export class V3ProgressCardManager {
         await writeSidecar(sidecarPath, sidecar);
       }
 
-      if (sidecar.delivery === 'pending') {
-        if (now.getTime() - Date.parse(sidecar.createdAt) >= LARK_DEDUPE_WINDOW_MS) {
-          sidecar = { ...sidecar, delivery: 'uncertain' };
-          await writeSidecar(sidecarPath, sidecar);
+      const deliverPending = async (
+        pendingSidecar: V3ProgressCardSidecar,
+        reconcileAfterSend: boolean,
+      ): Promise<boolean> => {
+        if (now.getTime() - Date.parse(pendingSidecar.createdAt) >= LARK_DEDUPE_WINDOW_MS) {
+          await writeSidecar(sidecarPath, { ...pendingSidecar, delivery: 'uncertain' });
           return false;
         }
         try {
           const messageId = target.kind === 'reply'
-            ? await this.deps.transport.reply(binding.larkAppId, target.id, cardJson, sidecar.deliveryUuid)
-            : await this.deps.transport.send(binding.larkAppId, target.id, cardJson, sidecar.deliveryUuid);
+            ? await this.deps.transport.reply(binding.larkAppId, target.id, cardJson, pendingSidecar.deliveryUuid)
+            : await this.deps.transport.send(binding.larkAppId, target.id, cardJson, pendingSidecar.deliveryUuid);
           assertMessageId(messageId);
-          sidecar = {
-            ...sidecar,
+          if (reconcileAfterSend) {
+            // Feishu UUID dedupe returns the original message id without
+            // applying a changed retry body. Reconcile before checkpointing:
+            // finalize() returning true must prove the visible card is current.
+            await this.deps.transport.patch(binding.larkAppId, messageId, cardJson);
+          }
+          await writeSidecar(sidecarPath, {
+            ...pendingSidecar,
             delivery: 'active',
             messageId,
             lastProjection: projectionCheckpoint(events.length, cardSha256, now),
-          };
-          await writeSidecar(sidecarPath, sidecar);
+          });
           return true;
         } catch (err) {
           if (isWithdrawnError(err)) {
-            await writeSidecar(sidecarPath, { ...sidecar, delivery: 'withdrawn' });
+            await writeSidecar(sidecarPath, { ...pendingSidecar, delivery: 'withdrawn' });
             return false;
           }
           throw err;
         }
+      };
+
+      if (sidecar.delivery === 'pending') {
+        return deliverPending(sidecar, reconcilePendingAfterSend);
       }
 
       assertMessageId(sidecar.messageId);
@@ -326,6 +353,30 @@ export class V3ProgressCardManager {
         if (isWithdrawnError(err)) {
           await writeSidecar(sidecarPath, { ...sidecar, delivery: 'withdrawn' });
           return false;
+        }
+        if (isUpdateExpiredError(err)) {
+          const maxRollovers = resolveMaxExpiredRollovers(this.deps.maxExpiredRollovers);
+          const currentRollover = sidecar.rolloverCount ?? 0;
+          if (currentRollover >= maxRollovers) {
+            this.stop(runId);
+            await writeSidecar(sidecarPath, { ...sidecar, delivery: 'uncertain' });
+            throw new Error(
+              `v3 progress card exceeded max expired rollovers (${maxRollovers}) for ${runId}`,
+            );
+          }
+          const nextRollover = currentRollover + 1;
+          const rolledSidecar: V3ProgressCardSidecar = {
+            schemaVersion: SIDECAR_SCHEMA_VERSION,
+            runId,
+            larkAppId: binding.larkAppId,
+            target,
+            deliveryUuid: deliveryUuid(runId, binding.larkAppId, target, nextRollover),
+            delivery: 'pending',
+            createdAt: now.toISOString(),
+            rolloverCount: nextRollover,
+          };
+          await writeSidecar(sidecarPath, rolledSidecar);
+          return deliverPending(rolledSidecar, false);
         }
         throw err;
       }
@@ -346,9 +397,16 @@ function projectionCheckpoint(
   return { journalEventCount, cardSha256, patchedAt: now.toISOString() };
 }
 
-function deliveryUuid(runId: string, larkAppId: string, target: ProgressTarget): string {
+function deliveryUuid(
+  runId: string,
+  larkAppId: string,
+  target: ProgressTarget,
+  rolloverCount = 0,
+): string {
+  const parts = ['v3-progress-card:v1', runId, larkAppId, target.kind, target.id];
+  if (rolloverCount > 0) parts.push(`rollover:${rolloverCount}`);
   return createHash('sha256')
-    .update(['v3-progress-card:v1', runId, larkAppId, target.kind, target.id].join('\0'))
+    .update(parts.join('\0'))
     .digest('hex')
     .slice(0, 40);
 }
@@ -386,7 +444,7 @@ function validateSidecar(raw: unknown, expectedRunId: string): V3ProgressCardSid
   const item = raw as Record<string, unknown>;
   const allowed = new Set([
     'schemaVersion', 'runId', 'larkAppId', 'target', 'deliveryUuid', 'delivery',
-    'messageId', 'createdAt', 'lastProjection',
+    'messageId', 'createdAt', 'rolloverCount', 'lastProjection',
   ]);
   if (Object.keys(item).some((key) => !allowed.has(key))) throw new Error('v3 progress sidecar has unknown fields');
   if (item.schemaVersion !== SIDECAR_SCHEMA_VERSION || item.runId !== expectedRunId) {
@@ -401,6 +459,14 @@ function validateSidecar(raw: unknown, expectedRunId: string): V3ProgressCardSid
   }
   if (typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt))) {
     throw new Error('v3 progress sidecar has invalid createdAt');
+  }
+  if (
+    item.rolloverCount !== undefined &&
+    (typeof item.rolloverCount !== 'number' ||
+      !Number.isInteger(item.rolloverCount) ||
+      item.rolloverCount < 0)
+  ) {
+    throw new Error('v3 progress sidecar has invalid rolloverCount');
   }
   const target = item.target as Record<string, unknown> | undefined;
   if (
@@ -510,4 +576,15 @@ export async function freezeV3ProgressCard(runDir: string): Promise<void> {
 
 function isWithdrawnError(err: unknown): boolean {
   return err instanceof Error && err.name === 'MessageWithdrawnError';
+}
+
+function isUpdateExpiredError(err: unknown): boolean {
+  const name = err && typeof err === 'object' ? (err as { name?: unknown }).name : undefined;
+  return name === 'MessageUpdateExpiredError'
+    || extractLarkBusinessCode(err) === LARK_CODE_MESSAGE_UPDATE_EXPIRED;
+}
+
+function resolveMaxExpiredRollovers(value: number | undefined): number {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value;
+  return DEFAULT_MAX_EXPIRED_ROLLOVERS;
 }

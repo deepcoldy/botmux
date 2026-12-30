@@ -269,14 +269,15 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
     // Release the delayed supervisor so it proceeds to claimFleetOwnership() + start().
     writeFileSync(gateFile, 'go');
 
-    // Wait for peer bot B to come online under the newly claimed supervisor.
-    const peerOnline = await waitFor(() => {
+    // The supervisor can publish a live PID before the child runs its first line.
+    const peerMarker = join(markerDir, 'spawn-1.log');
+    const peerReady = await waitFor(() => {
       const s = readFleetState(statePath);
       const b = s?.procs.find((p) => p.appId === appB);
-      return Boolean(s && s.supervisorPid === sup.pid && b?.status === 'online' && pidAlive(b.pid));
+      return Boolean(s && s.supervisorPid === sup.pid && b?.status === 'online' && pidAlive(b.pid)
+        && readMarkerLines(peerMarker).length > 0 && readFleetCommands(commandPath).length === 0);
     }, 10_000);
-    expect(peerOnline).toBe(true);
-    await delay(300);
+    expect(peerReady).toBe(true);
 
     // Bot A must NOT have been spawned at all; Bot B must be online.
     const stateAfterBoot = readFleetState(statePath)!;
@@ -287,7 +288,7 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
     expect(readMarkerLines(join(markerDir, 'spawn-0.log'))).toHaveLength(0);
     expect(rowB?.status).toBe('online');
     expect(pidAlive(rowB!.pid)).toBe(true);
-    expect(readMarkerLines(join(markerDir, 'spawn-1.log'))).toHaveLength(1);
+    expect(readMarkerLines(peerMarker)).toEqual([String(rowB!.pid)]);
     // Honored stop-bot command must be cleanly acknowledged once bot A is durably stopped.
     expect(readFleetCommands(commandPath)).toEqual([]);
 
@@ -299,10 +300,16 @@ describe('fleet stop-bot pre-claim bootstrap window & crash-safe drain (#5004)',
       state: 'started',
     });
 
+    const startedMarker = join(markerDir, 'spawn-0.log');
+    const started = await waitFor(
+      () => readMarkerLines(startedMarker).length > 0 && readFleetCommands(commandPath).length === 0,
+      10_000,
+    );
+    expect(started).toBe(true);
     const rowAAfterStart = readFleetState(statePath)!.procs.find((p) => p.appId === appA);
     expect(rowAAfterStart?.status).toBe('online');
     expect(pidAlive(rowAAfterStart!.pid)).toBe(true);
-    expect(readMarkerLines(join(markerDir, 'spawn-0.log'))).toHaveLength(1);
+    expect(readMarkerLines(startedMarker)).toEqual([String(rowAAfterStart!.pid)]);
     expect(readFleetCommands(commandPath)).toEqual([]);
 
     await stopChildCleanly(sup);

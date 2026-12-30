@@ -384,16 +384,24 @@ describe('migrateLegacyPtyConfigOnDisk', () => {
       await migrateLegacyPtyConfigAtStartup({
         retryDelaysMs: [100],
         schedule: (fn, ms) => { scheduled.push({ fn, ms }); },
-        lockOpts: { maxWaitMs: 20, pollMs: 5 },
+        lockOpts: { maxWaitMs: 20 },
       });
     });
 
     expect(scheduled).toHaveLength(1);
     expect(scheduled[0].ms).toBe(100);
-    // Once the lock is released, running the scheduled retry performs the migration.
+    expect(read()[0].backendType).toBe('pty');
+
+    // The timer callback starts the retry without awaiting its file I/O.
     scheduled[0].fn();
-    await new Promise(resolve => setTimeout(resolve, 100));
-    expect(read()[0].backendType).toBe('hc');
+    await vi.waitFor(() => {
+      expect(read()[0]).toMatchObject({ backendType: 'hc', backendTypeMigratedFrom: 'pty' });
+      expect(existsSync(`${botsPath}.lock`)).toBe(false);
+    }, { timeout: 3_000, interval: 20 });
+    // No post-retry schedule count here: the retry is fire-and-forget and the
+    // wait above only covers disk state + lock unlink, not the attempt's
+    // final settle (handle close). The single startup schedule is asserted
+    // above, and a successful attempt short-circuits before scheduling again.
   });
 });
 

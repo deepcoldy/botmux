@@ -29,7 +29,7 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, syml
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import {
   classifyBinaryInstall,
@@ -48,7 +48,15 @@ import {
 import { parseUpdateTarget } from '../src/core/update-check.js';
 import { standaloneSleep } from './helpers/standalone-sleep.js';
 import type { BinaryUpdateProgress } from '../src/core/binary-self-update.js';
-import { buildRestartLauncher, resolveStandaloneRestartExecutable, resolveRestartInvocation, verifyBinaryRestartTarget } from '../src/core/maintenance.js';
+import {
+  buildRestartLauncher,
+  probeBinaryRestartTargetVersion,
+  probeBinaryRestartTargetVersionAsync,
+  probeRestartTargetVersion,
+  resolveStandaloneRestartExecutable,
+  resolveRestartInvocation,
+  verifyBinaryRestartTarget,
+} from '../src/core/maintenance.js';
 import { tryResolveGlobalInstallPlan, formatGlobalInstallCommand, resolveAutoUpdateSupport } from '../src/utils/global-install.js';
 import { withFileLock, FileLockTimeoutError } from '../src/utils/file-lock.js';
 import { botmuxVersionAt, diskVersionAt } from '../src/utils/install-info.js';
@@ -830,13 +838,69 @@ describe('self-deployed release installation', () => {
     const pending = { target: strategy.target, version: '3.99.0' };
     // The untouched launcher forwards to the custom build, which reports 3.100.0:
     // a newer release landed out of band, so the restart proceeds on it.
+    expect(probeBinaryRestartTargetVersion(pending.target)).toBe('3.100.0');
     expect(verifyBinaryRestartTarget(pending)).toBe('3.100.0');
     writeFileSync(strategy.target, '#!/bin/sh\nprintf "3.98.0\\n"\n', { mode: 0o755 });
+    // The raw probe still reports an older executable so the maintenance tick can
+    // distinguish a confirmed rollback from an inconclusive execution failure.
+    expect(probeBinaryRestartTargetVersion(pending.target)).toBe('3.98.0');
     expect(() => verifyBinaryRestartTarget(pending)).toThrow(/版本校验/);
     writeFileSync(strategy.target, '#!/bin/sh\nprintf "3.99.0-canary.0\\n"\n', { mode: 0o755 });
     expect(() => verifyBinaryRestartTarget(pending)).toThrow(/版本校验/);
     writeFileSync(strategy.target, '#!/bin/sh\nprintf "3.99.0\\n"\n', { mode: 0o755 });
     expect(verifyBinaryRestartTarget(pending)).toBe('3.99.0');
+  });
+});
+
+describe('pending restart target probing', () => {
+  it.each([false, true])('probes the selected launcher instead of a divergent package manifest (standalone=%s)', async standalone => {
+    const root = tmp();
+    const packageRoot = join(root, 'lib', 'node_modules', 'botmux');
+    mkdirSync(packageRoot, { recursive: true });
+    writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: 'botmux', version: '2.65.0' }));
+    const launcher = join(root, 'home', '.botmux', 'bin', 'botmux');
+    mkdirSync(dirname(launcher), { recursive: true });
+    writeFileSync(launcher, '#!/bin/sh\nprintf "2.64.0\\n"\n', { mode: 0o755 });
+    const execPath = standalone
+      ? join(packageRoot, 'node_modules', 'botmux-linux-x64', 'botmux')
+      : join(root, 'node');
+
+    const target = await probeRestartTargetVersion({
+      standalone,
+      execPath,
+      shape: standalone ? 'npm-binary' : 'unknown',
+      launcherPath: launcher,
+      launcherExists: true,
+      localDev: false,
+      packageRoot,
+    });
+
+    expect(target).toEqual({ version: '2.64.0', executable: launcher });
+  });
+
+  it('probes the self-replaced executable without blocking the event loop', async () => {
+    const root = tmp();
+    const executable = join(root, 'botmux');
+    const launcher = join(root, 'launcher');
+    writeFileSync(executable, '#!/bin/sh\nsleep 0.15\nprintf "3.99.0\\n"\n', { mode: 0o755 });
+    writeFileSync(launcher, '#!/bin/sh\nprintf "3.98.0\\n"\n', { mode: 0o755 });
+    let timerFired = false;
+    const timer = setTimeout(() => { timerFired = true; }, 10);
+    try {
+      const target = await probeRestartTargetVersion({
+        standalone: true,
+        execPath: executable,
+        shape: 'curl-binary',
+        launcherPath: launcher,
+        launcherExists: true,
+        localDev: false,
+        packageRoot: '/',
+      });
+      expect(target).toEqual({ version: '3.99.0', executable });
+      expect(timerFired).toBe(true);
+    } finally {
+      clearTimeout(timer);
+    }
   });
 });
 

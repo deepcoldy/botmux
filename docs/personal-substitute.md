@@ -88,15 +88,11 @@
 ## 场景与会话范围
 
 - `enableGroup`：普通群与话题群，默认 `true`。
-- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。Bot 自身的私聊独立处理。
-- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
-- `dmScope` 省略或设为 `inherit` 时沿用群范围。配置文件也接受 `follow_chat_scope`。设为 `allowlist` 可单独限制私聊。
-- `owner_self_only` 要求开启私聊时在 `chats` 填写本人的自聊会话 ID，并由插件核验登录本人、发送者和会话对端三者一致。只凭本人发言无法触发。本人自聊仍须使用有效前缀，无需 @自己。
-- `all_internal_human` 允许已核验的本人自聊和内部同事主动发来的问题，需要插件收件、平台发送及完整前缀。主人发给同事的消息不会触发。未显式配置 Bot 策略时，旧版同事私聊仍走独立访客流程；目标 Bot 已显式配置时，以它的三档策略为准。普通只读查询可直接回答，敏感读取、写入等在分级审批下先向主人的 Bot 私聊发送审批卡。私聊文字 `/ok` 无效。
-- `chats`：`allowlist` 使用的会话 ID 列表。
-- `excludedChats`：硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
-- `topicGroups`：是否覆盖话题群，默认 `true`。
-- `topicActiveSessionTrigger`：已有活跃话题会话时是否仍允许个人替身触发，默认 `true`。
+- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。开启后覆盖已核验的本人自聊和内部同事私聊；外部联系人仍由 `allowExternal` 单独控制。Bot 自身的私聊独立处理。
+- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`，群聊与私聊统一应用。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
+- `chats`：`allowlist` 对群聊和私聊共用的会话 ID 白名单。
+- `excludedChats`：群聊和私聊共用的硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
+- 话题群与已有活跃会话的话题续聊始终开启。
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
 - `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
 - `disableControlCard`：是否关闭既有替身控制卡。
@@ -139,9 +135,9 @@
 - 消息进入 daemon 前先标为 pending。原生回合接单时，Session、FIFO 或 opening 的写入与 `native_p2p_admissions` 在同一 SQLite 事务中提交。已有 worker 的输入先冻结并写入 `queuedActivationTail`，再串行发给 worker。即使 worker 在 IPC 或提交回执前退出，已有 FIFO 也能恢复已接单的输入。
 - 轮询器把已确定的处理结果（包括策略拒绝）写入 SQLite 的 `native_p2p_settlements`，然后更新 JSON 游标。恢复时若发现接单或结算记录，只补游标。两者均不存在才可重投，查询失败时停止处理。重启后旧投递才完成时，保留结算记录，旧轮次不会把消息 ID 或续页标记写入新游标。
 - 当前只执行 `text` / `post` 文本回合；图片、文件、媒体及含这些附件的消息显式结算为不支持，不构造空 prompt。附件仍会经过回声抑制、owner presence、暂停与发送人门禁观察，本人发附件也会形成既有避让窗口。原生链路只让出同一范围内、符合触发条件的 Bot WebSocket 私聊候选，避免同一轮执行两次；未命中个人前缀的直接 Bot 私聊仍走原普通路由。即使 `dmRequirePrefix=false` 允许同事免前缀，机主自己发出的原生私聊也始终必须命中有效前缀，不会把机主与同事的普通聊天误触发为分身任务。
-- 原生 direct-P2P 沿用 legacy `replyMode`，其中 `thread` 按 `plain` 处理；`dmReplyMode` 只用于普通桥接私聊，不能覆盖原生选择。首次准入与 daemon 二次重验共用同一 reply planner。
+- 原生 direct-P2P 沿用 legacy `replyMode`，其中 `thread` 按 `plain` 处理；`dmReplyMode` 只用于普通桥接私聊，不能覆盖原生选择。直达私聊始终以 `chatId` 作为会话锚点：不带 root 的普通追问以及带引用/回复标记的追问都续用同一 chat 会话，daemon 重启后也一样；只有明确的 `chatMode=topic` 才按话题根隔离。只读/主客分权仍使用各自 lane，不改变直达私聊的续聊范围。首次准入与 daemon 二次重验共用同一 reply planner。
 - 消息分页会保存续页标记并固定原始 `start_time`。标记失效时只重置续页进度，保留 pending 和已结算的消息 ID。查询末尾的重叠秒按消息 ID 去重，跨入口复用 `PersonalSubstituteMessageDedupLedger`。每位机主通常保留 200 个 JSON 游标，未完成的工作和当前活跃窗口可临时超出上限。淘汰前先在 SQLite 归档会话水位和剩余的结算 ID。
-- 每轮从活跃度最高的会话首页开始，符合条件的单聊不足 20 个时最多补一页。每轮串行读取最多 20 个单聊，每个单聊最多两页消息。仍在候选中的会话等到实际尝试读取才离开等候队列。单个会话退避时不占名额。恢复中断任务遇到全局限流时立即结束本轮，下次有可读的普通活跃会话时先读一个。
+- 每轮从活跃度最高的会话首页开始，符合条件的单聊不足 20 个时最多补一页。每轮串行读取最多 20 个单聊，每个单聊最多两页消息。仍在候选中的会话等到实际尝试读取才离开等候队列。单个会话退避时不占名额。恢复中断任务时，若遇到全局限流或网络请求重试耗尽，本轮立即结束。下次有可读的普通活跃会话时先读一个。同一份配置暂时读不到时，保留未读次序和这次优先机会。
 - 正常轮询间隔默认为 1–15 秒，空闲时逐渐拉长。限流、服务端错误和网络故障使用带抖动的指数退避，默认上限 60 秒。普通单聊请求失败或入站失败只影响该会话。全局限流、撤权、配置异常和停止会中止本轮，关闭时取消定时器和在途请求。
 - 缺少私有 Bot 的读取/表情权限时不解析 token、不请求 OpenAPI；平台模式缺少中心平台 `send_as_user` 授权时，最终发送同样 fail-closed。供应商明确拒绝或撤权后停止供应商轮询，直到本机授权状态变化。不会静默形成重试风暴，也不会退化为 Bot 或其他用户身份。
 - 复用 `ownerPresencePauseMinutes`、手动暂停、只读/主客分权与独立会话 lane。中心平台或私有 Bot 代发前都会按目标私有 Bot 的 `larkAppId`、会话、正文指纹与机主身份登记回声证据；证据无法持久化时，原生回合在任何 payload 类型下都于 provider POST 前失败，绝不带着回声回环风险继续发送。轮询器读回时在触发前拦截，本人亲自发言仍按原规则形成避让窗口。
@@ -188,7 +184,6 @@
 - `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
 - `dmRequirePrefix`：私聊是否必须有前缀，默认 `true`。
 - `keywords`：可选的大小写不敏感关键词子串过滤，语义与既有替身关键词一致。
-- `ownerCommandChats` 默认空。限平台通道的只读代答或主客分权，需配置单个本人目标及其应用内 open ID。列入的群内，本人可用 `!`、`！`、`!!` 或 `！！` 加任意指令（两个叹号可混用全半角，也可用空格隔开），无需 @自己，也不受本人活跃暂停限制。手动暂停和群范围仍有效。其他成员的触发条件保持不变。
 - `trustedSenderOpenIds`：可信发送者可免前缀；若 `requireMention=true`，仍必须 @本人。它不绕过权限、只读、黑名单或外群边界。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。
 - `ignoreMentionsBetweenTargets`：抑制配置对象之间的互触发。

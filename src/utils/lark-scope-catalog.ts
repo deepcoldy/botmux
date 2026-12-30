@@ -39,8 +39,9 @@ export const SEND_AS_USER_OAUTH_SCOPES: readonly string[] = ['im:message.send_as
 /**
  * 以用户本人身份读取私聊消息（`im:message.p2p_msg:get_as_user`）。
  *
- * 与 {@link SEND_AS_USER_OAUTH_SCOPES} 同为按需权限：不进默认 user 清单、不进
- * 默认 /login，只有本人显式申请并真正拿到后才随该用户 token 延续。
+ * 与 {@link SEND_AS_USER_OAUTH_SCOPES} 同为按需权限：不进默认 /login，只有本人
+ * 显式申请并真正拿到后才随该用户 token 延续。它会声明在应用的 user 权限清单中，
+ * 以便原生分身按需增量授权时无需企业管理员审批。
  */
 export const P2P_MSG_GET_AS_USER_OAUTH_SCOPES: readonly string[] = [
   'im:message.p2p_msg:get_as_user',
@@ -49,8 +50,9 @@ export const P2P_MSG_GET_AS_USER_OAUTH_SCOPES: readonly string[] = [
 /**
  * 以用户本人身份读取群聊消息（`im:message.group_msg:get_as_user`）。
  *
- * 历史上它只做名称放行（老应用/显式申请/可选回退）；私有 Bot 原生私聊能力落地后，
- * 统一按按需权限管理：不进默认清单与默认 /login，仅显式授权过才延续。
+ * 历史上它只做名称放行（老应用/显式申请/可选回退）；原生分身落地后，统一按
+ * 按需权限管理：不进默认 /login，仅显式授权过才延续。它与私聊读取一样声明在
+ * 应用的 user 权限清单中，供平台模式做零审批增量授权。
  */
 export const GROUP_MSG_GET_AS_USER_OAUTH_SCOPES: readonly string[] = [
   'im:message.group_msg:get_as_user',
@@ -68,10 +70,33 @@ const PRIVATE_BOT_P2P_READ_OAUTH_SCOPES: readonly string[] = [
  * - {@link P2P_MSG_GET_AS_USER_OAUTH_SCOPES}：以用户身份读取私聊消息；
  * - `im:message.reactions:write_only`：以用户本人身份贴/撤表情回执。
  *
- * 平台出站模式只申请这三项，最终回复复用中心平台已审批的 send_as_user。
+ * 平台出站模式的 P2P 就绪只检查这三项；Dashboard 增量授权会另行追加群聊读取。
+ * 最终回复复用中心平台已审批的 send_as_user。
  */
 export const PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES: readonly string[] = [
   ...PRIVATE_BOT_P2P_READ_OAUTH_SCOPES,
+  'im:message.reactions:write_only',
+];
+
+/**
+ * 私有 Bot 原生群聊的读取与表情回执权限包。群聊就绪不依赖私聊读取权限；
+ * 与私聊共用的会话读取和表情权限会分别投影到两组状态中。
+ */
+export const PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES: readonly string[] = [
+  'im:chat:read',
+  ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES,
+  'im:message.reactions:write_only',
+];
+
+/**
+ * 平台模式的一键增量授权包：会话读取、私聊读取、群聊读取和表情回执四项零审批
+ * 权限。它只用于 Dashboard 发起授权；P2P poller 的就绪检查仍使用上面的三项包，
+ * 因而旧版三项授权不会被群聊能力反向阻断。绝不包含 send_as_user。
+ */
+export const PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES: readonly string[] = [
+  'im:chat:read',
+  ...P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
+  ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES,
   'im:message.reactions:write_only',
 ];
 
@@ -122,8 +147,9 @@ export const ON_DEMAND_USER_SCOPES: readonly string[] = [
 ];
 
 /**
- * 飞书确有用户身份、但 botmux 的默认权限清单（user 桶）没有的 scope。
- * 清单里不放是为了建 bot 时不申请，但老应用、extra-scopes 或按需授权仍须通过名称校验。
+ * 飞书确有用户身份、需要显式名称放行的 scope。多数不在默认 user 清单中，避免建
+ * bot 时申请；原生分身的 P2P/群消息读取虽声明在应用清单中，也仍按 ON_DEMAND_USER_SCOPES
+ * 阻止默认 /login 自动申请。
  *
  * 这里只放行名称校验；是否影响旧 token 续权由 ON_DEMAND_USER_SCOPES 单独决定。
  * 从默认 user 清单移除的历史合法项可以留在这里，切勿因此加入 ON_DEMAND_USER_SCOPES。
@@ -131,8 +157,9 @@ export const ON_DEMAND_USER_SCOPES: readonly string[] = [
 const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'im:chat',
   'im:chat:readonly',
-  // 用户态消息读取：显式放行名称校验（/login --scope、auth-request、平台按需授权），
-  // 但不进默认清单；续权/降权语义由 ON_DEMAND_USER_SCOPES 单独决定。
+  // 用户态消息读取：显式放行名称校验（/login --scope、auth-request、平台按需授权）。
+  // 虽然声明在应用 user 清单中，仍不进默认 /login；续权/降权语义由
+  // ON_DEMAND_USER_SCOPES 单独决定。
   ...P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
   ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES,
   // 高敏按需权限：显式放行名称校验（/login --scope、auth-request、平台按需授权），

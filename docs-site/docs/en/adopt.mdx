@@ -82,6 +82,10 @@ If the ID belongs to a Botmux session:
 
 ## Notes for Codex users
 
+**Explicitly choose a Codex `/adopt` history directory.** For a Lark Codex CLI bot, open the Dashboard’s advanced model settings and set **/adopt history directory** (`codexAdoptHistoryDir`) to the Codex home containing `sessions`, not the `sessions` subdirectory. When the field is empty or cleared, existing launch-aware discovery is preserved: history is read from the directory in effect for the topic, falling back to the CLI’s default location when no launch directory is available.
+
+When set, this directory is the bot’s explicit `/adopt` history source. It does not change live terminals, the model, the account, or the topic’s launch configuration. An explicitly selected history home must match the topic’s effective Codex launch home before Botmux will resume a session; a mismatch is reported and refused without switching accounts or launch environments. If you change the configuration or directory while picking a session, run `/adopt` again.
+
 **Drafts are never overwritten.** If the adopted Codex terminal has an unsubmitted local draft, Botmux keeps the draft, doesn't append the Lark message, and asks you to submit or clear it in the terminal before resending. Orca terminals behave the same way, and Botmux also stops if it can't reach Orca to confirm the composer is empty.
 
 **When Codex uses a shared background server**, Botmux still types into the original tmux pane. We recommend enabling `thread-id` (legacy name `session-id`) in Codex's `/statusline` and keeping the full ID visible. Botmux uses it to confirm which session received your message and to follow `/new` or `/resume` switches you make in the terminal.

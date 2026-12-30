@@ -63,7 +63,8 @@ export function privateBotP2pReactionPolicy(
   turnId: string,
 ): { openId: string; unionId?: string; emojiType: string } | undefined {
   const policy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy;
-  const nativeSource = policy?.personalBridge?.source?.nativeP2p === true;
+  const nativeSource = policy?.personalBridge?.source?.nativeP2p === true
+    || policy?.personalBridge?.source?.nativeGroup === true;
   if ((policy?.transport !== 'private-bot' && !nativeSource)
       || !policy?.personalOwner?.openId || !policy.privateBotReactionEmoji) {
     return undefined;

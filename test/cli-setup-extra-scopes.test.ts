@@ -924,7 +924,7 @@ describe('setup configure 手动步骤写出的权限 JSON', () => {
     expect(scopes.user).not.toContain('im:message.urgent.status:write');
     expect(scopes.tenant).toContain('im:message:send_as_bot');
     expect(scopes.tenant).toHaveLength(210);
-    expect(scopes.user).toHaveLength(173);
+    expect(scopes.user).toHaveLength(175);
   });
 
   it('飞书机器人：清单保持完整并写历史路径', async () => {
@@ -937,7 +937,7 @@ describe('setup configure 手动步骤写出的权限 JSON', () => {
     expect(scopes.tenant).toContain('vc:meeting.bot.realtime:write');
     expect(scopes.user).toContain('im:message.urgent.status:write');
     expect(scopes.tenant).toHaveLength(225);
-    expect(scopes.user).toHaveLength(183);
+    expect(scopes.user).toHaveLength(185);
   });
 
   it('混合品牌顺序 setup（Lark → 飞书 → Lark）：两个品牌文件互不覆盖', async () => {
@@ -946,21 +946,21 @@ describe('setup configure 手动步骤写出的权限 JSON', () => {
 
     await cmdSetupScripted(['configure', 'cli_lark']);
     expect(readScopes('lark').tenant).toHaveLength(210);
-    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('lark').user).toHaveLength(175);
 
     await cmdSetupScripted(['configure', 'cli_feishu']);
     expect(readScopes('feishu').tenant).toHaveLength(225);
-    expect(readScopes('feishu').user).toHaveLength(183);
+    expect(readScopes('feishu').user).toHaveLength(185);
     // Lark 文件不能被随后的飞书 setup 覆盖回全量清单。
     expect(readScopes('lark').tenant).toHaveLength(210);
-    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('lark').user).toHaveLength(175);
     expect(readScopes('lark').tenant).not.toContain('vc:meeting.bot.realtime:write');
 
     await cmdSetupScripted(['configure', 'cli_lark']);
     expect(readScopes('lark').tenant).toHaveLength(210);
-    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('lark').user).toHaveLength(175);
     expect(readScopes('feishu').tenant).toHaveLength(225);
-    expect(readScopes('feishu').user).toHaveLength(183);
+    expect(readScopes('feishu').user).toHaveLength(185);
     expect(readScopes('feishu').tenant).toContain('vc:meeting.bot.realtime:write');
   });
 
@@ -973,10 +973,10 @@ describe('setup configure 手动步骤写出的权限 JSON', () => {
 
     await cmdSetupScripted(['configure', 'cli_lark']);
     expect(readScopes('lark').tenant).toHaveLength(210);
-    expect(readScopes('lark').user).toHaveLength(173);
+    expect(readScopes('lark').user).toHaveLength(175);
     // 飞书历史路径不能被随后的 Lark setup 覆盖成过滤版。
     expect(readScopes('feishu').tenant).toHaveLength(225);
-    expect(readScopes('feishu').user).toHaveLength(183);
+    expect(readScopes('feishu').user).toHaveLength(185);
     expect(readScopes('feishu').tenant).toContain('vc:meeting.bot.realtime:write');
 
     await cmdSetupScripted(['configure', 'cli_feishu']);

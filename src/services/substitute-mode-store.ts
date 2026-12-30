@@ -1,6 +1,6 @@
 import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
-import { normalizeSubstituteMode } from './substitute-mode-normalize.js';
+import { normalizeSubstituteMode, replaceSubstituteModeRawBlock } from './substitute-mode-normalize.js';
 import { isValidPluginId } from '../core/plugins/ids.js';
 import { OWNER_SEND_SIGNATURE_MAX, normalizeOwnerSendSignature } from '../core/owner-send-signature.js';
 import { substituteReadOnlySupportReason } from '../core/substitute-mode-policy.js';
@@ -60,7 +60,10 @@ export async function updateBotSubstituteMode(
   const mixedSteer = rec.codexAppMixedSubstituteSteer;
 
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
-    if (normalized) entry.substituteMode = normalized;
+    // Rebuild from the latest raw block under the file lock: current/retired
+    // fields are replaced, while fields owned by a future version survive.
+    const next = replaceSubstituteModeRawBlock(entry.substituteMode, normalized);
+    if (next) entry.substituteMode = next as unknown as SubstituteModeConfig;
     else delete entry.substituteMode;
     if (intentPlugin !== undefined) {
       if (intentPlugin === '') delete entry.substituteIntentPlugin;
