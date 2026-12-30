@@ -5,6 +5,7 @@ import {
   normalizeAtomcodeCotMarker,
   type AtomcodeCotMarker,
 } from './atomcode-cot.js';
+import { collapseSubject } from './cot-subject.js';
 
 export type OnlyLoopsCotMarker = AtomcodeCotMarker;
 export const batchOnlyLoopsCotEntries = batchAtomcodeCotEntries;
@@ -34,15 +35,23 @@ export class OnlyLoopsCotCollector {
     }
     // Keep the local shared-card policy. OnlyLoops uses the complete shell
     // command as its title when there is no human-readable description.
+    // Keep tool name fixed to 'bash' so cot-message.ts always renders the
+    // bash/command category instead of misclassifying descriptions containing
+    // keywords like "fetch"/"read"/"task", and pass safeTitle as subject.
     if (isRecord(update) && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
       const command = isRecord(update.rawInput) ? update.rawInput.command : undefined;
       const title = typeof update.title === 'string' ? update.title.trim() : '';
       const safeTitle = typeof command === 'string' && command.trim() && !title.includes(command.trim())
-        && title.length <= 200 && !/[\x00-\x1f\x7f]/.test(title) ? title : '';
-      return this.inner.observe({
+        && title.length <= 200 && !/[\x00-\x1f\x7f]/.test(title) && title.toLowerCase() !== 'bash'
+        ? collapseSubject(title) : '';
+      const entries = this.inner.observe({
         sessionUpdate: update.sessionUpdate, toolCallId: update.toolCallId,
-        title: safeTitle || 'bash', status: update.status,
+        title: 'bash', status: update.status,
       });
+      if (!safeTitle) return entries;
+      return entries.map((entry) => (
+        entry.kind === 'tool_call' ? { ...entry, subject: safeTitle } : entry
+      ));
     }
     return this.inner.observe(update);
   }

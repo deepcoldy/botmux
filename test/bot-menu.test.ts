@@ -144,15 +144,33 @@ describe('handleBotMenuClick', () => {
     expect(btwRuntime.execute).not.toHaveBeenCalled();
   });
 
-  it('requires typed confirmation for destructive menu items', async () => {
-    for (const command of ['/close', '/restart']) {
-      const runtime = makeRuntime();
-      await handleBotMenuClick(eventFor(command), runtime);
-      expect(runtime.reply).toHaveBeenCalledWith(expect.objectContaining({
-        content: t('private_chat_menu.confirm_in_chat', { cmd: command }, 'zh'),
-      }));
-      expect(runtime.execute).not.toHaveBeenCalled();
-    }
+  it('executes /close directly in the active private-chat session', async () => {
+    const runtime = makeRuntime();
+    await handleBotMenuClick(eventFor('/close'), runtime);
+    expect(runtime.execute).toHaveBeenCalledWith(expect.objectContaining({
+      command: '/close',
+      chat: activeChat,
+      context: 'thread',
+    }));
+    expect(runtime.reply).not.toHaveBeenCalled();
+  });
+
+  it('requires typed confirmation for /restart', async () => {
+    const runtime = makeRuntime();
+    await handleBotMenuClick(eventFor('/restart'), runtime);
+    expect(runtime.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: t('private_chat_menu.confirm_in_chat', { cmd: '/restart' }, 'zh'),
+    }));
+    expect(runtime.execute).not.toHaveBeenCalled();
+  });
+
+  it('keeps the typed /close guide under durable-primary coordination', async () => {
+    const runtime = makeRuntime({ coordinationPrimary: true });
+    await handleBotMenuClick(eventFor('/close'), runtime);
+    expect(runtime.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: t('private_chat_menu.confirm_in_chat', { cmd: '/close' }, 'zh'),
+    }));
+    expect(runtime.execute).not.toHaveBeenCalled();
   });
 
   it('does not run /resume against an active session but allows it without one', async () => {

@@ -3043,6 +3043,8 @@ export interface SessionBirthIntent extends SessionCreationIntent {
   substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner' | 'ownerPolicy'>;
   /** Authenticated personal-substitute lane selected before session birth. */
   personalSubstituteSessionLane?: import('../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
+  /** Trust evidence for a bare personal-lane command without a trigger. */
+  personalSubstituteTrust?: import('../core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy;
   /** Generic Bot read-only launch authority. Missing while sandbox=readonly
    * deliberately means restricted, so an unannotated cold start cannot run unrestricted. */
   botReadOnly?: import('../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
@@ -3344,7 +3346,7 @@ function buildNewSession(
         : ((legacyReadOnlyFloor || ordinaryGuestPolicyRestricted)
           ? { active: true as const, readOnly: true, lane: 'read-only' as const }
           : undefined));
-    freezeBotReadOnlySessionPolicy(session, botReadOnly);
+    freezeBotReadOnlySessionPolicy(session, botReadOnly, intent.personalSubstituteTrust);
     if (botReadOnly || intent.substituteTrigger?.readOnly) {
       session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
       session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);

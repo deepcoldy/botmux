@@ -60,9 +60,22 @@ export async function updateBotSubstituteMode(
   const mixedSteer = rec.codexAppMixedSubstituteSteer;
 
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
+    // Legacy owner fields are read-only on the Dashboard route. Preserve the
+    // latest values from the locked raw block when the request omits them, so a
+    // stale editor cannot resurrect an identity already removed by migration.
+    // Explicit values retain the store API's historical cleanup semantics.
+    const current = entry.substituteMode;
+    const lockedNormalized = normalized ? { ...normalized } : undefined;
+    if (current && lockedNormalized) {
+      if (rec.replyAsOwner === undefined && current.replyAsOwner === true) lockedNormalized.replyAsOwner = true;
+      if (rec.readOnlyTools === undefined && current.readOnlyTools === true) lockedNormalized.readOnlyTools = true;
+      if (rec.ownerSendSignature === undefined && typeof current.ownerSendSignature === 'string') {
+        lockedNormalized.ownerSendSignature = current.ownerSendSignature;
+      }
+    }
     // Rebuild from the latest raw block under the file lock: current/retired
     // fields are replaced, while fields owned by a future version survive.
-    const next = replaceSubstituteModeRawBlock(entry.substituteMode, normalized);
+    const next = replaceSubstituteModeRawBlock(current, lockedNormalized);
     if (next) entry.substituteMode = next as unknown as SubstituteModeConfig;
     else delete entry.substituteMode;
     if (intentPlugin !== undefined) {
@@ -78,7 +91,7 @@ export async function updateBotSubstituteMode(
       if (topicSessions === true) entry.substituteTopicSessions = true;
       else delete entry.substituteTopicSessions;
     }
-    return { write: true, result: normalized ?? null };
+    return { write: true, result: lockedNormalized ?? null };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   bot.config.substituteMode = r.result ?? undefined;

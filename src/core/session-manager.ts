@@ -60,6 +60,7 @@ import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
+import { trackOpeningRoute } from './opening-route.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -110,7 +111,7 @@ import {
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { modelMentions, personalAnswerInstruction, personalSelfChat } from './personal-substitute-prompt.js';
+import { PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION, modelMentions, personalAnswerInstruction, personalSelfChat } from './personal-substitute-prompt.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -1216,9 +1217,20 @@ export function renderBufferedSenderBlock(
   return note ? `${tag}\n${note}` : tag;
 }
 
+/** A personal-global turn is identified by either the ingress flag or the
+ *  frozen owner policy (admission rebuilds both together). This predicate is
+ *  the same source the admission revalidation uses, so a stale legacy
+ *  disclosure can never be rendered on a personal turn. */
+function isPersonalSubstituteTrigger(trigger: SubstituteTrigger): boolean {
+  return trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
+}
+
 function substituteInstruction(trigger: SubstituteTrigger): string {
-  const personal = personalAnswerInstruction(trigger.ownerPolicy);
-  if (personal) return personal;
+  if (isPersonalSubstituteTrigger(trigger)) {
+    // personalAnswerInstruction is non-empty for any personal policy; the
+    // fallback covers synthetic/preview triggers without a frozen policy.
+    return personalAnswerInstruction(trigger.ownerPolicy) || PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION;
+  }
   return trigger.disclosure === 'none'
     ? 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target when appropriate.'
     : 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target and clearly disclose that you are answering for them.';
@@ -1266,7 +1278,9 @@ function renderLegacySubstituteTarget(trigger: SubstituteTrigger): string {
  * terminal CLIs; Codex App uses the two trust-separated renderers below. */
 function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
+  const disclosure = isPersonalSubstituteTrigger(trigger)
+    ? 'none'
+    : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_trigger>',
     ...(personalSelfChat(trigger.ownerPolicy) ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
@@ -1281,7 +1295,9 @@ function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
  * this block because Codex App promotes it to developer-role context. */
 function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
+  const disclosure = isPersonalSubstituteTrigger(trigger)
+    ? 'none'
+    : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
     `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
@@ -5039,7 +5055,8 @@ async function restoreActiveSessionsBeforeCapacityReady(
     const session = active[activeIndex]!;
     if (!session.principalLane
         || (!(session.principalLaneQueuedTurns?.length)
-          && !(session.principalLaneDispatchUnknownNotices?.length))) continue;
+          && !(session.principalLaneDispatchUnknownNotices?.length)
+          && !(session.principalLaneCapacityRejectionNotices?.length))) continue;
     try {
       let result: ReturnType<typeof reconcilePrincipalLaneRecovery> | undefined;
       let reconciledSession: Session | undefined;
@@ -8583,6 +8600,7 @@ export async function executeScheduledTask(
     ds.scheduledStagedInput = prompt;
     rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId, { preserveRecoveryCard: silent });
     if (silent) armSilentScheduledTurn(ds, scheduledTurnId);
+    const openingRoute = trackOpeningRoute(ds);
     try {
       if (!(await persistDispatch(ds))) {
         // Authorization refused before any external effect: roll back the new
@@ -8616,15 +8634,15 @@ export async function executeScheduledTask(
         sessionStore.updateSession(session);
       }
       if (modelOverride.model) ds.spawnModelOverride = modelOverride.model;
-      if (forkWorker(ds, prompt, scheduledTurnId)) noteTurnDispatched(ds, scheduledTurnId);
+      if (openingRoute.fork(options => forkWorker(ds, prompt, scheduledTurnId, options))) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
       await releaseStartRefusedForMissingDir(ds, err);
       throw err;
     }
-    ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
     ds.pendingPromptEnqueuedAt = undefined;
+    openingRoute.release();
 
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) spawned (session: ${session.sessionId}, scope: ${runtimeScope}, anchor: ${anchor}, continuation: ${isContinuation}${silent ? ', silent' : ''})`);
     settleFollowActiveSession();

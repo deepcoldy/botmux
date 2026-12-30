@@ -825,7 +825,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const ds = activeSessions.get(sessionKey(ROOT, APP));
     expect(ds?.scope).toBe('thread');
     expect(ds?.session.rootMessageId).toBe(ROOT);
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3], expect.objectContaining({ onAdmission: expect.any(Function) }));
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 
@@ -1740,7 +1740,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
           }),
         }),
       }));
-      expect(mockForkWorker).toHaveBeenCalledWith(ds, expect.objectContaining({ content: expect.stringContaining('new:') }), result.triggerId);
+      expect(mockForkWorker).toHaveBeenCalledWith(ds, expect.objectContaining({ content: expect.stringContaining('new:') }), result.triggerId, expect.objectContaining({ onAdmission: expect.any(Function) }));
       recordSessionTurnInput({
         dataDir: config.session.dataDir,
         sessionId: ds.session.sessionId,
@@ -2299,7 +2299,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const ds = activeSessions.get(sessionKey(CHAT, APP));
     expect(ds?.scope).toBe('chat');
     expect(ds?.session.externalTriggerTopicless).toBe(true);
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3], expect.objectContaining({ onAdmission: expect.any(Function) }));
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 
@@ -2948,6 +2948,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
       activeSessions.get(sessionKey(ROOT, APP)),
       expect.objectContaining({ codexAppInput: { text: '外部事件触发' } }),
       mockRememberLastCliInput.mock.calls.at(-1)?.[3],
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -3240,6 +3241,7 @@ describe('triggerSessionTurn suppressFinalOutput (loud connector opt-in)', () =>
       ds,
       expect.objectContaining({ content: expect.stringContaining('new:') }),
       turnId,
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -3251,7 +3253,7 @@ describe('triggerSessionTurn suppressFinalOutput (loud connector opt-in)', () =>
     const ds = activeSessions.get(sessionKey(ROOT, APP))!;
     expect(ds.suppressedTriggerFinalTurns).toBeUndefined();
     // Loud delivery carries the same input owner without enabling suppression.
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3], expect.objectContaining({ onAdmission: expect.any(Function) }));
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 

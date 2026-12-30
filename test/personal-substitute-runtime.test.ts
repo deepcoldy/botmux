@@ -130,6 +130,33 @@ describe('personal substitute cross-Bot composition', () => {
     expect(result?.replyAsOwner).toBe(false);
     expect(result?.personalSubstitute).toBeUndefined();
   });
+
+  it('pins disclosure to none for the global personal policy instead of inheriting legacy prefix', () => {
+    const legacyWithPrefix = { ...legacy, disclosure: 'prefix' as const };
+    const selected = composeEffectiveSubstituteMode(
+      'cli_target', legacyWithPrefix, personal({ ownerSendSignature: '' }),
+    ) as EffectivePersonalSubstituteMode;
+    expect(selected.disclosure).toBe('none');
+    expect(selected.ownerSendSignature).toBe('');
+
+    // A non-empty signature is passed through unchanged as well.
+    const signed = composeEffectiveSubstituteMode(
+      'cli_target', legacyWithPrefix, personal({ ownerSendSignature: '— AI' }),
+    ) as EffectivePersonalSubstituteMode;
+    expect(signed.disclosure).toBe('none');
+    expect(signed.ownerSendSignature).toBe('— AI');
+  });
+
+  it('leaves the legacy per-bot disclosure untouched while the global block is off', () => {
+    for (const disclosure of ['prefix', 'none'] as const) {
+      const legacyWithDisclosure = { ...legacy, disclosure };
+      expect(composeEffectiveSubstituteMode('cli_a', legacyWithDisclosure, undefined))
+        .toBe(legacyWithDisclosure);
+      expect(composeEffectiveSubstituteMode(
+        'cli_a', legacyWithDisclosure, { enabled: false, targetBotAppId: 'cli_target' },
+      )).toBe(legacyWithDisclosure);
+    }
+  });
 });
 
 describe('personal substitute trigger gate', () => {

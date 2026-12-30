@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -506,11 +506,10 @@ export function createHostPluginMarket(isEnabled: (id: string) => boolean, optio
         const { stdout } = await run('npm', [
           'pack', `${plan.packageName}@${plan.version}`, '--ignore-scripts', '--json', '--pack-destination', dir, REGISTRY,
         ]);
-        const filename: unknown = JSON.parse(stdout)?.[0]?.filename;
-        if (typeof filename !== 'string' || basename(filename) !== filename || !filename.endsWith('.tgz')) {
-          throw new PluginMarketError(502, '下载的软件包格式无效');
-        }
-        const archive = join(dir, filename);
+        const archive = join(dir, parseNpmPackFilename(stdout, plan));
+        if (dirname(archive) !== dir) throw invalidNpmPack();
+        const stat = await lstat(archive).catch(() => undefined);
+        if (!stat?.isFile()) throw invalidNpmPack();
         const bytes = await readFile(archive);
         if (`sha512-${createHash('sha512').update(bytes).digest('base64')}` !== plan.integrity) {
           throw new PluginMarketError(409, '软件包完整性与确认版本不一致，已取消安装');
@@ -529,4 +528,53 @@ export function createHostPluginMarket(isEnabled: (id: string) => boolean, optio
     },
     async uninstall(guard) { await execCli(['plugin', 'uninstall-verified', guard.id, '--guard-json', JSON.stringify(guard)]); },
   });
+}
+
+function invalidNpmPack() {
+  return new PluginMarketError(502, '下载的软件包格式无效');
+}
+
+function isPackMapRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPackRecord(value: unknown): value is Record<string, unknown> {
+  return isPackMapRecord(value)
+    && !['__proto__', 'constructor', 'prototype'].some(key => Object.hasOwn(value, key));
+}
+
+export function parseNpmPackFilename(
+  stdout: string,
+  plan: Pick<PluginInstallPlan, 'packageName' | 'version' | 'integrity'>,
+): string {
+  let result: unknown;
+  try { result = JSON.parse(stdout); }
+  catch { throw invalidNpmPack(); }
+
+  // npm <= 11 returns an array; npm 12 keys the result by the full package name.
+  let entry: unknown;
+  if (Array.isArray(result) && result.length === 1) {
+    entry = result[0];
+  } else if (
+    isPackMapRecord(result)
+    && Object.keys(result).length === 1
+    && Object.hasOwn(result, plan.packageName)
+    // `constructor` and `prototype` are valid npm package names; only `__proto__`
+    // is rejected by the package-name schema and has special prototype semantics.
+    && plan.packageName !== '__proto__'
+  ) {
+    entry = result[plan.packageName];
+  } else {
+    throw invalidNpmPack();
+  }
+
+  if (!isPackRecord(entry)
+    || (Object.hasOwn(entry, 'name') && entry.name !== plan.packageName)
+    || (Object.hasOwn(entry, 'version') && entry.version !== plan.version)
+    || (Object.hasOwn(entry, 'integrity') && entry.integrity !== plan.integrity)
+    || !Object.hasOwn(entry, 'filename') || typeof entry.filename !== 'string'
+    || !/^[A-Za-z0-9._@+-]+\.tgz$/.test(entry.filename)) {
+    throw invalidNpmPack();
+  }
+  return entry.filename;
 }
