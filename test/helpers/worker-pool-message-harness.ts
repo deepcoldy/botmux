@@ -88,6 +88,9 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
+  // Keep the external turn-id protocol local: importing the full recheck module
+  // would pull its ledger/drain graph into suites that only partially mock it.
+  if (!('silentRecheckTurnId' in scope)) scope.silentRecheckTurnId = (turnId: string) => `bmx-silent-recheck:${turnId}`;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
   // Card/reply builders resolve the sending bot's Lark/Feishu platform brand via
   // getBotBrand (sidebar AppLink host). Sliced clauses cannot see the module

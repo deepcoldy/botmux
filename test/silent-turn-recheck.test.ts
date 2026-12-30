@@ -106,6 +106,7 @@ import {
 } from '../src/daemon.js';
 import {
   initWorkerPool,
+  admitQueuedActivationTail,
   interruptCodexAppTurn,
   recordTurnExplicitMention,
   sendWorkerSessionInput,
@@ -116,6 +117,7 @@ import {
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { readonlyTaskContinuationHandlesTerminal } from '../src/services/readonly-task-continuation.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
 import { createPersonalSubstituteInboundDelivery, PersonalSubstituteMessageDedupLedger } from '../src/core/personal-substitute-inbound.js';
 import { resolveEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { evaluateMessageListener } from '../src/services/message-listener.js';
@@ -217,6 +219,23 @@ async function terminal(ds: DaemonSession, turnId: string, extra: Record<string,
   const worker = ds.worker as unknown as EventEmitter;
   await Promise.all(worker.listeners('message').map(listener => listener.call(worker, msg)));
   await new Promise(resolve => setTimeout(resolve, 20));
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function installPrepare(ds: DaemonSession, prepare: (turnId: string) => Promise<void>) {
+  const raw = vi.fn((_ds: DaemonSession, turnId: string) => prepare(turnId));
+  initWorkerPool({
+    sessionReply: sessionReplyMock, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1,
+    closeSession: vi.fn(), prepareRawInputTurn: raw,
+    onTurnTerminal: () => { ds.activeInteractiveTurn = undefined; },
+  } as any);
+  setActiveSessionsRegistry(activeSessions);
+  return raw;
 }
 
 function sent(ds: DaemonSession): any[] {
@@ -609,5 +628,202 @@ describe('silentTurnRecheck', () => {
     const message = sent(ds).find(msg => msg.turnId === recheckId('om_transcript'));
     expect(message?.content).toContain('最终回复');
     expect(message?.content).not.toContain('botmux send');
+  });
+
+  it('原轮 final 仍在投递时先等它落定，不再补问', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_final_in_flight', 'bot');
+    const provider = deferred();
+    sessionReplyMock.mockImplementationOnce(async () => {
+      await provider.promise;
+      return 'om_original_answer';
+    });
+    const worker = ds.worker as unknown as EventEmitter;
+    const finalDelivery = Promise.all(worker.listeners('message').map(listener => listener.call(worker, {
+      type: 'final_output', sessionId: ds.session.sessionId, turnId: 'om_final_in_flight',
+      content: 'original answer', lastUuid: 'uuid-original-answer',
+    })));
+    await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalled());
+    const handling = terminal(ds, 'om_final_in_flight');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    provider.resolve();
+    await Promise.all([handling, finalDelivery]);
+    expect(rechecks(ds)).toEqual([]);
+    expect(receipts()).toEqual([]);
+  });
+
+  it('原轮 final 投递结果未知时不再补问', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_unknown_final', 'bot');
+    const key = { larkAppId: APP, sessionId: ds.session.sessionId, turnId: 'om_unknown_final', dispatchAttempt: 2 };
+    await expect(new TurnSendLedger(mocks.dataDir).execute(key, 'final', 'possibly delivered', async () => {
+      throw new Error('provider response lost');
+    }, { fenced: true })).rejects.toThrow('provider response lost');
+    expect(new TurnSendLedger(mocks.dataDir).read(key)?.publication).toBeDefined();
+    await terminal(ds, 'om_unknown_final', { dispatchAttempt: 2 });
+    expect(rechecks(ds)).toEqual([]);
+  });
+
+  it('durable activation tail 已有新消息时不补问', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_before_tail', 'bot');
+    expect(admitQueuedActivationTail(ds, {
+      userPrompt: 'newer human input', turnId: 'om_newer_tail', cliInput: { content: 'newer human input' },
+    })).toBeDefined();
+    await terminal(ds, 'om_before_tail');
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_newer_tail']);
+  });
+
+  it('慢身份准备期间真实 /stop 先完成准入并取消待提交补问', async () => {
+    getBot(APP).config.regularGroupMentionMode = 'never';
+    const ds = await openTopic();
+    await say(ds, 'om_stop_during_prepare', 'bot');
+    const held = deferred();
+    const prepare = installPrepare(ds, () => held.promise);
+    const original = terminal(ds, 'om_stop_during_prepare');
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+    const data = event('om_stop_real_admission', 'none');
+    data.message.content = JSON.stringify({ text: '/stop' });
+    let stopped = false;
+    const stopping = handleThreadReply(data, ctx('om_stop_real_admission', { senderOpenId: OWNER }))
+      .then(() => { stopped = true; });
+    try {
+      await vi.waitFor(() => expect(stopped).toBe(true));
+    } finally {
+      held.resolve();
+      await Promise.all([original, stopping]);
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(rechecks(ds)).toEqual([]);
+    expect(ds.session.turnReplyContexts?.[recheckId('om_stop_during_prepare')]).toBeUndefined();
+  });
+
+  it('慢身份准备期间真人新消息先完成准入并取代待提交补问', async () => {
+    getBot(APP).config.regularGroupMentionMode = 'never';
+    const ds = await openTopic();
+    await say(ds, 'om_newer_during_prepare', 'bot');
+    const held = deferred();
+    const prepare = installPrepare(ds, () => held.promise);
+    const original = terminal(ds, 'om_newer_during_prepare');
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+    const newer = say(ds, 'om_real_newer_waiting', 'none');
+    try {
+      await vi.waitFor(() => expect(inputs(ds)).toContain('om_real_newer_waiting'));
+    } finally {
+      held.resolve();
+      await Promise.all([original, newer]);
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(rechecks(ds)).toEqual([]);
+    expect(ds.session.turnReplyContexts?.[recheckId('om_newer_during_prepare')]).toBeUndefined();
+  });
+
+  it('提交前关闭 silentTurnRecheck 取消待提交补问并回滚上下文', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_off_during_prepare', 'bot');
+    const held = deferred();
+    const prepare = installPrepare(ds, () => held.promise);
+    const original = terminal(ds, 'om_off_during_prepare');
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+    delete getBot(APP).config.silentTurnRecheck;
+    held.resolve();
+    await original;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(rechecks(ds)).toEqual([]);
+    expect(ds.session.turnReplyContexts?.[recheckId('om_off_during_prepare')]).toBeUndefined();
+  });
+
+  it('准备超时恢复原轮回执、清理上下文且不遗留互斥锁', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_prepare_forever', 'bot');
+    const prepare = installPrepare(ds, () => new Promise<void>(() => {}));
+    vi.useFakeTimers();
+    try {
+      const original = terminal(ds, 'om_prepare_forever');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(prepare).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      await original;
+      expect(receipts()).toEqual(['om_prepare_forever']);
+      expect(ds.session.turnReplyContexts?.[recheckId('om_prepare_forever')]).toBeUndefined();
+      await withBotTurnAdmission(APP, async () => {});
+      expect(rechecks(ds)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('补问已答复后重放原终态，不再发原轮无需回复回执', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_restart_answered', 'bot');
+    const continuation = recheckId('om_restart_answered');
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      [continuation]: ds.session.turnReplyContexts!['om_restart_answered']!,
+    };
+    await new TurnSendLedger(mocks.dataDir).execute({
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId: continuation,
+    }, 'final', 'answer from recheck', async () => 'om_recheck_answer', {
+      marker: { content: 'answer from recheck', responseKind: 'final', targetChatId: CHAT, targetRootMessageId: ROOT },
+    });
+    ds.currentTurnId = continuation;
+    ds.lastCliInputTurnId = continuation;
+    await terminal(ds, 'om_restart_answered');
+    expect(rechecks(ds)).toEqual([]);
+    expect(receipts()).toEqual([]);
+  });
+
+  it('原轮回执写入前补问 final 才落定，也不发无需回复', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_recheck_lands_before_write', 'bot');
+    const continuation = recheckId('om_recheck_lands_before_write');
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      [continuation]: ds.session.turnReplyContexts!['om_recheck_lands_before_write']!,
+    };
+    ds.currentTurnId = continuation;
+    ds.lastCliInputTurnId = continuation;
+    const provider = deferred();
+    let writes = 0;
+    sessionReplyMock.mockImplementationOnce(async (...args: any[]) => {
+      await provider.promise;
+      await args[5]?.beforeWrite?.();
+      writes++;
+      return 'om_unexpected_receipt';
+    });
+    await terminal(ds, 'om_recheck_lands_before_write');
+    await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalled());
+    await new TurnSendLedger(mocks.dataDir).execute({
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId: continuation,
+    }, 'final', 'late recheck answer', async () => 'om_late_recheck_answer', {
+      marker: { content: 'late recheck answer', responseKind: 'final', targetChatId: CHAT, targetRootMessageId: ROOT },
+    });
+    provider.resolve();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(writes).toBe(0);
+    expect(rechecks(ds)).toEqual([]);
+  });
+
+  it('补问 IPC 接受结果未知时保留回复路由和活动状态，不发原轮无需回复', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_ipc_unknown', 'bot');
+    const continuation = recheckId('om_ipc_unknown');
+    let touchedTransport = false;
+    vi.mocked((ds.worker as any).send).mockImplementation((msg: any) => {
+      if (msg.turnId === continuation) {
+        touchedTransport = true;
+        throw new Error('IPC acceptance unknown');
+      }
+      return true;
+    });
+    await terminal(ds, 'om_ipc_unknown');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(touchedTransport).toBe(true);
+    expect(ds.authorizationContinuation?.turnId).toBe(continuation);
+    expect(ds.activeInteractiveTurn?.turnId).toBe(continuation);
+    expect(ds.session.turnReplyContexts?.[continuation]).toBeDefined();
+    expect(ds.session.replyTargets?.[continuation]).toBeDefined();
+    expect(ds.currentTurnId).toBe(continuation);
+    expect(receipts()).toEqual([]);
   });
 });

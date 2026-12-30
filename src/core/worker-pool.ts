@@ -46656,6 +46656,7 @@ function setupWorkerHandlers(
           scheduleActiveRuntimePatch(ds);
         };
         const ledgerProvesAnswered = (): boolean => ownFinalAlreadyDelivered()
+          || recheckFinalAlreadyDelivered()
           || (terminalReplyContext?.requesterIsBot === true
             && msg.status === 'completed'
             && msg.outputDisposition === 'nothing_to_send'
@@ -46667,10 +46668,19 @@ function setupWorkerHandlers(
         const internalCrossChatBotTurn = !requiresReply
           && terminalReplyContext?.requesterIsBot === true
           && !!terminalReplyContext?.crossChatOrigin;
+        const recheckFinalAlreadyDelivered = (): boolean => {
+          const recheckTurnId = silentRecheckTurnId(msg.turnId);
+          if (!ds.session.turnReplyContexts?.[recheckTurnId]) return false;
+          try {
+            return !!new TurnSendLedger(config.session.dataDir).read({
+              larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: recheckTurnId,
+            })?.final?.messageId;
+          } catch { return false; }
+        };
         const silentTurnAlreadyAnswered = msg.status === 'completed'
           && msg.outputDisposition === 'nothing_to_send'
           && !visibleCarrier
-          && (internalCrossChatBotTurn
+          && (recheckFinalAlreadyDelivered() || internalCrossChatBotTurn
             || (terminalReplyContext?.requesterIsBot === true && otherTurnFinalDeliveredAtSamePosition()));
         // A replayed terminal can arrive after the answering final landed; the
         // first run already claimed the receipt and may have set the silent idle
@@ -46679,7 +46689,7 @@ function setupWorkerHandlers(
         // decision point for every delivery (first run the flag is not set yet,
         // so this is a no-op).
         if (msg.status === 'completed'
-          && (ownFinalAlreadyDelivered()
+          && (ownFinalAlreadyDelivered() || recheckFinalAlreadyDelivered()
             || (terminalReplyContext?.requesterIsBot === true
               && otherTurnFinalDeliveredAtSamePosition()))) {
           clearSilentIdleAndRepaint();
@@ -46814,6 +46824,7 @@ function setupWorkerHandlers(
           const internalBotCrossChatReceipt = () => terminalReplyContext?.requesterIsBot === true
             && !!terminalReplyContext?.crossChatOrigin;
           const receiptNoLongerNeeded = () => silentReceiptOptedOut()
+            || recheckFinalAlreadyDelivered()
             || supersededBotReceipt()
             || internalBotCrossChatReceipt()
             || ownFinalAlreadyDelivered()
@@ -46948,6 +46959,10 @@ function setupWorkerHandlers(
             // the same position for a bot turn. This covers the footer PATCH
             // and live-card label branches that have no write-boundary fence.
             if (kind === 'silent') {
+              if (recheckFinalAlreadyDelivered()) {
+                clearSilentIdleAndRepaint();
+                return undefined;
+              }
               if (ownFinalAlreadyDelivered()) {
                 kind = 'completed';
                 // The synchronous idle label may already be set; this turn did
@@ -46984,6 +46999,10 @@ function setupWorkerHandlers(
                     // footer to 'completed'; a same-position sibling aborts.
                     () => {
                       if (kind !== 'silent') return undefined;
+                      if (recheckFinalAlreadyDelivered()) {
+                        clearSilentIdleAndRepaint();
+                        throw receiptSuppressedBeforeWrite;
+                      }
                       if (ownFinalAlreadyDelivered()) {
                         clearSilentIdleAndRepaint();
                         return 'completed';
@@ -47117,7 +47136,7 @@ function setupWorkerHandlers(
                     // position would be the contradictory receipt this change
                     // removes. 'completed' stays valid once a final exists.
                     if (kind === 'silent'
-                      && (ownFinalAlreadyDelivered()
+                      && (recheckFinalAlreadyDelivered() || ownFinalAlreadyDelivered()
                         || (terminalReplyContext?.requesterIsBot === true
                           && otherTurnFinalDeliveredAtSamePosition()))) {
                       clearSilentIdleAndRepaint();
