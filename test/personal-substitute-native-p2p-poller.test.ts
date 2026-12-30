@@ -514,6 +514,7 @@ describe('native private-Bot P2P adaptive polling', () => {
     const store = new PersonalSubstituteNativeP2pStore(dataDir);
     const handleNewTopic = vi.fn(async () => {});
     const noteOwnerSpoke = vi.fn();
+    const delivered: ImUserBridgeInboundMessage[] = [];
     const echoContent = JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: 'answer' }]] } });
     const { notePersonalSubstituteOwnerOutbound, commitPersonalSubstituteOwnerOutbound } = await import('../src/services/personal-substitute-state-store.js');
     const echoHandle = notePersonalSubstituteOwnerOutbound(
@@ -546,10 +547,15 @@ describe('native private-Bot P2P adaptive polling', () => {
           echo,
         ], has_more: false } } };
     });
-    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, { readMode: () => mode }));
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async (message, context) => {
+      delivered.push(message);
+      await deliver(message, context);
+    }, { readMode: () => mode }));
     poller.start();
     try {
       await eventually(() => expect(handleNewTopic).toHaveBeenCalledTimes(1));
+      const echoMessage = delivered.find(message => message.providerMessageId === 'om_rest_echo');
+      expect(echoMessage?.postContent).toBe(echoContent);
       expect(handleNewTopic.mock.calls[0][1].substituteTrigger).toMatchObject({
         sessionLane: 'read-only',
         personalEvidence: { sender: { openId: 'ou_peer' }, bridge: { nativeP2p: true } },

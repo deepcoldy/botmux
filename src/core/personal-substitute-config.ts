@@ -3,7 +3,6 @@ import type { SubstituteTriggerIdentity } from '../types.js';
 import { COMMANDS } from './command-schema.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-send-signature.js';
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
-import { isUsableOpenId } from '../utils/open-id.js';
 
 export const DEFAULT_PROGRESS_REMINDER_SEC = 0;
 export const MAX_PROGRESS_REMINDER_SEC = 7200;
@@ -95,11 +94,30 @@ export function isPersonalSubstituteDmReplyMode(value: unknown): value is Person
 }
 
 /** A single human owner is the only identity allowed to exempt itself from
- * guest read-only restrictions. App targets and ambiguous owner lists never
- * establish owner authority. */
+ * guest read-only restrictions. App targets and distinct owner open_ids never
+ * establish owner authority. Multiple records for the same open_id are alias
+ * records, not multiple owners. */
 export function boundOwner(targets: readonly SubstituteTriggerIdentity[]): string | undefined {
-  const [only] = targets;
-  return targets.length === 1 && !only.appId && /^ou_[a-zA-Z0-9_-]+$/.test(only.openId ?? '') ? only.openId : undefined;
+  return personalSubstituteUniqueOwnerTarget(targets)?.openId;
+}
+
+type UniqueOwnerTargetIdentity = {
+  appId?: string;
+  openId?: string;
+};
+
+/** Alias records for one human (for example an open_id plus a user_id record)
+ * are still one owner. Distinct open_ids remain ambiguous and fail closed. */
+export function personalSubstituteUniqueOwnerTarget<T extends UniqueOwnerTargetIdentity>(
+  targets: readonly T[],
+): T | undefined {
+  const humans = targets.filter(target => !target.appId);
+  if (humans.length === 0
+      || humans.some(target => !/^ou_[a-zA-Z0-9_-]+$/.test(target.openId ?? ''))) {
+    return undefined;
+  }
+  const openIds = new Set(humans.map(target => target.openId));
+  return openIds.size === 1 ? humans[0] : undefined;
 }
 
 /** Shared by admission, queued work and the final send. One chat policy applies
@@ -501,10 +519,7 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
 export function personalSubstituteNativeP2pOwner(
   config: Pick<PersonalSubstituteGlobalConfig, 'targets'> | undefined,
 ): SubstituteTarget | undefined {
-  const humans = (config?.targets ?? []).filter(target => !target.appId);
-  if (humans.length === 0 || humans.some(target => !isUsableOpenId(target.openId))) return undefined;
-  const openIds = new Set(humans.map(target => target.openId));
-  return openIds.size === 1 ? humans[0] : undefined;
+  return personalSubstituteUniqueOwnerTarget(config?.targets ?? []);
 }
 
 function nextNativeEpoch(current: unknown, error: string): number {

@@ -6,7 +6,9 @@ import {
   isPersonalSubstituteOwnerIdentityMatchesAnyTarget,
   isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
+  matchOwnerBang,
   matchPersonalSubstitutePrefix,
+  matchUnifiedOwnerGroupQuestion,
   personalSubstituteOwnerIdentityConflict,
   personalSubstituteTrustAdmission,
   personalSubstituteTargetIsCurrent,
@@ -71,6 +73,35 @@ function dmGate(patch: Partial<PersonalSubstituteGateInput> = {}) {
     },
   });
 }
+
+describe('personal substitute owner identity aliases', () => {
+  const targets = [
+    { openId: 'ou_owner' },
+    { openId: 'ou_owner', userId: 'owner-user' },
+  ];
+
+  it('recognizes owner bang and unified group prefix with same-open_id alias records', () => {
+    const bangMode = mode({
+      transport: 'platform',
+      ownerBangChats: ['all-internal'],
+      targets,
+    });
+    expect(matchOwnerBang(bangMode, 'oc_group', {
+      senderType: 'user', openId: 'ou_owner',
+    }, '!hello')).toMatchObject({ prefix: '!', text: 'hello' });
+
+    const unifiedMode = mode({
+      transport: 'platform',
+      inboundTransport: 'plugin',
+      chatScope: 'all',
+      triggerPrefixes: ['/bot'],
+      targets,
+    });
+    expect(matchUnifiedOwnerGroupQuestion(unifiedMode, 'oc_group', {
+      senderType: 'user', openId: 'ou_owner',
+    }, '/bot hello')).toBeTruthy();
+  });
+});
 
 describe('personal substitute target identity revalidation', () => {
   const aliasTarget = [{ openId: 'ou_owner', userId: 'u_owner' }];

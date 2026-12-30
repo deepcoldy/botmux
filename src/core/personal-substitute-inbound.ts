@@ -36,6 +36,7 @@ import {
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteNativeGroupActive,
   personalSubstituteTransport,
+  personalSubstituteUniqueOwnerTarget,
   requiresPersonalSubstitutePrefix,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
@@ -523,11 +524,17 @@ function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], 
 function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: ImUserBridgeInboundMessage,
   directBotMention = false, unprefixed = false): boolean {
   if (message.chatType === 'group' && (unprefixed || (!directBotMention && usesAllInternalGroups(mode.personalSubstitute)))) {
-    const owner = boundOwner(mode.targets);
+    const owner = personalSubstituteUniqueOwnerTarget(mode.targets);
     const text = message.text.trimStart();
     return !!owner && message.mentions.some(mention => {
       const name = mention.name?.trim();
-      return isVerifiedTargetMention(mode, mention) && nonEmptyId(mention.openId) === owner && !!name && text.startsWith('@' + name) && /^\s/u.test(text.slice(name.length + 1));
+      const matchedTarget = personalSubstituteOwnerTargetMatch(mode.targets, mention);
+      return isVerifiedTargetMention(mode, mention)
+        && !!matchedTarget
+        && nonEmptyId(matchedTarget.openId) === owner.openId
+        && !!name
+        && text.startsWith('@' + name)
+        && /^\s/u.test(text.slice(name.length + 1));
     });
   }
   return message.mentions.some(mention => isVerifiedTargetMention(mode, mention));
