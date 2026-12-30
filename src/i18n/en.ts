@@ -1632,6 +1632,7 @@ export const messages: Record<string, string> = {
   'config.label.claudeAdvisorButton': 'Advisor picker',
   'config.label.claudeAdvisorButtonModel': 'Advisor model when on',
   'config.label.streamingCardAutoTitle': 'Use auto-summarized live card title',
+  'config.label.streamingCardSharedTopicAiTitle': 'AI-summarize each topic in shared sessions',
   'config.label.pinStreamingCard': 'Pin live card',
   'config.label.usageDisplay': 'Usage display',
   'config.label.showUsageQuota': 'Show account quota (5h / 7d)',
