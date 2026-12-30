@@ -762,6 +762,14 @@ function sendCardForAsk(ask: InternalPending): void {
           logger.debug(`ask-broker: ${ask.askId} card dispatch released after the ask settled: ${msg}`);
           return;
         }
+        // A reconnecting hook re-attaches to the same ask and replaces this
+        // controller via sendCardForAsk. The stale loop's abort (including a
+        // gate backoff AbortError) must not invalidate the ask and abort the
+        // replacement dispatch; the new loop owns delivery now.
+        if (dispatchAbort.signal.aborted && ask.dispatchAbort !== dispatchAbort) {
+          logger.debug?.(`ask-broker: ${ask.askId} stale card dispatch superseded by re-attach: ${msg}`);
+          return;
+        }
         const retryable = err instanceof AskDispatchError && err.retryable;
         if (retryable && attempt < CARD_DISPATCH_MAX_ATTEMPTS) {
           const backoff = Math.min(CARD_DISPATCH_BACKOFF_MS * attempt, CARD_DISPATCH_BACKOFF_CAP_MS);

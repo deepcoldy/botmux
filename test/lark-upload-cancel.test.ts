@@ -1522,6 +1522,74 @@ describe('ask-broker + createLarkAskCardDispatcher: stop posting attachment and 
     blockers[0]!.resolve();
     blockers[1]!.resolve();
   });
+
+  it('keeps the ask alive and lets the replacement dispatch deliver when a hook reconnects during 429 backoff', async () => {
+    const appId = 'cli_ask_reconnect_429';
+    registerTestBot(appId);
+    setCanTalkChecker(() => true);
+    setCardDispatcher(createLarkAskCardDispatcher());
+    const persistDir = mkdtempSync(join(workDir, 'ask-reconnect-'));
+    setAskPersistStore(createAskPersistStore(persistDir));
+
+    let uploadAttempts = 0;
+    const first429 = createDeferred<void>();
+    customHandler = async (req, res, record) => {
+      if (record.path === '/open-apis/im/v1/files') {
+        uploadAttempts += 1;
+        if (uploadAttempts === 1) {
+          sendJson(res, 429, { code: 99991400, msg: 'rate limited' }, { 'retry-after': '10' });
+          first429.resolve();
+          return;
+        }
+        sendJson(res, 200, { code: 0, data: { file_key: `file_reconnect_${uploadAttempts}` } });
+        return;
+      }
+      defaultRouteHandler(req, res, record);
+    };
+
+    const input: CreateAskInput = {
+      larkAppId: appId,
+      chatId: 'oc_chat',
+      rootMessageId: 'om_root',
+      sessionId: 'sess_reconnect_429',
+      originKind: 'hook',
+      backendSurvivesRestart: true,
+      requestId: 'req-reconnect-429',
+      timeoutMs: 60_000,
+      questions: [{
+        prompt: `${'超长提问内容'.repeat(4000)}`,
+        multiSelect: false,
+        options: [{ key: 'y', label: '是' }, { key: 'n', label: '否' }],
+      }],
+    };
+
+    const c1 = new AbortController();
+    const p1 = registerAsk(input, c1.signal);
+    await first429.promise;
+
+    // Waiter disconnects (ask becomes dormant), then the same hook re-attaches.
+    c1.abort();
+    const c2 = new AbortController();
+    const p2 = registerAsk(input, c2.signal);
+
+    // The superseded dispatch's abort must not settle the ask or abort the
+    // replacement controller: the ask stays pending and no invalidation races.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(_pendingCount()).toBe(1);
+    await expect(Promise.race([
+      p2.then(() => 'settled'),
+      new Promise(resolve => setTimeout(() => resolve('pending'), 100)),
+    ])).resolves.toBe('pending');
+
+    // Replacement dispatch retries the upload and posts the attachment + card.
+    await vi.waitFor(() => expect(messagePosts().some(p => p.msgType === 'interactive')).toBe(true), { timeout: 5000 });
+    expect(messagePosts().map(p => p.msgType)).toEqual(['file', 'interactive']);
+    expect(uploadCalls('files')).toHaveLength(2);
+
+    invalidateAll('test done');
+    expect(await p2).toMatchObject({ kind: 'invalidated' });
+    await p1.catch(() => undefined);
+  });
 });
 
 describe('shared uploadFile / uploadImage: abort on client replacement, apiOnly, or signal/beforeWrite', () => {
