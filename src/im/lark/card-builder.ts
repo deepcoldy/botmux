@@ -1,3 +1,4 @@
+import { adoptResumeKey } from '../../core/adopt-target.js';
 import { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
 export { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
@@ -46,7 +47,7 @@ import {
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { modelPinText } from '../../core/model-pin.js';
-import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
+import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, SCHEDULED_TIMER_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import { limitModelOptions } from '../../core/model-value-pattern.js';
 import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
@@ -1191,6 +1192,16 @@ export interface BackgroundWaitCardLabel {
   deliveries?: readonly DeliveryCardRow[];
 }
 
+/** Antigravity 存在未触发的一次性定时等待（`schedule(DurationSeconds)`）。
+ *  仅作展示态覆盖：计时器非阻塞，不占用执行并发、不触发关闭确认；仅在 `idle`
+ *  时将卡头切换为「⏳ 定时等待中（N） · 可随时输入」，工作态仍保持正常工作头。 */
+export interface ScheduledTimerWaitCardLabel {
+  scheduledTimers: number;
+  deliveries?: readonly DeliveryCardRow[];
+  todos?: RemoteRunnerTurnTodos;
+  idleLabel?: IdleCardLabel;
+}
+
 export interface ActivityCardLabel {
   deliveries?: readonly DeliveryCardRow[];
   waiting?: SessionWaiting;
@@ -1244,6 +1255,7 @@ export type StreamCardLabel =
   | IdleCardLabel
   | IdleTodosCardLabel
   | BackgroundWaitCardLabel
+  | ScheduledTimerWaitCardLabel
   | ActivityCardLabel
   | RecoveryWaitCardLabel
   | StartupStageCardLabel
@@ -1360,6 +1372,14 @@ function backgroundWaitCount(status: StreamStatus, label: boolean | StreamCardLa
   return label.backgroundTasks;
 }
 
+/** 一次性定时等待数；仅当标签是 {@link ScheduledTimerWaitCardLabel} 且状态为 idle 时有值。 */
+function scheduledTimerWaitCount(status: StreamStatus, label: boolean | StreamCardLabel | undefined): number | undefined {
+  if (status !== 'idle') return undefined;
+  if (!label || typeof label !== 'object' || !('scheduledTimers' in label)
+    || !Number.isSafeInteger(label.scheduledTimers) || !(label.scheduledTimers > 0)) return undefined;
+  return label.scheduledTimers;
+}
+
 /** Close protection rendered from the SAME status/label snapshot as the card.
  *  Backend close handling independently re-evaluates the live DaemonSession,
  *  so an old idle card cannot bypass a newly-started turn or queued input. */
@@ -1406,6 +1426,8 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
       ? t('card.status.recovery_wait_due', undefined, locale)
       : t('card.status.recovery_wait', { at: formatClockTime(recoveryWait.recoveryAt, locale) }, locale);
   }
+  const scheduledTimers = scheduledTimerWaitCount(status, idleLabel);
+  if (scheduledTimers !== undefined) return t('card.status.scheduled_timer_wait', { count: scheduledTimers }, locale);
   if (status === 'working' && idleLabel && typeof idleLabel === 'object' && 'activity' in idleLabel) {
     if (idleLabel.activity === 'model_queue') return t('card.status.model_queue', undefined, locale);
     if (idleLabel.activity === 'tool') return t('card.status.tool_running', undefined, locale);
@@ -1715,6 +1737,8 @@ export function buildStreamingCard(
   const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
+  const scheduledTimerWait = !waitingCardLabel(status, silentIdle)
+    && scheduledTimerWaitCount(status, silentIdle) !== undefined;
   const closeBusy = closeBusyOverride ?? streamingCloseBusyState(status, silentIdle);
 
   const elements: any[] = [];
@@ -2231,7 +2255,8 @@ export function buildStreamingCard(
       `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${quietApp ? t('card.status.waiting_progress', undefined, locale) : streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
       backgroundWait ? BACKGROUND_WAIT_TEMPLATE
         : recoveryWait ? RECOVERY_WAIT_TEMPLATE
-          : STREAM_STATUS_TEMPLATE_MAP[quietApp ? 'working' : displayStatus],
+          : scheduledTimerWait ? SCHEDULED_TIMER_WAIT_TEMPLATE
+            : STREAM_STATUS_TEMPLATE_MAP[quietApp ? 'working' : displayStatus],
     ),
     elements,
   });
@@ -4452,7 +4477,7 @@ export function buildAdoptEntries(
   const resume: AdoptPickerEntry[] = resumable.map((r, index) => {
     const project = r.cwd.split('/').pop() || r.cwd;
     return {
-      key: `resume:${r.cliSessionId}`,
+      key: adoptResumeKey(r),
       kind: 'resume' as const,
       cliId: resumeCliId,
       ...(customName ? { cliDisplayName: customName } : {}),

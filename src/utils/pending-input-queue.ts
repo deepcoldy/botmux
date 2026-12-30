@@ -16,6 +16,10 @@ export interface PendingCliInput {
   displayText?: string;
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
+  /** Conditional group mode provenance. Unlike queueAfterActiveTurn, this is
+   * re-evaluated against the active principal at the actual write edge and is
+   * preserved by the unsent-input journal. */
+  queueIfOtherSender?: true;
   /** Bot queue provenance. Followed replies still carry their own serial
    * constraint and remain excluded from isHeldBotInput. */
   foreignBotInput?: true;
@@ -292,6 +296,31 @@ export function coalesceAutomaticScheduledInputs(pending: PendingCliInput[]): Pe
   return dropped;
 }
 
+export function isDecisionBoardTurnId(turnId: string | undefined | null): boolean {
+  return typeof turnId === 'string' && turnId.startsWith('board:');
+}
+
+export interface PendingInputTypeAheadContext {
+  cliId?: string;
+  runnerFramedInput?: boolean;
+  activeTurnId?: string;
+}
+
+/** Antigravity PTY transcripts omit native per-turn user IDs, so typing a
+ *  Decision Board turn ahead into an active IM turn (or vice versa) evicts the
+ *  predecessor via HOL drop / synthetic turn_aborted across distinct destinations.
+ *  Keep `board:*` turns serialized at real prompt boundaries on Antigravity PTY. */
+export function antigravityPtyBoardTurnBlocksTypeAhead(
+  context: PendingInputTypeAheadContext | undefined,
+  candidateTurnId: string | undefined,
+): boolean {
+  if (context?.cliId !== 'antigravity' || context.runnerFramedInput === true) return false;
+  if (context.activeTurnId !== undefined && candidateTurnId !== undefined && context.activeTurnId === candidateTurnId) {
+    return false;
+  }
+  return isDecisionBoardTurnId(candidateTurnId) || isDecisionBoardTurnId(context.activeTurnId);
+}
+
 export function mergeQueuedCliInput(
   pending: PendingCliInput[],
   next: PendingCliInput,
@@ -304,7 +333,11 @@ export function mergeQueuedCliInput(
   // per-message attribution/context, so concatenating only their visible text
   // would drop or mis-attach the sidecar.
   if (automaticScheduledInputTask(tail) || automaticScheduledInputTask(next)
+    || isDecisionBoardTurnId(tail.turnId) || isDecisionBoardTurnId(next.turnId)
     || tail.queueAfterActiveTurn || next.queueAfterActiveTurn
+    // A conditional marker belongs to one logical envelope. Mixed coalescing
+    // would either drop that constraint or apply it to a message that never had it.
+    || (!!tail.queueIfOtherSender !== !!next.queueIfOtherSender)
     || tail.dispatchAttempt !== undefined || next.dispatchAttempt !== undefined
     || tail.codexAppDispatchId || next.codexAppDispatchId
     || tail.traexAutoModelRecovery || next.traexAutoModelRecovery
@@ -357,6 +390,7 @@ export function pendingInputAllowsTypeAhead(
   durableTurnInFlight: boolean,
   next: PendingCliInput | undefined,
   directRpcTurnInFlight = false,
+  context?: PendingInputTypeAheadContext,
 ): boolean {
   return adapterSupportsTypeAhead
     && !durableTurnInFlight
@@ -365,7 +399,8 @@ export function pendingInputAllowsTypeAhead(
     && !next?.vcMeetingImTurnOrigin
     // Adopt init can reserve this same logical turn before the external pane
     // is idle, so authority matching cannot authorize busy type-ahead.
-    && !inputForcesSerialTurn(next ?? {});
+    && !inputForcesSerialTurn(next ?? {})
+    && !antigravityPtyBoardTurnBlocksTypeAhead(context, next?.turnId);
 }
 
 /** Args-baked first prompts bypass `flushPending`, which is where durable HOL
@@ -544,8 +579,14 @@ export function shouldStopPendingBatch(
   written: PendingCliInput,
   next: PendingCliInput | undefined,
   allowBackToBackWrites = true,
+  context?: Pick<PendingInputTypeAheadContext, 'cliId' | 'runnerFramedInput'>,
 ): boolean {
+  const antigravityBoardBoundary = context?.cliId === 'antigravity'
+    && context.runnerFramedInput !== true
+    && written.turnId !== next?.turnId
+    && (isDecisionBoardTurnId(written.turnId) || isDecisionBoardTurnId(next?.turnId));
   return !allowBackToBackWrites
+    || antigravityBoardBoundary
     || written.dispatchAttempt !== undefined
     || next?.dispatchAttempt !== undefined
     || !!written.queuedActivationToken

@@ -18,6 +18,39 @@ describe('replyP2pDeniedOnce', () => {
     expect(send).toHaveBeenCalledTimes(4);
   });
 
+  it.each([-1, 1])('uses elapsed time when the wall clock jumps by %i hour', async shift => {
+    let elapsed = 0;
+    const wall = vi.spyOn(Date, 'now').mockReturnValue(0);
+    const monotonic = vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
+    try {
+      const send = vi.fn(async () => 'om_x');
+      const reply = () => replyP2pDeniedOnce('app_a', 'ou_1', send);
+      expect(await reply()).toBe(true);
+      elapsed = 24 * HOUR - 1;
+      wall.mockReturnValue(elapsed + shift * HOUR);
+      expect(await reply()).toBe(false);
+      elapsed += 1;
+      wall.mockReturnValue(elapsed + shift * HOUR);
+      expect(await reply()).toBe(true);
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally {
+      monotonic.mockRestore();
+      wall.mockRestore();
+    }
+  });
+
+  it('does not release a newer slot when an expired send fails late', async () => {
+    let rejectOld!: (err: Error) => void;
+    const pending = new Promise<void>((_, reject) => { rejectOld = reject; });
+    const first = replyP2pDeniedOnce('app_a', 'ou_1', () => pending, () => 0);
+    const send = vi.fn(async () => 'om_x');
+    expect(await replyP2pDeniedOnce('app_a', 'ou_1', send, () => 24 * HOUR)).toBe(true);
+    rejectOld(new Error('old send failed'));
+    await expect(first).rejects.toThrow('old send failed');
+    expect(await replyP2pDeniedOnce('app_a', 'ou_1', send, () => 24 * HOUR + 1)).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('sends once for concurrent messages and gives the slot back when sending fails', async () => {
     let fail!: (err: Error) => void;
     const first = replyP2pDeniedOnce('app_a', 'ou_1', () => new Promise((_, reject) => { fail = reject; }));

@@ -92,6 +92,7 @@ import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { GlobalGrantsEditor } from './global-grants-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
+import { GuestToolPolicySection } from './guest-tool-policy-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -176,6 +177,7 @@ import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
 import { REACTION_EMOJI_KEYS, readReactionEmoji } from '../../core/reaction-emoji.js';
+import { ReplyCostSettings } from './reply-cost-settings.js';
 import { useT } from './react-hooks.js';
 import { MermaidSettingsGroup } from './mermaid-settings.js';
 import { mermaidPatch, type MermaidSettings } from '../../services/reply-mermaid-settings.js';
@@ -223,12 +225,6 @@ import { CODEX_COMMON_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, isBackendVaria
 import { selectionKeyForBot } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
-import {
-  READ_ONLY_TOOL_KEYS,
-  effectiveReadOnlyToolOptions,
-  type ReadOnlyToolKey,
-  type ReadOnlyToolOptions,
-} from '../../core/read-only-tool-options.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
 import { supportsBoardSyncHookCli } from '../../core/decision-board/board-sync-clis.js';
 import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
@@ -2193,6 +2189,7 @@ export function BotOverviewPanel(props: {
   const sandbox = summary.sandbox !== 'off';
   const cards = bot.disableStreamingCard !== true;
   const openSandbox = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('sandbox');
+  const openGuestPolicy = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('guest-tool-policy');
   const openOncall = () => supportsOncall ? onTabChange('oncall') : onLocate('working-dir');
   const openMention = () => onLocate('agent', 'entryAgent.feishu');
   const advancedCount = agentAdvancedModifiedCount(bot);
@@ -2213,6 +2210,7 @@ export function BotOverviewPanel(props: {
   function toggleSandbox() {
     if (props.locked || bot.cliId === 'riff' || bot.localSandboxApplies === false
       || bot.sandboxCapable === false || bot.sandboxEnvForce || bot.readIsolation) return openSandbox();
+    if (bot.sandboxMode === 'readonly') return openGuestPolicy();
     const mode = sandbox ? 'off' : 'oncall';
     return save('sandbox', () => sendJson('PUT', base + '/sandbox', { mode }), body => {
       props.patchBot(bot.larkAppId, {
@@ -2530,7 +2528,7 @@ export function BotDefaultsCard(props: {
           <div className="bd-common-flow">
             <BdTabGrid layout="rail" className="bd-common-grid" filter={commonFilter}>
               {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
-                <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+                <BotAgentSection {...sectionProps.agent} showAdoptHistoryDir filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
               </section>:null}
               {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
                 <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
@@ -2639,7 +2637,10 @@ export function BotDefaultsCard(props: {
           <BdTabGrid layout="rail" filter={filterForTab('security')}>
             {/* riff 在远端沙箱执行、本地无 CLI 进程，文件沙盒对它无意义（worker 侧已旁路）。 */}
             {visibility.showSandbox ? (
-              <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} allowReadonly /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
+              <>
+                <section className="bd-tile" id={botDefaultsSectionDomId('guest-tool-policy')}><AgentManagedLock lock={props.linkedAgent} section="sandbox"><GuestToolPolicySection bot={bot} patchBot={patchBot} /></AgentManagedLock></section>
+                <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
+              </>
             ) : null}
             {visibility.showCodexAuth ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('codex-auth')}><CodexAuthSection {...sectionProps.codexAuth} bot={bot} patchBot={patchBot} /></section>
@@ -5049,6 +5050,8 @@ export function AgentManagedLock(props: {
 }
 
 export function BotAgentSection(props: {
+  /** Only the Lark bot editor persists this per-bot picker option. */
+  showAdoptHistoryDir?: boolean;
   commonOnly?:boolean;
   filterQuery?: string;
   modifiedOnly?: boolean;
@@ -5197,6 +5200,7 @@ export function BotAgentSection(props: {
   const [dshProfileTouched, setDshProfileTouched] = useState(false);
   const [cliConfigDir, setCliConfigDir] = useState(bot.cliConfigDir ?? '');
   const [cliConfigDirTouched, setCliConfigDirTouched] = useState(false);
+  const [adoptHistoryDir, setAdoptHistoryDir] = useState(bot.codexAdoptHistoryDir ?? '');
   const [dshProfileList, setDshProfileList] = useState<string[]>([]);
   const [dshProfileStatus, setDshProfileStatus] = useState<StatusMessage>(null);
   const dshPromptAbortRef = useRef<AbortController | null>(null);
@@ -5271,6 +5275,7 @@ export function BotAgentSection(props: {
     setDshProfile(bot.dshProfile ?? '');
     setDshProfileTouched(false);
     setCliConfigDir(bot.cliConfigDir ?? '');
+    setAdoptHistoryDir(bot.codexAdoptHistoryDir ?? '');
     setCliConfigDirTouched(false);
     setRuntimeDraft(runtimeDraftFromBot(bot));
     setRuntimeTouched(false);
@@ -5295,6 +5300,7 @@ export function BotAgentSection(props: {
     bot.qoderPermissionMode,
     bot.disableCliBypass,
     bot.cliConfigDir,
+    bot.codexAdoptHistoryDir,
     runtimeConfigKey,
     bot.wrapperCli,
     bot.skillInjection,
@@ -5681,6 +5687,8 @@ export function BotAgentSection(props: {
           ? { qoderPermissionMode: qoderPermissionMode || null }
           : {}),
         ...(cliSupportsConfigDir(saveCliId) && cliConfigDirTouched ? { cliConfigDir: cliConfigDir.trim() || null } : {}),
+        ...(props.showAdoptHistoryDir && saveCliId === 'codex' && adoptHistoryDir.trim() !== (bot.codexAdoptHistoryDir ?? '')
+          ? { codexAdoptHistoryDir: adoptHistoryDir.trim() || null } : {}),
         ...(runtimeTouched ? { cliRuntime } : {}),
         ...(saveCliId === 'traex' && nativePolicyTouched ? { nativeSubagentRuntime } : {}),
       };
@@ -5726,6 +5734,7 @@ export function BotAgentSection(props: {
             ? res.body.disableCliBypass
             : bot.disableCliBypass,
           cliConfigDir: typeof res.body.cliConfigDir === 'string' ? res.body.cliConfigDir : null,
+          ...(props.showAdoptHistoryDir ? { codexAdoptHistoryDir: res.body.codexAdoptHistoryDir ?? null } : {}),
           agentSelectionKey: res.body.selectionKey ?? cliKey,
           readIsolation: res.body.readIsolation === true,
           readIsolationSupported: res.body.readIsolationSupported === true,
@@ -6242,6 +6251,7 @@ export function BotAgentSection(props: {
     || (dshProfileTouched && dshProfile !== (bot.dshProfile ?? ''))
     || (qoderPermissionModeTouched && qoderPermissionMode !== (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? ''))
     || (cliConfigDirTouched && cliConfigDir.trim() !== (bot.cliConfigDir ?? '').trim())
+    || (props.showAdoptHistoryDir && selectedAgentCliId(cliKey) === 'codex' && adoptHistoryDir.trim() !== (bot.codexAdoptHistoryDir ?? ''))
     || runtimeTouched
     || nativePolicyTouched;
 
@@ -6569,6 +6579,17 @@ export function BotAgentSection(props: {
               spellCheck={false}
               onChange={event => { setCliConfigDir(event.currentTarget.value); setCliConfigDirTouched(true); }}
             />
+          </label>
+        </div>
+      )}
+      {props.showAdoptHistoryDir && selectedAgentCliId(cliKey) === 'codex' && (
+        <div className="bd-row">
+          <label>
+            <FieldTitle help={tr('botDefaults.codexAdoptHistoryDirHelp')}>{tr('botDefaults.codexAdoptHistoryDir')}</FieldTitle>
+            <input type="text" data-input="codexAdoptHistoryDir" value={adoptHistoryDir}
+              placeholder={tr('botDefaults.codexAdoptHistoryDirPlaceholder')} disabled={agentBusy}
+              autoCapitalize="none" autoComplete="off" spellCheck={false}
+              onChange={event => setAdoptHistoryDir(event.currentTarget.value)} />
           </label>
         </div>
       )}
@@ -10027,15 +10048,6 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
   );
 }
 
-const READ_ONLY_TOOL_LABEL_KEYS: Record<ReadOnlyToolKey, string> = {
-  workspaceCode: 'botDefaults.readOnlyTool.workspaceCode',
-  chatHistory: 'botDefaults.readOnlyTool.chatHistory',
-  larkRead: 'botDefaults.readOnlyTool.larkRead',
-  ghRead: 'botDefaults.readOnlyTool.ghRead',
-  extensionsRead: 'botDefaults.readOnlyTool.extensionsRead',
-  webRead: 'botDefaults.readOnlyTool.webRead',
-};
-
 /**
  * Why the mode a new session actually runs under differs from the selected one
  * (null = it does not). The worker folds inputs the selector does not own:
@@ -10049,70 +10061,73 @@ const READ_ONLY_TOOL_LABEL_KEYS: Record<ReadOnlyToolKey, string> = {
  * force included, so on those bots nothing overrides the selection. Old
  * daemons send `localSandboxApplies: null` — keep their historical behaviour.
  */
-export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null; allowReadonly?: boolean }) {
+export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, patchBot } = props;
-  const allowReadonly = props.allowReadonly === true;
-  const mode: SandboxMode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+  // Read-only tools now belong to GuestToolPolicySection, not the file sandbox.
+  const configuredMode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+  const mode: SandboxMode = configuredMode === 'readonly' ? 'off' : configuredMode;
   const [selected, setSelected] = useState<SandboxMode>(mode);
   const [storage, setStorage] = useState<'tmpfs' | 'disk'>(bot.scratchStorage ?? 'tmpfs');
-  const [readOnlyTools, setReadOnlyTools] = useState<ReadOnlyToolOptions>(() => effectiveReadOnlyToolOptions(bot.readOnlyTools));
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelected(bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off'));
+    const configured = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+    setSelected(configured === 'readonly' ? 'off' : configured);
     setStorage(bot.scratchStorage ?? 'tmpfs');
-    setReadOnlyTools(effectiveReadOnlyToolOptions(bot.readOnlyTools));
-  }, [bot.larkAppId, bot.sandboxMode, bot.sandbox, bot.scratchStorage, bot.readOnlyTools]);
+  }, [bot.larkAppId, bot.sandboxMode, bot.sandbox, bot.scratchStorage]);
 
-  async function save(next: SandboxMode, nextStorage: 'tmpfs' | 'disk', nextTools: ReadOnlyToolOptions = readOnlyTools): Promise<void> {
-    const previousTools = readOnlyTools;
+  async function save(next: SandboxMode, nextStorage: 'tmpfs' | 'disk', confirmAccessExpansion = false): Promise<void> {
     setSelected(next);
-    if (next === 'readonly') setReadOnlyTools(nextTools);
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/sandbox`, {
         mode: next,
-        ...(next === 'readonly' ? { readOnlyTools: nextTools } : {}),
         ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
+        ...(confirmAccessExpansion ? { confirmAccessExpansion: true } : {}),
       }),
       setStatus,
       setBusy,
       saved: tr('botDefaults.sandboxSaved'),
       errorText: res => configErrorText(res, tr),
       onSaved: body => {
-        const savedTools = effectiveReadOnlyToolOptions(body.readOnlyTools ?? nextTools);
-        setReadOnlyTools(savedTools);
         patchBot(providerBotKey(bot), {
           sandbox: body.sandbox === true,
           sandboxMode: (body.mode ?? next) as SandboxMode,
-          readOnlyTools: savedTools,
+          ...(body.guestToolPolicy ? { guestToolPolicy: body.guestToolPolicy } : {}),
           effectiveSandboxMode: null,
           ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
         });
       },
-      rollback: () => { setSelected(mode); setReadOnlyTools(previousTools); },
+      rollback: () => { setSelected(mode); },
     });
   }
 
-  // 切到 readonly / oncall / scratch 前先弹一次确认；取消即不保存。
-  // 切回关闭、或在当前模式内调整子选项不弹。
+  // 切到 oncall / scratch 前先弹一次确认；取消即不保存。旧文件沙盒 readonly
+  // 还是访客只读来源时，切到任意非 readonly 模式都属于放宽权限，需要确认。
   async function selectMode(next: SandboxMode): Promise<void> {
-    if (next === 'readonly' && readOnlySupport === 'unknown') return;
+    const removingLegacyReadOnly = configuredMode === 'readonly';
     if (next !== 'off' && next !== selected) {
-      const modeLabel = tr(next === 'readonly' ? 'botDefaults.sandboxModeReadonly'
-        : next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall');
-      const message = tr(next === 'readonly' ? 'botDefaults.sandboxConfirmReadonly'
-        : next === 'scratch' ? 'botDefaults.sandboxConfirmScratch' : 'botDefaults.sandboxConfirmOncall');
+      const modeLabel = tr(next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall');
+      const message = tr(next === 'scratch' ? 'botDefaults.sandboxConfirmScratch' : 'botDefaults.sandboxConfirmOncall');
       const ok = await confirm({
         title: tr('botDefaults.sandboxConfirmTitle', { mode: modeLabel }),
-        message,
+        message: removingLegacyReadOnly
+          ? `${message}\n${tr('botDefaults.sandboxConfirmLegacyReadOnly')}`
+          : message,
         confirmLabel: tr('botDefaults.sandboxConfirmOk'),
       });
       if (!ok) return;
+    } else if (removingLegacyReadOnly) {
+      const ok = await confirm({
+        title: tr('botDefaults.sandboxConfirmTitle', { mode: tr('botDefaults.sandboxModeOff') }),
+        message: tr('botDefaults.sandboxConfirmLegacyReadOnly'),
+        confirmLabel: tr('botDefaults.guestToolPolicyConfirmOk'),
+      });
+      if (!ok) return;
     }
-    await save(next, next === 'scratch' ? storage : 'tmpfs', readOnlyTools);
+    await save(next, next === 'scratch' ? storage : 'tmpfs', removingLegacyReadOnly);
   }
 
   async function clearLegacyReadIsolation(): Promise<void> {
@@ -10129,9 +10144,6 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   const override = sandboxSelectionOverride(bot, selected);
   const readIsoSupported = bot.readIsolationSupported === true;
   const scratchSupported = bot.scratchSupported !== false;
-  const readOnlySupport = readOnlyToolSupportForCli(bot.cliId);
-  const readOnlySupportKey = readOnlySupport === 'full' ? 'botDefaults.readOnlyToolsSupportFull'
-    : readOnlySupport === 'partial' ? 'botDefaults.readOnlyToolsSupportPartial' : 'botDefaults.readOnlyToolsSupportUnknown';
   const capNote = selected === 'scratch' ? scratchCapabilityNote(bot.scratchCapability, storage, tr) : null;
   return (
     <section className="bd-section" data-sandbox-mode={selected}>
@@ -10142,8 +10154,6 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
         mode={selected}
         disabled={busy}
         scratchSupported={scratchSupported}
-        allowReadonly={allowReadonly}
-        readonlySupported={readOnlySupport !== 'unknown'}
         onSelect={m => void selectMode(m)}
       />
       {override ? (
@@ -10169,26 +10179,6 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
               </button>
             </>
           ) : null}
-        </div>
-      ) : null}
-      {allowReadonly && selected === 'readonly' ? (
-        <div className="bd-readonly-tools" data-readonly-tools>
-          <p className="bd-section-note">{tr('botDefaults.readOnlyToolsOwnerNote')}</p>
-          <p className="bd-section-note" data-readonly-support={readOnlySupport}>{tr(readOnlySupportKey)}</p>
-          <div className="bd-readonly-tool-grid" role="group" aria-label={tr('botDefaults.readOnlyToolsGroup')}>
-            {READ_ONLY_TOOL_KEYS.map(key => (
-              <label className="bd-readonly-tool-option" key={key}>
-                <input
-                  type="checkbox"
-                  data-readonly-tool={key}
-                  checked={readOnlyTools[key]}
-                  disabled={busy || readOnlySupport === 'unknown'}
-                  onChange={event => void save('readonly', storage, { ...readOnlyTools, [key]: event.currentTarget.checked })}
-                />
-                <span>{tr(READ_ONLY_TOOL_LABEL_KEYS[key])}</span>
-              </label>
-            ))}
-          </div>
         </div>
       ) : null}
       {selected === 'oncall' ? (
@@ -10317,14 +10307,12 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
   );
 }
 
-/** 文件沙盒/工具策略分段控件（不负责保存）。Bot 配置页与 Agent 页共用；
- * readonly 仅由 Lark Bot 显式 opt-in，Agent 模板和 WeCom 保持原三态。 */
+/** 文件沙盒分段控件（不负责保存）。访客只读工具策略在独立的
+ * GuestToolPolicySection 中维护，避免两个入口互相覆盖。 */
 export function SandboxModeFields(props: {
   mode: SandboxMode;
   disabled?: boolean;
   scratchSupported?: boolean;
-  allowReadonly?: boolean;
-  readonlySupported?: boolean;
   onSelect(mode: SandboxMode): void;
 }) {
   const tr = useT();
@@ -10334,9 +10322,7 @@ export function SandboxModeFields(props: {
       className={`bd-seg-btn${props.mode === m ? ' bd-seg-btn-active' : ''}`}
       data-action={`sandbox-mode-${m}`}
       aria-pressed={props.mode === m}
-      disabled={props.disabled
-        || (m === 'scratch' && props.scratchSupported === false)
-        || (m === 'readonly' && props.readonlySupported === false)}
+      disabled={props.disabled || (m === 'scratch' && props.scratchSupported === false)}
       onClick={() => props.onSelect(m)}
     >
       {label}
@@ -10346,7 +10332,6 @@ export function SandboxModeFields(props: {
     <>
       <div className="bd-seg" role="group">
         {modeBtn('off', tr('botDefaults.sandboxModeOff'))}
-        {props.allowReadonly ? modeBtn('readonly', tr('botDefaults.sandboxModeReadonly')) : null}
         {modeBtn('oncall', tr('botDefaults.sandboxModeOncall'))}
         {modeBtn('scratch', tr('botDefaults.sandboxModeScratch'))}
       </div>
@@ -11025,7 +11010,7 @@ export function CardBehaviorSection(props: {
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterCost, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
   // Sync the template draft only when the *saved* template changes. Keeping it
   // out of the boolean refresh effect preserves an unsaved draft when another
   // footer toggle is saved and the row is refreshed.
@@ -11061,6 +11046,11 @@ export function CardBehaviorSection(props: {
     ...(pendingReactionEmojis?.bot === bot ? pendingReactionEmojis.patch : {}),
   };
   const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
+  const [silentReceipt, setSilentReceipt] = useState(bot.silentTurnReceipt !== false);
+  const [reactionTriggerEnabled, setReactionTriggerEnabled] = useState(bot.reactionEventTrigger?.enabled === true);
+  const [reactionTriggerEmojis, setReactionTriggerEmojis] = useState(
+    bot.reactionEventTrigger?.emojis?.join(', ') ?? '',
+  );
   const [localHideClosedDir, setHideClosedDir] = useState(bot.hideClosedCardWorkingDir === true);
   const [localHideClosedCommand, setHideClosedCommand] = useState(bot.hideClosedCardResumeCommand === true);
   const hideClosedDir = props.saveCardVisibility ? visibilityValues.hideClosedCardWorkingDir : localHideClosedDir;
@@ -11074,6 +11064,7 @@ export function CardBehaviorSection(props: {
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
   const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates !== false);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
+  const [adaptive, setAdaptive] = useState(bot.adaptiveReplies === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
   const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
   const [recap, setRecap] = useState(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
@@ -11105,11 +11096,13 @@ export function CardBehaviorSection(props: {
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
     setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
+    setSilentReceipt(bot.silentTurnReceipt !== false);
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
     setFoldBackgroundUpdates(bot.foldBackgroundUpdates !== false);
     setPrivateCard(bot.privateCard === true);
+    setAdaptive(bot.adaptiveReplies === true);
     setReplyActions(bot.replyCardActions === true);
     setNextStep(bot.replyCardNextStep !== false);
     setRecap(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
@@ -11119,7 +11112,34 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+
+  useEffect(() => {
+    setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
+    setReactionTriggerEmojis(bot.reactionEventTrigger?.emojis?.join(', ') ?? '');
+  }, [bot.reactionEventTrigger]);
+
+  async function saveReactionTrigger(nextEnabled: boolean, emojisText: string): Promise<void> {
+    const emojis = emojisText
+      .split(/[\s,，]+/)
+      .map(emoji => emoji.trim())
+      .filter(Boolean);
+    const value = nextEnabled
+      ? (emojis.length > 0 ? { enabled: true as const, emojis } : true as const)
+      : null;
+    const previousEnabled = reactionTriggerEnabled;
+    const previousEmojis = reactionTriggerEmojis;
+    setReactionTriggerEnabled(nextEnabled);
+    setReactionTriggerEmojis(emojis.join(', '));
+    await savePatch(
+      { reactionEventTrigger: value },
+      'reaction-event-trigger',
+      () => {
+        setReactionTriggerEnabled(previousEnabled);
+        setReactionTriggerEmojis(previousEmojis);
+      },
+    );
+  }
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -11259,6 +11279,20 @@ export function CardBehaviorSection(props: {
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
+          {providerOf(bot) === 'lark' && !bot.apiOnly && (
+            <ToggleRow
+              checked={adaptive}
+              disabled={busy !== null || replyMode !== 'legacy'}
+              dataAction="toggle-adaptive-replies"
+              title={tr('botDefaults.adaptiveReplies')}
+              description={tr('botDefaults.adaptiveRepliesDescription')}
+              onChange={checked => {
+                const previous = adaptive;
+                setAdaptive(checked);
+                void savePatch({ adaptiveReplies: checked }, 'adaptive-replies', () => setAdaptive(previous));
+              }}
+            />
+          )}
           <ToggleRow
             className="bd-card-primary-toggle"
             checked={!disableStreaming}
@@ -11349,6 +11383,50 @@ export function CardBehaviorSection(props: {
             </p>)}
             <p role="status" data-card-pref-moot className="bd-card-mode-note">{tr('botDefaults.manualCardHint')}</p>
           </div>
+          {providerOf(bot) === 'lark' && !bot.apiOnly && supports('reactionEventTrigger') && (
+            <div className="bd-field bd-reaction-trigger">
+              <ToggleRow
+                checked={reactionTriggerEnabled}
+                disabled={busy !== null}
+                supported={supports('reactionEventTrigger')}
+                dataAction="toggle-reaction-event-trigger"
+                title={tr('botDefaults.reactionEventTrigger')}
+                description={tr('botDefaults.reactionEventTriggerDescription')}
+                help={tr('botDefaults.reactionEventTriggerHelp')}
+                onChange={checked => void saveReactionTrigger(checked, reactionTriggerEmojis)}
+              />
+              <div className="bd-reaction-fields">
+                <label className="bd-field" data-reaction-trigger-emojis>
+                  <FieldTitle>{tr('botDefaults.reactionEventTriggerEmojis')}</FieldTitle>
+                  <input
+                    type="text"
+                    value={reactionTriggerEmojis}
+                    disabled={busy !== null || !reactionTriggerEnabled}
+                    placeholder="OK, THUMBSUP"
+                    onChange={event => setReactionTriggerEmojis(event.target.value)}
+                    onKeyDown={event => {
+                      if (event.key === 'Enter' && reactionTriggerEnabled) {
+                        event.preventDefault();
+                        void saveReactionTrigger(true, reactionTriggerEmojis);
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="primary"
+                  data-action="save-reaction-event-trigger-emojis"
+                  disabled={busy !== null || !reactionTriggerEnabled}
+                  onClick={() => void saveReactionTrigger(true, reactionTriggerEmojis)}
+                >
+                  {tr('botDefaults.save')}
+                </button>
+              </div>
+              <p className="bd-section-note" data-reaction-trigger-note>
+                {tr('botDefaults.reactionEventTriggerNote')}
+              </p>
+            </div>
+          )}
           <ToggleRow
             checked={quietResumeNotice}
             disabled={busy !== null}
@@ -11361,6 +11439,20 @@ export function CardBehaviorSection(props: {
               const previous = quietResumeNotice;
               setQuietResumeNotice(checked);
               void savePatch({ suppressResumeSuccessNotice: checked }, 'quiet-resume-notice', () => setQuietResumeNotice(previous));
+            }}
+          />
+          <ToggleRow
+            checked={silentReceipt}
+            disabled={busy !== null}
+            supported={supports('silentTurnReceipt')}
+            dataAction="toggle-silent-turn-receipt"
+            title={tr('botDefaults.silentTurnReceipt')}
+            description={tr('botDefaults.silentTurnReceiptDescription')}
+            help={tr('botDefaults.silentTurnReceiptHelp')}
+            onChange={checked => {
+              const previous = silentReceipt;
+              setSilentReceipt(checked);
+              void savePatch({ silentTurnReceipt: checked }, 'silent-turn-receipt', () => setSilentReceipt(previous));
             }}
           />
           <ToggleRow
@@ -11582,6 +11674,19 @@ export function CardBehaviorSection(props: {
                 const previous = showTiming; setShowTiming(checked);
                 void savePatch({ showReplyTiming: checked }, 'showReplyTiming', () => setShowTiming(previous));
               }} />
+            {!props.supportedFields && bot.replyFooterCostSupported === true && (
+              <ReplyCostSettings key={bot.larkAppId} value={footerPrefs.replyFooterCost} disabled={busy !== null}
+                visible={footerPrefs.replyFooterEnabled !== false && footerPrefs.replyFooterUsage !== false}
+                onChange={next => {
+                  const previous = footerPrefs;
+                  setFooterPrefs({ ...footerPrefs, replyFooterCost: next });
+                  void savePatch({ replyFooterCost: next }, 'replyFooterCost', () => setFooterPrefs(previous));
+                }}
+                savePrice={ui.authed ? async edit => {
+                  const result = await sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/model-price`, edit);
+                  return result.ok && result.body?.ok === true;
+                } : undefined} />
+            )}
             {supports('replyFooterTemplate') && (
               <div className="bd-field" style={{ marginTop: 8 }}>
                 <FieldTitle help={tr('botDefaults.replyFooterTemplateHelp')}>{tr('botDefaults.replyFooterTemplate')}</FieldTitle>
@@ -14542,9 +14647,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   const [chatsText, setChatsText] = useState(() => formatSubstituteChats(initial?.chats));
   const [excludedChatsText, setExcludedChatsText] = useState(() => formatSubstituteChats(initial?.excludedChats));
   const [keywordsText, setKeywordsText] = useState(() => (initial?.keywords ?? []).join('\n'));
-  // 话题群相关开关缺省开：只有显式 false 才是关（与 normalize 语义一致）。
-  const [topicGroups, setTopicGroups] = useState(initial?.topicGroups !== false);
-  const [topicActiveSessionTrigger, setTopicActiveSessionTrigger] = useState(initial?.topicActiveSessionTrigger !== false);
   // 两项新路由能力均缺省关/未选：substituteTopicSessions 显式 true 才开；
   // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
@@ -14708,8 +14810,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setChatsText(formatSubstituteChats(next?.chats));
     setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
     setKeywordsText((next?.keywords ?? []).join('\n'));
-    setTopicGroups(next?.topicGroups !== false);
-    setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
     setTopicSessions(props.bot.substituteTopicSessions === true);
     setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
     setMixedSteer(props.bot.codexAppMixedSubstituteSteer === true);
@@ -14746,8 +14846,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setChatsText(formatSubstituteChats(next?.chats));
         setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
         setKeywordsText((next?.keywords ?? []).join('\n'));
-        setTopicGroups(next?.topicGroups !== false);
-        setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
         if (resolution.length) {
           skipModeSync.current = true;
           setTargetRows(rows => {
@@ -14837,7 +14935,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -14948,22 +15046,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           <p className="help">{tr('botDefaults.substituteIgnoredSendersHelp')}</p>
         </label>
       </div>
-      <ToggleRow
-        checked={topicGroups}
-        disabled={busy}
-        dataAction="toggle-substitute-topic-groups"
-        title={tr('botDefaults.substituteTopicGroups')}
-        help={tr('botDefaults.substituteTopicGroupsHelp')}
-        onChange={setTopicGroups}
-      />
-      <ToggleRow
-        checked={topicActiveSessionTrigger}
-        disabled={busy || !topicGroups}
-        dataAction="toggle-substitute-topic-active"
-        title={tr('botDefaults.substituteTopicActive')}
-        help={tr('botDefaults.substituteTopicActiveHelp')}
-        onChange={setTopicActiveSessionTrigger}
-      />
       <ToggleRow
         checked={substituteSteer}
         disabled={busy}

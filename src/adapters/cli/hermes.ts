@@ -1,9 +1,8 @@
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
-import { wrapBracketedPaste } from './tui-input.js';
+import { pasteThenEnter } from './tui-input.js';
 import type { CliAdapter, PtyHandle } from './types.js';
 
-import { delay } from '../../utils/timing.js';
 import { hermesSessionExists } from '../../services/hermes-transcript.js';
 
 export function createHermesAdapter(pathOverride?: string): CliAdapter {
@@ -56,15 +55,7 @@ export function createHermesAdapter(pathOverride?: string): CliAdapter {
       // a `[Pasted text #n: … -> file]` placeholder that Hermes expands back
       // to the full content at submit (cli._expand_paste_references), so the
       // large opening envelope botmux sends is preserved verbatim.
-      if (pty.pasteText && pty.sendSpecialKeys) {
-        pty.pasteText(content);
-        await delay(200);
-        pty.sendSpecialKeys('Enter');
-      } else {
-        pty.write(wrapBracketedPaste(content));
-        await delay(1000);
-        pty.write('\r');
-      }
+      return pasteThenEnter(pty, content);
     },
 
     // Hermes TUI's prompt_symbol (from skin_engine.py) is "❯" — match it so

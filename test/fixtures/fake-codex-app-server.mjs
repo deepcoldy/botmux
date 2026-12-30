@@ -736,9 +736,8 @@ function handle(request) {
       }), startDelay + 60);
     }
     const start = () => notify('turn/started', { threadId, turn: { id: turnId } });
-    if (lateStart) setTimeout(start, 240);
-    else start();
-    setTimeout(() => {
+    if (!lateStart) start();
+    const finish = () => {
       const item = { id: 'cp', type: 'contextCompaction' };
       const omitObservation = mode === 'completed-without-item';
       compactTurn = { ...compactTurn, status: neverTerminal ? 'inProgress' : 'completed', items: omitObservation ? [] : [item] };
@@ -755,7 +754,20 @@ function handle(request) {
           threadId, turn: { id: turnId, status: 'completed' },
         }), 300);
       }
-    }, 350);
+    };
+    const evidenceGate = process.env.FAKE_COMPACT_EVIDENCE_GATE;
+    if (evidenceGate) {
+      // The test releases the native evidence after observing compact_result.
+      const gate = setInterval(() => {
+        if (!existsSync(evidenceGate)) return;
+        clearInterval(gate);
+        if (lateStart) start();
+        finish();
+      }, 10);
+    } else {
+      if (lateStart) setTimeout(start, 240);
+      setTimeout(finish, 350);
+    }
     return;
   }
   if (request.method === 'thread/start') {

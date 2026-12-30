@@ -196,9 +196,10 @@ it.each([false, true])('rejects stale project skills when the working directory 
       skillPaths: [oldProjectSkill], analyzer: { kind: 'isolated-cli' },
       ...(autoPlaybook ? { playbookSkillName: 'oncall-playbook' } : {}),
     });
-    // The save is now waiting for this real config lock. Publish a newer directory
-    // in both the on-disk generation and the live registry before releasing it.
-    await new Promise(resolve => setTimeout(resolve, 100));
+    // The save has scanned the old workspace synchronously. It cannot read
+    // the locked entry until this callback publishes the new directory.
+    // Its rejection can beat the holder's async cleanup after unlock.
+    void pending.catch(() => {}); // Assert the original promise below.
     const latest = JSON.parse(readFileSync(configPath, 'utf8'))[0];
     latest.defaultOncall.workingDir = newWorkspace;
     writeFileSync(configPath, JSON.stringify([latest], null, 2), 'utf-8');
@@ -235,6 +236,7 @@ it.skipIf(process.platform !== 'linux').each(['owner', 'launch'] as const)('chec
   let pending!: ReturnType<typeof saveOncallImprovementConfig>;
   await withFileLock(configPath, async () => {
     pending = saveOncallImprovementConfig(appId, owner, draft);
+    void pending.catch(() => {}); // Observe through unlock, assert below.
     writeFileSync(configPath, JSON.stringify([lockedEntry]));
   });
   await expect(pending).rejects.toThrow(change === 'owner' ? 'owner_required' : 'isolated_cli_native_required');

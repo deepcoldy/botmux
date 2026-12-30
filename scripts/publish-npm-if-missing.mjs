@@ -65,7 +65,7 @@ try {
     registry,
   ], true);
   if (lookup.status === 0) {
-    const publishedIntegrity = parseJsonValue(lookup.stdout, `npm view ${spec}`);
+    const publishedIntegrity = parsePublishedIntegrity(lookup.stdout, spec);
     if (publishedIntegrity !== packed.integrity) {
       throw new Error(
         `${spec} already exists with different content `
@@ -118,6 +118,25 @@ function parseJsonValue(stdout, label) {
       }\n${stdout}`,
     );
   }
+}
+
+function parsePublishedIntegrity(stdout, spec) {
+  const value = parseJsonValue(stdout, `npm view ${spec}`);
+  // npm <=11 prints the single requested field as a JSON string; npm 12 wraps
+  // it in a one-element array. Accept exactly one integrity value so an
+  // ambiguous multi-version answer can never be compared as a match.
+  let integrity;
+  if (typeof value === 'string') {
+    integrity = value;
+  } else if (Array.isArray(value) && value.length === 1 && typeof value[0] === 'string') {
+    integrity = value[0];
+  } else {
+    throw new Error(`npm view ${spec} returned an unexpected integrity shape:\n${stdout}`);
+  }
+  if (!integrity.trim()) {
+    throw new Error(`npm view ${spec} returned an empty integrity:\n${stdout}`);
+  }
+  return integrity;
 }
 
 function isNotFound(result) {

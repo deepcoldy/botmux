@@ -159,7 +159,8 @@ export function createIndexerScheduler(options: IndexerSchedulerOptions): { star
             backoffUntil = lastFailureAt + backoffDelayMs;
             options.onError(error);
           }
-          if (succeeded) {
+          // A sync interrupted at a shutdown checkpoint resolves normally.
+          if (succeeded && !stopping) {
             consecutiveFailures = 0;
             backoffDelayMs = 0;
             lastFailureAt = Number.NEGATIVE_INFINITY;

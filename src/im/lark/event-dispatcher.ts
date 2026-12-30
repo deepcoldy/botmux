@@ -32,7 +32,7 @@ import {
 } from './transport/hosted-connection.js';
 import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotBrand, getBotOpenId, findOncallChat, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import {
@@ -131,8 +131,9 @@ import {
 } from '../../setup/verify-permissions.js';
 import { buildApprovalConsoleUrl, type ApprovalDeferredScopeBuckets, type DeferredApprovalScope } from '../../setup/approval-scope-resolver.js';
 import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, persistNewApprovalDeferredScopes } from '../../services/approval-deferred-scopes-store.js';
-import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, BOT_MENU_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
+import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, BOT_MENU_EVENT, MESSAGE_REACTION_CREATED_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
 import { botMenuEventDedupeKey, parseBotMenuEvent, type BotMenuClickEvent } from './bot-menu.js';
+import { matchesReactionEventEmoji, parseReactionCreatedEvent, reactionEventDedupeKey, type ReactionCreatedEvent } from './reaction-event.js';
 import { tryRegisterApp } from '../../setup/register-app.js';
 import { describeMissingScopes, diffScopeBuckets, readRegistrationScopes, registrationScopeBuckets, scopeBucketCount } from '../../setup/registration-manifest.js';
 import { type Brand, normalizeBrand } from './lark-runtime-hosts.js';
@@ -158,12 +159,12 @@ import { boundOwner } from '../../core/guest-governance/identity.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerSender,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
   matchUnifiedOwnerGroupQuestion,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
-  matchesOwnerCommand,
   personalSubstituteTrustAdmission,
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
@@ -174,8 +175,8 @@ import {
 } from '../../core/personal-substitute-session-lane.js';
 import {
   botReadOnlySessionRoutingAnchor,
-  botReadOnlyTurnDecision,
 } from '../../core/bot-read-only-admission.js';
+import { resolveRoutingBotReadOnly } from '../../core/bot-read-only-routing.js';
 import {
   personalSubstituteMessageDedup,
   type PersonalSubstituteMessageDedupClaim,
@@ -273,6 +274,12 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
+import {
+  effectivePersonalSubstituteSceneTriggerPrefixes,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteScopeRejection,
+} from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -1718,6 +1725,34 @@ export async function ensureBotMenuEventSubscribed(larkAppId: string): Promise<v
   }
 }
 
+/**
+ * Best-effort startup check for `im.message.reaction.created_v1` when a bot
+ * explicitly enables `reactionEventTrigger`. New apps already include this
+ * event in `BOT_BASELINE_APP_EVENTS`; legacy apps created earlier can have it
+ * added over the cached Open Platform session without auto-publishing.
+ */
+export async function ensureReactionCreatedEventSubscribed(larkAppId: string): Promise<void> {
+  const bot = getBot(larkAppId);
+  if (!bot.config.reactionEventTrigger?.enabled) return;
+  if (normalizeBrand(bot.config.brand) !== 'feishu') return;
+  try {
+    const result = await ensureAppEventSubscriptions(larkAppId, [MESSAGE_REACTION_CREATED_EVENT]);
+    if (!result.ok) {
+      logger.info(
+        `[${larkAppId}] ${MESSAGE_REACTION_CREATED_EVENT} 配置检查未完成（${result.reason}）：表情回复触发可能不会推送。`,
+      );
+      return;
+    }
+    const complete = result.eventModeReady && result.missingEvents.length === 0;
+    logger.info(
+      `[${larkAppId}] ${MESSAGE_REACTION_CREATED_EVENT} ${complete ? '配置回读包含事件且为长连接' : `配置回读不完整（longConnection=${result.eventModeReady}）`}`
+      + `，${result.updateSubmitted ? '本次已提交更新，启动流程不会自动发布应用版本' : '本次未更新'}；发布生效及实际推送未验证。`,
+    );
+  } catch (err: any) {
+    logger.debug(`[${larkAppId}] reaction-created event subscription check errored: ${err?.message ?? err}`);
+  }
+}
+
 /** 撤回事件订阅的启动补齐结果：`covered=false` 时真实群里的撤回不会推到本 bot。 */
 export interface MessageRecalledSubscriptionStatus {
   /** 配置回读包含 im.message.recalled_v1 且为长连接。发布生效与实际推送仍未验证。 */
@@ -2449,7 +2484,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 }
 
 /** Test-only: clear callback dedupe claims between cases. */
-export function __resetEventClaimsForTest(): void {
+export function __resetEventClaimsForTest(options: { keepSeenMessages?: boolean } = {}): void {
   eventClaims.clear();
   cardActionInFlight.clear();
   latestCardUpdates.clear();
@@ -2460,9 +2495,11 @@ export function __resetEventClaimsForTest(): void {
   cardActionClickGeneration = 0;
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.
-  _resetSeenMessagesForTest();
-  // 同清「已触发任务」记录，避免编辑事件幂等在用例间串状态。
-  _resetTriggeredMessagesForTest();
+  if (!options.keepSeenMessages) {
+    _resetSeenMessagesForTest();
+    // 同清「已触发任务」记录，避免编辑事件幂等在用例间串状态。
+    _resetTriggeredMessagesForTest();
+  }
   pendingMessageTriggers.clear();
 }
 
@@ -3379,22 +3416,6 @@ export async function shouldSilenceSubstituteHistoryMessage(larkAppId: string, c
   return shouldSilenceSubstituteMention(larkAppId, data);
 }
 
-export function resolveRoutingBotReadOnly(
-  larkAppId: string,
-  senderOpenId: string | undefined,
-  senderType: string | undefined,
-  substituteReadOnly: boolean,
-) {
-  const decision = botReadOnlyTurnDecision({
-    sandbox: getBot(larkAppId).config.sandbox,
-    strictOwnerOpenId: getStrictOwnerOpenId(larkAppId),
-    senderOpenId,
-    senderType,
-  });
-  if (decision && substituteReadOnly) return { active: true as const, readOnly: true, lane: 'read-only' as const };
-  return decision;
-}
-
 export function resolveSubstituteTrigger(
   larkAppId: string,
   message: any,
@@ -3423,9 +3444,7 @@ export function resolveSubstituteTrigger(
     disclosure: cfg.disclosure ?? 'prefix',
   });
   const text = personalGateText(message);
-  const ownerCommand = chatType === 'group' && !mention
-    && matchesOwnerCommand(cfg, message.chat_id, sender?.sender_type, sender?.sender_id?.open_id, text);
-  const candidate = mention ?? ((ownerCommand || chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
+  const candidate = mention ?? ((chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
     ? synthetic() : undefined);
   if (!candidate) return undefined;
 
@@ -3472,7 +3491,6 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
-      ...(ownerCommand ? { ownerCommand: true as const } : {}),
       transport: cfg.personalSubstitute.transport ?? 'plugin',
       personalOwner: {
         ...(target.openId ? { openId: target.openId } : {}),
@@ -3566,7 +3584,6 @@ type SubstituteMessageRouteInput = {
   larkAppId: string;
   message: any;
   chatType: string;
-  ownsSession: () => boolean;
 };
 
 type SubstituteMessageRoute =
@@ -3597,10 +3614,7 @@ function decideSubstituteMessageRoute(
   if (!matchesSubstituteKeywords(cfg.keywords, message)) return { kind: 'drop', reason: 'keyword miss' };
   if (!allowed) return { kind: 'skip' };
   if (chatMode === undefined) return { kind: 'needs-chat-mode' };
-  if (chatMode !== 'group' && (chatMode !== 'topic' || cfg.topicGroups === false)) return { kind: 'skip' };
-  if (chatMode === 'topic' && cfg.topicActiveSessionTrigger === false && input.ownsSession()) {
-    return { kind: 'drop', reason: 'active topic' };
-  }
+  if (chatMode !== 'group' && chatMode !== 'topic') return { kind: 'skip' };
   return { kind: 'trigger', trigger: mention, chatMode };
 }
 
@@ -5657,6 +5671,10 @@ export interface RoutingContext {
   /** Authenticated generic imUserBridge ingress. Personal policy replaces Bot
    * canTalk/allowedUsers and no Bot chat metadata lookup is required. */
   personalBridgeInbound?: true;
+  /** Direct user-token P2P polling on the selected private Bot. */
+  nativeP2pSubstituteInbound?: true;
+  /** Direct user-token group polling; Bot-dependent chat/message reads are forbidden. */
+  nativeGroupSubstituteInbound?: true;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
   /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
@@ -5675,6 +5693,15 @@ export interface RoutingContext {
    * emit message reactions, quote its synthetic turn id, or run unrelated
    * inbound-message hooks. */
   completionProposalContinuation?: true;
+  /** Daemon-minted turn triggered by a Feishu `im.message.reaction.created_v1`
+   *  event on a message authored by this bot. It has no native inbound message
+   *  id, so downstream handlers must not attach turn-received reactions to or
+   *  quote the synthetic turn id, nor treat it as a group-rename seed or
+   *  pending-ask text answer. */
+  reactionEventTrigger?: {
+    targetMessageId: string;
+    emojiType: string;
+  };
   /** Earlier topic seed coalesced into this root-linked clarification. */
   forwardSeedData?: any;
   /** runtime 级联的正文项以同一条消息重入 handleThreadReply 时置位：跳过已在首次入站跑过的
@@ -6028,7 +6055,7 @@ function historyMessageSender(message: any): {
   const senderIdType = sender.open_bot_id ? 'open_id' : rawIdType;
   const inferredType = sender.sender_type
     ?? message?.sender_type
-    ?? (rawIdType === 'app_id' ? 'app' : undefined);
+    ?? ((rawIdType === 'app_id' || senderAppId) ? 'app' : undefined);
   return {
     senderOpenId: typeof senderId === 'string' ? senderId : undefined,
     senderAppId: typeof senderAppId === 'string' ? senderAppId : undefined,
@@ -6071,7 +6098,10 @@ function larkReceiveEventFromHistoryMessage(
   // handleNewTopic owner/quote target, --mention-back) reads sender_id.open_id
   // ONLY. Putting an ou_ into { app_id } both mislabels the field and drops the
   // identity (senderId becomes ''). Choose the key by domain, not by type.
-  const isBotSenderType = senderIdType === 'app_id' || senderTypeRaw === 'app' || senderTypeRaw === 'bot';
+  const isBotSenderType = senderIdType === 'app_id'
+    || Boolean(senderAppId)
+    || senderTypeRaw === 'app'
+    || senderTypeRaw === 'bot';
   const isOpenIdDomain = senderIdType === 'open_id'
     || (typeof senderOpenId === 'string' && senderOpenId.startsWith('ou_'));
   const effectiveSenderUnionId = options.preserveBotSenderIdentity === true && isBotSenderType
@@ -8221,6 +8251,8 @@ export interface EventHandlers {
   handleCardAction: (data: any, larkAppId: string) => Promise<any>;
   /** 飞书机器人自定义菜单点击（application.bot.menu_v6，仅单聊菜单可用）。 */
   handleBotMenu?: (event: BotMenuClickEvent, larkAppId: string) => Promise<void>;
+  /** 飞书消息表情回复事件（im.message.reaction.created_v1，需显式开启 reactionEventTrigger）。 */
+  handleReactionCreated?: (event: ReactionCreatedEvent, larkAppId: string) => Promise<void>;
   handleNewTopic: (data: any, ctx: RoutingContext) => Promise<void>;
   handleThreadReply: (data: any, ctx: RoutingContext) => Promise<void>;
   /** Validate a syntactically valid topic header before routing mutates scope.
@@ -8266,6 +8298,9 @@ export interface EventHandlers {
   /** Primary-only: resolve the exact canonical Session after the ordinary
    * handler crossed its local admission boundary. Absent in legacy/shadow. */
   resolveDurableSession?: (ctx: RoutingContext) => Session | undefined;
+  /** Synchronous membership observation, independent of join hooks and
+   * silent-join policy. Native intake uses it to prevent WS/poll dual ownership. */
+  observeBotMembership?: (chatId: string, larkAppId: string, member: boolean) => void;
   /** 主动开工 — 场景①: fired when this bot is added to a chat
    *  (`im.chat.member.bot.added_v1`). The daemon decides whether to auto-start
    *  based on the bot's `autoStartOnGroupJoin` toggle + allowedUser membership.
@@ -10760,7 +10795,6 @@ export function createLarkEventDispatcherRuntime(
         const substituteRoute = substituteDecision
           ? await resolveSubstituteMessageRoute({
               larkAppId, message, chatType,
-              ownsSession: () => handlers.isSessionOwner?.(substituteDecision.anchor, larkAppId) ?? false,
             }, primary?.context.chatModeAttempt)
           : undefined;
         if (substituteRoute?.kind === 'drop') {
@@ -11377,7 +11411,6 @@ export function createLarkEventDispatcherRuntime(
             }
             const current = decideSubstituteMessageRoute({
               larkAppId, message, chatType,
-              ownsSession: () => handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? false,
             }, substituteRoute.chatMode);
             if (current.kind !== 'trigger') {
               logger.info(`[substitute:${larkAppId}] App ID route changed while queued (${current.kind}) msg=${messageId.substring(0, 12)}`);
@@ -11732,11 +11765,38 @@ export function createLarkEventDispatcherRuntime(
       // per-chat toggle disk read entirely for bots that never configured a
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
+      const nativeP2pConfig = substituteCfg?.personalSubstitute;
+      if (isAllowed && substituteCfg && nativeP2pConfig
+          && chatType === 'p2p' && sender?.sender_type === 'user'
+          && personalSubstituteNativeP2pActive(nativeP2pConfig)
+          && !personalSubstituteScopeRejection(nativeP2pConfig, 'p2p', chatId, [chatId])
+          && personalSubstituteNativeP2pOwner({ targets: substituteCfg.targets })?.openId
+          && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
+        const nativeP2pText = stripLeadingMentions(
+          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
+        ).trim();
+        const nativeP2pPrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(nativeP2pConfig, 'p2p');
+        const nativeIdentity = {
+          openId: sender.sender_id?.open_id,
+          userId: sender.sender_id?.user_id,
+          unionId: sender.sender_id?.union_id,
+          senderType: sender.sender_type,
+        };
+        // Prefix-required mode preserves ordinary direct-Bot chat until the
+        // sender shows personal intent. Native no-prefix mode owns only guest
+        // candidates: an owner's ordinary DM always needs an explicit prefix,
+        // even when dmRequirePrefix is relaxed for colleagues.
+        const nativeCatchAll = !isPersonalSubstituteNativeOwnerSender(substituteCfg, nativeIdentity)
+          && (nativeP2pPrefixes.length === 0 || nativeP2pConfig.dmRequirePrefix === false);
+        if (nativeCatchAll || matchPersonalSubstitutePrefix(nativeP2pText, nativeP2pPrefixes)) {
+          logger.info(`[personal-substitute:${larkAppId}] native P2P owns Bot WS DM msg=${messageId}`);
+          return;
+        }
+      }
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
           && substituteCfg?.personalSubstitute?.transport === 'platform'
           && substituteCfg.personalSubstitute.inboundTransport === undefined
-          && substituteCfg.personalSubstitute.dmScope !== 'owner_self_only'
-          && (substituteCfg.personalSubstitute.dmScope !== 'allowlist' || substituteCfg.personalSubstitute.chats?.includes(chatId))
+          && !personalSubstituteScopeRejection(substituteCfg.personalSubstitute, 'p2p', chatId, [chatId])
           && substituteCfg.personalSubstitute.enableDm !== false) {
         const platformP2pText = stripLeadingMentions(
           (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
@@ -11744,7 +11804,8 @@ export function createLarkEventDispatcherRuntime(
         const platformP2pSignatureText = extractPostSignatureText(message) ?? platformP2pText;
         // Explicit intent is consumed independently of the admission gates: a
         // paused/keyword-rejected personal request must never become a Bot turn.
-        if (matchPersonalSubstitutePrefix(platformP2pText, substituteCfg.personalSubstitute.triggerPrefixes)) {
+        if (matchPersonalSubstitutePrefix(platformP2pText,
+          effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'p2p'))) {
           const identity = {
             openId: sender.sender_id?.open_id,
             userId: sender.sender_id?.user_id,
@@ -11775,7 +11836,7 @@ export function createLarkEventDispatcherRuntime(
         && !substituteMention
         && !!matchPersonalSubstitutePrefix(
           personalGateText(message),
-          substituteCfg.personalSubstitute.triggerPrefixes,
+          effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group'),
         );
       // Explicitly disabling both @mention and prefix requirements makes every
       // supported group message an intent candidate. Gate rejection must stay
@@ -11790,7 +11851,8 @@ export function createLarkEventDispatcherRuntime(
         && substituteCfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
         && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
       const personalEmptyPrefixGroupRoute = chatType === 'group'
-        && substituteCfg?.personalSubstitute?.triggerPrefixes?.length === 0
+        && !!substituteCfg?.personalSubstitute
+        && effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group').length === 0
         && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type);
       if (personalEmptyPrefixGroupRoute) {
         // A missing trigger conflates policy rejection with an owner echo. Check
@@ -11825,9 +11887,10 @@ export function createLarkEventDispatcherRuntime(
       };
       let substituteChatMode: 'group' | 'topic' | undefined;
       let personalOrdinaryRouteNeedsDedup = false;
-      // Personal DM substitution belongs exclusively to authenticated human↔human
-      // imUserBridge ingress. A human→Bot WS DM must always retain the Bot's own
-      // private-chat / p2pMode=group route, even when personal DM prefixes are on.
+      // Personal DM substitution belongs to authenticated human↔human ingress.
+      // Native P2P is the one explicit exception: the native-owned candidates
+      // above have already yielded this Bot WS DM; every other human→Bot DM keeps
+      // its ordinary private-chat / p2pMode=group route.
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
       if (substituteCfg?.enabled === true && chatType === 'group'
@@ -11835,9 +11898,7 @@ export function createLarkEventDispatcherRuntime(
           && isSubstituteAllowedChat(substituteCfg, chatId)) {
         const chatModeResolution = await resolveEventChatModeWithFallback(larkAppId, chatId, primary?.context.chatModeAttempt);
         const chatMode = chatModeResolution.mode;
-        const modeSupported = chatMode === 'group'
-          // 话题群支持默认开（缺省=开，normalize 只在显式 false 时关）。
-          || (chatMode === 'topic' && substituteCfg.topicGroups !== false);
+        const modeSupported = chatMode === 'group' || chatMode === 'topic';
         // Cold lookup failures resolve to an unconfirmed group fallback. The
         // new all-message candidate fails OPEN to ordinary Bot routing; explicit
         // prefix / @target candidates keep their previous fallback behavior.
@@ -11950,6 +12011,7 @@ export function createLarkEventDispatcherRuntime(
         const botDecision = resolveRoutingBotReadOnly(
           larkAppId, senderOpenId, sender?.sender_type,
           lane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+          lane !== undefined,
         );
         if (botDecision) return botReadOnlySessionRoutingAnchor(routing.anchor, botDecision.lane);
         return lane ? personalSubstituteSessionRoutingAnchor(routing.anchor, lane) : routing.anchor;
@@ -11995,29 +12057,9 @@ export function createLarkEventDispatcherRuntime(
           && chatType === 'group'
           && (!!substituteMention
             || personalMentionlessPrefixCandidate
-            || (personalMentionlessUnprefixedCandidate && !!substituteChatMode)
-            || matchesOwnerCommand(substituteCfg, chatId, sender.sender_type, senderOpenId, personalGateText(message)))) {
+            || (personalMentionlessUnprefixedCandidate && !!substituteChatMode))) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
-      }
-      if (substituteTrigger && substituteChatMode === 'topic'
-          && substituteCfg?.topicActiveSessionTrigger === false
-          && (handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false)) {
-        // 话题里已有本 bot 活跃会话 + 用户关掉了「活跃话题也触发」：
-        // 单独 @替身对象 是明确转交，必须在任何通用免 @ 规则前直接让路；
-        // 只清掉 metadata 不够，1v1 群/mentionMode=never 仍会把消息喂给 bot。
-        substituteTrigger = undefined;
-        if (!explicitlyMentionedThisBot) {
-          auditSubstituteRoute('topic_disabled', true);
-          logger.debug(
-            `[substitute:${larkAppId}] active-topic trigger disabled; backing off ` +
-            `msg=${messageId.substring(0, 12)} thread=${String(routing.anchor).substring(0, 12)}`,
-          );
-          reportMentionDrop({
-            larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'substitute_topic_backoff', senderOpenId,
-          });
-          return;
-        }
       }
       const isolateSubstituteTopics = substituteChatMode === 'group'
         && (substituteCfg?.personalSubstitute?.tieredAccessEnabled === true
@@ -12231,9 +12273,23 @@ export function createLarkEventDispatcherRuntime(
       // can't be cache-stale) or when chatType is p2p (DMs always thread).
       // Runs BEFORE /t override so a `@bot /t …` in a now-flat 普通群 still
       // gets the explicit topic seed it asked for.
+      //
+      // Source gate: the {thread, anchor=messageId} shape is also produced by
+      // a regular group's deliberate `new-topic` reply mode
+      // (decision.source === 'regular-group-thread'), not only by a stale
+      // cached topic-chat. Without this check every admitted top-level message
+      // in such a group paid a redundant forceRefresh chat.get and logged a
+      // bogus 'topic' → 'group' flip. Only cached topic seeds are eligible —
+      // mirroring the bot-sender auto-start branch (seedDecision.source).
+      // messageListener and substitute sessions are excluded explicitly;
+      // rootless-topic recovery only applies to native-topic messages that
+      // carry thread_id, which the !message.thread_id clause also excludes.
+      // Hence routingSource is still decision.source here and the two are
+      // equivalent under these conditions.
       let chatModeFallback = decision.chatModeFallback === true;
       if (
         !messageListener && !substituteTopicSession &&
+        routingSource === 'topic-chat' &&
         routing.scope === 'thread' &&
         routing.anchor === messageId &&
         !message.thread_id &&
@@ -12243,16 +12299,26 @@ export function createLarkEventDispatcherRuntime(
         const fresh = await resolveChatModeWithFallbackCompat(larkAppId, chatId, { forceRefresh: true });
         if (fresh.mode === 'group') {
           const rerouted = regularGroupRouting(larkAppId, messageId, chatId);
+          // new-topic mode returns the same {thread, anchor=messageId} shape,
+          // so "rerouting as X-scope" would describe a change that did not
+          // happen. Only phrase it as a reroute when scope/anchor actually
+          // differ (chat/chat-topic modes flatten to chat-scope).
+          const routingChanged = rerouted.scope !== routing.scope
+            || rerouted.anchor !== routing.anchor;
+          const routingOutcome = routingChanged
+            ? `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`
+            : `keeping ${routing.scope}-scope routing for msg=${messageId.substring(0, 12)} `
+              + '(regular-group new-topic mode keeps this fresh-topic seed)';
           if (fresh.fallback) {
             chatModeFallback = true;
             logger.warn(
               `[chat-mode-fallback] ${chatId.substring(0, 12)} forceRefresh fell back to unconfirmed 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           } else {
             logger.info(
               `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           }
           routing.scope = rerouted.scope;
@@ -12954,10 +13020,7 @@ export function createLarkEventDispatcherRuntime(
             const currentSubstituteTrigger = () => {
               const current = resolveEffectiveSubstituteMode(larkAppId);
               if (!current?.enabled || !isSubstituteAllowedChat(current, chatId)
-                  || !isSubstituteEnabledForChat(larkAppId, chatId)
-                  || (substituteChatMode === 'topic' && (current.topicGroups === false
-                    || (current.topicActiveSessionTrigger === false
-                      && (ownsSession || handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId)))))) return undefined;
+                  || !isSubstituteEnabledForChat(larkAppId, chatId)) return undefined;
               return resolveSubstituteTrigger(larkAppId, message, current, sender);
             };
             const substituteWasDisabled = () => {
@@ -13069,6 +13132,7 @@ export function createLarkEventDispatcherRuntime(
       const botReadOnly = resolveRoutingBotReadOnly(
         larkAppId, senderOpenId, sender?.sender_type,
         finalPersonalSubstituteSessionLane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+        finalPersonalSubstituteSessionLane !== undefined,
       );
       const botReadOnlyRuntimeRoutingAnchor = botReadOnly
         ? botReadOnlySessionRoutingAnchor(routing.anchor, botReadOnly.lane)
@@ -13871,6 +13935,7 @@ export function createLarkEventDispatcherRuntime(
 
   const scheduleChatGone = (eventType: string, data: any, reason: 'disbanded' | 'bot_removed'): void => {
     const chatId: unknown = data?.chat_id;
+    if (typeof chatId === 'string' && chatId) handlers.observeBotMembership?.(chatId, larkAppId, false);
     const handleChatGone = handlers.handleChatGone;
     if (typeof chatId !== 'string' || !chatId || !handleChatGone) return;
     scheduleAckSafeEvent(
@@ -13916,7 +13981,10 @@ export function createLarkEventDispatcherRuntime(
       // 时本 bot 此前若恰有该群条目（曾被移出又拉回),避免带着上轮陈旧数放行。
       // 「拉了别的 bot 进群→存量 bot 陈旧」方向无事件信号,靠「消息 @ 了别的
       // 成员时 revalidateSolo 重查人数」+ TTL 兜底。
-      if (chatIdForKey) invalidateChatStats(larkAppId, chatIdForKey);
+      if (chatIdForKey) {
+        invalidateChatStats(larkAppId, chatIdForKey);
+        handlers.observeBotMembership?.(chatIdForKey, larkAppId, true);
+      }
       scheduleAckSafeEvent(eventKey, async () => {
       try {
         const chatId: string | undefined = data?.chat_id;
@@ -14164,10 +14232,35 @@ export function createLarkEventDispatcherRuntime(
       }
       return handleCardActionAckSafe(data, larkAppId, handlers);
     },
-    // 表情回复事件——一旦在开发者后台订阅了 reaction，SDK 每收到一次都会因
-    // 没有 handler 打 "no im.message.reaction.created_v1 handle" 警告刷屏。
-    // botmux 不消费表情事件，注册显式 no-op 把这条噪声静默掉。
-    'im.message.reaction.created_v1': () => {},
+    // 表情回复事件：未启用 reactionEventTrigger 时保持显式 no-op，避免 SDK
+    // 因缺 handler 打 "no im.message.reaction.created_v1 handle" 警告刷屏。
+    // 启用后仅在事件格式合法且 emoji 命中配置白名单时，经 ACK-safe 去重转交 daemon
+    // 校验目标消息归属、发信权限与活跃会话路由。
+    [MESSAGE_REACTION_CREATED_EVENT]: (data: any) => {
+      let reactionCfg: import('./reaction-event.js').ReactionEventTriggerConfig | undefined;
+      try {
+        reactionCfg = getBot(larkAppId)?.config.reactionEventTrigger;
+      } catch {
+        return;
+      }
+      if (!reactionCfg?.enabled) return;
+      const event = parseReactionCreatedEvent(data);
+      if (!event) return;
+      if (!matchesReactionEventEmoji(reactionCfg, event.emojiType)) return;
+      const handleReactionCreated = handlers.handleReactionCreated;
+      if (!handleReactionCreated) return;
+      const dedupeKey = reactionEventDedupeKey(event);
+      const eventKey = `${MESSAGE_REACTION_CREATED_EVENT}:${larkAppId}:${dedupeKey || unkeyableEventKey()}`;
+      scheduleAckSafeEvent(eventKey, async () => {
+        try {
+          await handleReactionCreated(event, larkAppId);
+        } catch (err) {
+          logger.error(`Error handling reaction created event: ${err}`);
+        }
+      }, 'reaction-created event', dedupeKey
+        ? () => claimMessageOnce(larkAppId, eventKey)
+        : undefined);
+    },
     'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': receiveMessageEntry = function receiveMessage(rawData: any, privateReceiptSettled = false, internalChecked = false, cardChecked = false): any {
       threadPositionCache.markDirty(larkAppId, rawData?.message?.thread_id);

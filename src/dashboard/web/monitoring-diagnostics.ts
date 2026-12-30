@@ -1,4 +1,9 @@
 import type { LarkConnectionHealth } from '../../im/lark/transport/connection-health.js';
+import {
+  isActiveLarkMonthlyQuotaExhausted,
+  sanitizeLarkQuotaOp,
+  type LarkMonthlyQuotaHealth,
+} from '../../im/lark/monthly-quota-health.js';
 import { sessionRuntimeBucket } from '../../core/resource-monitor/runtime.js';
 import type { DashboardLocale } from './i18n.js';
 
@@ -26,6 +31,7 @@ export type LarkConnectionRow = {
   larkAppId: string;
   botName: string;
   larkConnection?: LarkConnectionHealth | null;
+  larkMonthlyQuota?: LarkMonthlyQuotaHealth;
 };
 
 export type ResourceHistory = {
@@ -191,7 +197,8 @@ export function isLarkConnectionUnhealthy(row: LarkConnectionRow): boolean {
   // which must still be surfaced as attention rather than treated as healthy.
   if (row.larkConnection === null) return false;
   if (row.larkConnection === undefined) return true;
-  return row.larkConnection.state !== 'connected';
+  if (row.larkConnection.state !== 'connected') return true;
+  return isActiveLarkMonthlyQuotaExhausted(row.larkConnection, row.larkMonthlyQuota);
 }
 
 export function isBotAttentionNeeded(
@@ -273,7 +280,10 @@ export function filterLarkConnections(
     if (issuesOnly && !isLarkConnectionUnhealthy(row)) return false;
     if (!needle) return true;
     const state = row.larkConnection?.state ?? (row.larkConnection === null ? 'disabled' : 'unknown');
-    return [row.botName, row.larkAppId, state]
+    const quotaTerms = isActiveLarkMonthlyQuotaExhausted(row.larkConnection, row.larkMonthlyQuota)
+      ? [String(row.larkMonthlyQuota.code), 'monthly-quota-exceeded', 'monthly quota', '月度额度']
+      : [];
+    return [row.botName, row.larkAppId, state, ...quotaTerms]
       .some(field => (field ?? '').toLowerCase().includes(needle));
   });
 }
@@ -539,6 +549,16 @@ export function buildMonitoringDiagnosticSummary(
         continue;
       }
       const inboundAge = ws.lastInboundAt != null ? fmtDuration(Math.max(0, generatedAt - ws.lastInboundAt)) : '-';
+      if (isActiveLarkMonthlyQuotaExhausted(ws, row.larkMonthlyQuota)) {
+        const quota = row.larkMonthlyQuota;
+        const safeOp = sanitizeLarkQuotaOp(quota.op);
+        const opSuffix = safeOp ? `, op=${safeOp}` : '';
+        const note = isZh ? '非短期限流' : 'not short-term rate limit';
+        lines.push(
+          `  - ${displayName} (${appId}): state=${ws.state}, outbound=monthly_quota_exceeded (code=${quota.code}, since=${fmtIso(quota.since)}${opSuffix}, ${note}), lastInboundAge=${inboundAge}`,
+        );
+        continue;
+      }
       lines.push(
         `  - ${displayName} (${appId}): state=${ws.state}, attempts=${ws.attempts}, lastInboundAge=${inboundAge}`,
       );

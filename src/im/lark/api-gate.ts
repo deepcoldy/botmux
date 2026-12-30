@@ -31,6 +31,12 @@ import {
   LARK_CODE_MESSAGE_BEING_SENT,
   extractLarkBusinessCode,
 } from './lark-errors.js';
+import {
+  __testOnly_resetLarkMonthlyQuota,
+  beginLarkMonthlyQuotaAttempt,
+  observeLarkMonthlyQuotaError,
+  observeLarkMonthlyQuotaSuccess,
+} from './monthly-quota.js';
 
 // 规范实现已迁到 lark-errors.ts；此处保留再导出，老 import 路径（content-audit、测试）不变。
 export { extractLarkBusinessCode };
@@ -192,10 +198,11 @@ function getCircuit(larkAppId: string): CircuitState {
   return circuit;
 }
 
-/** 测试隔离：清空所有 app 的 bucket / 熔断器状态。 */
+/** 测试隔离：清空所有 app 的 bucket / 熔断器 / 月度额度状态。 */
 export function __testOnly_resetLarkGate(): void {
   buckets.clear();
   circuits.clear();
+  __testOnly_resetLarkMonthlyQuota();
 }
 
 // ─── 错误分类（镜像 ask-card.classifyAskDispatchError，自包含） ────────────────
@@ -426,10 +433,20 @@ function attachPriorAttemptErrors(err: unknown, priorAttemptErrors: readonly unk
   }
 }
 
+export interface LarkGateAttemptContext {
+  /** Mark this attempt as resolved locally or with a swallowed provider error
+   *  so it does not falsely clear an active monthly quota exhaustion notice. */
+  skipQuotaRecovery: () => void;
+  /** Record a provider error observed inside `fn` (e.g. a swallowed failure)
+   *  with this attempt's generation fence and mark recovery as skipped, so a
+   *  stale attempt cannot re-pollute state after a newer recovery. */
+  observeQuotaError: (err: unknown, opts?: { op?: string }) => boolean;
+}
+
 export async function executeWithLarkGate<T>(
   larkAppId: string,
   op: string,
-  fn: () => Promise<T>,
+  fn: (ctx: LarkGateAttemptContext) => Promise<T>,
   options?: {
     signal?: AbortSignal;
     retryMaxAttempts?: number;
@@ -469,15 +486,31 @@ export async function executeWithLarkGate<T>(
     // 到达。此处必须复查：已 aborted 的 signal 上后注册的监听不会触发，
     // 不提前抛出会让 fn 内的请求永远挂起。
     if (signal?.aborted) throwWithHistory(gateAbortError(signal));
+    const quotaAttemptGen = beginLarkMonthlyQuotaAttempt(larkAppId);
+    let allowQuotaRecovery = true;
+    const attemptCtx: LarkGateAttemptContext = {
+      skipQuotaRecovery: () => { allowQuotaRecovery = false; },
+      observeQuotaError: (err, opts) => {
+        allowQuotaRecovery = false;
+        return observeLarkMonthlyQuotaError(larkAppId, err, {
+          op: opts?.op,
+          attemptGeneration: quotaAttemptGen,
+        });
+      },
+    };
     try {
-      const result = await fn();
+      const result = await fn(attemptCtx);
       circuit.consecutiveFailures = 0;
       if (circuit.status === 'half-open') {
         circuit.status = 'closed';
         logger.info(`[lark-gate] ${larkAppId} circuit closed (recovered) op=${op}`);
       }
+      if (allowQuotaRecovery) {
+        observeLarkMonthlyQuotaSuccess(larkAppId, quotaAttemptGen, { op });
+      }
       return result;
     } catch (err) {
+      observeLarkMonthlyQuotaError(larkAppId, err, { op, attemptGeneration: quotaAttemptGen });
       const retryable = isRetryableLarkError(err);
       const effectiveMaxAttempts = isLarkRateLimitError(err) && maxRateLimitRetries !== undefined
         ? Math.min(retryMaxAttempts, maxRateLimitRetries)

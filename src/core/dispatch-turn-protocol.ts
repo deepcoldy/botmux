@@ -25,7 +25,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { updateDispatchRegistry } from './dispatch-registry.js';
+import { updateDispatchRegistry, updateDispatchRegistrySync } from './dispatch-registry.js';
 import { buildDispatchCompletionBrief, type DispatchResultDelivery } from './dispatch.js';
 import { isProvablyUnsentWriteFailure } from './report-publication.js';
 
@@ -53,6 +53,7 @@ const payloadSchema = dispatchTurnProtocolRequestObject.extend({
   rootId: z.string().regex(/^(?:om_|oc_)[A-Za-z0-9_-]{1,128}$/),
   targetAppIds: z.array(identity('cli_')).min(1).max(64),
   messageId: identity('om_').optional(),
+  directDispatchId: z.string().regex(/^dl_[0-9a-f]{32}$/).optional(),
   reportEpoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
 }).strict().refine(value => value.dispatchRoot.startsWith('om_') && value.rootId.startsWith('om_'));
 export type DispatchTurnProtocolPayload = z.infer<typeof payloadSchema>;
@@ -156,7 +157,12 @@ export function readDispatchReportKickoff(input: {
 }): { kind: 'none' | 'unavailable' } | {
   kind: 'bound'; messageId: string; deliveryId: string; sourceAppId: string; requiresExact: boolean;
 } {
-  const store = readReportStore(input.dataDir);
+  return dispatchReportKickoffInStore(readReportStore(input.dataDir), input);
+}
+
+function dispatchReportKickoffInStore(
+  store: Record<string, unknown> | undefined, input: Parameters<typeof readDispatchReportKickoff>[0],
+): ReturnType<typeof readDispatchReportKickoff> {
   if (!store) return { kind: 'unavailable' };
   const records: DispatchTurnProtocolPayload[] = [];
   for (const [key, raw] of Object.entries(store)) {
@@ -301,6 +307,69 @@ export async function deliverWithDispatchTurnProtocol(input: {
     // revive a previous kickoff when this one may already be in the session.
   }
   return messageId;
+}
+
+interface DirectKickoffIdentity {
+  dataDir: string;
+  secret: string;
+  appId: string;
+  sourceAppId: string;
+  chatId: string;
+  rootId: string;
+  dispatchId: string;
+}
+
+function directKickoffRecord(store: Record<string, unknown>, input: DirectKickoffIdentity): DispatchTurnProtocolPayload | undefined {
+  const exact = verify(input.secret, store[input.rootId]);
+  return exact && exact.directDispatchId === input.dispatchId
+    && exact.messageId === input.rootId && exact.rootId === input.rootId && exact.dispatchRoot === input.rootId
+    && exact.sourceAppId === input.sourceAppId && exact.chatId === input.chatId && exact.resultDelivery === 'relay'
+    && exact.targetAppIds.length === 1 && exact.targetAppIds[0] === input.appId && exact.reportEpoch
+    ? exact : undefined;
+}
+
+/** The target already sent R. Bind its authenticated receipt without another provider write. */
+export async function registerDirectDispatchKickoff(input: DirectKickoffIdentity & {
+  sameTopicSendEnabled: boolean;
+  assertSourceTurn(): void;
+}): Promise<void> {
+  await updateDispatchRegistrySync(dispatchTurnProtocolStorePath(input.dataDir), store => {
+    input.assertSourceTurn();
+    if (directKickoffRecord(store, input)) return;
+    if (Object.hasOwn(store, input.rootId)
+      || dispatchReportKickoffInStore(store, input).kind !== 'none') {
+      throw new Error('direct dispatch kickoff conflicts with existing protocol');
+    }
+    store[input.rootId] = sign(input.secret, {
+      domain: DOMAIN, deliveryId: randomUUID(), issuedAt: Date.now(), reportEpoch: 1,
+      directDispatchId: input.dispatchId, sourceAppId: input.sourceAppId, chatId: input.chatId,
+      targetAppIds: [input.appId], dispatchRoot: input.rootId, rootId: input.rootId, messageId: input.rootId,
+      resultDelivery: 'relay', sameTopicSendEnabled: input.sameTopicSendEnabled,
+    });
+  });
+}
+
+function directKickoffIsHead(head: ReturnType<typeof readDispatchReportKickoff>, record?: DispatchTurnProtocolPayload): boolean {
+  return !!record && head.kind === 'bound' && head.messageId === record.messageId && head.deliveryId === record.deliveryId;
+}
+
+/** A superseding --into fences a new fork even though the original record still verifies. */
+export function readDirectDispatchKickoff(input: DirectKickoffIdentity, requireCurrent: boolean): string | undefined {
+  const store = readReportStore(input.dataDir);
+  if (!store) return;
+  const record = directKickoffRecord(store, input);
+  if (!record || (requireCurrent && !directKickoffIsHead(dispatchReportKickoffInStore(store, input), record))) return;
+  return dispatchTurnProtocolContext(record, input.rootId);
+}
+
+export function canSettleDirectDispatchKickoff(input: DirectKickoffIdentity): boolean {
+  const store = readReportStore(input.dataDir);
+  if (!store) return false;
+  const head = dispatchReportKickoffInStore(store, input);
+  // Expiry may intervene between the source's registry and protocol writes.
+  // An existing malformed record or an unavailable successor is never that gap.
+  if (head.kind === 'none') return !Object.hasOwn(store, input.rootId);
+  return directKickoffIsHead(head, directKickoffRecord(store, input));
 }
 
 /**

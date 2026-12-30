@@ -81,6 +81,7 @@ function setup(name: string, opts: { recordTurns: boolean; history?: object[] })
   const inputLog = join(root, 'input.log');
   const crashFlag = join(root, 'crash');
   const busyFlag = join(root, 'busy');
+  const holdReadyFlag = join(root, 'hold-ready');
   const fakePi = join(root, 'fake-pi');
   // Records every byte typed into it (one `--- start` line per process). With
   // recordTurns, a submitted line is written as Pi writes a turn cut off mid
@@ -94,13 +95,11 @@ process.stdout.write('pi> ');
 // The busy flag makes this fake stream Working from startup to simulate a
 // CLI that never reaches its prompt (queued-input tests); the native
 // session_start proof must not fire in that scenario, or the Pi gate would
-// force ready past the busy simulation. For the crash-choreography tests the
-// proof is also delayed past the first ticks: generations the test kills via
-// crashFlag right after spawn must die before the proof releases the gate,
-// matching the intended "resumed CLI dies before reaching its prompt" window.
-// The delay mirrors real Pi startup, where session_start fires only after UI
-// mount, extension init and managed-tool setup.
-if (!fs.existsSync(${JSON.stringify(busyFlag)})) {
+// force ready past the busy simulation. The hold-ready flag withholds it from a
+// generation the test kills before its prompt. The delay mirrors real Pi
+// startup, where session_start fires only after UI mount, extension init and
+// managed-tool setup.
+if (!fs.existsSync(${JSON.stringify(busyFlag)}) && !fs.existsSync(${JSON.stringify(holdReadyFlag)})) {
   const submitReadyTimer = setTimeout(() => {
 ${FAKE_PI_SUBMIT_READY_EMIT}
   }, 250);
@@ -140,7 +139,7 @@ setInterval(() => {
   const sid = `${randomBytes(4).toString('hex')}-${name}`;
   tmuxSession = `bmx-${sid.slice(0, 8)}`;
   const unsentJournal = join(dataDir, 'turn-marks', `${sid}.unsent.json`);
-  return { dataDir, cliSessionId, transcript, crashFlag, busyFlag, fakePi, processInput, sid, unsentJournal };
+  return { dataDir, cliSessionId, transcript, crashFlag, busyFlag, holdReadyFlag, fakePi, processInput, sid, unsentJournal };
 }
 
 function startWorker(env: ReturnType<typeof setup>, init: Partial<Extract<DaemonToWorker, { type: 'init' }>> = {}) {
@@ -151,6 +150,8 @@ function startWorker(env: ReturnType<typeof setup>, init: Partial<Extract<Daemon
     env: {
       ...process.env, HOME: root!, SESSION_DATA_DIR: env.dataDir,
       BOTMUX_SESSION_ID: env.sid, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
+      // The CLI dies on purpose here: confirm the missing pane quickly.
+      BOTMUX_TEST_LIFECYCLE_SETBACK_BASE_MS: '100',
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -188,7 +189,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => inputSubmitted(env.processInput(1)), w.logs);
     expect(env.processInput(1)).toContain(TURN_NOTE);
     expect(env.processInput(1)).not.toContain('review PR 1650');
-    expect(w.notices()).toHaveLength(1);
+    await waitUntil(() => w.notices().length === 1, w.logs);
     expect(w.notices()[0]).toMatchObject({ turnId: 'om_turn1' });
     expect(w.notices()[0].message).toBe(piNotice(true));
   }, 120_000);
@@ -200,6 +201,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     child!.send({ type: 'message', content: 'review PR 1650', turnId: 'om_turn1' } satisfies DaemonToWorker);
     await waitUntil(() => readFileSync(env.transcript, 'utf8').includes('review PR 1650'), w.logs);
     await new Promise(done => setTimeout(done, 1_500));
+    writeFileSync(env.holdReadyFlag, '1');
     await crashAndRestart(env, w);
     // The resumed CLI dies before reaching its prompt: the next restart is the
     // second in a row and starts a fresh session, which never saw the message.
@@ -210,6 +212,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => spawns() >= 2 && pidMarkers() >= 2 && env.processInput(1) !== undefined, w.logs);
     writeFileSync(env.crashFlag, '1');
     await waitUntil(() => w.messages.filter(msg => msg.type === 'claude_exit').length >= 2, w.logs);
+    rmSync(env.holdReadyFlag);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     await waitUntil(() => w.logs.join('').includes('Resume fallback: dropping --resume'), w.logs);
     await waitUntil(() => inputSubmitted(env.processInput(2))
@@ -235,6 +238,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     const exits = () => w.messages.filter(msg => msg.type === 'claude_exit').length;
     writeFileSync(env.crashFlag, '1');
     await waitUntil(() => exits() >= 2, w.logs);
+    writeFileSync(env.holdReadyFlag, '1');
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     const spawns = () => (w.logs.join('').match(/Spawning fresh CLI/g) ?? []).length;
     const pidMarkers = () => (w.logs.join('').match(/CLI PID marker written/g) ?? []).length;
@@ -243,6 +247,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => spawns() >= 3 && pidMarkers() >= 3 && env.processInput(2) !== undefined, w.logs);
     writeFileSync(env.crashFlag, '1');
     await waitUntil(() => exits() >= 3, w.logs);
+    rmSync(env.holdReadyFlag);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
     await waitUntil(() => w.logs.join('').includes('Resume fallback: dropping --resume'), w.logs);
     await waitUntil(() => promptReadies() >= 3 && env.processInput(3) !== undefined, w.logs);
@@ -268,7 +273,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     expect(resumed.indexOf(TURN_NOTE)).toBeGreaterThanOrEqual(0);
     expect(resumed.indexOf(TURN_NOTE)).toBeLessThan(resumed.indexOf('review PR 2072'));
     expect(resumed.split(TURN_NOTE)).toHaveLength(2);
-    expect(w.notices()).toHaveLength(2);
+    await waitUntil(() => w.notices().length === 2, w.logs);
     expect(w.notices()[1]).toMatchObject({ turnId: 'om_turn1' });
     expect(w.notices()[1].message).toBe(piNotice(true));
   }, 120_000);
@@ -293,7 +298,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     const resumed = env.processInput(1)!;
     expect(resumed).toContain(TURN_NOTE);
     expect(resumed).not.toContain('keep going');
-    expect(w.notices()).toHaveLength(2);
+    await waitUntil(() => w.notices().length === 2, w.logs);
     expect(w.notices()[1]).toMatchObject({ turnId: 'om_turn2' });
     expect(w.notices()[1].message).toBe(piNotice(true));
   }, 120_000);

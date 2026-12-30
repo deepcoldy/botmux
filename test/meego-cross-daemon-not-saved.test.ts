@@ -30,15 +30,16 @@ describe('Meego not-saved evidence across daemons', () => {
     rmSync(meegoHomeFor(OPEN_ID), { recursive: true, force: true });
   });
 
+  const requestSource = `
+    const auth = await import('./src/services/meego-auth.js');
+    const result = await auth.requestMeegoLogin(process.env.PROBE_OPEN_ID, undefined, undefined,
+      { retryNotSaved: process.env.PROBE_RETRY === '1' });
+    auth.stopAllMeegoPollers();
+    process.stdout.write(JSON.stringify(result));
+  `;
+
   async function requestInNewDaemon(retryNotSaved = false): Promise<{ state: string; authUrl?: string }> {
-    const source = `
-      const auth = await import('./src/services/meego-auth.js');
-      const result = await auth.requestMeegoLogin(process.env.PROBE_OPEN_ID, undefined, undefined,
-        { retryNotSaved: process.env.PROBE_RETRY === '1' });
-      auth.stopAllMeegoPollers();
-      process.stdout.write(JSON.stringify(result));
-    `;
-    const child = spawnTsEvalWithRepoImports(source, {
+    const child = spawnTsEvalWithRepoImports(requestSource, {
       env: { ...process.env, PROBE_RETRY: retryNotSaved ? '1' : '' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     children.add(child);
@@ -70,12 +71,16 @@ describe('Meego not-saved evidence across daemons', () => {
       '  "login --complete")',
       '    if [ -f "$STUB_DIR/race" ]; then',
       '      if mkdir "$STUB_DIR/first-complete" 2>/dev/null; then',
+      '        if [ -n "$PROBE_ROLE" ]; then printf %s "$PROBE_ROLE" > "$STUB_DIR/first-poller"; fi',
+      // A daemon that starts too late finds this challenge already replaced and never polls it.
+      '        i=0; while [ -f "$STUB_DIR/wait-for-late" ] && [ ! -d "$STUB_DIR/late-complete" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done',
       '        first_result=$(cat "$STUB_DIR/first-result")',
       '        case "$first_result" in',
       '          success) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"success"}}\' ;;',
       '          expired) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"expired"}}\' ;;',
       '        esac',
       '      else',
+      '        mkdir "$STUB_DIR/late-complete" 2>/dev/null',
       '        sleep 1',
       '        late_result=$(cat "$STUB_DIR/late-result")',
       '        case "$late_result" in',
@@ -93,17 +98,30 @@ describe('Meego not-saved evidence across daemons', () => {
     process.env.PATH = `${bin}:${savedPath}`;
   });
 
-  async function watchDaemon(): Promise<{ initial: { state: string }; events: string[] }> {
+  async function watchDaemon(): Promise<{ initial: { state: string }; siblingState: string; events: string[] }> {
     const source = `
       const auth = await import('./src/services/meego-auth.js');
+      const { spawnSyncTsEvalWithRepoImports } = await import('./test/helpers/ts-runner.js');
       const events = [];
       auth.onMeegoLoginNotSaved(() => events.push('not_saved'));
       const initial = await auth.requestMeegoLogin(process.env.PROBE_OPEN_ID);
+      // The fake CLI's begin marker precedes publication. Wait for the real
+      // request to return, then keep this event loop from polling until the
+      // sibling has finished, even when that process takes longer to start.
+      const sibling = spawnSyncTsEvalWithRepoImports(${JSON.stringify(requestSource)}, {
+        env: { ...process.env, PROBE_ROLE: 'sibling', PROBE_RETRY: '' },
+        encoding: 'utf8', timeout: 10_000,
+      });
+      if (sibling.error) throw sibling.error;
+      if (sibling.status !== 0) throw new Error('sibling failed: ' + sibling.stderr);
+      const siblingState = JSON.parse(sibling.stdout.trim().split('\\n').at(-1)).state;
       await new Promise(resolve => setTimeout(resolve, 6500));
       auth.stopAllMeegoPollers();
-      process.stdout.write(JSON.stringify({ initial, events }));
+      process.stdout.write(JSON.stringify({ initial, siblingState, events }));
     `;
-    const child = spawnTsEvalWithRepoImports(source, { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawnTsEvalWithRepoImports(source, {
+      env: { ...process.env, PROBE_ROLE: 'watcher' }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
     children.add(child);
     let stdout = '';
     let stderr = '';
@@ -120,6 +138,7 @@ describe('Meego not-saved evidence across daemons', () => {
 
   it('retains a late explicit save failure after another daemon replaced the challenge', { timeout: 30_000 }, async () => {
     expect((await requestInNewDaemon()).state).toBe('link');
+    writeFileSync(join(dir, 'wait-for-late'), '1');
     writeFileSync(join(dir, 'first-result'), 'expired');
     writeFileSync(join(dir, 'late-result'), 'unreadable');
     writeFileSync(join(dir, 'race'), '1');
@@ -172,16 +191,11 @@ describe('Meego not-saved evidence across daemons', () => {
     writeFileSync(join(dir, 'first-result'), 'success');
     writeFileSync(join(dir, 'late-result'), 'timeout');
     writeFileSync(join(dir, 'race'), '1');
-    const watching = watchDaemon();
-    for (let i = 0; i < 400 && !existsSync(join(dir, 'begins')); i++) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-    expect(existsSync(join(dir, 'begins'))).toBe(true);
-    // This daemon completes and removes the challenge before the watcher's next
-    // scheduled poll; only its own process receives its direct event.
-    expect((await requestInNewDaemon()).state).toBe('not_saved');
-    const watched = await watching;
+    const watched = await watchDaemon();
     expect(watched.initial.state).toBe('link');
+    expect(watched.siblingState).toBe('not_saved');
+    expect(readFileSync(join(dir, 'first-poller'), 'utf8')).toBe('sibling');
+    expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(1);
     expect(watched.events).toEqual(['not_saved']);
   });
 });

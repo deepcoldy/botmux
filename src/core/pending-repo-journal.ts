@@ -5,6 +5,7 @@ import { getBot } from '../bot-registry.js';
 import { resolveEffectiveLinkRefMode } from '../services/link-ref-config.js';
 import * as sessionStore from '../services/session-store.js';
 import { cloneSanitizedAttachmentRefusals } from '../im/lark/lark-errors.js';
+import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
 
 /** Display-only cancelled preparation-card turnId carried across restart.
  *  Verified against `cancelledActivationTurnIds` so display metadata can never
@@ -111,7 +112,11 @@ export function stagePendingRepoSetup(
   // its verified nested key into the independent journal in the same write.
   recordCancelledPreparationTurn(ds.session, legacyCardTurnId);
   try {
-    sessionStore.updateSession(ds.session);
+    const nativeAdmission = nativeP2pAdmissionWrite(ds.session, setup.turnId);
+    // Bun's mock matcher distinguishes an omitted option from an explicit
+    // undefined second argument; ordinary sessions retain the legacy call shape.
+    if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+    else sessionStore.updateSession(ds.session);
   } catch (err) {
     ds.session.queued = prior.queued;
     ds.session.queuedPrompt = prior.queuedPrompt;

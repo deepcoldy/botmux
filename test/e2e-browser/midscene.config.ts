@@ -1,4 +1,4 @@
-import { runWithScenarioLifecycle } from './scenario-lifecycle.js';
+import { LANE_CLEANUP_BUDGET_MS, runWithScenarioLifecycle } from './scenario-lifecycle.js';
 import { defineNode, z } from '@midscene/test';
 import { defineTestProject } from '@midscene/test/config';
 import { runWithE2EVideoLabel } from './e2e-video.js';
@@ -115,8 +115,19 @@ export default defineTestProject({
     // Global file semaphore; matching the project cap preserves one file per
     // lane running concurrently. A lower value serializes every lane.
     maxConcurrentFiles: concurrency,
+    // Midscene 1.21 quarantines a project whose teardown exceeds 30s and then
+    // blocks every queued file. Lane teardown may serially spend 30s closing
+    // its context, another 30s on graceful Chromium close and a short owned
+    // process kill; share the same budget constant as the case-level release.
+    teardownTimeout: LANE_CLEANUP_BUDGET_MS,
     // Mode cases may wait for a chat lease (chat-lease.ts) before they start.
     testTimeout: 30 * 60_000,
+  },
+  output: {
+    // Keep native screenshots as separate files. The 1.21 single-HTML report
+    // embedded hundreds of images and exceeded GitHub's 100 MB file ceiling;
+    // directory mode preserves the same evidence without an oversized push.
+    reportFormat: 'html-and-external-assets',
   },
   nodes: [
     runScenario,

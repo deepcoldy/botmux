@@ -146,6 +146,24 @@ function abortableConnect<T>(connect: Promise<T>, signal: AbortSignal | undefine
   });
 }
 
+/**
+ * Marker carried by a close rejection after the owned BrowserServer kill
+ * succeeded: graceful close failed, but the owned Chromium was reaped, so no
+ * process is left behind. A rejection without it means forced recovery failed.
+ */
+const OWNED_PROCESS_REAPED = Symbol.for('botmux.e2e.owned-process-reaped');
+
+function markOwnedProcessReaped(error: unknown): void {
+  if (error && typeof error === 'object') {
+    (error as Record<symbol, boolean>)[OWNED_PROCESS_REAPED] = true;
+  }
+}
+
+export function ownedProcessWasReaped(error: unknown): boolean {
+  return !!error && typeof error === 'object'
+    && (error as Record<symbol, boolean>)[OWNED_PROCESS_REAPED] === true;
+}
+
 export async function createBrowser(headless = true, retainOnSuccess = false): Promise<Browser> {
   scenarioSignal()?.throwIfAborted();
   // launchServer keeps a public handle to the exact Chromium this case owns.
@@ -185,6 +203,9 @@ export async function createBrowser(headless = true, retainOnSuccess = false): P
         }
         // Preserve the existing cleanup-failure result, but never leave the
         // owned process alive merely because graceful close rejected early.
+        // Mark it reaped so callers that only need to signal a leaked process
+        // can treat the rejected close as recovered.
+        markOwnedProcessReaped(error);
         throw error;
       }
       if (outcome === 'closed') return;
@@ -1244,6 +1265,63 @@ export async function openNativeTopicWith(deps: NativeTopicDeps, tag: string, at
     await deps.dismiss();
   }
   throw new Error(`Could not open the native topic of ${tag} after ${attempts} attempts`);
+}
+
+/**
+ * Open the native topic of a message already visible in the main conversation.
+ * Used when a virtualized topic list has not caught up with that same message.
+ */
+export async function openNativeTopicForMessage(
+  agent: PlaywrightAgent,
+  page: Page,
+  msg: string,
+): Promise<void> {
+  const tag = messageTag(msg);
+  const bubble = page.getByText(tag, { exact: false }).last();
+  await openNativeTopicWith(
+    {
+      hover: async () => {
+        try {
+          await bubble.hover({ timeout: 15_000 });
+          return true;
+        } catch (error) {
+          console.warn(`[e2e] Hovering ${tag} failed: ${(error as Error).message.split('\n')[0]}`);
+          await scrollConversation(page);
+          return false;
+        }
+      },
+      findIcon: async () => {
+        const box = await bubble.boundingBox().catch(() => null);
+        return box ? findTopicIcon(page, box) : null;
+      },
+      click: (icon) => page.mouse.click(icon.x + icon.width / 2, icon.y + icon.height / 2),
+      askVision: async () => {
+        await agent.aiAct(
+          `鼠标正悬停在我发出的、正文以"${tag}"开头的那条群消息上，它右上方浮出一排小图标：` +
+            '点赞、对话气泡（引用回复）、箭头（转发）、方框卡片形状的话题图标、"⋯"。' +
+            '点击第 4 个、即"转发"箭头与"⋯"之间的话题图标（悬停提示为"回复话题"或"话题回复"）。' +
+            '只点这条消息的图标，不要点机器人卡片上的图标，不要点对话气泡或转发箭头。',
+        );
+      },
+      forwardDialogOpen: () => page.getByText('创建群组并转发').isVisible().catch(() => false),
+      dismiss: async () => {
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(800);
+      },
+      topicPanelOpen: () =>
+        agent
+          .aiWaitFor(
+            `页面上打开了正文以"${tag}"开头那条消息的话题面板：面板标题为"话题"，`
+              + '底部输入框的提示文字为"回复话题"；不是转发对话框，也不是群聊主输入框上方出现的引用回复条',
+            { timeoutMs: 15_000, checkIntervalMs: 2_000 },
+          )
+          .then(() => true, () => false),
+      now: () => Date.now(),
+      sleep: (ms) => page.waitForTimeout(ms),
+      log: (message) => console.warn(`[e2e] ${message}`),
+    },
+    tag,
+  );
 }
 
 /** One line on what the page held when the list never offered the bot. */
@@ -2867,15 +2945,23 @@ export async function waitForReplyLine(
       (await anyVisible(page.getByText(DIRECT_START_LABEL)))
     ) {
       visionClicked = true;
+      const visionAbort = new AbortController();
+      const visionTimer = setTimeout(() => {
+        visionAbort.abort(new Error('Vision click reached the shared reply deadline'));
+      }, Math.max(0, deadline - Date.now()));
       try {
         await opts.agent.aiAct(
           '点击当前打开的话题（或会话）里「项目仓库管理」卡片上的"▶️ 直接开启会话"按钮；只点这一张卡片上的按钮',
+          { abortSignal: visionAbort.signal },
         );
         clicks += 1;
         lastClick = Date.now();
       } catch (error) {
-        // The DOM loop keeps trying.
+        // The DOM loop keeps trying. Midscene's planning fallback otherwise has
+        // no deadline of its own and can outlive this wait by several minutes.
         console.warn(`[e2e] Vision click on 直接开启会话 failed: ${(error as Error).message.split('\n')[0]}`);
+      } finally {
+        clearTimeout(visionTimer);
       }
     }
     // A click that did not register leaves the button in place; a started

@@ -82,6 +82,8 @@ describe('substitute intent config controls', () => {
 
     await render();
     expect(fetchMock).toHaveBeenCalledWith('/api/plugins');
+    expect(renderer.root.findAllByProps({ 'data-action': 'toggle-substitute-topic-groups' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-action': 'toggle-substitute-topic-active' })).toHaveLength(0);
 
     const select = renderer.root.findByProps({ 'data-input': 'substituteIntentPlugin' });
     const optionValues = renderer.root.findAllByType('option').map(option => option.props.value);
@@ -117,6 +119,9 @@ describe('substitute intent config controls', () => {
         codexAppMixedSubstituteSteer: true,
       }),
     );
+    const payload = vi.mocked(sendJson).mock.calls.at(-1)?.[2] as Record<string, unknown>;
+    expect(payload).not.toHaveProperty('topicGroups');
+    expect(payload).not.toHaveProperty('topicActiveSessionTrigger');
   });
 
   it('shows a persisted classifier id even when the plugin list no longer contains it', async () => {

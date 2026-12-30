@@ -1042,6 +1042,19 @@ describe('new topics on the existing shared server', () => {
     });
   });
 
+  it('preserves native serial execution from a durable payload into cold-fork init', async () => {
+    const ds = setup();
+    // Use the ordinary local-fork branch, not this describe's shared-open path.
+    ds.session.sharedThreadOpening = undefined;
+    forkWorker(ds, { content: 'native serial', queueAfterActiveTurn: true }, {
+      resume: true, turnId: 'om_native_serial',
+    });
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({
+      prompt: 'native serial', resume: true, queueAfterActiveTurn: true,
+    });
+  });
+
   it('releases the opening gate on a synchronous tail-only refusal without hiding its quarantine', async () => {
     const ds = setup();
     sharedOpenMock.mockImplementation(async () => {
@@ -1326,6 +1339,56 @@ afterEach(() => {
 });
 
 describe('worker start operation', () => {
+  it.each(['unchanged', 'clear', 'switch-launch', 'enable'])('rechecks restored Codex adopt history at deferred fork (%s)', async change => {
+    const chosen = join(REPO, 'chosen-home');
+    const other = join(REPO, 'other-home');
+    mkdirSync(chosen, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    const legacy = change === 'enable';
+    const live = defaultBot({ cliId: 'codex', wrapperCli: undefined, backendType: 'tmux',
+      codexAdoptHistoryDir: legacy ? undefined : chosen, cliConfigDir: chosen, model: undefined });
+    vi.mocked(getBot).mockReturnValue(live);
+    const ds = makeDs({ hasHistory: true });
+    const store = await vi.importActual<typeof import('../src/services/session-store.js')>('../src/services/session-store.js');
+    store.init('app_test');
+    const row = store.createSession('oc_adopt', 'om_adopt', 'original', 'group', 'thread');
+    const target = 'new-thread';
+    Object.assign(row, { cliId: 'codex', workingDir: REPO, cliSessionId: target, title: 'imported',
+      pendingSharedResumeImport: target, pendingSharedResumeImportPrevious: {
+        workingDir: REPO, title: 'original', cliSessionId: 'old-thread', hasHistory: false,
+        selectedCodexHistoryHome: legacy ? null : chosen,
+      } });
+    store.updateSession(row);
+    store.init('app_test');
+    ds.session = store.getOwnedSession(row.sessionId)!;
+    vi.mocked(sessionStore.updateSession).mockImplementation(s => store.updateSession(s));
+    const reply = vi.fn(async () => 'om_result');
+    initWorkerPool({ sessionReply: reply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    // Hold the real admission boundary across the config edit; no timing sleeps.
+    const nonce = 'r'.repeat(32);
+    acquireDeviceIsolationFreeze({ nonce, inventoryGeneration: 'g1', leaseIdFactory: () => 'adopt-lease' });
+    try {
+      expect(forkWorker(ds, '', { resume: true, turnId: 'adopt-turn' })).toBe(true);
+      expect(forkMock).not.toHaveBeenCalled();
+      if (change === 'clear') delete live.config.codexAdoptHistoryDir;
+      if (change === 'switch-launch') live.config.cliConfigDir = other;
+      if (change === 'enable') live.config.codexAdoptHistoryDir = chosen;
+      releaseDeviceIsolationFreeze({ nonce, leaseId: 'adopt-lease' });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      store.init('app_test');
+      const final = store.getOwnedSession(row.sessionId)!;
+      expect(forkMock).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
+      expect(final.cliSessionId).toBe(change === 'unchanged' ? target : 'old-thread');
+      expect(final.pendingSharedResumeImportPrevious).toBeUndefined();
+      expect(final).not.toHaveProperty('selectedCodexHistoryHome');
+      expect(reply).toHaveBeenCalledTimes(1);
+    } finally {
+      setActiveSessionsRegistry(undefined);
+      resetDeviceIsolationActivationForTest();
+    }
+  });
+
   it.each([false, true])('keeps the adopted screenshot after capture identity precedes execution start (pre-admitted=%s)', async preAdmitted => {
     vi.useFakeTimers();
     const data = mkdtempSync(join(tmpdir(), 'botmux-adopt-screenshot-'));
@@ -14117,6 +14180,7 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
 });
 
 describe('providerRecovery switch (Claude auto-continue)', () => {
+  const sessions: DaemonSession['session'][] = [];
   const RETRY_AT_OFFSET = 117_000;
 
   async function boot(
@@ -14136,6 +14200,7 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
     });
     const ds = makeDs();
     prepare?.(ds);
+    sessions.push(ds.session);
     forkWorker(ds, openingInput, 'om_original');
     const worker = forkMock.mock.results.at(-1)!.value;
     worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
@@ -14168,7 +14233,7 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
-    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
   });
 
   it('is off by default: the failure settles at once with one card naming the provider\'s time, and nothing is continued', async () => {
@@ -16328,6 +16393,7 @@ describe('protected rollback live-cache fork projection', () => {
 });
 
 describe('providerRecovery switch (Antigravity executor error auto-continue)', () => {
+  const sessions: DaemonSession['session'][] = [];
   async function bootAntigravity(
     botConfig: Record<string, unknown>,
     prepare?: (ds: any) => void,
@@ -16345,6 +16411,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     const ds = makeDs({ backendType: 'tmux' });
     ds.session.cliId = 'antigravity';
     prepare?.(ds);
+    sessions.push(ds.session);
     forkWorker(ds, 'check mr 102', 'om_agy_orig');
     const worker = forkMock.mock.results.at(-1)!.value;
     worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
@@ -16365,7 +16432,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
   afterEach(() => {
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
-    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
   });
 
   it('auto-continues retryable Antigravity provider_server_error (404) when providerRecovery is enabled and suppresses duplicate failure cards', async () => {

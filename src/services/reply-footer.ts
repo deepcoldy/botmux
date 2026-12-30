@@ -1,3 +1,4 @@
+import { normalizeReplyFooterCost, type ReplyFooterCost } from './reply-turn-cost.js';
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 
 /** 各项默认值也决定 Dashboard 排序和 bots.json 的稀疏存储。 */
@@ -190,6 +191,7 @@ export function renderReplyFooterTemplate(
 
 export type ReplyFooterPreferences = Partial<Record<ReplyFooterKey, boolean>> & {
   replyFooterTemplate?: string;
+  replyFooterCost?: ReplyFooterCost;
 };
 
 /** Only explicit booleans and sanitized templates are accepted; unknown keys never cross IPC/env boundaries. */
@@ -200,6 +202,8 @@ export function normalizeReplyFooter(value: unknown): ReplyFooterPreferences {
     typeof raw[key] === 'boolean' ? [[key, raw[key]]] : []));
   const template = normalizeReplyFooterTemplate(raw.replyFooterTemplate);
   if (template) prefs.replyFooterTemplate = template;
+  const cost = normalizeReplyFooterCost(raw.replyFooterCost);
+  if (cost) prefs.replyFooterCost = cost;
   return prefs;
 }
 
@@ -217,9 +221,9 @@ export function parseReplyFooterEnv(value: string | undefined): ReplyFooterPrefe
  * `botmux send` offline fallback so the two paths cannot diverge.
  */
 export function selectFooterUsageFields(
-  full: Pick<CardUsageSnapshot, 'tokens' | 'cost' | 'credits' | 'extensionSegments'>,
+  full: Pick<CardUsageSnapshot, 'tokens' | 'replyCost' | 'cost' | 'credits' | 'extensionSegments'>,
   opts: { includeTokens?: boolean; includeCost?: boolean; includeExtras?: boolean },
-): Pick<CardUsageSnapshot, 'context' | 'quota' | 'tokens' | 'cost' | 'credits' | 'extensionSegments'> {
+): Pick<CardUsageSnapshot, 'context' | 'quota' | 'tokens' | 'replyCost' | 'cost' | 'credits' | 'extensionSegments'> {
   return {
     // Selective reply-footers never carry context occupancy or account quota;
     // explicit undefined keys also neutralize the same fields when this projection
@@ -227,6 +231,7 @@ export function selectFooterUsageFields(
     context: null,
     quota: undefined,
     tokens: opts.includeTokens ? full.tokens : null,
+    ...(full.replyCost ? { replyCost: full.replyCost } : {}),
     cost: opts.includeCost && full.cost ? full.cost : undefined,
     credits: opts.includeExtras && typeof full.credits === 'number' ? full.credits : undefined,
     extensionSegments: opts.includeExtras && Array.isArray(full.extensionSegments) && full.extensionSegments.length > 0

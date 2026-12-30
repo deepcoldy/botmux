@@ -96,7 +96,14 @@ async function gatewayConfig(options: { managed: boolean }) {
   return { root, file, botId, port };
 }
 
-const READY = `console.log('[core-only] listening on 127.0.0.1:'+process.env.BOTMUX_API_PORT+' (bot '+process.env.BOTMUX_API_ONLY_BOT+', cli '+process.env.BOTMUX_CORE_CLI+')'); console.error('fake-core-stderr'); setInterval(()=>{},1000);`;
+// A replacement can stop the fake core as soon as the gateway reads its
+// ready line. Write the diagnostic to the inherited log descriptor first.
+const READY = `
+  import { writeSync } from 'node:fs';
+  writeSync(2, 'fake-core-stderr\\n');
+  console.log('[core-only] listening on 127.0.0.1:'+process.env.BOTMUX_API_PORT+' (bot '+process.env.BOTMUX_API_ONLY_BOT+', cli '+process.env.BOTMUX_CORE_CLI+')');
+  setInterval(() => {}, 1000);
+`;
 
 interface Harness {
   deps: WecomCommandDeps;

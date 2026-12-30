@@ -20,7 +20,7 @@
  * path may instead provide `transferOwnerUnionId`; this service resolves that
  * tenant-stable ID into the creator app's open_id before transfer.
  */
-import { createChat, transferChatOwner, getChatOwner, getChatShareLink, addUsersToChatByOpenId, addUsersToChatByUnionId, addBotToChat, addChatManagers, getChatBotCount } from './groups-store.js';
+import { createChat, createChatWithUuid, transferChatOwner, getChatOwner, getChatShareLink, addUsersToChatByOpenId, addUsersToChatByUnionId, addBotToChat, addChatManagers, getChatBotCount } from './groups-store.js';
 import type { ChatMode } from './groups-store.js';
 import type { GroupAvatarMode } from './group-creation-options.js';
 import { listChatBotMembers, resolveAllowedUsersWithMap, resolveUnionIdFromOpenIdStrict, sendMessage } from '../im/lark/client.js';
@@ -57,6 +57,9 @@ export interface CreateGroupOpts {
    *  Feishu use its default 普通群 ('group'). Fixed for the chat's lifetime —
    *  it cannot be changed afterwards through this API. */
   chatMode?: ChatMode;
+  /** Stable idempotency key for callers whose automatic retry may follow an
+   * ACK-lost create. Omitting it preserves the legacy non-idempotent path. */
+  createUuid?: string;
   userOpenIds?: string[];
   /** Users to add by union_id (tenant-stable) — used to pull bot OWNERS into a
    *  federated group regardless of which bot they paired through (open_id is
@@ -202,12 +205,15 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
   // 故建群时不带 bot（只 creator + 邀请人），所有 bot 一律按每批 5 个增量加入，避免触顶。批里只要有
   // 一个非法 id（如已停用的 app），飞书会整批拒（code≠0）→ 逐个重试以保住同批的有效 bot。失败并入 invalidBotIds。
   const BOT_BATCH = 5;
-  const r = await createChat(creatorLarkAppId, {
+  const createInput = {
     name: opts.name,
     botIds: [],
     userIds: opts.deferUserInvites ? [] : (opts.userOpenIds ?? []),
     chatMode: opts.chatMode,
-  });
+  };
+  const r = opts.createUuid
+    ? await createChatWithUuid(creatorLarkAppId, { ...createInput, uuid: opts.createUuid })
+    : await createChat(creatorLarkAppId, createInput);
   await opts.onChatCreated?.(r.chatId);
   if (opts.deferUserInvites && opts.userOpenIds?.length) {
     const added = await addUsersToChatByOpenId(creatorLarkAppId, r.chatId, opts.userOpenIds);

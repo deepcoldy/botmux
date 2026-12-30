@@ -188,6 +188,8 @@ export interface SubmitGuard {
  *  re-spawns via `<cli> --resume <cliSessionId>` in `cwd`; the original CLI need
  *  not be running. */
 export interface ResumableSession {
+  /** Daemon-only scan source: null = legacy Codex default, absent = not captured. */
+  codexAdoptHistoryHome?: string | null;
   /** CLI-native session id passed to `--resume` (jsonl basename / rollout
    *  session_meta id / antigravity conversationId). */
   cliSessionId: string;
@@ -432,6 +434,8 @@ export interface CliAdapter {
      *  `--model` flag (or equivalent) inject it here; adapters whose CLI has no
      *  such concept simply ignore the field. Empty / undefined → CLI default. */
     model?: string;
+    /** The CJADK Pi launcher resolves --model before native Pi sees it. */
+    piLauncher?: 'cjadk';
     /** Process-scoped Codex-compatible provider origin override. Used when the
      *  active model provider shares an origin with a protected business target
      *  and must enter through the session loopback HTTP bridge. */

@@ -1,8 +1,85 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { prepareMidscenePages } from '../scripts/prepare-midscene-pages.mjs';
+import { loadTestRunDump } from '../scripts/midscene-report-evidence.mjs';
+
+function externalRunnerDump() {
+  return {
+    projects: [{
+      name: 'feishu-core-x',
+      documents: [{ cases: [{
+        caseId: 'case-one',
+        name: 'Case one',
+        status: 'failed',
+        attempts: [{
+          status: 'failed',
+          durationMs: 100,
+          steps: [{
+            id: 'step-1',
+            status: 'failed',
+            agentDetails: [{ executionId: 'execution-1' }],
+          }],
+        }],
+      }] }],
+    }],
+  };
+}
+
+async function writeExternalArtifact(
+  artifact: string,
+  executions: Array<{ id: string; screenshot?: { id: string; path: string } }> = [],
+  files: Record<string, string> = {},
+) {
+  await mkdir(join(artifact, 'data', 'group-1'), { recursive: true });
+  await mkdir(join(artifact, 'screenshots'), { recursive: true });
+  await writeFile(join(artifact, 'index.html'), '<title>External native report</title>');
+  await writeFile(join(artifact, 'report.json'), JSON.stringify({
+    groups: [{
+      id: 'runner-report-1',
+      attributes: { 'data-report-id': 'runner-report-1' },
+      dumps: ['data/group-1/1.json'],
+    }],
+    runner: 'data/runner.json',
+  }));
+  await writeFile(join(artifact, 'data', 'runner.json'), JSON.stringify(externalRunnerDump()));
+  await writeFile(join(artifact, 'data', 'group-1', '1.json'), JSON.stringify({
+    executions: executions.map((execution) => ({
+      id: execution.id,
+      ...(execution.screenshot ? {
+        tasks: [{ uiContext: { screenshot: {
+          type: 'midscene_screenshot_ref',
+          capturedAt: 1,
+          mimeType: 'image/jpeg',
+          storage: 'file',
+          ...execution.screenshot,
+        } } }],
+      } : {}),
+    })),
+  }));
+  for (const [relative, content] of Object.entries(files)) {
+    await writeFile(join(artifact, relative), content);
+  }
+}
+
+async function prepareExternalReport(root: string, feishuRoot: string) {
+  const dashboardRoot = join(root, 'dashboard');
+  const casesRoot = join(root, 'cases');
+  const output = join(root, 'site');
+  await mkdir(dashboardRoot, { recursive: true });
+  await mkdir(casesRoot, { recursive: true });
+  await writeFile(join(casesRoot, 'core-x.yaml'), 'cases:\n  - name: Case one\n');
+  const manifest = await prepareMidscenePages({
+    'dashboard-report-root': dashboardRoot,
+    'feishu-report-root': feishuRoot,
+    'feishu-outcome': 'failure',
+    'feishu-cases': 'all',
+    'skipped-cases-dir': casesRoot,
+    output,
+  });
+  return { manifest, output };
+}
 
 describe('Midscene Pages report', () => {
   let root: string | undefined;
@@ -138,6 +215,199 @@ describe('Midscene Pages report', () => {
     await expect(readFile(join(output, 'feishu', 'midscene-e2e-20260923035539.html'), 'utf8')).resolves.toContain(
       'Case one',
     );
+  });
+
+  it('keeps Feishu native screenshots out of one monolithic HTML file', async () => {
+    const config = (await import('./e2e-browser/midscene.config.js')).default as {
+      output?: { reportFormat?: string };
+    };
+    expect(config.output?.reportFormat).toBe('html-and-external-assets');
+  });
+
+  it('publishes an external-assets report with case results and screenshot previews', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-external-'));
+    const dashboardRoot = join(root, 'dashboard');
+    const feishuRoot = join(root, 'feishu');
+    const artifact = join(feishuRoot, 'midscene-e2e-external');
+    const casesRoot = join(root, 'cases');
+    const output = join(root, 'site');
+    await Promise.all([
+      mkdir(dashboardRoot, { recursive: true }),
+      mkdir(join(artifact, 'data', 'group-1'), { recursive: true }),
+      mkdir(join(artifact, 'screenshots'), { recursive: true }),
+      mkdir(casesRoot, { recursive: true }),
+    ]);
+    await writeFile(join(artifact, 'index.html'), '<title>External native report</title>');
+    await writeFile(join(artifact, 'report.json'), JSON.stringify({
+      groups: [{
+        id: 'runner-report-1',
+        attributes: { 'data-report-id': 'runner-report-1' },
+        dumps: ['data/group-1/1.json'],
+      }],
+      runner: 'data/runner.json',
+    }));
+    await writeFile(join(artifact, 'data', 'runner.json'), JSON.stringify({
+      projects: [{
+        name: 'feishu-core-x',
+        documents: [{ cases: [{
+          caseId: 'case-one',
+          name: 'Case one',
+          status: 'failed',
+          attempts: [{
+            status: 'failed',
+            durationMs: 100,
+            steps: [{
+              id: 'step-1',
+              status: 'failed',
+              agentDetails: [{ executionId: 'execution-1' }],
+            }],
+          }],
+        }] }],
+      }],
+    }));
+    await writeFile(join(artifact, 'data', 'group-1', '1.json'), JSON.stringify({
+      executions: [{
+        id: 'execution-1',
+        tasks: [{ uiContext: { screenshot: {
+          type: 'midscene_screenshot_ref',
+          id: 'screenshot-1',
+          capturedAt: 1,
+          mimeType: 'image/jpeg',
+          storage: 'file',
+          path: './screenshots/content-hash.jpeg',
+        } } }],
+      }],
+    }));
+    await writeFile(join(artifact, 'screenshots', 'content-hash.jpeg'), 'external-jpeg');
+    await writeFile(join(casesRoot, 'core-x.yaml'), 'cases:\n  - name: Case one\n');
+
+    const manifest = await prepareMidscenePages({
+      'dashboard-report-root': dashboardRoot,
+      'feishu-report-root': feishuRoot,
+      'feishu-outcome': 'failure',
+      'feishu-cases': 'all',
+      'skipped-cases-dir': casesRoot,
+      output,
+    });
+
+    expect(manifest.cases).toEqual([expect.objectContaining({
+      name: 'Case one',
+      status: 'failed',
+      reportPath: 'feishu/index.html',
+      previewPath: 'previews/case-preview-feishu-core-x-case-one.jpg',
+    })]);
+    await expect(readFile(join(output, 'previews', 'case-preview-feishu-core-x-case-one.jpg'), 'utf8'))
+      .resolves.toBe('external-jpeg');
+    await expect(readFile(join(output, 'feishu', 'screenshots', 'content-hash.jpeg'), 'utf8'))
+      .resolves.toBe('external-jpeg');
+  });
+
+  it('rejects external report data paths outside the report directory', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-external-escape-'));
+    const artifact = join(root, 'artifact');
+    await mkdir(artifact, { recursive: true });
+    await writeFile(join(artifact, 'index.html'), '<title>External native report</title>');
+    await writeFile(join(artifact, 'report.json'), JSON.stringify({ runner: '../outside.json' }));
+    await writeFile(join(root, 'outside.json'), JSON.stringify({ projects: [] }));
+
+    await expect(loadTestRunDump('<title>External native report</title>', join(artifact, 'index.html')))
+      .rejects.toThrow(/escapes the report directory/);
+  });
+
+  it('rejects a runner manifest reached through a symlink outside the report directory', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-symlink-runner-'));
+    const artifact = join(root, 'artifact');
+    await writeExternalArtifact(artifact, []);
+    await writeFile(join(root, 'outside.json'), JSON.stringify({ sentinel: 'outside-runner' }));
+    await rm(join(artifact, 'data', 'runner.json'));
+    await symlink(join(root, 'outside.json'), join(artifact, 'data', 'runner.json'));
+
+    await expect(loadTestRunDump('<title>External native report</title>', join(artifact, 'index.html')))
+      .rejects.toThrow(/escapes the report directory/);
+  });
+
+  it('rejects report data in a symlinked directory outside the report root', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-symlink-dir-'));
+    const artifact = join(root, 'artifact');
+    const outsideData = join(root, 'outside-data');
+    await Promise.all([
+      mkdir(artifact, { recursive: true }),
+      mkdir(join(outsideData, 'group-1'), { recursive: true }),
+    ]);
+    await writeFile(join(artifact, 'index.html'), '<title>External native report</title>');
+    await writeFile(join(artifact, 'report.json'), JSON.stringify({
+      groups: [{
+        id: 'runner-report-1',
+        attributes: { 'data-report-id': 'runner-report-1' },
+        dumps: ['data/group-1/1.json'],
+      }],
+      runner: 'data/runner.json',
+    }));
+    await writeFile(join(outsideData, 'runner.json'), JSON.stringify(externalRunnerDump()));
+    await writeFile(join(outsideData, 'group-1', '1.json'), JSON.stringify({ executions: [] }));
+    await symlink(outsideData, join(artifact, 'data'));
+
+    await expect(loadTestRunDump('<title>External native report</title>', join(artifact, 'index.html')))
+      .rejects.toThrow(/escapes the report directory/);
+  });
+
+  it('fails closed instead of publishing bytes from a symlinked screenshot', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-symlink-image-'));
+    const feishuRoot = join(root, 'feishu');
+    const artifact = join(feishuRoot, 'midscene-e2e-external');
+    await writeExternalArtifact(artifact, [{
+      id: 'execution-1',
+      screenshot: { id: 'screenshot-1', path: './screenshots/leak.jpg' },
+    }]);
+    await writeFile(join(root, 'secret.jpg'), 'outside-secret-image');
+    await symlink(join(root, 'secret.jpg'), join(artifact, 'screenshots', 'leak.jpg'));
+
+    const { manifest, output } = await prepareExternalReport(root, feishuRoot);
+    const row = manifest.cases.find((testCase) => testCase.name === 'Case one');
+    expect(row?.status).toBe('not-run');
+    expect(row?.reportPath).toBeNull();
+    await expect(readFile(join(output, 'previews', 'case-preview-feishu-core-x-case-one.jpg')))
+      .rejects.toThrow();
+    await expect(readFile(join(output, 'feishu', 'index.html'), 'utf8')).rejects.toThrow();
+  });
+
+  it('keeps the case result when an unreferenced execution screenshot is missing', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-missing-unreferenced-'));
+    const feishuRoot = join(root, 'feishu');
+    const artifact = join(feishuRoot, 'midscene-e2e-external');
+    await writeExternalArtifact(artifact, [
+      { id: 'execution-1', screenshot: { id: 'screenshot-ok', path: './screenshots/ok.jpg' } },
+      { id: 'execution-2', screenshot: { id: 'screenshot-missing', path: './screenshots/missing.jpg' } },
+    ], { 'screenshots/ok.jpg': 'ok-image-bytes' });
+
+    const { manifest, output } = await prepareExternalReport(root, feishuRoot);
+    const row = manifest.cases.find((testCase) => testCase.name === 'Case one');
+    expect(row).toEqual(expect.objectContaining({
+      status: 'failed',
+      reportPath: 'feishu/index.html',
+      previewPath: 'previews/case-preview-feishu-core-x-case-one.jpg',
+    }));
+    await expect(readFile(join(output, 'previews', 'case-preview-feishu-core-x-case-one.jpg'), 'utf8'))
+      .resolves.toBe('ok-image-bytes');
+  });
+
+  it('keeps the report link when the selected screenshot is missing', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-missing-selected-'));
+    const feishuRoot = join(root, 'feishu');
+    const artifact = join(feishuRoot, 'midscene-e2e-external');
+    await writeExternalArtifact(artifact, [{
+      id: 'execution-1',
+      screenshot: { id: 'screenshot-gone', path: './screenshots/gone.jpg' },
+    }]);
+
+    const { manifest, output } = await prepareExternalReport(root, feishuRoot);
+    const row = manifest.cases.find((testCase) => testCase.name === 'Case one');
+    expect(row).toEqual(expect.objectContaining({
+      status: 'failed',
+      reportPath: 'feishu/index.html',
+      previewPath: null,
+    }));
+    await expect(readFile(join(output, 'feishu', 'index.html'), 'utf8')).resolves.toContain('External native report');
   });
 
   it('recovers finished cases from attempt files when a run was killed before its report', async () => {

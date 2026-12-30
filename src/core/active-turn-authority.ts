@@ -95,6 +95,31 @@ export function sameTrustedPrincipal(
     && left.requestUserOpenId === right.requestUserOpenId;
 }
 
+/** Group "queue other people's messages" rule: an input marked by the daemon
+ * waits when the running turn belongs to a different principal. An unknown
+ * owner counts as different, so nobody's request runs under a borrowed identity. */
+export function waitsBehindOtherSender(
+  input: { queueIfOtherSender?: true; turnId?: string; trustedCaller?: TrustedCaller },
+  active: Pick<ActiveTurnAuthoritySnapshot, 'turnId' | 'caller'> | undefined,
+): boolean {
+  return input.queueIfOtherSender === true
+    && !!active && active.turnId !== input.turnId
+    && !sameTrustedPrincipal(active.caller, input.trustedCaller);
+}
+
+/** A same-principal follow-up can arrive behind another sender's serial item
+ * from this group mode. Keep it inside that FIFO boundary instead of letting it
+ * type-ahead into the turn that eventually owns the queue head. Schedules,
+ * durable deliveries and continuations have their own lanes and are ignored. */
+export function hasQueuedOtherSenderAhead(
+  input: { queueIfOtherSender?: true; trustedCaller?: TrustedCaller },
+  pending: ReadonlyArray<{ queueIfOtherSender?: true; trustedCaller?: TrustedCaller }>,
+): boolean {
+  return input.queueIfOtherSender === true
+    && pending.some(item => item.queueIfOtherSender === true
+      && !sameTrustedPrincipal(item.trustedCaller, input.trustedCaller));
+}
+
 /**
  * One immutable authority tuple for the turn that currently owns the CLI.
  *

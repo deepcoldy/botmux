@@ -152,7 +152,10 @@ describe('static personal reply layout', () => {
       + '`' + literal + '`\n~~~\n' + literal + '\n~~~\n```md\n# 示例\n' + literal + '\n' + signature;
     for (const payload of personalReplyPayloads('card', body, signature)) {
       const visible = payload.content.replaceAll('\u200b', '');
-      expect(visible.split(literal)).toHaveLength(4);
+      const expectedLiteral = payload.msg_type === 'post'
+        ? '【代示例回复】&lt;at id=ou_example&gt;&lt;/at&gt; **说明：**正文'
+        : literal;
+      expect(visible.split(expectedLiteral)).toHaveLength(4);
       expect(visible).toContain('正文 显示名 正常【代示例回复】');
       expect(visible).not.toMatch(/ou_fake|on_fake|代某人回复/);
       expect(visible.split(signature)).toHaveLength(3); // sample + footer

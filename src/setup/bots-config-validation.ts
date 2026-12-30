@@ -26,6 +26,7 @@ import { normalizeTurnInactivityTimeoutMs } from '../services/turn-inactivity-wa
 import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
+import { normalizeVcMeetingListenerChatPolicy } from '../services/vc-meeting-listener-chat-policy.js';
 import { isQoderPermissionModeAllowed, normalizeQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { isLocalBotId } from './local-bot.js';
 import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
@@ -165,6 +166,7 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
 
       if (cliSupportsConfigDir(entryCliId)) {
         normalizeCliConfigDir(entry.cliConfigDir);
+        if (entryCliId === 'codex') normalizeCliConfigDir(entry.codexAdoptHistoryDir);
       }
       const credentialsSourceDir = normalizeCredentialsSourceDir(entry.credentialsSourceDir);
       if (credentialsSourceDir && entry.codexAuthSync === 'isolated') {
@@ -292,6 +294,9 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.vcMeetingAgent?.listenerPolicy !== undefined) {
         normalizeVcMeetingListenerPolicy(entry.vcMeetingAgent.listenerPolicy);
+      }
+      if (entry.vcMeetingAgent?.listenerChatPolicy !== undefined) {
+        normalizeVcMeetingListenerChatPolicy(entry.vcMeetingAgent.listenerChatPolicy);
       }
       if (entry.botActorOwnerBindings !== undefined) {
         normalizeBotActorOwnerBindings(entry.botActorOwnerBindings, `Bot config [${i}].botActorOwnerBindings`);
