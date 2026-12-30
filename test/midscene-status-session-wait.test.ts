@@ -374,6 +374,51 @@ if (hasChromium) {
       }
     }, 30_000);
 
+    it('uses the title panel to disambiguate same-bottom background and current composers', async () => {
+      const page = await openPage(`
+        <div id="main">
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div id="late"></div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+      let settled: { id?: string; error?: unknown } | undefined;
+      const observed = waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE)
+        .then((id) => ({ id }), (error: unknown) => ({ error }))
+        .then((result) => { settled = result; return result; });
+      try {
+        await page.waitForTimeout(250);
+        expect(settled).toBeUndefined();
+        await page.evaluate((newId) => {
+          document.getElementById('late')!.innerHTML =
+            `/status<br>Session: ${newId}<br>Status: 运行中`;
+        }, NEW_SESSION);
+        await expect(observed).resolves.toEqual({ id: NEW_SESSION });
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('fails closed when two visible composers share the same topic panel', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            ${COMPOSER}
+            <div id="second-composer"><div contenteditable="true" data-placeholder="回复话题"></div></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
     it('fails closed in a native panel when the topic title is missing', async () => {
       // Without a detectable panel header, geometry cannot separate the
       // background conversation from the side panel; do not fall back to

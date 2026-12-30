@@ -107,10 +107,10 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  *
  * Ownership is established from the live topic panel, not the probe root
  * (whose messages Feishu virtualizes away):
- *  1. pick the unique visible topic composer (hidden stale composers ignored);
- *  2. find the top 「话题」 header and take its deepest common ancestor with
- *     the composer as the topic panel (this separates a native side panel from
- *     the background main conversation, which shares main-area geometry);
+ *  1. collect visible topic composers (hidden stale composers ignored);
+ *  2. pair each composer with the top 「话题」 header and keep the uniquely
+ *     deepest shared panel (this separates a native side panel from the
+ *     background main conversation, which shares main-area geometry);
  *  3. only accept visible `/status` echoes inside that panel.
  * If the header/panel cannot be established (or no panel echo is mounted),
  * return '' and fail closed; there is deliberately no global echo fallback
@@ -149,12 +149,6 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (isTopic && visibleMain(ed)) composers.push(ed);
   }
   if (composers.length === 0) return '';
-  composers.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom);
-  if (composers.length > 1) {
-    const top = composers[0].getBoundingClientRect().bottom;
-    if (Math.abs(composers[1].getBoundingClientRect().bottom - top) < 4) return '';
-  }
-  const composer = composers[0];
 
   // Optional lower bound: when the probe tag is still rendered in the main
   // area, only accept echoes after it. Virtualized-away tags simply drop it.
@@ -188,16 +182,31 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (titles.indexOf(titleEl) === -1) titles.push(titleEl);
   }
 
-  let titlePanel = null;
+  // Match each visible composer with each title, then keep the uniquely deepest
+  // shared panel. A background topic can retain a visible composer at the same
+  // bottom edge as the current right-side topic; rejecting that tie before title
+  // matching hides every valid reply. The background composer's LCA is the outer
+  // shared main area, while the current composer's LCA is the deeper topic panel.
+  const matches = [];
   for (const titleEl of titles) {
-    let candidate = composer;
-    while (candidate && !candidate.contains(titleEl)) candidate = candidate.parentElement;
-    if (!candidate || candidate === document.body || candidate === document.documentElement) continue;
-    if (candidate.getBoundingClientRect().left < width * 0.28) continue;
-    if (!titlePanel || titlePanel.contains(candidate)) titlePanel = candidate;
+    for (const candidateComposer of composers) {
+      let candidate = candidateComposer;
+      while (candidate && !candidate.contains(titleEl)) candidate = candidate.parentElement;
+      if (!candidate || candidate === document.body || candidate === document.documentElement) continue;
+      if (candidate.getBoundingClientRect().left < width * 0.28) continue;
+      let depth = 0;
+      for (let node = candidate; node; node = node.parentElement) depth += 1;
+      if (!matches.some((match) => match.panel === candidate && match.composer === candidateComposer)) {
+        matches.push({ panel: candidate, composer: candidateComposer, depth });
+      }
+    }
   }
-
-  if (!titlePanel) return '';
+  if (matches.length === 0) return '';
+  const deepest = Math.max(...matches.map((match) => match.depth));
+  const best = matches.filter((match) => match.depth === deepest);
+  if (best.length !== 1) return '';
+  const titlePanel = best[0].panel;
+  const composer = best[0].composer;
 
   const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const echoes = [];
