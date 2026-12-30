@@ -239,6 +239,47 @@ describe('Bot readonly session birth persistence', () => {
     expect(storedRuntimeSessionAnchorId(child)).toContain('personal-substitute:read-only');
   });
 
+  it('does not re-freeze a lane-only personal row when fork or fresh recovery inherits it', () => {
+    // The owner/unrestricted incident shape: explicit guestToolPolicy plus
+    // sandbox readonly. The parent carries only the personal lane; inheritance
+    // births (fork and failed-turn fresh recovery pass only `inherit`) must not
+    // synthesize the legacy Bot read-only floor or an internal marker.
+    for (const parentShape of ['bare', 'trigger'] as const) {
+      for (const lane of ['unrestricted', 'owner'] as const) {
+        registry.registerBot({ ...botConfig(), sandbox: 'readonly', guestToolPolicy: 'readonly' });
+        const parent = store.createSession(
+          `oc_${parentShape}_${lane}`, `om_parent_${parentShape}_${lane}`, 'owner task', 'p2p', 'chat',
+          parentShape === 'bare'
+            ? { source: 'ordinary-feishu', personalSubstituteSessionLane: lane }
+            : { source: 'ordinary-feishu', substituteTrigger: { personalSubstitute: true, sessionLane: lane } },
+        );
+        store.init(APP_ID);
+        const fresh = store.getSessionFresh(parent.sessionId)!;
+        expect(fresh.personalSubstituteSessionLane).toBe(lane);
+        expect(fresh.readOnlySessionLane).toBeUndefined();
+        expect(fresh.substituteReadOnly).toBeUndefined();
+
+        for (const birthSource of ['fork', 'other'] as const) {
+          const child = store.createSession(
+            `oc_${parentShape}_${lane}`,
+            `om_child_${birthSource}_${parentShape}_${lane}`,
+            'inherited child', 'p2p', 'chat',
+            { source: birthSource, inherit: fresh },
+          );
+          inheritSessionLaunchConfiguration(fresh, child);
+          // Reopen the durable row: the first transaction must already carry
+          // the right shape (a launch-copy crash window is not covered).
+          store.init(APP_ID);
+          const restored = store.getSessionFresh(child.sessionId)!;
+          expect(restored.personalSubstituteSessionLane).toBe(lane);
+          expect(restored.readOnlySessionLane).toBeUndefined();
+          expect(restored.substituteReadOnly).toBeUndefined();
+          expect(storedRuntimeSessionAnchorId(restored)).toContain(`personal-substitute:${lane}`);
+        }
+      }
+    }
+  });
+
   it('persists an explicitly proven owner lane without a restricted marker', () => {
     const created = store.createSession('oc_chat', 'om_owner', 'owner task', 'group', 'thread', {
       source: 'ordinary-feishu',

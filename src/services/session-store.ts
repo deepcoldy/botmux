@@ -3366,15 +3366,17 @@ function buildNewSession(
       ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
     session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
   } else {
-    // Personal-substitute lanes arrive either on the bare-command intent field
-    // or on the trigger for normal inbound /bot turns (the daemon leaves
-    // personalSubstituteSessionLane unset on that path). Read both so the Bot
-    // policy below cannot miss the lane and stamp the legacy sandbox floor on
-    // an owner session that the daemon admitted as unrestricted.
+    // Personal-substitute lanes arrive on the bare-command intent field, on the
+    // trigger for normal inbound /bot turns (the daemon leaves the top-level
+    // field unset on that path), or on the inherit row for fork/failed-turn
+    // recovery births (those intents carry only `inherit`). Read all three so
+    // the Bot policy below cannot miss the lane and stamp the legacy sandbox
+    // floor on an owner session the daemon admitted as unrestricted.
     const personalLane = intent.personalSubstituteSessionLane
       ?? (intent.substituteTrigger?.personalSubstitute === true
         ? intent.substituteTrigger.sessionLane
-        : undefined);
+        : undefined)
+      ?? intent.inherit?.personalSubstituteSessionLane;
     if (personalLane) session.personalSubstituteSessionLane = personalLane;
     const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
       && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
