@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const failOpenPath = { current: '' };
+const statInodeOverride = { current: '' };
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -14,6 +15,13 @@ vi.mock('node:fs', async (importOriginal) => {
         throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
       }
       return actual.openSync(...(args as Parameters<typeof actual.openSync>));
+    },
+    statSync: (...args: unknown[]) => {
+      const result = actual.statSync(...(args as Parameters<typeof actual.statSync>));
+      if (statInodeOverride.current && String(args[0]) === statInodeOverride.current) {
+        return { ...result, dev: 12345, ino: 999999, isFile: () => true };
+      }
+      return result;
     },
   };
 });
@@ -30,6 +38,7 @@ import {
 const tempDirs: string[] = [];
 afterEach(() => {
   failOpenPath.current = '';
+  statInodeOverride.current = '';
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -91,7 +100,7 @@ describe('classifyAntigravityStartupAuthLog', () => {
   it('does not retry a transient network error without proof a cached credential existed', () => {
     expect(classifyAntigravityStartupAuthLog(REFRESH_EOF)).toMatchObject({
       retryable: false,
-      reason: 'no_credentials',
+      reason: 'no_evidence',
     });
   });
 
@@ -202,6 +211,36 @@ describe('startup auth log segment reader', () => {
     const path = join(dir, 'missing.log');
     expect(readAntigravityStartupAuthLogSegment(captureAntigravityStartupAuthLogBaseline(path))).toBe('');
   });
+
+  it('keeps both startup evidence (head) and late terminal markers (tail) for oversized segments', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'session.log');
+    writeFileSync(path, '');
+    const baseline = captureAntigravityStartupAuthLogBaseline(path);
+    const oauthLine = 'I1229 15:56:26 unified_auth.go:66] Starting unified Google OAuth authentication flow';
+    writeFileSync(path, `${LOADED_EXPIRED}\n${REFRESH_EOF}\n${'p'.repeat(4000)}\n${oauthLine}\n`, { flag: 'a' });
+    // Force the bounded window to be smaller than the whole segment.
+    const segment = readAntigravityStartupAuthLogSegment(baseline, 1024);
+    expect(segment).toContain('loaded unified token');
+    expect(segment).toContain(oauthLine);
+    expect(classifyAntigravityStartupAuthLog(segment)).toMatchObject({ reason: 'active_login' });
+  });
+
+  it('derives baseline inode from the same opened fd as the frontier (no stat/open race)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-auth-log-'));
+    tempDirs.push(dir);
+    const path = join(dir, 'session.log');
+    writeFileSync(path, `old launch\n${LOADED_EXPIRED}\n${REFRESH_EOF}\n`);
+    statInodeOverride.current = path; // path-based stat would report a different inode
+    const baseline = captureAntigravityStartupAuthLogBaseline(path);
+    statInodeOverride.current = '';
+    expect(baseline.inode).toBe(`${statSync(path).dev}:${statSync(path).ino}`);
+    writeFileSync(path, 'new launch line\n', { flag: 'a' });
+    const segment = readAntigravityStartupAuthLogSegment(baseline);
+    expect(segment).toContain('new launch line');
+    expect(segment).not.toContain('token refresh failed');
+  });
 });
 
 describe('AntigravityStartupAuthRetryController', () => {
@@ -233,6 +272,31 @@ describe('AntigravityStartupAuthRetryController', () => {
     expect(controller.evaluate({ generation: 1, logText: transientLog })).toMatchObject({
       action: 'retry',
       attempt: 1,
+    });
+  });
+
+  it('does not latch no_credentials on a non-empty partial fragment without an explicit marker', () => {
+    const controller = new AntigravityStartupAuthRetryController();
+    expect(controller.evaluate({
+      generation: 1,
+      logText: 'I1230 18:12:54 manager.go:1] initializing conversation',
+    })).toMatchObject({ action: 'allow_blocker', reason: 'no_evidence' });
+    // The loaded-token/network evidence arrives later in the same generation.
+    expect(controller.evaluate({ generation: 1, logText: transientLog })).toMatchObject({
+      action: 'retry',
+      attempt: 1,
+    });
+  });
+
+  it('still latches an explicit missing-credential marker', () => {
+    const controller = new AntigravityStartupAuthRetryController();
+    expect(controller.evaluate({
+      generation: 1,
+      logText: 'keyring.go:80] keyringAuth: failed to load stored token: no credentials',
+    })).toMatchObject({ action: 'allow_blocker', reason: 'no_credentials' });
+    expect(controller.evaluate({ generation: 1, logText: transientLog })).toMatchObject({
+      action: 'allow_blocker',
+      reason: 'already_decided',
     });
   });
 
