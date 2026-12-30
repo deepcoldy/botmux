@@ -25821,6 +25821,175 @@ describe('im.message.receive_v1 — Plan A chat-scope/p2p forward+comment coales
     expect(order).toEqual(['msg-fifo-1', 'msg-fifo-2']);
   });
 
+  const heldImage = (chatId: string, messageId: string) => makeUserMessageEvent({
+    senderOpenId: USER_OPEN_ID, chatId, messageId,
+    messageType: 'image', content: JSON.stringify({ image_key: 'img_order' }),
+  });
+  const mention = (chatId: string, messageId: string) => makeUserMessageEvent({
+    senderOpenId: USER_OPEN_ID, chatId, messageId,
+    content: JSON.stringify({ text: '@BotA separate question' }),
+    mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+  });
+
+  it.each(['authorization', 'secretary', 'principal', 'current'] as const)(
+    'keeps a held seed ahead of a direct mention with a slow %s hook (#6155)', async slow => {
+      const chatId = 'chat-hook-order';
+      const seedId = 'msg-seed';
+      const currentId = 'msg-mention';
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const entered: string[] = [];
+      const handled: string[] = [];
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.authorizeExternalActor = async (_data, ctx) => {
+        entered.push(ctx.messageId);
+        if (slow === 'authorization' && ctx.messageId === seedId) await gate;
+        if (slow === 'current' && ctx.messageId === currentId) await gate;
+        return 'pass';
+      };
+      handlers.handleSecretaryInput = async (_data, ctx) => {
+        if (slow === 'secretary' && ctx.messageId === seedId) await gate;
+        return false;
+      };
+      handlers.handlePrincipalLaneMessage = async (_data, ctx) => {
+        if (slow === 'principal' && ctx.messageId === seedId) await gate;
+        return false;
+      };
+      handlers.handleThreadReply.mockImplementation(async data => { handled.push(data.message.message_id); });
+      const receive = capturedHandlers['im.message.receive_v1'];
+      await receive(heldImage(chatId, seedId));
+      await flushPlanAWork();
+      expect(entered).toEqual([]);
+      try {
+        await receive(mention(chatId, currentId));
+        await flushPlanAWork();
+        await receive(mention('chat-unrelated', 'msg-other'));
+        await flushPlanAWork();
+        expect(entered).toEqual([seedId, currentId, 'msg-other']);
+        expect(handled).toEqual(slow === 'current' ? [seedId, 'msg-other'] : ['msg-other']);
+      } finally {
+        release();
+        await flushPlanAWork();
+      }
+      expect(handled.filter(id => id !== 'msg-other')).toEqual([seedId, currentId]);
+    },
+  );
+
+  it.each(['authorization', 'handler'] as const)(
+    'queues an expired second image before a later mention during a slow first %s (#6155)', async blocked => {
+      const chatId = 'chat-expiry-order';
+      const authorizing: string[] = [];
+      const handled: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.authorizeExternalActor = async (_data, ctx) => {
+        authorizing.push(ctx.messageId);
+        if (blocked === 'authorization' && ctx.messageId === 'img-a') await gate;
+        return 'pass';
+      };
+      handlers.handleThreadReply.mockImplementation(async data => {
+        handled.push(data.message.message_id);
+        if (blocked === 'handler' && data.message.message_id === 'img-a') await gate;
+      });
+      const receive = capturedHandlers['im.message.receive_v1'];
+      try {
+        await receive(heldImage(chatId, 'img-a'));
+        await flushPlanAWork();
+        await receive(heldImage(chatId, 'img-b'));
+        await advanceCoalesceWindow(40);
+        await receive(mention(chatId, 'msg-c'));
+        await advanceCoalesceWindow(5150);
+        expect(authorizing).toContain('img-a');
+        expect(authorizing).not.toContain('img-b');
+        expect(handled).toEqual(blocked === 'handler' ? ['img-a'] : []);
+      } finally {
+        release();
+        await flushPlanAWork();
+      }
+      expect(authorizing).toContain('img-b');
+      expect(handled).toEqual(['img-a', 'img-b', 'msg-c']);
+    },
+  );
+
+  it('keeps both expired seeds ahead of a mention received during startup (#6155)', async () => {
+    const appId = 'app-restore-two-expired';
+    const chatId = 'chat-restore-two-expired';
+    const records = ['img-a', 'img-b'].map(messageId => ({
+      messageId, dueAt: Date.now() - 1,
+      payload: {
+        data: heldImage(chatId, messageId),
+        ctx: { chatId, messageId, chatType: 'group', scope: 'chat', anchor: chatId, larkAppId: appId },
+        ownsSession: true, forwardKind: 'chat-forward',
+      },
+    }));
+    mockReadFileSync.mockImplementation((path?: unknown) => String(path).includes('forward-followups-')
+      ? JSON.stringify(records) : '[]');
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' }).config.larkAppId = appId;
+    const startup = makeHandlers();
+    const handled: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    startup.isSessionOwner.mockReturnValue(true);
+    startup.handleThreadReply.mockImplementation(async data => {
+      handled.push(data.message.message_id);
+      if (data.message.message_id === 'img-a') await gate;
+    });
+    const connection = startLarkEventDispatcher(appId, 'secret', startup);
+    try {
+      await capturedHandlers['im.message.receive_v1'](mention(chatId, 'msg-c'));
+      await flushPlanAWork();
+      expect(handled).toEqual([]);
+      markForwardFollowupsSessionsReady(appId);
+      await flushPlanAWork();
+      expect(handled).toEqual(['img-a']);
+      release();
+      await flushPlanAWork();
+      expect(handled).toEqual(['img-a', 'img-b', 'msg-c']);
+    } finally {
+      markForwardFollowupsSessionsReady(appId);
+      release();
+      connection.close();
+    }
+  });
+
+  it.each(['park', 'secretary'] as const)(
+    'does not let a third message skip a slow seed after an early %s exit (#6155)', async exit => {
+      const chatId = 'chat-early-exit';
+      const second = mention(chatId, 'msg-held');
+      const handled: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let parked = exit === 'park';
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.authorizeExternalActor = async (_data, ctx) => {
+        if (ctx.messageId === 'msg-seed') await gate;
+        return parked && ctx.messageId === 'msg-held' ? 'park' : 'pass';
+      };
+      handlers.handleSecretaryInput = async (_data, ctx) => exit === 'secretary' && ctx.messageId === 'msg-held';
+      handlers.handleThreadReply.mockImplementation(async data => { handled.push(data.message.message_id); });
+      const receive = capturedHandlers['im.message.receive_v1'];
+      try {
+        await receive(heldImage(chatId, 'msg-seed'));
+        await receive(second);
+        await flushPlanAWork();
+        await receive(mention(chatId, 'msg-third'));
+        await flushPlanAWork();
+        expect(handled).toEqual([]);
+      } finally {
+        release();
+        await flushPlanAWork();
+      }
+      expect(handled).toEqual(['msg-seed', 'msg-third']);
+      if (parked) {
+        parked = false;
+        await handlers.resumeExternalAuthorizedMessage!(second, { larkAppId: MY_APP_ID, messageId: 'msg-held' });
+        await flushPlanAWork();
+        expect(handled).toEqual(['msg-seed', 'msg-third', 'msg-held']);
+      }
+    },
+  );
+
   it('prevents a revoked sender from consuming their held chat-forward seed', async () => {
     const chatId = 'chat-auth-guard-revoked';
     handlers.isSessionOwner.mockImplementation(anchor => anchor === chatId);
