@@ -18,12 +18,9 @@ import {
   type GuestToolPolicy,
   type ResolvedGuestToolPolicy,
 } from '../../core/guest-tool-policy.js';
-import { guestCredentialNotice, guestProfile } from '../../core/guest-governance/capabilities.js';
-
 const GUEST_POLICY_LABEL_KEYS: Record<GuestToolPolicy, string> = {
   off: 'botDefaults.guestToolPolicyOff',
   readonly: 'botDefaults.guestToolPolicyReadonly',
-  tiered: 'botDefaults.guestToolPolicyTiered',
 };
 
 const READ_ONLY_TOOL_LABEL_KEYS: Record<ReadOnlyToolKey, string> = {
@@ -60,15 +57,9 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
   }, [bot.larkAppId, bot.guestToolPolicy?.mode, bot.guestToolPolicy?.source, bot.sandboxMode, bot.readOnlyTools]);
 
   const readOnlySupport = readOnlyToolSupportForCli(bot.cliId);
-  const profile = guestProfile(bot.cliId ?? '');
-  const credentialNotice = guestCredentialNotice(bot.cliId ?? '');
-  const tieredUnavailable = profile.strategy === 'unsupported' || bot.guestLaunchSupported === false;
-  const capability = tr(`settings.guestCapability.${tieredUnavailable && profile.strategy !== 'unsupported' ? 'launch' : profile.reason}`)
-    + (credentialNotice ? ` ${tr(`settings.guestCapability.${credentialNotice}`)}` : '');
 
   async function save(next: GuestToolPolicy, nextTools: ReadOnlyToolOptions = readOnlyTools): Promise<void> {
-    if (busy || (next === 'readonly' && readOnlySupport === 'unknown')
-        || (next === 'tiered' && tieredUnavailable)) return;
+    if (busy || (next === 'readonly' && readOnlySupport === 'unknown')) return;
     const previous = selected;
     const previousTools = readOnlyTools;
     const replacesFileSandbox = next === 'readonly'
@@ -76,16 +67,12 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
         || bot.sandboxMode === 'oncall'
         || bot.sandboxMode === 'scratch'
         || bot.sandbox === true);
-    const legacyTieredMigration = next === 'tiered' && savedPolicy.source !== 'configured';
     const requiresConfirmation = guestToolPolicyChangeRequiresConfirmation(previous, next)
-      || legacyTieredMigration
       || replacesFileSandbox;
     if (requiresConfirmation) {
-      const message = next === 'tiered'
-        ? [profile.label, capability, tr('settings.guestCapability.risk'), tr('botDefaults.guestToolPolicyConfirmTiered')].join('\n')
-        : replacesFileSandbox
-          ? tr('botDefaults.guestToolPolicyConfirmReadonlySandbox')
-          : tr('botDefaults.guestToolPolicyConfirmOff');
+      const message = replacesFileSandbox
+        ? tr('botDefaults.guestToolPolicyConfirmReadonlySandbox')
+        : tr('botDefaults.guestToolPolicyConfirmOff');
       const ok = await confirm({
         title: tr('botDefaults.guestToolPolicyConfirmTitle', { mode: tr(GUEST_POLICY_LABEL_KEYS[next]) }),
         message,
@@ -112,7 +99,6 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
         setReadOnlyTools(tools);
         patchBot(providerBotKey(bot), {
           guestToolPolicy: policy ?? { mode: next, source: 'configured' },
-          guestLaunchSupported: bot.guestLaunchSupported,
           sandbox: body.sandbox === true,
           sandboxMode: body.sandboxMode ?? (next === 'readonly' ? 'readonly' : bot.sandboxMode),
           readOnlyTools: tools,
@@ -129,7 +115,7 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
       className={`bd-seg-btn${selected === mode ? ' bd-seg-btn-active' : ''}`}
       data-action={`guest-tool-policy-${mode}`}
       aria-pressed={selected === mode}
-      disabled={busy || (mode === 'readonly' && readOnlySupport === 'unknown') || (mode === 'tiered' && tieredUnavailable)}
+      disabled={busy || (mode === 'readonly' && readOnlySupport === 'unknown')}
       onClick={() => void save(mode)}
     >
       {tr(GUEST_POLICY_LABEL_KEYS[mode])}
@@ -143,7 +129,7 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
       <h3 className="bd-section-title">{tr('botDefaults.guestToolPolicy')}</h3>
       <p className="bd-section-note">{tr('botDefaults.guestToolPolicyHelp')}</p>
       <div className="bd-seg" role="group" aria-label={tr('botDefaults.guestToolPolicy')}>
-        {modeButton('off')}{modeButton('readonly')}{modeButton('tiered')}
+        {modeButton('off')}{modeButton('readonly')}
       </div>
       {savedPolicy.source !== 'configured' ? (
         <p className="bd-section-note" data-guest-policy-legacy="">{tr('botDefaults.guestToolPolicyLegacy')}</p>
@@ -169,15 +155,6 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
               </label>
             ))}
           </div>
-        </div>
-      ) : null}
-      {selected === 'tiered' ? (
-        <div className="bd-section-note" data-guest-policy-risk="tiered">
-          <p data-testid="bot-guest-capability" data-strategy={tieredUnavailable ? 'unsupported' : profile.strategy}>
-            {profile.label} · {capability}
-          </p>
-          <p>{tr('botDefaults.guestToolPolicyTieredHelp')}</p>
-          <p className="bd-warn">{tr('settings.guestCapability.risk')}</p>
         </div>
       ) : null}
       <div className="actions">

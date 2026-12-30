@@ -273,7 +273,6 @@ import { codexAppFollowUpModeState } from '../../core/trusted-session-controller
 // ─── Types ────────────────────────────────────────────────────────────────
 
 export interface CardHandlerDeps {
-  guestDecision?: (id: string, input: import('../../core/guest-governance/ledger.js').DecisionInput) => Promise<boolean>;
   activeSessions: Map<string, DaemonSession>;
   sessionReply: (rootId: string, content: string, msgType?: string, larkAppId?: string, turnId?: string, opts?: WorkerSessionReplyOptions) => Promise<string>;
   lastRepoScan: Map<string, ProjectInfo[]>;
@@ -2800,13 +2799,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     );
   }
 
-  if (value?.action === 'guest_task_decision') {
-    const { cardDecision } = await import('../../core/guest-governance/ingress.js');
-    const decision = larkAppId && cardDecision(larkAppId, data);
-    const accepted = decision && await deps.guestDecision?.(decision.id, decision.input);
-    return { toast: accepted ? { type: 'success', content: '已记录本次决定' }
-      : { type: 'warning', content: '仅绑定主人可操作，请核对原卡片及有效期' } };
-  }
   if (value?.action === 'secretary_review' && deps.secretaryReviewAction && larkAppId) {
     return deps.secretaryReviewAction(data, larkAppId);
   }
