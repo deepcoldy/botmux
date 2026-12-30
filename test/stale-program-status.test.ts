@@ -456,14 +456,17 @@ describe('staleProgramStatusVerdict', () => {
     expect(staleProgramStatusVerdict(evidence({ transcriptEndedForMs: quiet - 1 }))).toBe('wait');
   });
 
-  it('keeps waiting while background work of the ended turn is still running', () => {
+  it('lets background work of the ended turn go to the screen instead of waiting forever', () => {
     // Claude Code holds `working` for a background Bash / Monitor / agent after
-    // the main turn ended: a real hold, not a lost terminal report.
+    // the main turn ended. The hold belongs to that work, not to the turn: the
+    // transcript closed the turn, so the model is idle. Nothing was lost, so
+    // no quiet window applies — the screen decides (a painted busy footer
+    // means the model started working again).
     expect(staleProgramStatusVerdict(evidence({
-      programStatusQuietMs: quiet * 60,
-      transcriptEndedForMs: quiet * 60,
+      programStatusQuietMs: 0,
+      transcriptEndedForMs: 0,
       backgroundTasksRunning: 1,
-    }))).toBe('wait');
+    }))).toBe('check-screen');
   });
 
   it('stops when nothing is held or the transcript turn is still open', () => {
