@@ -304,6 +304,8 @@ import {
   FLEET_DAEMON_EXIT_WAIT_MS,
 } from './core/shutdown-budgets.js';
 import { describeSendFailure, dispatchPrimaryMessage, findStdinAliasAttachment, normalizeInteractiveCardInput, primaryCardBodyMissing, sendBodyRequiredMessage, sendFileAttachments, sendVideoAttachments, shouldSendAsPureFile, shouldSendAsPureVideo, validateSlashSend, validateVideoAttachments } from './cli/send-dispatch.js';
+import { captureCliSendBotSnapshot, createCliSendLivenessGuard } from './cli/send-liveness.js';
+import { isLarkOutboundCancelledError, isLarkTransportDisabledError } from './im/lark/outbound-cancel.js';
 import { dispatchDurableSessionMessage, durablePrimaryFinalProviderUuid } from './cli/durable-session-send.js';
 import { assertCardPatchChat, buildCardPatchSuccessOutput, CARD_COMMAND_USAGE, CARD_PATCH_USAGE, cardPatchArgsWantHelp, executeCardPatch, parseCardPatchArgs, readCardPatchInput } from './cli/card-dispatch.js';
 import {
@@ -16150,6 +16152,11 @@ async function cmdSend(
   // local parsing/card preparation cannot carry an old capability across a
   // worker restart, turn rotation, or Codex ledger settlement.
   let checkSendTopics: ((lookup?: TopicMessageLookup) => Promise<void>) | undefined;
+  let checkSendLiveness: (() => Promise<void>) | undefined;
+  let primaryMessageMayHaveCommitted = false;
+  const markPrimaryMessageMayHaveCommitted = (): void => {
+    primaryMessageMayHaveCommitted = true;
+  };
   let arbitraryMentionRequired = false;
   let scheduledProviderEffectStarted = false;
   const knownPreProviderRejections = new Set<unknown>();
@@ -16220,6 +16227,13 @@ async function cmdSend(
     lookup?: TopicMessageLookup,
   ): Promise<ManagedOriginAttestation | undefined> => {
     await checkSendTopics?.(lookup);
+    if (checkSendLiveness) {
+      try { await checkSendLiveness(); }
+      catch (error) {
+        if (!scheduledProviderEffectStarted) knownPreProviderRejections.add(error);
+        throw error;
+      }
+    }
     const origin = await revalidateIsolatedOrigin();
     await beginFeedbackEffect?.(feedbackSendLeaseRelay());
     return origin;
@@ -16261,7 +16275,10 @@ async function cmdSend(
   // behavior, but bind it to a fresh challenge of this command's original
   // protected claim. The Lark client treats fence failure as hook-only loss so
   // an already-delivered primary is never reported failed and duplicated.
-  const outboundMessageOptions = (suppressHook = false) => {
+  const outboundMessageOptions = (
+    suppressHook = false,
+    onPossibleCommit: () => void = markPrimaryMessageMayHaveCommitted,
+  ) => {
     const hookOptions = suppressHook
       ? { suppressHook: true as const }
       : isolatedAttestationContext
@@ -16271,6 +16288,7 @@ async function cmdSend(
         : undefined;
     return {
       beforeWrite: fenceScheduledProviderWrite,
+      onPossibleCommit,
       ...(hookOptions ?? {}),
       ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}),
     };
@@ -17326,6 +17344,7 @@ async function cmdSend(
     marker?: import('./services/turn-send-ledger.js').TurnSendLedgerMarkerSource,
     legacyRenderedContent?: string,
   ): Promise<{ messageId: string; replayed: boolean; sentAtMs?: number; matchedLegacy?: boolean }> => {
+    primaryMessageMayHaveCommitted = false;
     return turnSendKey
       ? turnSendLedger.execute(turnSendKey, effectiveResponseKind, renderedContent, dispatch, {
           ...(sentAtMs !== undefined ? { sentAtMs } : {}),
@@ -17340,8 +17359,10 @@ async function cmdSend(
             || sendTopLevel || !!overrideChatId || !!sendInto || explicitQuote !== undefined
             || !!vcMeetingManagedSendOrigin || isOriginDocCommentTurn || isSlashSend
             || !!scheduleRemoveSelfTaskId || !!scheduledOriginRun,
-          ...(scheduledSendAttempt ? { noSideEffect: (error: unknown) =>
-            !scheduledProviderEffectStarted && knownPreProviderRejections.has(error) } : {}),
+          noSideEffect: scheduledSendAttempt
+            ? (error: unknown) => !scheduledProviderEffectStarted && knownPreProviderRejections.has(error)
+            : (error: unknown) => !primaryMessageMayHaveCommitted
+                && (isLarkOutboundCancelledError(error) || isLarkTransportDisabledError(error)),
         })
       : (async () => {
           // No-turn sends have no ledger to validate, but the same pre-provider
@@ -17717,18 +17738,44 @@ async function cmdSend(
     if (cardNeedsCorrection) await requestReplyCardCorrection(replayCardKey);
     return;
   }
-  // Register bots so the downstream Lark client works. registerBot is
-  // idempotent, so all send paths reuse these same clients.
-  // envPinnedRiffBot is re-registered LAST so a remote env credential is never
-  // clobbered by a stale bots.json entry for the same app.
+  // Register bots FIRST so `cmdSend`'s liveness snapshot binds to the EXACT
+  // `BotConfig` whose `registerBot(cfg)` succeeded for `appId` (ignoring
+  // trailing rows that threw during registration). registerBot is idempotent,
+  // so all send paths reuse these same clients. envPinnedRiffBot is
+  // re-registered LAST so a remote env credential is never clobbered by a
+  // stale bots.json entry for the same app.
   const { registerBot, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
+  let registeredBotConfigForApp: import('./bot-registry.js').BotConfig | undefined;
   try {
     for (const cfg of loadBotConfigs()) {
       if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-      try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
+      try {
+        registerBot(cfg);
+        if (cfg.larkAppId === appId) registeredBotConfigForApp = cfg;
+      } catch (regErr) {
+        console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr));
+      }
     }
   } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
+  const sendBotLivenessSnapshot = registeredBotConfigForApp
+    ? captureCliSendBotSnapshot(appId, {
+        skip: envPinnedRiffBot?.larkAppId === appId,
+        registeredConfig: registeredBotConfigForApp,
+      })
+    : undefined;
+  const trackedActiveSessions: Array<{ sessionId: string; larkAppId?: string }> = [];
+  if (!envPinnedRiffBot && s.status === 'active') {
+    trackedActiveSessions.push({ sessionId: s.sessionId, larkAppId: s.larkAppId });
+  }
+  if (!envPinnedRiffBot && originSession && originSession.sessionId !== s.sessionId && originSession.status === 'active') {
+    trackedActiveSessions.push({ sessionId: originSession.sessionId, larkAppId: originSession.larkAppId });
+  }
+  checkSendLiveness = createCliSendLivenessGuard({
+    botSnapshot: sendBotLivenessSnapshot,
+    activeSessions: trackedActiveSessions,
+    dataDir: resolveDataDir(),
+  });
 
   if ([originSession, s].some(session => session?.larkAppId && session.chatType !== 'p2p'
     && oncallPrivateIntakeEnabled(getBot(session.larkAppId).config.oncallGroup, session.chatId))) {
@@ -17887,7 +17934,11 @@ async function cmdSend(
         voiceDurationMs = out.durationMs;
         await revalidateIsolatedOriginBeforeEffect();
         beginScheduledProviderEffect();
-        const fileKey = await uploadFile(appId, out.path, { msgType: 'audio', duration: out.durationMs });
+        const fileKey = await uploadFile(appId, out.path, {
+          msgType: 'audio',
+          duration: out.durationMs,
+          beforeWrite: fenceIsolatedOriginBeforeEffect,
+        });
         const proposedOutput = {
           targetChatId,
           msgType: 'audio',
@@ -17916,7 +17967,7 @@ async function cmdSend(
           const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
           const privateMessageId = !sendInto && !overrideChatId
             ? await sendPrivateReply(s, currentTurnId, canonicalOutput.content, canonicalOutput.msgType, deliveryUuid,
-                { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind })
+                { beforeWrite: fenceScheduledProviderWrite, onPossibleCommit: markPrimaryMessageMayHaveCommitted, responseKind: effectiveResponseKind })
             : undefined;
           if (privateMessageId !== undefined) {
             privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
@@ -18716,14 +18767,16 @@ async function cmdSend(
     msgType: string,
     uuid?: string,
     suppressHook?: boolean,
+    onPossibleCommit?: () => void,
   ): Promise<string> => {
+    const commitObserver = onPossibleCommit ?? markPrimaryMessageMayHaveCommitted;
     // This closure also carries attachments, so every Lark call re-checks the
     // exact durable attempt/member instead of inheriting the early cmd gate.
     revalidateVcMeetingManagedSend();
     if (!sendInto && !overrideChatId) {
       const privateDeliveryTargetOpenId = pickTurnReplyTarget(s, currentTurnId)?.senderOpenId;
       const privateMessageId = await sendPrivateReply(s, currentTurnId, content, msgType, uuid,
-        { beforeWrite: fenceScheduledProviderWrite, responseKind: effectiveResponseKind });
+        { beforeWrite: fenceScheduledProviderWrite, onPossibleCommit: commitObserver, responseKind: effectiveResponseKind });
       if (privateMessageId !== undefined) {
         privateReplyDeliveredRecipient = privateDeliveryTargetOpenId ?? '';
         return privateMessageId;
@@ -18749,7 +18802,7 @@ async function cmdSend(
             type,
             rootUuid,
             hookContext,
-            { ...outboundMessageOptions(!!suppressHook), onRootTopic },
+            { ...outboundMessageOptions(!!suppressHook, commitObserver), onRootTopic },
           );
         },
         // The optional title is the root seed and the actual alert follows as
@@ -18757,7 +18810,7 @@ async function cmdSend(
         // only seed text; the alert itself still goes through the hook path.
         sendTitleSeed: async (title, rootUuid, onRootTopic) => {
           await revalidateIsolatedOrigin();
-          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, { ...outboundMessageOptions(true), onRootTopic });
+          return sendMessage(appId, targetChatId, title, 'text', rootUuid, undefined, { ...outboundMessageOptions(true, commitObserver), onRootTopic });
         },
         replyRoot: async (root, body, type, replyUuid) => {
           await revalidateIsolatedOrigin();
@@ -18769,7 +18822,7 @@ async function cmdSend(
             true,
             replyUuid,
             hookContext,
-            outboundMessageOptions(!!suppressHook),
+            outboundMessageOptions(!!suppressHook, commitObserver),
           );
         },
       });
@@ -18788,7 +18841,7 @@ async function cmdSend(
           msgType,
           uuid,
           hookContext,
-          outboundMessageOptions(!!suppressHook),
+          outboundMessageOptions(!!suppressHook, commitObserver),
         )
       : await replyMessage(
           appId,
@@ -18798,7 +18851,7 @@ async function cmdSend(
           sendTarget.mode === 'thread',
           uuid,
           hookContext,
-          outboundMessageOptions(!!suppressHook),
+          outboundMessageOptions(!!suppressHook, commitObserver),
         );
   };
   const dispatch = async (
@@ -18941,6 +18994,7 @@ async function cmdSend(
     if (publicOrigin) {
       if (msgType !== 'text' || currentTurnId !== `secretary_${publicOrigin.requestId}`) throw new Error('secretary_public_turn_invalid');
       await fenceScheduledProviderWrite();
+      markPrimaryMessageMayHaveCommitted();
       const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
       const response = await postCurrentSessionDaemonRoute({
         path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: appId, requireOriginClaim: true,
@@ -18995,6 +19049,7 @@ async function cmdSend(
         throw new Error('durable primary send requires the owning daemon IPC port');
       }
       beginScheduledProviderEffect();
+      markPrimaryMessageMayHaveCommitted();
       const messageId = await dispatchDurableSessionMessage({
         post: (sessionId, route, payload) => postSessionCliIpc(
           durableIpcPort,
@@ -19080,6 +19135,7 @@ async function cmdSend(
             }
           : dispatchAfterOriginGate,
         beforeWrite: fenceScheduledProviderWrite,
+        onPossibleCommit: markPrimaryMessageMayHaveCommitted,
         beforeEffect: originAlreadyRevalidated
           ? undefined
           : fenceIsolatedOrigin,
@@ -19204,6 +19260,7 @@ async function cmdSend(
     uuid: string | undefined,
     markerContent: string,
     terminalCarrier: TurnTerminalCarrierKind = 'standard_reply_card',
+    onWireUuid?: (wireUuid: string) => void,
   ): Promise<string> => {
     const handoffDeliveryId = await prepareMentionHandoff();
     let result: Awaited<ReturnType<typeof executeTurnPrimary>>;
@@ -19221,7 +19278,9 @@ async function cmdSend(
             });
             return upsertPreviewCard(path, preview.actions, callbacks.create, callbacks.patch, callbacks.options);
           }
-          return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid, context);
+          const effectiveUuid = uuid ?? providerUuid;
+          if (effectiveUuid) onWireUuid?.(effectiveUuid);
+          return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, effectiveUuid, context);
         },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, answerIsBubble ? 'non_patchable' : terminalCarrier),
@@ -19308,7 +19367,11 @@ async function cmdSend(
     if (images.length > 0) {
       for (const imagePath of images) {
         await revalidateIsolatedOriginBeforeEffect();
-        imageKeys.push(preview && isPreviewImageKey(imagePath) ? imagePath : await uploadImage(appId, imagePath));
+        imageKeys.push(
+          preview && isPreviewImageKey(imagePath)
+            ? imagePath
+            : await uploadImage(appId, imagePath, { beforeWrite: fenceIsolatedOriginBeforeEffect }),
+        );
       }
     }
 
@@ -19700,8 +19763,10 @@ async function cmdSend(
     primarySentAtMs = sentAtMs;
     let messageId: string;
     let feedbackBaseCard: Record<string, unknown> | undefined;
-    let failedAttachments: { path: string; error: string }[] = [];
-    let failedVideoAttachments: { path: string; coverPath: string; error: string }[] = [];
+    let failedAttachments: { path: string; error: string; notAttempted?: true }[] = [];
+    let uncertainAttachments: { path: string; error: string; uuid?: string }[] = [];
+    let failedVideoAttachments: { path: string; coverPath: string; error: string; notAttempted?: true }[] = [];
+    let uncertainVideoAttachments: { path: string; coverPath: string; error: string; uuid?: string }[] = [];
     // Message ids of the attachment messages themselves. Attachments go out as
     // SEPARATE messages, so the primary `messageId` below can never carry them:
     // a caller that verifies delivery by inspecting the primary message finds
@@ -19758,7 +19823,10 @@ async function cmdSend(
       // duplicate, and never emit an empty interactive card first.
       const fileDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
         await revalidateIsolatedOriginBeforeEffect();
-        const fileKey = await uploadFile(appId, files[0], { msgType: 'file' });
+        const fileKey = await uploadFile(appId, files[0], {
+          msgType: 'file',
+          beforeWrite: fenceIsolatedOriginBeforeEffect,
+        });
         return dispatchPrimaryUnlocked(
           JSON.stringify({ file_key: fileKey }),
           'file',
@@ -19785,15 +19853,28 @@ async function cmdSend(
       // and updates primaryQuotedId). Otherwise a bare `--videos … --no-mention`
       // reply in a 普通群 lands as a standalone message that doesn't quote the
       // trigger — unlike file-only/image-only sends whose primary card quotes.
+      const { ReplyDeliveryStore, attachmentDispatchUuid } = await import('./services/reply-delivery-store.js');
+      const pureVideoSeedId = randomUUID();
+      const pureVideoOutcomes = new Map<number, import('./services/reply-delivery-store.js').ReplyAttachmentOutcome>();
       const sentVideoIndices: number[] = [];
       const videoResult = await sendVideoAttachments(
         {
           uploadFile,
           uploadImage,
-          dispatch: dispatchAfterOriginGate,
-          primaryDispatch: (body, type) => dispatchPrimary(body, type, true, undefined, text, 'non_patchable'),
+          dispatch: (body, type, meta) => dispatchAfterOriginGate(body, type, meta?.uuid, false, meta?.onPossibleCommit),
+          primaryDispatch: async (body, type, meta) => {
+            try {
+              // Keep uuid undefined so TurnSendLedger's durable providerUuid (bts_*)
+              // stays authoritative across crash/retries, and surface it via reportUuid.
+              return await dispatchPrimary(body, type, true, undefined, text, 'non_patchable', meta?.reportUuid);
+            } finally {
+              if (primaryMessageMayHaveCommitted) meta?.onPossibleCommit();
+            }
+          },
           beforeEffect: fenceIsolatedOriginBeforeEffect,
+          uuidForIndex: index => attachmentDispatchUuid(pureVideoSeedId, index),
           onResult: (index, outcome) => {
+            pureVideoOutcomes.set(index, outcome);
             if ('messageId' in outcome) sentVideoIndices.push(index);
           },
           ...(vcMeetingManagedSendOrigin ? { maxMessages: 1 } : {}),
@@ -19802,35 +19883,45 @@ async function cmdSend(
         videoAttachments,
       );
       failedVideoAttachments = videoResult.failed;
+      uncertainVideoAttachments = videoResult.uncertain ?? [];
       videoMessageIds = videoResult.sent;
       if (videoResult.sent.length === 0) {
+        if (uncertainVideoAttachments.length > 0) {
+          const firstUncertain = uncertainVideoAttachments[0]!;
+          throw new Error(
+            `视频投递结果未知（可能已送达，请勿盲目重发${firstUncertain.uuid ? `，uuid=${firstUncertain.uuid}` : ''}）: ${firstUncertain.error}`,
+          );
+        }
         const first = failedVideoAttachments[0]?.error ?? 'unknown error';
         throw new Error(`视频发送失败: ${first}`);
       }
       messageId = videoResult.sent[0];
-      if (!turnPrimaryReplayed && videoMessageIds.length > 1) {
+      if (!turnPrimaryReplayed && videoAttachments.length > 1) {
         try {
-          const { ReplyDeliveryStore } = await import('./services/reply-delivery-store.js');
           const deliveryStore = new ReplyDeliveryStore(resolveDataDir());
-          const secondary = videoMessageIds.slice(1).map((candidateId, position) => ({
-            messageId: candidateId,
-            sourceIndex: sentVideoIndices[position + 1]!,
-          }));
-          if (secondary.length > 0) {
+          const primarySourceIndex = sentVideoIndices[0];
+          const secondaryEntries = videoAttachments
+            .map((video, sourceIndex) => ({ video, sourceIndex, outcome: pureVideoOutcomes.get(sourceIndex) }))
+            .filter(entry => entry.sourceIndex !== primarySourceIndex
+              && entry.outcome !== undefined
+              // This post-hoc index enumerates wire carriers only. A definite
+              // pre-dispatch upload failure is not a carrier slot: including it
+              // shifts later attachments and fails the all-sent completeness
+              // check in internal-parent-delivery. Commit-unknown outcomes stay
+              // indexed so their UUID is preserved for reconciliation.
+              && !('failed' in entry.outcome));
+          if (secondaryEntries.length > 0) {
             const videoDeliveryId = deliveryStore.begin(
               appId,
               messageId,
               targetChatId,
-              // `sent` is compressed after failures. Use the original indices
-              // reported by onResult rather than treating position+1 as the
-              // source attachment, or C's id can be recorded under B's name.
-              secondary.map(({ sourceIndex }) => ({
-                path: videoAttachments[sourceIndex]?.videoPath ?? `video-${sourceIndex + 1}.mp4`,
+              secondaryEntries.map(({ video, sourceIndex }) => ({
+                path: video.videoPath || `video-${sourceIndex + 1}.mp4`,
                 type: 'media' as const,
               })),
             );
-            for (let idx = 0; idx < secondary.length; idx++) {
-              deliveryStore.record(appId, messageId, targetChatId, videoDeliveryId, idx, { messageId: secondary[idx]!.messageId });
+            for (let idx = 0; idx < secondaryEntries.length; idx++) {
+              deliveryStore.record(appId, messageId, targetChatId, videoDeliveryId, idx, secondaryEntries[idx]!.outcome!);
             }
           }
         } catch { /* best-effort delivery index for replay healing */ }
@@ -19858,7 +19949,11 @@ async function cmdSend(
                 appId, dataDir: resolveDataDir(), owns: () => true,
                 upload: async (png, signal) => {
                   await revalidateIsolatedOriginBeforeEffect();
-                  return uploadImage(appId, png, { sensitive: true, signal });
+                  return uploadImage(appId, png, {
+                    sensitive: true,
+                    signal,
+                    beforeWrite: fenceIsolatedOriginBeforeEffect,
+                  });
                 },
               });
             })()
@@ -20126,6 +20221,8 @@ async function cmdSend(
                 ...(pluginCardActionId ? { senderPluginId: pluginCardActionId } : {}) }
             : { kind: 'progress', text, requireMessageId: remoteRunnerOutbound }, {
             beforeEffect: async () => { await revalidateIsolatedOriginBeforeEffect(); revalidateVcMeetingManagedSend(); },
+            isPreWireCancellation: error => !primaryMessageMayHaveCommitted
+              && (isLarkOutboundCancelledError(error) || isLarkTransportDisabledError(error)),
             beforeCreate: async () => {
               const port = findDaemon(appId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
               if (!port) throw new Error('Native thinking publication requires the live daemon');
@@ -20154,7 +20251,7 @@ async function cmdSend(
                 await revalidateIsolatedOriginBeforeEffect(lookup);
                 revalidateVcMeetingManagedSend();
                 beginScheduledProviderEffect();
-              });
+              }, { onPossibleCommit: markPrimaryMessageMayHaveCommitted });
             },
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
@@ -20188,7 +20285,7 @@ async function cmdSend(
               const path = join(replyStore.directory, `${replyStore.id(replyKey)}-reply.md`);
               writeFileSync(path, fullText, { mode: 0o600 });
               await revalidateIsolatedOriginBeforeEffect();
-              const fileKey = await uploadFile(appId, path);
+              const fileKey = await uploadFile(appId, path, { beforeWrite: fenceIsolatedOriginBeforeEffect });
               return dispatchAfterOriginGate(JSON.stringify({ file_key: fileKey }), 'file', uuid);
             },
           });
@@ -20586,7 +20683,7 @@ async function cmdSend(
     let separateAttachmentMessageIds: string[] = [];
     try {
       if (!pureFileSend && !pureVideoSend && !vcMeetingListenerReplyReplay && !turnPrimaryReplayed) {
-        const { ReplyDeliveryStore } = await import('./services/reply-delivery-store.js');
+        const { ReplyDeliveryStore, attachmentDispatchUuid } = await import('./services/reply-delivery-store.js');
         const deliveryStore = new ReplyDeliveryStore(resolveDataDir());
         if (files.length || videoAttachments.length) {
           try {
@@ -20596,19 +20693,45 @@ async function cmdSend(
             ]);
           } catch (error) { attachmentTrackingErrors.push(error instanceof Error ? error.message : String(error)); }
         }
-        const onResult = replyDeliveryId ? (index: number, outcome: { messageId: string } | { failed: true }) =>
-          deliveryStore.record(appId, messageId, targetChatId, replyDeliveryId!, index, outcome) : undefined;
+        const attachmentSeedId = replyDeliveryId ?? randomUUID();
+        const onResult = replyDeliveryId
+          ? (index: number, outcome: import('./services/reply-delivery-store.js').ReplyAttachmentOutcome) =>
+              deliveryStore.record(appId, messageId, targetChatId, replyDeliveryId!, index, outcome)
+          : undefined;
+        const dispatchAttachment = (
+          body: string,
+          type: string,
+          meta?: import('./cli/send-dispatch.js').AttachmentDispatchMeta,
+        ) => dispatchAfterOriginGate(body, type, meta?.uuid, false, meta?.onPossibleCommit);
         const fileResult = await sendFileAttachments(
-          { uploadFile, dispatch: dispatchAfterOriginGate, beforeEffect: fenceIsolatedOriginBeforeEffect, onResult }, appId, files,
+          {
+            uploadFile,
+            dispatch: dispatchAttachment,
+            beforeEffect: fenceIsolatedOriginBeforeEffect,
+            uuidForIndex: index => attachmentDispatchUuid(attachmentSeedId, index),
+            onResult,
+          },
+          appId,
+          files,
         );
         attachmentMessageIds = fileResult.sent;
         failedAttachments = fileResult.failed;
+        uncertainAttachments = fileResult.uncertain ?? [];
         attachmentTrackingErrors.push(...(fileResult.trackingErrors ?? []).map(item => item.error));
         const videoResult = await sendVideoAttachments(
-          { uploadFile, uploadImage, dispatch: dispatchAfterOriginGate, beforeEffect: fenceIsolatedOriginBeforeEffect,
-            onResult: onResult ? (index, outcome) => onResult(files.length + index, outcome) : undefined }, appId, videoAttachments,
+          {
+            uploadFile,
+            uploadImage,
+            dispatch: dispatchAttachment,
+            beforeEffect: fenceIsolatedOriginBeforeEffect,
+            uuidForIndex: index => attachmentDispatchUuid(attachmentSeedId, files.length + index),
+            onResult: onResult ? (index, outcome) => onResult(files.length + index, outcome) : undefined,
+          },
+          appId,
+          videoAttachments,
         );
         failedVideoAttachments = videoResult.failed;
+        uncertainVideoAttachments = videoResult.uncertain ?? [];
         videoMessageIds = videoResult.sent;
         attachmentTrackingErrors.push(...(videoResult.trackingErrors ?? []).map(item => item.error));
       }
@@ -20639,9 +20762,13 @@ async function cmdSend(
         recordBridgeSendMarker(sentAtMs, messageId, text, undefined, {
           attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)),
           upsertSameIdentity: true,
-          deliveryReceipt: { status: failedAttachments.length || failedVideoAttachments.length ? 'partial' : 'delivered', messages: [
-            { messageId, kind: 'primary' }, ...separateAttachmentMessageIds.map(id => ({ messageId: id, kind: 'attachment' as const })),
-          ] },
+          deliveryReceipt: {
+            status: failedAttachments.length || failedVideoAttachments.length
+              || uncertainAttachments.length || uncertainVideoAttachments.length ? 'partial' : 'delivered',
+            messages: [
+              { messageId, kind: 'primary' }, ...separateAttachmentMessageIds.map(id => ({ messageId: id, kind: 'attachment' as const })),
+            ],
+          },
         });
       }
       if (separateAttachmentMessageIds.length > 0
@@ -20659,11 +20786,25 @@ async function cmdSend(
         advanceAfterPrimaryFinal(false);
       }
     }
+    for (const u of uncertainAttachments) {
+      console.error(`⚠️ 附件投递结果未知（可能已送达，请勿盲目重发，主消息已送达 ${messageId}${u.uuid ? `，uuid=${u.uuid}` : ''}）: ${u.path} — ${u.error}`);
+    }
     for (const f of failedAttachments) {
-      console.error(`⚠️ 附件未发送（主消息已送达 ${messageId}，请勿重发）: ${f.path} — ${f.error}`);
+      if (f.notAttempted) {
+        console.error(`⚠️ 附件未尝试发送（因取消或停用已跳过，主消息已送达 ${messageId}）: ${f.path} — ${f.error}`);
+      } else {
+        console.error(`⚠️ 附件未发送（主消息已送达 ${messageId}，请勿重发）: ${f.path} — ${f.error}`);
+      }
+    }
+    for (const u of uncertainVideoAttachments) {
+      console.error(`⚠️ 视频投递结果未知（可能已送达，请勿盲目重发，主消息已送达 ${messageId}${u.uuid ? `，uuid=${u.uuid}` : ''}）: ${u.path} / cover ${u.coverPath} — ${u.error}`);
     }
     for (const f of failedVideoAttachments) {
-      console.error(`⚠️ 视频未发送（主消息已送达 ${messageId}，请勿重发）: ${f.path} / cover ${f.coverPath} — ${f.error}`);
+      if (f.notAttempted) {
+        console.error(`⚠️ 视频未尝试发送（因取消或停用已跳过，主消息已送达 ${messageId}）: ${f.path} / cover ${f.coverPath} — ${f.error}`);
+      } else {
+        console.error(`⚠️ 视频未发送（主消息已送达 ${messageId}，请勿重发）: ${f.path} / cover ${f.coverPath} — ${f.error}`);
+      }
     }
 
     // Bot-to-bot 转发依赖飞书"获取群组中其他机器人和用户@当前机器人的消息"权限：
@@ -20828,8 +20969,20 @@ async function cmdSend(
       ...(failedAttachments.length > 0
         ? { failedAttachments: failedAttachments.map(f => f.path) }
         : {}),
+      ...(failedAttachments.some(f => f.notAttempted)
+        ? { notAttemptedAttachments: failedAttachments.filter(f => f.notAttempted).map(f => f.path) }
+        : {}),
+      ...(uncertainAttachments.length > 0
+        ? { uncertainAttachments: uncertainAttachments.map(u => ({ path: u.path, ...(u.uuid ? { uuid: u.uuid } : {}) })) }
+        : {}),
       ...(failedVideoAttachments.length > 0
         ? { failedVideoAttachments: failedVideoAttachments.map(f => f.path) }
+        : {}),
+      ...(failedVideoAttachments.some(f => f.notAttempted)
+        ? { notAttemptedVideoAttachments: failedVideoAttachments.filter(f => f.notAttempted).map(f => f.path) }
+        : {}),
+      ...(uncertainVideoAttachments.length > 0
+        ? { uncertainVideoAttachments: uncertainVideoAttachments.map(u => ({ path: u.path, ...(u.uuid ? { uuid: u.uuid } : {}) })) }
         : {}),
     }));
     if (cardNeedsCorrection) await requestReplyCardCorrection(turnCardKey);

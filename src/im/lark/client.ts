@@ -238,6 +238,48 @@ export class MessageUpdateExpiredError extends Error {
  * getBotClient). apiOnly bots throw this on any Feishu client request.
  */
 export { LarkTransportDisabledError };
+export {
+  isLarkOutboundCancelledError,
+  LarkOutboundCancelledError,
+  type LarkOutboundCancelReason,
+} from './outbound-cancel.js';
+import { LarkOutboundCancelledError, wireRejectionMayHaveCommitted } from './outbound-cancel.js';
+
+function snapshotBotClient(larkAppId: string, kind: 'client' | 'upload'): unknown {
+  try {
+    const bot = getBot(larkAppId);
+    return kind === 'upload' ? bot?.uploadClient : bot?.client;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertBotClientCurrent(
+  larkAppId: string,
+  kind: 'client' | 'upload',
+  expectedClient: unknown,
+  op: string,
+): void {
+  assertLarkTransport(larkAppId, op);
+  if (expectedClient === undefined || expectedClient === null) return;
+  let currentClient: unknown;
+  try {
+    const bot = getBot(larkAppId);
+    currentClient = kind === 'upload' ? bot?.uploadClient : bot?.client;
+  } catch (err) {
+    throw new LarkOutboundCancelledError(
+      'bot_removed',
+      `Lark bot ${larkAppId} is no longer registered during ${op}`,
+      { cause: err },
+    );
+  }
+  if (currentClient !== expectedClient) {
+    throw new LarkOutboundCancelledError(
+      'client_replaced',
+      `Lark ${kind === 'upload' ? 'upload ' : ''}client for ${larkAppId} was replaced during ${op}`,
+    );
+  }
+}
 
 /** Bot-level transport gate: an apiOnly bot must never make an outbound Feishu
  * call. Called at the top of every write primitive. `op` names the primitive
@@ -301,8 +343,12 @@ export interface OutboundMessageOptions {
   singleAttempt?: boolean;
   /** Cap gate-internal retries for rate-limit responses (429 / 99991400 / 230020) without bypassing the token bucket or circuit breaker. */
   maxRateLimitRetries?: number;
+  /** Optional abort signal checked before acquiring tokens, during gate/retry waits, and before fallbacks. */
+  signal?: AbortSignal;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
+  /** Invoked when a wire message POST/PATCH succeeds or fails with a commit-unknown outcome (never on deterministic 4xx/429/230050/230011 rejections). */
+  onPossibleCommit?: () => void;
   onReplyRejected?: (error: unknown) => void;
   /** Exact native author, supplied only for model-authored public content. */
   groupContextAuthorOrigin?: GroupContextDeliveryBinding;
@@ -446,6 +492,28 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   const store = new ProtectedResultStore(config.session.dataDir);
   if (store.hasUncertainFinal(larkAppId, hookContext.sessionId, hookContext.turnId)) {
     throw new Error('protected_final_delivery_uncertain');
+  }
+  return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
+}
+
+/** Pure local pre-gate lookup for an ALREADY completed protected final receipt.
+ *  Returns the messageId when a completed final exists with no uncertain record;
+ *  leaves pending/unknown records to be evaluated after `beforeWrite` (or
+ *  immediately if `signal` is already aborted, so cancel/client-replace checks
+ *  never mask either a completed local receipt or an uncertain final state). */
+function protectedCompletedFinalReceiptBeforeGate(
+  larkAppId: string,
+  hookContext: Record<string, unknown> | undefined,
+  signal?: AbortSignal,
+): string | undefined {
+  if (hookContext?.protectedFinal !== true || typeof hookContext.sessionId !== 'string'
+    || typeof hookContext.turnId !== 'string') return undefined;
+  const store = new ProtectedResultStore(config.session.dataDir);
+  if (store.hasUncertainFinal(larkAppId, hookContext.sessionId, hookContext.turnId)) {
+    let transportDisabled = false;
+    try { transportDisabled = getBot(larkAppId).config.apiOnly === true; } catch { /* unregistered */ }
+    if (signal?.aborted || transportDisabled) throw new Error('protected_final_delivery_uncertain');
+    return undefined;
   }
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
@@ -720,7 +788,10 @@ export async function sendMessage(
   hookContext?: Record<string, unknown>,
   options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void; requireExactText?: boolean },
 ): Promise<string> {
+  const preCompleted = protectedCompletedFinalReceiptBeforeGate(larkAppId, hookContext, options?.signal);
+  if (preCompleted) return preCompleted;
   assertLarkTransport(larkAppId, 'sendMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
   const approvedText = content;
   content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
@@ -728,16 +799,30 @@ export async function sendMessage(
   if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
-  return executeWithLarkGate(larkAppId, 'sendMessage', async (gateCtx) => {
-    // A retry gets a new cache after the gate wait, never a previous attempt's
-    // available result. Destination and source checks may share this lookup.
-    const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
-    if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
-    const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) {
-      gateCtx.skipQuotaRecovery();
-      return completed;
-    }
+  try {
+    return await executeWithLarkGate(larkAppId, 'sendMessage', async (gateCtx) => {
+      // A retry gets a new cache after the gate wait, never a previous attempt's
+      // available result. Destination and source checks may share this lookup.
+      const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
+      if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
+      // Local protected-final receipt/uncertainty takes precedence over cancel
+      // or client-replacement checks: never mask an already-completed receipt
+      // or an uncertain protected-final state behind AbortError / client_replaced.
+      const completed = protectedFinalReceipt(larkAppId, hookContext);
+      if (completed) {
+        gateCtx.skipQuotaRecovery();
+        return completed;
+      }
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound message send aborted before dispatch', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'sendMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -755,6 +840,7 @@ export async function sendMessage(
         },
       });
     } catch (err: any) {
+      if (wireRejectionMayHaveCommitted(err)) options?.onPossibleCommit?.();
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, chatId);
       }
@@ -762,9 +848,12 @@ export async function sendMessage(
     }
 
     if (res.code !== 0) {
+      const apiErr = larkApiError('send message', res);
+      if (wireRejectionMayHaveCommitted(apiErr)) options?.onPossibleCommit?.();
       if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, chatId);
-      throw larkApiError('send message', res);
+      throw apiErr;
     }
+    options?.onPossibleCommit?.();
 
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
@@ -825,8 +914,17 @@ export async function sendMessage(
     return messageId;
   }, {
     singleAttempt: options?.singleAttempt,
+    ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
   });
+  } catch (err) {
+    // If aborted during token-bucket / backoff wait after a protected final
+    // completed or entered uncertain state locally, surface that local truth
+    // instead of masking it behind AbortError.
+    const lateReceipt = protectedFinalReceipt(larkAppId, hookContext);
+    if (lateReceipt) return lateReceipt;
+    throw err;
+  }
 }
 
 /**
@@ -846,7 +944,10 @@ export async function replyMessage(
   hookContext?: Record<string, unknown>,
   options?: OutboundMessageOptions & { onAttemptStart?: () => void; requireExactText?: boolean },
 ): Promise<string> {
+  const preCompleted = protectedCompletedFinalReceiptBeforeGate(larkAppId, hookContext, options?.signal);
+  if (preCompleted) return preCompleted;
   assertLarkTransport(larkAppId, 'replyMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
   const approvedText = content;
   content = guardReplyFooterSessionName({ messageId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
@@ -862,17 +963,31 @@ export async function replyMessage(
       throw new Error('reply rejection callback failed', { cause: error });
     }
   };
-  return executeWithLarkGate(larkAppId, 'replyMessage', async (gateCtx) => {
-    options?.onAttemptStart?.();
-    const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
-    await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
-    // The source/authority fence follows the awaited destination lookup.
-    if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
-    const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) {
-      gateCtx.skipQuotaRecovery();
-      return completed;
-    }
+  try {
+    return await executeWithLarkGate(larkAppId, 'replyMessage', async (gateCtx) => {
+      options?.onAttemptStart?.();
+      const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
+      await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
+      // The source/authority fence follows the awaited destination lookup.
+      if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
+      // Local protected-final receipt/uncertainty takes precedence over cancel
+      // or client-replacement checks: never mask an already-completed receipt
+      // or an uncertain protected-final state behind AbortError / client_replaced.
+      const completed = protectedFinalReceipt(larkAppId, hookContext);
+      if (completed) {
+        gateCtx.skipQuotaRecovery();
+        return completed;
+      }
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound reply aborted before dispatch', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'replyMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -921,11 +1036,22 @@ export async function replyMessage(
       // authority fence must be revalidated immediately before it (its
       // contract covers every provider attempt, not just the first reply).
       await options?.beforeWrite?.(topicLookup.lookup);
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound reply aborted before invisible-root fallback', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'replyMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
       effectiveTargetId = fallbackId;
       let retryRes: any;
       try {
         retryRes = await sendReply(fallbackId);
       } catch (retryErr: any) {
+        if (wireRejectionMayHaveCommitted(retryErr)) options?.onPossibleCommit?.();
         onReplyRejected(retryErr);
         if (getLarkErrorCode(retryErr) === LARK_CODE_MESSAGE_WITHDRAWN) {
           throw withdrawnWriteError(larkAppId, fallbackId);
@@ -934,16 +1060,19 @@ export async function replyMessage(
       }
       if (retryRes.code !== 0) {
         const retryError = larkApiError('reply message', retryRes);
+        if (wireRejectionMayHaveCommitted(retryError)) options?.onPossibleCommit?.();
         onReplyRejected(retryError);
         if (retryRes.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, fallbackId);
         throw retryError;
       }
+      options?.onPossibleCommit?.();
       return retryRes;
     };
 
     try {
       res = await sendReply(messageId);
     } catch (err: any) {
+      if (wireRejectionMayHaveCommitted(err)) options?.onPossibleCommit?.();
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_INVISIBLE) {
         const retried = await tryFallbackForInvisibleRoot();
         if (retried) res = retried;
@@ -964,11 +1093,13 @@ export async function replyMessage(
       }
       if (res.code !== 0) {
         const error = larkApiError('reply message', res);
+        if (wireRejectionMayHaveCommitted(error)) options?.onPossibleCommit?.();
         onReplyRejected(error);
         if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
         throw error;
       }
     }
+    options?.onPossibleCommit?.();
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
@@ -1048,10 +1179,18 @@ export async function replyMessage(
     return replyId;
   }, {
     singleAttempt: options?.singleAttempt,
+    ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
   }).catch(error => {
     throw callbackFailure ? callbackFailure.error : error;
   });
+  } catch (err) {
+    if (!callbackFailure) {
+      const lateReceipt = protectedFinalReceipt(larkAppId, hookContext);
+      if (lateReceipt) return lateReceipt;
+    }
+    throw err;
+  }
 }
 
 export type MessageUrgentMode = 'app' | 'sms' | 'phone';
@@ -1498,7 +1637,7 @@ export async function sendUserMessage(
   msgType: string = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'onPossibleCommit' | 'signal'>,
 ): Promise<string> {
   return (await sendUserMessageReceipt(larkAppId, openId, content, msgType, uuid, requestOptions, options)).messageId;
 }
@@ -1510,19 +1649,31 @@ export async function sendUserMessageReceipt(
   msgType = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'onPossibleCommit' | 'signal'>,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
   content = guardReplyFooterSessionName({ userOpenId: openId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
+  const gateSignal = options?.signal ?? requestOptions?.signal;
   return executeWithLarkGate(
     larkAppId,
     'sendUserMessage',
-    async () => {
+    async (gateCtx) => {
       // The permission proof must follow every gate wait, including retries.
       if (options?.beforeWrite) await options.beforeWrite();
+      if (gateSignal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound DM aborted before dispatch', { cause: gateSignal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'sendUserMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
       const c = getBotClient(larkAppId);
       // Stamp callback-button ownership markers on interactive DMs too: this is the
       // FIFTH card egress surface (config / write-link / substitute / overload / …
@@ -1542,22 +1693,31 @@ export async function sendUserMessageReceipt(
         uuid: wireUuid,
       };
 
-      const res = requestOptions
-        ? await c.request({
-          method: 'POST',
-          url: '/open-apis/im/v1/messages',
-          params: { receive_id_type: 'open_id' },
-          data,
-          ...larkRequestDeadline(requestOptions),
-        })
-        : await c.im.v1.message.create({
-          params: { receive_id_type: 'open_id' },
-          data,
-        });
+      let res: any;
+      try {
+        res = requestOptions
+          ? await c.request({
+            method: 'POST',
+            url: '/open-apis/im/v1/messages',
+            params: { receive_id_type: 'open_id' },
+            data,
+            ...larkRequestDeadline(requestOptions),
+          })
+          : await c.im.v1.message.create({
+            params: { receive_id_type: 'open_id' },
+            data,
+          });
+      } catch (err) {
+        if (wireRejectionMayHaveCommitted(err)) options?.onPossibleCommit?.();
+        throw err;
+      }
 
       if (res.code !== 0) {
-        throw larkApiError('send user message', res);
+        const apiErr = larkApiError('send user message', res);
+        if (wireRejectionMayHaveCommitted(apiErr)) options?.onPossibleCommit?.();
+        throw apiErr;
       }
+      options?.onPossibleCommit?.();
 
       const messageId = res.data?.message_id;
       if (!messageId) throw new Error('No message_id in response');
@@ -1566,7 +1726,7 @@ export async function sendUserMessageReceipt(
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
     },
-    requestOptions?.signal ? { signal: requestOptions.signal } : undefined,
+    gateSignal ? { signal: gateSignal } : undefined,
   );
 }
 
@@ -2614,25 +2774,39 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
 }
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }
+export type UpdateMessageOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries' | 'signal' | 'onPossibleCommit'>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string): Promise<void>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'>): Promise<void>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: UpdateMessageOptions): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, returnAcknowledgement: true): Promise<MessageUpdateAcknowledgement | undefined>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: UpdateMessageOptions & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
 export async function updateMessage(
   larkAppId: string, messageId: string, cardJson: string,
-  optionsOrAck: (Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement?: boolean }) | boolean = {},
+  optionsOrAck: (UpdateMessageOptions & { returnAcknowledgement?: boolean }) | boolean = {},
 ): Promise<MessageUpdateAcknowledgement | void> {
   const beforeWrite = typeof optionsOrAck === 'object' ? optionsOrAck.beforeWrite : undefined;
   const maxRateLimitRetries = typeof optionsOrAck === 'object' ? optionsOrAck.maxRateLimitRetries : undefined;
+  const signal = typeof optionsOrAck === 'object' ? optionsOrAck.signal : undefined;
+  const onPossibleCommit = typeof optionsOrAck === 'object' ? optionsOrAck.onPossibleCommit : undefined;
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
   cardJson = guardReplyFooterSessionName({ messageId }, cardJson, 'interactive');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
-  return executeWithLarkGate(larkAppId, 'updateMessage', async () => {
+  return executeWithLarkGate(larkAppId, 'updateMessage', async (gateCtx) => {
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
     if (beforeWrite) await beforeWrite(topicLookup.lookup);
+    if (signal?.aborted) {
+      gateCtx.skipQuotaRecovery();
+      throw new LarkOutboundCancelledError('aborted', 'Outbound card update aborted before dispatch', { cause: signal.reason });
+    }
+    try {
+      assertBotClientCurrent(larkAppId, 'client', expectedClient, 'updateMessage');
+    } catch (err) {
+      gateCtx.skipQuotaRecovery();
+      throw err;
+    }
     const c = getBotClient(larkAppId);
     const stampedContent = stampBotmuxCallbackMarkers(cardJson);
     let res: any;
@@ -2642,6 +2816,7 @@ export async function updateMessage(
         data: { content: stampedContent },
       });
     } catch (err: any) {
+      if (wireRejectionMayHaveCommitted(err)) onPossibleCommit?.();
       const code = getLarkErrorCode(err);
       if (code === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, messageId);
@@ -2652,13 +2827,19 @@ export async function updateMessage(
       throw err;
     }
     if (res.code !== 0) {
+      const apiErr = larkApiError('update message', res);
+      if (wireRejectionMayHaveCommitted(apiErr)) onPossibleCommit?.();
       if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
       if (res.code === LARK_CODE_MESSAGE_UPDATE_EXPIRED) throw new MessageUpdateExpiredError(messageId);
-      throw larkApiError('update message', res);
+      throw apiErr;
     }
+    onPossibleCommit?.();
     recordCardSnapshot(messageId, stampedContent, { larkAppId });
     if (returnAcknowledgement) return res.data;
-  }, maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : undefined);
+  }, {
+    ...(maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : {}),
+    ...(signal ? { signal } : {}),
+  });
 }
 
 /** What every card going out as a click's result passes through, whichever way it travels. */
@@ -3513,6 +3694,10 @@ export type UploadFileOptions = {
   sensitive?: boolean;
   /** Outbound Feishu/Lark `msg_type` that will carry the returned `file_key` (default: `'file'`). */
   msgType?: LarkFileUploadMessageType;
+  /** Cancel before staging, during gate/retry waits, or after upload before returning the key. */
+  signal?: AbortSignal;
+  /** Revalidate caller liveness before staging, before every upload attempt, and after upload resolves. */
+  beforeWrite?: () => void | Promise<void>;
 };
 
 // Document extensions accepted by `/im/v1/files` for `msg_type: 'file'`.
@@ -3544,9 +3729,32 @@ export function resolveLarkUploadFileType(
   return Object.hasOwn(FILE_MSG_EXT_TO_FILE_TYPE, ext) ? FILE_MSG_EXT_TO_FILE_TYPE[ext]! : 'stream';
 }
 
-export async function uploadImage(larkAppId: string, imagePath: string | Buffer, opts?: { sensitive?: boolean; signal?: AbortSignal }): Promise<string> {
+export async function uploadImage(
+  larkAppId: string,
+  imagePath: string | Buffer,
+  opts?: { sensitive?: boolean; signal?: AbortSignal; beforeWrite?: () => void | Promise<void> },
+): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadImage');
-  return executeWithLarkGate(larkAppId, 'uploadImage', async () => {
+  const expectedUploadClient = snapshotBotClient(larkAppId, 'upload');
+  const assertUploadActive = async (stage: string): Promise<void> => {
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark image upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadImage');
+    if (opts?.beforeWrite) await opts.beforeWrite();
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark image upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadImage');
+  };
+  await assertUploadActive('before_upload');
+  return executeWithLarkGate(larkAppId, 'uploadImage', async (gateCtx) => {
+    try {
+      await assertUploadActive('before_attempt');
+    } catch (cancelErr) {
+      gateCtx.skipQuotaRecovery();
+      throw cancelErr;
+    }
     const c = getBotUploadClient(larkAppId);
     const buf = Buffer.isBuffer(imagePath) ? imagePath : readFileSync(imagePath);
     // SDK returns { image_key } directly (not wrapped in { code, data })
@@ -3557,6 +3765,12 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer,
     if (!imageKey) throw new Error(opts?.sensitive
       ? 'Protected result image upload failed'
       : `Failed to upload image: no image_key in response (${JSON.stringify(res)})`);
+    try {
+      await assertUploadActive('after_upload');
+    } catch (cancelErr) {
+      gateCtx.skipQuotaRecovery();
+      throw cancelErr;
+    }
     if (!opts?.sensitive) logger.info(`Uploaded image ${Buffer.isBuffer(imagePath) ? '(buffer)' : imagePath} → ${imageKey}`);
     return imageKey;
   }, opts?.signal ? { signal: opts.signal } : undefined);
@@ -3564,6 +3778,19 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer,
 
 export async function uploadFile(larkAppId: string, source: string | { name: string; bytes: Buffer }, opts?: UploadFileOptions): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadFile');
+  const expectedUploadClient = snapshotBotClient(larkAppId, 'upload');
+  const assertUploadActive = async (stage: string): Promise<void> => {
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark file upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadFile');
+    if (opts?.beforeWrite) await opts.beforeWrite();
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark file upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadFile');
+  };
+  await assertUploadActive('before_staging');
   const fileName = basename(typeof source === 'string' ? source : source.name);
   const fileType = resolveLarkUploadFileType(fileName, opts?.msgType);
   // `duration` (ms) only applies to opus voice uploads — it sets the length
@@ -3597,19 +3824,24 @@ export async function uploadFile(larkAppId: string, source: string | { name: str
       filePath = join(tmpDir, fileName);
       writeFileSync(filePath, source.bytes);
     }
-    return await executeWithLarkGate(larkAppId, 'uploadFile', async () => {
+    return await executeWithLarkGate(larkAppId, 'uploadFile', async (gateCtx) => {
+      try {
+        await assertUploadActive('before_attempt');
+      } catch (cancelErr) {
+        gateCtx.skipQuotaRecovery();
+        throw cancelErr;
+      }
       const c = getBotUploadClient(larkAppId);
       const size = statSync(filePath).size;
       const file = createReadStream(filePath);
+      let fileKey: string | undefined;
       try {
         // SDK returns { file_key } directly (not wrapped in { code, data })
         const res: { file_key?: string } | null | undefined = await c.im.v1.file.create({
           data: { file_type: fileType, file_name: fileName, file, ...(duration ? { duration } : {}) },
         });
-        const fileKey = res?.file_key;
+        fileKey = res?.file_key;
         if (!fileKey) throw new Error(`Failed to upload file: no file_key in response (${JSON.stringify(res)})`);
-        if (!opts?.sensitive) logger.info(`Uploaded file ${fileName} (${size} bytes) → ${fileKey}`);
-        return fileKey;
       } catch (err) {
         if (opts?.sensitive) logger.warn('Protected result upload failed');
         else logger.warn(`Upload file ${fileName} failed (size=${size} bytes, file_type=${fileType}): ${formatLarkError(err) ?? (err instanceof Error ? err.message : String(err))}`);
@@ -3627,7 +3859,15 @@ export async function uploadFile(larkAppId: string, source: string | { name: str
           });
         }
       }
-    });
+      try {
+        await assertUploadActive('after_upload');
+      } catch (cancelErr) {
+        gateCtx.skipQuotaRecovery();
+        throw cancelErr;
+      }
+      if (!opts?.sensitive) logger.info(`Uploaded file ${fileName} (${size} bytes) → ${fileKey}`);
+      return fileKey;
+    }, opts?.signal ? { signal: opts.signal } : undefined);
   } finally {
     if (tmpDir) {
       try {
