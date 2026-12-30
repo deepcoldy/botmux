@@ -48,7 +48,7 @@
  * `replyCardNativeCot` defaults OFF and is independent of in-card activity.
  * Both honor the per-chat `/cot off` opt-out.
  */
-import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
@@ -106,6 +106,14 @@ function prepareCotEvents(events: CotEvent[], appId: string, workingDir?: string
   });
 }
 
+interface CotTimelineBinding {
+  turnId: string;
+  dispatchAttempt?: number;
+  cotSegment?: number;
+  /** Daemon-attested worker lifetime. Present only for rollover-capable CoT. */
+  cotWorkerGeneration?: number;
+}
+
 interface CotState {
   /** A policy pause is not delivery proof; retain the existing restart marker. */
   retainOrphanMarker?: boolean;
@@ -160,6 +168,8 @@ interface CotState {
   reservedCount?: number;
   prologueStarted?: boolean;
   recovery?: CotRecoveryIdentity;
+  /** Rollover stream lineage; persisted in markers and unresolved create intents. */
+  workerGeneration?: number;
   resumeRequested?: boolean;
   createSuperseded?: boolean;
   terminalCheckpointRetry?: ReturnType<typeof setTimeout>;
@@ -308,6 +318,7 @@ function recordCotOrphanMarker(ds: DaemonSession, state: CotState): boolean {
       chatId: ds.chatId,
       turnId: state.turnId,
       turnKey: state.turnKey,
+      ...(state.workerGeneration !== undefined ? { workerGeneration: state.workerGeneration } : {}),
       nextNodeIndex: (state.nodeOffset ?? 0) + Math.max(1, state.sentCount, state.reservedCount ?? 0),
       resumable: !!state.recovery && !state.finishStatus,
       ...(state.recovery ? { nativeSessionId: state.recovery.nativeSessionId, targetKey: state.recovery.targetKey } : {}),
@@ -342,8 +353,9 @@ function reserveCreateIntent(ds: DaemonSession, state: CotState): void {
   if (!state.recovery) return;
   mkdirSync(cotOrphanDir(), { recursive: true });
   writeFileSync(createIntentPath(ds, state), JSON.stringify({
-    version: 2, createPending: true,
+    version: 2, createPending: true, createdAt: Date.now(),
     ...state.recovery, turnKey: state.turnKey,
+    ...(state.workerGeneration !== undefined ? { workerGeneration: state.workerGeneration } : {}),
   }), { flag: 'wx', mode: 0o600 });
 }
 
@@ -362,6 +374,14 @@ function recordCreatedCot(ds: DaemonSession, state: CotState): boolean {
       if (typeof intent.supersededBy === 'string' && intent.supersededBy !== state.turnKey) {
         state.createSuperseded = true;
         if (!state.finishStatus) state.finishStatus = 'done';
+        state.pausedForRestore = false;
+        state.pendingEntries = undefined;
+      }
+      if (intent.finishStatus === 'done' || intent.finishStatus === 'interrupted') {
+        // terminal-before-ACK is durable execution evidence, not a successor
+        // guess. Close the entity whose remote create just became known.
+        state.createSuperseded = true;
+        state.finishStatus = intent.finishStatus;
         state.pausedForRestore = false;
         state.pendingEntries = undefined;
       }
@@ -389,7 +409,215 @@ function cotCreateIntents(ds: DaemonSession): Array<{ path: string; rec: any }> 
   return intents;
 }
 
-function cotKeyPrecedes(priorKey: string, binding: { turnId: string; dispatchAttempt?: number; cotSegment?: number }): boolean {
+function cotGenerationEnabled(ds: DaemonSession): boolean {
+  const configured = ds.initConfig?.cotMaxSegments;
+  return (typeof configured === 'number' && configured > 1)
+    || states.get(ds)?.workerGeneration !== undefined
+    || [...(recentStates.get(ds)?.values() ?? [])].some(state => state.workerGeneration !== undefined);
+}
+
+interface CotTerminalRecord {
+  version: 2;
+  terminalPending: true;
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  nativeSessionId: string;
+  targetKey: string;
+  turnId: string;
+  turnKey: string;
+  finishStatus: 'done' | 'interrupted';
+}
+
+function cotTerminalPath(ds: DaemonSession, baseKey: string): string {
+  const hash = createHash('sha256').update(JSON.stringify([
+    ds.larkAppId, ds.session.sessionId, ds.chatId, baseKey,
+    ds.session.cliSessionId, cotTargetKey(ds.session),
+  ])).digest('hex');
+  return join(cotOrphanDir(), `terminal-${hash}.json`);
+}
+
+function readCotTerminal(ds: DaemonSession, baseKey: string): CotTerminalRecord | undefined {
+  try {
+    const rec = JSON.parse(readFileSync(cotTerminalPath(ds, baseKey), 'utf8'));
+    if (rec.version !== 2 || rec.terminalPending !== true || rec.turnKey !== baseKey
+      || (rec.finishStatus !== 'done' && rec.finishStatus !== 'interrupted')
+      || !recoveryIdentityMatches(ds, rec)) return undefined;
+    return rec as CotTerminalRecord;
+  } catch { return undefined; }
+}
+
+function cotTerminalRecords(ds: DaemonSession): CotTerminalRecord[] {
+  const records: CotTerminalRecord[] = [];
+  try {
+    for (const file of readdirSync(cotOrphanDir())) {
+      if (!/^terminal-[a-f0-9]{64}\.json$/.test(file)) continue;
+      try {
+        const rec = JSON.parse(readFileSync(join(cotOrphanDir(), file), 'utf8'));
+        if (rec.version !== 2 || rec.terminalPending !== true || typeof rec.turnKey !== 'string'
+          || (rec.finishStatus !== 'done' && rec.finishStatus !== 'interrupted')
+          || !recoveryIdentityMatches(ds, rec)) continue;
+        records.push(rec as CotTerminalRecord);
+      } catch { /* retain an unreadable terminal for its owning generation */ }
+    }
+  } catch { /* no terminal directory */ }
+  return records;
+}
+
+const cotTerminalRetries = new WeakMap<DaemonSession, Map<string, ReturnType<typeof setTimeout>>>();
+
+function queueCotTerminalRetry(ds: DaemonSession, baseKey: string): void {
+  let retries = cotTerminalRetries.get(ds);
+  if (!retries) { retries = new Map(); cotTerminalRetries.set(ds, retries); }
+  if (retries.has(baseKey)) return;
+  const timer = setTimeout(() => {
+    retries.delete(baseKey);
+    if (!settleCotTurnTerminal(ds, baseKey)) queueCotTerminalRetry(ds, baseKey);
+  }, 1000);
+  timer.unref?.();
+  retries.set(baseKey, timer);
+}
+
+function queueCotTerminalWriteRetry(
+  ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined,
+  finishStatus: 'done' | 'interrupted',
+): void {
+  const baseKey = baseTurnKeyOf({ turnId, dispatchAttempt });
+  let retries = cotTerminalRetries.get(ds);
+  if (!retries) { retries = new Map(); cotTerminalRetries.set(ds, retries); }
+  if (retries.has(baseKey)) return;
+  const timer = setTimeout(() => {
+    retries.delete(baseKey);
+    if (!persistCotTurnTerminal(ds, turnId, dispatchAttempt, finishStatus)) {
+      queueCotTerminalWriteRetry(ds, turnId, dispatchAttempt, finishStatus);
+    }
+  }, 1000);
+  timer.unref?.();
+  retries.set(baseKey, timer);
+}
+
+interface CotCompletionClaim { path: string; token: string }
+const COT_COMPLETION_CLAIM_MS = COT_REQUEST_TIMEOUT_MS + 5_000;
+
+function acquireCotCompletionClaim(cotId: string): CotCompletionClaim | undefined {
+  const path = join(cotOrphanDir(), `${cotId}.complete.lock`);
+  const now = Date.now();
+  try {
+    const current = JSON.parse(readFileSync(path, 'utf8'));
+    if (typeof current.expiresAt === 'number' && current.expiresAt > now) return undefined;
+    unlinkSync(path);
+  } catch {
+    try {
+      if (statSync(path).mtimeMs + COT_COMPLETION_CLAIM_MS > now) return undefined;
+      unlinkSync(path);
+    } catch { /* no live claim */ }
+  }
+  try {
+    mkdirSync(cotOrphanDir(), { recursive: true });
+    const claim = { path, token: randomUUID() };
+    writeFileSync(path, JSON.stringify({ owner: claim.token, expiresAt: now + COT_COMPLETION_CLAIM_MS }), { flag: 'wx', mode: 0o600 });
+    return claim;
+  } catch { return undefined; }
+}
+
+function releaseCotCompletionClaim(claim: CotCompletionClaim): void {
+  try {
+    const current = JSON.parse(readFileSync(claim.path, 'utf8'));
+    if (current.owner === claim.token) unlinkSync(claim.path);
+  } catch { /* expired/replaced claims are not ours to remove */ }
+}
+
+
+/** Persisted terminal drives every unresolved create/entity of one turn, and
+ * outlives partial marker writes. The current in-memory entity is excluded:
+ * finalizeCotMessage owns its pump and must not receive a duplicate terminal. */
+function settleCotTurnTerminal(ds: DaemonSession, baseKey: string): boolean {
+  const terminal = readCotTerminal(ds, baseKey);
+  if (!terminal) return true;
+  cotCreateAbandoned(ds, {
+    turnId: terminal.turnId, dispatchAttempt: parseTurnKey(terminal.turnKey)?.attempt,
+  });
+  let drained = true;
+  let abandoned = false;
+  for (const { path, rec } of cotCreateIntents(ds)) {
+    if (parseTurnKey(rec.turnKey)?.turnBaseKey !== baseKey) continue;
+    if (rec.abandoned === true) { abandoned = true; continue; }
+    drained = false;
+    try {
+      withFileLockSync(path, () => {
+        let current: any;
+        try { current = JSON.parse(readFileSync(path, 'utf8')); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+        const tmp = `${path}.${process.pid}.tmp`;
+        writeFileSync(tmp, JSON.stringify({ ...current, finishStatus: terminal.finishStatus }), { mode: 0o600 });
+        renameSync(tmp, path);
+      }, { maxWaitMs: 1000 });
+    } catch { /* retain the active intent for the next retry */ }
+  }
+  let files: string[] = [];
+  try { files = readdirSync(cotOrphanDir()); } catch { return false; }
+  for (const file of files) {
+    if (!file.endsWith('.json') || file.startsWith('create-') || file.startsWith('terminal-')) continue;
+    let rec: any;
+    try { rec = JSON.parse(readFileSync(join(cotOrphanDir(), file), 'utf8')); }
+    catch { drained = false; continue; } // Uncertain input is never drain proof.
+    if (rec.version !== 2 || !recoveryIdentityMatches(ds, rec)) continue;
+    const parsed = parseTurnKey(rec.turnKey);
+    if (!parsed || parsed.turnBaseKey !== baseKey) continue;
+    drained = false;
+    if (typeof rec.cotId !== 'string' || typeof rec.messageId !== 'string') continue;
+    if (states.get(ds)?.cotId === rec.cotId) continue;
+    const state = recoveredCotState(rec);
+    state.disabled = true;
+    state.settled = true;
+    state.finishStatus = rec.finishStatus === 'done' || rec.finishStatus === 'interrupted'
+      ? rec.finishStatus : terminal.finishStatus;
+    if (rec.resumable && !rec.finishStatus) {
+      if (!recordCotOrphanMarker(ds, state)) continue;
+      retireKey(ds, rec.turnKey);
+      rememberRecentState(ds, state);
+    }
+    void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
+  }
+  // Abandonment is a bounded terminal state, not drain proof. Retain both the
+  // intent and tombstone for later reconciliation, but stop automatic retries.
+  if (drained && abandoned) return true;
+  if (drained) {
+    try { unlinkSync(cotTerminalPath(ds, baseKey)); } catch { /* already consumed */ }
+    const retries = cotTerminalRetries.get(ds);
+    const timer = retries?.get(baseKey);
+    if (timer) clearTimeout(timer);
+    retries?.delete(baseKey);
+    return true;
+  }
+  return false;
+}
+
+function persistCotTurnTerminal(
+  ds: DaemonSession, turnId: string, dispatchAttempt: number | undefined,
+  finishStatus: 'done' | 'interrupted',
+): boolean {
+  const baseKey = baseTurnKeyOf({ turnId, dispatchAttempt });
+  if (!cotGenerationEnabled(ds) || (!canResumeCotMessage(ds) && !states.get(ds)?.recovery)) return true;
+  const path = cotTerminalPath(ds, baseKey);
+  try {
+    mkdirSync(cotOrphanDir(), { recursive: true });
+    const existing = readCotTerminal(ds, baseKey);
+    const rec: CotTerminalRecord = {
+      version: 2, terminalPending: true,
+      larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, chatId: ds.chatId,
+      nativeSessionId: ds.session.cliSessionId!, targetKey: cotTargetKey(ds.session),
+      turnId, turnKey: baseKey, finishStatus: existing?.finishStatus ?? finishStatus,
+    };
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch { return false; }
+  if (!settleCotTurnTerminal(ds, baseKey)) queueCotTerminalRetry(ds, baseKey);
+  return true;
+}
+
+function cotKeyPrecedes(priorKey: string, binding: CotTimelineBinding): boolean {
   const prior = parseTurnKey(priorKey);
   if (!prior || priorKey === turnKeyOf(binding)) return false;
   if (prior.turnId !== binding.turnId) return true;
@@ -399,6 +627,9 @@ function cotKeyPrecedes(priorKey: string, binding: { turnId: string; dispatchAtt
   } else if (binding.dispatchAttempt !== prior.attempt) {
     return binding.dispatchAttempt !== undefined && prior.attempt === undefined;
   }
+  const incomingGeneration = validWorkerGeneration(binding.cotWorkerGeneration) ?? 0;
+  const generationDiff = incomingGeneration - (prior.workerGeneration ?? 0);
+  if (generationDiff) return generationDiff > 0;
   const incomingSeg = typeof binding.cotSegment === 'number' && binding.cotSegment > 0 ? binding.cotSegment : 0;
   return binding.cotSegment !== undefined && incomingSeg > prior.segment;
 }
@@ -427,11 +658,30 @@ function cotRecoveryMarkers(ds: DaemonSession): any[] {
   return candidates;
 }
 
+/** Select a unique latest stream of one turn/attempt. Generation takes
+ * precedence over segment: a replacement's base is newer than every segment of
+ * its predecessor. Duplicate latest entities and mixed base keys stay ambiguous. */
+function selectCotRecoveryCandidate(candidates: any[]): any | undefined {
+  if (candidates.length === 1) return candidates[0];
+  if (candidates.length === 0) return undefined;
+  const parsed = candidates.map(candidate => parseTurnKey(candidate.turnKey));
+  const baseKeys = new Set(parsed.map(candidate => candidate?.turnBaseKey));
+  if (baseKeys.size !== 1 || parsed.some(candidate => !candidate)) return undefined;
+  let latestIndex = -1;
+  for (let index = 0; index < candidates.length; index++) {
+    const candidate = parsed[index]!;
+    if (latestIndex < 0 || compareCotTimeline(candidate, parsed[latestIndex]!) > 0) latestIndex = index;
+    else if (compareCotTimeline(candidate, parsed[latestIndex]!) === 0) return undefined;
+  }
+  return candidates[latestIndex];
+}
+
 /** A new worker-confirmed current turn is display-supersession evidence. Merely
  * losing a PID marker or waiting a long time does not prove task failure. */
-function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string; dispatchAttempt?: number; cotSegment?: number }): void {
-  if (!canResumeCotMessage(ds) || ds.currentTurnId !== binding.turnId) return;
+function retireSupersededCotMarkers(ds: DaemonSession, binding: CotTimelineBinding, sameBaseOnly = false): void {
+  if (!canResumeCotMessage(ds) || (!sameBaseOnly && ds.currentTurnId !== binding.turnId)) return;
   const key = turnKeyOf(binding);
+  const turnBaseKey = baseTurnKeyOf(binding);
   const incomingSeg = typeof binding.cotSegment === 'number' && binding.cotSegment > 0 ? binding.cotSegment : 0;
   const intents = cotCreateIntents(ds);
   const records = [...cotRecoveryMarkers(ds), ...intents.map(item => item.rec)];
@@ -440,6 +690,7 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string
     return;
   }
   for (const rec of records) {
+    if (sameBaseOnly && parseTurnKey(rec.turnKey)?.turnBaseKey !== turnBaseKey) continue;
     if (rec.turnKey === key) continue;
     if (rec.turnId === binding.turnId) {
       const parsed = parseTurnKey(rec.turnKey);
@@ -449,12 +700,19 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string
         retireKey(ds, key);
         return;
       }
-      if (priorAttempt === binding.dispatchAttempt && parsed && binding.cotSegment !== undefined) {
-        if (incomingSeg < parsed.segment) {
+      if (priorAttempt === binding.dispatchAttempt && parsed) {
+        const generationDiff = (validWorkerGeneration(binding.cotWorkerGeneration) ?? 0) - (parsed.workerGeneration ?? 0);
+        if (generationDiff < 0) {
           retireKey(ds, key);
           return;
         }
-        if (incomingSeg === parsed.segment) continue;
+        if (generationDiff === 0 && binding.cotSegment !== undefined) {
+          if (incomingSeg < parsed.segment) {
+            retireKey(ds, key);
+            return;
+          }
+          if (incomingSeg === parsed.segment) continue;
+        }
       } else if (binding.dispatchAttempt === undefined || priorAttempt === undefined
         || binding.dispatchAttempt <= priorAttempt) {
         continue;
@@ -465,6 +723,7 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string
   // lock it publishes a known marker first; otherwise it observes this flag.
   // Thus an ACK arriving after the successor ended cannot resurrect old UI.
   for (const { path, rec } of intents) {
+    if (sameBaseOnly && parseTurnKey(rec.turnKey)?.turnBaseKey !== turnBaseKey) continue;
     if (!cotKeyPrecedes(rec.turnKey, binding)) continue;
     try {
       withFileLockSync(path, () => {
@@ -481,11 +740,13 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string
     }
   }
   for (const rec of cotRecoveryMarkers(ds)) {
+    if (sameBaseOnly && parseTurnKey(rec.turnKey)?.turnBaseKey !== turnBaseKey) continue;
     if (rec.turnKey === key) continue;
     if (rec.turnId === binding.turnId && !cotKeyPrecedes(rec.turnKey, binding)) continue;
     if (states.get(ds)?.cotId === rec.cotId) continue;
     const state: CotState = {
       turnId: rec.turnId, turnKey: rec.turnKey, cotId: rec.cotId, messageId: rec.messageId,
+      ...(typeof rec.workerGeneration === 'number' ? { workerGeneration: rec.workerGeneration } : {}),
       disabled: true, settled: true, pumping: false, sentCount: 0,
       nodeOffset: rec.nextNodeIndex, finishStatus: 'done',
       lastEventTimestamp: validMarkerTimestamp(rec.lastEventTimestamp),
@@ -518,6 +779,7 @@ function recoveredCotState(rec: any): CotState {
   const reasoningOpenId = markerReasoningOpenId(rec);
   return {
     turnKey: rec.turnKey, turnId: rec.turnId, cotId: rec.cotId, messageId: rec.messageId,
+    ...(typeof rec.workerGeneration === 'number' ? { workerGeneration: rec.workerGeneration } : {}),
     disabled: false, settled: false, sentCount: 0, pumping: false, nodeOffset: rec.nextNodeIndex,
     prologueStarted: rec.prologueStarted === true,
     lastReasoningId,
@@ -538,26 +800,37 @@ function recoveredCotState(rec: any): CotState {
 /** Adopt only the exact native session and persistent target. A replacement
  * reader starts at EOF; its fresh segment reserves new reasoning node IDs.
  * An unacknowledged old batch may leave a display gap, but must not be replayed. */
-export function resumeCotMessage(ds: DaemonSession, binding?: { turnId: string; dispatchAttempt?: number; cotSegment?: number }): boolean {
-  if (isSilentMessageListenerSession(ds.session)) return false;
+export function resumeCotMessage(ds: DaemonSession, binding?: CotTimelineBinding): boolean {
+  if (isSilentMessageListenerSession(ds.session) || !canResumeCotMessage(ds)) return false;
+  // Terminal evidence is independent of the current rollover configuration.
+  // Process it before adopting any in-memory or persisted stream.
+  for (const terminal of cotTerminalRecords(ds)) {
+    if (!settleCotTurnTerminal(ds, terminal.turnKey)) queueCotTerminalRetry(ds, terminal.turnKey);
+  }
   const current = states.get(ds);
+  const currentBase = current ? parseTurnKey(current.turnKey)?.turnBaseKey : undefined;
+  if (currentBase && readCotTerminal(ds, currentBase)) return false;
   if (current && !current.pausedForRestore && (current.cotId || !current.disabled)) return !current.settled;
-  if (!canResumeCotMessage(ds)) return false;
   if (current?.pumping) { current.resumeRequested = true; return false; }
   const candidates = cotRecoveryMarkers(ds).filter(rec => {
     if (ds.currentTurnId && rec.turnId !== ds.currentTurnId) return false;
-    if (!binding) return true;
-    if (binding.cotSegment !== undefined) return rec.turnKey === turnKeyOf(binding);
-    return parseTurnKey(rec.turnKey)?.baseKey === baseTurnKeyOf(binding);
+    return !binding || matchesTurnBinding(rec.turnKey, binding);
   });
-  if (candidates.length !== 1) return false;
-  const rec = candidates[0];
+  const rec = selectCotRecoveryCandidate(candidates);
+  if (!rec) return false;
   const state = recoveredCotState(rec);
   if (current) current.pausedForRestore = true;
   states.set(ds, state);
   retiredKeys.set(ds, Array.isArray(rec.retiredKeys) ? rec.retiredKeys.filter((k: unknown) => typeof k === 'string').slice(-RECENT_COT_STATES_MAX) : []);
   rememberRecentState(ds, state);
   recordCotOrphanMarker(ds, state);
+  const recovered = parseTurnKey(rec.turnKey);
+  if (recovered) {
+    retireSupersededCotMarkers(ds, {
+      turnId: rec.turnId, dispatchAttempt: recovered.attempt,
+      cotWorkerGeneration: recovered.workerGeneration, cotSegment: recovered.segment,
+    }, true);
+  }
   return true;
 }
 
@@ -650,11 +923,12 @@ export async function sweepOrphanCotMessages(
       const rec = JSON.parse(readFileSync(p, 'utf8')) as {
         larkAppId?: string; cotId?: string; messageId?: string; version?: number;
         resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; finishStatus?: string;
-        createPending?: boolean; nativeSessionId?: string; targetKey?: string;
+        createPending?: boolean; terminalPending?: boolean; nativeSessionId?: string; targetKey?: string;
         prologueStarted?: boolean; lastReasoningId?: string; reasoningOpenId?: string | null;
         lastEventTimestamp?: unknown; noticeSent?: boolean;
       };
       parsedMarker = true;
+      if (rec.terminalPending) continue; // consumed by the matching session's recovery path
       if (rec.createPending) continue; // unresolved POST: never create/complete speculatively
       if (rec.larkAppId && rec.cotId && rec.messageId) {
         if (rec.larkAppId !== selfLarkAppId) continue; // sibling daemon's marker — leave it
@@ -755,17 +1029,24 @@ export async function sweepOrphanCotMessages(
           const { assertMessageWriteAllowed } = await import('./client.js');
           await assertMessageWriteAllowed(rec.larkAppId, rec.messageId);
         }
-        const completeResponse = await c.request({
-          method: 'POST',
-          url: `/open-apis/im/v1/message_cot/complete/${encodeURIComponent(rec.cotId)}`,
-          params: { message_id: rec.messageId, reason: rec.finishStatus === 'done' ? 'done' : 'error' },
-          timeout: COT_REQUEST_TIMEOUT_MS,
-        } as any);
-        if (!cotAlreadyTerminal(completeResponse)) {
-          assertCotResponse(rec.larkAppId, completeResponse);
-          if (rec.version === 2 && completeResponse?.code != null && completeResponse.code !== 0) {
-            throw new Error(`CoT completion rejected: ${completeResponse.code}`);
+        const completionClaim = acquireCotCompletionClaim(rec.cotId);
+        if (!completionClaim) continue;
+        let completeResponse: any;
+        try {
+          completeResponse = await c.request({
+            method: 'POST',
+            url: `/open-apis/im/v1/message_cot/complete/${encodeURIComponent(rec.cotId)}`,
+            params: { message_id: rec.messageId, reason: rec.finishStatus === 'done' ? 'done' : 'error' },
+            timeout: COT_REQUEST_TIMEOUT_MS,
+          } as any);
+          if (!cotAlreadyTerminal(completeResponse)) {
+            assertCotResponse(rec.larkAppId, completeResponse);
+            if (rec.version === 2 && completeResponse?.code != null && completeResponse.code !== 0) {
+              throw new Error(`CoT completion rejected: ${completeResponse.code}`);
+            }
           }
+        } finally {
+          releaseCotCompletionClaim(completionClaim);
         }
         logger.info(`[cot] orphan closed cot=${rec.cotId}`);
       }
@@ -786,51 +1067,90 @@ function baseTurnKeyOf(msg: { turnId: string; dispatchAttempt?: number }): strin
   return `${msg.turnId}|${msg.dispatchAttempt ?? ''}`;
 }
 
-function turnKeyOf(msg: { turnId: string; dispatchAttempt?: number; cotSegment?: number }): string {
-  const base = baseTurnKeyOf(msg);
+function validWorkerGeneration(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/** Full rollover-stream base. The ungenerated base remains the turn/attempt
+ * identity used by terminal and early-terminal bookkeeping. */
+function streamBaseKeyOf(msg: CotTimelineBinding): string {
+  const generation = validWorkerGeneration(msg.cotWorkerGeneration);
+  return `${baseTurnKeyOf(msg)}${generation !== undefined ? `#g${generation}` : ''}`;
+}
+
+function turnKeyOf(msg: CotTimelineBinding): string {
+  const base = streamBaseKeyOf(msg);
   return typeof msg.cotSegment === 'number' && Number.isInteger(msg.cotSegment) && msg.cotSegment > 0
     ? `${base}#s${msg.cotSegment}`
     : base;
 }
 
-function parseTurnKey(turnKey: string): { turnId: string; attempt: number | undefined; segment: number; baseKey: string } | undefined {
+interface ParsedCotTurnKey {
+  turnId: string;
+  attempt: number | undefined;
+  workerGeneration: number | undefined;
+  segment: number;
+  /** Generation-scoped stream base, excluding only cotSegment. */
+  baseKey: string;
+  /** Generation-independent turn/attempt identity used by terminal. */
+  turnBaseKey: string;
+}
+
+function parseTurnKey(turnKey: string): ParsedCotTurnKey | undefined {
   const sep = turnKey.lastIndexOf('|');
   if (sep <= 0) return undefined;
   const turnId = turnKey.slice(0, sep);
   const rest = turnKey.slice(sep + 1);
-  const segIdx = rest.indexOf('#s');
-  let attemptStr = rest;
-  let segment = 0;
-  if (segIdx >= 0) {
-    attemptStr = rest.slice(0, segIdx);
-    const segStr = rest.slice(segIdx + 2);
-    if (!/^\d+$/.test(segStr) || !Number.isSafeInteger(Number(segStr))) return undefined;
-    segment = Number(segStr);
-  }
+  const match = /^([^#]*)(?:#g(\d+))?(?:#s(\d+))?$/.exec(rest);
+  if (!match) return undefined;
+  const [, attemptStr, generationStr, segmentStr] = match;
+  const workerGeneration = generationStr === undefined ? undefined : Number(generationStr);
+  const segment = segmentStr === undefined ? 0 : Number(segmentStr);
+  if ((workerGeneration !== undefined && (!Number.isSafeInteger(workerGeneration) || workerGeneration <= 0))
+    || !Number.isSafeInteger(segment) || segment < 0) return undefined;
   const attempt = attemptStr === ''
     ? undefined
     : (/^\d+$/.test(attemptStr) && Number.isSafeInteger(Number(attemptStr)) ? Number(attemptStr) : undefined);
-  return { turnId, attempt, segment, baseKey: `${turnId}|${attemptStr}` };
+  const generationSuffix = workerGeneration !== undefined ? `#g${workerGeneration}` : '';
+  return {
+    turnId, attempt, workerGeneration, segment,
+    baseKey: `${turnId}|${attemptStr}${generationSuffix}`,
+    turnBaseKey: `${turnId}|${attemptStr}`,
+  };
 }
 
-function matchesTurnBinding(turnKey: string, binding: { turnId: string; dispatchAttempt?: number; cotSegment?: number }): boolean {
+function matchesTurnBinding(turnKey: string, binding: CotTimelineBinding): boolean {
   if (binding.cotSegment !== undefined) return turnKey === turnKeyOf(binding);
-  return parseTurnKey(turnKey)?.baseKey === baseTurnKeyOf(binding);
+  const parsed = parseTurnKey(turnKey);
+  if (!parsed) return false;
+  return validWorkerGeneration(binding.cotWorkerGeneration) !== undefined
+    ? parsed.baseKey === streamBaseKeyOf(binding)
+    : parsed.turnBaseKey === baseTurnKeyOf(binding);
+}
+
+function compareCotTimeline(left: ParsedCotTurnKey, right: ParsedCotTurnKey): number {
+  const generationDiff = (left.workerGeneration ?? 0) - (right.workerGeneration ?? 0);
+  return generationDiff || left.segment - right.segment;
 }
 
 function findLatestStateForTurn(
   ds: DaemonSession,
-  binding: { turnId: string; dispatchAttempt?: number; cotSegment?: number },
+  binding: CotTimelineBinding,
 ): CotState | undefined {
   const current = states.get(ds);
   if (current && matchesTurnBinding(current.turnKey, binding)) return current;
   const recent = recentStates.get(ds);
   if (!recent) return undefined;
   if (binding.cotSegment !== undefined) return recent.get(turnKeyOf(binding));
-  const baseKey = baseTurnKeyOf(binding);
   let matched: CotState | undefined;
+  let parsedMatched: ParsedCotTurnKey | undefined;
   for (const state of recent.values()) {
-    if (parseTurnKey(state.turnKey)?.baseKey === baseKey) matched = state;
+    if (!matchesTurnBinding(state.turnKey, binding)) continue;
+    const parsed = parseTurnKey(state.turnKey);
+    if (parsed && (!parsedMatched || compareCotTimeline(parsed, parsedMatched) > 0)) {
+      matched = state;
+      parsedMatched = parsed;
+    }
   }
   return matched;
 }
@@ -850,7 +1170,7 @@ function findLatestStateForTurn(
  */
 function isStaleEarlyTerminalKey(
   ds: DaemonSession,
-  msg: { turnId: string; dispatchAttempt?: number; cotSegment?: number },
+  msg: CotTimelineBinding,
   state: CotState,
 ): boolean {
   if (msg.turnId !== state.turnId) {
@@ -865,6 +1185,9 @@ function isStaleEarlyTerminalKey(
     }
     return incomingAttempt < liveAttempt;
   }
+  const incomingGeneration = validWorkerGeneration(msg.cotWorkerGeneration) ?? 0;
+  const liveGeneration = liveParsed?.workerGeneration ?? 0;
+  if (incomingGeneration !== liveGeneration) return incomingGeneration < liveGeneration;
   const incomingSeg = typeof msg.cotSegment === 'number' && msg.cotSegment > 0 ? msg.cotSegment : 0;
   return incomingSeg < (liveParsed?.segment ?? 0);
 }
@@ -1170,6 +1493,14 @@ function cotAlreadyTerminal(response: any): boolean {
     && /^COT already in terminal state\.?$/i.test(response.msg.trim());
 }
 
+/** A provider business rejection completed the request without a usable remote
+ * entity. Only transport-like outcomes stay unresolved; an explicit rejection
+ * must release the create intent so a replacement is not blocked forever. */
+function cotCreateDefinitivelyRejected(response: any): boolean {
+  const code = response?.code;
+  return typeof code === 'number' && code > 0 && ![429, 500, 502, 503, 504].includes(code);
+}
+
 async function apiCreate(ds: DaemonSession, state: CotState): Promise<void> {
   const placement = cotPlacement(ds, state);
   if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
@@ -1190,6 +1521,7 @@ async function apiCreate(ds: DaemonSession, state: CotState): Promise<void> {
     },
     timeout: COT_REQUEST_TIMEOUT_MS,
   } as any);
+  if (cotCreateDefinitivelyRejected(res)) clearCreateIntent(ds, state);
   assertCotResponse(ds.larkAppId, res, state);
   const cotId = res?.data?.cot_id;
   const messageId = res?.data?.message_id;
@@ -1279,18 +1611,39 @@ async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 
   }
 }
 
-/** Remove a recovery marker only after a confirmed completion response. */
-async function completeAndClear(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<void> {
-  if (state.finishStatus && !checkpointCotTerminal(ds, state)) {
-    state.settled = false;
-    return;
-  }
-  try {
-    await apiComplete(ds, state, reason);
-    clearCotOrphanMarker(state);
-  } catch (error) {
-    logger.warn(`[cot] completion retained for retry: ${error instanceof Error ? error.message : String(error)}`);
-  }
+const cotCompletionPromises = new Map<string, Promise<boolean>>();
+
+/** Remove a recovery marker only after a confirmed completion response. The
+ * in-process key covers replacement DaemonSession objects; the persistent
+ * lease also prevents two daemon processes from completing the same cotId. */
+function completeAndClear(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<boolean> {
+  if (!state.cotId) return Promise.resolve(false);
+  const key = `${ds.larkAppId}:${ds.session.sessionId}:${state.cotId}`;
+  const existing = cotCompletionPromises.get(key);
+  if (existing) return existing;
+  const completion = (async (): Promise<boolean> => {
+    const claim = acquireCotCompletionClaim(state.cotId!);
+    if (!claim) return false;
+    try {
+      if (state.finishStatus && !checkpointCotTerminal(ds, state)) {
+        state.settled = false;
+        return false;
+      }
+      await apiComplete(ds, state, reason);
+      clearCotOrphanMarker(state);
+      return true;
+    } catch (error) {
+      logger.warn(`[cot] completion retained for retry: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    } finally {
+      releaseCotCompletionClaim(claim);
+    }
+  })();
+  cotCompletionPromises.set(key, completion);
+  void completion.finally(() => {
+    if (cotCompletionPromises.get(key) === completion) cotCompletionPromises.delete(key);
+  });
+  return completion;
 }
 
 /** One reasoning message (= one folded node) per thinking entry. */
@@ -1923,7 +2276,19 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (!state.workerDisconnected && state.reasoningOpenId) state.reasoningOpenId = undefined;
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
-        if (state.finishStatus === 'interrupted') await apiComplete(ds, state, 'error');
+        if (state.finishStatus === 'interrupted' && !(await completeAndClear(ds, state, 'error'))) {
+          state.disabled = true;
+          if (!state.terminalCheckpointRetry) {
+            state.terminalCheckpointRetry = setTimeout(() => {
+              state.terminalCheckpointRetry = undefined;
+              if (state.settled) return;
+              state.disabled = false;
+              if (!state.pausedForRestore) void pump(ds, state);
+            }, 1000);
+            state.terminalCheckpointRetry.unref?.();
+          }
+          break;
+        }
         state.settled = true;
         clearCotOrphanMarker(state);
         logger.info(`[cot] finished cot=${state.cotId} turn=${state.turnId.substring(0, 24)} status=${state.finishStatus}`);
@@ -1948,6 +2313,7 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
       state.resumeRequested = false;
       resumeCotMessage(ds);
     }
+    replayDeferredThinkingUpdates(ds);
     // Work queued while we were failing/finishing a batch above. Do not re-enter
     // a state whose recovery identity has changed (the checkpoint helper also
     // refuses to arm a retry in that case); re-entering would recurse synchronously.
@@ -1958,7 +2324,117 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
   }
 }
 
-type ThinkingUpdate = Extract<WorkerToDaemon, { type: 'thinking_update' }>;
+type ThinkingUpdate = Extract<WorkerToDaemon, { type: 'thinking_update' }> & {
+  /** Daemon-internal only; never accepted from the worker IPC envelope. */
+  cotWorkerGeneration?: number;
+};
+
+interface DeferredThinkingUpdate {
+  baseKey: string;
+  msg: ThinkingUpdate;
+  mode: TurnReplyCardMode;
+  owns: (() => boolean) | undefined;
+  explicit: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/** One latest-wins deferred snapshot per turn/attempt. Unresolved create POSTs
+ * are never duplicated, and unrelated turns cannot cancel each other's handoff. */
+const deferredThinkingUpdates = new WeakMap<DaemonSession, Map<string, DeferredThinkingUpdate>>();
+const COT_RECOVERY_RETRY_MS = 1_000;
+/** Bounded fail-closed for a create whose remote outcome can never be learned.
+ * The intent is retained for audit/reconciliation, never retried as a new POST. */
+const COT_CREATE_ABANDON_AFTER_MS = 30_000;
+
+function deferredThinkingUpdate(ds: DaemonSession, baseKey: string): DeferredThinkingUpdate | undefined {
+  return deferredThinkingUpdates.get(ds)?.get(baseKey);
+}
+
+function cancelDeferredThinkingUpdate(ds: DaemonSession, binding?: { turnId: string; dispatchAttempt?: number }): void {
+  const all = deferredThinkingUpdates.get(ds);
+  if (!all) return;
+  if (!binding) {
+    for (const pending of all.values()) if (pending.timer) clearTimeout(pending.timer);
+    deferredThinkingUpdates.delete(ds);
+    return;
+  }
+  const baseKey = baseTurnKeyOf(binding);
+  const pending = all.get(baseKey);
+  if (pending?.timer) clearTimeout(pending.timer);
+  all.delete(baseKey);
+  if (all.size === 0) deferredThinkingUpdates.delete(ds);
+}
+
+function deferredUpdateIsSuperseded(ds: DaemonSession, msg: ThinkingUpdate): boolean {
+  const pending = deferredThinkingUpdate(ds, baseTurnKeyOf(msg));
+  return !!pending && (turnKeyOf(pending.msg) === turnKeyOf(msg) || cotKeyPrecedes(turnKeyOf(pending.msg), msg));
+}
+
+function deferThinkingUpdate(
+  ds: DaemonSession, msg: ThinkingUpdate, mode: TurnReplyCardMode,
+  owns: (() => boolean) | undefined, explicit: boolean,
+): true {
+  const baseKey = baseTurnKeyOf(msg);
+  const existing = deferredThinkingUpdate(ds, baseKey);
+  if (existing && !deferredUpdateIsSuperseded(ds, msg)) return true;
+  cancelDeferredThinkingUpdate(ds, msg);
+  let all = deferredThinkingUpdates.get(ds);
+  if (!all) { all = new Map(); deferredThinkingUpdates.set(ds, all); }
+  const pending: DeferredThinkingUpdate = { baseKey, msg, mode, owns, explicit };
+  all.set(baseKey, pending);
+  pending.timer = setTimeout(() => {
+    const current = deferredThinkingUpdate(ds, baseKey);
+    if (current !== pending) return;
+    cancelDeferredThinkingUpdate(ds, msg);
+    publishThinkingUpdate(ds, pending.msg, pending.mode, pending.owns, pending.explicit);
+  }, COT_RECOVERY_RETRY_MS);
+  pending.timer.unref?.();
+  return true;
+}
+
+function replayDeferredThinkingUpdates(ds: DaemonSession): void {
+  const pending = [...(deferredThinkingUpdates.get(ds)?.values() ?? [])];
+  for (const item of pending) {
+    if (deferredThinkingUpdate(ds, item.baseKey) !== item) continue;
+    cancelDeferredThinkingUpdate(ds, item.msg);
+    // Re-enter every ownership/switch/terminal/recovery gate after the ACK.
+    publishThinkingUpdate(ds, item.msg, item.mode, item.owns, item.explicit);
+  }
+}
+
+function cotCreateAbandoned(ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number }): boolean {
+  if (!canResumeCotMessage(ds)) return false;
+  const baseKey = baseTurnKeyOf(msg);
+  let abandoned = false;
+  for (const { path, rec } of cotCreateIntents(ds)) {
+    if (parseTurnKey(rec.turnKey)?.turnBaseKey !== baseKey) continue;
+    if (rec.abandoned === true) { abandoned = true; continue; }
+    let createdAt = typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
+    if (createdAt <= 0) {
+      try { createdAt = statSync(path).mtimeMs; } catch { continue; }
+    }
+    if (Date.now() - createdAt < COT_CREATE_ABANDON_AFTER_MS) continue;
+    try {
+      withFileLockSync(path, () => {
+        const current = JSON.parse(readFileSync(path, 'utf8'));
+        if (current.abandoned !== true) {
+          const tmp = `${path}.${process.pid}.tmp`;
+          writeFileSync(tmp, JSON.stringify({ ...current, abandoned: true, abandonedAt: Date.now() }), { mode: 0o600 });
+          renameSync(tmp, path);
+        }
+      }, { maxWaitMs: 1000 });
+      abandoned = true;
+      logger.warn(`[cot] create intent abandoned after unresolved timeout turn=${msg.turnId.substring(0, 24)}; automatic replacement stays disabled`);
+    } catch { /* an uncertain intent stays pending for the next retry */ }
+  }
+  return abandoned;
+}
+
+function hasPendingCotCreate(ds: DaemonSession, msg: ThinkingUpdate): boolean {
+  if (!canResumeCotMessage(ds)) return false;
+  const baseKey = baseTurnKeyOf(msg);
+  return cotCreateIntents(ds).some(({ rec }) => rec.abandoned !== true && parseTurnKey(rec.turnKey)?.turnBaseKey === baseKey);
+}
 
 // Keep just the current card's already bounded, cumulative snapshot. It
 // outlives lastThinkingUpdate (cleared at terminal), never the daemon session.
@@ -2112,9 +2588,13 @@ function publishThinkingUpdate(
   // when /cot show is armed, without suppressing another turn in this session.
   if (isGroupJoinStatusTurn(ds, msg.turnId)
     || isSilentScheduledTurn(ds, msg.turnId) || ds.session.hiddenThinkingTurns?.includes(msg.turnId)) return false;
-  retireSupersededCotMarkers(ds, msg);
   const key = turnKeyOf(msg);
   const baseKey = baseTurnKeyOf(msg);
+  if (readCotTerminal(ds, baseKey)) {
+    if (!settleCotTurnTerminal(ds, baseKey)) queueCotTerminalRetry(ds, baseKey);
+    return false;
+  }
+  retireSupersededCotMarkers(ds, msg);
   if (!cotEnabled(ds, mode)) {
     const details = mode === 'legacy' && currentDetails(ds);
     if (!details || turnKeyOf(details.msg) !== key || (!explicit && !details.manual)) return false;
@@ -2133,10 +2613,19 @@ function publishThinkingUpdate(
     && ((mode === 'legacy' && !explicit)
       || (state && !state.settled && !state.finishStatus && isStaleEarlyTerminalKey(ds, msg, state)))) return false;
   if (canResumeCotMessage(ds) && ds.currentTurnId && ds.currentTurnId !== msg.turnId) return false;
+  if (cotCreateAbandoned(ds, msg)) {
+    cancelDeferredThinkingUpdate(ds, msg);
+    return false;
+  }
+  if (hasPendingCotCreate(ds, msg)) return deferThinkingUpdate(ds, msg, mode, owns, explicit);
+  if (deferredUpdateIsSuperseded(ds, msg)) cancelDeferredThinkingUpdate(ds, msg);
   if (!state || state.pausedForRestore || (state.disabled && !state.cotId)) {
     resumeCotMessage(ds);
     state = states.get(ds);
   }
+  if (state?.pausedForRestore && state.pumping) return deferThinkingUpdate(ds, msg, mode, owns, explicit);
+  if (state?.turnId === msg.turnId && state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
+  if (state?.turnId === msg.turnId && state.turnKey !== key && isStaleEarlyTerminalKey(ds, msg, state)) return true;
   if (state?.turnKey !== key && retiredKeys.get(ds)?.includes(key)) return true;
   if (state?.recovery && !recoveryIdentityMatches(ds, state.recovery)) {
     if (!state.cotId || state.turnKey === key) return false;
@@ -2169,6 +2658,7 @@ function publishThinkingUpdate(
     state = {
       turnKey: key,
       turnId: msg.turnId,
+      ...(msg.cotWorkerGeneration !== undefined ? { workerGeneration: msg.cotWorkerGeneration } : {}),
       disabled: false,
       settled: false,
       sentCount: 0,
@@ -2280,6 +2770,7 @@ export function handleCotThinkingSuperseded(
  * annotate the same bubble twice.
  */
 export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<void> {
+  cancelDeferredThinkingUpdate(ds);
   const state = states.get(ds);
   if (!state || state.settled) return;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
@@ -2339,6 +2830,7 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
  * Idempotent; no-op when nothing is live.
  */
 export function abortCotMessage(ds: DaemonSession): void {
+  cancelDeferredThinkingUpdate(ds);
   const state = states.get(ds);
   if (!state || state.settled) return;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
@@ -2385,12 +2877,24 @@ export function finalizeCotMessage(
   dispatchAttempt?: number,
 ): boolean {
   if (isSilentMessageListenerSession(ds.session)) return false;
+  const finishStatus = status === 'completed' ? 'done' : 'interrupted';
+  const baseKey = baseTurnKeyOf({ turnId, dispatchAttempt });
+  if (!persistCotTurnTerminal(ds, turnId, dispatchAttempt, finishStatus)) {
+    // Tombstone persistence is independent of the live entity's normal final
+    // pump. Fence this process and retry the durable write without skipping
+    // checkpointCotTerminal / RUN_FINISHED for the entity we already own.
+    const terminals = earlyTerminals.get(ds) ?? new Map<string, 'done' | 'interrupted'>();
+    if (!terminals.has(baseKey)) terminals.set(baseKey, finishStatus);
+    earlyTerminals.set(ds, terminals);
+    queueCotTerminalWriteRetry(ds, turnId, dispatchAttempt, finishStatus);
+    logger.warn(`[cot] terminal tombstone checkpoint failed; retrying turn=${turnId.substring(0, 24)}`);
+  }
+  cancelDeferredThinkingUpdate(ds, { turnId, dispatchAttempt });
   if (!isSilentScheduledTurn(ds, turnId) && !ds.session.hiddenThinkingTurns?.includes(turnId)) {
     retireSupersededCotMarkers(ds, { turnId, dispatchAttempt });
   }
-  const baseKey = baseTurnKeyOf({ turnId, dispatchAttempt });
   const terminals = earlyTerminals.get(ds) ?? new Map<string, 'done' | 'interrupted'>();
-  if (!terminals.has(baseKey)) terminals.set(baseKey, status === 'completed' ? 'done' : 'interrupted');
+  if (!terminals.has(baseKey)) terminals.set(baseKey, finishStatus);
   while (terminals.size > RECENT_COT_STATES_MAX) terminals.delete(terminals.keys().next().value!);
   earlyTerminals.set(ds, terminals);
   // 当前 state 不是这一轮（已被新 turn 替换）时，按 baseKey 找最近几轮（含续段）的 state：
@@ -2398,20 +2902,21 @@ export function finalizeCotMessage(
   // 收过，这里靠 finishStatus / settled 幂等）。
   let state = findLatestStateForTurn(ds, { turnId, dispatchAttempt });
   if (!state && canResumeCotMessage(ds)) {
-    const candidates = cotRecoveryMarkers(ds).filter(rec => parseTurnKey(rec.turnKey)?.baseKey === baseKey);
-    if (candidates.length === 1) {
+    const candidates = cotRecoveryMarkers(ds).filter(rec => parseTurnKey(rec.turnKey)?.turnBaseKey === baseKey);
+    const rec = selectCotRecoveryCandidate(candidates);
+    if (rec) {
       // A matching old terminal may arrive after a new current turn, without
       // any same-turn thinking. Close its own entity without replacing the
       // current display state or granting the old turn execution authority.
-      state = recoveredCotState(candidates[0]);
+      state = recoveredCotState(rec);
       rememberRecentState(ds, state);
       retireKey(ds, state.turnKey);
     }
   }
-  if (!state) return false;
+  if (!state) return !!readCotTerminal(ds, baseKey);
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
   if (state.settled) return true;
-  if (!state.finishStatus) state.finishStatus = status === 'completed' ? 'done' : 'interrupted';
+  if (!state.finishStatus) state.finishStatus = finishStatus;
   state.pausedForRestore = false;
   if (!checkpointCotTerminal(ds, state)) return true;
   if (state.disabled) {
