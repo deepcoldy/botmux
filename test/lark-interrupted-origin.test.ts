@@ -1215,6 +1215,29 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
     await waitForCardPhase(dsFailedFollowUp, 'om_fu_a1', 'ambiguous');
   });
+
+  it('legacy chat-scope: two target-less webhook trigger turns superseded in the same native turn do NOT post a structured_turn_aborted failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_webhook_close' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(true);
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'trg_a', {
+      successorTurnId: 'trg_b',
+      successorObservedInTranscript: true,
+    })).toBe(true);
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'trg_a',
+      successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(0);
+  });
 });
 
 describe('session rotation command causality (Pi & Antigravity raw_input → rotation → daemon closure)', () => {

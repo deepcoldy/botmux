@@ -47,7 +47,13 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
  *  same-destination; the terminal confirmation/cleanup/historical branches
  *  all funnel through this helper, so the exemption lives here to keep the
  *  absorption link from being cleared at `turn_terminal` (which would let the
- *  merged answer be re-delivered per member). */
+ *  merged answer be re-delivered per member).
+ *
+ *  Daemon-minted trigger turns (`trg_…`, e.g. two webhooks firing into the
+ *  same chat-scope session) carry no per-message Lark reply target: their
+ *  destination is the session's chat itself. When BOTH turns are trigger turns
+ *  with no stored target they therefore share one destination; one missing or
+ *  a target on only one side still fails closed. */
 export function sameChatReplyDestination(
   ds: Pick<DaemonSession, 'scope' | 'session'> & { chatId?: string },
   hostTurnId: string,
@@ -57,6 +63,9 @@ export function sameChatReplyDestination(
   if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
   const hostTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[hostTurnId]?.target);
   const memberTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[memberTurnId]?.target);
+  if (!hostTarget && !memberTarget) {
+    return hostTurnId.startsWith('trg_') && memberTurnId.startsWith('trg_');
+  }
   if (!hostTarget || !memberTarget) return false;
   return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
 }
