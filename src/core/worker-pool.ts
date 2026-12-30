@@ -327,6 +327,7 @@ import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
 import { recheckSilentTurn, silentRecheckTurnId } from './silent-turn-recheck.js';
+import { finalDeliveryEvidence, settleSilentRecheck, silentRecheckSourceState, unresolvedFinalDeliveryEvidence } from './silent-recheck-state.js';
 import {
   externalAuthorizationTerminalReceiptKindFor,
   notifyExternalAuthorizationWaitCard,
@@ -46697,17 +46698,18 @@ function setupWorkerHandlers(
           && !!terminalReplyContext?.crossChatOrigin;
         const recheckFinalAlreadyDelivered = (): boolean => {
           const recheckTurnId = silentRecheckTurnId(msg.turnId);
-          if (!ds.session.turnReplyContexts?.[recheckTurnId]) return false;
-          try {
-            return !!new TurnSendLedger(config.session.dataDir).read({
-              larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: recheckTurnId,
-            })?.final?.messageId;
-          } catch { return false; }
+          if (!ds.session.silentRecheckTurns?.[recheckTurnId]
+            && !ds.session.turnReplyContexts?.[recheckTurnId]) return false;
+          return finalDeliveryEvidence(ds, recheckTurnId);
         };
+        const recheckSourceState = silentRecheckSourceState(ds, msg.turnId);
+        const unresolvedOwnFinal = unresolvedFinalDeliveryEvidence(ds, msg.turnId);
         const silentTurnAlreadyAnswered = msg.status === 'completed'
           && msg.outputDisposition === 'nothing_to_send'
           && !visibleCarrier
-          && (recheckFinalAlreadyDelivered() || internalCrossChatBotTurn
+          && (unresolvedOwnFinal || recheckFinalAlreadyDelivered()
+            || (recheckSourceState !== undefined && recheckSourceState !== 'failed')
+            || internalCrossChatBotTurn
             || (terminalReplyContext?.requesterIsBot === true && otherTurnFinalDeliveredAtSamePosition()));
         // A replayed terminal can arrive after the answering final landed; the
         // first run already claimed the receipt and may have set the silent idle
@@ -46802,6 +46804,24 @@ function setupWorkerHandlers(
         // footerless by design (and no claim is left behind).
         const awaitInterimFinalCarrier = !requiresReply && interimCarrierOnly
           && terminalReceiptRouteEligible && !msg.backgroundTasks;
+        const recheckTerminalState = msg.backgroundTasks ? undefined
+          : visibleCarrier || ownFinalAlreadyDelivered() ? 'answered' as const
+          : unresolvedFinalDeliveryEvidence(ds, msg.turnId) ? undefined
+          : msg.status === 'cancelled' ? 'cancelled' as const
+          : msg.status === 'completed' && msg.outputDisposition === 'nothing_to_send' ? 'silent' as const
+          : 'failed' as const;
+        if (recheckTerminalState) {
+          settleSilentRecheck(ds, msg.turnId, recheckTerminalState);
+          if (recheckTerminalState === 'failed') {
+            const sourceTurnId = ds.session.silentRecheckTurns?.[msg.turnId]?.sourceTurnId;
+            if (sourceTurnId) {
+              // The recheck consumed the origin mention and may have left a
+              // receipt claim. Its failure makes the source closure owed again.
+              recordTurnExplicitMention(ds, sourceTurnId, true);
+              ds.terminalReceiptTurnIds?.delete(sourceTurnId);
+            }
+          }
+        }
         // silentTurnRecheck (opt-in): a person addressed this turn to the bot
         // and it ended silent without any send, so the model looks once more.
         // The 「no reply needed」 surfaces below wait for that turn to start; its
@@ -46814,6 +46834,9 @@ function setupWorkerHandlers(
           ? recheckSilentTurn(ds, msg.turnId) : undefined;
         // Deliberate-silence closure (positive evidence only — the same
         // 'nothing_to_send' contract as the async settle above):
+        const silentRecheckLifecycleValid = () => findActiveBySessionId(ds.session.sessionId) === ds
+          && ds.session.status === 'active' && !isSessionTransferring(ds) && remoteRetirementAdmissionPhase(ds) === null;
+        const receiptNeedsLifecycleFence = silentRecheck || ds.session.silentRecheckTurns?.[msg.turnId] !== undefined;
         //   ① mark the session so every idle-card rebuild renders
         //     「已处理 · 判定无需回复」 instead of 「等待输入」 (a user cannot
         //     tell "chose silence" from "hung" on the bare idle label), and
@@ -46829,7 +46852,7 @@ function setupWorkerHandlers(
         /** `fromStaleRoute`: the receipt route claimed this turn and gave up
          * to this receipt; a failure releases that claim too, so a replayed
          * terminal routes — and falls back here — again. */
-        const postSilentTextReceipt = (fromStaleRoute = false): void => {
+        const postSilentTextReceipt = (fromStaleRoute = false, receiptTurnId = msg.turnId, receiptContext = terminalReplyContext): void => {
           // Opt-out for the 「已处理完毕」 auto receipt on explicitly-@-mentioned
           // turns that end with BOTMUX_NOTHING_TO_SEND. Fleets with heavy
           // bot-to-bot traffic read those receipts as pure noise. The
@@ -46843,19 +46866,21 @@ function setupWorkerHandlers(
           // route falls back here only after it has already detected staleness.
           // A direct text send may also become stale during transport setup.
           const supersededBotReceipt = () => !requiresReply
-            && terminalReplyContext?.requesterIsBot === true
-            && (fromStaleRoute || (!!ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId)));
+            && receiptContext?.requesterIsBot === true
+            && (fromStaleRoute || (!!ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, receiptTurnId)));
           // Cross-chat peer-bot updates are internal mirrors; their silence
           // must never generate an owner-facing auto receipt. A final already
           // delivered at the same position also satisfies the receipt.
-          const internalBotCrossChatReceipt = () => terminalReplyContext?.requesterIsBot === true
-            && !!terminalReplyContext?.crossChatOrigin;
+          const internalBotCrossChatReceipt = () => receiptContext?.requesterIsBot === true
+            && !!receiptContext?.crossChatOrigin;
           const receiptNoLongerNeeded = () => silentReceiptOptedOut()
+            || (receiptNeedsLifecycleFence && !silentRecheckLifecycleValid())
+            || (!requiresReply && unresolvedFinalDeliveryEvidence(ds, receiptTurnId))
             || recheckFinalAlreadyDelivered()
             || supersededBotReceipt()
             || internalBotCrossChatReceipt()
             || ownFinalAlreadyDelivered()
-            || (terminalReplyContext?.requesterIsBot === true
+            || (receiptContext?.requesterIsBot === true
               && msg.status === 'completed'
               && msg.outputDisposition === 'nothing_to_send'
               && otherTurnFinalDeliveredAtSamePosition())
@@ -46865,26 +46890,26 @@ function setupWorkerHandlers(
             return;
           }
           const posted = ds.silentReceiptTurnIds ?? (ds.silentReceiptTurnIds = new Set());
-          if (posted.has(msg.turnId)) return;
+          if (posted.has(receiptTurnId)) return;
           // Claim BEFORE sending so a replay racing this await cannot double-post;
           // release on failure so a later replay can still close the loop.
-          posted.add(msg.turnId);
+          posted.add(receiptTurnId);
           trimOldest(posted, SILENT_RECEIPT_DEDUPE_MAX);
-          const finish = beginFinalOutputDelivery(ds, msg.turnId);
+          const finish = beginFinalOutputDelivery(ds, receiptTurnId);
           // Use the exact turn's frozen destination (never a newer turn's
           // mutable target). A cross-chat follow-up replies in its followed
           // thread rather than leaking into the source chat.
-          const receiptReplyTarget = terminalReplyContext?.crossChatOrigin
-            ? { mode: 'thread' as const, rootMessageId: terminalReplyContext.crossChatOrigin.followedRootMessageId }
+          const receiptReplyTarget = receiptContext?.crossChatOrigin
+            ? { mode: 'thread' as const, rootMessageId: receiptContext.crossChatOrigin.followedRootMessageId }
             : requiresReply
               ? frozenSink.context.target
-              : terminalReplyContext?.target;
+              : receiptContext?.target;
           void scopedReply(
             recovery?.kind === 'partial' || recovery?.kind === 'uncertain' ? recovery.text :
               tr(requiresReply ? 'worker.required_reply_missing' : 'worker.silent_turn_receipt', undefined, localeForBot(ds.larkAppId)),
             'text',
-            msg.turnId,
-            { uuid: silentTurnReceiptUuid(ds.session.sessionId, msg.turnId),
+            receiptTurnId,
+            { uuid: silentTurnReceiptUuid(ds.session.sessionId, receiptTurnId),
               beforeWrite: () => {
                 if (receiptNoLongerNeeded()) {
                   if (ledgerProvesAnswered()) clearSilentIdleAndRepaint();
@@ -46906,10 +46931,10 @@ function setupWorkerHandlers(
             // Nothing reached the thread: drop the claim AND restore the
             // (already consumed) origin record, so a dispatchAttempt replay
             // retries instead of losing the closure for good.
-            posted.delete(msg.turnId);
-            if (fromStaleRoute) ds.terminalReceiptTurnIds?.delete(msg.turnId);
-            if (!requiresReply) recordTurnExplicitMention(ds, msg.turnId, true);
-            logger.warn(`[${t}] Failed to post silent-turn receipt for ${msg.turnId.substring(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
+            posted.delete(receiptTurnId);
+            if (fromStaleRoute) ds.terminalReceiptTurnIds?.delete(receiptTurnId);
+            if (!requiresReply) recordTurnExplicitMention(ds, receiptTurnId, true);
+            logger.warn(`[${t}] Failed to post silent-turn receipt for ${receiptTurnId.substring(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
           }).finally(finish);
         };
         requiredReplyMissingPublisher = postSilentTextReceipt;
@@ -46938,8 +46963,7 @@ function setupWorkerHandlers(
           // working — and beginNewTurn has already passed, so nothing clears it.
           // Unknown lineage (HTTP/async-only sessions) stays trusted.
           const settleSilence = (): void => {
-            if (!ownFinalAlreadyDelivered()
-              && !silentTurnAlreadyAnswered
+            if (!ownFinalAlreadyDelivered()              && !silentTurnAlreadyAnswered
               && (!ds.currentTurnId || sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))) {
               ds.silentIdleTurnId = msg.turnId;
               if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
@@ -46953,8 +46977,18 @@ function setupWorkerHandlers(
           else void silentRecheck.then(taken => {
             // The recheck turn answers for the @ from here on.
             if (taken) { if (explicitMention) recordTurnExplicitMention(ds, silentRecheckTurnId(msg.turnId), true); }
-            else if (ownsTerminalLifecycle()) settleSilence();
+            else if (ownsTerminalLifecycle() || silentRecheckLifecycleValid()) settleSilence();
           });
+        } else if (recheckTerminalState === 'failed') {
+          const sourceTurnId = ds.session.silentRecheckTurns?.[msg.turnId]?.sourceTurnId;
+          if (sourceTurnId) {
+            silentExplicitMention = takeTurnExplicitMention(ds, sourceTurnId);
+            if (silentExplicitMention) {
+              // Compensate now, not only on a later replay. The override keeps
+              // the source UUID, frozen target and dedupe set, so replay is inert.
+              postSilentTextReceipt(true, sourceTurnId, ds.session.turnReplyContexts?.[sourceTurnId]);
+            }
+          }
         }
         // Daemon-owned auto terminal state for ordinary Lark turns in the
         // legacy/send UI. The presentation follows the last visible carrier:
@@ -46986,6 +47020,10 @@ function setupWorkerHandlers(
             // the same position for a bot turn. This covers the footer PATCH
             // and live-card label branches that have no write-boundary fence.
             if (kind === 'silent') {
+              if (unresolvedOwnFinal) {
+                clearSilentIdleAndRepaint();
+                return undefined;
+              }
               if (recheckFinalAlreadyDelivered()) {
                 clearSilentIdleAndRepaint();
                 return undefined;
@@ -47026,6 +47064,10 @@ function setupWorkerHandlers(
                     // footer to 'completed'; a same-position sibling aborts.
                     () => {
                       if (kind !== 'silent') return undefined;
+                      if (unresolvedOwnFinal) {
+                        clearSilentIdleAndRepaint();
+                        throw receiptSuppressedBeforeWrite;
+                      }
                       if (recheckFinalAlreadyDelivered()) {
                         clearSilentIdleAndRepaint();
                         throw receiptSuppressedBeforeWrite;
@@ -47163,7 +47205,7 @@ function setupWorkerHandlers(
                     // position would be the contradictory receipt this change
                     // removes. 'completed' stays valid once a final exists.
                     if (kind === 'silent'
-                      && (recheckFinalAlreadyDelivered() || ownFinalAlreadyDelivered()
+                      && (unresolvedOwnFinal || recheckFinalAlreadyDelivered() || ownFinalAlreadyDelivered()
                         || (terminalReplyContext?.requesterIsBot === true
                           && otherTurnFinalDeliveredAtSamePosition()))) {
                       clearSilentIdleAndRepaint();
@@ -47202,8 +47244,17 @@ function setupWorkerHandlers(
                   // ordered terminal IPC arrives. Never settle the UI before its
                   // delivery has either succeeded or exhausted retries.
                   await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
-                  if (silentRecheck && await silentRecheck) return;
-                  if (!ownsTerminalLifecycle()) return;
+                  const recheckTaken = silentRecheck ? await silentRecheck : false;
+                  if (recheckTaken) return;
+                  if (!ownsTerminalLifecycle()) {
+                    // A recheck rejected with its old worker did not write the
+                    // original receipt. Keep that exact frozen route recoverable.
+                    if (silentRecheck && terminalReceiptKind === 'silent' && silentExplicitMention
+                      && silentRecheckLifecycleValid()) {
+                      postSilentTextReceipt(true);
+                    }
+                    return;
+                  }
                   const outcome = await routeAfterDrain(terminalReceiptKind);
                   // Human and unknown requesters still get the explicit-@
                   // receipt after a newer turn takes the card.

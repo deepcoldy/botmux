@@ -62,6 +62,8 @@ export interface ExternalAuthorizationContinuationDeps {
   /** Optional bounded acquisition for callers whose preparation runs outside
    * the mutation gate. Unset preserves the legacy unbounded continuation. */
   mutationAcquireTimeoutMs?: number;
+  /** Full lifecycle validity for work prepared outside the mutation gate. */
+  lifecycleValid?(ds: DaemonSession): boolean;
   /** In a chat-scope session, a source turn without a topic root keeps none, so
    * the answer goes to that message instead of the session's first one. */
   keepRootlessChatTurn?: boolean;
@@ -142,6 +144,8 @@ export const externalAuthorizationContinuationDeps: ExternalAuthorizationContinu
     return bot.resolvedAllowedUsers.includes(openId) || !bot.resolvedBlockedUsers.includes(openId);
   },
   transferring: ds => isSessionTransferring(ds),
+  lifecycleValid: ds => findActiveBySessionId(ds.session.sessionId) === ds
+    && ds.session.status === 'active' && !isSessionTransferring(ds) && remoteRetirementAdmissionPhase(ds) === null,
   prepareIdentity: (ds, turnId) => prepareFailedTurnRecoveryIdentity(ds, turnId),
 };
 

@@ -339,10 +339,10 @@ describe('silentTurnRecheck', () => {
     expect(ds.silentIdleTurnId).toBeUndefined();
   });
 
-  it('daemon 重启后原消息重投：补过的那条不再补', async () => {
+  it('daemon 重启后原消息重投：补过的不再补，未决原轮也不提前发回执', async () => {
     const ds = await openTopic();
     await say(ds, 'om_restart', 'bot');
-    // 重启只留下存盘的回复上下文；上一个进程已经补过这一条。
+    // 重启只留下存盘的回复上下文；上一个进程已经补过这一条，但终态未知。
     ds.session.turnReplyContexts = {
       ...ds.session.turnReplyContexts,
       [recheckId('om_restart')]: ds.session.turnReplyContexts!['om_restart']!,
@@ -350,7 +350,7 @@ describe('silentTurnRecheck', () => {
     await terminal(ds, 'om_restart');
 
     expect(rechecks(ds)).toEqual([]);
-    expect(receipts()).toEqual(['om_restart']);
+    expect(receipts()).toEqual([]);
   });
 
   it('只 @ 了它、没带别的字，也算直接发给它', async () => {
@@ -864,6 +864,19 @@ describe('silentTurnRecheck', () => {
       await settle(grantFor('on_owner'));
       expect(rechecks(ds)).toEqual([]);
     });
+
+    it.each<[string, (ds: DaemonSession) => void]>([
+      ['会话关闭', ds => { ds.session.status = 'closed'; }],
+      ['不再拥有 active session', ds => {
+        for (const [key, value] of activeSessions) if (value === ds) activeSessions.delete(key);
+      }],
+    ])('生命周期失效后，迟到的补问身份也不能写入：%s', async (_name, invalidate) => {
+      const { ds, id, file, settle } = await slowRecheckIdentity();
+      invalidate(ds);
+      await settle(grantFor('on_owner'));
+      expect(rechecks(ds)).toEqual([]);
+      expect(file()).not.toContain(recheckId(id));
+    });
   });
 
   it('准备超时恢复原轮回执、清理上下文且不遗留互斥锁', async () => {
@@ -916,6 +929,9 @@ describe('silentTurnRecheck', () => {
     };
     ds.currentTurnId = continuation;
     ds.lastCliInputTurnId = continuation;
+    ds.session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId: 'om_recheck_lands_before_write', state: 'failed', at: Date.now() },
+    };
     const provider = deferred();
     let writes = 0;
     sessionReplyMock.mockImplementationOnce(async (...args: any[]) => {
@@ -958,5 +974,139 @@ describe('silentTurnRecheck', () => {
     expect(ds.session.replyTargets?.[continuation]).toBeDefined();
     expect(ds.currentTurnId).toBe(continuation);
     expect(receipts()).toEqual([]);
+  });
+
+  it('补问已提交但未终态时重启，原轮重放继续等待而不是发无需回复', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_restart_pending', 'bot');
+    await terminal(ds, 'om_restart_pending');
+    const continuation = recheckId('om_restart_pending');
+    expect(ds.session.silentRecheckTurns?.[continuation]).toMatchObject({ state: 'pending' });
+    ds.activeInteractiveTurn = { turnId: continuation, caller: { requestLarkAppId: APP, requestUserOpenId: OWNER, senderType: 'user' }, userPrompt: 'recheck' };
+    ds.currentTurnId = continuation;
+    ds.lastCliInputTurnId = continuation;
+    await terminal(ds, 'om_restart_pending');
+    expect(receipts()).toEqual([]);
+  });
+
+  it('补问已静默终态后重放原轮，不重复发原轮回执', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_restart_silent', 'bot');
+    await terminal(ds, 'om_restart_silent');
+    const continuation = recheckId('om_restart_silent');
+    await terminal(ds, continuation);
+    expect(receipts()).toEqual([continuation]);
+    expect(ds.session.silentRecheckTurns?.[continuation]).toMatchObject({ state: 'silent' });
+    await terminal(ds, 'om_restart_silent');
+    expect(receipts()).toEqual([continuation]);
+  });
+
+  it('补问失败终态后重放原轮，恢复原轮静默回执', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_restart_failed', 'bot');
+    await terminal(ds, 'om_restart_failed');
+    const continuation = recheckId('om_restart_failed');
+    ds.session.ordinaryTurnRecovery = undefined;
+    await terminal(ds, continuation, { status: 'failed', errorCode: 'cli_exit', outputDisposition: undefined });
+    expect(ds.session.silentRecheckTurns?.[continuation]).toMatchObject({ state: 'failed' });
+    await terminal(ds, 'om_restart_failed');
+    expect(receipts()).toEqual(['om_restart_failed']);
+  });
+
+  it('prepare 中更换 worker，原轮仍按原样完成静默结算', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_worker_replaced', 'bot');
+    const held = deferred();
+    const prepare = installPrepare(ds, () => held.promise);
+    const original = terminal(ds, 'om_worker_replaced');
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+    ds.worker = Object.assign(new EventEmitter(), {
+      killed: false, connected: true, send: vi.fn(() => true), kill: vi.fn(), pid: 4343,
+    }) as any;
+    held.resolve();
+    await original;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(rechecks(ds)).toEqual([]);
+    expect(receipts()).toEqual(['om_worker_replaced']);
+  });
+
+  it('补问 final commit-unknown 后重放原终态，不能发无需回复', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_recheck_unknown_replay', 'bot');
+    const continuation = recheckId('om_recheck_unknown_replay');
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      [continuation]: ds.session.turnReplyContexts!['om_recheck_unknown_replay']!,
+    };
+    await expect(new TurnSendLedger(mocks.dataDir).execute({
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId: continuation,
+    }, 'final', 'possibly delivered recheck answer', async () => {
+      throw new Error('recheck provider response lost');
+    }, { fenced: true })).rejects.toThrow('recheck provider response lost');
+    ds.currentTurnId = continuation;
+    ds.lastCliInputTurnId = continuation;
+    ds.session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId: 'om_recheck_unknown_replay', state: 'failed', at: Date.now() },
+    };
+    await terminal(ds, 'om_recheck_unknown_replay');
+    expect(receipts()).toEqual([]);
+  });
+
+  it('补问自身 final commit-unknown，不能发补问自己的无需回复回执', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_own_unknown', 'bot');
+    await terminal(ds, 'om_own_unknown');
+    const continuation = recheckId('om_own_unknown');
+    await expect(new TurnSendLedger(mocks.dataDir).execute({
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId: continuation,
+    }, 'final', 'possibly delivered recheck answer', async () => {
+      throw new Error('recheck provider response lost');
+    }, { fenced: true })).rejects.toThrow('recheck provider response lost');
+    await terminal(ds, continuation);
+    expect(receipts()).toEqual([]);
+  });
+
+  it.each<[string, (ds: DaemonSession) => void]>([
+    ['会话关闭', ds => { ds.session.status = 'closed'; }],
+    ['不再拥有 active session', ds => {
+      for (const [key, value] of activeSessions) if (value === ds) activeSessions.delete(key);
+    }],
+  ])('补问取消后，%s 不能迟到发送原轮回执', async (_name, invalidate) => {
+    const ds = await openTopic();
+    await say(ds, 'om_lifecycle_receipt', 'bot');
+    const held = deferred();
+    const prepare = installPrepare(ds, () => held.promise);
+    const original = terminal(ds, 'om_lifecycle_receipt');
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+    invalidate(ds);
+    held.resolve();
+    await original;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(receipts()).toEqual([]);
+  });
+
+  it('Stop 取消补问后重放原轮，不复活原轮 mention 或无需回复回执', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_stop_recheck', 'bot');
+    await terminal(ds, 'om_stop_recheck');
+    const continuation = recheckId('om_stop_recheck');
+    sendWorkerSessionInput(ds, { type: 'term_action', key: 'ctrlc' } as any);
+    await terminal(ds, continuation, { status: 'cancelled', outputDisposition: undefined });
+    expect(ds.session.silentRecheckTurns?.[continuation]).toMatchObject({ state: 'cancelled' });
+    await terminal(ds, 'om_stop_recheck');
+    expect(receipts()).toEqual([]);
+    expect(ds.directlyAddressedTurns?.has('om_stop_recheck')).not.toBe(true);
+  });
+
+  it('补问失败即按来源轮补偿一次，后续重放不重复发送', async () => {
+    const ds = await openTopic();
+    await say(ds, 'om_failed_no_replay', 'bot');
+    await terminal(ds, 'om_failed_no_replay');
+    const continuation = recheckId('om_failed_no_replay');
+    ds.session.ordinaryTurnRecovery = undefined;
+    await terminal(ds, continuation, { status: 'failed', errorCode: 'cli_exit', outputDisposition: undefined });
+    expect(receipts()).toEqual(['om_failed_no_replay']);
+    await terminal(ds, 'om_failed_no_replay');
+    expect(receipts()).toEqual(['om_failed_no_replay']);
   });
 });

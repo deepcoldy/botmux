@@ -9,13 +9,10 @@
 // （continueAfterExternalAuthorization），这里只管该不该补、问什么。身份准备必须放在
 // 独占门外：短锁写回复上下文，锁外准备，短锁复核并发送，Stop/新消息才能及时介入。
 import { getBot } from '../bot-registry.js';
-import { config } from '../config.js';
 import { localeForBot, t } from '../i18n/index.js';
 import { getIdentity } from '../im/lark/identity-cache.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import * as sessionStore from '../services/session-store.js';
-import { ProtectedResultStore } from '../services/protected-result-store.js';
-import { TurnSendLedger } from '../services/turn-send-ledger.js';
 import { logger } from '../utils/logger.js';
 import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, tryWithBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
@@ -28,6 +25,7 @@ import {
   type ExternalAuthorizationContinuationOutcome,
 } from './external-authorization-continuation.js';
 import { waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
+import { finalDeliveryEvidence, markSilentRecheckPending, silentRecheckSourceState, silentRecheckTurnId } from './silent-recheck-state.js';
 import { effectiveReplyDelivery } from './reply-delivery.js';
 import { pickTurnReplyTarget } from './reply-target.js';
 import { sessionPromptInjection } from './prompt-injection.js';
@@ -39,9 +37,7 @@ const RECHECK_TURN_PREFIX = 'bmx-silent-recheck:';
 const PREPARE_TIMEOUT_MS = GRANT_ROUTE_CLIENT_TIMEOUT_MS;
 const MUTATION_ACQUIRE_TIMEOUT_MS = SESSION_CLOSE_ADMISSION_TIMEOUT_MS;
 
-export function silentRecheckTurnId(turnId: string): string {
-  return `${RECHECK_TURN_PREFIX}${turnId}`;
-}
+export { silentRecheckTurnId } from './silent-recheck-state.js';
 
 /** 每个会话最近补的那一条：同一终态重复到达时共用同一个结果，不再补、也不抢着发回执。 */
 const attempts = new WeakMap<DaemonSession, { turnId: string; taken: Promise<boolean> }>();
@@ -54,23 +50,6 @@ function newerInputWaiting(ds: DaemonSession, turnId: string): boolean {
     || ds.session.queuedActivationPending === true
     || !!ds.session.queuedActivationTail?.some(entry => entry.turnId !== turnId)
     || hasReportedCliInputBacklog(ds);
-}
-
-/** A visible answer, or an unresolved provider effect that may already be one.
- * Evidence-read failures fail closed: a recheck is only for a PROVEN silent turn. */
-function finalDeliveryEvidence(ds: DaemonSession, turnId: string): boolean {
-  if (ds.turnTerminalCarriers?.has(turnId)) return true;
-  try {
-    const record = new TurnSendLedger(config.session.dataDir).read({
-      larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId,
-    });
-    if (record?.final || record?.publication || record?.nonIdempotentSequence) return true;
-  } catch { return true; }
-  try {
-    if (new ProtectedResultStore(config.session.dataDir)
-      .hasUncertainFinal(ds.larkAppId, ds.session.sessionId, turnId)) return true;
-  } catch { return true; }
-  return false;
 }
 
 function recheckPrompt(ds: DaemonSession, turnId: string, openId: string): string {
@@ -90,7 +69,12 @@ function recheckPrompt(ds: DaemonSession, turnId: string, openId: string): strin
  */
 export function recheckSilentTurn(ds: DaemonSession, turnId: string): Promise<boolean> | undefined {
   const prior = attempts.get(ds);
-  if (prior?.turnId === turnId) return prior.taken;
+  if (prior?.turnId === turnId) {
+    // A failed recheck no longer owns the source silence boundary; the source
+    // settles normally. Pending/silent/answered attempts keep their dedup result.
+    if (silentRecheckSourceState(ds, turnId) === 'failed') return undefined;
+    return prior.taken;
+  }
   const recheckTurnId = silentRecheckTurnId(turnId);
   const context = ds.session.turnReplyContexts?.[turnId];
   const openId = context?.requesterOpenId;
@@ -115,7 +99,7 @@ export function recheckSilentTurn(ds: DaemonSession, turnId: string): Promise<bo
     if (expired) return 'wait_expired';
     return cancelled || getBot(ds.larkAppId).config.silentTurnRecheck !== true
       || ds.worker !== worker || newerInputWaiting(ds, turnId) || ds.directlyAddressedTurns !== addressed
-      || finalDeliveryEvidence(ds, turnId)
+      || finalDeliveryEvidence(ds, turnId) || deps.lifecycleValid?.(ds) === false
       ? 'wait_superseded' : undefined;
   };
   const deps: ExternalAuthorizationContinuationDeps = {
@@ -239,6 +223,7 @@ export function recheckSilentTurn(ds: DaemonSession, turnId: string): Promise<bo
   }).then(outcome => {
     logger.info(`[silent-recheck] session=${ds.session.sessionId.slice(0, 8)} source=${turnId} turn=${recheckTurnId}: ${outcome}`);
     const accepted = outcome === 'submitted' || outcome === 'dispatch_unknown';
+    if (accepted) markSilentRecheckPending(ds, recheckTurnId, turnId);
     // 补上以后，再来新消息也不影响这一轮自己的身份；没补成的一直作废。
     attempt.abandoned = () => !accepted;
     if (!accepted) return false;

@@ -1562,6 +1562,15 @@ export interface Session {
   /** Bounded exact destination captured at inbound turn start. Codex App copies
    * this into its durable dispatch ledger after any intervening awaits. */
   turnReplyContexts?: Record<string, FrozenSessionReplyContext>;
+  /** Accepted silent-turn rechecks by fixed continuation id. `pending` means
+   * the source turn must not settle as deliberate silence yet; terminal states
+   * distinguish a silent recheck, an answered one and a failed one. Bounded to
+   * 64 newest entries and persisted with the owning session for replay/restart. */
+  silentRecheckTurns?: Record<string, {
+    sourceTurnId: string;
+    state: 'pending' | 'silent' | 'answered' | 'failed' | 'cancelled';
+    at: number;
+  }>;
   /**
    * 文档评论入口（/watch-comment / /subscribe-lark-doc）：当本会话「当前这一轮」由飞书文档评论
    * 触发时，`botmux send` 的用户可见回复要回到该文档评论（而非飞书）。因 botmux
