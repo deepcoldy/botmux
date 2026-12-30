@@ -228,6 +228,10 @@ export class V3ProgressCardManager {
 
     return withFileLock(sidecarPath, async () => {
       let sidecar = await readSidecar(sidecarPath, runId);
+      // A pending sidecar loaded from disk means an earlier invocation may
+      // already have committed a different card body under the same UUID.
+      // A newly-created pending intent below has no such uncertainty.
+      const reconcilePendingAfterSend = sidecar?.delivery === 'pending';
       const expectedUuid = deliveryUuid(
         runId,
         binding.larkAppId,
@@ -302,7 +306,10 @@ export class V3ProgressCardManager {
         await writeSidecar(sidecarPath, sidecar);
       }
 
-      const deliverPending = async (pendingSidecar: V3ProgressCardSidecar): Promise<boolean> => {
+      const deliverPending = async (
+        pendingSidecar: V3ProgressCardSidecar,
+        reconcileAfterSend: boolean,
+      ): Promise<boolean> => {
         if (now.getTime() - Date.parse(pendingSidecar.createdAt) >= LARK_DEDUPE_WINDOW_MS) {
           await writeSidecar(sidecarPath, { ...pendingSidecar, delivery: 'uncertain' });
           return false;
@@ -312,6 +319,12 @@ export class V3ProgressCardManager {
             ? await this.deps.transport.reply(binding.larkAppId, target.id, cardJson, pendingSidecar.deliveryUuid)
             : await this.deps.transport.send(binding.larkAppId, target.id, cardJson, pendingSidecar.deliveryUuid);
           assertMessageId(messageId);
+          if (reconcileAfterSend) {
+            // Feishu UUID dedupe returns the original message id without
+            // applying a changed retry body. Reconcile before checkpointing:
+            // finalize() returning true must prove the visible card is current.
+            await this.deps.transport.patch(binding.larkAppId, messageId, cardJson);
+          }
           await writeSidecar(sidecarPath, {
             ...pendingSidecar,
             delivery: 'active',
@@ -329,7 +342,7 @@ export class V3ProgressCardManager {
       };
 
       if (sidecar.delivery === 'pending') {
-        return deliverPending(sidecar);
+        return deliverPending(sidecar, reconcilePendingAfterSend);
       }
 
       assertMessageId(sidecar.messageId);
@@ -363,7 +376,7 @@ export class V3ProgressCardManager {
             rolloverCount: nextRollover,
           };
           await writeSidecar(sidecarPath, rolledSidecar);
-          return deliverPending(rolledSidecar);
+          return deliverPending(rolledSidecar, false);
         }
         throw err;
       }

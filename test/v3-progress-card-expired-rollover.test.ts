@@ -216,7 +216,7 @@ describe('V3ProgressCardManager expired edit-window rollover', () => {
     const runDir = seedRun(runId);
     const dedupe = createDedupePoster();
     let failSecondReply = true;
-    let patchCalls = 0;
+    const patchedIds: string[] = [];
 
     const tx: V3ProgressCardTransport = {
       reply: vi.fn(async (_app, _root, _card, uuid) => {
@@ -233,9 +233,9 @@ describe('V3ProgressCardManager expired edit-window rollover', () => {
         return dedupe.post(uuid);
       }),
       send: vi.fn(async () => 'om_unused'),
-      patch: vi.fn(async () => {
-        patchCalls += 1;
-        throw makeUpdateExpiredError('om_card_1');
+      patch: vi.fn(async (_app, messageId) => {
+        patchedIds.push(messageId);
+        if (messageId === 'om_card_1') throw makeUpdateExpiredError(messageId);
       }),
     };
     const onError = vi.fn();
@@ -255,19 +255,94 @@ describe('V3ProgressCardManager expired edit-window rollover', () => {
     rev = 1;
     expect(await cards.refresh(runId, { allowCreate: true })).toBe(false);
     expect(onError).toHaveBeenCalledTimes(1);
-    expect(patchCalls).toBe(1);
+    expect(patchedIds).toEqual(['om_card_1']);
     expect(readSidecarFile(runDir).delivery).toBe('pending');
     expect(readSidecarFile(runDir).rolloverCount).toBe(1);
 
-    // Retry reuses the exact same rollover UUID without re-PATCHing the expired card.
+    // Retry reuses the exact same rollover UUID, then reconciles the returned
+    // card with the current body without re-PATCHing the expired original.
     expect(await cards.refresh(runId, { allowCreate: true })).toBe(true);
-    expect(patchCalls).toBe(1);
+    expect(patchedIds).toEqual(['om_card_1', 'om_card_2']);
     expect(dedupe.uuids).toHaveLength(3);
     expect(dedupe.uuids[1]).not.toBe(dedupe.uuids[0]);
     expect(dedupe.uuids[2]).toBe(dedupe.uuids[1]);
     expect(readSidecarFile(runDir).delivery).toBe('active');
     expect(readSidecarFile(runDir).messageId).toBe('om_card_2');
     expect(readSidecarFile(runDir).rolloverCount).toBe(1);
+  });
+
+  it.each(['initial', 'rollover'])('reconciles a deduplicated %s pending retry before the terminal checkpoint', async (mode) => {
+    const runId = `progress-reconcile-${mode}`;
+    const runDir = seedRun(runId);
+    const byUuid = new Map<string, string>();
+    const contentByMessageId = new Map<string, string>();
+    const postedUuids: string[] = [];
+    const patchedIds: string[] = [];
+    let loseNextCommittedResponse = false;
+    const targetId = mode === 'rollover' ? 'om_card_2' : 'om_card_1';
+
+    const post = (uuid: string, cardJson: string) => {
+      postedUuids.push(uuid);
+      const existing = byUuid.get(uuid);
+      if (existing) return { id: existing, created: false };
+      const id = `om_card_${byUuid.size + 1}`;
+      byUuid.set(uuid, id);
+      contentByMessageId.set(id, cardJson);
+      return { id, created: true };
+    };
+    const tx: V3ProgressCardTransport = {
+      reply: vi.fn(async (_app, _root, cardJson, uuid) => {
+        const { id, created } = post(uuid, cardJson);
+        if (created && loseNextCommittedResponse) {
+          loseNextCommittedResponse = false;
+          throw new Error('response lost after Lark committed the card');
+        }
+        return id;
+      }),
+      send: vi.fn(async () => 'om_unused'),
+      patch: vi.fn(async (_app, messageId, cardJson) => {
+        patchedIds.push(messageId);
+        if (mode === 'rollover' && messageId === 'om_card_1') {
+          throw makeUpdateExpiredError(messageId);
+        }
+        contentByMessageId.set(messageId, cardJson);
+      }),
+    };
+    let revision = 0;
+    const cards = new V3ProgressCardManager({
+      baseDir,
+      transport: tx,
+      now: () => new Date('2026-07-16T00:05:00.000Z'),
+      buildCard: view => JSON.stringify({ status: view.status, revision }),
+    });
+
+    if (mode === 'rollover') {
+      expect(await cards.refresh(runId, { allowCreate: true })).toBe(true);
+      revision = 1;
+    }
+    loseNextCommittedResponse = true;
+    expect(await cards.refresh(runId, { allowCreate: true })).toBe(false);
+    expect(readSidecarFile(runDir).delivery).toBe('pending');
+    expect(JSON.parse(contentByMessageId.get(targetId)!).status).toBe('starting');
+
+    // The retry body differs from the body committed by the lost response.
+    // UUID dedupe returns the old card, so finalize itself must reconcile it
+    // before returning true and suppressing the daemon's text fallback.
+    appendEvent(join(runDir, 'journal.ndjson'), { type: 'runSucceeded' });
+    expect(await cards.finalize(runId)).toBe(true);
+    expect(JSON.parse(contentByMessageId.get(targetId)!).status).toBe('succeeded');
+    const active = readSidecarFile(runDir);
+    expect(active.delivery).toBe('active');
+    expect(active.messageId).toBe(targetId);
+    expect(active.rolloverCount).toBe(mode === 'rollover' ? 1 : undefined);
+    expect(byUuid.size).toBe(mode === 'rollover' ? 2 : 1);
+    expect(postedUuids.at(-1)).toBe(postedUuids.at(-2));
+    expect(patchedIds.at(-1)).toBe(targetId);
+
+    // The checkpoint now describes content actually present on the card.
+    const patchCount = patchedIds.length;
+    expect(await cards.refresh(runId, { allowCreate: true })).toBe(true);
+    expect(patchedIds).toHaveLength(patchCount);
   });
 
   it('enforces maxExpiredRollovers and silences further retries once capped', async () => {
