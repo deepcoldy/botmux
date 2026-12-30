@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deferred } from './helpers/feedback-deferred.js';
 import {
   PersonalSubstituteNativeP2pPoller,
+  type PersonalSubstituteNativeP2pPollerOptions,
 } from '../src/core/personal-substitute-native-p2p-poller.js';
 import {
   PersonalSubstituteNativeP2pStore,
@@ -98,7 +100,7 @@ function readyScopes() {
 
 function optionsFor(
   store: PersonalSubstituteNativeP2pStore,
-  get: (url: string, options: { signal?: AbortSignal; freshConnection?: boolean }) => Promise<{ status: number; json: unknown }>,
+  get: NonNullable<PersonalSubstituteNativeP2pPollerOptions['get']>,
   deliver: (message: ImUserBridgeInboundMessage) => Promise<void>,
   patch: Record<string, unknown> = {},
 ) {
@@ -307,7 +309,7 @@ describe('native private-Bot P2P adaptive polling', () => {
     const sleeps: number[] = [];
     const freshConnections: boolean[] = [];
     let attempts = 0;
-    const get = vi.fn(async (_url: string, options: { freshConnection?: boolean }) => {
+    const get = vi.fn(async (_url: string, options: { freshConnection?: boolean } = {}) => {
       freshConnections.push(options.freshConnection ?? true);
       attempts += 1;
       if (attempts <= 2) throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
@@ -491,7 +493,7 @@ describe('native private-Bot P2P adaptive polling', () => {
   it('aborts an in-flight request and leaves no loop running on stop', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
     let requestSignal: AbortSignal | undefined;
-    const get = vi.fn((_url: string, options: { signal?: AbortSignal }) => new Promise<{ status: number; json: unknown }>((_resolve, reject) => {
+    const get = vi.fn((_url: string, options: { signal?: AbortSignal } = {}) => new Promise<{ status: number; json: unknown }>((_resolve, reject) => {
       requestSignal = options.signal;
       options.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
     }));
@@ -522,7 +524,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       msg_type: 'post', body: { content: echoContent },
     };
     const mode = nativeMode({
-      dmTriggerPrefixes: [], ignoredSenderOpenIds: ['ou_muted'], tieredAccessEnabled: true,
+      dmTriggerPrefixes: ['/ai'], ignoredSenderOpenIds: ['ou_muted'], tieredAccessEnabled: true,
     });
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native', resolveMode: () => mode,
@@ -540,7 +542,7 @@ describe('native private-Bot P2P adaptive polling', () => {
         : { status: 200, json: { code: 0, data: { items: [
           rawMessage('om_rest_muted', NOW + 1, 'muted', 'ou_muted', true),
           rawMessage('om_rest_owner', NOW + 2, 'I will answer', 'ou_owner', true),
-          rawMessage('om_rest_guest', NOW + 3, 'guest question', 'ou_peer', true),
+          rawMessage('om_rest_guest', NOW + 3, '/ai guest question', 'ou_peer', true),
           echo,
         ], has_more: false } } };
     });
@@ -919,7 +921,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('settles unsupported attachments without creating an empty native prompt', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    const mode = nativeMode({ dmTriggerPrefixes: [] });
+    const mode = nativeMode({ dmTriggerPrefixes: ['/ai'] });
     const handleNewTopic = vi.fn(async () => {});
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native', resolveMode: () => mode,
@@ -939,7 +941,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       return url.pathname.endsWith('/chats')
         ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
         : { status: 200, json: { code: 0, data: { items: [
-          image, file, rawMessage('om_after_attachments', NOW + 3, 'text after attachments'),
+          image, file, rawMessage('om_after_attachments', NOW + 3, '/ai text after attachments'),
         ], has_more: false } } };
     });
     const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, { readMode: () => mode }));
@@ -1001,7 +1003,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it.each([false, true])('settles a durably admitted live turn once and continues after worker loss (post-accept throw=%s)', async postAcceptThrow => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    const mode = nativeMode({ dmTriggerPrefixes: [], replyMode: 'thread' });
+    const mode = nativeMode({ dmTriggerPrefixes: ['/ai'], replyMode: 'thread' });
     const admissions = new Set<string>();
     const handleNewTopic = vi.fn(async (data: { message: { message_id: string } }) => {
       const messageId = data.message.message_id;
@@ -1019,7 +1021,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       return url.pathname.endsWith('/chats')
         ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
         : { status: 200, json: { code: 0, data: { items: [
-          rawMessage('om_accepted', NOW + 1, 'first turn'), rawMessage('om_successor', NOW + 2, 'next turn'),
+          rawMessage('om_accepted', NOW + 1, '/ai first turn'), rawMessage('om_successor', NOW + 2, '/ai next turn'),
         ], has_more: false } } };
     });
     const hasPersistedAdmission = (_chatId: string, messageId: string) => admissions.has(messageId);
@@ -1061,7 +1063,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('settles a conclusive policy rejection without waiting for a worker admission', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    const mode = nativeMode({ dmTriggerPrefixes: [] });
+    const mode = nativeMode({ dmTriggerPrefixes: ['/ai'] });
     const handleNewTopic = vi.fn(async (_data: unknown, ctx: { ingressAdmission?: { admitted: boolean } }) => {
       // rejectSubstituteAdmission uses the generic marker for a conclusive
       // policy refusal; it is not evidence of a live-worker handoff.
@@ -1076,7 +1078,7 @@ describe('native private-Bot P2P adaptive polling', () => {
       const url = new URL(urlText);
       return url.pathname.endsWith('/chats')
         ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
-        : { status: 200, json: { code: 0, data: { items: [rawMessage('om_policy_refused', NOW + 1, 'refused safely')], has_more: false } } };
+        : { status: 200, json: { code: 0, data: { items: [rawMessage('om_policy_refused', NOW + 1, '/ai refused safely')], has_more: false } } };
     });
     const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, {
       readMode: () => mode, hasPersistedAdmission: () => false,
@@ -1358,7 +1360,7 @@ describe('native private-Bot P2P adaptive polling', () => {
 
   it('restores non-admission settlements and same-watermark ids after eviction', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    let mode = nativeMode();
+    let mode = nativeMode({ dmTriggerPrefixes: ['/old'] });
     const oldIgnored = {
       ...rawMessage('om_old_ignored', NOW + 1, 'please handle this later'), chat_id: 'oc_direct',
     };
@@ -1396,9 +1398,9 @@ describe('native private-Bot P2P adaptive polling', () => {
     });
     expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')).toBeUndefined();
 
-    // Relaxing policy must not revive the old ignored message. A genuinely new
+    // A changed prefix policy must not revive the old ignored message. A genuinely new
     // message in the same millisecond still needs the restored exact-id ledger.
-    mode = nativeMode({ dmTriggerPrefixes: [] });
+    mode = nativeMode({ dmTriggerPrefixes: ['/ai'] });
     items = [oldIgnored, sameMillisecondNew];
     const restarted = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, makeDelivery(), {
       readMode: () => mode, hasPersistedAdmission: () => false, now: () => NOW + 200,
@@ -1458,6 +1460,267 @@ describe('native private-Bot P2P adaptive polling', () => {
       await eventually(() => expect(delivered).toEqual(['om_after_watermark']));
       expect(messageReads).toBeGreaterThan(0);
     } finally { await restarted.stop(); }
+  });
+
+  function waitForPollerStop(signal: AbortSignal) {
+    return new Promise<boolean>(resolve => {
+      if (signal.aborted) { resolve(false); return; }
+      signal.addEventListener('abort', () => resolve(false), { once: true });
+    });
+  }
+
+  // Drive the actual polling loop, advancing time and discovery at round boundaries.
+  type Round = {
+    at: number;
+    active: string[];
+    epoch?: number;
+    switchDuringDelivery?: boolean;
+    unreadable?: boolean;
+  };
+  async function pollRounds(
+    store: PersonalSubstituteNativeP2pStore, rounds: Round[],
+    messages: (id: string) => ReturnType<typeof rawMessage>[] | number = () => [],
+  ) {
+    let index = 0;
+    const reads = rounds.map(() => [] as string[]);
+    const delivered: string[] = [];
+    const finished = deferred<void>();
+    const get = async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: rounds[index].active.map(chat_id => ({ chat_id, chat_mode: 'p2p', external: false })),
+          has_more: false,
+        } } };
+      }
+      const id = url.searchParams.get('container_id')!;
+      reads[index].push(id);
+      const response = messages(id);
+      if (typeof response === 'number') return { status: response, json: { code: 1 } };
+      const items = response.map(message => ({ ...message, chat_id: id }));
+      return { status: 200, json: { code: 0, data: { items, has_more: false } } };
+    };
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      if (rounds[index].switchDuringDelivery) {
+        index += 1;
+        poller.reconcile();
+        throw new Error('delivery interrupted by epoch change');
+      }
+      delivered.push(message.openMessageId!);
+    }, {
+      hasPersistedAdmission: () => false,
+      readMode: () => {
+        if (rounds[index].unreadable) throw new Error('temporary config failure');
+        return nativeMode({ nativeP2pEpoch: rounds[index].epoch ?? 0 });
+      },
+      now: () => rounds[index].at,
+      random: () => 1,
+      sleep: async (_ms: number, signal: AbortSignal) => {
+        if (index + 1 < rounds.length) { index += 1; return true; }
+        finished.resolve();
+        return waitForPollerStop(signal);
+      },
+    }));
+    poller.start();
+    try { await finished.promise; } finally { await poller.stop(); }
+    return { reads, delivered };
+  }
+
+  it('keeps unattempted contacts ahead of new arrivals after a global rate limit (#6838)', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const initial = Array.from({ length: 21 }, (_, i) => 'oc_wait_' + i);
+    const arrivals = Array.from({ length: 20 }, (_, i) => 'oc_new_' + i);
+    const { reads } = await pollRounds(store, [
+      { at: NOW, active: initial },
+      { at: NOW + 10, active: [...arrivals, ...initial] },
+    ], id => id === initial[0] ? 429 : []);
+    expect(reads).toEqual([[initial[0]], initial.slice(1)]);
+  });
+
+  it.each([0, 1])('preserves unread FIFO across a config read failure only in the same epoch (%i) (#6859)', async epoch => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const initial = Array.from({ length: 21 }, (_, i) => 'oc_wait_' + i);
+    const arrivals = Array.from({ length: 20 }, (_, i) => 'oc_new_' + i);
+    const { reads } = await pollRounds(store, [
+      { at: NOW, active: initial },
+      { at: NOW + 10, active: [], unreadable: true },
+      { at: NOW + 20, active: [...arrivals, ...initial], epoch },
+    ], id => id === initial[0] ? 429 : []);
+    expect(reads).toEqual([[initial[0]], [], epoch === 0 ? initial.slice(1) : arrivals]);
+  });
+
+  function storeWithPendingChats(ids = ['oc_pending']) {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    store.ensureOwner('cli_native', 'ou_owner', 0, NOW);
+    store.registerDiscoveredChats({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', discoveredAtMs: NOW,
+      chats: ids.map(chatId => ({ chatId, isExternal: false })),
+    });
+    for (const id of ids) store.claimMessage('cli_native', 'ou_owner', id, 'om_' + id);
+    return store;
+  }
+
+  it('gives active work the first read after interrupted chats hit transport failures (#6859)', async () => {
+    const pending = Array.from({ length: 20 }, (_, i) => 'oc_pending_' + i);
+    const rounds = [0, 10, 30].map(offset => ({ at: NOW + offset, active: ['oc_live'] }));
+    const { reads } = await pollRounds(storeWithPendingChats(pending), rounds, id => {
+      if (id !== 'oc_live') throw new Error('transport unavailable');
+      return [];
+    });
+    expect(reads.map(round => round[0])).toEqual([expect.stringMatching(/^oc_pending_/), 'oc_live', 'oc_live']);
+    expect(new Set(reads.flat().filter(id => id !== 'oc_live')).size).toBe(3);
+  });
+
+  it('retains an owed active read when configuration is temporarily unavailable (#6859)', async () => {
+    const { reads } = await pollRounds(storeWithPendingChats(), [
+      { at: NOW, active: [] },
+      { at: NOW + 10, active: [], unreadable: true },
+      { at: NOW + 20, active: ['oc_live'] },
+    ], () => 429);
+    expect(reads).toEqual([['oc_pending'], [], ['oc_live']]);
+  });
+
+  it.each([false, true])('uses the next active slot after a rate-limited recovery (gap: %s) (#6838)', async gap => {
+    let requests = 0;
+    const { reads } = await pollRounds(storeWithPendingChats(), [
+      { at: NOW, active: ['oc_live'] },
+      ...(gap ? [{ at: NOW + 10, active: [] }] : []),
+      { at: NOW + (gap ? 30 : 10), active: ['oc_live'] },
+    ], id => {
+      // An intervening successful empty page must not consume the active slot.
+      if (id === 'oc_pending' && ++requests === 1) return 429;
+      return [];
+    });
+    expect(reads).toEqual([['oc_pending'], ...(gap ? [['oc_pending']] : []), ['oc_live', 'oc_pending']]);
+  });
+
+  it('alternates recovery and active reads when each one hits the global limit (#6838)', async () => {
+    const rounds = [0, 10, 30].map(offset => ({ at: NOW + offset, active: ['oc_live'] }));
+    const { reads } = await pollRounds(storeWithPendingChats(), rounds, () => 429);
+    expect(reads).toEqual([['oc_pending'], ['oc_live'], ['oc_pending']]);
+  });
+
+  it.each([0, 1])('keeps a global retry deadline through a config gap only for the same epoch (%i) (#6859)', async epoch => {
+    const attempts: number[] = [];
+    const waits: number[] = [];
+    const done = deferred<void>();
+    let at = 0;
+    let currentEpoch = 0;
+    let unreadable = false;
+    const get = async () => {
+      attempts.push(at);
+      return { status: 429, json: { code: 1 } };
+    };
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(
+      new PersonalSubstituteNativeP2pStore(directory()), get, async () => {}, {
+        now: () => NOW + at,
+        random: () => 1,
+        readMode: () => {
+          if (unreadable) throw new Error('temporary config failure');
+          return nativeMode({ nativeP2pEpoch: currentEpoch });
+        },
+        sleep: async (ms: number, signal: AbortSignal) => {
+          waits.push(ms);
+          if (attempts.length === 4) {
+            done.resolve();
+            return waitForPollerStop(signal);
+          }
+          const until = at + ms;
+          if (attempts.length === 3) {
+            at += 1;
+            unreadable = true;
+            poller.reconcile();
+            at += 2;
+            unreadable = false;
+            currentEpoch = epoch;
+            poller.reconcile();
+          }
+          if (!signal.aborted) at = until;
+          return !signal.aborted;
+        },
+      },
+    ));
+    poller.start();
+    try { await done.promise; } finally { await poller.stop(); }
+    expect(attempts).toEqual([0, 10, 30, epoch === 0 ? 70 : 33]);
+    expect(waits).toEqual([10, 20, 40, epoch === 0 ? 80 : 10]);
+  });
+
+  it('clears chat backoff when the owner epoch changes (#6838)', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const { reads } = await pollRounds(store, [
+      { at: NOW, active: ['oc_retry'] },
+      { at: NOW + 1, active: [], unreadable: true },
+      { at: NOW + 2, active: ['oc_retry'] },
+      { at: NOW + 3, active: ['oc_retry'], epoch: 1 },
+    ], () => 404);
+    expect(reads).toEqual([['oc_retry'], [], [], ['oc_retry']]);
+    expect(store.cursor('cli_native', 'ou_owner', 'oc_retry')?.watermarkMs).toBe(NOW + 3);
+  });
+
+  it('does not let a late delivery failure delay a replacement epoch (#6838)', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    let attempt = 0;
+    const { reads, delivered } = await pollRounds(store, [
+      { at: NOW, active: ['oc_live'], switchDuringDelivery: true },
+      { at: NOW + 1, active: ['oc_live'], epoch: 1 },
+    ], () => [rawMessage('om_epoch_' + (++attempt), NOW + attempt, '/ai input')]);
+    expect(reads).toEqual([['oc_live'], ['oc_live']]);
+    expect(delivered).toEqual(['om_epoch_2']);
+  });
+
+  it('keeps a late success in SQLite without writing its page to a restarted poller (#6838)', async () => {
+    const dataDir = directory();
+    const store = new PersonalSubstituteNativeP2pStore(dataDir);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const restarted = deferred<void>();
+    let epoch = 0;
+    let messageReads = 0;
+    const get = async (urlText: string) => {
+      if (new URL(urlText).pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false,
+        } } };
+      }
+      messageReads += 1;
+      const data = messageReads === 1
+        ? { items: [rawMessage('om_old_page', NOW + 1, '/ai old')], has_more: true, page_token: 'old_page' }
+        : { items: [], has_more: false };
+      return { status: 200, json: { code: 0, data } };
+    };
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async () => {
+      entered.resolve();
+      await release.promise;
+    }, {
+      readMode: () => nativeMode({ nativeP2pEpoch: epoch }),
+      now: () => NOW + epoch * 2_000,
+      sleep: async (_ms: number, signal: AbortSignal) => {
+        if (epoch === 1) restarted.resolve();
+        return waitForPollerStop(signal);
+      },
+    }));
+    let stopping: Promise<void> | undefined;
+    try {
+      poller.start();
+      await entered.promise;
+      stopping = poller.stop();
+      epoch = 1;
+      poller.start();
+      await restarted.promise;
+      release.resolve();
+      await stopping;
+      const cursor = store.cursor('cli_native', 'ou_owner', 'oc_direct');
+      expect(hasNativeP2pSettlement('cli_native', 'oc_direct', 'om_old_page', dataDir)).toBe(true);
+      expect(cursor?.watermarkMs).toBe(NOW + 2_000);
+      expect(cursor?.continuation).toBeUndefined();
+      expect(cursor?.settledMessageIds.has('om_old_page')).toBe(false);
+      expect(messageReads).toBe(2);
+    } finally {
+      release.resolve();
+      await stopping;
+      await poller.stop();
+    }
   });
 
   it('rotates failing interrupted work and refills slots with healthy active chats', async () => {
@@ -1878,7 +2141,7 @@ describe('native P2P shared admission', () => {
     });
   });
 
-  it('requires owner prefixes in native DMs even when colleagues may omit them', async () => {
+  it('requires non-empty native DM prefixes for owners and colleagues', async () => {
     const handleNewTopic = vi.fn(async () => {});
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native',
@@ -1905,7 +2168,10 @@ describe('native P2P shared admission', () => {
     await deliver(message('om_owner_explicit_relaxed', '/ai deliberate owner request', true), {
       nativeP2p: true, self, ownerOutboundEcho: false,
     });
-    await deliver(message('om_guest_relaxed', 'guest question without prefix'), {
+    await deliver(message('om_guest_plain_relaxed', 'guest question without prefix'), {
+      nativeP2p: true, self, ownerOutboundEcho: false,
+    });
+    await deliver(message('om_guest_explicit_relaxed', '/ai deliberate guest request'), {
       nativeP2p: true, self, ownerOutboundEcho: false,
     });
     expect(handleNewTopic).toHaveBeenCalledTimes(2);
@@ -1950,7 +2216,7 @@ describe('native P2P shared admission', () => {
     const noteOwnerSpoke = vi.fn();
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_native',
-      resolveMode: () => nativeMode({ dmTriggerPrefixes: [] }),
+      resolveMode: () => nativeMode({ dmTriggerPrefixes: ['/ai'] }),
       ownsSession: () => false,
       handleNewTopic,
       handleThreadReply: vi.fn(),
@@ -1975,7 +2241,7 @@ describe('native P2P shared admission', () => {
     expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_direct'], NOW);
     expect(handleNewTopic).not.toHaveBeenCalled();
 
-    await deliver(message('om_guest', 'hello'), {
+    await deliver(message('om_guest', '/ai hello'), {
       nativeP2p: true, self, ownerOutboundEcho: false,
     });
     expect(handleNewTopic).toHaveBeenCalledTimes(1);
@@ -1988,13 +2254,13 @@ describe('native P2P shared admission', () => {
     });
   });
 
-  it('keeps native thread reply mode plain even when the P2P message carries a root', () => {
-    const rooted = message('om_native_rooted', 'rooted native question');
+  it('keeps native thread replies plain and rooted direct follow-ups on the chat anchor', () => {
+    const rooted = message('om_native_rooted', '/ai rooted native question');
     rooted.rootMessageId = 'om_previous_root';
     const result = admitPersonalSubstituteInboundMessage({
       larkAppId: 'cli_native',
       message: rooted,
-      mode: nativeMode({ dmTriggerPrefixes: [], replyMode: 'thread', dmReplyMode: 'quote' }),
+      mode: nativeMode({ dmTriggerPrefixes: ['/ai'], replyMode: 'thread', dmReplyMode: 'quote' }),
       nativeP2p: true,
       deps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
@@ -2009,12 +2275,12 @@ describe('native P2P shared admission', () => {
   });
 
   it('keeps native legacy quote mode when the generic DM preference is thread', () => {
-    const rooted = message('om_native_quote_rooted', 'rooted quote question');
+    const rooted = message('om_native_quote_rooted', '/ai rooted quote question');
     rooted.rootMessageId = 'om_quote_root';
     const result = admitPersonalSubstituteInboundMessage({
       larkAppId: 'cli_native',
       message: rooted,
-      mode: nativeMode({ dmTriggerPrefixes: [], replyMode: 'quote', dmReplyMode: 'thread' }),
+      mode: nativeMode({ dmTriggerPrefixes: ['/ai'], replyMode: 'quote', dmReplyMode: 'thread' }),
       nativeP2p: true,
       deps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
@@ -2033,7 +2299,7 @@ describe('native P2P shared admission', () => {
     { transport: 'platform' as const, inboundTransport: 'plugin' as const },
   ])('accepts an internal native guest without weakening generic peer evidence (%s)', async transport => {
     const mode = nativeMode({
-      dmScope: 'all_internal_human', dmRequirePrefix: false, replyMode: 'thread', ...transport,
+      dmRequirePrefix: false, replyMode: 'thread', ...transport,
     });
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: 'cli_native', message: message('om_internal_guest', '/ai internal guest question'),

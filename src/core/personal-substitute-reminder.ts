@@ -4,21 +4,24 @@ import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import { DEFAULT_PROGRESS_REMINDER_SEC, validProgressReminderSec } from './personal-substitute-config.js';
 import { personalReplyPolicy } from './personal-substitute-signature.js';
-import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
+import { matchesPersonalPeer, personalBridgeAudience } from './personal-substitute-reply-plan.js';
 import type { SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
 
 export function reminderEligible(policy?: SubstituteOwnerTurnPolicy): boolean {
   const source = policy?.personalBridge?.source;
   const owner = policy?.personalOwner;
+  const audience = source ? personalBridgeAudience(source, true) : undefined;
   if (!policy?.personal || policy.transport !== 'platform' || !owner?.openId || !owner.unionId
-      || !source?.internal || (!source.prefixedRequest && source.nativeP2p !== true)
+      || !source || !audience || (!source.prefixedRequest && source.nativeP2p !== true)
       || !source.replyTarget || !source.chatId || !source.senderOpenId) return false;
   if (source.nativeP2p === true) {
-    return source.chatType === 'p2p' && source.chatMode === 'direct' && !source.p2pPeer;
+    return audience === 'internal' && source.chatType === 'p2p' && source.chatMode === 'direct' && !source.p2pPeer;
   }
-  if (source.chatType === 'group') return !source.ownerSelfChat && !source.p2pPeer;
-  if (source.ownerSelfChat && source.senderOpenId === owner.openId && !source.p2pPeer) return true;
-  return matchesPersonalPeer(source.p2pPeer, source.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat);
+  if (source.chatType === 'group') return audience === 'internal' && !source.ownerSelfChat && !source.p2pPeer;
+  if (source.ownerSelfChat && source.senderOpenId === owner.openId && !source.p2pPeer) return audience === 'internal';
+  return matchesPersonalPeer(source.p2pPeer, source.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat, {
+    external: audience === 'external', allowExternal: true,
+  });
 }
 
 type Execution = {

@@ -112,19 +112,13 @@ describe('personal substitute settings projection', () => {
       enableGroup: true,
       enableDm: true,
       chatScope: 'all',
-      dmScope: 'inherit',
       chats: [],
       alwaysOnChats: [],
-      ownerCommandChats: [],
-      ownerCommandEnabled: false,
-      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: [],
       allowExternal: false,
       targets: [],
       replyMode: 'quote',
       replyFormat: 'post',
-      topicGroups: true,
-      topicActiveSessionTrigger: true,
       disableControlCard: false,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
@@ -167,10 +161,14 @@ describe('personal substitute settings projection', () => {
     expect(personalSubstituteConfigForSave(blank).ownerSendSignature).toBe('');
   });
 
-  it('preserves every persisted policy field while excluding UI metadata from the save payload', () => {
+  it('preserves supported policy fields while silently dropping retired config keys', () => {
     const parsed = parseSettings({
       personalSubstitute: {
         enabled: true,
+        dmScope: 'inherit',
+        ownerCommandEnabled: true,
+        ownerCommandChats: ['oc_retired'],
+        ownerCommandPrefixes: ['!'],
         targetBotAppId: 'cli_target',
         enableGroup: false,
         enableDm: true,
@@ -214,19 +212,13 @@ describe('personal substitute settings projection', () => {
       enableGroup: false,
       enableDm: true,
       chatScope: 'blocklist',
-      dmScope: 'inherit',
       chats: ['oc_allow'],
       alwaysOnChats: [],
-      ownerCommandChats: [],
-      ownerCommandEnabled: false,
-      ownerCommandPrefixes: ['!', '！', '!!', '！！'],
       excludedChats: ['oc_block'],
       allowExternal: true,
       targets: [{ openId: 'ou_owner', name: 'Owner' }],
       replyMode: 'quote',
       replyFormat: 'card',
-      topicGroups: false,
-      topicActiveSessionTrigger: false,
       disableControlCard: true,
       requireMention: false,
       triggerPrefixes: ['/owner'],
@@ -411,7 +403,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
       : bridgeResponse([{ pluginId: 'reader', ready: true, authenticated: true, capabilities: ['status', 'inbound'] }])));
     const { renderer, onSave } = await mountEditor(value({
       enabled: true, enableDm: true, transport: 'platform', inboundTransport: 'auto',
-      targets: [{ unionId: 'on_owner' }], chatScope: 'allowlist', chats: ['oc_group', 'oc_dm'],
+      targets: [{ unionId: 'on_owner', openId: 'ou_owner' }], chatScope: 'allowlist', chats: ['oc_group', 'oc_dm'],
     }));
     const field = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-inbound' });
     expect(field().props.value).toBe('auto');
@@ -426,25 +418,6 @@ describe('PersonalSubstituteSettingsEditor', () => {
         transport: 'platform', inboundTransport: value || null, enableDm: true, chats: ['oc_group', 'oc_dm'],
       }));
     }
-  });
-
-  it('preserves a legacy DM restriction and offers an explicit reset to the simplified default', async () => {
-    vi.stubGlobal('window', { confirm: vi.fn(() => true) });
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).includes('platform-status')
-      ? platformResponse()
-      : bridgeResponse([{ pluginId: 'reader', ready: true, authenticated: true, capabilities: ['status', 'inbound'] }])));
-    const { renderer, onSave } = await mountEditor(value({ enabled: true, enableDm: true, transport: 'platform',
-      inboundTransport: 'plugin', targets: [{ unionId: 'on_owner', openId: 'ou_owner' }], chatScope: 'all',
-      dmScope: 'owner_self_only', chats: ['oc_self'] }));
-    openAdvanced(renderer);
-    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-dm-scope' })).toHaveLength(0);
-    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-legacy-scope' })).toBeTruthy();
-    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-reset-default' }).props.onClick());
-    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-dm-legacy-scope' })).toHaveLength(0);
-    closeAdvanced(renderer);
-    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
-    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ chatScope: 'all', enableDm: true,
-      dmScope: 'all_internal_human', chats: ['oc_self'], inboundTransport: 'plugin', transport: 'platform' }));
   });
 
   it('lets the user explicitly select and save platform transport with a live probe and follow guidance', async () => {
@@ -530,10 +503,16 @@ describe('PersonalSubstituteSettingsEditor', () => {
   });
 
   it('blocks enabling platform while owner authorization is missing and offers the audited link', async () => {
-    const fetcher = vi.fn(async () => platformResponse({ userAuthorizedSendAsUser: false, larkUserScopesError: 'scope_unavailable' }));
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({ ok: true, ready: false, state: 'missing', requiredScopes: [], grantedScopes: [], missingScopes: [] });
+      }
+      return platformResponse({ userAuthorizedSendAsUser: false, larkUserScopesError: 'scope_unavailable' });
+    });
     vi.stubGlobal('fetch', fetcher);
     const { renderer, onSave } = await mountEditor(value({
-      enabled: true, transport: 'platform', targets: [{ unionId: 'on_owner' }],
+      enabled: true, transport: 'platform', targets: [{ unionId: 'on_owner', openId: 'ou_owner' }],
     }));
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('degraded');
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
@@ -546,7 +525,11 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(authorize.props.rel).toBe('noopener noreferrer');
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
     expect(onSave).not.toHaveBeenCalled();
-    expect(fetcher.mock.calls.every(call => String(call[0]).startsWith('/api/settings/personal-substitute/platform-status'))).toBe(true);
+    expect(fetcher.mock.calls.every(call => {
+      const url = String(call[0]);
+      return url.startsWith('/api/settings/personal-substitute/platform-status')
+        || url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status');
+    })).toBe(true);
   });
 
   it('blocks platform enablement when any reachable owner lacks a tenant-stable identity and offers direct actions', async () => {
@@ -781,9 +764,16 @@ describe('PersonalSubstituteSettingsEditor', () => {
     let now = 10_000;
     vi.spyOn(Date, 'now').mockImplementation(() => now);
     let attempts = 0;
-    const fetcher = vi.fn(async () => {
-      attempts += 1;
-      return platformResponse({ userAuthorizedSendAsUser: attempts >= 4 });
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({ ok: true, ready: false, state: 'missing', requiredScopes: [], grantedScopes: [], missingScopes: [] });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        attempts += 1;
+        return platformResponse({ userAuthorizedSendAsUser: attempts >= 4 });
+      }
+      return bridgeResponse([]);
     });
     vi.stubGlobal('fetch', fetcher);
     const windowListeners = new Map<string, () => void>();
@@ -791,6 +781,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
     const removeWindowListener = vi.fn((event: string) => { windowListeners.delete(event); });
     const removeDocumentListener = vi.fn((event: string) => { documentListeners.delete(event); });
     vi.stubGlobal('window', {
+      confirm: vi.fn(() => true),
       addEventListener: vi.fn((event: string, listener: () => void) => { windowListeners.set(event, listener); }),
       removeEventListener: removeWindowListener,
     });
@@ -800,7 +791,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
       removeEventListener: removeDocumentListener,
     });
     const { renderer, onSave } = await mountEditor(value({
-      enabled: false, transport: 'platform', targets: [{ unionId: 'on_owner' }],
+      enabled: false, transport: 'platform', targets: [{ unionId: 'on_owner', openId: 'ou_owner' }],
     }));
     expect(attempts).toBe(1);
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-recheck' }).props.onClick());
@@ -848,7 +839,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
       { larkAppId: 'cli_b', botName: 'B', cliId: 'codex', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
     ];
     const { renderer } = await mountEditor(value({
-      enabled: true, transport: 'platform', targetBotAppId: 'cli_a', targets: [{ unionId: 'on_owner' }], botOptions,
+      enabled: true, enableDm: false, transport: 'platform', targetBotAppId: 'cli_a', targets: [{ unionId: 'on_owner', openId: 'ou_owner' }], botOptions,
     }));
     const finish = async (index: number, response: Response) => {
       await act(async () => {
@@ -1164,30 +1155,28 @@ describe('PersonalSubstituteSettingsEditor', () => {
     ]) expect(renderer.root.findAllByProps({ 'data-action': action })).toHaveLength(0);
   });
 
-  it('shows owner commands only for an enabled legacy policy and disables them without exposing its editor', async () => {
+  it('silently ignores residual retired keys without legacy notices or save output', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => platformResponse()));
     const { renderer, onSave } = await mountEditor(value({
-      enabled: false, transport: 'platform', ownerCommandEnabled: true,
-      ownerCommandChats: [], ownerCommandPrefixes: [],
+      enabled: false, transport: 'platform', dmScope: 'owner_self_only',
+      ownerCommandEnabled: true, ownerCommandChats: ['oc_retired'], ownerCommandPrefixes: ['!'],
+      topicGroups: false, topicActiveSessionTrigger: false,
     }));
-    expect(renderer.root.findAllByProps({ 'data-action': 'personal-substitute-owner-commands' })).toHaveLength(0);
     openAdvanced(renderer);
-    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-owner-commands-legacy' })).toBeTruthy();
-    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-ownerCommandChats' })).toHaveLength(0);
-    // A legacy owner-command setup must not block an unrelated edit even when
-    // its historical chat/prefix fields are empty; the old validation did.
+    for (const testId of [
+      'personal-substitute-owner-commands-legacy', 'personal-substitute-owner-commands-disable',
+      'personal-substitute-dm-legacy-scope', 'personal-substitute-dm-reset-default',
+    ]) expect(renderer.root.findAllByProps({ 'data-testid': testId })).toHaveLength(0);
     act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-signature' }).props.onChange({
       currentTarget: { value: 'Unrelated draft' },
     }));
-    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(false);
-    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-owner-commands-disable' }).props.onClick());
-    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-owner-commands-legacy' })).toHaveLength(0);
-    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(false);
     closeAdvanced(renderer);
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
-    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
-      ownerCommandEnabled: false, ownerCommandChats: [], ownerCommandPrefixes: [],
-    }));
+    const config = onSave.mock.calls[0][0];
+    for (const key of [
+      'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
+      'topicGroups', 'topicActiveSessionTrigger',
+    ]) expect(config).not.toHaveProperty(key);
   });
 
   it('does not revive a discarded sender edit when reset is followed by a late resolution', async () => {
@@ -1551,20 +1540,21 @@ describe('PersonalSubstituteSettingsEditor', () => {
       .toBe('#/bot-defaults?bot=cli_target&tab=security&section=guest-tool-policy');
   });
 
-  it('does not treat a legacy guest policy as an explicit override when DM scope expands', async () => {
+  it('applies the inherited tiered policy whenever DM replies are enabled', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer } = await mountEditor(value({
       enabled: true,
-      enableDm: true,
+      enableDm: false,
       targets: [{ openId: 'ou_owner' }],
       botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
         guestLaunchSupported: true,
         guestToolPolicy: { mode: 'readonly', source: 'legacy-substitute' } }],
     }));
-    openAdvanced(renderer);
     const summary = () => renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-guest-policy' })[0]!;
     expect(summary().props['data-policy']).toBe('readonly');
-    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-reset-default' }).props.onClick());
+    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-dm' }).props.onChange({
+      currentTarget: { checked: true },
+    }));
     expect(summary().props['data-policy']).toBe('tiered');
   });
 
@@ -1643,11 +1633,12 @@ describe('PersonalSubstituteSettingsEditor', () => {
     const confirm = vi.fn(() => true);
     vi.stubGlobal('window', { confirm, addEventListener() {}, removeEventListener() {} });
     const { renderer, onSave } = await mountEditor(value({
-      enabled: true, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
+      enabled: true, enableDm: false, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
       botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true, ...bot }],
     }));
-    openAdvanced(renderer);
-    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-reset-default' }).props.onClick());
+    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-dm' }).props.onChange({
+      currentTarget: { checked: true },
+    }));
     const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
       .toBe(expected ?? 'valid');
@@ -1696,6 +1687,8 @@ describe('PersonalSubstituteSettingsEditor', () => {
   });
 
   it('edits controlled fields locally and saves the complete known config once', async () => {
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal('window', { confirm, addEventListener() {}, removeEventListener() {} });
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer, onSave } = await mountEditor(value({ targets: [{ openId: 'ou_owner' }] }));
 
@@ -1709,6 +1702,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
 
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
     expect(onSave).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledOnce();
     const config = onSave.mock.calls[0][0];
     expect(config).toMatchObject({
       enabled: true,
@@ -1760,9 +1754,12 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(senderPicker.onSave).toHaveBeenCalledWith(expect.objectContaining({ trustedSenderOpenIds: ['ou_trusted_new'] }));
 
     const missingTargets = await mountEditor(value({ enabled: true, targets: [] }));
-    expect(missingTargets.renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('targets');
+    // Enabled all-human DMs enter the tiered guest workflow, which requires one
+    // app-scoped owner even before the form can be saved.
+    expect(missingTargets.renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('uniqueOwner');
     const unsupportedReadOnly = await mountEditor(value({
       enabled: true,
+      enableDm: false,
       targets: [{ openId: 'ou_owner' }],
       botOptions: [{
         larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'unsupported', online: true,
@@ -1817,6 +1814,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
   });
 
   it('posts the selected migration target, applies the response callback, and retains partial failures', async () => {
+    vi.stubGlobal('window', { confirm: vi.fn(() => true), addEventListener() {}, removeEventListener() {} });
     const returnedSettings = { personalSubstitute: { enabled: true, targetBotAppId: 'cli_target' } };
     let migrationCalls = 0;
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1847,6 +1845,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
   });
 
   it('does not mistake automatic retarget identity cleanup for a migration policy edit', async () => {
+    vi.stubGlobal('window', { confirm: vi.fn(() => true), addEventListener() {}, removeEventListener() {} });
     let payload: Record<string, unknown> | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).startsWith('/api/im-user-bridge/status?')) return bridgeResponse([]);
@@ -1865,10 +1864,11 @@ describe('PersonalSubstituteSettingsEditor', () => {
     }));
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' }).props.onChange({ currentTarget: { value: 'cli_b' } }));
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-migrate' }).props.onClick());
-    expect(payload).toEqual({ targetBotAppId: 'cli_b' });
+    expect(payload).toEqual({ targetBotAppId: 'cli_b', confirmAccessExpansion: true });
   });
 
   it('sends the full candidate only after an explicit migration policy edit', async () => {
+    vi.stubGlobal('window', { confirm: vi.fn(() => true), addEventListener() {}, removeEventListener() {} });
     let payload: Record<string, unknown> | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).startsWith('/api/im-user-bridge/status?')) return bridgeResponse([]);
@@ -1897,6 +1897,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
   });
 
   it('locks controls while migration is pending and releases them after completion', async () => {
+    vi.stubGlobal('window', { confirm: vi.fn(() => true), addEventListener() {}, removeEventListener() {} });
     let resolveMigration!: (response: Response) => void;
     const migrationResponse = new Promise<Response>(resolve => { resolveMigration = resolve; });
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
@@ -1923,6 +1924,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
   });
 
   it('does not apply a failed migration response', async () => {
+    vi.stubGlobal('window', { confirm: vi.fn(() => true), addEventListener() {}, removeEventListener() {} });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input).startsWith('/api/im-user-bridge/status?')) return bridgeResponse([]);
       return Response.json({ ok: false, error: 'target_unavailable' }, { status: 409 });
@@ -1962,6 +1964,7 @@ describe('SettingsPage personal substitute integration', () => {
       setTimeout: globalThis.setTimeout.bind(globalThis),
       clearTimeout: globalThis.clearTimeout.bind(globalThis),
       requestAnimationFrame: () => 1,
+      confirm: vi.fn(() => true),
       addEventListener: () => {},
       removeEventListener: () => {},
       location: { hash: '#/settings', reload },
@@ -2020,6 +2023,7 @@ describe('SettingsPage personal substitute integration', () => {
       setTimeout: globalThis.setTimeout.bind(globalThis),
       clearTimeout: globalThis.clearTimeout.bind(globalThis),
       requestAnimationFrame: () => 1,
+      confirm: vi.fn(() => true),
       addEventListener: () => {},
       removeEventListener: () => {},
       location: { hash: '#/settings' },
@@ -2061,8 +2065,6 @@ describe('SettingsPage personal substitute integration', () => {
       allowExternal: false,
       targets: [{ openId: 'ou_owner' }],
       replyMode: 'quote',
-      topicGroups: true,
-      topicActiveSessionTrigger: true,
       disableControlCard: false,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
@@ -2165,7 +2167,7 @@ it('shows loaded scopes, warns about a narrower reader, and retains advanced rep
         hasSelfChat: true, excludedCount: 0, triggerPrefixes: ['ask'] } }])));
   const config = { enabled: true, enableDm: true, transport: 'platform', inboundTransport: 'plugin',
     targets: [{ unionId: 'on_owner', openId: 'ou_owner' }], triggerPrefixes: ['ask'], chatScope: 'all',
-    dmScope: 'all_internal_human', chats: [], replyMode: 'thread', dmReplyMode: 'thread' };
+    chats: [], replyMode: 'thread', dmReplyMode: 'thread' };
   const { renderer, onSave } = await mountEditor(value(config));
   const field = (key: string) => renderer.root.findByProps({ 'data-testid': 'personal-substitute-' + key });
   openAdvanced(renderer);
@@ -2184,25 +2186,8 @@ it('shows loaded scopes, warns about a narrower reader, and retains advanced rep
   closeAdvanced(renderer);
   await act(async () => field('save').props.onClick());
   expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ dmReplyMode: null, replyMode: 'thread',
-    dmScope: config.dmScope, chats: [] }));
+    chats: [] }));
   const reload = await mountEditor(value({ ...config, ...plainSave }));
   openAdvanced(reload.renderer);
   expect(reload.renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-reply-mode' }).props.value).toBe('plain');
-});
-
-it('keeps a legacy self-only policy save-blocked until its missing chat is resolved or the default is restored', async () => {
-  vi.stubGlobal('window', { confirm: vi.fn(() => true) });
-  vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
-  const { renderer, onSave } = await mountEditor(value({
-    enabled: true, targets: [{ openId: 'ou_owner' }], dmScope: 'owner_self_only', chats: [],
-  }));
-  const field = (key: string) => renderer.root.findByProps({ 'data-testid': 'personal-substitute-' + key });
-  expect(field('validation').props['data-validation']).toBe('missingSelfChat');
-  expect(field('save').props.disabled).toBe(true);
-  openAdvanced(renderer);
-  act(() => field('dm-reset-default').props.onClick());
-  expect(field('validation').props['data-validation']).toBe('valid');
-  closeAdvanced(renderer);
-  await act(async () => field('save').props.onClick());
-  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ dmScope: 'all_internal_human' }));
 });
