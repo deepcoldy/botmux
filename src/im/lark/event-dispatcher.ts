@@ -6566,8 +6566,8 @@ async function recoverDurablePrimaryIngressOnce(input: {
       }
       if ((createdAt as number) < cutoff) continue;
       if (input.until !== undefined && (createdAt as number) > input.until) continue;
-      if (input.skipMessage?.(rawMessage, chat.chatId)) continue;
-      if (isMessagePayloadMarkedDeleted(rawMessage)) {
+      const payloadDeleted = isMessagePayloadMarkedDeleted(rawMessage);
+      if (payloadDeleted) {
         const deletedChatId = typeof rawMessage?.chat_id === 'string' && rawMessage.chat_id
           ? rawMessage.chat_id
           : chat.chatId;
@@ -6594,8 +6594,9 @@ async function recoverDurablePrimaryIngressOnce(input: {
             ingestGroupContextRecall(input.larkAppId, { chatId: deletedChatId, messageId });
           }
         }
-        continue;
       }
+      if (input.skipMessage?.(rawMessage, chat.chatId)) continue;
+      if (payloadDeleted) continue;
       const message = input.skipMessageHydration?.(rawMessage, chat.chatId)
         ? rawMessage
         : await hydratePrimaryRecoveryMessage(input.larkAppId, rawMessage, signal);
