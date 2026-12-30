@@ -626,6 +626,14 @@ describe('native private-Bot P2P adaptive polling', () => {
         ...rawMessage('om_app_only_sender', NOW + 2, '/ai hello', 'ou_owner', true),
         sender: { id: 'cli_app', id_type: 'app_id', sender_type: 'user' },
       },
+      {
+        ...rawMessage('om_app_namespace_missing_id', NOW + 3, '/ai hello', 'ou_owner', true),
+        sender: {
+          id_type: 'app_id',
+          sender_type: 'user',
+          sender_id: { open_id: 'ou_owner' },
+        },
+      },
     ];
     const get = vi.fn(async (urlText: string) => {
       const url = new URL(urlText);
@@ -641,10 +649,11 @@ describe('native private-Bot P2P adaptive polling', () => {
     }));
     poller.start();
     try {
-      await eventually(() => expect(delivered).toHaveLength(2));
+      await eventually(() => expect(delivered).toHaveLength(3));
       expect(delivered[0]!.sender).not.toMatchObject({ isSelf: true, openId: 'ou_owner' });
       expect(delivered[0]!.sender.senderType).toBe('unknown');
       expect(delivered[1]!.sender.senderType).toBe('unknown');
+      expect(delivered[2]!.sender.senderType).toBe('unknown');
     } finally {
       await poller.stop();
     }
