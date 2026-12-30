@@ -52106,6 +52106,7 @@ function checkStaleProgramStatus(): void {
     transcriptEndedForMs,
     backgroundTasksRunning: backgroundTaskTracker.pending(now)
       + (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld() ? 1 : 0),
+    currentTurnBackgroundAgentsRunning: backgroundTaskTracker.pendingTurnAgents?.() ?? 0,
   };
   const verdict = staleProgramStatusVerdict(evidence);
   if (verdict === 'stop') {
@@ -52127,6 +52128,14 @@ function checkStaleProgramStatus(): void {
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
   // the worker does not keep suppressing idle behind a now-released hold.
   if (isTraexNative) traexNativeContinuation.notePromptReady();
+  if (evidence.backgroundTasksRunning > 0) {
+    // The hold belongs to background work the ended turn launched, not to a
+    // lost terminal report: the model is idle and the tasks keep running.
+    log(`[program-status] working held for ${evidence.backgroundTasksRunning} background task(s) while the `
+      + `transcript closed the turn ${Math.round(evidence.transcriptEndedForMs! / 1000)}s ago and the screen is at the prompt `
+      + '— the model is idle, releasing the hold');
+    return;
+  }
   log(`[program-status] working held ${Math.round(evidence.programStatusQuietMs / 1000)}s with no report while the `
     + `transcript closed the turn ${Math.round(evidence.transcriptEndedForMs! / 1000)}s ago and the screen is at the prompt `
     + '— treating the lost terminal report as idle');

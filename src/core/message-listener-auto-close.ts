@@ -37,6 +37,10 @@ export function canAutoCloseMessageListenerSession(ds: DaemonSession, turnId: st
     && isCurrentMessageListenerTurn(ds, turnId)
     && (!ds.currentReplyTarget || ds.currentReplyTarget.turnId === turnId)
     && ds.lastScreenStatus === 'idle'
+    // Background work dies with the CLI. A turn that ended while a background
+    // task keeps running is idle (the model processes nothing), so the idle
+    // screen alone must not close the session out from under that task.
+    && !(ds.backgroundTaskCount && ds.backgroundTaskCount > 0)
     && !ds.activeInteractiveTurn
     && !ds.agentAttention
     && !ds.pendingRawInput
