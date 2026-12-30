@@ -89,6 +89,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     'settings.personalSubstituteRequireMention',
     'settings.personalSubstituteGroupPrefixes',
     'settings.personalSubstituteEnableDm',
+    'settings.personalSubstituteOwnerDmStreamingCard',
     'settings.personalSubstituteDmPrefixes',
     'settings.personalSubstituteReplyMode',
     'settings.personalSubstituteTargets',

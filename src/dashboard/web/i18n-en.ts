@@ -3070,7 +3070,7 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstituteEnableDm': 'Allow DM replies',
   'settings.personalSubstituteAllowExternal': 'Allow external contacts and groups',
   'settings.personalSubstituteAllowExternalHelp': 'Off by default. Controls external groups and DMs together. Before enabling, verify the target CLI’s read-only enforcement and data boundary; external chats still tighten cross-session tools.',
-  'settings.personalSubstituteDisableControlCard': 'Do not send the owner control card',
+  'settings.personalSubstituteOwnerDmStreamingCard': 'Send live progress cards to the owner DM (on by default)',
   'settings.personalSubstituteDmInboundRequired': 'Human DMs require the independent inbound plugin; the current source does not receive DMs. Group settings can still be saved and take effect.',
   'settings.personalSubstituteDmReplyMode': 'Direct message reply style',
   'settings.personalSubstituteReplyFormat': 'Personal substitute reply format',

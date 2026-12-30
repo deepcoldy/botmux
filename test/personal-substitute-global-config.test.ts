@@ -46,12 +46,15 @@ describe('personalSubstitute global persistence', () => {
       transport: 'platform',
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner' }],
+      ownerDmStreamingCard: false,
       triggerPrefixes: ['/ai', '!ai'],
       customPrompt: 'Brief answer',
       readOnlyTools: true,
     });
     expect(written).toMatchObject({ enabled: true, targetBotAppId: 'cli_target' });
-    expect(readGlobalConfig({ fresh: true }).personalSubstitute).toMatchObject({ enabled: true, targetBotAppId: 'cli_target' });
+    expect(readGlobalConfig({ fresh: true }).personalSubstitute).toMatchObject({
+      enabled: true, targetBotAppId: 'cli_target', ownerDmStreamingCard: false,
+    });
     const raw = JSON.parse(readFileSync(path, 'utf-8'));
     expect(raw.unknownTopLevel).toEqual({ keep: true });
     expect(raw.personalSubstitute.futureNested).toEqual({ keep: true });

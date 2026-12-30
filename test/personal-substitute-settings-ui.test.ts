@@ -117,6 +117,7 @@ describe('personal substitute settings projection', () => {
       replyMode: 'quote',
       replyFormat: 'post',
       disableControlCard: false,
+      ownerDmStreamingCard: true,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
       groupTriggerPrefixes: ['/ai', '!ai'],
@@ -135,7 +136,25 @@ describe('personal substitute settings projection', () => {
       botOptions: [],
       defaultOwnerTarget: null,
       legacyOwnerBotAppIds: [],
+      revision: undefined,
     });
+  });
+
+  it('loads the legacy control-card opt-out and saves both fields from one owner-DM toggle', async () => {
+    const legacy = parsePersonalSubstituteSettings({ disableControlCard: true });
+    expect(legacy.ownerDmStreamingCard).toBe(false);
+    expect(personalSubstituteConfigForSave(legacy)).toMatchObject({
+      ownerDmStreamingCard: false,
+      disableControlCard: true,
+    });
+    const { renderer, onSave } = await mountEditor(legacy);
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'personal-substitute-owner-dm-streaming-card' });
+    expect(toggle().props.checked).toBe(false);
+    expect(renderer.root.findAllByProps({ 'data-action': 'personal-substitute-disable-control-card' })).toHaveLength(0);
+
+    act(() => toggle().props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls[0][0]).toMatchObject({ ownerDmStreamingCard: true, disableControlCard: false });
   });
 
   it('uses the shared AI signature default while preserving an explicitly blank signature', () => {
@@ -202,6 +221,7 @@ describe('personal substitute settings projection', () => {
       replyMode: 'quote',
       replyFormat: 'card',
       disableControlCard: true,
+      ownerDmStreamingCard: false,
       requireMention: false,
       triggerPrefixes: ['/owner'],
       groupTriggerPrefixes: ['/owner'],
@@ -2077,6 +2097,7 @@ describe('SettingsPage personal substitute integration', () => {
       targets: [{ openId: 'ou_owner' }],
       replyMode: 'quote',
       disableControlCard: false,
+      ownerDmStreamingCard: true,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
       groupTriggerPrefixes: ['/ai', '!ai'],

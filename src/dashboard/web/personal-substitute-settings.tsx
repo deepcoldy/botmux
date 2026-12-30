@@ -228,6 +228,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     replyMode: source.replyMode === 'thread' ? 'thread' : 'quote',
     replyFormat: isPersonalSubstituteReplyFormat(source.replyFormat) ? source.replyFormat : DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT,
     disableControlCard: source.disableControlCard === true,
+    ownerDmStreamingCard: source.ownerDmStreamingCard !== false && source.disableControlCard !== true,
     requireMention: source.requireMention !== false,
     triggerPrefixes: legacyTriggerPrefixes,
     groupTriggerPrefixes: stringList(source.groupTriggerPrefixes, legacyTriggerPrefixes),
@@ -305,6 +306,7 @@ export function personalSubstituteConfigForSave(
     replyFormat: value.replyFormat,
     ...(value.dmReplyMode !== undefined ? { dmReplyMode: value.dmReplyMode } : {}),
     disableControlCard: value.disableControlCard,
+    ownerDmStreamingCard: value.ownerDmStreamingCard,
     requireMention: value.requireMention,
     triggerPrefixes: parsePersonalSubstitutePrefixText(value.triggerPrefixes.join('\n')),
     groupTriggerPrefixes: parsePersonalSubstitutePrefixText(value.groupTriggerPrefixes.join('\n')),
@@ -1785,6 +1787,13 @@ export function PersonalSubstituteSettingsEditor(props: {
               ? { enableDm: true }
               : { enableDm: false, nativeP2pEnabled: false })}
           />
+          <ToggleRow
+            title={tr('settings.personalSubstituteOwnerDmStreamingCard')}
+            checked={draft.ownerDmStreamingCard}
+            disabled={controlsDisabled}
+            dataAction="personal-substitute-owner-dm-streaming-card"
+            onChange={ownerDmStreamingCard => patch({ ownerDmStreamingCard, disableControlCard: !ownerDmStreamingCard })}
+          />
           {!dmInboundAvailable && draft.enableDm ? (
             <p className="hint-warn-inline" data-testid="personal-substitute-dm-inbound-warning">
               {tr('settings.personalSubstituteDmInboundRequired')}
@@ -2199,7 +2208,6 @@ export function PersonalSubstituteSettingsEditor(props: {
               <p className="settings-help">{tr('settings.personalSubstituteReplyModeHelp')}</p>
             </div>
           </div>
-          <ToggleRow title={tr('settings.personalSubstituteDisableControlCard')} checked={draft.disableControlCard} disabled={controlsDisabled} dataAction="personal-substitute-disable-control-card" onChange={disableControlCard => patch({ disableControlCard })} />
           <label className="personal-substitute-field">
             <FieldTitle help={tr('settings.personalSubstituteCustomPromptHelp')}>{tr('settings.personalSubstituteCustomPrompt')}</FieldTitle>
             <textarea rows={5} maxLength={PERSONAL_SUBSTITUTE_PROMPT_MAX} data-testid="personal-substitute-custom-prompt" aria-label={tr('settings.personalSubstituteCustomPrompt')} value={draft.customPrompt} disabled={controlsDisabled} onChange={event => {

@@ -3074,7 +3074,7 @@ export const zh = {
   'settings.personalSubstituteEnableDm': '允许私聊代答',
   'settings.personalSubstituteAllowExternal': '允许外部联系人与群',
   'settings.personalSubstituteAllowExternalHelp': '默认关闭。统一控制外部群和外部私聊；开启前请确认目标 Bot 的只读能力与数据边界，外部会话仍会收紧跨会话读取工具。',
-  'settings.personalSubstituteDisableControlCard': '不发送 owner 控制卡片',
+  'settings.personalSubstituteOwnerDmStreamingCard': '向机主私聊推送实时进度卡（默认开启）',
   'settings.personalSubstituteDmInboundRequired': '真人私聊需要独立收件插件；当前收件来源不接收私聊。群聊配置仍可保存并生效。',
   'settings.personalSubstituteDmReplyMode': '单聊回复方式',
   'settings.personalSubstituteReplyFormat': '个人分身回复格式',

@@ -214,6 +214,9 @@ export interface PersonalSubstituteGlobalConfig {
   /** Eligible platform replies default to Markdown post; legacy remains an explicit opt-out. */
   replyFormat?: PersonalSubstituteReplyFormat;
   dmReplyMode?: PersonalSubstituteDmReplyMode;
+  /** Send the turn's live streaming card only to the unique configured owner DM.
+   * Missing means ON. The legacy negative switch remains an explicit OFF. */
+  ownerDmStreamingCard?: boolean;
   disableControlCard?: boolean;
   requireMention?: boolean;
   triggerPrefixes?: string[];
@@ -245,12 +248,20 @@ export interface PersonalSubstituteGlobalConfig {
   effectiveGuestToolPolicy?: import('./guest-tool-policy.js').GuestToolPolicy;
 }
 
+/** Default ON. Both the new explicit OFF and the legacy control-card OFF keep
+ * every personal-substitute progress card disabled; there is only one UI toggle. */
+export function personalSubstituteOwnerDmStreamingCardEnabled(
+  config: Pick<PersonalSubstituteGlobalConfig, 'ownerDmStreamingCard' | 'disableControlCard'> | undefined,
+): boolean {
+  return config?.ownerDmStreamingCard !== false && config?.disableControlCard !== true;
+}
+
 /** Current fields plus retired keys that the raw-document writer must strip.
  * Normalization never reads the retired suffix; no legacy semantics remain. */
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'ownerBangChats',
   'allowExternal', 'targets', 'replyMode', 'dmReplyMode',
-  'replyFormat', 'disableControlCard', 'requireMention',
+  'replyFormat', 'ownerDmStreamingCard', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix',
   'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
@@ -345,7 +356,7 @@ export function normalizePersonalSubstituteConfig(
     ? input.targetBotAppId.trim() : undefined, value => { out.targetBotAppId = value; });
   for (const key of [
     'enableGroup', 'enableDm', 'allowExternal',
-    'disableControlCard', 'requireMention',
+    'ownerDmStreamingCard', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
     'readOnlyTools', 'legacyUniqueOwnerRequired',
     'nativeP2pEnabled', 'nativeP2pReactionReceipts',

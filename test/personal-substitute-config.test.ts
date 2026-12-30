@@ -6,6 +6,7 @@ import {
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteUniqueOwnerTarget,
+  personalSubstituteOwnerDmStreamingCardEnabled,
   parsePersonalSubstitutePrefixText,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
 } from '../src/core/personal-substitute-config.js';
@@ -55,6 +56,19 @@ describe('personalSubstitute config', () => {
         activeHours,
       });
     }
+  });
+
+  it('defaults owner-DM streaming cards on and preserves explicit and legacy opt-outs', () => {
+    expect(personalSubstituteOwnerDmStreamingCardEnabled(undefined)).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({})).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: true })).toBe(true);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: false })).toBe(false);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ disableControlCard: true })).toBe(false);
+    expect(personalSubstituteOwnerDmStreamingCardEnabled({ ownerDmStreamingCard: true, disableControlCard: true })).toBe(false);
+    expect(normalizePersonalSubstituteConfig({ enabled: false, ownerDmStreamingCard: false }, { strict: true }))
+      .toEqual({ enabled: false, ownerDmStreamingCard: false });
+    expect(() => normalizePersonalSubstituteConfig({ enabled: false, ownerDmStreamingCard: 'yes' }, { strict: true }))
+      .toThrow('invalid_personalSubstitute_ownerDmStreamingCard');
   });
 
   it('projects all internal groups and enables or disables human DMs without legacy chat lists', () => {
