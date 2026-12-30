@@ -419,6 +419,128 @@ describe('explicit guestToolPolicy owns the personal lane', () => {
   });
 });
 
+describe('session birth freezes personal lanes consistently with daemon admission', () => {
+  /** Run the real session-store birth with the exact intent the daemon passes
+   * after inbound admission, then reopen the store to read the durable row. */
+  async function birthFromCtx(ctx: any) {
+    sessionStore.init(APP);
+    const created = sessionStore.createSession(
+      ctx.chatId,
+      ctx.anchor,
+      'personal lane birth regression',
+      ctx.chatType,
+      ctx.scope,
+      {
+        source: 'test',
+        substituteTrigger: ctx.substituteTrigger,
+        botReadOnly: ctx.botReadOnly,
+        personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+        personalSubstituteTrust: ctx.personalSubstituteTrust,
+      } as any,
+    );
+    sessionStore.init(APP);
+    const restored = sessionStore.getSessionFresh(created.sessionId);
+    expect(restored).toBeDefined();
+    return restored!;
+  }
+
+  it('does not stamp the legacy Bot readonly floor on an owner native P2P turn with an explicit guestToolPolicy', async () => {
+    getBot(APP).config.guestToolPolicy = 'readonly';
+    let born: any;
+    try {
+      await deliver(dmMessage(OWNER, { native: true }), { nativeP2p: true, self: { openId: OWNER } }, {}, {
+        handleNewTopic: async (_data, ctx) => {
+          // The incident shape: lane lives on the trigger, not the bare-command field.
+          expect(ctx.botReadOnly).toBeUndefined();
+          expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+          expect(ctx.substituteTrigger.personalSubstitute).toBe(true);
+          expect(ctx.substituteTrigger.sessionLane).toBe('unrestricted');
+          expect(ctx.substituteTrigger.readOnly).toBeUndefined();
+          born = await birthFromCtx(ctx);
+        },
+      });
+      expect(born).toBeDefined();
+      expect(born.personalSubstituteSessionLane).toBe('unrestricted');
+      expect(born.readOnlySessionLane).toBeUndefined();
+      expect(born.substituteReadOnly).toBeUndefined();
+    } finally {
+      delete getBot(APP).config.guestToolPolicy;
+    }
+  });
+
+  it('does not synthesize a Bot-readonly lane for explicit-policy personal guests', async () => {
+    getBot(APP).config.guestToolPolicy = 'readonly';
+    let born: any;
+    try {
+      await deliver(groupMessage(COLLEAGUE), undefined, {}, {
+        handleNewTopic: async (_data, ctx) => {
+          expect(ctx.botReadOnly).toBeUndefined();
+          // prepareSubstituteModeAdmission freezes the authenticated bridge trust
+          // onto the trigger before session birth.
+          ctx.substituteTrigger.readOnly = {
+            external: false,
+            trust: 'internal',
+            source: 'im-user-bridge',
+          };
+          born = await birthFromCtx(ctx);
+        },
+      });
+      expect(born.personalSubstituteSessionLane).toBe('read-only');
+      // The explicit guestToolPolicy owns the lane; only the trust marker is frozen.
+      expect(born.readOnlySessionLane).toBeUndefined();
+      expect(born.substituteReadOnly).toMatchObject({
+        schemaVersion: 1,
+        external: false,
+        trust: 'internal',
+        source: 'im-user-bridge',
+      });
+    } finally {
+      delete getBot(APP).config.guestToolPolicy;
+    }
+  });
+
+  it.each([
+    ['plugin bridge group', groupMessage(COLLEAGUE), undefined, {}],
+    ['native group', groupMessage(COLLEAGUE), { nativeGroup: true, self: { openId: OWNER } }, { inboundTransport: undefined }],
+  ] as const)(
+    'keeps im-user-bridge provenance on the legacy sandbox readonly floor for bridge guests (%s)',
+    async (_label, message, context, modePatch) => {
+      let captured: any;
+      await deliver(message as any, context as any, modePatch as any, {
+        handleNewTopic: async (_data, ctx) => {
+          captured = await birthFromCtx(ctx);
+        },
+      });
+      expect(captured.personalSubstituteSessionLane).toBe('read-only');
+      expect(captured.readOnlySessionLane).toBe('read-only');
+      expect(captured.substituteReadOnly).toMatchObject({
+        schemaVersion: 1,
+        external: false,
+        trust: 'internal',
+        source: 'im-user-bridge',
+      });
+    },
+  );
+
+  it('derives external bridge trust when the Bot cannot see the human chat', async () => {
+    let captured: any;
+    await deliver(groupMessage(COLLEAGUE), undefined, {}, {
+      handleNewTopic: async (_data, ctx) => {
+        // Bridge evidence is the authenticated ingress fact; session-store must
+        // not fall back to a Bot OpenAPI probe or an internal marker.
+        ctx.substituteTrigger.personalEvidence.bridge.external = true;
+        captured = await birthFromCtx(ctx);
+      },
+    });
+    expect(captured.substituteReadOnly).toMatchObject({
+      schemaVersion: 1,
+      external: true,
+      trust: 'external',
+      source: 'im-user-bridge',
+    });
+  });
+});
+
 describe('Bot policy drift during async admission stays fail-closed', () => {
   it('refuses a sandbox readonly -> unrestricted flip after routing froze the decision', async () => {
     const { ctx } = await deliver(

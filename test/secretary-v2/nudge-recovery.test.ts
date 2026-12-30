@@ -8,6 +8,7 @@ import {
   confirmNudgeSent,
   createTaskInStore,
   disableBinding,
+  dropNudgeAutoMention,
   enableBinding,
   ensureNodeInStore,
   exportRollbackNudgeManifest,
@@ -55,6 +56,25 @@ function setup() {
 }
 
 describe('Secretary v2 recoverable nudge protocol (SPEC r6 §2.4 + REVIEW.alex.r6)', () => {
+  it('does not rewrite auto-mentions for a stale claim or after crossing the send boundary', () => {
+    const { binding, ctx, task } = setup();
+    const claim = claimNudgeSend(ctx, {
+      turnId: 'turn', requestId: 'request', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: ['ou_alex'], bodyText: 'check status', by: 'owner', expectedBindingRevision: binding.revision,
+    });
+    if (claim.action !== 'send') throw new Error('expected send claim');
+    const fence = {
+      requestKey: claim.intent.requestKey, claimId: claim.intent.claimId!,
+      expectedBindingRevision: binding.revision, expectedTaskBatchId: task.taskBatchId,
+    };
+    expect(() => dropNudgeAutoMention(ctx, { ...fence, claimId: 'old' }, 'ou_alex')).toThrow(SecretaryV2Error);
+    markNudgeCrossed(ctx, fence);
+    expect(() => dropNudgeAutoMention(ctx, fence, 'ou_alex')).toThrow(SecretaryV2Error);
+    expect(loadSecretaryState(ctx).pendingNudges[0]).toMatchObject({
+      mentionOpenIds: ['ou_alex'], requestFingerprint: claim.intent.requestFingerprint,
+    });
+  });
+
   it('Fault A vs Fault B: sent_unknown never auto-reconciles/resends; confirmed+messageId auto-reconciles once; not_attempted allows takeover', () => {
     const { binding, ctx, task } = setup();
 
@@ -418,5 +438,32 @@ describe('Secretary v2 recoverable nudge protocol (SPEC r6 §2.4 + REVIEW.alex.r
     const stateAfterOff = loadSecretaryState(ctx);
     expect(stateAfterOff.nodes['oc_A'].tasks[0].log.some(l => l.feishuMessageId === 'om_after_off')).toBe(false);
     expect(stateAfterOff.nudgeOutcomes['turn_21:req_off_late']?.feishuMessageId).toBe('om_after_off');
+  });
+});
+
+describe('legacy nudge fingerprint compatibility', () => {
+  it('replays an old empty-mention confirmed request after auto-mention is added', () => {
+    const { binding, ctx, task } = setup();
+    const legacy = claimNudgeSend(ctx, {
+      turnId: 'legacy-turn', requestId: 'legacy-request', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: [], bodyText: 'check status', by: 'schedule', expectedBindingRevision: binding.revision,
+    });
+    expect(legacy.action).toBe('send');
+    const fence = {
+      requestKey: legacy.intent.requestKey,
+      claimId: legacy.intent.claimId!,
+      expectedBindingRevision: binding.revision,
+      expectedTaskBatchId: task.taskBatchId,
+    };
+    markNudgeCrossed(ctx, fence);
+    confirmNudgeSent(ctx, { requestKey: legacy.intent.requestKey, feishuMessageId: 'om_legacy' });
+
+    const replay = claimNudgeSend(ctx, {
+      turnId: 'legacy-turn', requestId: 'legacy-request', ref: task.ref, targetChatId: 'oc_A',
+      mentionOpenIds: ['ou_alex'], autoMentionAppId: 'cli_alex', bodyText: 'check status',
+      by: 'schedule', expectedBindingRevision: binding.revision,
+    });
+    expect(replay.action).toBe('already_confirmed');
+    expect(replay.outcome.feishuMessageId).toBe('om_legacy');
   });
 });

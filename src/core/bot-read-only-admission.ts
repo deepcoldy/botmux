@@ -58,7 +58,13 @@ export function freezeBotReadOnlySessionPolicy(
     substituteTranscriptDelivery?: boolean;
   },
   decision: BotReadOnlyTurnDecision | undefined,
-  turnTrust?: { external: boolean; trust: 'internal' | 'external' | 'unknown' },
+  turnTrust?: {
+    external: boolean;
+    trust: 'internal' | 'external' | 'unknown';
+    /** Authenticated bridge evidence is frozen on the marker so the worker
+     * never re-probes a human chat the Bot is not a member of. */
+    source?: 'im-user-bridge';
+  },
 ): void {
   if (!decision) return;
   session.readOnlySessionLane = decision.lane;

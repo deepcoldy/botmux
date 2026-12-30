@@ -305,6 +305,7 @@ export interface CardHandlerDeps {
   sessionRotation?: Pick<ReturnType<typeof createSessionRotation>, 'click' | 'advance'>;
   /** Provider-neutral external actor authorization cards. */
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  secretaryReviewAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** Durable/awaitable bot-round held message replay (primary enqueues into Durable Inbox; standalone awaits processMessageEvent and returns explicit admission outcome). */
@@ -2805,6 +2806,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const accepted = decision && await deps.guestDecision?.(decision.id, decision.input);
     return { toast: accepted ? { type: 'success', content: '已记录本次决定' }
       : { type: 'warning', content: '仅绑定主人可操作，请核对原卡片及有效期' } };
+  }
+  if (value?.action === 'secretary_review' && deps.secretaryReviewAction && larkAppId) {
+    return deps.secretaryReviewAction(data, larkAppId);
   }
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);

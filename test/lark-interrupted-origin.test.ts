@@ -34,6 +34,7 @@ import {
   scopeCodexAppSteerPolicyForSession,
 } from '../src/core/superseded-turn-origin.js';
 import { samePrivateReplySender } from '../src/core/turn-absorption.js';
+import { inheritTriggerReplyAnchor } from '../src/core/trigger-final-suppression.js';
 import { replyCardKey, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { TurnReplyCardStore, type ReplyCardPhase } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -1214,6 +1215,190 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
     await waitForCardPhase(dsFailedFollowUp, 'om_fu_a1', 'ambiguous');
+  });
+
+  it('legacy chat-scope: two target-less webhook trigger turns superseded in the same native turn do NOT post a structured_turn_aborted failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_webhook_close' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    // trg_b is the second webhook trigger admitted into the same session.
+    ds.acceptedInputTurns ??= new Map();
+    ds.acceptedInputTurns.set('trg_b\0', {
+      workerGeneration: 1, turnId: 'trg_b', phase: 'native-submit', at: Date.now(),
+    });
+
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(true);
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'trg_a', {
+      successorTurnId: 'trg_b',
+      successorObservedInTranscript: true,
+    })).toBe(true);
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'trg_a',
+      successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(0);
+  });
+
+  it('replyTargets-only topic anchors (inheritTriggerReplyAnchor) keep failure card across topics', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_webhook_topics' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_topic_a', turnId: 'om_seed_a' } as any;
+    inheritTriggerReplyAnchor(ds as any, 'trg_a');
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_topic_b', turnId: 'om_seed_b' } as any;
+    inheritTriggerReplyAnchor(ds as any, 'trg_b');
+    expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
+    expect(ds.session.turnReplyContexts?.trg_b).toBeUndefined();
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
+
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_a', successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('HTTP wait successor is program-only and cannot swallow the public group failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_public_http' });
+    const worker = bootSession(ds, 'trg_public', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    const waiterSettled: string[] = [];
+    ds.pendingWaitPromises = new Map([
+      ['trg_http', { resolve: (content: string) => waiterSettled.push(content), reject: () => {} }],
+    ]) as any;
+
+    expect(sameTurnConversation(ds, 'trg_public', 'trg_http')).toBe(false);
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_public', successorTurnId: 'trg_http',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_public' && r.msgType === 'interactive')).toHaveLength(1);
+    // The HTTP waiter is untouched by the group-card decision and still owns its answer.
+    expect(waiterSettled).toEqual([]);
+  });
+
+  it('different-topic trigger targets stay distinct after eviction while the live turn is pinned', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_evicted_topics' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    const t0 = Date.now();
+    beginReplyTargetTurn(ds, 'om_topic_a', 'trg_a', new Date(t0).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_a',
+    } as any);
+    beginReplyTargetTurn(ds, 'om_topic_b', 'trg_b', new Date(t0 + 1).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_b',
+    } as any);
+    // Fill both bounded maps past their windows (32 reply targets / 256 contexts).
+    for (let i = 0; i < 260; i++) {
+      beginReplyTargetTurn(ds, `om_filler_${i}`, `trg_fill_${i}`, new Date(t0 + 1000 + i).toISOString(), {
+        senderOpenId: 'ou_user', inThread: true, sourceMessageId: `trg_fill_${i}`,
+      } as any);
+    }
+    // The context projection still hard-caps at 256, but the live accepted
+    // host's pinnable replyTargets entry survives the 32-entry target window;
+    // the non-live successor's target is pruned with an eviction trace.
+    expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
+    expect(ds.session.replyTargets?.trg_a?.rootMessageId).toBe('om_topic_a');
+    expect(ds.session.replyTargets?.trg_b).toBeUndefined();
+    expect(ds.session.replyTargetsEvictedAt?.trg_b).toBeTruthy();
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
+
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_a', successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('full eviction-trace rotation (600 turns) still cannot merge cross-topic live triggers', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_rotated_topics' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    const t0 = Date.now();
+    beginReplyTargetTurn(ds, 'om_topic_a', 'trg_a', new Date(t0).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_a',
+    } as any);
+    beginReplyTargetTurn(ds, 'om_topic_b', 'trg_b', new Date(t0 + 1).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_b',
+    } as any);
+    for (let i = 0; i < 600; i++) {
+      beginReplyTargetTurn(ds, `om_filler_${i}`, `trg_fill_${i}`, new Date(t0 + 1000 + i).toISOString(), {
+        senderOpenId: 'ou_user', inThread: true, sourceMessageId: `trg_fill_${i}`,
+      } as any);
+    }
+    // Context and eviction traces for the non-live successor have rotated away,
+    // but the live host's pinned replyTargets destination remains authoritative.
+    expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
+    expect(ds.session.replyTargets?.trg_a?.rootMessageId).toBe('om_topic_a');
+    expect(ds.session.replyTargetsEvictedAt?.trg_b).toBeUndefined();
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
+
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_a', successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('duty private successor without an HTTP waiter cannot swallow the public failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_duty_succ' });
+    const worker = bootSession(ds, 'trg_public', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+
+    expect(sameTurnConversation(ds, 'trg_public', 'trg_duty_restart_late')).toBe(false);
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_public', successorTurnId: 'trg_duty_restart_late',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_public' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('post-generation historical replay with no live/routing evidence keeps the failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_hist_replay' });
+    const worker = bootSession(ds, 'trg_a', 'grok', { commitFirstTurn: false });
+    await drainAsync();
+    postedReplies.length = 0;
+    // The successor durably delivered, but the worker generation ended:
+    // admission maps and every bounded routing/eviction trace are gone.
+    ds.session.lastTurn = { turnId: 'trg_b', outcome: 'delivered' } as any;
+    ds.acceptedInputTurns = undefined;
+    ds.settledInputTurns = undefined;
+    ds.session.turnReplyContexts = {};
+    ds.session.replyTargets = {};
+    delete ds.session.replyTargetsEvictedAt;
+
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'trg_a', {
+      successorTurnId: 'trg_b',
+      historical: true,
+    })).toBe(false);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'trg_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
   });
 });
 
