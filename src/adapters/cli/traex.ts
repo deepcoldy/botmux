@@ -566,7 +566,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       if (correlated) content += `\n\n<botmux_routing>\nbotmux_input_id: ${randomBytes(16).toString('hex')}\n</botmux_routing>`;
 
       // Two separable facts, matched with two different scans:
-      //  - SUBMIT confirmation: any full-content match in the global submit log,
+      //  - SUBMIT confirmation after attempting Enter: any full-content match in the global submit log,
       //    ownership-INDEPENDENT (a foreign-first line or unknown pid must never
       //    suppress it, or the false "submission couldn't be confirmed" warning
       //    this fix removes would come back).
@@ -595,6 +595,12 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         historyCursor.match(content, (sid) => traexHistorySidIsOwned(sid ?? '', owned));
       const anyMatch = () => historyCursor.match(content);
 
+      // `sawAnyText` remembers that the submit is proven (an any-text line
+      // exists) even while we keep polling for the OWNED line. Once set, no
+      // further Enter is needed — the message is in TRAE's log — so the loop only
+      // waits for the owned rollout to surface.
+      let sawAnyText = false;
+
       // Every Enter first asks whether the input surface is still the
       // composer: TRAE's question page can pop up in between (an agent asking
       // mid-turn while this message is typed ahead), and an Enter there
@@ -615,8 +621,18 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         failureReason: 'TRAE input ownership changed before submission; the message remains queued.',
       };
       try {
-        if (pty.pasteText) pty.pasteText(content);
-        else pty.write(wrapBracketedPaste(content));
+        const pasted = pty.pasteText ? pty.pasteText(content) : pty.write(wrapBracketedPaste(content));
+        // A partial paste can leave an unrelated draft in the composer. Keep
+        // observing history for a manual submit, but never press a key here.
+        if (pasted === false) {
+          // We never sent Enter. Same-text history alone may belong to a
+          // sibling and must not mask the warning or block empty-screen release.
+          const recheck = () => {
+            const receipt = resolve(true);
+            return receipt?.ownershipProven && receipt.cliSessionId ? receipt : false;
+          };
+          return { submitted: false, pasteUnconfirmed: true, recheck };
+        }
       } catch {
         return { submitted: false };
       }
@@ -637,15 +653,10 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       }
       if (!trySendEnter()) return { submitted: false };
 
-      // `sawAnyText` remembers that the submit is proven (an any-text line
-      // exists) even while we keep polling for the OWNED line. Once set, no
-      // further Enter is needed — the message is in TRAE's log — so the loop only
-      // waits for the owned rollout to surface.
-      let sawAnyText = false;
       // Prefer an owned id whenever enumeration is possible. Returns a final
       // result to return now, or null to keep waiting. `final` relaxes the
       // owned-wait: at budget end / on the worker recheck, confirm on any-text.
-      const resolve = (final: boolean) => {
+      function resolve(final: boolean) {
         if (correlated) {
           const match = anyMatch();
           if (match.found && match.cliSessionId
@@ -677,7 +688,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         // on any-text as soon as it appears (no owned line to wait for).
         if (anyMatch().found) return { submitted: true as const };
         return null;
-      };
+      }
 
       for (let attempt = 0; attempt < 3; attempt++) {
         const confirmed = resolve(false);

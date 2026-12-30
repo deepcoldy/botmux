@@ -12,7 +12,8 @@ export function reminderEligible(policy?: SubstituteOwnerTurnPolicy): boolean {
   const owner = policy?.personalOwner;
   const audience = source ? personalBridgeAudience(source, true) : undefined;
   if (!policy?.personal || policy.transport !== 'platform' || !owner?.openId || !owner.unionId
-      || !source || !audience || (!source.prefixedRequest && source.nativeP2p !== true)
+      || !source || !audience || (!source.prefixedRequest && source.nativeP2p !== true
+        && !(source.unprefixedRequest && audience === 'internal'))
       || !source.replyTarget || !source.chatId || !source.senderOpenId) return false;
   if (source.nativeP2p === true) {
     return audience === 'internal' && source.chatType === 'p2p' && source.chatMode === 'direct' && matchesPersonalPeer(

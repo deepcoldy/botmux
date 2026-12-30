@@ -1,5 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SubmitRecheckResult } from '../src/adapters/cli/types.js';
 import { createTraexAdapter, traexScreenShowsNoPendingInput } from '../src/adapters/cli/traex.js';
 import { createQueuedActivationReceiptObserver } from '../src/services/queued-activation-receipts.js';
 import { traexComposerHoldsInput, traexRestoredComposerReady } from '../src/adapters/cli/traex-footer.js';
@@ -31,7 +34,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAttempt?: number } = {}) {
+function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAttempt?: number; pasteUnconfirmed?: true } = {}) {
   vi.useFakeTimers();
   vi.setSystemTime(100);
   let screen = options.screen ?? composer(`[Pasted Content ${Array.from(content).length} chars]`);
@@ -54,7 +57,7 @@ function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAt
   // A successful receipt from this pane carries the owned rollout session id;
   // an unattributed same-text line (sibling pane) is modeled separately and
   // must not release the parked-draft quarantine.
-  const recheck = vi.fn(() => received ? { submitted: true as const, cliSessionId: 'owned-session' } : false);
+  const recheck = vi.fn<() => SubmitRecheckResult | Promise<SubmitRecheckResult>>(() => received ? { submitted: true as const, cliSessionId: 'owned-session' } : false);
   const scope: Record<string, any> = {
     backend, cliAdapter: createTraexAdapter(), cliSpawnGeneration: 1,
     cliRestartInProgress: false, lastInitConfig: { cliId: 'traex' },
@@ -92,7 +95,7 @@ function fixture(options: { acceptsRescue?: boolean; screen?: string; dispatchAt
   scope.traexQuestionCapture = loadWorkerFunction('traexQuestionCapture', scope);
   scope.submitUnconfirmedNotice = loadWorkerFunction('submitUnconfirmedNotice', scope);
   const arm = loadWorkerFunction('armInputDeliveryQuarantine', scope);
-  const quarantine = arm(backend, { turnId: 'delivery', dispatchAttempt: options.dispatchAttempt }, content, recheck);
+  const quarantine = arm(backend, { turnId: 'delivery', dispatchAttempt: options.dispatchAttempt }, content, recheck, options.pasteUnconfirmed);
   const schedule = loadWorkerFunction('scheduleSubmitFailureNotify', scope);
   const onConfirmed = () => scope.releaseInputDeliveryQuarantine(quarantine, 'receipt', { redriveTerminal: true });
   const start = () => schedule(content, recheck, 'rollout', 'delivery', undefined, 1,
@@ -261,6 +264,48 @@ describe('TRAE parked draft recovery', () => {
     // Without the flag clear, an unstarted head past every lease stays pinned
     // forever and blocks attribution of every later fingerprint.
     expect(h.queue.pruneExpiredPreStartHeads(100_000).map(turn => turn.turnId)).toEqual(['delivery']);
+  });
+
+  it('never rescues an unconfirmed paste, even with a matching draft and repeated receipt polls', async () => {
+    const h = fixture({ pasteUnconfirmed: true, acceptsRescue: false });
+    h.start();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.backend.sendSpecialKeys).not.toHaveBeenCalled();
+    expect(h.backend.write).not.toHaveBeenCalled();
+    expect(h.warnings()).toHaveLength(1);
+    expect(h.queue.hasPendingTurn('delivery')).toBe(true);
+    h.accept();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.inputDeliveryQuarantine).toBeNull();
+    expect(h.scope.flushPending).toHaveBeenCalledTimes(1);
+    expect(h.chain.size()).toBe(0);
+    expect(h.backend.sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it.each(['draft', 'cleared'])('does not let unowned history mask a rejected paste (%s)', async mode => {
+    const home = mkdtempSync(join(tmpdir(), 'traex-ambiguous-'));
+    vi.stubEnv('TRAE_HOME', home);
+    try {
+      mkdirSync(join(home, 'cli'));
+      const write = vi.fn(() => false);
+      const result = await createTraexAdapter('/bin/traex').writeInput({ write }, content);
+      const screen = mode === 'cleared' ? composer('Use /skills to list available skills') : composer(content);
+      const h = fixture({ pasteUnconfirmed: result?.pasteUnconfirmed, screen });
+      h.recheck.mockImplementation(() => result!.recheck!());
+      h.start();
+      const sibling = { session_id: '00000000-0000-7000-8000-000000000002', text: content, ts: 1785900000 };
+      appendFileSync(join(home, 'cli', 'history.jsonl'), JSON.stringify(sibling) + '\n');
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(h.backend.sendSpecialKeys).not.toHaveBeenCalled();
+      expect(h.scope.persistCliSessionId).not.toHaveBeenCalled();
+      expect(h.warnings()).toHaveLength(1);
+      expect(h.scope.inputDeliveryQuarantine === null).toBe(mode === 'cleared');
+      expect(h.scope.flushPending).toHaveBeenCalledTimes(mode === 'cleared' ? 1 : 0);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('keeps the exact mark after one warning and accepts a later manual submit', async () => {

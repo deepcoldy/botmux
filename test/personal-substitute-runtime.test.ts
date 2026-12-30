@@ -130,6 +130,33 @@ describe('personal substitute cross-Bot composition', () => {
     expect(result?.replyAsOwner).toBe(false);
     expect(result?.personalSubstitute).toBeUndefined();
   });
+
+  it('pins disclosure to none for the global personal policy instead of inheriting legacy prefix', () => {
+    const legacyWithPrefix = { ...legacy, disclosure: 'prefix' as const };
+    const selected = composeEffectiveSubstituteMode(
+      'cli_target', legacyWithPrefix, personal({ ownerSendSignature: '' }),
+    ) as EffectivePersonalSubstituteMode;
+    expect(selected.disclosure).toBe('none');
+    expect(selected.ownerSendSignature).toBe('');
+
+    // A non-empty signature is passed through unchanged as well.
+    const signed = composeEffectiveSubstituteMode(
+      'cli_target', legacyWithPrefix, personal({ ownerSendSignature: '— AI' }),
+    ) as EffectivePersonalSubstituteMode;
+    expect(signed.disclosure).toBe('none');
+    expect(signed.ownerSendSignature).toBe('— AI');
+  });
+
+  it('leaves the legacy per-bot disclosure untouched while the global block is off', () => {
+    for (const disclosure of ['prefix', 'none'] as const) {
+      const legacyWithDisclosure = { ...legacy, disclosure };
+      expect(composeEffectiveSubstituteMode('cli_a', legacyWithDisclosure, undefined))
+        .toBe(legacyWithDisclosure);
+      expect(composeEffectiveSubstituteMode(
+        'cli_a', legacyWithDisclosure, { enabled: false, targetBotAppId: 'cli_target' },
+      )).toBe(legacyWithDisclosure);
+    }
+  });
 });
 
 describe('personal substitute trigger gate', () => {
@@ -534,4 +561,33 @@ describe('personal substitute gate with an explicit empty prefix list', () => {
       triggerPrefixes: ['/shared'], groupTriggerPrefixes: [],
     })).toBe(true);
   });
+});
+
+it('allows all-internal owner commands outside scheduled hours without widening normal replies', () => {
+  const config: PersonalSubstituteGlobalConfig = personal({
+    transport: 'platform', readOnlyTools: true, ownerBangChats: ['all-internal'],
+    allowExternal: false, enableDm: false, requireMention: true,
+    activeHours: { enabled: true, start: '18:00', end: '19:00' },
+  });
+  const input = {
+    mode: mode(config), chatId: 'oc_new', sender: { senderType: 'user', openId: 'ou_owner' },
+    text: '!再看下', targetMentioned: false,
+  };
+  const paused = mode({ ...config, ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false,
+    groupTriggerPrefixes: ['!'] });
+  expect(gate({ ...input, mode: paused, ownerSpokeAt: NOW - 60000 }).reason).toBe('owner_presence_pause');
+  expect(gate({ ...input, mode: paused, text: '! ! 再看下' })).toMatchObject({ ok: true, promptText: '再看下' });
+  for (const prefix of ['!', '！', '!!', '！！', '! !']) {
+    expect(gate({ ...input, text: prefix + '再看下' })).toMatchObject({ ok: true, promptText: '再看下' });
+  }
+  expect(gate({ ...input, sender: { senderType: 'user', openId: 'ou_other' }, targetMentioned: true }).reason)
+    .toBe('outside_active_hours');
+  expect(gate({ ...input, now: Date.parse('2026-12-30T10:57:00Z'), sender: { senderType: 'user', openId: 'ou_other' } }).ok).toBe(false);
+  expect(gate({ ...input, manualPaused: true }).ok).toBe(false);
+  expect(gate({ ...input, chatType: 'p2p' }).ok).toBe(false);
+  expect(personalSubstituteTrustAdmission(config, { external: true }, { ownerSender: true }).allow).toBe(false);
+  for (const patch of [{ inboundTransport: 'plugin' as const }, { allowExternal: true }, { excludedChats: ['oc_new'] },
+    { ownerBangChats: [] }, { readOnlyTools: false }, { chatScope: 'allowlist' as const, chats: ['oc_other'] }]) {
+    expect(gate({ ...input, mode: mode({ ...config, ...patch }) }).ok).toBe(false);
+  }
 });

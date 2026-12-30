@@ -48,7 +48,8 @@ export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' 
   const source = policy?.personalBridge?.source;
   if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId || !source
       || !personalBridgeAudience(source, true) || !source.replyTarget
-      || (source.nativeP2p !== true && source.nativeGroup !== true && !source.prefixedRequest)) return;
+      || (source.nativeP2p !== true && source.nativeGroup !== true && !source.prefixedRequest
+        && !(source.unprefixedRequest && source.internal))) return;
   if (policy.replyFormat === 'legacy') return undefined;
   return policy.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT;
 }

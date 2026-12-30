@@ -689,6 +689,7 @@ import {
   UNREAD_TURN_RELOCATE_RETRY_MS,
   type BridgeReadPosition,
 } from './services/claude-bridge-blind-turn.js';
+import { beginIdleCompaction, onlyIdleCompactionSince } from './services/claude-idle-compaction.js';
 import { terminalInputSubmits, wrapBracketedPaste } from './adapters/cli/tui-input.js';
 import { WebTerminalInputController, WebTerminalInputWireState } from './core/web-terminal-input-controller.js';
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
@@ -6606,6 +6607,10 @@ let promptReadinessRevision = 0;
 
 function invalidatePromptReadinessEvidence(opts?: { preserveTraexStartupEvidence?: boolean }): void {
   promptReadinessRevision++;
+  if (idleCompactionTimer) {
+    clearTimeout(idleCompactionTimer);
+    idleCompactionTimer = undefined;
+  }
   if (!opts?.preserveTraexStartupEvidence) {
     if (typeof traexControlWriteRevision === 'number') traexControlWriteRevision++;
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -8418,7 +8423,10 @@ function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): 
  *  (utils/session-ready-local-signal.ts). One handler keeps the post-hook
  *  prompt fence, late-after-fallback and restart-count semantics identical. */
 function handleSessionReadySignal(msg: { source?: string; requestId?: string }): void {
-  if (msg.source === 'compact') bridgeBlindTurnWatch.noteCompactionFinished();
+  if (msg.source === 'compact') {
+    bridgeBlindTurnWatch.noteCompactionFinished();
+    if (idleCompaction && idleCompaction.finishedAt === undefined) idleCompaction.finishedAt = Date.now();
+  }
   // Claude-family SessionStart hooks run in parallel. This signal proves
   // the startup selector is behind us, but a slower project hook can still
   // be running and Claude does not render its real prompt until ALL hooks
@@ -23492,10 +23500,35 @@ let claudeCompactionInputSnapshot: {
   writtenInput: typeof lastWrittenCliInput;
 } | undefined;
 
+// Separate from the blind-turn snapshot: an idle edge can arrive between
+// SessionStart(compact) and the unmatched UserPromptSubmit (#6893).
+let idleCompactionTimer: ReturnType<typeof setTimeout> | undefined;
+let idleCompaction: {
+  transcript: NonNullable<ReturnType<typeof beginIdleCompaction>>;
+  generation: number;
+  transcriptGeneration: number;
+  webInput: number;
+  rawInput: number;
+  writtenAt: number;
+  finishedAt?: number;
+} | undefined;
+
 function handleClaudeCompactionSignal(startedAtMs: number): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
+  if (idleCompactionTimer) clearTimeout(idleCompactionTimer);
+  idleCompactionTimer = undefined;
+  idleCompaction = undefined;
   if (lastWebTerminalSubmitAtMs >= startedAtMs || claudeAttachSubmittedSince(startedAtMs)) return;
   if (bridgeBlindTurnWatch.noteCompactionStarted(bridgeQueue.peek().length > 0, startedAtMs)) {
+    const transcript = isPromptReady && bridgeJsonlPath && !awaitingFirstPrompt && !activeNativeWakeEpisodeId
+      && !pendingMessages.length && !isFlushing && !cliSubmissionInFlight
+      && !backgroundAuthorityHold.isBackgroundHeld() && !backgroundTaskTracker.pending()
+      ? beginIdleCompaction(bridgeJsonlPath, startedAtMs) : undefined;
+    idleCompaction = transcript ? {
+      transcript, generation: cliSpawnGeneration, transcriptGeneration: bridgeTranscriptGeneration,
+      webInput: webTerminalInputGeneration,
+      rawInput: rawInputWriteGeneration, writtenAt: lastWrittenCliInputAtMs,
+    } : undefined;
     claudeCompactionInputSnapshot = {
       startedAtMs,
       webSubmitGeneration: webTerminalSubmitGeneration,
@@ -23503,6 +23536,39 @@ function handleClaudeCompactionSignal(startedAtMs: number): void {
     };
   }
   log('Claude PreCompact maintenance signal received; not a model reply');
+}
+
+/** Do not swallow the hook: a user typing directly into tmux has no managed
+ * receipt either. Check once after the normal stale-status grace period. The
+ * CLI may never repaint, so no further input or PTY edge should be required. */
+function recheckIdleCompactionSubmit(compact: NonNullable<typeof idleCompaction>, now: number): void {
+  const detector = idleDetector;
+  const target = backend;
+  const revision = promptReadinessRevision;
+  if (!target || !detector || compact.finishedAt === undefined || now < compact.finishedAt
+    || now - compact.finishedAt > 10_000 || detector.programStatusHeldBusy()
+    || backgroundAuthorityHold.isBackgroundHeld() || backgroundTaskTracker.pending()) return;
+
+  const timer = setTimeout(() => {
+    if (idleCompactionTimer !== timer) return;
+    idleCompactionTimer = undefined;
+    if (isPromptReady || detector !== idleDetector || target !== backend || cliRestartInProgress || closeRequested
+      || compact.generation !== cliSpawnGeneration || compact.transcriptGeneration !== bridgeTranscriptGeneration
+      || compact.transcript.path !== bridgeJsonlPath || idleCompaction !== undefined
+      || revision !== promptReadinessRevision || compact.webInput !== webTerminalInputGeneration
+      || compact.rawInput !== rawInputWriteGeneration || compact.writtenAt !== lastWrittenCliInputAtMs
+      || claudeAttachSubmittedSince(compact.transcript.startedAtMs) || pendingWebTerminalInput()
+      || isFlushing || injectionFlushing || commandLineWritesPending || cliSubmissionInFlight
+      || activeNativeWakeEpisodeId || tuiPromptBlocking || bareShellLaunchBlocked
+      || detector.programStatusHeldBusy() || lastProgramStatusBusyAtMs >= now
+      || bridgeQueue.peek().length || backgroundAuthorityHold.isBackgroundHeld() || backgroundTaskTracker.pending()
+      || !isStartupComposerVerifiedReadyForProgramStatusFallback(target)
+      || !onlyIdleCompactionSince(compact.transcript)) return;
+    log('Claude idle compaction has an empty composer and no new turn after the submit hook; rechecking idle');
+    detector.fireIdle();
+  }, parseTestMsEnv('BOTMUX_TEST_CLAUDE_COMPACTION_RECHECK_MS') ?? STALE_PROGRAM_STATUS_QUIET_MS);
+  idleCompactionTimer = timer;
+  timer.unref?.();
 }
 
 /** Prompt-ready edge: did the bridge read the turn Claude just ran? For an
@@ -25356,6 +25422,9 @@ function stopBridgeWatcher(): void {
   settleUnreadClaudeTurnLookOnTeardown();
   bridgeBlindTurnWatch.reset();
   claudeCompactionInputSnapshot = undefined;
+  if (idleCompactionTimer) clearTimeout(idleCompactionTimer);
+  idleCompactionTimer = undefined;
+  idleCompaction = undefined;
   // Attribution belongs to the CLI generation whose transcript we watched.
   // A fresh backend must not inherit a terminal/fingerprint from the exited
   // process; durable replay is owned by the receiver with a new attempt.
@@ -35885,6 +35954,7 @@ async function writeAdoptMessage(
               { turnId, dispatchAttempt },
               content,
               result?.recheck,
+              result?.pasteUnconfirmed,
             );
           }
           scheduleSubmitFailureNotify(
@@ -41975,6 +42045,7 @@ interface InputDeliveryQuarantine {
   turnId?: string;
   dispatchAttempt?: number;
   cancelReceipt?: () => void;
+  pasteUnconfirmed?: true;
   draftRescueAttempted?: true;
   submitWarningSent?: true;
   /** The deferred warning/terminal chain owns negative settlement once armed.
@@ -42150,6 +42221,7 @@ function armInputDeliveryQuarantine(
   item: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt'>,
   draftContent: string,
   recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>,
+  pasteUnconfirmed?: true,
 ): InputDeliveryQuarantine | null {
   if (cliAdapter?.quarantineUnconfirmedSubmits !== true || backend !== target) return null;
   // The native terminal may have been emitted while writeInput was still
@@ -42162,6 +42234,7 @@ function armInputDeliveryQuarantine(
     backend: target,
     generation: cliSpawnGeneration,
     draftContent,
+    ...(pasteUnconfirmed ? { pasteUnconfirmed } : {}),
     ...(item.turnId ? { turnId: item.turnId } : {}),
     ...(item.dispatchAttempt !== undefined
       ? { dispatchAttempt: item.dispatchAttempt }
@@ -45049,7 +45122,8 @@ function scheduleSubmitFailureNotify(
     && quarantineAtSchedule?.turnId === turnIdentity?.turnId;
   // Only TRAE additionally presses submit once for a parked draft it can
   // recognise on screen (traexComposerHoldsInput).
-  const traexDraftRescue = lastInitConfig?.cliId === 'traex' && retainQuarantinedReceipt;
+  const traexDraftRescue = lastInitConfig?.cliId === 'traex' && retainQuarantinedReceipt
+    && !quarantineAtSchedule?.pasteUnconfirmed;
   const draftContent = quarantineAtSchedule?.draftContent ?? msg;
   if (lastInitConfig?.cliId === 'traex' && !retainQuarantinedReceipt) {
     // Explain why this submit has no parked-draft rescue: the chain below then
@@ -45061,6 +45135,9 @@ function scheduleSubmitFailureNotify(
             : !quarantineAtSchedule ? 'no input-delivery quarantine'
               : 'quarantine belongs to another turn';
     log(`TRAE draft rescue not armed for turn=${turnIdentity?.turnId ?? '-'}: ${why}`);
+  } else if (lastInitConfig?.cliId === 'traex'
+    && retainQuarantinedReceipt && quarantineAtSchedule?.pasteUnconfirmed) {
+    log(`TRAE draft rescue disabled for unconfirmed paste turn=${turnIdentity?.turnId ?? '-'}`);
   }
   // One line per distinct reason: after the warning this chain keeps polling
   // every 20s, and the same skip must not flood the worker log.
@@ -50076,7 +50153,7 @@ async function flushPending(): Promise<void> {
           antigravityEligibilityRecovery.clearArmedWrite();
         }
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
-          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
+          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck, result.pasteUnconfirmed);
           if (deliveryQuarantine) inflightInputs.forget(item);
         }
         if (structuredQuarantineHandoffPending) {
@@ -69744,6 +69821,7 @@ function publishLocalProcessAttestation(
     ...(cliInstallEntry ? { cliInstallEntry } : {}),
     ...(cliInstallAtSpawn ? { cliInstallAtSpawn } : {}),
     cliSpawnGeneration,
+    nativeWakeOwnerlessFence: true,
     ...(statuslineLaunchGen ? { statuslineLaunchGen } : {}),
     ...(opts.statuslineReattach ? { statuslineReattach: true } : {}),
     ...(cliPid && cliProcStart && opts.nativeStatusRelayWitness ? { nativeStatusRelayWitness: opts.nativeStatusRelayWitness } : {}),
@@ -73022,6 +73100,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'prompt_submitted': {
       const nativeWake = msg.nativeWake;
+      // Ownerless admission is an exact attempt property, not merely a missing
+      // turnId. The daemon can lag the worker's first origin publication, so
+      // fence the worker's own authority before readiness, hold or direct-submit
+      // side effects. This synchronous check is atomic with the handler below.
+      if (nativeWake?.ownerlessAdmission && activeTurnAuthority.snapshot()) {
+        send({ type: 'prompt_submitted_processed', requestId: nativeWake.requestId, disposition: 'stale' });
+        break;
+      }
       // This wake check was sent for the old owner. A delayed IPC must not
       // treat a successor's turn as an unrecognized local submit.
       if (nativeWake?.turnId && activeTurnAuthority.snapshot()?.turnId && !activeTurnAuthority.matches(nativeWake)) {
@@ -73029,6 +73115,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       const wasPromptReady = isPromptReady;
+      const compact = idleCompaction;
+      idleCompaction = undefined; // Only the first submission after maintenance can use this evidence.
       revokePromptReadiness();
       // Native origin alone does not make a task our own. The launching turn's
       // hold already knows the tasks it owns, before delivery is in JSONL.
@@ -73067,6 +73155,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             return turnId ? { turnId } : undefined;
           })();
       const directSubmit = !fromKeepalive && !submitted;
+      if (compact && wasPromptReady && directSubmit && !nativeWake && msg.fingerprint) {
+        recheckIdleCompactionSubmit(compact, now);
+      }
       // Provenance is independent of the ready→working screen edge: emit it for
       // real direct-submits so a direct-submit after a terminal whose
       // prompt_ready never fired still opens the daemon's live-work episode.

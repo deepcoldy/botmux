@@ -9,10 +9,12 @@ import {
   stripLeadingMentionNames,
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
+import { normalizePersonalSubstituteConfig } from '../src/core/personal-substitute-config.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { inboundPolicy, personalSubstituteInboundRoute, PlatformReadInboundSource, PluginInboundSource } from '../src/core/personal-substitute-inbound-source.js';
 import {
   parseImUserBridgeInboundMessage,
+  parseImUserBridgeInboundPollRequest,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
 } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
@@ -85,6 +87,51 @@ describe('owner questions received by the unified plugin', () => {
       anchor, chatId: 'oc_group', runtimeRoutingAnchor: anchor + '::personal-substitute:owner',
       substituteTrigger: { promptText: '查一下测试状态', sessionLane: 'owner',
         personalEvidence: { targetMentioned: false, sender } },
+    });
+  });
+
+  it('pins the bridge trigger disclosure to none for colleague DM and group despite legacy prefix', async () => {
+    const legacyWithPrefix = { ...legacy, disclosure: 'prefix' as const };
+    const resolveMode = () => composeEffectiveSubstituteMode('cli_target', legacyWithPrefix, {
+      enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: ['/botmux'],
+      transport: 'platform', inboundTransport: 'plugin', enableDm: true,
+      chatScope: 'allowlist', chats: ['oc_group', 'oc_dm'], ownerSendSignature: '',
+    }) as EffectivePersonalSubstituteMode;
+    const handle = vi.fn();
+    const inbound = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode,
+      ownsSession: () => false, handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), noteOwnerSpoke: vi.fn() },
+    });
+
+    const dm = message({
+      eventId: 'dm-disclosure', providerMessageId: '80010', openMessageId: 'om_dm_disclosure',
+      chatId: 'oc_dm', providerChatId: 'oc_dm', openChatId: 'oc_dm',
+      chatType: 'p2p', chatMode: 'direct', mentions: [], text: '/botmux hello',
+      sender: { openId: 'ou_guest', senderType: 'user', isSelf: false },
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_guest', isOwnerSelfChat: false, isExternal: false },
+    });
+    await inbound(dm, { nativeP2p: true, self: { openId: 'ou_owner' } });
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(handle.mock.calls[0][1]).toMatchObject({
+      substituteTrigger: expect.objectContaining({
+        disclosure: 'none',
+        personalSubstitute: true,
+        ownerPolicy: expect.objectContaining({ personal: true, ownerSendSignature: '' }),
+      }),
+    });
+
+    const group = message({
+      eventId: 'group-disclosure', providerMessageId: '80011', openMessageId: 'om_group_disclosure',
+    });
+    await inbound(group, { pluginId: 'bridge', self: { openId: 'ou_owner' } });
+    expect(handle).toHaveBeenCalledTimes(2);
+    expect(handle.mock.calls[1][1]).toMatchObject({
+      substituteTrigger: expect.objectContaining({
+        disclosure: 'none',
+        personalSubstitute: true,
+        ownerPolicy: expect.objectContaining({ personal: true, ownerSendSignature: '' }),
+      }),
     });
   });
 
@@ -897,6 +944,44 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     }
     expect(requests[0]?.effectivePolicy).toMatchObject({ groupScope: 'all_internal' });
     expect(requests[1]).not.toHaveProperty('effectivePolicy');
+  });
+
+  it.each([false, true])('binds bare self chat to the policy and pin of its actual poll (pinned=%s)', async pinned => {
+    const active = mode({ transport: 'platform', inboundTransport: 'plugin', chatScope: 'allowlist', enableDm: true,
+      chats: ['oc_self'], dmTriggerPrefixes: [], replyFormat: 'card' });
+    const handle = vi.fn();
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => active, ownsSession: () => false,
+      handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW, isPaused: () => false },
+    });
+    const self = { openId: 'ou_owner' };
+    const m = message({ text: 'question', chatId: 'oc_self', openChatId: 'oc_self', providerChatId: 'oc_self',
+      chatType: 'p2p', chatMode: 'direct', sender: { ...self, senderType: 'user', isSelf: true }, mentions: [],
+      ownerSelfChat: { chatId: 'oc_self', peerOpenId: self.openId } });
+    const requests: unknown[] = [];
+    const gateway = {
+      probeStatus: async () => ({ bridges: [{ pluginId: 'reader', ready: true, authenticated: true,
+        capabilities: ['status', 'inbound'], policy: {
+          ...inboundPolicy({ chatScope: 'allowlist', triggerPrefixes: [] }), hasSelfChat: pinned, excludedCount: 0 } }] }),
+      pollInbound: async (_: string, request: { effectivePolicy?: unknown }, opts: { signal: AbortSignal }) => {
+        requests.push(request.effectivePolicy);
+        if (requests.length === 1) return { ok: true, result: { self, cursor: 'next', messages: [m, m] } };
+        return new Promise(resolve => opts.signal.addEventListener('abort', () => resolve({ ok: false }), { once: true }));
+      },
+    } as unknown as ImUserBridgeGateway;
+    const poller = new PersonalSubstituteInboundPoller({ larkAppId: 'cli_target', gateway, deliver,
+      readConfig: () => active.personalSubstitute, enabledPluginIds: () => ['reader'] });
+    try {
+      poller.start();
+      await vi.waitFor(() => expect(requests).toHaveLength(2));
+      expect(requests[0]).toMatchObject({ dmTriggerPrefixes: [], dmRequirePrefix: false, allowChatIds: [] });
+      expect(handle).toHaveBeenCalledTimes(pinned ? 1 : 0);
+      if (pinned) expect(handle.mock.calls[0][1].substituteTrigger).toMatchObject({
+        sessionLane: 'owner', ownerPolicy: { replyFormat: 'card' },
+        personalEvidence: { bridge: { unprefixedRequest: true, reactionPluginId: 'reader' } },
+      });
+    } finally { await poller.stop(); }
   });
 
   it('resumes one acknowledged cursor through hot switches and suppresses repeated IDs across cold starts', async () => {
@@ -1757,10 +1842,50 @@ describe('PR #6013 long inbound text keeps full text for safety classification',
 });
 
 describe('inbound effective policy', () => {
+  it('keeps the effective scene lists independent when a reader understands only the union', () => {
+    expect(inboundPolicy({})).toMatchObject({
+      triggerPrefixes: ['/ai', '!ai'], groupRequirePrefix: true, dmRequirePrefix: true,
+    });
+    expect(inboundPolicy({ triggerPrefixes: [], dmRequirePrefix: true })).toMatchObject({
+      triggerPrefixes: [], groupRequirePrefix: false, dmRequirePrefix: false,
+    });
+    expect(inboundPolicy({ triggerPrefixes: ['old'], groupTriggerPrefixes: ['new'], dmRequirePrefix: false }))
+      .toMatchObject({ triggerPrefixes: ['new', 'old'], groupTriggerPrefixes: ['new'], dmTriggerPrefixes: ['old'],
+        groupRequirePrefix: true, dmRequirePrefix: false });
+    expect(inboundPolicy({ triggerPrefixes: ['old'], groupTriggerPrefixes: [], dmTriggerPrefixes: ['dm'] }))
+      .toMatchObject({ triggerPrefixes: ['dm'], groupTriggerPrefixes: [], dmTriggerPrefixes: ['dm'],
+        groupRequirePrefix: false, dmRequirePrefix: true });
+    expect(inboundPolicy({ enableDm: false, groupTriggerPrefixes: ['group'], dmTriggerPrefixes: ['dm'] }))
+      .toMatchObject({ triggerPrefixes: ['group'] });
+    expect(inboundPolicy({ enableGroup: false, dmTriggerPrefixes: [] }))
+      .toMatchObject({ triggerPrefixes: [], groupScope: 'disabled' });
+  });
+
+  it.each(['/ok', '/reject', '/cancel'])('keeps a legacy strict-saved %s prefix from breaking poll policy output', token => {
+    // Non-strict read preserves the historical value (strict saves now reject
+    // it); the policy boundary must sanitize it before the wire parser.
+    const hot = normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: [token, '/ai'], groupTriggerPrefixes: [token, '/ai'],
+      dmTriggerPrefixes: [token, '/ai'],
+    });
+    expect(hot?.triggerPrefixes).toEqual([token, '/ai']);
+    expect(() => normalizePersonalSubstituteConfig(hot, { strict: true })).toThrow('personalSubstitute_trigger_conflict');
+    const policy = inboundPolicy(hot!);
+    expect(policy.triggerPrefixes).toEqual(['/ai']);
+    expect(policy.groupTriggerPrefixes).toEqual(['/ai']);
+    expect(policy.dmTriggerPrefixes).toEqual(['/ai']);
+    expect(policy.groupRequirePrefix).toBe(true);
+    expect(policy.dmRequirePrefix).toBe(true);
+    expect(() => parseImUserBridgeInboundPollRequest({
+      platform: 'lark', sessionId: 's', since: 'now', waitSec: 20, effectivePolicy: policy,
+    })).not.toThrow();
+  });
+
   it.each([
-    [{ chatScope: 'all' as const }, 'all_internal', 'all_internal_human', undefined],
-    [{ chatScope: 'all' as const, enableDm: false }, 'all_internal', 'disabled', undefined],
-    [{ chatScope: 'allowlist' as const, chats: ['oc_group'] }, 'allowlist', 'all_internal_human', undefined],
+    [{ chatScope: 'all' as const }, 'all_internal', 'all_internal_human', []],
+    [{ chatScope: 'all' as const, enableDm: false }, 'all_internal', 'disabled', []],
+    [{ chatScope: 'allowlist' as const, chats: ['oc_group'] }, 'allowlist', 'all_internal_human', []],
     [{ chatScope: 'allowlist' as const, chats: ['oc_group'], enableDm: false },
       'allowlist', 'disabled', ['oc_group']],
   ] as const)('projects unified enableDm and chatScope without narrowing open DMs to the group allowlist',
@@ -1771,10 +1896,6 @@ describe('inbound effective policy', () => {
       });
       expect(policy.groupScope).toBe(groupScope);
       expect(policy.dmScope).toBe(dmScope);
-      if (allowChatIds) {
-        expect(policy.allowChatIds).toEqual(allowChatIds);
-      } else {
-        expect(policy).not.toHaveProperty('allowChatIds');
-      }
+      expect(policy.allowChatIds).toEqual(allowChatIds);
     });
 });

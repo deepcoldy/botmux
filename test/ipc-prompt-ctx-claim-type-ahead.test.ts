@@ -475,13 +475,17 @@ it('never sends a queued wake to its old worker after a replacement has refused 
   let retryRouteIndex = 0;
   const fixture = nativeWakeWorker(sessionId, index => (index === 0 ? undefined : 0), announceFirstSend);
   const { sent, sentAt } = fixture;
+  let secondRouteLookups = 0;
+  let retryLookups = 0;
   vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
     if (id === sessionId) {
-      if (awaitingSecondRoute) {
+      // The route snapshots the epoch before reading the body and refreshes the
+      // session afterwards. Release the fake clock only at that post-body lookup.
+      if (awaitingSecondRoute && ++secondRouteLookups === 2) {
         awaitingSecondRoute = false;
         announceSecondRoute();
       }
-      if (retryRoutesRemaining > 0) {
+      if (retryRoutesRemaining > 0 && ++retryLookups % 2 === 0) {
         retryRoutesRemaining -= 1;
         retryRoute[retryRouteIndex++]?.resolve();
       }

@@ -22,9 +22,12 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, t
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PROGRESS_REMINDER_SEC,
+  hasFixedSelfChatSignature,
+  requiresPersonalSubstitutePrefix,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteNativeGroupActive,
+  ownerBangChatAllowed,
   personalSubstituteScopeRejection,
   personalSubstituteTransport,
   tieredForScene,
@@ -225,6 +228,12 @@ function assertOwnerSendEnabled(
         throw new SubstituteOwnerSendError('native_owner_send_disabled');
       }
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
+      if (input.ownerPolicy.ownerBang) {
+        const id = input.ownerPolicy.personalOwner?.openId;
+        if (bridge || !id || boundOwner(targets) !== id || personal.ignoredSenderOpenIds?.includes(id)
+            || targets[0]?.unionId !== input.ownerPolicy.personalOwner?.unionId
+            || !ownerBangChatAllowed(personal, input.chatId)) throw new SubstituteOwnerSendError('not_enabled');
+      }
       if (personal.tieredAccessEnabled) {
         const owner = input.ownerPolicy.personalOwner;
         if (!personal.tieredAccessEnabled || !owner?.openId || boundOwner(targets) !== owner.openId
@@ -243,6 +252,14 @@ function assertOwnerSendEnabled(
         if (!owner?.unionId || !targets.some(t => !t.appId && t.unionId === owner.unionId
             && (!owner.openId || t.openId === owner.openId))) {
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
+        }
+        if (source.unprefixedRequest && (nativeDirect || source.prefixedRequest || !source.internal || !source.replyTarget
+            || !source.reactionPluginId || !source.senderOpenId || boundOwner(targets) !== owner.openId
+            || personal.allowExternal || requiresPersonalSubstitutePrefix(personal, source.chatType)
+            || (source.ownerSelfChat ? source.senderOpenId !== owner.openId || !hasFixedSelfChatSignature(personal)
+              || input.ownerPolicy.ownerSendSignature !== (personal.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE)
+              : source.senderOpenId === owner.openId || (source.chatType === 'p2p' && !source.p2pPeer)))) {
+          throw new SubstituteOwnerSendError('inbound_changed');
         }
         if (!nativeDirect && (source.p2pPeer
             || (source.chatType === 'p2p' && personal.enableDm !== false && !source.ownerSelfChat))) {
@@ -270,7 +287,7 @@ function assertOwnerSendEnabled(
       }
       for (const chatId of chatIds) {
         if (!isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
-            || (source && isPersonalSubstituteChatPaused(input.bot.larkAppId, chatId))) {
+            || ((source || input.ownerPolicy.ownerBang) && isPersonalSubstituteChatPaused(input.bot.larkAppId, chatId))) {
           throw new SubstituteOwnerSendError('not_enabled');
         }
       }

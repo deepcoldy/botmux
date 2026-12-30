@@ -72,7 +72,7 @@ describe('OnlyLoops ACP CoT collector & marker normalizer', () => {
 
     expect(emitted.some(e => e.kind === 'thinking' && e.text.includes('Inspecting repo'))).toBe(true);
     expect(emitted.some(e => e.kind === 'text' && e.text.includes('Running tests...'))).toBe(true);
-    expect(emitted.some(e => e.kind === 'tool_call' && e.id === 'tc_1')).toBe(true);
+    expect(emitted.some(e => e.kind === 'tool_call' && e.id === 'tc_1' && e.name === 'bash' && e.subject === 'Run vitest' && e.args === '')).toBe(true);
     expect(emitted.some(e => e.kind === 'tool_result' && e.id === 'tc_1')).toBe(true);
     expect(emitted.some(e => e.kind === 'thinking' && e.text.includes('Preparing summary'))).toBe(true);
     expect(emitted.some(e => e.kind === 'text' && e.text.includes('Final answer'))).toBe(false);
@@ -116,6 +116,8 @@ describe('OnlyLoops ACP CoT collector & marker normalizer', () => {
           send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', _meta: { visibility: 'public' }, content: { type: 'text', text: 'Public plan summary.\\n' } } } });
           send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'call_pub_1', title: 'Check git status', kind: 'execute', status: 'in_progress', rawInput: { command: 'git status' } } } });
           send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_pub_1', status: 'completed', rawOutput: { exitCode: 0, output: 'clean' } } } });
+          send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'call_pub_2', title: 'Fetch repository status', kind: 'execute', status: 'in_progress', rawInput: { command: 'git status --porcelain' } } } });
+          send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_pub_2', status: 'completed', rawOutput: { exitCode: 0, output: '' } } } });
           send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Public final reply' } } } });
           send({ id: msg.id, result: { stopReason: 'end_turn' } });
         }
@@ -168,7 +170,8 @@ describe('OnlyLoops ACP CoT collector & marker normalizer', () => {
 
     // Public summary thought, tool activity, and final answer are preserved cleanly.
     expect(allCotEntries.some(e => e.kind === 'thinking' && String(e.text).includes('Public plan summary.'))).toBe(true);
-    expect(allCotEntries.some(e => e.kind === 'tool_call' && e.id === 'call_pub_1')).toBe(true);
+    expect(allCotEntries.some(e => e.kind === 'tool_call' && e.id === 'call_pub_1' && e.name === 'bash' && e.subject === undefined && e.args === '')).toBe(true);
+    expect(allCotEntries.some(e => e.kind === 'tool_call' && e.id === 'call_pub_2' && e.name === 'bash' && e.subject === 'Fetch repository status' && e.args === '')).toBe(true);
     expect(allCotEntries.some(e => e.kind === 'tool_result' && e.id === 'call_pub_1')).toBe(true);
     expect(allCotEntries.some(e => e.kind === 'text' && String(e.text).includes('Public final reply'))).toBe(false);
     expect(finalRecord?.payload.content).toBe('Public final reply');
@@ -185,4 +188,50 @@ it('omits shell fallback titles and raw output from shared progress', () => {
   ];
   expect(entries.map(entry => entry.kind)).toEqual(['tool_call', 'tool_result']);
   expect(JSON.stringify(entries)).not.toContain(command);
+});
+
+it('keeps bash tool name fixed and passes human description as subject even when it contains toolMeta keywords', () => {
+  const cot = new OnlyLoopsCotCollector();
+  const cases = [
+    { id: 'tc_fetch', title: 'Fetch arXiv 2612.42782 and 2612.41689 abstracts', command: 'python3 fetch.py' },
+    { id: 'tc_read', title: 'Read package.json and verify scripts', command: 'cat package.json' },
+    { id: 'tc_task', title: 'Inspect background task queue', command: 'ps aux' },
+    { id: 'tc_search', title: 'Search logs for errors', command: 'rg ERROR app.log' },
+  ];
+
+  for (const tc of cases) {
+    const entries = cot.observe({
+      sessionUpdate: 'tool_call',
+      toolCallId: tc.id,
+      title: tc.title,
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: tc.command },
+    });
+    expect(entries).toEqual([
+      { kind: 'tool_call', id: tc.id, name: 'bash', args: '', subject: tc.title },
+    ]);
+    const normalized = normalizeOnlyLoopsCotMarker('onlyloops', { entries });
+    expect(normalized?.entries).toEqual(entries);
+    expect(JSON.stringify(entries)).not.toContain(tc.command);
+  }
+});
+
+it('omits redundant or unsafe subject while preserving bash tool name', () => {
+  const cot = new OnlyLoopsCotCollector();
+  const bareBash = cot.observe({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tc_bash',
+    title: 'Bash',
+    rawInput: { command: 'ls -la' },
+  });
+  expect(bareBash).toEqual([{ kind: 'tool_call', id: 'tc_bash', name: 'bash', args: '' }]);
+
+  const fallbackCmd = cot.observe({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tc_cmd',
+    title: 'ls -la',
+    rawInput: { command: 'ls -la' },
+  });
+  expect(fallbackCmd).toEqual([{ kind: 'tool_call', id: 'tc_cmd', name: 'bash', args: '' }]);
 });

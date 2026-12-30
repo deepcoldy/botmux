@@ -375,10 +375,14 @@ it.each([undefined, 'om_shared_root'])('separates legacy native chat continuity 
   expect(state.execute).toHaveBeenCalledTimes(2);
 });
 
-it('uses the approval workflow for internal human DMs even when groups are not tiered', async () => {
+it.each([false, true])('requires individual approval for internal DMs without group tiering (bare=%s)', async bare => {
   state.humanDm = true;
   state.live = false;
   const { data, ctx } = peerQuestion();
+  if (bare) {
+    ctx.substituteTrigger!.personalEvidence!.bridge!.unprefixedRequest = true;
+    ctx.substituteTrigger!.ownerPolicy!.personalBridge!.source!.unprefixedRequest = true;
+  }
   expect(await handleTieredTurn(data, ctx, async () => undefined, false)).toBe(true);
   expect(state.ask).toHaveBeenCalledOnce();
   expect(state.answer).not.toHaveBeenCalled();
@@ -387,6 +391,7 @@ it('uses the approval workflow for internal human DMs even when groups are not t
     messageId: 'om_command', createdAt: Date.now() + 1, decision: 'approve', openId: 'ou_owner', senderType: 'user' })).toBe(false);
   expect(await approve()).toBe(true);
   await vi.waitFor(() => expect(state.answer).toHaveBeenCalledOnce());
+  expect(await approve()).toBe(false);
   expect(state.execute).toHaveBeenCalledOnce();
   expect(state.answer.mock.calls[0][0]).toMatchObject({ phase: 'final', target: { mode: 'thread', rootMessageId: ctx.messageId } });
   expect(state.botLookup).not.toHaveBeenCalled();

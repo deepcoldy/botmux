@@ -10,6 +10,7 @@
  * callers, mirroring the ordinary-turn-recovery split.
  */
 import type { CodexAppTurnInput, FailedTurnRecord, LarkAttachment, TrustedCaller } from '../types.js';
+import { noteRecoveredRemoteTurnClear } from './durable-primary-turn-admission.js';
 import {
   sameAntigravityTranscriptWriteBoundary,
   type CliUsageLimitState,
@@ -27,6 +28,7 @@ export function clearRecoveredRemoteTurnMarker(
 ): boolean {
   const record = session.lastFailedTurn;
   if (!record?.recoveredRemoteTurn || (turnId !== undefined && record.turnId !== turnId)) return false;
+  noteRecoveredRemoteTurnClear(session);
   const next = { ...record };
   delete next.recoveredRemoteTurn;
   session.lastFailedTurn = next;

@@ -285,6 +285,7 @@ export interface TurnParticipant {
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
 export interface SubstituteOwnerTurnPolicy {
+  ownerBang?: true;
   /** True only for the machine-wide personal-substitute path. */
   personal: boolean;
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
@@ -319,6 +320,8 @@ export interface SubstituteOwnerTurnPolicy {
       replyTarget?: FrozenSessionReplyTarget;
       /** Only directly authored, authenticated questions with a configured prefix. */
       prefixedRequest?: true;
+      /** Authenticated plugin request explicitly permitted without a prefix. */
+      unprefixedRequest?: true;
       /** Native private-Bot intake remains independent from the owner-send transport. */
       nativeP2p?: true;
       /** Direct user-token group intake; the Bot is not a chat member. */
@@ -570,6 +573,28 @@ export interface PrincipalLaneQueuedTurn {
   codexAppReceiveSteer?: true;
   codexAppSubstituteKey?: string;
   dispatchState?: 'queued' | 'attempting';
+  /** Durable per-turn notification state for a retryable execution-capacity
+   * refusal. Retained after delivery so retries and daemon restarts never post
+   * the same turn's notice again. */
+  capacityRejectionNotice?: {
+    version: 1;
+    reason: string;
+    detectedAt: string;
+    noticePending: boolean;
+  };
+}
+
+/** Durable owner-visible terminal notice for a principal-lane turn refused by
+ * execution capacity before worker dispatch. The exact attempting head is
+ * removed in the same transaction; only this notice is retried after restart. */
+export interface PrincipalLaneCapacityRejectionNotice {
+  version: 1;
+  id: string;
+  turnId: string;
+  caller?: TrustedCaller;
+  reason: string;
+  detectedAt: string;
+  noticePending: true;
 }
 
 /** Durable owner-visible terminal notice for a principal-lane turn that
@@ -937,6 +962,9 @@ export interface Session {
   principalLaneQueuedTurns?: PrincipalLaneQueuedTurn[];
   /** Pending notices are deliberately separate from the runnable FIFO. */
   principalLaneDispatchUnknownNotices?: PrincipalLaneDispatchUnknownNotice[];
+  /** Terminal pre-dispatch capacity refusals, retained only until their exact
+   * owner notification has been delivered. */
+  principalLaneCapacityRejectionNotices?: PrincipalLaneCapacityRejectionNotice[];
   /**
    * Permanent fact that this legacy TMates session was closed locally while its
    * remote run(s) could not be cancelled by this version. Unlike the pending
@@ -2305,6 +2333,7 @@ export interface SubstituteTriggerIdentity {
 }
 
 export interface PersonalSubstituteTurnEvidence {
+  ownerBang?: true;
   chatType: 'group' | 'p2p';
   targetMentioned: boolean;
   /** Immutable inbound message ID for persisted owner-echo evidence. */
@@ -2328,6 +2357,9 @@ export interface PersonalSubstituteTurnEvidence {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
     prefixedRequest?: true;
+    unprefixedRequest?: true;
+    /** Native intake observed this exact self question before the plugin did. */
+    selfPresence?: { at: number; previous?: number };
     selfMentionAfterPrefix?: string;
     reactionPluginId?: string;
     ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
@@ -3343,7 +3375,7 @@ type DaemonToWorkerBase =
    *  identity of the prompt as the hook received it; `keyCandidates` optionally
    *  adds the one-layer `<pasted_content>`-unwrapped identity for candidate
    *  disambiguation in the worker's written-input ledger (raw first). */
-  | { type: 'prompt_submitted'; at?: number; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
+  | { type: 'prompt_submitted'; at?: number; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number; /** Daemon admitted this exact attempt with no live turn; the worker must fence any current authority before side effects. */ ownerlessAdmission?: true } }
   /** Kill the CLI and respawn it with --resume. `updateWorkingDir`（可选）
    *  用于角色切换的 cwd-move respawn：respawn 前把 worker 侧 lastInitConfig
    *  收敛到新目录，让 CLI 在新 cwd 冷启动（新 CLAUDE.md/记忆索引开场注入）
@@ -3966,6 +3998,9 @@ export type WorkerToDaemonBase =
       /** Monotonic per-worker CLI spawn counter. Late attestations from an
        * older spawn are rejected by the daemon handler. */
       cliSpawnGeneration?: number;
+      /** This worker fences ownerless native wakes against its own live
+       * authority before any readiness, hold or direct-submit side effect. */
+      nativeWakeOwnerlessFence?: true;
       /** Positive local evidence for the relay created by this exact spawn. */
       nativeStatusRelayWitness?: NativeStatusRelayWitness;
       /** Per-spawn statusline generation token injected as BOTMUX_STATUSLINE_GEN
