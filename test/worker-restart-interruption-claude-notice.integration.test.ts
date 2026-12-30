@@ -209,6 +209,14 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     w.showPrompt();
     await waitUntil(() => !!w.processInput(0)?.includes('behind the startup selector'), w.logs, 20_000);
     expect(w.processInput(0)).toContain('bqcj23cgb');
+    // The input log write and the `user_notify` IPC are separate async steps;
+    // under loaded shards the notice can land just after the input is visible
+    // (#6714). Wait for the turn-scoped notice before asserting the exact list.
+    await waitUntil(
+      () => w.notices().some(notice => notice.turnId === 'om_gated'),
+      w.logs,
+      EVENT_MS,
+    );
     expect(w.notices().map(notice => notice.turnId)).toEqual(['om_gated']);
   }, 70_000);
 

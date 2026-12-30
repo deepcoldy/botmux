@@ -10537,7 +10537,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     const previousDataDir = config.session.dataDir;
     try {
       config.session.dataDir = dataDir;
-      const { notePersonalSubstituteOwnerOutbound, beginPersonalCardPost } = await import('../src/services/personal-substitute-state-store.js');
+      const { notePersonalSubstituteOwnerOutbound, commitPersonalSubstituteOwnerOutbound, beginPersonalCardPost } = await import('../src/services/personal-substitute-state-store.js');
       const { personalReplyPayloads } = await import('../src/core/personal-substitute-card.js');
       const { shouldSilenceSubstituteHistoryMessage } = await import('../src/im/lark/event-dispatcher.js');
       setupBotState({ botOpenId: MY_OPEN_ID, botName: 'Demo', cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
@@ -10550,7 +10550,8 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       const card = (text: string) => personalReplyPayloads('card', text, 'AI').next().value!.content;
       const content = card('# 结论\n\n|项目|结果|\n|---|---|\n|回执|成功|\n\n## 详细说明\n合成明细');
       const chatId = 'oc_hall';
-      notePersonalSubstituteOwnerOutbound(MY_APP_ID, 'early', 'interactive', content, [chatId], { openId: USER_OPEN_ID });
+      const earlyEcho = notePersonalSubstituteOwnerOutbound(MY_APP_ID, 'early', 'interactive', content, [chatId], { openId: USER_OPEN_ID });
+      expect(commitPersonalSubstituteOwnerOutbound(earlyEcho)).toBe(true);
       const send = async (messageId: string, content: string, messageType = 'interactive', rootId?: string) => {
         const event = makeUserMessageEvent({ chatId, senderOpenId: USER_OPEN_ID, messageId, content, messageType, rootId });
         Object.assign(event.message, { create_time: String(Date.now()) });

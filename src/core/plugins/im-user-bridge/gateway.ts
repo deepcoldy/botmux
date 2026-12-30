@@ -248,11 +248,30 @@ function createAbortError(signal?: AbortSignal): Error {
   return new DOMException('timeout', 'AbortError');
 }
 
+// A provider can keep cancel() pending after the response is already
+// unusable. Cleanup must not replace the original failure or hold it forever.
+async function cancelWithinBudget(cancel: () => Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      cancel(),
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, 20);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {
+    // Cancellation is best effort, including synchronous failures.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function cancelResponseBodySafely(response: Response): Promise<void> {
   const body = response.body as (ReadableStream<Uint8Array> | null);
   if (!body || body.locked || cancelledResponseBodies.has(body)) return;
   cancelledResponseBodies.add(body);
-  await body.cancel().catch(() => {});
+  return cancelWithinBudget(() => body.cancel());
 }
 
 async function readResponseBytesLimited(
@@ -262,12 +281,12 @@ async function readResponseBytesLimited(
   tooLargeCode = 'plugin_im_user_bridge_media_too_large',
 ): Promise<Buffer> {
   if (signal?.aborted) {
-    await cancelResponseBodySafely(response);
+    void cancelResponseBodySafely(response);
     throw createAbortError(signal);
   }
   const contentLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await cancelResponseBodySafely(response);
+    void cancelResponseBodySafely(response);
     throw new Error(tooLargeCode);
   }
   const body = response.body;
@@ -280,7 +299,7 @@ async function readResponseBytesLimited(
   const triggerReaderCancel = () => {
     if (!cancelPromise) {
       cancelledResponseBodies.add(body);
-      cancelPromise = reader.cancel().catch(() => {});
+      cancelPromise = cancelWithinBudget(() => reader.cancel());
     }
     return cancelPromise;
   };
@@ -337,15 +356,7 @@ async function readResponseBytesLimited(
     if (signal?.aborted) {
       void triggerReaderCancel();
     }
-    if (cancelPromise) {
-      await Promise.race([
-        cancelPromise,
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 20);
-          timer.unref?.();
-        }),
-      ]);
-    }
+    if (cancelPromise) await cancelPromise;
     try {
       reader.releaseLock();
     } catch {

@@ -189,6 +189,7 @@ import {
   isPersonalSubstituteOwnerOutboundEcho,
   personalCardEchoStatus,
 } from '../../services/personal-substitute-state-store.js';
+import { isRecordedOwnerSendProvenance } from '../../services/owner-send-provenance-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
 import { replyP2pDeniedOnce } from '../../services/p2p-denied-reply.js';
@@ -11526,7 +11527,8 @@ export function createLarkEventDispatcherRuntime(
         && isAllowed
         && (!data.__durableRecovery || data.__durableRecovery.live === true)
         && message.message_type !== 'merge_forward'
-        && !getSessionGroup(chatId);
+        && !getSessionGroup(chatId)
+        && !isRecordedOwnerSendProvenance(config.session.dataDir, chatId, message, sender, Date.now(), larkAppId);
       if (humanBotRoundResetEligible) {
         try {
           const resetTarget = resolveHumanBotRoundResetTarget(message, () => {

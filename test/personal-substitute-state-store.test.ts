@@ -12,6 +12,7 @@ import {
   notePersonalSubstituteOwnerMessageAliases,
   isPersonalSubstituteOwnerMessage,
   notePersonalSubstituteOwnerOutbound,
+  commitPersonalSubstituteOwnerOutbound,
   isPersonalSubstituteOwnerOutboundEcho,
 } from '../src/services/personal-substitute-state-store.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -32,6 +33,11 @@ function outboundEvent(content: string, createTime: string | null = String(NOW),
 }
 function outboundPost(text: string, title = '') {
   return JSON.stringify({ zh_cn: { title, content: [[{ tag: 'text', text }]] } });
+}
+
+function noteCommittedPersonal(...args: Parameters<typeof notePersonalSubstituteOwnerOutbound>): void {
+  const handle = notePersonalSubstituteOwnerOutbound(...args);
+  expect(commitPersonalSubstituteOwnerOutbound(handle)).toBe(true);
 }
 
 describe('personal substitute per-chat state store', () => {
@@ -61,8 +67,8 @@ describe('personal substitute per-chat state store', () => {
     const event = { ...outboundEvent(content, String(NOW), 'oc_open'), message_type: 'interactive' };
     const matches = (value: string) =>
       isPersonalSubstituteOwnerOutboundEcho('cli_a', { ...event, content: value }, OUTBOUND_SENDER);
-    notePersonalSubstituteOwnerOutbound('cli_a', 'legacy', 'post', outboundPost('legacy'), ['oc_1'], { openId: 'ou_owner' }, NOW);
-    notePersonalSubstituteOwnerOutbound('cli_a', 'card', 'interactive', content,
+    noteCommittedPersonal('cli_a', 'legacy', 'post', outboundPost('legacy'), ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'card', 'interactive', content,
       ['oc_1', 'oc_open'], { openId: 'ou_owner' }, NOW);
     const persisted = readFileSync(join(dir, 'personal-substitute-state.json'), 'utf8');
     expect(persisted).not.toContain('合成');
@@ -161,8 +167,8 @@ describe('personal substitute per-chat state store', () => {
   it('isolates pre-POST evidence by Bot even when request IDs collide', () => {
     const a = outboundPost('answer A');
     const b = outboundPost('answer B');
-    notePersonalSubstituteOwnerOutbound('cli_a', 'shared-request', 'post', a, ['oc_1'], { openId: 'ou_owner' }, NOW);
-    notePersonalSubstituteOwnerOutbound('cli_b', 'shared-request', 'post', b, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'shared-request', 'post', a, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_b', 'shared-request', 'post', b, ['oc_1'], { openId: 'ou_owner' }, NOW);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(a), OUTBOUND_SENDER)).toBe(true);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(b), OUTBOUND_SENDER)).toBe(false);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_b', outboundEvent(a), OUTBOUND_SENDER)).toBe(false);
@@ -177,7 +183,7 @@ describe('personal substitute per-chat state store', () => {
       { style: [], user_name: 'Demo', tag: 'at', user_id: 'ou_bot' },
       { text: 'answer', style: [], tag: 'text' },
     ]], title: 'title' });
-    notePersonalSubstituteOwnerOutbound('cli_a', 'canonical', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'canonical', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(inbound), OUTBOUND_SENDER)).toBe(true);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(inbound, null), OUTBOUND_SENDER)).toBe(false);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(inbound, String(NOW - 1_000)), OUTBOUND_SENDER)).toBe(true);
@@ -214,7 +220,7 @@ describe('personal substitute per-chat state store', () => {
       },
     };
     const mentions = [{ key: '@_user_1', id: { open_id: 'ou_target', union_id: 'on_target', user_id: 'target-user' } }];
-    notePersonalSubstituteOwnerOutbound('cli_a', 'get-projection', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'get-projection', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
     // The original WS body and the GET compatibility projection are both valid.
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(outgoing), OUTBOUND_SENDER)).toBe(true);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(projected), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(true);
@@ -261,7 +267,7 @@ describe('personal substitute per-chat state store', () => {
       },
     };
     const mentions = [{ key: '@_user_1', id: { open_id: 'ou_target', union_id: 'on_target' } }];
-    notePersonalSubstituteOwnerOutbound('cli_a', 'markdown-get', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'markdown-get', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a',
       outboundEvent(JSON.stringify(projected), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(true);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a',
@@ -281,13 +287,13 @@ describe('personal substitute per-chat state store', () => {
       body: 'literal <at user_id="ou_fake">not-a-mention</at>', signature: '',
     }).content;
     const projected = JSON.stringify({ content: [[{ tag: 'text', text: 'literal <at user_id="ou_fake">not-a-mention</at>' }]] });
-    notePersonalSubstituteOwnerOutbound('cli_a', 'encoded-literal-at', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'encoded-literal-at', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(projected), OUTBOUND_SENDER)).toBe(true);
   });
 
   it('settles body evidence with durable message IDs', () => {
     const content = outboundPost('answer');
-    notePersonalSubstituteOwnerOutbound('cli_a', 'accepted', 'post', content, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'accepted', 'post', content, ['oc_1'], { openId: 'ou_owner' }, NOW);
     notePersonalSubstituteOwnerMessageAliases('cli_a', ['oc_1'], ['om_owner'], NOW, 'accepted');
     expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_owner')).toBe(true);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(content), OUTBOUND_SENDER)).toBe(false);
@@ -296,7 +302,7 @@ describe('personal substitute per-chat state store', () => {
   it('heals a pending provider ID and clears its body evidence in the same mutation', () => {
     const content = outboundPost('answer');
     const path = join(dir, 'personal-substitute-state.json');
-    notePersonalSubstituteOwnerOutbound('cli_a', 'heal-receipt', 'post', content, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'heal-receipt', 'post', content, ['oc_1'], { openId: 'ou_owner' }, NOW);
     rmSync(path, { force: true });
     mkdirSync(path);
     expect(() => notePersonalSubstituteOwnerMessageAliases(
@@ -314,7 +320,7 @@ describe('personal substitute per-chat state store', () => {
     const path = join(dir, 'personal-substitute-state.json');
     const chats = ['oc_provider', 'oc_open'];
     const messages = ['om_provider', 'om_open'];
-    notePersonalSubstituteOwnerOutbound('cli_a', 'batch-heal', 'post', content, chats, { openId: 'ou_owner' }, NOW);
+    noteCommittedPersonal('cli_a', 'batch-heal', 'post', content, chats, { openId: 'ou_owner' }, NOW);
     rmSync(path, { force: true });
     mkdirSync(path);
     expect(() => notePersonalSubstituteOwnerMessageAliases(
@@ -339,7 +345,7 @@ describe('personal substitute per-chat state store', () => {
 
   it('keeps the newest same-millisecond request when pruning each Bot outbox', () => {
     for (let i = 0; i < 33; i++) {
-      notePersonalSubstituteOwnerOutbound('cli_a', `request-${i}`, 'post', outboundPost(`answer-${i}`), ['oc_1'], { openId: 'ou_owner' }, NOW);
+      noteCommittedPersonal('cli_a', `request-${i}`, 'post', outboundPost(`answer-${i}`), ['oc_1'], { openId: 'ou_owner' }, NOW);
     }
     const persisted = JSON.parse(readFileSync(join(dir, 'personal-substitute-state.json'), 'utf-8'));
     expect(Object.keys(persisted.ownerOutbox.cli_a)).toHaveLength(32);
@@ -432,9 +438,9 @@ describe('personal substitute per-chat state store', () => {
 
   it('ignores outbound evidence with an empty request id or no routable chat', () => {
     const content = outboundPost('guarded');
-    notePersonalSubstituteOwnerOutbound('cli_a', '', 'text', JSON.stringify({ text: 'guarded' }), ['oc_1']);
-    notePersonalSubstituteOwnerOutbound('cli_a', 'req-no-chat', 'post', content, []);
-    notePersonalSubstituteOwnerOutbound('cli_a', 'req-blank-chat', 'post', content, ['   ']);
+    noteCommittedPersonal('cli_a', '', 'text', JSON.stringify({ text: 'guarded' }), ['oc_1']);
+    noteCommittedPersonal('cli_a', 'req-no-chat', 'post', content, []);
+    noteCommittedPersonal('cli_a', 'req-blank-chat', 'post', content, ['   ']);
     // The writer no-ops before mutation: no store file (and hence no poison) is created.
     expect(existsSync(join(dir, 'personal-substitute-state.json'))).toBe(false);
     expect(isPersonalSubstituteOwnerOutboundEcho(

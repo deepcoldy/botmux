@@ -290,7 +290,7 @@ describe('native private-Bot P2P final delivery', () => {
     expect(content.zh_cn.content[1][0]).toMatchObject({ tag: 'md', text: '> 本条消息由AI回答' });
     expect(options.headers.authorization).toBe('Bearer fixture-user-token');
     expect(deps.noteOutbound).toHaveBeenCalledWith(
-      APP, 'native-final-request', 'post', body.content, ['oc_direct'], OWNER, expect.any(Number),
+      APP, 'native-final-request', 'post', body.content, ['oc_direct'], OWNER, expect.any(Number), undefined, expect.any(String),
     );
     expect(effectHooks.providerRequestStarted).toHaveBeenCalledWith(expect.objectContaining({
       provider: 'lark-send-as-user', providerUuid: body.uuid,
