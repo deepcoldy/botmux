@@ -15,7 +15,8 @@ export function reminderEligible(policy?: SubstituteOwnerTurnPolicy): boolean {
       || !source || !audience || (!source.prefixedRequest && source.nativeP2p !== true)
       || !source.replyTarget || !source.chatId || !source.senderOpenId) return false;
   if (source.nativeP2p === true) {
-    return audience === 'internal' && source.chatType === 'p2p' && source.chatMode === 'direct' && !source.p2pPeer;
+    return audience === 'internal' && source.chatType === 'p2p' && source.chatMode === 'direct' && matchesPersonalPeer(
+      source.p2pPeer, source.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat);
   }
   if (source.chatType === 'group') return audience === 'internal' && !source.ownerSelfChat && !source.p2pPeer;
   if (source.ownerSelfChat && source.senderOpenId === owner.openId && !source.p2pPeer) return audience === 'internal';

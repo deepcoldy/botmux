@@ -3157,7 +3157,7 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstituteDmRules': 'Direct-message rules',
   'settings.personalSubstituteDmRulesHelp': 'When enabled, all human DMs are covered—no scope or Open ID entry is required. External contacts follow “Allow external contacts and groups”; use Advanced options to exclude people or chats. Platform mode automatically uses private-Bot intake; its three zero-approval read/reaction scopes and authorization state appear below.',
   'settings.personalSubstituteDmPrefixes': 'DM trigger prefixes',
-  'settings.personalSubstituteDmPrefixesHelp': 'Used only for DMs. An empty list allows colleagues to omit a prefix; the owner’s own native DMs always require a valid prefix. Legacy configurations fall back to the original shared prefixes.',
+  'settings.personalSubstituteDmPrefixesHelp': 'Used only for DMs. Native self-chat and colleague requests require a valid prefix. An empty list disables these triggers. Legacy configurations use the shared prefixes.',
   'settings.personalSubstituteNativeP2p': 'Enable native private-Bot DM substitute',
   'settings.personalSubstituteNativeP2pHelp': 'Polling starts only after this explicit opt-in and the on-demand authorization below. Cold start records the current watermark instead of replaying DM history; disabling stops local polling.',
   'settings.personalSubstituteNativeP2pNoCards': 'Native DM sends no Bot streaming/progress card. Final answers are signed post replies sent as the owner.',

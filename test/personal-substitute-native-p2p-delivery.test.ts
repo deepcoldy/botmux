@@ -11,6 +11,10 @@ import {
   startTurnReceivedReaction,
   streamingCardDisabledFor,
 } from '../src/core/turn-reaction-receipt.js';
+import { beginReplyTargetTurn, resolveSessionReplyTarget } from '../src/core/reply-target.js';
+import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
+import { hasNativeP2pSettlement } from '../src/services/session-store.js';
+import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { registerBot } from '../src/bot-registry.js';
 import {
   PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
@@ -63,6 +67,7 @@ const platformOwnerPolicy: SubstituteOwnerTurnPolicy = {
     source: {
       chatType: 'p2p', chatMode: 'direct', messageId: 'om_trigger', chatId: 'oc_direct',
       senderOpenId: 'ou_native_peer', internal: true, nativeP2p: true,
+      p2pPeer: { chatId: 'oc_direct', peerOpenId: 'ou_native_peer', isOwnerSelfChat: false, isExternal: false },
       replyTarget: { mode: 'quote', rootMessageId: 'om_trigger' },
     },
   },
@@ -79,6 +84,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  outputDeliveryJournal(directory, APP).close();
   if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
   else process.env.SESSION_DATA_DIR = previousDataDir;
   rmSync(directory, { recursive: true, force: true });
@@ -135,6 +141,54 @@ function nativeDs(policy: SubstituteOwnerTurnPolicy = ownerPolicy): DaemonSessio
 }
 
 describe('native private-Bot P2P final delivery', () => {
+  it('uses the frozen native DM choice for session fallback despite the group quote flag', () => {
+    const ds = nativeDs();
+    for (const target of [{ mode: 'quote', rootMessageId: 'om_trigger' }, { mode: 'plain', chatId: 'oc_direct' }] as const) {
+      const policy = structuredClone(platformOwnerPolicy);
+      policy.personalBridge!.source!.replyTarget = target;
+      beginReplyTargetTurn(ds, 'om_trigger', target.mode, undefined, {
+        quoteOnly: target.mode !== 'quote', substitute: true, substituteReplyAsOwner: true, substituteOwnerPolicy: policy,
+      });
+      expect(resolveSessionReplyTarget(ds, target.mode)).toEqual(target);
+    }
+  });
+
+  it.each([true, false])('keeps a private owner reply on its frozen thread (confirmed %s)', async confirmed => {
+    const store = new PersonalSubstituteNativeP2pStore(directory);
+    store.ensureOwner(APP, OWNER.openId, 0, Date.now());
+    const post = vi.fn(async (_url: string, _body: unknown) => confirmed
+      ? { status: 200, json: { code: 0, data: { message_id: 'om_answer', thread_id: 'omt_reply' } } }
+      : { status: 503, json: { code: 1 } });
+    const target = { mode: 'thread', rootMessageId: 'om_trigger' } as const;
+    const source = { ...platformOwnerPolicy.personalBridge!.source!, senderOpenId: OWNER.openId,
+      ownerSelfChat: true as const, replyTarget: target,
+      p2pPeer: { chatId: 'oc_direct', peerOpenId: OWNER.openId, isOwnerSelfChat: true, isExternal: false } };
+    const input = {
+      bot, global: { ...globalConfig, personalSubstitute: {
+        ...globalConfig.personalSubstitute, dmReplyMode: 'thread' as const,
+      } },
+      sessionId: 'sess_native', chatId: 'oc_direct', target, text: 'answer',
+      ownerPolicy: { ...ownerPolicy, personalBridge: { ...ownerPolicy.personalBridge, source } },
+      privateBot: privateBotDeps(post), clientRequestId: 'native-thread',
+    };
+    await expect(sendSubstituteOwnerFinal({ ...input, target: { ...target, rootMessageId: 'om_wrong' } }))
+      .rejects.toThrow('reply_target_mismatch');
+    for (let i = 0; i < 2; i++) {
+      const result = sendSubstituteOwnerFinal({ ...input, clientRequestId: 'request-' + i });
+      if (confirmed) await expect(result).resolves.toEqual({ messageId: 'om_answer' });
+      else await expect(result).rejects.toMatchObject({ uncertain: true });
+    }
+    expect(post).toHaveBeenCalledOnce();
+    expect(post.mock.calls[0][0]).toContain('/messages/om_trigger/reply');
+    expect(post.mock.calls[0][1]).toMatchObject({ reply_in_thread: true });
+    expect(hasNativeP2pSettlement(APP, 'oc_direct', 'om_answer', directory)).toBe(confirmed);
+    const tracked = store.trackedThreads(APP, OWNER.openId);
+    if (confirmed) expect(tracked).toMatchObject([{ thread: {
+      chatId: 'oc_direct', rootMessageId: 'om_trigger', threadId: 'omt_reply',
+    } }]);
+    else expect(tracked).toEqual([]);
+  });
+
   it('sends a signed Markdown post reply as the owner and suppresses its exact echo', async () => {
     let deps!: OwnerBotUserDeps;
     const post = vi.fn(async (_url: string, body: any) => {

@@ -13,6 +13,7 @@
  *   `echo_evidence_unavailable`，防止回复被轮询器重新识别为问题；
  * - 任何结果/日志都不携带 token、密钥或提供商响应正文。
  */
+import { isNativeTopicId } from './native-topic-id.js';
 import type { BotConfig } from '../bot-registry.js';
 import { createHash } from 'node:crypto';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
@@ -120,7 +121,7 @@ export interface OwnerBotUserSendFailure {
 }
 
 export type OwnerBotUserSendOutcome =
-  | { ok: true; messageId: string }
+  | { ok: true; threadId?: string; messageId: string }
   | OwnerBotUserSendFailure;
 
 export interface AddOwnerReactionViaPrivateBotInput {
@@ -452,7 +453,10 @@ export async function sendOwnerTextViaPrivateBot(
   }
   const data = responseRecord(rec.data);
   return typeof data?.message_id === 'string' && data.message_id.length > 0
-    ? { ok: true, messageId: data.message_id }
+    ? {
+        ok: true, messageId: data.message_id,
+        ...(target.replyInThread && isNativeTopicId(data.thread_id) ? { threadId: data.thread_id } : {}),
+      }
     : { ok: false, code: 'lark_invalid_response', providerAttempted: true };
 }
 

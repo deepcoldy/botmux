@@ -3161,7 +3161,7 @@ export const zh = {
   'settings.personalSubstituteDmRules': '私聊规则',
   'settings.personalSubstituteDmRulesHelp': '开启后覆盖全部人类私聊，无需选择范围或填写 Open ID；外部对象由「允许外部联系人与群」控制，需要排除对象时请使用高级选项。平台模式自动使用私有 Bot 原生收件，下方列出三项零审批读取/表情权限与授权状态。',
   'settings.personalSubstituteDmPrefixes': '私聊触发前缀',
-  'settings.personalSubstituteDmPrefixesHelp': '仅私聊使用。留空表示同事消息允许无前缀触发；机主本人的原生私聊始终必须带有效前缀。旧配置未拆分时自动沿用原共享前缀。',
+  'settings.personalSubstituteDmPrefixesHelp': '仅私聊使用。原生私聊中的自聊和同事请求都需要有效前缀。留空会停用这类触发。旧配置沿用共享前缀。',
   'settings.personalSubstituteNativeP2p': '启用私有 Bot 原生私聊分身',
   'settings.personalSubstituteNativeP2pHelp': '显式开启且完成下方按需授权后才启动。冷启动只记录当前水位线，不回放历史私聊；关闭后停止本机轮询。',
   'settings.personalSubstituteNativeP2pNoCards': '原生私聊不发送 Bot 流式/进度状态卡；最终答复以本人身份发送带签名的引用 post 消息。',

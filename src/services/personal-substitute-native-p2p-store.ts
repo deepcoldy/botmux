@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isNativeTopicId } from '../core/native-topic-id.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
@@ -12,12 +13,27 @@ import {
 const STORE_SCHEMA_VERSION = 1;
 const MAX_OWNERS_PER_BOT = 16;
 const MAX_CHATS_PER_OWNER = 200;
+const MAX_TRACKED_THREADS_PER_OWNER = 64;
+const THREAD_TTL_MS = 7 * 24 * 60 * 60_000;
+const MAX_THREAD_SETTLED_IDS = 100;
+
+export type NativeP2pThread = {
+  chatId: string;
+  rootMessageId: string;
+  /** Omitted only for a successful send awaiting a conclusive root lookup. */
+  threadId?: string;
+  lastActivityMs: number;
+  settled: string[];
+  pending?: string;
+};
 
 type SettledMessage = { id: string; createdAtMs: number };
 type PageContinuation = { pageToken: string; startTimeSec: number };
 export type NativeP2pChatMetadata = {
   chatId: string;
   isExternal: boolean;
+  peerType?: 'user';
+  peerOpenId?: string;
   chatName?: string;
   /** Native group discovery preserves topic routing across restart/continuation. */
   chatMode?: 'group' | 'topic';
@@ -38,6 +54,7 @@ type OwnerCursor = {
   /** Durable reset generation committed with this JSON owner. Legacy owners are 0. */
   resetGeneration?: number;
   chats: Record<string, ChatCursor>;
+  threads?: NativeP2pThread[];
 };
 type NativeP2pStoreDocument = { schemaVersion: 1; bots: Record<string, Record<string, OwnerCursor>> };
 
@@ -50,6 +67,35 @@ function validTimestamp(value: unknown): value is number {
 
 function validId(value: unknown): value is string {
   return typeof value === 'string' && ID_RE.test(value);
+}
+
+function peerMetadata(chat: Record<string, unknown>) {
+  return chat.peerType === 'user' && typeof chat.peerOpenId === 'string' && /^ou_[\w-]{1,125}$/.test(chat.peerOpenId)
+    ? { peerType: 'user' as const, peerOpenId: chat.peerOpenId } : {};
+}
+
+function normalizeThread(raw: unknown): NativeP2pThread {
+  const t = record(raw);
+  if (!t || !validId(t.chatId) || !t.chatId.startsWith('oc_')
+      || !validId(t.rootMessageId) || !/^om_[\w-]+$/.test(t.rootMessageId)
+      || (t.threadId !== undefined && (!isNativeTopicId(t.threadId) || !validId(t.threadId)))
+      || !validTimestamp(t.lastActivityMs) || !Array.isArray(t.settled) || !t.settled.every(validId)
+      || (t.pending !== undefined && !validId(t.pending))) throw new Error('invalid_native_p2p_thread');
+  return {
+    chatId: t.chatId, rootMessageId: t.rootMessageId, threadId: t.threadId,
+    lastActivityMs: t.lastActivityMs, settled: t.settled.slice(-MAX_THREAD_SETTLED_IDS), pending: t.pending,
+  };
+}
+
+function pruneThreads(owner: OwnerCursor, now: number): void {
+  if (!owner.threads) return;
+  const recent = owner.threads.filter(t => t.lastActivityMs >= now - THREAD_TTL_MS);
+  // Preserve round-robin order independently of LRU retention. Prefer work
+  // interrupted before settlement, but never exceed the per-owner bound.
+  const keep = new Set([...recent].sort((a, b) =>
+    Number(!!b.pending) - Number(!!a.pending) || b.lastActivityMs - a.lastActivityMs)
+    .slice(0, MAX_TRACKED_THREADS_PER_OWNER));
+  owner.threads = recent.filter(t => keep.has(t));
 }
 
 function validPageToken(value: unknown): value is string {
@@ -90,6 +136,7 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
   return {
     chatId,
     isExternal: chat.isExternal,
+    ...peerMetadata(chat),
     ...(typeof chat.chatName === 'string' && chat.chatName ? { chatName: chat.chatName } : {}),
     ...(chat.chatMode ? { chatMode: chat.chatMode } : {}),
     watermarkMs: chat.watermarkMs,
@@ -118,9 +165,11 @@ function pruneChats(
   const entries = Object.entries(owner.chats);
   if (entries.length <= MAX_CHATS_PER_OWNER) return;
   const pinned = entries.filter(([chatId, chat]) => interrupted(chat) || pinnedChatIds.has(chatId));
+  const tracked = new Set(owner.threads?.map(t => t.chatId));
   const dormant = entries.filter(([chatId, chat]) => !interrupted(chat) && !pinnedChatIds.has(chatId))
     .sort(([, left], [, right]) =>
-      Math.max(right.watermarkMs, right.lastDiscoveredAtMs ?? 0)
+      Number(tracked.has(right.chatId)) - Number(tracked.has(left.chatId))
+      || Math.max(right.watermarkMs, right.lastDiscoveredAtMs ?? 0)
       - Math.max(left.watermarkMs, left.lastDiscoveredAtMs ?? 0));
   const retained = new Set([
     ...pinned.map(([chatId]) => chatId),
@@ -160,6 +209,7 @@ function normalize(raw: unknown): NativeP2pStoreDocument {
         epoch: owner.epoch, baselineAtMs: owner.baselineAtMs,
         ...(owner.resetGeneration !== undefined ? { resetGeneration: owner.resetGeneration } : {}),
         chats,
+        ...(Array.isArray(owner.threads) ? { threads: owner.threads.map(normalizeThread) } : {}),
       };
     }
     bots[appId] = owners;
@@ -225,6 +275,7 @@ export class PersonalSubstituteNativeP2pStore {
       }
       // Migration/capacity pruning is a maintenance boundary, never a side
       // effect of cursor reads or settlement in the middle of a message page.
+      pruneThreads(owners[ownerOpenId], baselineAtMs);
       this.prune(larkAppId, ownerOpenId, owners[ownerOpenId], new Set());
       store.bots[larkAppId] = clampBot(owners);
     });
@@ -253,6 +304,8 @@ export class PersonalSubstituteNativeP2pStore {
     discoveredAtMs: number;
     /** Earlier pages from the same snapshot must survive later-page writes. */
     pinnedChatIds?: readonly string[];
+    /** Contradictory metadata must invalidate proof even outside the next window. */
+    revokedPeers?: ReadonlySet<string>;
   }): void {
     if (!validTimestamp(input.discoveredAtMs)) throw new Error('invalid_native_p2p_discovery');
     this.mutate(store => {
@@ -266,6 +319,8 @@ export class PersonalSubstituteNativeP2pStore {
         const existing = owner.chats[chat.chatId];
         if (existing) {
           existing.isExternal = chat.isExternal;
+          existing.peerType = chat.peerType;
+          existing.peerOpenId = chat.peerOpenId;
           existing.lastDiscoveredAtMs = input.discoveredAtMs;
           if (chat.chatName) existing.chatName = chat.chatName;
           else delete existing.chatName;
@@ -281,6 +336,13 @@ export class PersonalSubstituteNativeP2pStore {
           pending: [],
         };
       }
+      for (const chatId of input.revokedPeers ?? []) {
+        const chat = owner.chats[chatId];
+        if (chat) {
+          delete chat.peerType;
+          delete chat.peerOpenId;
+        }
+      }
       this.prune(input.larkAppId, input.ownerOpenId, owner, new Set([
         ...input.pinnedChatIds ?? [],
         ...input.chats.map(chat => chat.chatId),
@@ -292,9 +354,71 @@ export class PersonalSubstituteNativeP2pStore {
     return {
       chatId: chat.chatId,
       isExternal: chat.isExternal,
+      ...peerMetadata(chat),
       ...(chat.chatName ? { chatName: chat.chatName } : {}),
       ...(chat.chatMode ? { chatMode: chat.chatMode } : {}),
     };
+  }
+
+  /** Only the authorized poller can create an owner. A late send may enrich
+   * an existing epoch, never restore a disabled one or change a root binding. */
+  trackThread(appId: string, ownerId: string, epoch: number,
+    seed: Omit<NativeP2pThread, 'settled' | 'pending'>, now: number): boolean {
+    const next = normalizeThread({ ...seed, settled: [] });
+    return this.mutate(store => {
+      const owner = store.bots[appId]?.[ownerId];
+      if (!owner || owner.epoch !== epoch) return false;
+      const threads = owner.threads ??= [];
+      const existing = threads.find(t => t.rootMessageId === next.rootMessageId);
+      if (next.threadId && threads.some(t => t !== existing && t.threadId === next.threadId)) return false;
+      if (existing) {
+        if (existing.chatId !== next.chatId
+            || (existing.threadId && next.threadId && existing.threadId !== next.threadId)) return false;
+        existing.threadId ??= next.threadId;
+        existing.lastActivityMs = Math.max(existing.lastActivityMs, next.lastActivityMs);
+      } else {
+        // Give a new topic its first read immediately. Stable pruning also
+        // favors it over equally recent idle topics when the queue is full.
+        next.lastActivityMs = Math.max(next.lastActivityMs, now);
+        threads.unshift(next);
+      }
+      pruneThreads(owner, now);
+      return owner.threads!.includes(existing ?? next);
+    });
+  }
+
+  trackedThreads(appId: string, ownerId: string) {
+    const owner = this.owner(this.read(), appId, ownerId);
+    return (owner.threads ?? []).map(thread => {
+      const chat = owner.chats[thread.chatId];
+      return { thread, baselineAtMs: owner.baselineAtMs, chat: chat && this.metadata(chat) };
+    });
+  }
+
+  /** Rotate after a read or an isolated failure. Never advance the chat
+   * watermark from a thread. SQLite remains authoritative after eviction. */
+  updateThread(appId: string, ownerId: string, epoch: number, thread: NativeP2pThread,
+    action: 'rotate' | 'claim' | 'settle' | 'discard'): boolean {
+    return this.mutate(store => {
+      const owner = store.bots[appId]?.[ownerId];
+      if (!owner || owner.epoch !== epoch || !owner.threads) return false;
+      const index = owner.threads.findIndex(t => t.chatId === thread.chatId && t.rootMessageId === thread.rootMessageId);
+      if (index < 0) return false;
+      const current = owner.threads[index]!;
+      if (current.threadId !== thread.threadId) return false;
+      if (action === 'rotate') {
+        owner.threads.push(...owner.threads.splice(index, 1));
+      } else if (action === 'discard') {
+        if (!current.threadId) owner.threads.splice(index, 1);
+      } else {
+        current.pending = thread.pending;
+        if (action === 'settle') {
+          current.settled = thread.settled.slice(-MAX_THREAD_SETTLED_IDS);
+          current.lastActivityMs = Math.max(current.lastActivityMs, thread.lastActivityMs);
+        }
+      }
+      return true;
+    });
   }
 
   /** Interrupted ingress/page chains are never capacity-evicted. */

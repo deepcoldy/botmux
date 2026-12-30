@@ -360,8 +360,8 @@ export function evaluatePersonalSubstituteGate(
 
   // An owner-authored DM may be addressed to a colleague or Bot. Require
   // independent peer evidence, even for a trusted sender or an active duty.
-  // Authenticated native direct-P2P has its own REST sender evidence instead of
-  // plugin peer metadata; scope, sender, prefix, pause and trust checks still run.
+  // Native reads authenticate the peer from user-token chat metadata. Check it
+  // after prefix handling so ordinary owner speech still counts as presence.
   const nativeDirectP2p = input.chatType === 'p2p'
     && input.bridge?.nativeP2p === true && input.bridge.chatMode === 'direct';
   const nativeOwnerDm = nativeDirectP2p && isPersonalSubstituteNativeOwnerSender(mode, sender);
@@ -382,7 +382,7 @@ export function evaluatePersonalSubstituteGate(
       return denied('chat_not_allowed');
     }
   }
-  if (ownerDm || selfChat) {
+  if (!nativeDirectP2p && (ownerDm || selfChat)) {
     if (!selfChat || input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct'
         || input.bridge.external !== false || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
         || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
@@ -411,6 +411,13 @@ export function evaluatePersonalSubstituteGate(
   // Those messages always require explicit intent, even when guest DMs may omit
   // a prefix or the owner is otherwise trusted/in duty mode.
   if ((selfChat || humanDm || nativeOwnerDm) && !configuredPrefix?.text) return denied('prefix_required');
+  if (nativeDirectP2p && (input.bridge?.external !== false || input.bridge.forwarded
+      || input.bridge.leadingMention || input.hasAttachments || sender.senderType !== 'user'
+      || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
+      || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== senderOpenId))
+      || !matchesPersonalPeer(peer, input.chatId, senderOpenId, boundOwner(mode.targets), !!selfChat))) {
+    return denied('sender_ignored');
+  }
   if (input.chatType === 'group' && input.bridge && usesAllInternalGroups(config)) {
     // Unlisted groups require positive internal evidence and an authored
     // question even during duty hours or for otherwise trusted senders.

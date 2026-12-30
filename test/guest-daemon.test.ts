@@ -287,7 +287,7 @@ function peerQuestion(external = false, messageId = 'om_input', text = 'investig
   Object.assign(data.message, { chat_type: 'p2p', root_id: rootId, parent_id: undefined });
   const plan = nativeP2p ? planPersonalReplyForAdmission({
     enabled: true, targetBotAppId: state.app, tieredAccessEnabled: true, targets: [{ openId: 'ou_owner' }],
-    chatScope: 'all', enableDm: true, dmReplyMode: 'thread', transport: 'platform', inboundTransport: 'plugin',
+    chatScope: 'all', enableDm: true, transport: 'platform', inboundTransport: 'plugin',
   }, { chatId, messageId, chatType: 'p2p', chatMode: 'direct', rootMessageId: rootId }, { nativeP2p: true }) : undefined;
   Object.assign(ctx, { chatType: 'p2p', personalBridgeInbound: true, anchor: plan?.anchor ?? messageId,
     ...(plan ? { scope: plan.scope } : {}) });
@@ -344,8 +344,8 @@ it.each(['running', 'awaiting approval', 'disabled', 'cancelled'])('handles a pr
   }
 });
 
-it.each([undefined, 'om_shared_root'])('separates native chat continuity from per-question approval identity across restart (shared root: %s)', async rootId => {
-  state.humanDm = true;
+it.each([undefined, 'om_shared_root'])('separates legacy native chat continuity from per-question approval identity across restart (shared root: %s)', async rootId => {
+  state.allInternal = true;
   const first = peerQuestion(false, 'om_first', 'first write request', true, rootId);
   expect(first.ctx).toMatchObject({ anchor: first.ctx.chatId, scope: 'chat' });
   await handleTieredTurn(first.data, first.ctx, async () => undefined, false);

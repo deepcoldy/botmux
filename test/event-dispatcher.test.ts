@@ -12152,6 +12152,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         eventId: event.header.event_id, providerMessageId: messageId, openMessageId: messageId,
         chatId: event.message.chat_id, providerChatId: event.message.chat_id, openChatId: event.message.chat_id,
         chatType: 'p2p', chatMode: 'direct', isExternal: false,
+        p2pPeer: { chatId: event.message.chat_id, peerOpenId: USER_OPEN_ID, isOwnerSelfChat: false, isExternal: false },
         sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
         mentions: [], text, hasAttachments: false, createdAtMs: Number(event.message.create_time),
       }, {

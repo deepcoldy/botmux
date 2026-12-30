@@ -231,7 +231,7 @@ it('projects only authenticated leading self placeholders without changing the a
     expect(ctx.substituteTrigger.promptText).toBe(expected);
     expect(ctx.substituteTrigger.personalEvidence.gateText).toBe(text);
     expect(JSON.parse(event.message.content).text).toBe(text);
-    expect(ctx.anchor).toBe(m.chatId);
+    expect(ctx.anchor).toBe(m.rootMessageId);
   }
   expect(admit({ ...message(true), mentions: [self], text: 'ask @自己' })).toMatchObject({ ok: false, reason: 'empty_prompt' });
   expect(admit({ ...message(false), mentions: [self], text: 'ask @自己 你好' })).toMatchObject({ promptText: '@自己 你好' });
@@ -538,7 +538,7 @@ it('freezes the format and reaction source for every configured prefix but skips
   }
 });
 
-it('keeps native direct DMs chat-scoped, carries the exact peer into the queue and drops wrong-direction messages', async () => {
+it('isolates new native DM threads, carries the exact peer into the queue and drops wrong-direction messages', async () => {
   const handler = vi.fn();
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => mode(), ownsSession: () => false,
     handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
@@ -546,7 +546,7 @@ it('keeps native direct DMs chat-scoped, carries the exact peer into the queue a
   const nativeContext = { ...context, nativeP2p: true as const, ownerOutboundEcho: false };
   const inputs = [message(true), message(false), message(false), message(true)];
   for (const m of inputs) await deliver(m, nativeContext);
-  expect(new Set(handler.mock.calls.map(([, ctx]) => ctx.runtimeRoutingAnchor)).size).toBe(2);
+  expect(new Set(handler.mock.calls.map(([, ctx]) => ctx.runtimeRoutingAnchor)).size).toBe(4);
   expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.sessionLane)).toEqual(['owner', 'read-only', 'read-only', 'owner']);
   const guest = inputs[1];
   expect(handler.mock.calls[1][1].substituteTrigger.personalEvidence.bridge.p2pPeer).toEqual(guest.p2pPeer);
