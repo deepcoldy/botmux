@@ -467,9 +467,10 @@ describe('imUserBridge gateway streaming abort binding and unconsumed body clean
         const result = route === 'emojiMedia'
           ? gateway.emojiMedia('lark', 'emoji_huge.png', opts)
           : gateway.send('lark', BASE_SEND, opts);
-        // Declared sizes fail before opening a reader. Redirect cleanup can
-        // take its bounded grace period, but neither waits for the operation timeout.
-        await vi.advanceTimersByTimeAsync(route === 'redirect' ? 20 : 0);
+        // Declared sizes fail before opening a reader. Redirect cleanup must
+        // finish before the operation deadline without pinning the internal
+        // cancellation grace duration.
+        await vi.advanceTimersByTimeAsync(route === 'redirect' ? opts.timeoutMs - 1 : 0);
         const outcome = await Promise.race([result, Promise.resolve('pending')]);
         expect(cancelBody).toHaveBeenCalledTimes(1);
         expect(cancel).toHaveBeenCalledTimes(1);
