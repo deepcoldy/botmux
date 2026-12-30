@@ -1924,6 +1924,23 @@ export interface Session {
    *  are the persisted idle-stretch bookkeeping that lets the timer survive a
    *  daemon restart; only written while the feature is on. */
   idleAutoCompact?: import('./core/idle-auto-compact.js').IdleAutoCompactSetting;
+  /** A compaction status card this daemon posted and has not settled yet
+   *  (core/compact-status.ts). Persisted on purpose: the card lives in the IM
+   *  topic, so a daemon that restarts mid-compaction must still be able to
+   *  close it instead of leaving it on "compacting" forever. The message id
+   *  is filled in once the post resolves. */
+  pendingCompactStatus?: {
+    /** The topic the status card belongs to. */
+    anchor: string;
+    larkAppId: string;
+    /** The passthrough turn that carried the `/compact`, when there was one. */
+    turnId?: string;
+    startedAtMs: number;
+    /** Absolute deadline after which the status must be closed as interrupted. */
+    deadlineMs: number;
+    /** The IM message id of the posted card, once it is known. */
+    messageId?: string;
+  };
   /** Per-session opt-in 缓存过期自动压缩 (Kimi Code only): when Kimi's "cache
    *  expired" menu parks a turn, press "Compact and continue" instead of
    *  raising the stuck card. Absent = off. See core/kimi-cache-expiry.ts. */
@@ -3348,7 +3365,7 @@ type DaemonToWorkerBase =
    *  raw_input branch awaits 200ms between sendText and Enter, a window where
    *  a separate `message` IPC could write into the PTY first. */
   | { type: 'terminal_effort_writeback_ack'; nonce: string; preference: string }
-  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpDisplayText?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number }
+  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpDisplayText?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number ; compactCardAction?: true }
   | { type: 'antigravity_btw'; question: string; messageId: string; nativeSessionId: string }
   | { type: 'codex_app_btw'; question: string; messageId: string; nativeSessionId: string }
   /** Rename the current CLI-native interactive session. The worker queues this
