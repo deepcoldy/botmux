@@ -402,12 +402,16 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
       if (clickMs <= 0) break;
       try {
         await link.click({ timeout: clickMs });
-        const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
-        if (confirmMs <= 0) return 'present-failed';
-        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
-        return 'opened';
       } catch {
-        // Try the previous visible link, then use the vision fallbacks below.
+        continue; // A detached or unclickable card does not rule out an older link.
+      }
+      const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+      if (confirmMs <= 0) return 'present-failed';
+      try {
+        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: Math.min(3_000, confirmMs) });
+        return 'opened';
+      } catch (error) {
+        if (!isVisionWaitTimeout(error)) throw error;
       }
     }
     return sawVisibleLink ? 'present-failed' : 'absent';
@@ -420,27 +424,28 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
     const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
     if (confirmMs <= 0) throw new Error('card deadline expired before title confirmation');
-    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: Math.min(3_000, confirmMs) });
   };
 
   const waitViaVision = async (timeoutMs: number): Promise<void> => {
-    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: 5_000 });
+    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: Math.min(5_000, timeoutMs) });
   };
 
   try {
     while (Date.now() < deadline) {
       const dom = await tryOpenViaLink();
       if (dom === 'opened') return;
+      // Link lookup also consumes the budget. A zero timeout would let
+      // the vision client start another wait with its default timeout.
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
       if (dom === 'present-failed') {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
         await waitViaVision(remaining);
         await clickViaVision();
         return;
       }
       // No group-name link yet. Give vision a bounded slice for the text
       // receipt; a timeout means keep polling the DOM for a late card.
-      const remaining = deadline - Date.now();
       const sliceMs = Math.min(VISION_SLICE_MS, remaining);
       try {
         await waitViaVision(sliceMs);

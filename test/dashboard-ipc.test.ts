@@ -16529,6 +16529,8 @@ describe('group serial input configuration', () => {
       const before = readFileSync(configPath, 'utf8');
       for (const body of [null, {}, { enabled: 'false' }, []]) expect((await put(body)).status).toBe(400);
       expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect((await put({ enabled: 'others' })).status).toBe(200);
+      expect(await read()).toBe('others');
       expect((await put({ enabled: false })).status).toBe(200);
       expect(await read()).toBe(false);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].groupSerialInput.oc_model).toBe(false);

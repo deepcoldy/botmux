@@ -59,6 +59,19 @@ describe('mergeQueuedCliInput', () => {
     expect(pending).toHaveLength(1);
   });
 
+  it('never coalesces mixed conditional and unmarked envelopes in either direction', () => {
+    const trustedCaller = {
+      requestUserOpenId: 'ou_same', requestUserUnionId: 'on_same',
+      requestLarkAppId: 'app', senderType: 'user' as const,
+    };
+    const marked = {
+      content: 'marked', turnId: 'om_marked', queueIfOtherSender: true as const, trustedCaller,
+    };
+    const unmarked = { content: 'unmarked', turnId: 'om_unmarked', trustedCaller };
+    expect(mergeQueuedCliInput([unmarked], marked)).toBe(false);
+    expect(mergeQueuedCliInput([marked], unmarked)).toBe(false);
+  });
+
   it('never merges different source tasks from the same reply bot', () => {
     const caller = (openId: string, sourceTurnId: string) => ({
       requestUserOpenId: 'ou_reply_bot', requestUserUnionId: 'on_reply_bot',

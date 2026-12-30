@@ -652,6 +652,7 @@ async function trustedCallerForInboundTurn(
   senderUnionId?: string,
   senderIsBot?: boolean,
   messageId?: string,
+  options?: { skipMessageUnionRepair?: boolean },
 ): Promise<TrustedCaller | undefined> {
   const caller = await trustedCallerFromInbound({
     larkAppId,
@@ -659,6 +660,7 @@ async function trustedCallerForInboundTurn(
     senderUnionId,
     senderIsBot,
     messageId,
+    skipMessageUnionRepair: options?.skipMessageUnionRepair,
   }, {
     resolveMessageSenderUnionId,
     resolveVerifiedUserEmail: async (appId, openId) => {
@@ -1365,7 +1367,7 @@ import { collabPayloadHash } from './services/collab-group-config.js';
 import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplySenderIdentity, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
-import { isSerialGroupInput, resolveThreadReplyCodexAppSteerPolicy, trustedSessionController } from './core/trusted-session-controller.js';
+import { isCrossPrincipalSerialGroupInput, isOtherSenderSerialGroupInput, isSerialGroupInput, resolveThreadReplyCodexAppSteerPolicy, shouldDivertCrossPrincipalInput, trustedSessionController } from './core/trusted-session-controller.js';
 import { resolveBotToBotSerialInput } from './core/bot-to-bot-serial-input.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
@@ -33717,6 +33719,14 @@ function durablePrimaryActiveTurnSteerCaller(
       && ds.handedBackSteers.turnIds.has(opts.turnId)) {
     return undefined;
   }
+  const otherSenderSerial = isOtherSenderSerialGroupInput(ds, caller, {
+    ...(caller.senderType === 'bot' ? { foreignBotSender: true as const } : {}),
+    ...(opts.explicitBotSteer === true ? { botSteerRequested: true as const } : {}),
+  });
+  // In other-sender mode only the exact active caller may steer. Controller
+  // authority and the XPI-off owner fallback must not retarget this input to a
+  // turn the conditional worker rule would queue behind.
+  if (otherSenderSerial && !sameTrustedPrincipal(active.caller, caller)) return undefined;
   if (sameTrustedPrincipal(active.caller, caller)
     || sameTrustedPrincipal(active.controller, caller)) {
     return caller;
@@ -35196,6 +35206,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     senderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBotSender),
     parsed.messageId,
+    { skipMessageUnionRepair: ctx.nativeP2pSubstituteInbound === true },
   );
   const trustedCaller = messageListener && inboundTrustedCaller
     ? { ...inboundTrustedCaller, observedByListener: true as const } : inboundTrustedCaller;
@@ -38472,6 +38483,7 @@ async function handleThreadReplyAdmittedInner(
     threadSenderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBot),
     parsed.messageId,
+    { skipMessageUnionRepair: ctx.nativeP2pSubstituteInbound === true },
   );
   // Follow routing deliberately exempts a followed cross-chat thread from the
   // ordinary talk gate (only an explicit block is rejected upstream). That is
@@ -40136,6 +40148,7 @@ async function handleThreadReplyAdmittedInner(
     }
     fillNativeTopicId(session, scope, parsed.threadId);
     const launchBindingOutcome = evaluateDispatchLaunchBindingApplication(
+      sessionStore.persistDispatchLaunchBinding,
       config.session.dataDir,
       session,
       larkAppId,
@@ -40424,7 +40437,11 @@ async function handleThreadReplyAdmittedInner(
   // Daemon-side hint: divert an already-known different principal before IPC.
   // The worker remains authoritative and hands a raced rejection back through
   // onOrdinaryImInputRejected; both paths converge on the same durable record.
-  const serialGroupInput = !!ctx.secretaryOrigin || isSerialGroupInput(ds, threadTrustedCaller);
+  const serialGroupInput = !!ctx.secretaryOrigin
+    || isCrossPrincipalSerialGroupInput(ds, threadTrustedCaller, {
+      ...(isForeignBot ? { foreignBotSender: true as const } : {}),
+      ...(botSteerRequested ? { botSteerRequested: true as const } : {}),
+    });
   //
   // Gated by the experimental XPI switch (default OFF). Off ⇒ fall through to
   // the existing-owner route below, i.e. deliver the message like any other —
@@ -40435,12 +40452,12 @@ async function handleThreadReplyAdmittedInner(
   // A known app/bot operator is not an owner, so it has no user-typed controller
   // for a later bot message to miss, and owner handling does not take the user branch.
   const activePrincipalTurn = ds.activeInteractiveTurn;
-  if (config.crossPrincipalInterruption
-    && activePrincipalTurn
-    && !serialGroupInput
-    && threadTrustedCaller
-    && !sameTrustedPrincipal(activePrincipalTurn.caller, threadTrustedCaller)
-    && !sameTrustedPrincipal(activePrincipalTurn.controller, threadTrustedCaller)) {
+  if (activePrincipalTurn && threadTrustedCaller && shouldDivertCrossPrincipalInput({
+    enabled: config.crossPrincipalInterruption,
+    active: activePrincipalTurn,
+    caller: threadTrustedCaller,
+    serialGroupInput,
+  })) {
     const taskController = activePrincipalTurn.controller ?? activePrincipalTurn.caller;
     const sender = await getThreadSender();
     if (effortSessionIsCurrent && !effortSessionIsCurrent()) return;
@@ -42603,6 +42620,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         session.scope = scope;
         fillNativeTopicId(session, scope, parsed.threadId);
         const launchBindingOutcome = evaluateDispatchLaunchBindingApplication(
+          sessionStore.persistDispatchLaunchBinding,
           config.session.dataDir,
           session,
           larkAppId,

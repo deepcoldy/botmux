@@ -37,9 +37,13 @@ import {
 import { planPersonalReplyForAdmission, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
 import { personalSubstituteInboundRoute, pluginInboundPolicy, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
 import {
+  botReadOnlySessionRoutingAnchor,
+} from './bot-read-only-admission.js';
+import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
+import { resolveRoutingBotReadOnly } from './bot-read-only-routing.js';
 import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
@@ -909,12 +913,31 @@ export function createPersonalSubstituteInboundDelivery(
       const { scope, anchor } = admission.replyPlan;
       const topic = scope === 'thread';
       const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, tiered || !!message.ownerSelfChat);
-      const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
+      const personalRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
       const targetOpenId = nonEmptyId(target.openId);
       const targetUserId = nonEmptyId(target.userId);
       const targetUnionId = nonEmptyId(target.unionId);
       const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
+      // Freeze the same Bot read-only evidence the WS ingress fills. Daemon
+      // admission recomputes the live decision and rejects any drift; omitting
+      // these fields made legacy sandbox:"readonly" Bots look policy-changed on
+      // every personal-bridge/native-P2P turn. `admission.readOnly` is the
+      // ingress trust result that prepareSubstituteModeAdmission revalidates
+      // before the gate runs, so the frozen lane matches post-admission state.
+      const botReadOnly = resolveRoutingBotReadOnly(
+        options.larkAppId,
+        sanitizedSender.openId,
+        sanitizedSender.senderType,
+        admission.readOnly,
+        true,
+      );
+      // Session restore derives the active key from persisted readOnlySessionLane
+      // before the personal-substitute lane. Use the same anchor here so a
+      // restarted session is owned by the continuation path, not born again.
+      const runtimeRoutingAnchor = botReadOnly
+        ? botReadOnlySessionRoutingAnchor(anchor, botReadOnly.lane)
+        : personalRoutingAnchor;
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
           ...(targetName ? { name: targetName } : {}),
@@ -985,6 +1008,15 @@ export function createPersonalSubstituteInboundDelivery(
         ...(nativeP2p ? { nativeP2pSubstituteInbound: true as const } : {}),
         ...(tiered ? { tieredSubstitute: true as const } : {}),
         ...(tiered || message.ownerSelfChat ? { personalSubstituteSessionLane: sessionLane } : {}),
+        ...(botReadOnly
+          ? {
+              botReadOnly,
+              botReadOnlySender: {
+                openId: sanitizedSender.openId,
+                senderType: sanitizedSender.senderType,
+              },
+            }
+          : {}),
         ingressAdmission: { admitted: false },
         ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),
         ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId

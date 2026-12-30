@@ -16,7 +16,7 @@ import { tieredForScene, type PersonalSubstituteGlobalConfig } from '../src/core
 import { botReadOnlyTurnDecision } from '../src/core/bot-read-only-admission.js';
 import { botConfigSandboxMode } from '../src/adapters/cli/sandbox-mode.js';
 import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry, type BotConfig } from '../src/bot-registry.js';
-import { resolveRoutingBotReadOnly } from '../src/im/lark/event-dispatcher.js';
+import { resolveRoutingBotReadOnly } from '../src/core/bot-read-only-routing.js';
 
 const appId = 'cli_target';
 const owner = { openId: 'ou_owner', unionId: 'on_owner' };

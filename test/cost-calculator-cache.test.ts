@@ -204,6 +204,12 @@ function expectLargeDeltaBoundedTailRead(baseOffset: number): void {
   );
 }
 
+// Keep tracked-replay tests just above the 4 MiB full-replay budget.
+// The prefix is a valid non-metric line and must be skipped on append.
+function codexTrackedPrefixLine(): string {
+  return JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }).padEnd(4 * 1024 * 1024);
+}
+
 function expectCodexTrackedReplayRead(replayOffset: number, replayBytes: number): void {
   const calls = vi.mocked(readSync).mock.calls;
   expect(calls.length).toBeGreaterThan(0);
@@ -536,7 +542,7 @@ describe('readSessionTokenUsageFile caching', () => {
     });
   });
 
-  it('keeps normal-size Codex appends incremental instead of rereading from byte zero', () => {
+  it('replays a changed small Codex transcript in a single bounded pass', () => {
     const p = join(dir, 'codex-normal-size-incremental.jsonl');
     const initialLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
     writeFileSync(p, initialLine);
@@ -1515,6 +1521,37 @@ describe('readSessionTokenUsageFile caching', () => {
       expect(read(p).modelAttributionIncomplete).toBe(true);
     });
 
+    it.each(['codex', 'traex'] as const)('rechecks a clean %s prefix on a growing rewrite (#6843)', cliId => {
+      const p = join(dir, `${cliId}-new-prefix.jsonl`);
+      const earlier = [a, count(500_000)].join('\n');
+      const tail = [b, count(1_000_000), ''].join('\n');
+      const original = '{}'.padEnd(earlier.length) + '\n' + tail;
+      writeFileSync(p, original);
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+      const query = { cliId, sessionId: 'bot', fresh: true };
+      const first = getSessionTokenUsage(query)!;
+      expect(estimateCostUsd(first, resolveCardPricingConfig())).toBe(1.25);
+      const before = statSync(p);
+
+      // Keep the old model and cumulative count at exactly the same offsets.
+      // The new first turn is entirely before the old tracked replay window.
+      // Exercise both a short file and the inclusive 4 MiB replay limit.
+      const rewritten = earlier + '\n' + tail + '{}';
+      const targetSize = cliId === 'traex' ? 4 * 1024 * 1024 : rewritten.length + 1;
+      writeFileSync(p, rewritten.padEnd(targetSize - 1) + '\n');
+      expect(statSync(p).ino).toBe(before.ino);
+      expect(fileSize(p)).toBe(targetSize);
+      expect(fileSize(p)).toBeGreaterThan(before.size);
+      vi.mocked(readSync).mockClear();
+      const changed = getSessionTokenUsage(query)!;
+      expect(requestedBytes()).toBeLessThanOrEqual(fileSize(p));
+      expect(changed).toMatchObject({ in: 1_000_000, modelAttributionIncomplete: true });
+      expect(estimateCostUsd(changed, resolveCardPricingConfig())).toBeNull();
+
+      writeFileSync(p, original + '{}\n{}\n');
+      expect(estimateCostUsd(getSessionTokenUsage(query)!, resolveCardPricingConfig())).toBe(1.25);
+    });
+
     it('verifies a clean prefix on a growing rewrite at an explicit usage boundary', () => {
       const p = join(dir, 'verify-content.jsonl');
       const tail = [count(500_000), b, count(1_000_000), ''].join('\n');
@@ -2063,7 +2100,7 @@ describe('readSessionTokenUsageFile caching', () => {
     'includes the governing model line in %s tracked replay across multi-turn appends and advances the window once updated',
     (cliId) => {
       const p = join(dir, `${cliId}-multiturn-replay-model.jsonl`);
-      const prefix = `${JSON.stringify({ type: 'session_meta', payload: { id: 'sid', pad: 'p'.repeat(2048) } })}\n`;
+      const prefix = `${codexTrackedPrefixLine()}\n`;
       const turn1Model = `${codexModelLine('gpt-5-codex')}\n`;
       const turn1Usage = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
       const turn1ModelOffset = Buffer.byteLength(prefix, 'utf8');
@@ -2110,7 +2147,7 @@ describe('readSessionTokenUsageFile caching', () => {
 
   it('keeps the model line ahead of an older context-bearing Codex token_count during tracked replay', () => {
     const p = join(dir, 'codex-older-context-model-source.jsonl');
-    const prefix = `${JSON.stringify({ type: 'session_meta', payload: { id: 'sid', pad: 'p'.repeat(1024) } })}\n`;
+    const prefix = `${codexTrackedPrefixLine()}\n`;
     const turn1Model = `${codexModelLine('gpt-5-codex')}\n`;
     const turn1UsageWithContext = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
     const turn2Model = `${codexModelLine('gpt-5-codex')}\n`;
@@ -2695,7 +2732,7 @@ describe('readSessionTokenUsageFile caching', () => {
 
   it('falls back to a normal rebuild when the tracked replay boundary is rejected', () => {
     const p = join(dir, 'codex-normal-boundary-rejected.jsonl');
-    const prefixLine = JSON.stringify({ type: 'event_msg', payload: { type: 'notice', message: 'prefix' } });
+    const prefixLine = codexTrackedPrefixLine();
     const oldTokenLine = codexCountLine(100, 10, 20, { used: 30, window: 1_000 });
     const newTokenLine = codexCountLine(999, 11, 30, { used: 240, window: 1_000 });
     const oldSourceOffset = Buffer.byteLength(`${prefixLine}\n`, 'utf8');
