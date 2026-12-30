@@ -134,11 +134,11 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     return rect.left >= edge;
   };
 
-  // Viewport intersection is only applied to composers: off-screen tag/echo
-  // nodes must still participate in the document-order lower bound.
+  // Viewport intersection is evaluated only for composer ownership: off-screen
+  // tag/echo nodes must still participate in the document-order lower bound.
   const inViewport = (el) => {
     const rect = el.getBoundingClientRect();
-    return rect.bottom > 0 && rect.top < height;
+    return rect.bottom > 0 && rect.top < height && rect.right > 0 && rect.left < width;
   };
 
   const editors = Array.from(document.querySelectorAll('[contenteditable="true"], textarea'));
@@ -155,7 +155,7 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
         if (TOPIC_RE.test(node.innerText || '')) { isTopic = true; break; }
       }
     }
-    if (isTopic && visibleMain(ed) && inViewport(ed)) composers.push(ed);
+    if (isTopic && visibleMain(ed)) composers.push(ed);
   }
   if (composers.length === 0) return '';
 
@@ -273,12 +273,15 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     active = deepest[0];
   }
 
-  if (!active.panel) return '';
+  if (!active.panel || !inViewport(active.composer)) return '';
+  // Transitive grouping may chain beyond 4px. Depth can disambiguate only a
+  // final active that is still within the strict 4px span of the top composer.
+  if (tied[0].bottom - active.bottom >= 4) return '';
 
-  // Ownership is ambiguous only when the chosen panel itself contains more
-  // than one topic composer. Composers in a background panel must not veto the
-  // uniquely lowest active surface.
-  const composersInPanel = composers.filter((composerEl) => active.panel.contains(composerEl));
+  // Only composers owned by the selected panel itself count as ambiguity;
+  // descendant panels and off-screen stale editors have their own surfaces.
+  const composersInPanel = candidates.filter((candidate) =>
+    candidate.panel === active.panel && inViewport(candidate.composer));
   if (composersInPanel.length !== 1) return '';
 
   const titlePanel = active.panel;
