@@ -9,7 +9,7 @@ import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { decodeDispatchBriefBase64, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, validateNewTopicRepoDispatchArgs } from '../src/cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, unsupportedDirectLaunchOption, validateNewTopicRepoDispatchArgs } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
 import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
@@ -21,6 +21,9 @@ import { isTrustedVcMeetingHostRelayParent } from '../src/services/vc-meeting-se
 import { resolveReportRelayFallbackTarget } from '../src/core/report-session-relay.js';
 import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { buildDispatchHandoffRequest } from '../src/core/dispatch-handoff.js';
+import { canonicalizeDispatchLaunchKickoff, dispatchLaunchInspection } from '../src/core/dispatch-launch-contract.js';
+import { requestDirectDispatch } from '../src/cli/direct-dispatch.js';
+import { isDispatchTaskTree } from '../src/core/dispatch-task-tree-json.js';
 import { selectDispatchKickoffContent } from '../src/core/dispatch-turn-protocol.js';
 import { persistDispatchLifecycle as persistLifecycleOnDisk } from '../src/core/dispatch-lifecycle.js';
 import { tmpdir } from 'node:os';
@@ -90,7 +93,7 @@ function harness(mode: Mode, options: {
   const request = vi.fn(async (input: { signal: AbortSignal }) => {
     steps.push('lookup');
     // A normal-group seed need not carry thread_id until reply_in_thread succeeds.
-    expect(steps).toContain('reply');
+    expect(steps.some(step => step === 'reply' || step === 'direct')).toBe(true);
     if (options.failure === 'network') throw new Error('network unavailable');
     if (options.failure === 'permission') return { code: 99991672, msg: 'permission denied' };
     if (options.failure === 'timeout') {
@@ -148,8 +151,8 @@ function harness(mode: Mode, options: {
   const state = {
     randomUUID, createHash, buildDispatchHandoffRequest, decodeDispatchBriefBase64,
     SHARED_ROUTE, sharedKey, sharedSpec, authoritativeSharedFailures, computeInputHash,
-    findDaemon: () => ({ sharedDispatchProtocol: 'v1' }),
-    parseDispatchArgs, isNewTopicRepoDispatch, validateNewTopicRepoDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
+    findDaemon: (_appId?: string) => ({ sharedDispatchProtocol: 'v1', dispatchDirectOrchestrationProtocol: 'v1' }),
+    parseDispatchArgs, isNewTopicRepoDispatch, unsupportedDirectLaunchOption, validateNewTopicRepoDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
     isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
@@ -183,7 +186,7 @@ function harness(mode: Mode, options: {
     // default-OFF in this harness so the receipt/thread-id tests keep the
     // pre-card shape (no attemptAt, no /dispatch-tree IPC). An explicit
     // taskTreeCardEnabled:true exercises the on path.
-    isDispatchTaskTreeCardEnabled: () => options.taskTreeCardEnabled === true,
+    isDispatchTaskTree, isDispatchTaskTreeCardEnabled: () => options.taskTreeCardEnabled === true,
     loadSessions: () => new Map([
       ['source', {
         sessionId: 'source', chatId: 'oc_chat', larkAppId: 'cli_source',
@@ -310,7 +313,6 @@ describe('direct topic launches', () => {
   it.each([
     ['awaiting_proof', 'oc_other', true], ['delivery_unknown', 'oc_other', true],
     ['failed', 'oc_other', false], ['awaiting_proof', 'oc_chat', false],
-    ['awaiting_proof', 'oc_model', true],
   ] as const)('follows a confirmed root for %s in %s', async (state, chat, follows) => {
     const h = harness('into', { freshTurnId: 'om_source' });
     const record = vi.fn(() => true);
@@ -327,14 +329,13 @@ describe('direct topic launches', () => {
         start: async () => ({ ok: true, operation: { state, rootMessageId: h.root } }),
       }),
     });
-    const model = chat === 'oc_model';
-    const mode = model ? ['--session-id', 'another', '--title', 'test', '--model', 'm'] : ['--into', h.root, '--repo', '/repo'];
+    const mode = ['--into', h.root, '--repo', '/repo'];
     await h.command(['--chat-id', chat, ...mode,
       '--bot-app', 'cli_target', '--brief', 'task']);
     expect(JSON.parse(h.stdout[0]!).success).toBe(state === 'awaiting_proof');
     if (!follows) expect(record).not.toHaveBeenCalled();
     else expect(record).toHaveBeenCalledWith(expect.objectContaining({
-      sessionId: model ? 'another' : 'source', sourceTurnId: model ? undefined : 'om_source',
+      sessionId: 'source', sourceTurnId: 'om_source',
       messageId: h.root, targetChatId: chat, followThreadEpoch: 'e1', dispatchId: 'launch',
     }));
   });
@@ -372,33 +373,181 @@ describe('direct topic launches', () => {
     }));
   });
 
-  it('routes new-topic --repo + --model through direct launch with workingDir and rejects unsupported combinations before side effects', async () => {
-    const h = harness('dispatch', { freshTurnId: 'om_source' });
+  const directId = `dl_${'a'.repeat(32)}`;
+  const directArgs = ['--title', 'Repo task', '--bot-app', 'cli_target', '--brief', 'task'];
+  function directHarness(chatMode: 'normal' | 'topic' = 'normal', state: 'awaiting_proof' | 'delivery_unknown' = 'awaiting_proof') {
+    const h = harness('dispatch', { chatMode, freshTurnId: 'om_source', taskTreeCardEnabled: true, sourceRootMessageId: 'om_parent' });
     const launchRequests: any[] = [];
     Object.assign(h.state, {
-      isAbsolute: (p: string) => p.startsWith('/'), createDispatchLaunchId: () => 'launch-repo',
-      canonicalizeDispatchLaunchKickoff: (kickoff: any) => kickoff, resolveCliDispatchSourceCredential: vi.fn(),
-      createDispatchLaunchOperationStore: vi.fn(), sharedLaunchStage: vi.fn(), dispatchLaunchInspection: vi.fn(),
-      requireSessionById: async (sessionId: string) => ({ sessionId, chatId: 'oc_chat', larkAppId: 'cli_source', followThreadEpoch: 'e1' }),
+      isAbsolute: (p: string) => p.startsWith('/'), createDispatchLaunchId: () => directId,
+      canonicalizeDispatchLaunchKickoff, dispatchLaunchInspection, requestDirectDispatch, safeRequirementUrl: () => true,
+      sharedLaunchStage: vi.fn(),
       createCliAdapterSync: vi.fn(), createDispatchModelProbe: vi.fn(),
-      resolveDispatchLaunchSpec: async () => ({ ok: true, requested: { model: 'gemini-4-neon-high' }, effective: { model: 'gemini-4-neon-high' } }),
+      resolveDispatchLaunchSpec: async () => ({ ok: true, requested: { model: 'm' }, effective: { model: 'm' } }),
       recordDispatchFollowThread: vi.fn(() => true),
-      createDispatchLaunchSourceCoordinator: () => ({
-        prepare: async (request: any) => { launchRequests.push(request); return { ok: true, operation: { state: 'prepared' } }; },
-        start: async () => ({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: h.root } }),
-      }),
     });
+    h.postCurrentSessionDaemonRoute.mockImplementation(async ({ path, body }) => {
+      if (path === '/api/sessions/source/dispatch-direct') {
+        h.steps.push('direct');
+        expect(body.targetOpenId).toBe('ou_target');
+        launchRequests.push(body.request);
+        const { directProtocol, dispatchId, targetLarkAppId, source, chatId, kickoff, requestedOverride, expiresAt } = body.request;
+        const digest = `sha256:${'a'.repeat(64)}`;
+        const createdAt = new Date(Date.parse(expiresAt) - 30_000).toISOString();
+        return Response.json({ ok: true, operation: {
+          schemaVersion: 1, directProtocol, dispatchId, targetLarkAppId, chatId, kickoff, requestedOverride,
+          expiresAt, owner: 'source', state, sourceLarkAppId: source.larkAppId,
+          ...(state === 'delivery_unknown' ? { errorCode: 'DELIVERY_UNKNOWN' } : {}),
+          sourceSessionId: source.sessionId, sourceTurnId: source.turnId, createdAt, updatedAt: createdAt,
+          rootMessageId: h.root, kickoffTurnId: h.root, targetSessionId: 'child', workerGeneration: 1,
+          effectiveOverride: requestedOverride, launchIdentity: { cliId: 'codex', executable: 'codex', backendType: 'tmux',
+            existingAppServer: false, codexRpcInput: false, cliRuntimeDigest: digest, botConfigDigest: digest, policyDigest: digest },
+        } }) as any;
+      }
+      expect(path).toMatch(/dispatch-tree/);
+      return { ok: true, json: async () => ({ ok: true }) } as any;
+    });
+    return { ...h, launchRequests };
+  }
 
-    await h.command(['--session-id', 'source', '--title', 'Repo task', '--repo', '/srv/target', '--model', 'gemini-4-neon-high',
-      '--bot-app', 'cli_target', '--brief', 'task']);
-    expect(launchRequests).toHaveLength(1);
-    expect(launchRequests[0]!.kickoff.workingDir).toBe('/srv/target');
-    expect(launchRequests[0]!.requestedOverride).toEqual({ model: 'gemini-4-neon-high' });
+  it.each([
+    { launch: ['--model', 'm', '--kind', 'review', '--task-id', 'REQ', '--task-url', 'https://example.com/req'], tree: true },
+    { launch: ['--repo', '/srv/target', '--model', 'm'], tree: false },
+    { launch: ['--repo', '/srv/target'], tree: false },
+  ])('binds direct launch $launch through the source, then synchronizes both views', async ({launch, tree}) => {
+    const h = directHarness();
+    await h.command([...directArgs, ...launch, '--chat-id', 'oc_child']);
+    expect(h.launchRequests, h.stdout[0]).toHaveLength(1);
+    expect(h.stderr).toEqual([]);
+    const request = h.launchRequests[0]!;
+    expect(request).toMatchObject({ directProtocol: 'v1', chatId: 'oc_child',
+      requestedOverride: launch.includes('--model') ? { model: 'm' } : null,
+      source: { larkAppId: 'cli_source', sessionId: 'source', turnId: 'om_source' } });
+    expect(request.source).not.toHaveProperty('callerUnionId');
+    expect(request.kickoff.payload.workingDir).toBe(launch.includes('--repo') ? '/srv/target' : undefined);
+    expect(h.replyMessage).not.toHaveBeenCalled();
+    expect(h.state.ensureLocalBotCollaboration).not.toHaveBeenCalled();
+    expect(h.state.waitForExactDispatchAcceptance).not.toHaveBeenCalled();
+    expect(h.postCurrentSessionDaemonRoute.mock.calls[1]![0]!.body).toMatchObject({
+      dispatchRoot: h.root, ...(tree ? { kind: 'review', taskId: 'REQ', taskUrl: 'https://example.com/req' } : {}),
+    });
+    expect(h.state.trySyncProjectDispatch).toHaveBeenCalledWith(expect.objectContaining({
+      action: expect.objectContaining({ status: 'in_progress', directPhase: 'start', dispatchRoot: h.root }),
+    }));
+    expect((h.state as any).recordDispatchFollowThread).toHaveBeenCalledWith(expect.objectContaining({
+      sourceTurnId: 'om_source', targetChatId: 'oc_child', messageId: h.root, dispatchId: request.dispatchId,
+    }));
+    expect(h.request).toHaveBeenCalledTimes(1);
+    const receipt = JSON.parse(h.stdout[0]!);
+    expect(receipt).toMatchObject({ success: true, taskSent: true, mode: 'dispatch', seedMessageId: h.root,
+      threadRootId: h.root, threadId: null, dispatchId: request.dispatchId, state: 'awaiting_proof',
+      requestedLaunch: request.requestedOverride });
+    expect(receipt).not.toHaveProperty('effectiveRuntime');
+  });
 
-    await expect(h.command(['--session-id', 'source', '--title', 'Bad combo', '--repo', '/srv/target',
-      '--result-delivery', 'publish', '--bot-app', 'cli_target', '--brief', 'task']))
-      .rejects.toThrow('exit:2');
-    expect(launchRequests).toHaveLength(1);
+  it('reports the existing topic id with a single bounded lookup by the seed author', async () => {
+    const h = directHarness('topic');
+    const baseImport = h.state.__import;
+    const readers: string[] = [];
+    h.state.__import = async path => {
+      const imported = await baseImport(path);
+      if (path !== './im/lark/client.js') return imported;
+      return { ...imported, getMessageThreadId: (appId: string, root: string, options: unknown) => {
+        readers.push(appId);
+        return (imported as any).getMessageThreadId(appId, root, options);
+      } } as any;
+    };
+    await h.command([...directArgs, '--model', 'm', '--result-delivery', 'relay']);
+    expect(JSON.parse(h.stdout[0]!).threadId).toBe(THREAD);
+    expect(readers).toEqual(['cli_target']);
+    expect(h.timeout).toHaveBeenCalledExactlyOnceWith(2000);
+  });
+
+  it('rejects a caller from another source session before granting or reserving a root', async () => {
+    const h = directHarness();
+    await expect(h.command([...directArgs, '--session-id', 'other', '--model', 'm'])).rejects.toThrow('受管 turn');
+    expect(h.launchRequests).toHaveLength(0);
+    expect(h.state.ensureLocalBotCollaboration).not.toHaveBeenCalled();
+  });
+
+  it.each(['connection', 'server'] as const)('retries a lost %s response with the exact operation and exposes its id', async loss => {
+    const h = directHarness();
+    const requests: unknown[] = [];
+    h.postCurrentSessionDaemonRoute.mockImplementation(async ({ body }) => {
+      requests.push(body);
+      if (loss === 'connection') throw new Error('connection closed');
+      return Response.json({ ok: false, errorCode: 'INTERNAL_ERROR', message: 'uncertain start' }, { status: 502 }) as any;
+    });
+    await h.command([...directArgs, '--model', 'm']);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+    const receipt = JSON.parse(h.stdout[0]!);
+    expect(receipt).toMatchObject({ success: false, dispatchId: directId,
+      errorCode: loss === 'connection' ? 'DIRECT_DISPATCH_UNCONFIRMED' : 'INTERNAL_ERROR' });
+    expect(receipt).not.toHaveProperty('taskSent');
+    expect(h.state.process.exitCode).toBe(1);
+  });
+
+  it('keeps the first delivery uncertain when the source turn rotates before replay', async () => {
+    const h = directHarness();
+    h.postCurrentSessionDaemonRoute.mockRejectedValueOnce(new Error('lost response'))
+      .mockResolvedValueOnce(Response.json({ ok: false, errorCode: 'UNAUTHORIZED_SOURCE' }, { status: 403 }) as any);
+    await h.command([...directArgs, '--model', 'm']);
+    expect(h.postCurrentSessionDaemonRoute).toHaveBeenCalledTimes(2);
+    const receipt = JSON.parse(h.stdout[0]!);
+    expect(receipt).toMatchObject({ success: false, dispatchId: directId, errorCode: 'UNAUTHORIZED_SOURCE' });
+    expect(receipt).not.toHaveProperty('taskSent');
+  });
+
+  it('reports a durable delivery_unknown without claiming the task was never sent', async () => {
+    const h = directHarness('normal', 'delivery_unknown');
+    await h.command([...directArgs, '--model', 'm']);
+    expect(h.launchRequests).toHaveLength(1);
+    const receipt = JSON.parse(h.stdout[0]!);
+    expect(receipt).toMatchObject({ success: false, dispatchId: directId, state: 'delivery_unknown', seedMessageId: h.root });
+    expect(receipt).not.toHaveProperty('taskSent');
+    expect(h.state.trySyncProjectDispatch).not.toHaveBeenCalled();
+  });
+
+  it('preserves terminal source refusal without retry', async () => {
+    const h = directHarness();
+    h.postCurrentSessionDaemonRoute.mockImplementation(async () =>
+      Response.json({ ok: false, errorCode: 'POLICY_DENIED' }, { status: 403 }) as any);
+    await h.command([...directArgs, '--repo', '/work']);
+    expect(h.postCurrentSessionDaemonRoute).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(h.stdout[0]!)).toMatchObject({ success: false, taskSent: false, errorCode: 'POLICY_DENIED' });
+  });
+
+  it.each(['cli_source', 'cli_target'])('refuses missing capability on %s before launch or grant', async disabled => {
+    const h = directHarness();
+    h.state.findDaemon = app => ({ sharedDispatchProtocol: 'v1', dispatchDirectOrchestrationProtocol: app === disabled ? '' : 'v1' });
+    await expect(h.command([...directArgs, '--repo', '/srv/target'])).rejects.toThrow('exit:2');
+    expect(JSON.parse(h.stderr[0]!)).toMatchObject({ errorCode: 'DISPATCH_PROTOCOL_UPGRADE_REQUIRED' });
+    expect(h.postCurrentSessionDaemonRoute).not.toHaveBeenCalled();
+    expect(h.state.ensureLocalBotCollaboration).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['--result-delivery', 'publish'], ['--result-delivery', 'publish-and-relay'], ['--result-delivery', 'reply'],
+    ['--steer'], ['--delegate', 'schedule:create'], ['--no-delegate', 'schedule:create'],
+    ['--bot', 'ou_target', '--repo', '/srv/target'],
+  ])('rejects unsupported new-topic launch option %s before effects', async (...flags) => {
+    const h = directHarness();
+    await expect(h.command([...directArgs, '--model', 'm', ...flags])).rejects.toThrow('exit:2');
+    expect(JSON.parse(h.stderr[0]!)).toMatchObject({ success: false, option: flags[0] });
+    expect(h.postCurrentSessionDaemonRoute).not.toHaveBeenCalled();
+    expect(h.state.ensureLocalBotCollaboration).not.toHaveBeenCalled();
+  });
+
+  it('preserves the zero-injection rejection for a non-relay direct launch', async () => {
+    const h = directHarness();
+    const baseImport = h.state.__import;
+    h.state.__import = async path => path === './bot-registry.js'
+      ? { ...await baseImport(path), loadBotConfigs: () => [{ larkAppId: 'cli_target', promptInjection: 'none' }] } as any
+      : baseImport(path);
+    await expect(h.command([...directArgs, '--model', 'm', '--result-delivery', 'publish'])).rejects.toThrow('exit:2');
+    expect(JSON.parse(h.stderr[0]!)).toMatchObject({ errorCode: 'RESULT_DELIVERY_TARGET_UNSUPPORTED', option: '--result-delivery' });
+    expect(h.steps).toEqual([]);
   });
 });
 

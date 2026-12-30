@@ -1148,13 +1148,13 @@ import {
   resolveDispatchReportContinuation,
 } from './core/dispatch-report-binding.js';
 import { buildDispatchHandoffRequest, resolveDispatchHandoffThreadRoot } from './core/dispatch-handoff.js';
-import { recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
+import { readDispatchRegistry, recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
 import { recordDispatchLastReport } from './core/dispatch-task-tree.js';
 import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
 import { evaluateDispatchLaunchBindingApplication, registerDispatchLaunchBinding } from './core/dispatch-launch-binding.js';
 import { projectCoordinator, resolveProjectGroupCardRuntime } from './services/project-coordinator-runtime.js';
 import { createProjectCardRuntimeSync } from './services/project-card-runtime-sync.js';
-import { listProjectGroups, type ProjectGroupState } from './services/project-group-store.js';
+import { listProjectGroups, readProjectGroup, type ProjectGroupState } from './services/project-group-store.js';
 import {
   addProjectWorkerIfNeeded,
   evaluateProjectDispatchPolicy,
@@ -1331,6 +1331,9 @@ import { fillNativeTopicId, isNativeTopicId } from './core/native-topic-id.js';
 import { findOnlineDaemon, listOnlineDaemons } from './utils/daemon-discovery.js';
 import {
   DISPATCH_LAUNCH_ID_RE,
+  parseDispatchLaunchPrepareRequest,
+  type DispatchLaunchPrepareRequestV1,
+  type DispatchLaunchOperationV1,
   effectiveOverrideSchema,
   requestedOverrideSchema,
 } from './core/dispatch-launch-contract.js';
@@ -1342,6 +1345,7 @@ import {
   resolveDispatchLaunchIdentity,
   validateDispatchLaunchBindingTarget,
 } from './core/dispatch-launch-identity.js';
+import { directDispatchOpeningInput, readDirectDispatchContext, settleDirectDispatchFailure } from './core/dispatch-direct-registration.js';
 import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordinator } from './core/dispatch-launch-target.js';
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
 import { handleDispatchLaunchIpcAction } from './core/dispatch-launch-ipc-action.js';
@@ -1353,6 +1357,7 @@ import {
   signDispatchLaunchIpcResponse,
   verifyDispatchLaunchIpcRequest,
 } from './core/dispatch-launch-ipc-auth.js';
+import { orchestrateDirectDispatch } from './core/dispatch-direct-source.js';
 import { createDaemonDispatchSourceCredentialResolver } from './core/dispatch-launch-source-secret.js';
 import {
   COLLAB_IPC_ROUTE_PREFIX,
@@ -8352,6 +8357,7 @@ interface DaemonDescriptor {
   dispatchLaunchTopicStartProtocol?: 'v1';
   sharedDispatchProtocol?: 'v1';
   dispatchTopicDefaultsProtocol?: 'v1';
+  dispatchDirectOrchestrationProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to node sessions (§15.4). */
   workflowNodeWorkingDir: 'v1';
   /** Reads a run's `nodeProjectDir` (the launching draft's project, §15.4). */
@@ -11762,6 +11768,340 @@ function workflowDaemonMutationRoute<K extends WorkflowDaemonMutation>(
   });
 }
 
+/** A direct launch that certainly failed before its first accepted turn must not
+ * leave the project workstream pending forever. The registry settlement has
+ * already rejected progress evidence and superseded kickoffs; the coordinator's
+ * direct-phase guard repeats that protection against an early project report. */
+async function settleDirectProjectFailure(dataDir: string, operation: DispatchLaunchOperationV1): Promise<void> {
+  const dispatchRoot = 'rootMessageId' in operation ? operation.rootMessageId : undefined;
+  if (!dispatchRoot) return;
+  const raw = readDispatchRegistry(join(dataDir, 'orchestrate-dispatch.json'))[dispatchRoot];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const entry = raw as Record<string, unknown>;
+  if (entry.directDispatchId !== operation.dispatchId || entry.orchSessionId !== operation.sourceSessionId
+    || typeof entry.orchChatId !== 'string') return;
+  const chatId = entry.orchChatId;
+  const project = readProjectGroup(dataDir, chatId);
+  const workstream = project?.workstreams.find(item => item.dispatchRoot === dispatchRoot);
+  if (!project || project.larkAppId !== operation.sourceLarkAppId || !workstream) return;
+  await projectCoordinator.run({
+    dataDir, chatId, larkAppId: project.larkAppId, coordinatorSessionId: project.coordinatorSessionId,
+  }, {
+    action: 'dispatch', directPhase: 'start', dispatchRoot, title: workstream.title,
+    purpose: workstream.purpose, owners: workstream.owners, status: 'failed', progress: 0,
+  });
+}
+
+export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunchTargetCoordinator {
+  const operationStore = createDispatchLaunchOperationStore({
+    dataDir: config.session.dataDir, ownerLarkAppId: cfg.larkAppId,
+  });
+  const admissionStore = createDispatchLaunchAdmissionStore({
+    dataDir: config.session.dataDir, targetLarkAppId: cfg.larkAppId,
+  });
+  const claimLaunchSessionRoute = async (session: Session, direct: boolean): Promise<DaemonSession> => {
+    const existing = findActiveBySessionId(session.sessionId);
+    if (existing) {
+      if (direct && (!existing.worker || existing.worker.killed)) {
+        if (existing.initialStartClaimToken && existing.initialStartClaimToken !== session.rootMessageId) {
+          throw new Error('dispatch launch session opening is already claimed');
+        }
+        existing.initialStartPending = true;
+        existing.initialStartClaimToken = session.rootMessageId;
+      }
+      return existing;
+    }
+    const now = Date.now();
+    const ds: DaemonSession = {
+      session, worker: null, workerPort: null, workerToken: null, larkAppId: cfg.larkAppId,
+      chatId: session.chatId, chatType: session.chatType ?? 'group', scope: 'thread',
+      spawnedAt: Date.parse(session.createdAt) || now, cliVersion: 'unknown', lastMessageAt: now,
+      hasHistory: false, workingDir: session.workingDir, ownerOpenId: undefined,
+      ...(direct ? { initialStartPending: true, initialStartClaimToken: session.rootMessageId } : {}),
+    };
+    const registration = await claimNewDaemonSession(activeSessions, ds);
+    if (!registration.accepted && registration.owner.session.sessionId !== session.sessionId) {
+      throw new Error('dispatch launch session route is owned by another session');
+    }
+    return registration.owner;
+  };
+  return createDispatchLaunchTargetCoordinator({
+    target: {
+      larkAppId: cfg.larkAppId, cliId: cfg.cliId, model: cfg.model,
+      reasoningEffort: cfg.reasoningEffort, policy: cfg.dispatchLaunchPolicy,
+    },
+    resolveLiveTarget: () => {
+      const live = getBot(cfg.larkAppId).config;
+      return {
+        target: {
+          larkAppId: live.larkAppId,
+          cliId: live.cliId,
+          model: live.model,
+          reasoningEffort: live.reasoningEffort,
+          policy: live.dispatchLaunchPolicy,
+        },
+        resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(live, targetDefaults),
+      };
+    },
+    operationStore, admissionStore, now: () => new Date(),
+    resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config, targetDefaults),
+    resolvePolicy: () => getBot(cfg.larkAppId).config.dispatchLaunchPolicy,
+    resolveWorkingDir: (chatId) => {
+      const candidate = findOncallChat(cfg.larkAppId, chatId)?.workingDir
+        ?? effectiveDefaultWorkingDir(cfg) ?? cfg.workingDir;
+      if (!candidate) return undefined;
+      const checked = validateWorkingDir(candidate);
+      return checked.ok ? checked.resolvedPath : undefined;
+    },
+    resolveTopicStart: async (operation, sourceOpenId) => {
+      const { workingDir, rootMessageId } = operation.kickoff.payload.topicStart!;
+      const live = getBot(cfg.larkAppId).config;
+      if (!operation.sourceProofVerified || !botAcceptsSlashFromBots(cfg.larkAppId) || grantCommandRestriction(cfg.larkAppId, operation.chatId, sourceOpenId, 'group', true).blocked
+          || !canRunAuthenticatedLocalBotDaemonCommand({
+            larkAppId: cfg.larkAppId, chatId: operation.chatId, senderOpenId: sourceOpenId,
+            senderAppId: operation.sourceLarkAppId, cmd: '/repo', chatType: 'group',
+          })) {
+        return { ok: false, errorCode: 'POLICY_DENIED', message: 'source bot lacks target /repo permission' };
+      }
+      const item = (await getMessageDetail(cfg.larkAppId, rootMessageId, { userCardContent: false }))?.items?.[0];
+      if (!item || item.deleted || item.message_id !== rootMessageId || item.chat_id !== operation.chatId
+          || (item.root_id && item.root_id !== rootMessageId) || item.parent_id) {
+        return { ok: false, errorCode: 'ROOT_CONFLICT', message: 'target topic root could not be verified in the requested chat' };
+      }
+      if (sessionStore.listSessionsStrict().some(s => s.rootMessageId === rootMessageId && s.scope !== 'chat'
+          && (s.dispatchLaunchId !== operation.dispatchId || s.status !== 'active'))) {
+        return { ok: false, errorCode: 'ROOT_CONFLICT', message: 'target bot already has a session in this topic' };
+      }
+      const sandbox = resolveSandboxMode({ configSandbox: live.sandbox, readIsolation: live.readIsolation, envValue: process.env.BOTMUX_SANDBOX });
+      if (!isAbsolute(workingDir) || live.assistantMode || sandbox === 'scratch') {
+        return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'target requires an absolute, selectable host directory' };
+      }
+      const checked = checkBotWorkingDir(live, workingDir);
+      if (!checked.ok) return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: describeBotWorkingDirRefusal(checked) };
+      return { ok: true, workingDir: checked.path };
+    },
+    resolveRequestedWorkingDir: async (operation, sourceOpenId, chatType) => {
+      const workingDir = operation.kickoff.payload.workingDir!;
+      const live = getBot(cfg.larkAppId).config;
+      if (!operation.sourceProofVerified || !botAcceptsSlashFromBots(cfg.larkAppId) || grantCommandRestriction(cfg.larkAppId, operation.chatId, sourceOpenId).blocked
+          || !canRunAuthenticatedLocalBotDaemonCommand({
+            larkAppId: cfg.larkAppId, chatId: operation.chatId, senderOpenId: sourceOpenId,
+            senderAppId: operation.sourceLarkAppId, cmd: '/repo', chatType,
+          })) {
+        return { ok: false, errorCode: 'POLICY_DENIED', message: 'source bot lacks target /repo permission' };
+      }
+      const sandbox = resolveSandboxMode({ configSandbox: live.sandbox, readIsolation: live.readIsolation, envValue: process.env.BOTMUX_SANDBOX });
+      if (!isAbsolute(workingDir) || live.assistantMode || sandbox === 'scratch') {
+        return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'target requires an absolute, selectable host directory' };
+      }
+      const checked = checkBotWorkingDir(live, workingDir);
+      if (!checked.ok) return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: describeBotWorkingDirRefusal(checked) };
+      return { ok: true, workingDir: checked.path };
+    },
+    resolveChatType: async (chatId) => {
+      const mode = await getChatModeStrict(cfg.larkAppId, chatId);
+      return mode === 'unknown' ? undefined : mode === 'p2p' ? 'p2p' : 'group';
+    },
+    capacityAvailable: () => {
+      const cap = cfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+      return cap <= 0 || [...activeSessions.values()].filter(ds => !!ds.worker && !ds.worker.killed).length < cap;
+    },
+    resolveSourceOpenId: async (chatId, sourceLarkAppId) => {
+      const resolved = await resolveCurrentChatBotOpenIdsByLarkAppIds(cfg.larkAppId, chatId, [sourceLarkAppId]);
+      const mapping = resolved.ok ? resolved.mappings[0] : undefined;
+      if (!mapping) throw new Error(resolved.ok ? 'source identity missing' : resolved.message);
+      return mapping.subjectOpenId;
+    },
+    // callerUnionId is source testimony about the human behind the dispatch,
+    // never the source bot's Lark-stamped union_id. Passing it into
+    // evaluateBotTalk would incorrectly activate the team-bot trust leg.
+    authorizeTalk: (chatId, sourceOpenId, sourceLarkAppId, sourceProofVerified) => sourceProofVerified
+      ? evaluateAuthenticatedLocalBotTalk({ larkAppId: cfg.larkAppId, chatId, senderOpenId: sourceOpenId, senderAppId: sourceLarkAppId })
+      : evaluateBotTalk(cfg.larkAppId, chatId, sourceOpenId),
+    consumeQuotaOnce: ({ receiptId, quotaKey, grantChatId, sourceOpenId }) =>
+      consumeDispatchLaunchQuotaOnce({
+        larkAppId: cfg.larkAppId, receiptId, quotaKey, sourceOpenId,
+        ...(grantChatId ? { grantChatId } : {}),
+      }),
+    ensureRoot: async ({ operation, providerUuid }) => {
+      const existing = sessionStore.listSessions().find(session =>
+        session.status === 'active' && session.dispatchLaunchId === operation.dispatchId);
+      if (existing) return existing.rootMessageId;
+      return sendMessage(
+        cfg.larkAppId, operation.chatId,
+        `📋 子项目：${neutralizeDispatchAtTags(operation.kickoff.payload.title)}`, 'text', providerUuid,
+      );
+    },
+    settleDirectFailure: async operation => {
+      const settleProject = await settleDirectDispatchFailure(config.session.dataDir, operation);
+      // Only the source daemon owns its project coordinator and publication identity.
+      if (settleProject && operation.owner === 'source' && operation.sourceLarkAppId === cfg.larkAppId) {
+        await settleDirectProjectFailure(config.session.dataDir, operation);
+      }
+    },
+    verifyDirectBinding: (operation, rootMessageId) =>
+      !!readDirectDispatchContext(config.session.dataDir, operation, rootMessageId),
+    readDirectWorkerGeneration: operation => {
+      if (!operation.targetSessionId || !operation.rootMessageId) return;
+      const session = sessionStore.getSession(operation.targetSessionId);
+      if (session?.dispatchLaunchId !== operation.dispatchId || session.rootMessageId !== operation.rootMessageId) return;
+      const receipt = session.dispatchInputReceipts?.[operation.rootMessageId];
+      if (receipt?.rootMessageId === operation.rootMessageId) return receipt.workerGeneration;
+    },
+    ensureSession: async ({ operation, rootMessageId, sourceOpenId }) => {
+      const direct = operation.directProtocol === 'v1';
+      if (direct && !readDirectDispatchContext(config.session.dataDir, operation, rootMessageId)) {
+        throw new Error('direct dispatch registration changed before session creation');
+      }
+      const existing = sessionStore.listSessions().find(session =>
+        session.status === 'active' && session.dispatchLaunchId === operation.dispatchId);
+      if (existing) {
+        if (existing.rootMessageId !== rootMessageId || existing.chatId !== operation.chatId) {
+          throw new Error('dispatch launch session conflicts with persisted operation');
+        }
+        existing.lastCallerOpenId = sourceOpenId;
+        sessionStore.updateSession(existing);
+        if (direct) await claimLaunchSessionRoute(existing, true);
+        return { sessionId: existing.sessionId };
+      }
+      const rootOwners = sessionStore.findActiveSessionsByRoot(rootMessageId);
+      if (operation.kickoff.payload.topicStart
+        ? rootOwners.some(owner => owner.larkAppId === cfg.larkAppId)
+        : rootOwners.length > 0) throw new Error('dispatch launch root is already owned');
+      const admission = admissionStore.get(operation.dispatchId);
+      if (!admission) throw new Error('dispatch launch admission is missing');
+      if (!('effectiveOverride' in operation) || operation.effectiveOverride === undefined) {
+        throw new Error('dispatch launch operation has no prepared override');
+      }
+      const session = sessionStore.createDispatchLaunchSession({
+        dispatchId: operation.dispatchId, chatId: operation.chatId, rootMessageId,
+        title: operation.kickoff.payload.title, chatType: admission.chatType ?? 'group',
+        workingDir: admission.workingDir, larkAppId: cfg.larkAppId,
+        sandbox: getBot(cfg.larkAppId).config.sandbox,
+        guestToolPolicy: getBot(cfg.larkAppId).config.guestToolPolicy,
+        ...(direct ? { promptInjection: getBot(cfg.larkAppId).config.promptInjection ?? 'default' } : {}),
+        requestedOverride: operation.requestedOverride,
+        effectiveOverride: operation.effectiveOverride,
+        createdAt: operation.createdAt,
+        expiresAt: operation.expiresAt,
+      });
+      if (!direct && !operation.kickoff.payload.topicStart) {
+        session.queued = true;
+        session.queuedPrompt = operation.kickoff.payload.brief;
+      }
+      session.lastCallerOpenId = sourceOpenId;
+      sessionStore.updateSession(session);
+      if (direct) await claimLaunchSessionRoute(session, true);
+      return { sessionId: session.sessionId };
+    },
+    ensureWorker: async ({ operation, rootMessageId, sessionId, sourceOpenId }) => {
+      const direct = operation.directProtocol === 'v1';
+      const turnId = direct ? rootMessageId : operation.sourceTurnId;
+      const session = sessionStore.getSession(sessionId);
+      if (!session || session.status !== 'active' || session.dispatchLaunchId !== operation.dispatchId) {
+        throw new Error('dispatch launch session is unavailable');
+      }
+      const ds = await claimLaunchSessionRoute(session, direct);
+      try {
+        if (ds.workerGeneration && ds.worker && !ds.worker.killed) {
+          if (direct && ds.session.dispatchInputReceipts?.[rootMessageId]?.workerGeneration !== ds.workerGeneration) {
+            throw new Error('direct dispatch opening has no matching worker receipt');
+          }
+          return { kickoffTurnId: turnId, workerGeneration: ds.workerGeneration };
+        }
+        const availableBots = await getAvailableBots(cfg.larkAppId, operation.chatId);
+        const prompt = [
+          operation.kickoff.payload.role ? `角色：${operation.kickoff.payload.role}` : '',
+          operation.kickoff.payload.brief,
+        ].filter(Boolean).join('\n\n');
+        const sender = { openId: sourceOpenId, type: 'bot' as const, name: operation.kickoff.payload.sourceDisplay };
+        // The authenticated + policy-allowlisted source daemon is the trust
+        // anchor for callerUnionId. Preserve it as human-caller testimony while
+        // marking the immediate trigger as a bot; it must never feed bot-talk.
+        const dispatchTrustedCaller = trustedCallerForTurn(
+          cfg.larkAppId, sourceOpenId, operation.callerUnionId, true,
+        );
+        const liveBot = getBot(cfg.larkAppId);
+        const liveCfg = liveBot.config;
+        // No await is allowed between this final fence and forkWorker: config
+        // hot reload mutates the registry in place, so the synchronous section
+        // is what makes the checked identity the one actually frozen at fork.
+        assertDispatchLaunchWorkerIdentity(operation, liveCfg);
+        const dispatchCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? liveCfg.cliId;
+        const dispatchCliPathOverride = sessionCliPathOverride(ds.session, liveCfg);
+        const promptInjection = sessionPromptInjection(ds);
+        const opening = direct ? directDispatchOpeningInput(
+          config.session.dataDir, operation, rootMessageId, prompt, promptInjection === 'none',
+        ) : undefined;
+        const input = buildNewTopicCliInput(
+          opening?.userMessage ?? prompt, sessionId, dispatchCliId, dispatchCliPathOverride, undefined, undefined,
+          availableBots,
+          undefined, { name: liveBot.botName, openId: liveBot.botOpenId },
+          localeForBot(cfg.larkAppId), sender,
+          {
+            larkAppId: cfg.larkAppId,
+            chatId: operation.chatId,
+            trustedCaller: dispatchTrustedCaller,
+            promptInjection, turnId,
+            ...opening?.options,
+            sessionBackendType: plannedOpeningBackendType(ds, dispatchCliId, liveCfg),
+          },
+        );
+        beginReplyTargetTurn(ds, rootMessageId, turnId, new Date().toISOString(), {
+          senderOpenId: sourceOpenId, participants: [{ openId: sourceOpenId, name: sender.name, isBot: true }],
+          participantsIncomplete: false, inThread: true,
+        });
+        sessionStore.updateSession(ds.session);
+        let workerAdmission: 'accepted' | 'deferred' | 'rejected' | undefined;
+        const spawn = () => forkWorker(ds, input, {
+          turnId,
+          trustedCaller: input.trustedCaller,
+          ...(direct || operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
+        }, {
+          deferDuringDeviceIsolation: false,
+          onAdmission: admission => { workerAdmission = admission; },
+        });
+        const forkAccepted = direct ? spawn() : await retryWorkerSpawn(ds, spawn);
+        const workerGeneration = ds.workerGeneration;
+        if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
+          throw new Error('dispatch launch worker was not synchronously admitted');
+        }
+        // The kickoff turn bypasses beginNewTurn: register it for idle auto-compact.
+        noteOpeningTurnStarted(ds, turnId, () => sessionStore.updateSession(ds.session));
+        return { kickoffTurnId: turnId, workerGeneration };
+      } finally {
+        if (direct && ds.initialStartClaimToken === rootMessageId) {
+          void releaseQueuedActivationReservation(ds).then(released => {
+            if (!released) scheduleQueuedActivationTailReleaseRetry(ds);
+          }, () => scheduleQueuedActivationTailReleaseRetry(ds));
+        }
+      }
+    },
+    isLaunchSessionActive: (operation) => {
+      const session = sessionStore.listSessions().find(candidate =>
+        candidate.status === 'active'
+        && candidate.dispatchLaunchId === operation.dispatchId
+        && candidate.sessionId === operation.targetSessionId
+        && candidate.rootMessageId === operation.rootMessageId);
+      return !!session;
+    },
+    onRecoveryError: (dispatchId, error) => {
+      logger.error(`[dispatch-launch] recovery failed ${dispatchId}: ${error instanceof Error ? error.message : String(error)}`);
+    },
+    cancelSession: async (dispatchId, sessionId) => {
+      const persisted = sessionId
+        ? sessionStore.getSession(sessionId)
+        : sessionStore.listSessions().find(session => session.status === 'active' && session.dispatchLaunchId === dispatchId);
+      if (!persisted) return;
+      const ds = findActiveBySessionId(persisted.sessionId);
+      if (ds) {
+        await closeSessionForBackgroundCleanup(persisted.sessionId, 'dispatch launch cancel');
+      }
+      else sessionStore.closeSession(persisted.sessionId);
+    },
+  });
+}
+
 function dispatchLaunchReply(
   req: IncomingMessage,
   res: ServerResponse,
@@ -11857,12 +12197,83 @@ export function __testOnly_setDispatchLaunchIpcTarget(target: {
 
 ipcRoute('POST', `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/:dispatchId/prepare`,
   (req, res, params) => dispatchLaunchIpcRoute(req, res, params, 'prepare'));
+ipcRoute('POST', `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/:dispatchId/reserve-root`,
+  (req, res, params) => dispatchLaunchIpcRoute(req, res, params, 'reserve-root'));
 ipcRoute('POST', `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/:dispatchId/start`,
   (req, res, params) => dispatchLaunchIpcRoute(req, res, params, 'start'));
 ipcRoute('POST', `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/:dispatchId/cancel`,
   (req, res, params) => dispatchLaunchIpcRoute(req, res, params, 'cancel'));
 ipcRoute('GET', `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/:dispatchId`,
   (req, res, params) => dispatchLaunchIpcRoute(req, res, params));
+
+ipcRoute('POST', '/api/sessions/:sessionId/dispatch-direct', async (req, res, { sessionId }) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isMultiTopicOrchestrationEnabled()) return jsonRes(res, 409, { ok: false, error: 'multi_topic_disabled' });
+
+  let request: DispatchLaunchPrepareRequestV1;
+  let targetOpenId: string;
+  try {
+    const body = await readJsonBody<{ sessionId: string; request: unknown; targetOpenId: string }>(req, 512 * 1024);
+    request = parseDispatchLaunchPrepareRequest(body.request);
+    targetOpenId = body.targetOpenId;
+    if (body.sessionId !== sessionId || request.source.sessionId !== sessionId || request.directProtocol !== 'v1'
+      || request.source.callerUnionId || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(targetOpenId)
+      || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(request.chatId)) throw new Error('invalid direct dispatch');
+  } catch (error) {
+    return jsonRes(res, error instanceof JsonBodyTooLargeError ? 413 : 400, { ok: false, errorCode: 'BAD_REQUEST' });
+  }
+  const ds = findActiveBySessionId(sessionId);
+  if (!ds || ds.larkAppId !== selfDaemonLarkAppId || ds.larkAppId !== request.source.larkAppId
+    || ds.session.vcMeetingReceiver || ds.managedTurnOrigin?.turnId !== request.source.turnId
+    || !isolatedDispatchOutputSinkAllowed(ds)) return jsonRes(res, 403, { ok: false, errorCode: 'UNAUTHORIZED_SOURCE' });
+  const origin = { ...ds.managedTurnOrigin };
+  const assertSourceTurn = () => {
+    if (ds !== findActiveBySessionId(sessionId) || ds.session.vcMeetingReceiver || !isolatedDispatchOutputSinkAllowed(ds)
+      || ds.managedTurnOrigin?.turnId !== origin.turnId || ds.managedTurnOrigin?.capability !== origin.capability
+      || ds.managedTurnOrigin?.dispatchAttempt !== origin.dispatchAttempt) throw new Error('dispatch_origin_changed');
+  };
+  const projectMode = readGroupCollaborationMode(config.session.dataDir, ds.chatId);
+  const policy = evaluateProjectDispatchPolicy({
+    config: projectMode, sourceAppId: ds.larkAppId,
+    sourceChatId: ds.chatId, targetChatId: request.chatId, targetAppIds: [request.targetLarkAppId],
+    title: request.kickoff.payload.title, hasLegacyBots: false, existingDispatch: false,
+  });
+  if (!policy.ok) return jsonRes(res, 403, policy);
+
+  // Only the source daemon can attest the current human caller. A launch using
+  // the target defaults has no policy authorizing this testimony.
+  const interactive = ds.activeInteractiveTurn;
+  if (request.requestedOverride && interactive?.turnId === origin.turnId
+    && interactive?.caller.senderType === 'user' && interactive.caller.requestLarkAppId === ds.larkAppId
+    && interactive.caller.requestUserUnionId && !interactive.caller.source) {
+    request.source.callerUnionId = interactive.caller.requestUserUnionId;
+  }
+  try {
+    const result = await withActiveSessionKeyLock(activeSessions, `dispatch-direct:${request.dispatchId}`, () =>
+      orchestrateDirectDispatch({
+        dataDir: config.session.dataDir, request, targetOpenId, sourceBot: getBot(ds.larkAppId).config,
+        parent: { chatId: ds.session.chatId, scope: ds.scope ?? ds.session.scope ?? 'thread', rootMessageId: ds.session.rootMessageId },
+        registerProject: async dispatchRoot => {
+          if (ds.chatType !== 'group' || ds.scope !== 'chat' || projectMode?.mode === 'standard') return;
+          const dataDir = config.session.dataDir;
+          if (readProjectGroup(dataDir, ds.chatId)?.larkAppId !== ds.larkAppId) return;
+          await projectCoordinator.run({
+            dataDir, chatId: ds.chatId, larkAppId: ds.larkAppId, coordinatorSessionId: sessionId, cardPublication: 'deferred',
+          }, {
+            action: 'dispatch', directPhase: 'reserve', dispatchRoot, title: request.kickoff.payload.title,
+            purpose: request.kickoff.payload.brief, owners: [request.targetLarkAppId], status: 'pending', progress: 0,
+          }, assertSourceTurn);
+        },
+        settleProject: operation => settleDirectProjectFailure(config.session.dataDir, operation),
+        assertSourceTurn,
+      }));
+    return jsonRes(res, result.ok ? 200 : 409, result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return jsonRes(res, message === 'dispatch_origin_changed' ? 403 : 502,
+      { ok: false, dispatchId: request.dispatchId, error: message });
+  }
+});
 
 // ─── collab.preflight（只读预检，PR-2b）────────────────────────────────────
 async function collabPreflightRoute(req: IncomingMessage, res: ServerResponse, params: Record<string, string>): Promise<void> {
@@ -44684,7 +45095,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       dispatchLaunchIpcProtocol: 'v1' as const,
       dispatchLaunchTopicStartProtocol: 'v1' as const,
     } : {}),
-    ...(!cfg.apiOnly ? { sharedDispatchProtocol: 'v1' as const, dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
+    ...(!cfg.apiOnly ? {
+      sharedDispatchProtocol: 'v1' as const, dispatchTopicDefaultsProtocol: 'v1' as const,
+      dispatchDirectOrchestrationProtocol: 'v1' as const,
+    } : {}),
     workflowNodeWorkingDir: 'v1',
     workflowNodeProjectDir: 'v1',
     workflowMainPlacement: 'v1',
@@ -45927,264 +46341,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     );
   });
 
-  if (!cfg.apiOnly) {
-    const operationStore = createDispatchLaunchOperationStore({
-      dataDir: config.session.dataDir, ownerLarkAppId: cfg.larkAppId,
-    });
-    const admissionStore = createDispatchLaunchAdmissionStore({
-      dataDir: config.session.dataDir, targetLarkAppId: cfg.larkAppId,
-    });
-    dispatchLaunchTargetCoordinator = createDispatchLaunchTargetCoordinator({
-      target: {
-        larkAppId: cfg.larkAppId, cliId: cfg.cliId, model: cfg.model,
-        reasoningEffort: cfg.reasoningEffort, policy: cfg.dispatchLaunchPolicy,
-      },
-      resolveLiveTarget: () => {
-        const live = getBot(cfg.larkAppId).config;
-        return {
-          target: {
-            larkAppId: live.larkAppId,
-            cliId: live.cliId,
-            model: live.model,
-            reasoningEffort: live.reasoningEffort,
-            policy: live.dispatchLaunchPolicy,
-          },
-          resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(live, targetDefaults),
-        };
-      },
-      operationStore, admissionStore, now: () => new Date(),
-      resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config, targetDefaults),
-      resolvePolicy: () => getBot(cfg.larkAppId).config.dispatchLaunchPolicy,
-      resolveWorkingDir: (chatId) => {
-        const candidate = findOncallChat(cfg.larkAppId, chatId)?.workingDir
-          ?? effectiveDefaultWorkingDir(cfg) ?? cfg.workingDir;
-        if (!candidate) return undefined;
-        const checked = validateWorkingDir(candidate);
-        return checked.ok ? checked.resolvedPath : undefined;
-      },
-      resolveTopicStart: async (operation, sourceOpenId) => {
-        const { workingDir, rootMessageId } = operation.kickoff.payload.topicStart!;
-        const live = getBot(cfg.larkAppId).config;
-        if (!operation.sourceProofVerified || !botAcceptsSlashFromBots(cfg.larkAppId) || grantCommandRestriction(cfg.larkAppId, operation.chatId, sourceOpenId, 'group', true).blocked
-            || !canRunAuthenticatedLocalBotDaemonCommand({
-              larkAppId: cfg.larkAppId, chatId: operation.chatId, senderOpenId: sourceOpenId,
-              senderAppId: operation.sourceLarkAppId, cmd: '/repo', chatType: 'group',
-            })) {
-          return { ok: false, errorCode: 'POLICY_DENIED', message: 'source bot lacks target /repo permission' };
-        }
-        const item = (await getMessageDetail(cfg.larkAppId, rootMessageId, { userCardContent: false }))?.items?.[0];
-        if (!item || item.deleted || item.message_id !== rootMessageId || item.chat_id !== operation.chatId
-            || (item.root_id && item.root_id !== rootMessageId) || item.parent_id) {
-          return { ok: false, errorCode: 'ROOT_CONFLICT', message: 'target topic root could not be verified in the requested chat' };
-        }
-        if (sessionStore.listSessionsStrict().some(s => s.rootMessageId === rootMessageId && s.scope !== 'chat'
-            && (s.dispatchLaunchId !== operation.dispatchId || s.status !== 'active'))) {
-          return { ok: false, errorCode: 'ROOT_CONFLICT', message: 'target bot already has a session in this topic' };
-        }
-        const sandbox = resolveSandboxMode({ configSandbox: live.sandbox, readIsolation: live.readIsolation, envValue: process.env.BOTMUX_SANDBOX });
-        if (!isAbsolute(workingDir) || live.assistantMode || sandbox === 'scratch') {
-          return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'target requires an absolute, selectable host directory' };
-        }
-        const checked = checkBotWorkingDir(live, workingDir);
-        if (!checked.ok) return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: describeBotWorkingDirRefusal(checked) };
-        return { ok: true, workingDir: checked.path };
-      },
-      resolveRequestedWorkingDir: async (operation, sourceOpenId, chatType) => {
-        const workingDir = operation.kickoff.payload.workingDir!;
-        const live = getBot(cfg.larkAppId).config;
-        if (!operation.sourceProofVerified || !botAcceptsSlashFromBots(cfg.larkAppId) || grantCommandRestriction(cfg.larkAppId, operation.chatId, sourceOpenId).blocked
-            || !canRunAuthenticatedLocalBotDaemonCommand({
-              larkAppId: cfg.larkAppId, chatId: operation.chatId, senderOpenId: sourceOpenId,
-              senderAppId: operation.sourceLarkAppId, cmd: '/repo', chatType,
-            })) {
-          return { ok: false, errorCode: 'POLICY_DENIED', message: 'source bot lacks target /repo permission' };
-        }
-        const sandbox = resolveSandboxMode({ configSandbox: live.sandbox, readIsolation: live.readIsolation, envValue: process.env.BOTMUX_SANDBOX });
-        if (!isAbsolute(workingDir) || live.assistantMode || sandbox === 'scratch') {
-          return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'target requires an absolute, selectable host directory' };
-        }
-        const checked = checkBotWorkingDir(live, workingDir);
-        if (!checked.ok) return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: describeBotWorkingDirRefusal(checked) };
-        return { ok: true, workingDir: checked.path };
-      },
-      resolveChatType: async (chatId) => {
-        const mode = await getChatModeStrict(cfg.larkAppId, chatId);
-        return mode === 'unknown' ? undefined : mode === 'p2p' ? 'p2p' : 'group';
-      },
-      capacityAvailable: () => {
-        const cap = cfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-        return cap <= 0 || [...activeSessions.values()].filter(ds => !!ds.worker && !ds.worker.killed).length < cap;
-      },
-      resolveSourceOpenId: async (chatId, sourceLarkAppId) => {
-        const resolved = await resolveCurrentChatBotOpenIdsByLarkAppIds(cfg.larkAppId, chatId, [sourceLarkAppId]);
-        const mapping = resolved.ok ? resolved.mappings[0] : undefined;
-        if (!mapping) throw new Error(resolved.ok ? 'source identity missing' : resolved.message);
-        return mapping.subjectOpenId;
-      },
-      // callerUnionId is source testimony about the human behind the dispatch,
-      // never the source bot's Lark-stamped union_id. Passing it into
-      // evaluateBotTalk would incorrectly activate the team-bot trust leg.
-      authorizeTalk: (chatId, sourceOpenId, sourceLarkAppId, sourceProofVerified) => sourceProofVerified
-        ? evaluateAuthenticatedLocalBotTalk({ larkAppId: cfg.larkAppId, chatId, senderOpenId: sourceOpenId, senderAppId: sourceLarkAppId })
-        : evaluateBotTalk(cfg.larkAppId, chatId, sourceOpenId),
-      consumeQuotaOnce: ({ receiptId, quotaKey, grantChatId, sourceOpenId }) =>
-        consumeDispatchLaunchQuotaOnce({
-          larkAppId: cfg.larkAppId, receiptId, quotaKey, sourceOpenId,
-          ...(grantChatId ? { grantChatId } : {}),
-        }),
-      ensureRoot: async ({ operation, providerUuid }) => {
-        const existing = sessionStore.listSessions().find(session =>
-          session.status === 'active' && session.dispatchLaunchId === operation.dispatchId);
-        if (existing) return existing.rootMessageId;
-        return sendMessage(
-          cfg.larkAppId, operation.chatId,
-          `📋 子项目：${neutralizeDispatchAtTags(operation.kickoff.payload.title)}`, 'text', providerUuid,
-        );
-      },
-      ensureSession: async ({ operation, rootMessageId, sourceOpenId }) => {
-        const existing = sessionStore.listSessions().find(session =>
-          session.status === 'active' && session.dispatchLaunchId === operation.dispatchId);
-        if (existing) {
-          if (existing.rootMessageId !== rootMessageId || existing.chatId !== operation.chatId) {
-            throw new Error('dispatch launch session conflicts with persisted operation');
-          }
-          existing.lastCallerOpenId = sourceOpenId;
-          sessionStore.updateSession(existing);
-          return { sessionId: existing.sessionId };
-        }
-        const rootOwners = sessionStore.findActiveSessionsByRoot(rootMessageId);
-        if (operation.kickoff.payload.topicStart
-          ? rootOwners.some(owner => owner.larkAppId === cfg.larkAppId)
-          : rootOwners.length > 0) throw new Error('dispatch launch root is already owned');
-        const admission = admissionStore.get(operation.dispatchId);
-        if (!admission) throw new Error('dispatch launch admission is missing');
-        if (!('effectiveOverride' in operation) || operation.effectiveOverride === undefined) {
-          throw new Error('dispatch launch operation has no prepared override');
-        }
-        const session = sessionStore.createDispatchLaunchSession({
-          dispatchId: operation.dispatchId, chatId: operation.chatId, rootMessageId,
-          title: operation.kickoff.payload.title, chatType: admission.chatType ?? 'group',
-          workingDir: admission.workingDir, larkAppId: cfg.larkAppId,
-          sandbox: getBot(cfg.larkAppId).config.sandbox,
-          guestToolPolicy: getBot(cfg.larkAppId).config.guestToolPolicy,
-          requestedOverride: operation.requestedOverride,
-          effectiveOverride: operation.effectiveOverride,
-          createdAt: operation.createdAt,
-          expiresAt: operation.expiresAt,
-        });
-        if (!operation.kickoff.payload.topicStart) {
-          session.queued = true;
-          session.queuedPrompt = operation.kickoff.payload.brief;
-        }
-        session.lastCallerOpenId = sourceOpenId;
-        sessionStore.updateSession(session);
-        return { sessionId: session.sessionId };
-      },
-      ensureWorker: async ({ operation, rootMessageId, sessionId, sourceOpenId }) => {
-        let ds = findActiveBySessionId(sessionId);
-        if (!ds) {
-          const session = sessionStore.getSession(sessionId);
-          if (!session || session.status !== 'active' || session.dispatchLaunchId !== operation.dispatchId) {
-            throw new Error('dispatch launch session is unavailable');
-          }
-          const now = Date.now();
-          ds = {
-            session, worker: null, workerPort: null, workerToken: null, larkAppId: cfg.larkAppId,
-            chatId: operation.chatId, chatType: session.chatType ?? 'group', scope: 'thread',
-            spawnedAt: Date.parse(session.createdAt) || now, cliVersion: 'unknown', lastMessageAt: now,
-            hasHistory: false, workingDir: session.workingDir, ownerOpenId: undefined,
-          };
-          const registration = await claimNewDaemonSession(activeSessions, ds);
-          if (!registration.accepted && registration.owner.session.sessionId !== sessionId) {
-            throw new Error('dispatch launch session route is owned by another session');
-          }
-          ds = registration.owner;
-        }
-        if (ds.workerGeneration && ds.worker && !ds.worker.killed) {
-          return { kickoffTurnId: operation.sourceTurnId, workerGeneration: ds.workerGeneration };
-        }
-        const availableBots = await getAvailableBots(cfg.larkAppId, operation.chatId);
-        const prompt = [
-          operation.kickoff.payload.role ? `角色：${operation.kickoff.payload.role}` : '',
-          operation.kickoff.payload.brief,
-        ].filter(Boolean).join('\n\n');
-        const sender = { openId: sourceOpenId, type: 'bot' as const, name: operation.kickoff.payload.sourceDisplay };
-        // The authenticated + policy-allowlisted source daemon is the trust
-        // anchor for callerUnionId. Preserve it as human-caller testimony while
-        // marking the immediate trigger as a bot; it must never feed bot-talk.
-        const dispatchTrustedCaller = trustedCallerForTurn(
-          cfg.larkAppId, sourceOpenId, operation.callerUnionId, true,
-        );
-        const liveBot = getBot(cfg.larkAppId);
-        const liveCfg = liveBot.config;
-        // No await is allowed between this final fence and forkWorker: config
-        // hot reload mutates the registry in place, so the synchronous section
-        // is what makes the checked identity the one actually frozen at fork.
-        assertDispatchLaunchWorkerIdentity(operation, liveCfg);
-        const dispatchCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? liveCfg.cliId;
-        const dispatchCliPathOverride = sessionCliPathOverride(ds.session, liveCfg);
-        const input = buildNewTopicCliInput(
-          prompt, sessionId, dispatchCliId, dispatchCliPathOverride, undefined, undefined,
-          availableBots,
-          undefined, { name: liveBot.botName, openId: liveBot.botOpenId },
-          localeForBot(cfg.larkAppId), sender,
-          {
-            larkAppId: cfg.larkAppId,
-            chatId: operation.chatId,
-            trustedCaller: dispatchTrustedCaller,
-            promptInjection: sessionPromptInjection(ds),
-            turnId: operation.sourceTurnId,
-            sessionBackendType: plannedOpeningBackendType(ds, dispatchCliId, liveCfg),
-          },
-        );
-        beginReplyTargetTurn(ds, rootMessageId, operation.sourceTurnId, new Date().toISOString(), {
-          senderOpenId: sourceOpenId, participants: [{ openId: sourceOpenId, name: sender.name, isBot: true }],
-          participantsIncomplete: false, inThread: true,
-        });
-        sessionStore.updateSession(ds.session);
-        let workerAdmission: 'accepted' | 'deferred' | 'rejected' | undefined;
-        const forkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, input, {
-          turnId: operation.sourceTurnId,
-          trustedCaller: input.trustedCaller,
-          ...(operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
-        }, {
-          deferDuringDeviceIsolation: false,
-          onAdmission: admission => { workerAdmission = admission; },
-        }));
-        const workerGeneration = ds.workerGeneration;
-        if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
-          throw new Error('dispatch launch worker was not synchronously admitted');
-        }
-        // The kickoff turn bypasses beginNewTurn: register it for idle auto-compact.
-        noteOpeningTurnStarted(ds, operation.sourceTurnId, () => sessionStore.updateSession(ds.session));
-        return { kickoffTurnId: operation.sourceTurnId, workerGeneration };
-      },
-      isLaunchSessionActive: (operation) => {
-        const session = sessionStore.listSessions().find(candidate =>
-          candidate.status === 'active'
-          && candidate.dispatchLaunchId === operation.dispatchId
-          && candidate.sessionId === operation.targetSessionId
-          && candidate.rootMessageId === operation.rootMessageId);
-        return !!session;
-      },
-      onRecoveryError: (dispatchId, error) => {
-        logger.error(`[dispatch-launch] recovery failed ${dispatchId}: ${error instanceof Error ? error.message : String(error)}`);
-      },
-      cancelSession: async (dispatchId, sessionId) => {
-        const persisted = sessionId
-          ? sessionStore.getSession(sessionId)
-          : sessionStore.listSessions().find(session => session.status === 'active' && session.dispatchLaunchId === dispatchId);
-        if (!persisted) return;
-        const ds = findActiveBySessionId(persisted.sessionId);
-        if (ds) {
-          await closeSessionForBackgroundCleanup(persisted.sessionId, 'dispatch launch cancel');
-        }
-        else sessionStore.closeSession(persisted.sessionId);
-      },
-    });
-  } else {
-    dispatchLaunchTargetCoordinator = undefined;
-  }
+  dispatchLaunchTargetCoordinator = cfg.apiOnly ? undefined : createDaemonDispatchLaunchTarget(cfg);
 
   // Idempotency boot reconcile — MUST run before startIpcServer binds (a normal
   // fleet has no core-only readiness gate, so a live /api/trigger could otherwise

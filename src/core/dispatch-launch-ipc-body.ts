@@ -7,11 +7,11 @@ import {
   type DispatchLaunchStartRequestV1,
 } from './dispatch-launch-contract.js';
 
-export type DispatchLaunchIpcMutation = 'prepare' | 'start' | 'cancel';
+export type DispatchLaunchIpcMutation = 'prepare' | 'reserve-root' | 'start' | 'cancel';
 
 export type DispatchLaunchIpcBody =
   | { mutation: 'prepare'; value: DispatchLaunchPrepareRequestV1 }
-  | { mutation: 'start'; value: DispatchLaunchStartRequestV1 }
+  | { mutation: 'start' | 'reserve-root'; value: DispatchLaunchStartRequestV1 }
   | { mutation: 'cancel'; value: DispatchLaunchCancelRequestV1 };
 
 export type DispatchLaunchIpcBodyResult =
@@ -35,7 +35,7 @@ export function parseDispatchLaunchIpcBody(
     if (mutation === 'prepare') {
       return { ok: true, body: { mutation, value: parseDispatchLaunchPrepareRequest(parsed) } };
     }
-    if (mutation === 'start') {
+    if (mutation === 'start' || mutation === 'reserve-root') {
       return { ok: true, body: { mutation, value: parseDispatchLaunchStartRequest(parsed) } };
     }
     return { ok: true, body: { mutation, value: parseDispatchLaunchCancelRequest(parsed) } };

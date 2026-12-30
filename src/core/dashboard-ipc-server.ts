@@ -1927,7 +1927,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // Let those handlers authenticate it instead of requiring the unrelated
   // dashboard trusted-host envelope first.
   const dispatchMatch = pathname.match(new RegExp(
-    `^${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/(dl_[0-9a-f]{32})(?:/(prepare|start|cancel))?$`,
+    `^${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/(dl_[0-9a-f]{32})(?:/(prepare|reserve-root|start|cancel))?$`,
   ));
   if (dispatchMatch) {
     const action = dispatchMatch[2];
