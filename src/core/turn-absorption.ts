@@ -10,7 +10,7 @@
 import type { DaemonSession } from './types.js';
 import { isHttpVirtualSession } from './types.js';
 import { parseReplyMessageTarget } from './reply-message.js';
-import { replyTargetKey } from './reply-target.js';
+import { replyTargetKey, type SessionReplyTarget } from './reply-target.js';
 import {
   absorbedHostForTurn,
   absorbedMembersOfHost,
@@ -38,8 +38,9 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
 
 /** Whether two turns in a chat-scope session address the exact same Lark reply
  *  destination. Thread-scope sessions share one root thread and always return
- *  true; missing chat-scope metadata fails closed (false), except when both
- *  turns are target-less daemon trigger turns (`trg_…`; see below).
+ *  true; missing chat-scope metadata fails closed (false), except for two
+ *  target-less daemon trigger turns that are still bound to the public IM sink
+ *  of this chat (see {@link sameChatReplyDestination}).
  *
  *  Native gateways (WeCom/DingTalk/riff) drive http-virtual sessions whose
  *  synthetic chat id (`http_async_*`/`http_wait_*`/`headless_*`) is the whole
@@ -50,25 +51,86 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
  *  absorption link from being cleared at `turn_terminal` (which would let the
  *  merged answer be re-delivered per member).
  *
- *  Daemon-minted trigger turns (`trg_…`, e.g. two webhooks firing into the
- *  same chat-scope session) carry no per-message Lark reply target: their
- *  destination is the session's chat itself. When BOTH turns are trigger turns
- *  with no stored target they therefore share one destination; one missing or
- *  a target on only one side still fails closed. */
+ *  A missing target is ambiguous: it may be a flat-chat trigger (no anchor was
+ *  ever recorded), a `replyTargets`-only topic anchor (`inheritTriggerReplyAnchor`),
+ *  or a record that was pruned after the 32/256-entry windows. We therefore
+ *  consult both per-turn tables, fail closed on unparseable or known-evicted
+ *  destinations, and only extend the chat-default exemption to server-minted
+ *  `trg_…` turns whose sink is the public IM chat — HTTP wait/async turns return
+ *  to their caller only and cannot cover a group turn's failure card. */
+type ChatDestinationDs = Pick<
+  DaemonSession,
+  'scope' | 'session' | 'pendingWaitPromises' | 'asyncTriggerResults' | 'settledHttpTerminalTurns'
+> & { chatId?: string };
+
+type TurnDestinationEvidence =
+  | { kind: 'target'; target: SessionReplyTarget }
+  | { kind: 'invalid' }
+  | { kind: 'evicted' }
+  | { kind: 'absent' };
+
+function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): boolean {
+  // Mirrors the HTTP/wait/async exclusions in `isTurnOutcomeExcluded`: these
+  // turns' final output is resolved to the program caller, never posted to the
+  // bound Lark chat.
+  return !!ds.pendingWaitPromises?.has(turnId)
+    || !!ds.asyncTriggerResults?.has(turnId)
+    || !!ds.settledHttpTerminalTurns?.has(turnId);
+}
+
+function resolveTurnDestination(ds: ChatDestinationDs, turnId: string): TurnDestinationEvidence {
+  const contextTarget = ds.session.turnReplyContexts?.[turnId]?.target;
+  if (contextTarget !== undefined) {
+    const parsed = parseReplyMessageTarget(contextTarget);
+    // An explicit but unparseable target must stay fail-closed rather than be
+    // mistaken for a target-less chat-default trigger.
+    return parsed ? { kind: 'target', target: parsed } : { kind: 'invalid' };
+  }
+  const replyEntry = ds.session.replyTargets?.[turnId];
+  const rootMessageId = replyEntry?.rootMessageId;
+  if (typeof rootMessageId === 'string' && rootMessageId.length > 0) {
+    // `oc_…` is a chat id, never a thread root: the destination is the chat.
+    if (rootMessageId.startsWith('oc_')) {
+      return { kind: 'target', target: { mode: 'plain', chatId: ds.chatId ?? rootMessageId } };
+    }
+    return {
+      kind: 'target',
+      target: replyEntry?.quoteOnly
+        ? { mode: 'quote', rootMessageId }
+        : { mode: 'thread', rootMessageId },
+    };
+  }
+  // The per-turn maps are bounded (32 reply targets / 256 contexts). A pruned
+  // turn whose admission time is retained must not be treated as target-less.
+  if (ds.session.replyTargetsEvictedAt?.[turnId]) return { kind: 'evicted' };
+  return { kind: 'absent' };
+}
+
 export function sameChatReplyDestination(
-  ds: Pick<DaemonSession, 'scope' | 'session'> & { chatId?: string },
+  ds: ChatDestinationDs,
   hostTurnId: string,
   memberTurnId: string,
 ): boolean {
   if (ds.scope === 'thread') return true;
   if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
-  const hostTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[hostTurnId]?.target);
-  const memberTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[memberTurnId]?.target);
-  if (!hostTarget && !memberTarget) {
-    return hostTurnId.startsWith('trg_') && memberTurnId.startsWith('trg_');
+  const hostProgramOnly = isProgramOnlySinkTurn(ds, hostTurnId);
+  const memberProgramOnly = isProgramOnlySinkTurn(ds, memberTurnId);
+  // A program-only HTTP turn addresses the caller, not the public group; it
+  // can never be the successor destination for a public IM turn (or vice versa).
+  if (hostProgramOnly !== memberProgramOnly) return false;
+  const host = resolveTurnDestination(ds, hostTurnId);
+  const member = resolveTurnDestination(ds, memberTurnId);
+  if (host.kind === 'invalid' || member.kind === 'invalid') return false;
+  if (host.kind === 'evicted' || member.kind === 'evicted') return false;
+  if (host.kind === 'target' || member.kind === 'target') {
+    return host.kind === 'target'
+      && member.kind === 'target'
+      && replyTargetKey(host.target) === replyTargetKey(member.target);
   }
-  if (!hostTarget || !memberTarget) return false;
-  return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
+  // Both turns have no retained destination record and no eviction trace. Only
+  // daemon-minted triggers bound to the public IM sink default to this chat.
+  if (hostProgramOnly || memberProgramOnly) return false;
+  return hostTurnId.startsWith('trg_') && memberTurnId.startsWith('trg_');
 }
 
 /** Whether two turns in a private-reply session belong to the exact same human

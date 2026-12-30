@@ -397,6 +397,97 @@ describe('merged/absorbed turn membership and deterministic coverage rules', () 
       } as any,
     });
     expect(sameChatReplyDestination(triggerSameTargetDs, 'trg_a', 'trg_b')).toBe(true);
+
+    // `inheritTriggerReplyAnchor` records topic anchors in replyTargets only.
+    const replyTargetsOnlyDs = makeSession({
+      scope: 'chat',
+      chatId: 'oc_real',
+      session: {
+        sessionId: 'sid_reply_targets_only',
+        chatId: 'oc_real',
+        scope: 'chat',
+        replyTargets: {
+          trg_a: { rootMessageId: 'om_topic_a', updatedAt: '2026-12-30T00:00:00Z' },
+          trg_b: { rootMessageId: 'om_topic_b', updatedAt: '2026-12-30T00:00:01Z' },
+        },
+      } as any,
+    });
+    expect(sameChatReplyDestination(replyTargetsOnlyDs, 'trg_a', 'trg_b')).toBe(false);
+    const replyTargetsSameDs = makeSession({
+      scope: 'chat',
+      chatId: 'oc_real',
+      session: {
+        sessionId: 'sid_reply_targets_same',
+        chatId: 'oc_real',
+        scope: 'chat',
+        replyTargets: {
+          trg_a: { rootMessageId: 'om_topic_a', updatedAt: '2026-12-30T00:00:00Z' },
+          trg_b: { rootMessageId: 'om_topic_a', updatedAt: '2026-12-30T00:00:01Z' },
+        },
+      } as any,
+    });
+    expect(sameChatReplyDestination(replyTargetsSameDs, 'trg_a', 'trg_b')).toBe(true);
+
+    // A chat-id root in replyTargets is the flat chat destination, not a thread.
+    const chatRootTargetsDs = makeSession({
+      scope: 'chat',
+      chatId: 'oc_real',
+      session: {
+        sessionId: 'sid_chat_root',
+        chatId: 'oc_real',
+        scope: 'chat',
+        replyTargets: {
+          trg_a: { rootMessageId: 'oc_real', updatedAt: '2026-12-30T00:00:00Z' },
+          trg_b: { rootMessageId: 'oc_real', updatedAt: '2026-12-30T00:00:01Z' },
+        },
+      } as any,
+    });
+    expect(sameChatReplyDestination(chatRootTargetsDs, 'trg_a', 'trg_b')).toBe(true);
+
+    // Pruned destination records (evictedAt trace) must not become target-less.
+    const evictedDs = makeSession({
+      scope: 'chat',
+      chatId: 'oc_real',
+      session: {
+        sessionId: 'sid_evicted',
+        chatId: 'oc_real',
+        scope: 'chat',
+        replyTargetsEvictedAt: { trg_a: '2026-12-30T00:00:00Z', trg_b: '2026-12-30T00:00:01Z' },
+      } as any,
+    });
+    expect(sameChatReplyDestination(evictedDs, 'trg_a', 'trg_b')).toBe(false);
+
+    // HTTP wait/async turns answer the caller, not the public group.
+    const httpWaitDs = makeSession({
+      scope: 'chat',
+      chatId: 'oc_real',
+      pendingWaitPromises: new Map([['trg_http', {}]]),
+      session: { sessionId: 'sid_http_wait', chatId: 'oc_real', scope: 'chat' } as any,
+    });
+    expect(sameChatReplyDestination(httpWaitDs, 'trg_public', 'trg_http')).toBe(false);
+    expect(sameChatReplyDestination(httpWaitDs, 'trg_http', 'trg_public')).toBe(false);
+    const httpAsyncDs = makeSession({
+      scope: 'chat',
+      chatId: 'oc_real',
+      asyncTriggerResults: new Map([['trg_http', { status: 'pending', createdAt: 1 }]]),
+      session: { sessionId: 'sid_http_async', chatId: 'oc_real', scope: 'chat' } as any,
+    });
+    expect(sameChatReplyDestination(httpAsyncDs, 'trg_public', 'trg_http')).toBe(false);
+
+    // An explicit but unparseable target stays fail-closed.
+    const malformedTargetDs = makeSession({
+      scope: 'chat',
+      chatId: 'oc_real',
+      session: {
+        sessionId: 'sid_malformed',
+        chatId: 'oc_real',
+        scope: 'chat',
+        turnReplyContexts: {
+          trg_a: { target: { mode: 'thread', rootMessageId: 'not_an_om_id' } },
+        },
+      } as any,
+    });
+    expect(sameChatReplyDestination(malformedTargetDs, 'trg_a', 'trg_b')).toBe(false);
   });
 });
 
