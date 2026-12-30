@@ -13,6 +13,8 @@
  */
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { deferred } from './feedback-deferred.js';
+import { serializeByAnchor } from '../../src/utils/anchor-serializer.js';
 import { atomicWriteFileSync } from '../../src/utils/atomic-write.js';
 import { config } from '../../src/config.js';
 import { getBot, loadBotConfigs, registerBot, type BotConfig } from '../../src/bot-registry.js';
@@ -27,9 +29,11 @@ import { loopbackFetch } from '../../src/core/loopback-fetch.js';
 import {
   admitBotRoundGuardIfNeeded,
   createLarkEventDispatcherRuntime,
+  rawMessageIngressAnchor,
   resolveBotRoundPeerAppId,
   resolveBotRoundPeerIdentity,
 } from '../../src/im/lark/event-dispatcher.js';
+import { larkThreadReply } from '../../src/im/lark/thread-placement.js';
 import { handleCardAction, type CardHandlerDeps } from '../../src/im/lark/card-handler.js';
 import {
   recoverApprovedBotRoundHeldMessages,
@@ -134,6 +138,8 @@ async function main(): Promise<void> {
   let failReplayCount = Number(process.env.BOT_ROUND_FAIL_REPLAY_COUNT ?? '0') || 0;
   let crashBeforeAck = process.env.BOT_ROUND_CRASH_BEFORE_ACK === '1';
   let throwHandleThreadReplyCount = Number(process.env.BOT_ROUND_THROW_HANDLE_COUNT ?? '0') || 0;
+  const replayGate = () => ({ entered: deferred<string>(), release: deferred<void>() });
+  let pausedReplay: ReturnType<typeof replayGate> | undefined;
   let slowReplayMs = Number(process.env.BOT_ROUND_SLOW_REPLAY_MS ?? '0') || 0;
   const heldInFlightMessageIds = new Set<string>();
   const slowPreprocessHoldIds = new Set<string>();
@@ -157,11 +163,13 @@ async function main(): Promise<void> {
   const writePrimaryInbox = (entries: PrimaryInboxEntry[]): void => {
     atomicWriteFileSync(primaryInboxPath, JSON.stringify(entries, null, 2));
   };
-  let drainingPrimary = false;
-  const drainPrimaryInbox = async (): Promise<void> => {
-    if (!primaryMode || drainingPrimary || !dispatcherRuntime || !dispatcherReady) return;
-    drainingPrimary = true;
-    try {
+  let drainingPrimary: Promise<void> | undefined;
+  const drainPrimaryInbox = (): Promise<void> => {
+    const runtime = dispatcherRuntime;
+    if (!primaryMode || !runtime || !dispatcherReady) return Promise.resolve();
+    // Enqueue starts the drain in the background. An RPC waiting for the same
+    // work must join it, including the last write of the delivery outcome.
+    return drainingPrimary ??= Promise.resolve().then(async () => {
       for (let guard = 0; guard < 100; guard++) {
         const entries = readPrimaryInbox();
         const idx = entries.findIndex(e => e.status === 'pending');
@@ -169,7 +177,7 @@ async function main(): Promise<void> {
         const entry = entries[idx]!;
         entry.attempts += 1;
         writePrimaryInbox(entries);
-        const result = await dispatcherRuntime.processDurableMessage(
+        const result = await runtime.processDurableMessage(
           {
             larkAppId: appId,
             eventId: entry.eventId,
@@ -201,9 +209,9 @@ async function main(): Promise<void> {
           writePrimaryInbox(latest);
         }
       }
-    } finally {
-      drainingPrimary = false;
-    }
+    }).finally(() => {
+      drainingPrimary = undefined;
+    });
   };
 
   const enqueuePrimaryItem = async (input: { eventId: string; partitionKey: string; data: unknown }): Promise<boolean> => {
@@ -234,6 +242,10 @@ async function main(): Promise<void> {
     if (crashBeforeAck) {
       // Simulate process crash AFTER acquiring lease & BEFORE durable ACK!
       process.exit(99);
+    }
+    if (pausedReplay) {
+      pausedReplay.entered.resolve(meta.messageId);
+      await pausedReplay.release.promise;
     }
     if (slowReplayMs > 0) {
       await new Promise(r => setTimeout(r, slowReplayMs));
@@ -480,7 +492,17 @@ async function main(): Promise<void> {
           reply({ ok: true });
           break;
         }
+        case 'wait_for_paused_replay': {
+          if (!pausedReplay) throw new Error('Replay pause was not armed');
+          reply({ ok: true, messageId: await pausedReplay.entered.promise });
+          break;
+        }
         case 'set_faults': {
+          if (raw.pauseReplay === true) pausedReplay ??= replayGate();
+          if (raw.pauseReplay === false) {
+            pausedReplay?.release.resolve();
+            pausedReplay = undefined;
+          }
           if (typeof raw.failReplayCount === 'number') failReplayCount = raw.failReplayCount;
           if (typeof raw.crashBeforeAck === 'boolean') crashBeforeAck = raw.crashBeforeAck;
           if (typeof raw.throwHandleThreadReplyCount === 'number') throwHandleThreadReplyCount = raw.throwHandleThreadReplyCount;
@@ -536,7 +558,6 @@ async function main(): Promise<void> {
               })
             : await recoverForNode(appId, raw.nonce);
           if (primaryMode) await drainPrimaryInbox();
-          await new Promise(r => setTimeout(r, 80));
           reply({ ok: true, result });
           break;
         }
@@ -583,8 +604,17 @@ async function main(): Promise<void> {
             await drainPrimaryInbox();
           } else {
             botEventHandlers.replayMessageEvent(eventPayload);
+            // replayMessageEvent enters the ingress queue on setImmediate. Wait for
+            // processMessageEvent itself (admission and confirm-card emission) on
+            // the chat-level ingress anchor.
+            await new Promise<void>(resolve => setImmediate(resolve));
+            await serializeByAnchor(rawMessageIngressAnchor(appId, eventPayload.message), async () => {}, 0);
+            // Bot @mentions enqueue the handler before processMessageEvent
+            // settles. Join the thread root, or the chat on the main timeline,
+            // so the next admission sees recordEffectiveReply.
+            const routingAnchor = larkThreadReply(eventPayload.message)?.rootMessageId ?? eventPayload.message.chat_id;
+            await serializeByAnchor(routingAnchor, async () => {}, 0);
           }
-          await new Promise(r => setTimeout(r, raw.settleMs ?? 80));
           reply({ ok: true, messageId: raw.messageId });
           break;
         }
