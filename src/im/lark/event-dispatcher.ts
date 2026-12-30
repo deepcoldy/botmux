@@ -14046,6 +14046,7 @@ export function createLarkEventDispatcherRuntime(
           : '';
         logger.info(`[message-updated:${larkAppId}] 回读确认消息已撤回/删除，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         rememberLocallyRecalledMessage(larkAppId, messageId);
+        claimMessageOnce(larkAppId, messageId);
         threadPositionCache.markMessageRecalled(larkAppId, messageId);
         observeSessionHistoryLive({
           kind: 'recall',
@@ -14323,6 +14324,7 @@ export function createLarkEventDispatcherRuntime(
         `[mention-reverify:${larkAppId}] 回读确认消息已撤回/删除，放弃 msg=${messageId.substring(0, 12)}`,
       );
       rememberLocallyRecalledMessage(larkAppId, messageId);
+      claimMessageOnce(larkAppId, messageId);
       threadPositionCache.markMessageRecalled(larkAppId, messageId);
       observeSessionHistoryLive({
         kind: 'recall',

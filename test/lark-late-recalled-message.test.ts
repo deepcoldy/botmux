@@ -1805,6 +1805,21 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
       expect(lookupLog.some(l => l.messageId === messageId)).toBe(true);
       expect(getGroupContextMessage(bot.appId, grpChat, messageId)).toMatchObject({ deleted: true });
     });
+
+    const lookupsBeforeReceive = lookupLog.filter(l => l.messageId === messageId).length;
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError',
+      status: 500,
+      code: 99991500,
+      msg: 'internal',
+    });
+    __resetEventClaimsForTest();
+    bot.receive(groupEvent(messageId, grpChat, 'original receive after updated recall', sentAgo(30_000), {
+      mentionBotOpenId: bot.botOpenId,
+    }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(lookupsBeforeReceive);
+    expect(bot.woke).toEqual([]);
   });
 
   it('writes mention-reverify deleted-row cleanup instead of only stopping retries', async () => {
@@ -1855,6 +1870,21 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
         expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(2);
         expect(getGroupContextMessage(bot.appId, grpChat, messageId)).toMatchObject({ deleted: true });
       }, 5000);
+
+      const lookupsBeforeReceive = lookupLog.filter(l => l.messageId === messageId).length;
+      messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+        kind: 'httpError',
+        status: 500,
+        code: 99991500,
+        msg: 'internal',
+      });
+      __resetEventClaimsForTest();
+      bot.receive(groupEvent(messageId, grpChat, 'original receive after reverify recall', sentAgo(30_000), {
+        mentionBotOpenId: bot.botOpenId,
+      }));
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(lookupsBeforeReceive);
+      expect(bot.woke).toEqual([]);
     } finally {
       if (previousDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
       else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = previousDelays;
