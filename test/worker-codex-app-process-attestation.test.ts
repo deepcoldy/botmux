@@ -222,6 +222,7 @@ describe('authenticated Codex App turn recovery', () => {
   function recoveryFixture() {
     const entry = { state: 'prepared', dispatchId: 'd1', turnId: 'om_original', dispatchAttempt: 1,
       codexAppSteerable: true, requesterOpenId: 'ou_original', requesterIsBot: false,
+      trustedCaller: { requestLarkAppId: 'cli_original', requestUserOpenId: 'ou_original', senderType: 'user' as const },
       replyTargetSenderOpenId: 'ou_quoted', replyTargetSenderIsBot: false };
     const scope: Record<string, any> = {
       currentBotmuxTurnId: undefined, codexAppRunnerProcessIdentity: { enginePid: 70 },
