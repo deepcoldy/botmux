@@ -7,6 +7,11 @@ import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { PromptSuggestionPublisher } from '../src/utils/prompt-suggestion-publisher.js';
 import { cliAdapterBindsOwnershipPid } from '../src/adapters/cli/ownership-pid.js';
 import { detectCliStartupBlocker, startupBlockerKey } from '../src/core/cli-startup-blocker.js';
+import {
+  AntigravityStartupAuthRetryController,
+  captureAntigravityStartupAuthLogBaseline,
+  readAntigravityStartupAuthLogSegment,
+} from '../src/services/antigravity-startup-auth-recovery.js';
 import { buildBotmuxLarkNativeSessionTitle } from '../src/core/session-title.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createOpenCode2Adapter, openCode2ComposerHasDraft } from '../src/adapters/cli/opencode2.js';
@@ -180,6 +185,111 @@ describe('worker startup blocker IPC', () => {
     const { probe, messages } = blockerHarness({ alreadyExplained: true });
     probe('first-prompt');
     expect(messages).toEqual([]);
+  });
+
+  function antigravityAuthHarness(logLines: string[]) {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-agy-startup-auth-'));
+    tempDirs.push(dir);
+    const logPath = join(dir, 'session.log');
+    writeFileSync(logPath, '');
+    const baseline = captureAntigravityStartupAuthLogBaseline(logPath);
+    writeFileSync(logPath, `${logLines.join('\n')}\n`, { flag: 'a' });
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const restarts: Array<{ reason: string; opts: Record<string, unknown> }> = [];
+    const scope: Record<string, unknown> = {
+      backend: {},
+      lastInitConfig: { cliId: 'antigravity', workingDir: '/workspace', backendType: 'tmux' },
+      freshCliNeverReady: () => true,
+      isRemoteBackendType: () => false,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      captureBackendScreen: () => readFileSync(join(process.cwd(), 'test/fixtures/startup-blockers/antigravity-1.6.6-login.txt'), 'utf8'),
+      detectCliStartupBlocker, startupBlockerKey,
+      startupBlocker: null, cliSpawnGeneration: 1,
+      reportedUntrustedWorkspaces: new Set<string>(),
+      cliName: () => 'Antigravity',
+      log: (message: string) => logs.push(message),
+      startupBlockerNotice: () => 'sign in required',
+      currentBotmuxTurnId: 'turn',
+      send: (event: WorkerToDaemon) => messages.push(event),
+      isWorkflowWorker: () => false,
+      closeRequested: false,
+      cliRestartInProgress: false,
+      antigravityStartupAuthRetry: new AntigravityStartupAuthRetryController(),
+      antigravityStartupAuthLogBaseline: baseline,
+      antigravityStartupAuthRetryTimer: undefined,
+      antigravityStartupAuthRetryTimerGeneration: -1,
+      readAntigravityStartupAuthLogSegment,
+      restartCliProcess: (reason: string, opts: Record<string, unknown>) => {
+        restarts.push({ reason, opts });
+        return Promise.resolve();
+      },
+    };
+    const maybeRetry = loadWorkerFunction<(source: string) => boolean>('maybeRetryAntigravityStartupAuth', scope);
+    scope.maybeRetryAntigravityStartupAuth = maybeRetry;
+    const probe = loadWorkerFunction<(source: string) => unknown>('probeStartupBlocker', scope);
+    return { probe, messages, logs, restarts, scope, logPath };
+  }
+
+  it('schedules a backoff restart for an antigravity login page caused by a transient network auth error', () => {
+    const h = antigravityAuthHarness([
+      'I1230 18:12:55.317871     440 keyring.go:60] keyringAuth: loaded unified token (scopeSet=consumer), expiry=2026-12-23 22:52:00.425355662 +0800 CST expired=true',
+      'W1230 18:13:00.337392     440 browser.go:402] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF',
+    ]);
+    h.probe('First prompt timeout');
+    // No login notice while the transient retry is pending.
+    expect(h.messages).toEqual([]);
+    expect(h.logs.some(line => line.includes('retrying in 1500ms (retry 1/2)'))).toBe(true);
+    vi.advanceTimersByTime(1_500);
+    expect(h.restarts).toEqual([{
+      reason: 'antigravity startup auth transient network failure',
+      opts: { immediate: true, preservePending: true, skipRestartBudget: true },
+    }]);
+  });
+
+  it('stops retrying at the cap and surfaces the antigravity login blocker', () => {
+    const transient = [
+      'I1230 18:12:55.317871     440 keyring.go:60] keyringAuth: loaded unified token (scopeSet=consumer), expiry=2026-12-23 22:52:00.425355662 +0800 CST expired=true',
+      'W1230 18:13:00.337392     440 browser.go:402] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF',
+    ];
+    const h = antigravityAuthHarness(transient);
+    const nextLaunch = () => {
+      h.scope.cliSpawnGeneration = (h.scope.cliSpawnGeneration as number) + 1;
+      h.scope.antigravityStartupAuthLogBaseline = captureAntigravityStartupAuthLogBaseline(h.logPath);
+      writeFileSync(h.logPath, `${transient.join('\n')}\n`, { flag: 'a' });
+    };
+    h.probe('First prompt timeout');
+    vi.advanceTimersByTime(1_500);
+    expect(h.restarts).toHaveLength(1);
+    nextLaunch();
+    h.probe('First prompt timeout');
+    vi.advanceTimersByTime(3_000);
+    expect(h.restarts).toHaveLength(2);
+    nextLaunch();
+    h.probe('First prompt timeout');
+    expect(h.messages).toEqual([expect.objectContaining({
+      type: 'user_notify',
+      kind: 'cli_startup_blocked',
+      startupBlocker: { kind: 'login', rule: 'antigravity-login' },
+    })]);
+    vi.advanceTimersByTime(10_000);
+    expect(h.restarts).toHaveLength(2);
+  });
+
+  it('shows the antigravity login blocker without retrying on invalid_grant', () => {
+    const h = antigravityAuthHarness([
+      'I1230 18:12:55.317871     440 keyring.go:60] keyringAuth: loaded unified token (scopeSet=consumer), expiry=2026-12-23 22:52:00.425355662 +0800 CST expired=true',
+      'W1230 18:13:00.337392     440 browser.go:402] token refresh failed: invalid_grant',
+    ]);
+    h.probe('First prompt timeout');
+    expect(h.messages).toEqual([expect.objectContaining({
+      type: 'user_notify',
+      kind: 'cli_startup_blocked',
+      startupBlocker: { kind: 'login', rule: 'antigravity-login' },
+    })]);
+    vi.advanceTimersByTime(10_000);
+    expect(h.restarts).toEqual([]);
   });
 });
 

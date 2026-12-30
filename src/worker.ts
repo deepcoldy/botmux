@@ -795,7 +795,13 @@ import { startCursorCot, stopAllCursorCot, stopCursorCot, type CursorCotEntry } 
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
 import { KimiActivityObserver } from './services/kimi-cot.js';
 import { findAntigravityConversationIdByPid, findAttestedAntigravityConversationId } from './services/antigravity-discovery.js';
-import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
+import { AntigravitySessionLog, antigravitySessionLogPath } from './services/antigravity-session-fork.js';
+import {
+  AntigravityStartupAuthRetryController,
+  captureAntigravityStartupAuthLogBaseline,
+  readAntigravityStartupAuthLogSegment,
+  type AntigravityStartupAuthLogBaseline,
+} from './services/antigravity-startup-auth-recovery.js';
 import {
   AntigravityNativeQuotaLog,
   AntigravityTurnWriteWatermarks,
@@ -7217,6 +7223,61 @@ let startupBlocker: {
   notifiedKeys: Set<string>;
 } | null = null;
 
+const antigravityStartupAuthRetry = new AntigravityStartupAuthRetryController();
+let antigravityStartupAuthLogBaseline: AntigravityStartupAuthLogBaseline | undefined;
+let antigravityStartupAuthRetryTimer: ReturnType<typeof setTimeout> | undefined;
+let antigravityStartupAuthRetryTimerGeneration = -1;
+
+function clearAntigravityStartupAuthRetryTimer(): void {
+  if (antigravityStartupAuthRetryTimer === undefined) return;
+  clearTimeout(antigravityStartupAuthRetryTimer);
+  antigravityStartupAuthRetryTimer = undefined;
+  antigravityStartupAuthRetryTimerGeneration = -1;
+}
+
+/** Antigravity startup sign-in page caused by a transient network failure
+ *  during the cached-token refresh: terminate this cold start and respawn
+ *  with backoff. Returns true while a retry is pending (keep holding input and
+ *  suppress the sign-in notice); false lets the normal login blocker surface. */
+function maybeRetryAntigravityStartupAuth(source: string): boolean {
+  if (lastInitConfig?.cliId !== 'antigravity' || lastInitConfig.adoptMode) return false;
+  if (!antigravityStartupAuthLogBaseline || cliRestartInProgress || closeRequested) return false;
+  const generation = cliSpawnGeneration;
+  if (antigravityStartupAuthRetryTimer !== undefined && antigravityStartupAuthRetryTimerGeneration === generation) {
+    return true;
+  }
+  const decision = antigravityStartupAuthRetry.evaluate({
+    generation,
+    logText: readAntigravityStartupAuthLogSegment(antigravityStartupAuthLogBaseline),
+  });
+  if (decision.action === 'hold_scheduled') return true;
+  if (decision.action === 'allow_blocker') {
+    if (decision.first) {
+      if (decision.reason === 'exhausted') {
+        log(`Antigravity startup auth transient network failure persisted after ${decision.attempts ?? 0} retries; showing the sign-in page`);
+      } else if (decision.reason !== 'no_evidence') {
+        log(`Antigravity startup sign-in page is not a transient network failure (${decision.reason}${decision.evidence ? `: ${decision.evidence}` : ''}); showing the sign-in page`);
+      }
+    }
+    return false;
+  }
+  log(`Antigravity startup sign-in page after transient network auth failure (${source}: ${decision.evidence ?? 'network error'}); terminating cold start and retrying in ${decision.delayMs}ms (retry ${decision.attempt}/${decision.maxAttempts})`);
+  antigravityStartupAuthRetryTimerGeneration = generation;
+  antigravityStartupAuthRetryTimer = setTimeout(() => {
+    antigravityStartupAuthRetryTimer = undefined;
+    antigravityStartupAuthRetryTimerGeneration = -1;
+    if (closeRequested || cliRestartInProgress || cliSpawnGeneration !== generation) return;
+    if (!freshCliNeverReady()) return;
+    void restartCliProcess('antigravity startup auth transient network failure', {
+      immediate: true,
+      preservePending: true,
+      skipRestartBudget: true,
+    });
+  }, decision.delayMs);
+  antigravityStartupAuthRetryTimer.unref?.();
+  return true;
+}
+
 function startupUpgradeHint(): string {
   const upgrade = lastInitConfig?.cliUpgrade;
   return upgrade
@@ -7253,6 +7314,13 @@ function probeStartupBlocker(source: string): CliStartupBlocker | null {
   if (!blocker) {
     if (current) current.visible = false;
     return null;
+  }
+  if (blocker.kind === 'login' && maybeRetryAntigravityStartupAuth(source)) {
+    const retryState = current ?? { generation: cliSpawnGeneration, blocker, visible: true, notifiedKeys: new Set<string>() };
+    retryState.blocker = blocker;
+    retryState.visible = true;
+    startupBlocker = retryState;
+    return blocker;
   }
   const state = current ?? { generation: cliSpawnGeneration, blocker, visible: true, notifiedKeys: new Set<string>() };
   state.blocker = blocker;
@@ -44237,6 +44305,13 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  if (typeof antigravityStartupAuthRetry !== 'undefined') {
+    const startupAuthRetries = antigravityStartupAuthRetry.notePromptReady();
+    if (startupAuthRetries > 0) {
+      if (typeof clearAntigravityStartupAuthRetryTimer === 'function') clearAntigravityStartupAuthRetryTimer();
+      log(`Antigravity startup auth recovered after ${startupAuthRetries} retry(ies)`);
+    }
+  }
   if (source === 'program-status' && typeof maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle === 'function') {
     maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle();
   }
@@ -56976,6 +57051,13 @@ async function spawnCliBody(
     && (effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
   const piLauncher = cfg.cliId === 'pi' && wrapperCliConfigured && (!sandboxRequested || wrapperInsideSandbox)
     ? wrapperIdentityTokens(cfg.wrapperCli) : [];
+  antigravityStartupAuthLogBaseline = effectiveCliId === 'antigravity'
+    && agyTransport === 'terminal'
+    && !willReattachPersistent
+    && !cfg.adoptMode
+    && !isRemoteBackendType(effectiveBackendType)
+    ? captureAntigravityStartupAuthLogBaseline(antigravitySessionLogPath(effectiveAdapterSessionId))
+    : undefined;
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -63789,6 +63871,8 @@ function killCli(opts: {
   }
   if (lastInitConfig?.cliId === 'qodercli') failPendingQoderControlRequests('error');
   resetAntigravityNativeQuotaLog();
+  if (typeof clearAntigravityStartupAuthRetryTimer === 'function') clearAntigravityStartupAuthRetryTimer();
+  antigravityStartupAuthLogBaseline = undefined;
   if (typeof resetAntigravityNativeEligibilityLog === 'function') resetAntigravityNativeEligibilityLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
