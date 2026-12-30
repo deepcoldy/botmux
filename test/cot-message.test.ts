@@ -2780,16 +2780,20 @@ describe('replyCardShowTools gate on the native CoT bubble', () => {
   const result = { kind: 'tool_result', id: 'c1', result: 'ok' };
   const hidden = { cotEnabled: true, cotShowThinking: false, replyCardShowTools: false };
 
-  it('creates no bubble and no API call for a tool-only turn when replyCardShowTools is false', async () => {
+  it('keeps a legacy tool-only turn unchanged when replyCardShowTools is false', async () => {
     vi.mocked(getBot).mockReturnValue({ config: hidden } as any);
     const ds = makeDs();
-    expect(handleCotThinkingUpdate(ds, upd([tool, result]))).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([tool, result]))).toBe(true);
     await flush();
-    expect(request).not.toHaveBeenCalled();
-    expect(existsSync(orphanDir)).toBe(false);
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    const events = pushedEvents();
+    expect(events.filter(e => e.type === 'TOOL_CALL_START')).toHaveLength(1);
+    expect(events.filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+    expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
   });
 
-  it('keeps the narration but drops every tool node when replyCardShowTools is false', async () => {
+  it('keeps legacy narration and every tool node when replyCardShowTools is false', async () => {
     vi.mocked(getBot).mockReturnValue({ config: hidden } as any);
     const ds = makeDs();
     expect(handleCotThinkingUpdate(ds, upd([think('内部推理'), tool, result, say('公开进度')]))).toBe(true);
@@ -2798,14 +2802,18 @@ describe('replyCardShowTools gate on the native CoT bubble', () => {
     await flush();
 
     const events = pushedEvents();
-    expect(events.map(e => e.type)).toEqual([
-      'RUN_STARTED',
-      'TEXT_MESSAGE_START',
-      'TEXT_MESSAGE_CONTENT',
-      'TEXT_MESSAGE_END',
-      'RUN_FINISHED',
-    ]);
+    expect(events.filter(e => e.type === 'TOOL_CALL_START')).toHaveLength(1);
+    expect(events.filter(e => e.type === 'TOOL_CALL_RESULT')).toHaveLength(1);
     expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['公开进度']);
+    expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+  });
+
+  it('keeps Codex App legacy details visible when the unified tool preference is off', () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: false, replyCardShowTools: false } } as any);
+    const ds = makeDs({ workerGeneration: 1, streamCardId: 'om_card', streamCardNonce: 'nonce',
+      currentTurnId: 'om_turn1', session: { status: 'active', cliId: 'codex-app' } });
+    expect(deferCodexAppDetails(ds, upd([tool]))).toBe('refresh');
+    expect(codexAppDetailsButton(ds)?.count).toBe(1);
   });
 
   it('creates no CoT message and no PUT for a tool-only unified turn when thinking and tools are both hidden', async () => {
@@ -2854,16 +2862,99 @@ describe('replyCardShowTools gate on the native CoT bubble', () => {
     expect(pushedEvents().some(e => e.type === 'TOOL_CALL_START')).toBe(true);
   });
 
-  it('lets an explicit /cot show summon the hidden tool nodes for one turn', async () => {
-    vi.mocked(getBot).mockReturnValue({ config: hidden } as any);
-    const ds = makeDs({ cotForced: true });
-    handleCotThinkingUpdate(ds, upd([tool, result]));
+  it('lets an explicit /cot show summon hidden tools on the unified native channel', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { ...hidden, replyCardNativeCot: true } } as any);
+    const ds = makeDs({ cotForced: true, currentTurnId: 'om_turn1' });
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
     await flush();
     finalizeCotMessage(ds, 'om_turn1', 'completed');
     await flush();
     const events = pushedEvents();
     expect(events.some(e => e.type === 'TOOL_CALL_START')).toBe(true);
     expect(events.some(e => e.type === 'TOOL_CALL_RESULT')).toBe(true);
+  });
+
+  it('does not emit an orphaned result when unified tools reopen after a hidden call', async () => {
+    const config = { ...hidden, replyCardNativeCot: true };
+    vi.mocked(getBot).mockReturnValue({ config } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    handleCotThinkingUpdate(ds, upd([say('开始'), tool]), 'unified');
+    await flush();
+    config.replyCardShowTools = true;
+    handleCotThinkingUpdate(ds, upd([say('开始'), tool, result]), 'unified');
+    await flush();
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c1')).toHaveLength(0);
+
+    // Reopening still applies to genuinely new calls; the old suppressed ID does
+    // not turn this into a per-turn freeze.
+    const nextTool = { ...tool, id: 'c2' };
+    const nextResult = { ...result, id: 'c2' };
+    handleCotThinkingUpdate(ds, upd([say('开始'), tool, result, nextTool, nextResult]), 'unified');
+    await flush();
+    const nextEvents = pushedEvents().filter(e => e.content.toolCallId === 'c2');
+    expect(nextEvents.map(e => e.type)).toEqual([
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
+    ]);
+  });
+
+  it('keeps a pre-create hidden call suppressed when unified tools reopen', async () => {
+    const config = { ...hidden, replyCardNativeCot: true };
+    vi.mocked(getBot).mockReturnValue({ config } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    expect(await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn1' })).toBe(false);
+    handleCotThinkingUpdate(ds, upd([tool]), 'unified');
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    config.replyCardShowTools = true;
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
+    await flush();
+    // Reopening must not replay the old pair or create an empty bubble just for
+    // its suppressed RESULT.
+    expect(request).not.toHaveBeenCalled();
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c1')).toHaveLength(0);
+
+    const nextTool = { ...tool, id: 'c2' };
+    const nextResult = { ...result, id: 'c2' };
+    handleCotThinkingUpdate(ds, upd([tool, result, nextTool, nextResult]), 'unified');
+    await flush();
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c1')).toHaveLength(0);
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c2').map(e => e.type)).toEqual([
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
+    ]);
+  });
+
+  it('does not replay a fully hidden pre-create pair after unified tools reopen', async () => {
+    const config = { ...hidden, replyCardNativeCot: true };
+    vi.mocked(getBot).mockReturnValue({ config } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    expect(await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn1' })).toBe(false);
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
+    await flush();
+    config.replyCardShowTools = true;
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c1')).toHaveLength(0);
+  });
+
+  it('settles a unified call already emitted when tools close before its result', async () => {
+    const config = { ...hidden, replyCardNativeCot: true, replyCardShowTools: true };
+    vi.mocked(getBot).mockReturnValue({ config } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    handleCotThinkingUpdate(ds, upd([say('开始'), tool]), 'unified');
+    await flush();
+    config.replyCardShowTools = false;
+    handleCotThinkingUpdate(ds, upd([say('开始'), tool, result]), 'unified');
+    await flush();
+    const events = pushedEvents().filter(e => e.content.toolCallId === 'c1');
+    expect(events.map(e => e.type)).toEqual([
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
+    ]);
+    const resultEvent = events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(resultEvent.content.status).toBe('done');
+    // Closing the switch settles the existing node without expanding new output.
+    expect(JSON.parse(resultEvent.content.content).type).toBe('text');
   });
 });
 

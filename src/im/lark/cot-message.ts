@@ -138,6 +138,13 @@ interface CotState {
   /** toolCallId → extracted codemode script, captured on tool_call and
    *  consumed on tool_result so TOOL_CALL_RESULT renders script + output. */
   toolCallScripts?: Map<string, string>;
+  /** Unified native turns freeze the decision for each observed toolCallId:
+   *  `started` must still receive its RESULT after the switch closes;
+   *  `suppressed` must never grow an orphan RESULT after it reopens. */
+  toolCallStates?: Map<string, 'started' | 'suppressed'>;
+  /** v2 markers written before toolCallStates existed can contain already-visible
+   *  calls. Keep their historical result behavior instead of stranding them. */
+  legacyUnknownToolResults?: boolean;
   /** Last AG-UI event timestamp (ms) emitted for this CoT stream; guarantees
    *  strictly monotonic timestamps within a batch and across restarts. */
   lastEventTimestamp?: number;
@@ -320,6 +327,8 @@ function recordCotOrphanMarker(ds: DaemonSession, state: CotState): boolean {
       resultLanguages: [...(state.resultLanguages ?? [])],
       toolParentIds: [...(state.toolParentIds ?? [])],
       toolCallScripts: [...(state.toolCallScripts ?? [])],
+      toolCallStates: [...(state.toolCallStates ?? [])],
+      ...(state.legacyUnknownToolResults ? { legacyUnknownToolResults: true } : {}),
       ...(validMarkerTimestamp(state.lastEventTimestamp) !== undefined ? { lastEventTimestamp: state.lastEventTimestamp } : {}),
       retiredKeys: retiredKeys.get(ds) ?? [],
       ...(state.finishStatus ? { finishStatus: state.finishStatus } : {}),
@@ -504,6 +513,16 @@ function parseMarkerStringMap(raw: unknown): Map<string, string> {
   return map;
 }
 
+function parseMarkerToolCallStates(raw: unknown): Map<string, 'started' | 'suppressed'> {
+  const states = new Map<string, 'started' | 'suppressed'>();
+  if (!Array.isArray(raw)) return states;
+  for (const pair of raw) {
+    if (Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === 'string' && pair[0]
+      && (pair[1] === 'started' || pair[1] === 'suppressed')) states.set(pair[0], pair[1]);
+  }
+  return states;
+}
+
 function recoveredCotState(rec: any): CotState {
   const lastReasoningId = typeof rec.lastReasoningId === 'string' && rec.lastReasoningId.length > 0 ? rec.lastReasoningId : undefined;
   const lastParentId = typeof rec.lastParentId === 'string' && rec.lastParentId.length > 0 ? rec.lastParentId : lastReasoningId;
@@ -518,6 +537,8 @@ function recoveredCotState(rec: any): CotState {
     resultLanguages: parseMarkerStringMap(rec.resultLanguages),
     toolParentIds: parseMarkerStringMap(rec.toolParentIds),
     toolCallScripts: parseMarkerStringMap(rec.toolCallScripts),
+    toolCallStates: parseMarkerToolCallStates(rec.toolCallStates),
+    legacyUnknownToolResults: rec.legacyUnknownToolResults === true || !Array.isArray(rec.toolCallStates),
     lastEventTimestamp: validMarkerTimestamp(rec.lastEventTimestamp),
     // Carry the delivered-notice flag across resume so re-recording the marker
     // (and a later sweep) does not duplicate an already-sent interruption notice.
@@ -864,12 +885,12 @@ export function cotThinkingEnabled(ds: DaemonSession): boolean {
   }
 }
 
-/** 原生思考气泡是否显示工具节点：bot 级 `replyCardShowTools`，默认 ON，显式 false
- *  时不产生任何工具事件（TOOL_CALL_START/ARGS/END/RESULT），只剩思考摘要与旁白。
- * `/cot show`（`ds.cotForced`）是用户显式召唤的一轮，照常显示工具节点。
- * 每个 entry 现场读注册表，改配置下一批推送即生效。 */
-export function cotToolCallsEnabled(ds: DaemonSession): boolean {
-  if (ds.cotForced) return true;
+/** Unified 回复轮的独立原生思考气泡是否显示工具节点：bot 级
+ * `replyCardShowTools`，默认 ON。legacy 原生气泡不读取这个卡系开关。
+ * `/cot show`（`ds.cotForced`）保持原生通道既有的单轮显式召唤行为。
+ * 每个 entry 现场读注册表；已观察调用的配对决策由 CotState.toolCallStates 固定。 */
+export function cotToolCallsEnabled(ds: DaemonSession, mode: TurnReplyCardMode = 'legacy'): boolean {
+  if (mode === 'legacy' || ds.cotForced) return true;
   try {
     return getBot(ds.larkAppId).config.replyCardShowTools !== false;
   } catch {
@@ -1764,9 +1785,21 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     return events;
   }
   if (entry.kind === 'tool_call') {
-    // `replyCardShowTools=false` 时本轮不产生任何工具事件，也不补占位 reasoning
-    // （占位本身就是工具节点的父节点，没有工具就没有占位的理由）。
-    if (!cotToolCallsEnabled(ds)) return [];
+    const tracked = state.beforeReply === true;
+    const previous = tracked ? state.toolCallStates?.get(entry.id) : undefined;
+    // A cumulative snapshot can revisit an ID only after an uncertain replay.
+    // Its first decision owns the wire; never emit a second START on reopen.
+    if (previous) return [];
+    // unified native 通道才读取卡系工具开关。被抑制的 CALL 不补占位 reasoning，
+    // 并记住 ID，配置重开后也不能让它的 RESULT 单独出现。
+    if (!cotToolCallsEnabled(ds, tracked ? 'unified' : 'legacy')) {
+      if (tracked) state.toolCallStates?.set(entry.id, 'suppressed');
+      state.resultLanguages?.delete(entry.id);
+      state.toolCallScripts?.delete(entry.id);
+      state.toolParentIds?.delete(entry.id);
+      return [];
+    }
+    if (tracked) state.toolCallStates?.set(entry.id, 'started');
     // 必须在构造 TOOL_CALL_START 之前求值：开启 thinking 且尚无父节点时补占位，
     // 关闭 thinking 时不伪造占位 reasoning，让工具节点直接顶层展示。
     const placeholder = !state.lastParentId && cotThinkingEnabled(ds)
@@ -1815,23 +1848,31 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       ev('TOOL_CALL_END', { toolCallId: entry.id, ...parentField }, state),
     ];
   }
-  // `replyCardShowTools=false` 时工具节点整体不存在：清掉本轮的关联状态即可，
-  // 不产生任何事件。
-  if (!cotToolCallsEnabled(ds)) {
+  const tracked = state.beforeReply === true;
+  const callState = tracked ? state.toolCallStates?.get(entry.id) : undefined;
+  const toolsEnabled = cotToolCallsEnabled(ds, tracked ? 'unified' : 'legacy');
+  // 已发 START 的调用始终补 RESULT；已抑制的调用始终不发。只有升级前 marker
+  // 里的未知调用保留旧行为，避免把升级前已展示的工具永久留在执行中。
+  const suppressResult = callState === 'suppressed' || (tracked && callState !== 'started'
+    && !toolsEnabled && !state.legacyUnknownToolResults);
+  if (suppressResult) {
     state.resultLanguages?.delete(entry.id);
     state.toolCallScripts?.delete(entry.id);
     state.toolParentIds?.delete(entry.id);
+    if (tracked) state.toolCallStates?.delete(entry.id);
     return [];
   }
   // TOOL_CALL_RESULT settles the tool node. Empty results still need a compact
   // completion marker so the Feishu renderer does not leave the node spinning.
-  const showToolResult = cotToolResultEnabled(ds);
+  // If the switch closed after START, settle without revealing a new result body.
+  const showToolResult = cotToolResultEnabled(ds) && (toolsEnabled || !tracked);
   const language = showToolResult && entry.result.length > 0 ? state.resultLanguages?.get(entry.id) : undefined;
   state.resultLanguages?.delete(entry.id);
   const script = showToolResult ? state.toolCallScripts?.get(entry.id) : undefined;
   state.toolCallScripts?.delete(entry.id);
   const parentMessageId = state.toolParentIds?.get(entry.id);
   state.toolParentIds?.delete(entry.id);
+  if (tracked) state.toolCallStates?.delete(entry.id);
   const basePayload = {
     messageId: `tr-${entry.id}`,
     toolCallId: entry.id,
@@ -1880,11 +1921,28 @@ function closeDisabledCot(ds: DaemonSession, state: CotState): void {
 }
 
 /** 原生通道当前还有没有能显示的内容。思考或工具可见时照旧建气泡（ordering barrier
- *  不变）；两者都被关掉时只剩旁白 —— 旁白还没到就不建气泡，等它到达再补建，
- *  这样空探针不会白烧一次飞书 API。 */
+ *  不变）；两者都被关掉时只剩旁白 —— 旁白还没到就不建气泡。答案卡尚未发布时可在
+ *  第一段旁白到达后补建；答案卡已发布后由 core 的 handed-back 状态接管。 */
 function cotChannelHasContent(ds: DaemonSession, state: CotState): boolean {
-  if (cotThinkingEnabled(ds) || cotToolCallsEnabled(ds)) return true;
-  return hasVisibleCotEntries(state.pendingEntries ?? [], false, false, shouldStripCotSentinels(ds));
+  const showThinking = cotThinkingEnabled(ds);
+  const showTools = cotToolCallsEnabled(ds, state.beforeReply === true ? 'unified' : 'legacy');
+  const pending = state.pendingEntries ?? [];
+  // The very first empty probe keeps the historical ordering barrier whenever a
+  // content class is enabled. Once real entries were consumed, creation requires
+  // a NEW visible suffix; reopening must not create a bubble for an old RESULT.
+  if (pending.length === 0 && state.sentCount === 0 && !state.finishStatus && (showThinking || showTools)) return true;
+  const stripSentinels = shouldStripCotSentinels(ds);
+  for (let i = state.sentCount; i < pending.length; i++) {
+    const entry = pending[i];
+    if (entry.kind === 'thinking' && showThinking) return true;
+    if (entry.kind === 'text' && sanitizeCotText(entry.text, stripSentinels)) return true;
+    if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+      const decision = state.toolCallStates?.get(entry.id);
+      if (decision === 'started') return true;
+      if (decision !== 'suppressed' && showTools) return true;
+    }
+  }
+  return false;
 }
 
 /** Single publisher for creation, ordered process events and terminal cleanup. */
@@ -1911,9 +1969,15 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
           }
         }
         // 通道里还没有能显示的内容（思考与工具都被关掉、旁白尚未到达）→ 不建气泡、
-        // 不发 PUT。空探针因此不白烧飞书 API；旁白到达后再补建这一轮的气泡。
+        // 不发 PUT。空探针因此不白烧飞书 API；若答案卡尚未发布，旁白到达后可补建。
         if (!cotChannelHasContent(ds, state)) {
-          // 丢弃这批不可见 entry：下一次快照是累积的，重放也不会重复或丢失。
+          // Consume the invisible suffix before dropping it. In particular, a hidden
+          // CALL keeps its suppressed identity if the switch reopens before any
+          // bubble exists; its later RESULT must not become a new visible turn.
+          const pending = state.pendingEntries ?? [];
+          for (let i = state.sentCount; i < pending.length; i++) entryEvents(ds, state, pending[i], i);
+          state.reservedCount = pending.length;
+          state.sentCount = pending.length;
           state.pendingEntries = undefined;
           state.releasePublication?.();
           if (state.finishStatus) {
@@ -1963,8 +2027,10 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
           batch.push(...entryEvents(ds, state, pending[i], i));
         }
         state.reservedCount = pending.length;
+        // Checkpoint even an entirely hidden batch: its per-ID suppression decisions
+        // must survive restart just as visible START metadata does.
+        if (!recordCotOrphanMarker(ds, state) && canResumeCotMessage(ds)) throw new Error('CoT recovery checkpoint unavailable');
         if (batch.length > 0) {
-          if (!recordCotOrphanMarker(ds, state) && canResumeCotMessage(ds)) throw new Error('CoT recovery checkpoint unavailable');
           await apiAppend(ds, state, batch);
           const abandoned = stopUnownedCot(ds, state);
           if (abandoned) { await abandoned; break; }
@@ -2099,7 +2165,7 @@ export function deferCodexAppDetails(ds: DaemonSession, msg: ThinkingUpdate, wai
   if (!acceptsDetails(ds, msg) || ds.cotForced) return 'native';
   const key = turnKeyOf(msg);
   if (earlyTerminals.get(ds)?.has(key) || retiredKeys.get(ds)?.includes(key)) return 'deferred';
-  if (!hasVisibleCotEntries(msg.entries, cotThinkingEnabled(ds), cotToolCallsEnabled(ds), shouldStripCotSentinels(ds))) return 'deferred';
+  if (!hasVisibleCotEntries(msg.entries, cotThinkingEnabled(ds), true, shouldStripCotSentinels(ds))) return 'deferred';
   const previous = currentDetails(ds);
   if (!waitingForCard && cotEnabled(ds)) {
     if (!previous?.opened) appDetails.delete(ds);
@@ -2247,14 +2313,12 @@ function publishThinkingUpdate(
   if (state?.settled) return true; // late updates after terminal: swallow
   if (!state) {
     const showThinking = cotThinkingEnabled(ds);
-    const showTools = cotToolCallsEnabled(ds);
+    const showTools = cotToolCallsEnabled(ds, mode);
     const stripSentinels = shouldStripCotSentinels(ds);
-    // Avoid creating an empty CoT bubble when a real thinking_update batch
-    // carries only filtered-out entries (e.g. hidden `thinking`, hidden tool
-    // calls or sentinel-only text). Empty-entry probes from
-    // `prepareCotMessageBeforeReply` in unified mode still create the ordering
-    // barrier before the reply card so later tool calls and narration are not
-    // permanently lost.
+    // A real non-empty batch carrying only filtered entries needs no state.
+    // Empty-entry probes from `prepareCotMessageBeforeReply` still allocate the
+    // ordering state. The pump may defer its remote create while neither content
+    // class is visible; once an answer is published, the card owns late narration.
     if (msg.entries.length > 0 && !hasVisibleCotEntries(msg.entries, showThinking, showTools, stripSentinels)) {
       return false;
     }
@@ -2264,6 +2328,7 @@ function publishThinkingUpdate(
       disabled: false,
       settled: false,
       sentCount: 0,
+      toolCallStates: new Map(),
       pumping: false,
       beforeReply: mode !== 'legacy',
       ...((explicit || mode !== 'legacy') && earlyTerminals.get(ds)?.has(key) ? { finishStatus: earlyTerminals.get(ds)!.get(key) } : {}),
@@ -2284,6 +2349,9 @@ function publishThinkingUpdate(
     state.noticeSent = false;
     recordCotOrphanMarker(ds, state);
   }
+  // Rebind the accepted display mode after recovery too; recoveredCotState only
+  // knows the remote entity, while this caller owns the turn's frozen mode.
+  state.beforeReply = mode !== 'legacy';
   state.pendingEntries = msg.entries;
   state.owns ??= owns;
   void pump(ds, state);

@@ -1210,6 +1210,13 @@ export class TurnReplyCardStore {
         delete record.publishPending;
         delete record.forceRepublish;
         delete record.recoveryHideFinal;
+        // A skipped/failed native create must stay handed back once the answer is
+        // published. An explicitly live native channel (including an older record
+        // without nativeCotVisible) remains eligible for subsequent updates.
+        if (record.messageId && record.nativeCot && record.nativeCotReady && !record.nativeCotVisible
+          && !replyCardIsTerminal(record) && io.nativeThinkingLive?.() === false) {
+          record.nativeCotHandedBack = true;
+        }
         if (record.finalCard && !(event.kind === 'terminal' && event.disconnected)) {
           record.finalDelivered = true;
           delete record.finalPatchMayHaveCommitted;

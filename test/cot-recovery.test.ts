@@ -614,6 +614,66 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     expect(types).toContain('REASONING_MESSAGE_CONTENT');
   });
 
+  it('settles a started unified tool call across restart after the switch closes', async () => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: true };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const before = makeDs({ currentTurnId: 'om_turn' });
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '第一步' },
+        { kind: 'tool_call', id: 'tc_started', name: 'Read', args: '{"file_path":"/repo/app.ts"}' },
+      ],
+    }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_END') === true);
+    await settleCotMessageForShutdown(before);
+    expect(marker().toolCallStates).toEqual([['tc_started', 'started']]);
+
+    cfg.replyCardShowTools = false;
+    const after = makeDs({ currentTurnId: 'om_turn' });
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'tool_result', id: 'tc_started', result: 'done' }],
+    }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    expect(marker().toolCallStates).toEqual([]);
+    const result = entities.get('cot1')!.events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(result.content.status).toBe('done');
+    expect(JSON.parse(result.content.content).type).toBe('text');
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+  });
+
+  it('keeps a suppressed unified tool result suppressed across restart after the switch reopens', async () => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const before = makeDs({ currentTurnId: 'om_turn' });
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '只显示旁白' },
+        { kind: 'tool_call', id: 'tc_hidden', name: 'Read', args: '{"file_path":"/repo/app.ts"}' },
+      ],
+    }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TEXT_MESSAGE_END') === true);
+    await settleCotMessageForShutdown(before);
+    expect(marker().toolCallStates).toEqual([['tc_hidden', 'suppressed']]);
+
+    cfg.replyCardShowTools = true;
+    const after = makeDs({ currentTurnId: 'om_turn' });
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'tool_result', id: 'tc_hidden', result: 'must not be orphaned' }],
+    }, 'unified');
+    // The all-hidden batch still checkpoints the consumed decision.
+    await settled(() => {
+      try { return marker().toolCallStates?.length === 0; } catch { return false; }
+    });
+    expect(entities.get('cot1')!.events.some(e => e.type === 'TOOL_CALL_RESULT')).toBe(false);
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+  });
+
   it('persists lastEventTimestamp and toolParentIds across daemon restart and cleans up consumed tool mappings', async () => {
     vi.setSystemTime(1_700_000_000_000);
     const before = makeDs();
@@ -707,7 +767,7 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     }
   });
 
-  it('recovers legacy v2 markers missing lastEventTimestamp and toolParentIds gracefully', async () => {
+  it('recovers legacy v2 markers without per-call state when the unified tool switch is off', async () => {
     const { writeFileSync } = await import('node:fs');
     const orphanDir = join(dataDir, 'cot-orphans');
     mkdirSync(orphanDir, { recursive: true });
@@ -732,13 +792,18 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
       reasoningOpenId: null,
     }));
 
-    const ds = makeDs();
+    // This marker predates toolCallStates. Its possibly visible tools must still
+    // settle even if the upgraded unified turn currently has the switch off.
+    vi.mocked(getBot).mockReturnValue({ config: {
+      cotEnabled: true, cliId, replyCardNativeCot: true, replyCardShowTools: false,
+    } } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn' });
     expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
     handleCotThinkingUpdate(ds, {
       type: 'thinking_update',
       turnId: 'om_turn',
       entries: [{ kind: 'tool_result', id: 'tc_legacy', result: 'ok' }],
-    });
+    }, 'unified');
     await settled(() => entities.get('cot_legacy_fields')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
     finalizeCotMessage(ds, 'om_turn', 'completed');
     await settled(() => entities.get('cot_legacy_fields')?.status === 'done');
@@ -750,6 +815,38 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     for (let i = 1; i < events.length; i++) {
       expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
     }
+  });
+
+  it('does not leak result bodies for new calls recovered from an old marker after the switch closes', async () => {
+    const orphanDir = join(dataDir, 'cot-orphans');
+    mkdirSync(orphanDir, { recursive: true });
+    entities.set('cot_legacy_new', { status: 'open', events: [] });
+    writeFileSync(join(orphanDir, 'cot_legacy_new.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot_legacy_new', messageId: 'om_cot_legacy_new',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      nextNodeIndex: 1, resumable: true, nativeSessionId: 'native1',
+      targetKey: JSON.stringify(['bmx-session1', '']), prologueStarted: true, reasoningOpenId: null,
+    }));
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: true };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn' });
+    expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
+    const call = { kind: 'tool_call' as const, id: 'tc_new', name: 'Read', args: '{"file_path":"/repo/new.ts"}' };
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn', entries: [call] }, 'unified');
+    await settled(() => entities.get('cot_legacy_new')?.events.some(e => e.type === 'TOOL_CALL_END') === true);
+
+    cfg.replyCardShowTools = false;
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [call, { kind: 'tool_result', id: 'tc_new', result: 'NEW_SECRET_AFTER_SWITCH_CLOSE' }],
+    }, 'unified');
+    await settled(() => entities.get('cot_legacy_new')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    const result = entities.get('cot_legacy_new')!.events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(result.content.status).toBe('done');
+    expect(JSON.parse(result.content.content).type).toBe('text');
+    expect(JSON.stringify(result)).not.toContain('NEW_SECRET_AFTER_SWITCH_CLOSE');
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => entities.get('cot_legacy_new')?.status === 'done');
   });
 
   it('persists codemode script across daemon restart and prunes it after tool_result', async () => {
