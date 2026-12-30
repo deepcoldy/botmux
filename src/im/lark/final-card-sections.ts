@@ -32,47 +32,57 @@ export function composeFinalCardSections(
     card.body.elements.filter((element) => !containsElementId(element, FINAL_CARD_PROPOSAL_ELEMENT_ID)),
   );
   const footerIndex = elements.findIndex(element => containsElementId(element, FINAL_CARD_FOOTER_ELEMENT_ID));
-  const insertionIndex = footerIndex > 0
-    && (elements[footerIndex - 1] as { tag?: unknown } | undefined)?.tag === 'hr'
-    ? footerIndex - 1
-    : footerIndex >= 0 ? footerIndex : elements.length;
 
-  let inlineFooterMerged = false;
+  // Locate the chrome row before computing the insertion point. A footer with
+  // no signature text (empty brand/recipient/usage) still renders its controls
+  // in a `botmux_reply_actions` row but carries no footer element id, so the
+  // actions-row fallback is the only anchor.
+  let inlineFooterTargetIndex = -1;
   if (sections.feedback && sections.feedbackPlacement === 'footer') {
-    const targetFooterIndex = footerIndex >= 0
+    inlineFooterTargetIndex = footerIndex >= 0
       ? footerIndex
       : elements.findIndex(element => (element as { element_id?: unknown })?.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID);
-    if (targetFooterIndex >= 0) {
-      const footerRow = elements[targetFooterIndex] as Record<string, unknown>;
-      const feedbackColumn = {
-        tag: 'column',
-        width: 'auto',
-        vertical_align: 'center',
-        elements: [sections.feedback],
+  }
+  const anchorIndex = inlineFooterTargetIndex >= 0
+    ? inlineFooterTargetIndex
+    : footerIndex >= 0 ? footerIndex : elements.length;
+  const insertionIndex = anchorIndex > 0
+    && (elements[anchorIndex - 1] as { tag?: unknown } | undefined)?.tag === 'hr'
+    ? anchorIndex - 1
+    : anchorIndex;
+
+  let inlineFooterMerged = false;
+  if (sections.feedback && sections.feedbackPlacement === 'footer' && inlineFooterTargetIndex >= 0) {
+    const targetFooterIndex = inlineFooterTargetIndex;
+    const footerRow = elements[targetFooterIndex] as Record<string, unknown>;
+    const feedbackColumn = {
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [sections.feedback],
+    };
+    if (footerRow.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID && Array.isArray(footerRow.columns)) {
+      footerRow.flex_mode = 'stretch';
+      footerRow.columns.push(feedbackColumn);
+    } else {
+      elements[targetFooterIndex] = {
+        tag: 'column_set',
+        element_id: REPLY_CARD_ACTIONS_ELEMENT_ID,
+        flex_mode: 'stretch',
+        horizontal_spacing: 'small',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            vertical_align: 'center',
+            elements: [footerRow],
+          },
+          feedbackColumn,
+        ],
       };
-      if (footerRow.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID && Array.isArray(footerRow.columns)) {
-        footerRow.flex_mode = 'stretch';
-        footerRow.columns.push(feedbackColumn);
-      } else {
-        elements[targetFooterIndex] = {
-          tag: 'column_set',
-          element_id: REPLY_CARD_ACTIONS_ELEMENT_ID,
-          flex_mode: 'stretch',
-          horizontal_spacing: 'small',
-          columns: [
-            {
-              tag: 'column',
-              width: 'weighted',
-              weight: 1,
-              vertical_align: 'center',
-              elements: [footerRow],
-            },
-            feedbackColumn,
-          ],
-        };
-      }
-      inlineFooterMerged = true;
     }
+    inlineFooterMerged = true;
   }
 
   const insertion = [

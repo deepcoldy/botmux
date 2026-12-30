@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard } from '../src/im/lark/md-card.js';
+import { buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard, buildReplyCardFooterElements } from '../src/im/lark/md-card.js';
 import { buildFeedbackElement, containsFeedbackElement, renderFeedbackCard, stripFeedbackElements } from '../src/im/lark/skill-feedback-card.js';
 import { composeFinalCardSections } from '../src/im/lark/final-card-sections.js';
 import { buildOncallGroupColumn } from '../src/im/lark/oncall-group.js';
@@ -770,6 +770,30 @@ describe('feedback button alignment', () => {
       expect(chromeRow.columns[0].elements[0].element_id).toBe('botmux_reply_footer');
       expect(chromeRow.columns[1].elements[0].tag).toBe('overflow');
       expect(chromeRow.columns[2].elements[0].element_id).toBe('botmux_feedback');
+    });
+
+    it('keeps the proposal before a signature-less controls row when footer text is absent', () => {
+      // Empty brand/recipient/usage yields no footer markdown element, but the
+      // action control still builds the botmux_reply_actions chrome row.
+      const elements = [
+        { tag: 'markdown', content: 'answer' },
+        ...buildReplyCardFooterElements({ brand: '', actionMenu: { tag: 'overflow', value: { action: 'reply_card_menu' } } }),
+      ];
+      const card: any = { schema: '2.0', body: { elements } };
+      const proposal = { tag: 'column_set', element_id: 'botmux_completion_proposal', columns: [] };
+      composeFinalCardSections(card, {
+        completionProposal: proposal,
+        feedback: buildFeedbackElement(footerPolicy),
+        feedbackPlacement: footerPolicy.buttonPlacement,
+      });
+      const ids = card.body.elements.map((el: any) => el.element_id ?? el.tag);
+      const proposalIndex = ids.indexOf('botmux_completion_proposal');
+      const actionsIndex = ids.indexOf('botmux_reply_actions');
+      expect(proposalIndex).toBe(1);
+      expect(actionsIndex).toBe(3);
+      expect(card.body.elements[proposalIndex + 1].tag).toBe('hr');
+      const chromeRow = card.body.elements[actionsIndex];
+      expect(chromeRow.columns.at(-1).elements[0].element_id).toBe('botmux_feedback');
     });
 
     it('falls back to standalone placement when the card has no footer', () => {
