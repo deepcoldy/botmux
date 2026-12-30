@@ -217,6 +217,19 @@ describe('readOnlyToolSupportForCli', () => {
 describe('BotDefaultsSectionVisibility & remote CLI layout behavior', () => {
   const larkCaps = botProfileCapabilities('lark');
 
+  it('keeps the path editor available for both active and preconfigured allowlists', () => {
+    const visible = (row: Partial<BotDefaultsRow>) =>
+      resolveBotDefaultsSectionVisibility({ cliId: 'codex', sandboxMode: 'off', ...row }, larkCaps).showSandboxPaths;
+    expect(visible({ effectiveSandboxMode: 'oncall' })).toBe(true);
+    // Saving the bot mode clears the daemon snapshot until the next reload.
+    expect(visible({ effectiveSandboxMode: null, sandboxEnvForce: 'oncall' })).toBe(true);
+    expect(visible({ readIsolation: true })).toBe(true);
+    expect(visible({ sandboxMode: 'oncall', effectiveSandboxMode: 'scratch' })).toBe(true);
+    expect(visible({ sandboxEnvForce: 'scratch', readIsolation: true })).toBe(false);
+    expect(visible({ localSandboxApplies: false, sandboxEnvForce: 'oncall' })).toBe(false);
+    expect(visible({ cliId: 'riff', sandboxMode: 'oncall' })).toBe(false);
+  });
+
   it('hides backend selector for remote CLIs (riff/mojo) while keeping file sandbox for mojo', () => {
     const riffVis = resolveBotDefaultsSectionVisibility({ cliId: 'riff' }, larkCaps);
     expect(riffVis.showBackend).toBe(false);
