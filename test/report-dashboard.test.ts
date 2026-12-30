@@ -194,4 +194,43 @@ describe('report dashboard', () => {
     }
     expect(await readFile(join(intact, 'index.html'), 'utf8')).toContain('External report');
   });
+
+  it('rejects traversal to an existing file outside the report root', async () => {
+    const id = 'traversal';
+    await directory(id, 'case');
+    // The target exists one level above report/, so the filesystem cannot mask
+    // a missing path check with a 404.
+    const outside = join(reports(id), '..', 'run-secret.txt');
+    await writeFile(outside, 'SECRET-OUTSIDE-REPORT');
+
+    const url = base + '/report/' + id + '/..%2Frun-secret.txt';
+    const page = await fetch(url);
+    expect(page.status).toBe(400);
+    expect(await page.text()).not.toContain('SECRET-OUTSIDE-REPORT');
+
+    const del = await fetch(base + '/api/reports/' + id + '/..%2Frun-secret.txt', { method: 'DELETE' });
+    expect(del.ok).toBe(false);
+    expect(await readFile(outside, 'utf8')).toBe('SECRET-OUTSIDE-REPORT');
+
+    // Positive control: the real report entry is still served.
+    const ok = await fetch(base + '/report/' + id + '/case/index.html');
+    expect(ok.status).toBe(200);
+    expect(await ok.text()).toContain('External report');
+  });
+
+  it('does not list an index.html directory without report.json as a report', async () => {
+    const id = 'manifest';
+    const loose = join(reports(id), 'loose');
+    await mkdir(loose, { recursive: true });
+    await writeFile(join(loose, 'index.html'), '<title>Loose HTML</title>');
+
+    const before = await (await fetch(base + '/api/batches/' + id)).json();
+    expect(before.cases).toHaveLength(0);
+
+    // Positive control: a valid directory report is discovered alongside it.
+    await directory(id, 'valid');
+    const after = await (await fetch(base + '/api/batches/' + id)).json();
+    expect(after.cases).toHaveLength(1);
+    expect(after.cases[0]).toMatchObject({ file: 'valid/index.html', status: 'fail' });
+  });
 });
