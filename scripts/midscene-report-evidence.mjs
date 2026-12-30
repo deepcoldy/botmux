@@ -36,12 +36,12 @@ export function testRunDump(html) {
 
 function reportArtifactPath(root, candidate) {
   if (typeof candidate !== 'string' || !candidate || path.isAbsolute(candidate)) {
-    throw new Error('Midscene report artifact path must be relative');
+    throw new ReportArtifactEscapeError('Midscene report artifact path must be relative');
   }
   const resolved = path.resolve(root, candidate);
   const relative = path.relative(root, resolved);
   if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new Error('Midscene report artifact path escapes the report directory');
+    throw new ReportArtifactEscapeError('Midscene report artifact path escapes the report directory');
   }
   return resolved;
 }
@@ -144,11 +144,15 @@ function scriptAttributes(source) {
 
 /**
  * Load group executions without reading screenshot bytes or the separate runner
- * summary. A truncated inline script or unreadable group file is recorded in
- * `parseErrors` instead of discarding the valid groups parsed before it; callers
- * decide how an incomplete report should be summarized.
+ * summary.
+ *
+ * `tolerateErrors` is for the local dashboard, which lists partially written
+ * reports and keeps the groups it can parse. The publication path (reportData)
+ * leaves it false: a corrupt dump still rejects the whole report so the pages
+ * builder skips it instead of publishing cases without evidence. Path
+ * containment failures always propagate, even in tolerate mode.
  */
-export async function loadReportDumps(html, reportFile) {
+export async function loadReportDumps(html, reportFile, { tolerateErrors = false } = {}) {
   const dumps = [];
   const parseErrors = [];
   for (const match of html.matchAll(
@@ -184,12 +188,16 @@ export async function loadReportDumps(html, reportFile) {
         try {
           dumps.push({ reportId, dump: await readReportJson(external.root, file) });
         } catch (error) {
+          // A symlink/escape is a security boundary, not a corrupt group: fail
+          // closed for every caller.
+          if (error instanceof ReportArtifactEscapeError) throw error;
           parseErrors.push(error);
         }
       }
     }
   }
 
+  if (!tolerateErrors && parseErrors.length > 0) throw parseErrors[0];
   return { dumps, manifest, parseErrors };
 }
 

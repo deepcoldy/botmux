@@ -368,4 +368,61 @@ describe('report dashboard', () => {
     await rowClick();
     expect(casesEl.innerHTML).not.toContain('href=');
   });
+
+  it('does not remove a same-named row in a batch opened after delete started', async () => {
+    const page = await (await fetch(base + '/')).text();
+    const script = page.match(/<script>([\s\S]*?)<\/script>/)![1];
+    const batchHandlers = new Map<string, (event: { target: { dataset: object } }) => void>();
+    const batchEls = ['bA', 'bB'].map(id => ({
+      dataset: { id },
+      addEventListener: (_type: string, fn: (event: { target: { dataset: object } }) => void) => batchHandlers.set(id, fn),
+    }));
+    const rows: Array<{ click: () => Promise<void> }> = [];
+    const casesEl = {
+      innerHTML: '',
+      querySelectorAll: (selector: string) => {
+        if (selector !== '.row-del') return [];
+        const button: { dataset: { file: string }; addEventListener: (t: string, fn: () => Promise<void>) => void; click: () => Promise<void> } = {
+          dataset: { file: 'case/index.html' },
+          addEventListener: (_type, fn) => { button.click = fn; },
+          click: async () => {},
+        };
+        rows.push(button);
+        return [button];
+      },
+    };
+    const controls = {
+      addEventListener() {},
+      querySelectorAll: (selector: string) => selector === '.batch' ? batchEls : [],
+    };
+    let refreshed = false;
+    let releaseDelete!: (response: { ok: boolean }) => void;
+    const deleteGate = new Promise<{ ok: boolean }>(resolve => { releaseDelete = resolve; });
+    const request = async (url: string, options?: { method?: string }) => {
+      if (options?.method === 'DELETE') return deleteGate;
+      if (url === '/api/batches') {
+        if (refreshed) return new Promise(() => {});
+        refreshed = true;
+        return { ok: true, json: async () => ({ batches: [{ id: 'bA' }, { id: 'bB' }] }) };
+      }
+      const title = url.endsWith('/bA') ? 'A row' : 'B row';
+      return { ok: true, json: async () => ({ cases: [{ title, file: 'case/index.html', ts: 1, size: 1, status: 'pass' }] }) };
+    };
+    runInNewContext(script, {
+      document: { getElementById: (id: string) => id === 'cases' ? casesEl : controls },
+      fetch: request,
+      confirm: () => true,
+    });
+    await vi.waitFor(() => expect(rows[0]).toBeTruthy());
+
+    // Start deleting the bA row, then switch to bB while DELETE is in flight.
+    const deleteStarted = rows[0].click();
+    batchHandlers.get('bB')!({ target: { dataset: { id: 'bB' } } });
+    await vi.waitFor(() => expect(casesEl.innerHTML).toContain('B row'));
+
+    releaseDelete({ ok: true });
+    await deleteStarted;
+    expect(casesEl.innerHTML).toContain('B row');
+    expect(casesEl.innerHTML).toContain('href="/report/bB/case/index.html"');
+  });
 });

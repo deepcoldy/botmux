@@ -62,7 +62,11 @@ interface ReportManifest {
   groups?: Array<{ status?: string }>;
 }
 const { loadReportDumps }: {
-  loadReportDumps(html: string, reportFile?: string): Promise<{
+  loadReportDumps(
+    html: string,
+    reportFile?: string,
+    options?: { tolerateErrors?: boolean },
+  ): Promise<{
     dumps: Array<{ dump: GroupDump }>;
     manifest: ReportManifest | null;
     parseErrors: unknown[];
@@ -207,8 +211,8 @@ async function parseMeta(runId: string, file: string): Promise<CaseMeta> {
   let parseError = false;
   try {
     const loaded = directory
-      ? await loadReportDumps('', absPath)
-      : await loadReportDumps(readFileSync(absPath, 'utf8'));
+      ? await loadReportDumps('', absPath, { tolerateErrors: true })
+      : await loadReportDumps(readFileSync(absPath, 'utf8'), undefined, { tolerateErrors: true });
     const { dumps, manifest, parseErrors } = loaded;
     parseError = parseErrors.length > 0;
     complete = directory ? manifestComplete(manifest) : !parseError;
@@ -660,9 +664,11 @@ function renderCases() {
       const action = file.includes('/') ? '删除整份目录报告及其资源 ' : '删除报告 ';
       if (!confirm(action + file + ' ？')) return;
       const res = await fetch('/api/reports/' + encodeURIComponent(runId) + '/' + reportPath(file), { method: 'DELETE' });
-      if (res.ok) {
+      // The user may have switched batches while the delete was in flight.
+      // Only mutate the rows that belong to the batch this button was rendered
+      // for; a same-named row in the new batch must stay untouched.
+      if (res.ok && state.activeId === runId) {
         caseRequest++;
-        // Remove the row immediately; the batch refresh below corrects counts.
         state.cases = state.cases.filter(c => c.file !== file);
         renderCases();
       }
