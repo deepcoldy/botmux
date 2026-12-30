@@ -149,7 +149,13 @@ import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicit
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
-import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
+import {
+  canSafelyReclaimWorkerForInstallChange,
+  lastProvenUnspawnedWorkerGeneration,
+  replacementStartReadiness,
+  suspendWorkerAsync,
+  cancelQueuedWorkerTurn,
+} from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
@@ -8815,7 +8821,7 @@ function tag(ds: DaemonSession): string {
 async function retryWorkerSpawn<T>(
   ds: DaemonSession,
   operation: (attempt: number) => T,
-  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'retryDelaysMs'> = {},
+  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'afterBackoff' | 'retryDelaysMs'> = {},
 ): Promise<T> {
   return withWorkerSpawnRetry(ds, operation, {
     ...options,
@@ -12042,10 +12048,11 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
     const gen = ds?.workerGeneration ?? persisted.workerGeneration;
     const hasGen = typeof gen === 'number' && Number.isSafeInteger(gen) && gen >= 1;
     const liveWorker = !!(ds?.worker && !ds.worker.killed);
-    const started = liveWorker
-      || hasGen
+    // Concrete post-spawn / child-process runtime evidence only.
+    // `workerGeneration` and `cliLaunchSnapshot` can be persisted BEFORE
+    // `spawnWorker` creates a child process, so neither proves launch by itself.
+    const hasChildProcessEvidence = liveWorker
       || !!persisted.cliSessionId
-      || !!persisted.cliLaunchSnapshot
       || !!persisted.lastCliInputTurnId
       || !!persisted.pid
       || !!persisted.suspendedColdResume
@@ -12058,8 +12065,22 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
       || !!ds?.hasHistory
       || !!ds?.managedTurnOrigin
       || !!ds?.activeInteractiveTurn;
-    if (started) {
+    if (hasChildProcessEvidence) {
       return { kind: 'started', sessionId: persisted.sessionId, ...(hasGen ? { workerGeneration: gen } : {}) };
+    }
+    if (hasGen) {
+      // If `forkWorker` reserved this exact generation and then failed before
+      // creating a child (e.g. synchronous spawn ETXTBSY), it is provably unstarted.
+      // Otherwise (e.g. crash after generation reservation before PID/IPC write),
+      // launch status cannot be disproved — preserve the session as uncertain.
+      if (ds && lastProvenUnspawnedWorkerGeneration(ds) === gen) {
+        return { kind: 'unstarted', sessionId: persisted.sessionId };
+      }
+      return {
+        kind: 'uncertain',
+        sessionId: persisted.sessionId,
+        reason: `reserved workerGeneration=${gen} without child-process evidence or unspawned proof`,
+      };
     }
     return { kind: 'unstarted', sessionId: persisted.sessionId };
   };
@@ -12334,13 +12355,15 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
         const forkAccepted = direct
           ? spawn()
           : await retryWorkerSpawn(ds, spawn, {
-            beforeRetry: async () => {
+            afterBackoff: async () => {
               if (!hasImmediateLiveWorkerSlot(activeSessions, {
                 maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
                 larkAppId: cfg.larkAppId,
                 excludeSessionId: sessionId,
               })) {
-                await reclaimDispatchLaunchCapacity(sessionId);
+                if (!await reclaimDispatchLaunchCapacity(sessionId)) {
+                  throw new DispatchLaunchCapacityUnavailableError();
+                }
               }
             },
           });

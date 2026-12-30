@@ -270,6 +270,10 @@ type DispatchLaunchStartingOperationV1 = DispatchLaunchOperationBaseV1 & {
   targetSessionId?: string;
   kickoffTurnId?: string;
   workerGeneration?: number;
+  /** Persisted when pre-fork failure proved zero workers were spawned but
+   *  cleanup of the unstarted session did not complete yet. Subsequent `start`
+   *  retries and `recover` MUST only verify ownership and retry cleanup. */
+  unstartedCleanupPending?: true;
 };
 
 type DispatchLaunchLaunchedOperationV1 = DispatchLaunchOperationBaseV1 & {
@@ -521,6 +525,7 @@ const dispatchLaunchStartingSchema = z.object({
   targetSessionId: identifierSchema.optional(),
   kickoffTurnId: identifierSchema.optional(),
   workerGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+  unstartedCleanupPending: z.literal(true).optional(),
 }).strict();
 
 const dispatchLaunchAwaitingProofSchema = z.object({
@@ -604,6 +609,14 @@ function validateOperationFields(value: DispatchLaunchOperationV1, context: z.Re
   if ('workerGeneration' in value && value.workerGeneration !== undefined
       && (!('kickoffTurnId' in value) || value.kickoffTurnId === undefined)) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['kickoffTurnId'], message: 'kickoffTurnId is required before workerGeneration' });
+  }
+  if ('unstartedCleanupPending' in value && value.unstartedCleanupPending === true
+      && 'workerGeneration' in value && value.workerGeneration !== undefined) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['unstartedCleanupPending'],
+      message: 'unstartedCleanupPending cannot coexist with workerGeneration',
+    });
   }
   if (value.state === 'failed'
       && (value.errorCode === 'CANCELLED' || value.errorCode === 'DELIVERY_UNKNOWN')) {

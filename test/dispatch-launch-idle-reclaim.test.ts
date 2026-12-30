@@ -710,6 +710,145 @@ describe('dispatch launch idle worker reclaim and live maxLiveWorkers', () => {
       .toMatchObject({ ok: false, errorCode: 'CAPACITY_UNAVAILABLE' });
   });
 
+  it('isolates a real corrupt operation json file on disk during listRecoverable and prepare reservation scan', async () => {
+    const appId = 'cli_DlCorruptOpFile';
+    const busy = makeSession(appId, 'busy', { screenStatus: 'working' });
+    const idle = makeSession(appId, 'idle', { screenStatus: 'idle' });
+    const sessions = new Map<string, DaemonSession>([['busy', busy], ['idle', idle]]);
+    let failWorkerOnce = true;
+    const { coordinator, operationStore, dataDir } = createHarness({
+      appId,
+      initialMaxLiveWorkers: 2,
+      sessions,
+      onEnsureWorker: async () => {
+        if (failWorkerOnce) {
+          failWorkerOnce = false;
+          throw new Error('transient spawn failure');
+        }
+        return { kickoffTurnId: 'turn-1', workerGeneration: 1 };
+      },
+    });
+
+    // Put req1 into committed `starting` (reserving the sole remaining slot after idle is reclaimed).
+    const req1 = makePrepareRequest(appId, '1');
+    expect(await coordinator.prepare(req1, { sourceProofVerified: true })).toMatchObject({ ok: true });
+    await expect(withBotTurnMutation(appId, () => coordinator.start(makeStartRequest(req1))))
+      .rejects.toThrow('transient spawn failure');
+
+    // Plant a real corrupt operation JSON file directly in the operation store directory.
+    const { createHash } = await import('node:crypto');
+    const ownerHash = createHash('sha256').update(appId).digest('hex');
+    writeFileSync(
+      join(dataDir, 'dispatch-launch', 'operations', ownerHash, `dl_${'f'.repeat(32)}.json`),
+      '{not-valid-json',
+    );
+
+    // listRecoverable isolates the corrupt file and still preserves the valid `starting` operation.
+    expect(operationStore.listRecoverable().map(op => op.dispatchId)).toEqual([req1.dispatchId]);
+    // Because req1's valid starting reservation is preserved (and idle was reclaimed), req2 must NOT steal the slot.
+    expect(await coordinator.prepare(makePrepareRequest(appId, '2'), { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'CAPACITY_UNAVAILABLE' });
+  });
+
+  it.each(['direct', 'topicStart'] as const)(
+    'retries unstarted cleanup without entering settleWorkerAttempt or re-injecting kickoff for %s launches',
+    async mode => {
+      const appId = mode === 'direct' ? 'cli_DlCleanupRetryDirect' : 'cli_DlCleanupRetryTopic';
+      let cleanupOk = false;
+
+      const baseReq = makePrepareRequest(appId, mode === 'direct' ? 'a' : 'b', {
+        ...(mode === 'direct' ? { directProtocol: 'v1' as const } : {}),
+      });
+      const req: DispatchLaunchPrepareRequestV1 = mode === 'topicStart'
+        ? {
+            ...baseReq,
+            kickoff: canonicalizeDispatchLaunchKickoff({
+              ...baseReq.kickoff.payload,
+              topicStart: { rootMessageId: 'om_existing_topic', workingDir: '/repo' },
+            }),
+          }
+        : baseReq;
+
+      const dataDir = mkdtempSync(join(tmpdir(), `dispatch-cleanup-retry-${mode}-`));
+      const opStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: appId });
+      const admStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: appId });
+      let sessionClosed = false;
+      const cancelSpy = vi.fn(async () => {
+        if (!cleanupOk) return false;
+        sessionClosed = true;
+        return true;
+      });
+      const workerSpy = vi.fn(async () => {
+        throw new DispatchLaunchCapacityUnavailableError('cap dropped before fork');
+      });
+      const settleDirectSpy = vi.fn(async () => {});
+      const localCoord = createDispatchLaunchTargetCoordinator({
+        target: { larkAppId: appId, cliId: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high', policy: TEST_POLICY },
+        operationStore: opStore,
+        admissionStore: admStore,
+        now: () => new Date(NOW_MS),
+        resolveIdentity: () => TEST_IDENTITY,
+        resolveWorkingDir: () => '/repo',
+        resolveTopicStart: async () => ({ ok: true as const, workingDir: '/repo' }),
+        resolveChatType: async () => 'group',
+        capacityAvailable: () => true,
+        ensureLaunchCapacity: () => true,
+        inspectLaunchSession: () => (sessionClosed ? { kind: 'absent' } : { kind: 'unstarted', sessionId: `unstarted-${mode}` }),
+        resolveSourceOpenId: async () => 'ou_source',
+        authorizeTalk: () => ({ allowed: true, reason: 'chatGrant' }),
+        consumeQuotaOnce: async () => ({ allow: true }),
+        ensureRoot: async () => 'om_reserved_root',
+        ensureSession: async () => ({ sessionId: `unstarted-${mode}` }),
+        ensureWorker: workerSpy,
+        cancelSession: cancelSpy,
+        verifyDirectBinding: () => true,
+        settleDirectFailure: settleDirectSpy,
+      });
+
+      expect(await localCoord.prepare(req, { sourceProofVerified: true })).toMatchObject({ ok: true });
+      const startReq = makeStartRequest(req);
+      if (mode === 'direct') {
+        expect(await localCoord.reserveRoot(startReq)).toMatchObject({ ok: true, operation: { state: 'root_reserved' } });
+      }
+
+      // 1st start attempt: kickoffTurnId is pre-stamped, ensureWorker throws pre-fork capacity error,
+      // cancelSession returns false -> operation persists unstartedCleanupPending: true and returns INTERNAL_ERROR.
+      expect(await localCoord.start(startReq)).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+      expect(opStore.get(req.dispatchId)).toMatchObject({
+        state: 'starting',
+        unstartedCleanupPending: true,
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(workerSpy).toHaveBeenCalledTimes(1);
+
+      // 2nd start retry while cleanup still fails -> MUST retry cancelSession, MUST NOT become delivery_unknown or re-call ensureWorker!
+      expect(await localCoord.start(startReq)).toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+      expect(opStore.get(req.dispatchId)).toMatchObject({
+        state: 'starting',
+        unstartedCleanupPending: true,
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(2);
+      expect(workerSpy).toHaveBeenCalledTimes(1);
+
+      // 3rd attempt via recover() once cleanup succeeds -> closes orphan cleanly and settles to failed(CAPACITY_UNAVAILABLE), NOT delivery_unknown!
+      cleanupOk = true;
+      await localCoord.recover();
+      expect(cancelSpy).toHaveBeenCalledTimes(3);
+      expect(workerSpy).toHaveBeenCalledTimes(1);
+      expect(opStore.get(req.dispatchId)).toMatchObject({
+        state: 'failed',
+        errorCode: 'CAPACITY_UNAVAILABLE',
+      });
+      expect('unstartedCleanupPending' in (opStore.get(req.dispatchId) ?? {})).toBe(false);
+      if (mode === 'direct') {
+        expect(settleDirectSpy).toHaveBeenCalledWith(expect.objectContaining({
+          state: 'failed',
+          errorCode: 'CAPACITY_UNAVAILABLE',
+        }));
+      }
+    },
+  );
+
   it('distinguishes unstarted orphan sessions from already-started cold sessions and preserves retry on cleanup failure', async () => {
     const appId = 'cli_DlSessionEvidence';
     const busy1 = makeSession(appId, 'busy-1', { screenStatus: 'working' });
