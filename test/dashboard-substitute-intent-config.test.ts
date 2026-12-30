@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SubstituteModeSection } from '../src/dashboard/web/bot-defaults-page.js';
 import { sendJson } from '../src/dashboard/web/dashboard-api.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+import { zh } from '../src/dashboard/web/i18n-zh.js';
 
 vi.mock('../src/dashboard/web/dashboard-api.js', () => ({
   sendJson: vi.fn(),
@@ -210,7 +211,8 @@ describe('substitute intent config controls', () => {
     await act(async () => renderer.update(React.createElement(SubstituteModeSection, { bot: migrated, patchBot: vi.fn() })));
 
     expect(keywords().props.value).toBe('unsaved-edit');
-    expect(renderer.root.findByProps({ 'data-testid': 'substitute-draft-conflict' })).toBeTruthy();
+    const conflict = renderer.root.findByProps({ 'data-testid': 'substitute-draft-conflict' });
+    expect(conflict.findByType('p').props.children).toBe(zh['botDefaults.substituteDraftConflict' as keyof typeof zh]);
     expect(renderer.root.findAllByProps({ 'data-testid': 'legacy-reply-as-owner-warning' })).toHaveLength(0);
     expect(sendJson).not.toHaveBeenCalled();
 
@@ -270,5 +272,46 @@ describe('substitute intent config controls', () => {
       await act(async () => renderer.update(React.createElement(SubstituteModeSection, { bot: refreshed, patchBot: vi.fn() })));
       expect(renderer.root.findAllByProps({ 'data-testid': 'substitute-draft-conflict' })).toHaveLength(0);
     }
+  });
+
+  it('adopts normalized saved targets instead of retaining union IDs or stale avatars', async () => {
+    stubPluginsPayload();
+    const unionBot = {
+      ...baseBot,
+      substituteMode: {
+        ...baseBot.substituteMode!,
+        targets: [{ unionId: 'on_sub', name: 'Substitute', avatarUrl: 'https://example.invalid/old-avatar.png' }],
+      },
+    } as BotDefaultsRow;
+    const resolvedMode = {
+      ...baseBot.substituteMode!, targets: [{ openId: 'ou_sub', name: 'Resolved Owner' }],
+    };
+    vi.mocked(sendJson)
+      .mockResolvedValueOnce({
+        ok: true, status: 200,
+        body: {
+          ok: true, substituteMode: resolvedMode,
+          resolution: [{ input: 'on_sub', ok: true, openId: 'ou_sub', name: 'Resolved Owner' }],
+        },
+      } as any)
+      .mockResolvedValueOnce({
+        ok: true, status: 200,
+        body: {
+          ok: true, substituteMode: resolvedMode,
+          resolution: [{ input: 'ou_sub', ok: true, openId: 'ou_sub', name: 'Resolved Owner' }],
+        },
+      } as any);
+    await render(unionBot);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick());
+    expect(renderer.root.findByProps({ className: 'bd-substitute-target-id' }).props.value).toBe('ou_sub');
+
+    const refreshed = { ...unionBot, substituteMode: { ...resolvedMode } } as BotDefaultsRow;
+    await act(async () => renderer.update(React.createElement(SubstituteModeSection, { bot: refreshed, patchBot: vi.fn() })));
+    expect(renderer.root.findAllByProps({ 'data-testid': 'substitute-draft-conflict' })).toHaveLength(0);
+
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick());
+    const secondSave = vi.mocked(sendJson).mock.calls.at(-1)?.[2] as Record<string, unknown>;
+    expect(secondSave.targets).toEqual(resolvedMode.targets);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'substitute-draft-conflict' })).toHaveLength(0);
   });
 });

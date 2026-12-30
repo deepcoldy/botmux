@@ -7007,6 +7007,7 @@ export const zh = {
   'botDefaults.substituteReasonResolveFailed': '解析失败，请检查网络或通讯录权限',
   'botDefaults.substituteReasonUnresolvable': '无法解析该标识，请检查拼写或改用邮箱',
   'botDefaults.substituteSave': '保存群内代答',
+  'botDefaults.substituteDraftConflict': '群内代答设置已更新，草稿已保留。请先复制需要保留的修改，再加载最新设置。',
   'botDefaults.sectionCommandTrigger': '免@ 斜杠命令',
   'botDefaults.commandTriggerEnabled': '开启免@ 命令',
   'botDefaults.commandTriggerEnabledHelp': '开启后，普通群里任何能与本 bot 对话的人直接发一条下面列出的命令（不用 @），就会落进该群已有的会话续聊。只放行列出的命令，其它消息照旧需要 @。',

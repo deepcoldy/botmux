@@ -7001,6 +7001,7 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.substituteReasonResolveFailed': 'Resolution failed; check network or contact permissions',
   'botDefaults.substituteReasonUnresolvable': 'Unable to resolve this identifier; check spelling or use email',
   'botDefaults.substituteSave': 'Save group auto-reply',
+  'botDefaults.substituteDraftConflict': 'Group auto-reply settings changed elsewhere. Copy any edits you want to keep before reloading.',
   'botDefaults.sectionCommandTrigger': 'Slash commands without @',
   'botDefaults.commandTriggerEnabled': 'Enable no-@ commands',
   'botDefaults.commandTriggerEnabledHelp': 'When on, anyone allowed to talk to this bot can send one of the commands below in a regular group without an @mention, and it continues that group\'s existing session. Only the listed commands are relayed; every other message still needs an @.',

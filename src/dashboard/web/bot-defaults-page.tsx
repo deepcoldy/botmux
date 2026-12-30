@@ -14902,31 +14902,23 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setKeywordsText((next?.keywords ?? []).join('\n'));
         if (resolution.length) {
           skipModeSync.current = true;
+          // The persisted response is authoritative for every accepted row: the
+          // server may replace unionId with openId and omit a stale avatar. Keep
+          // only rejected local inputs beside those normalized rows; merging a
+          // resolution back into the old row would immediately invent a conflict.
+          const savedRows = (next?.targets ?? []).map(target => makeTargetDraft(target));
           setTargetRows(rows => {
-            const pending = [...resolution];
-            return rows.map(row => {
-              const input = row.idValue.trim();
+            const pending = resolution.filter(entry => entry?.ok === false);
+            const rejectedRows = rows.flatMap(row => {
+              const submitted = buildSubstituteTarget(row);
+              const input = String(submitted?.appId ?? submitted?.openId ?? submitted?.unionId
+                ?? submitted?.email ?? submitted?.userId ?? row.idValue).trim();
               const index = pending.findIndex(entry => String(entry.input ?? '').trim() === input);
-              if (index < 0) return row;
+              if (index < 0) return [];
               const entry = pending.splice(index, 1)[0];
-              if (entry?.ok === true) {
-                const persisted: BotSubstituteTarget = { ...row.persisted };
-                if (entry.openId) persisted.openId = entry.openId;
-                if (row.idField === 'email') persisted.email = input;
-                if (entry.name) persisted.name = entry.name;
-                if (entry.avatarUrl) persisted.avatarUrl = entry.avatarUrl;
-                return {
-                  ...row,
-                  name: entry.name ?? row.name,
-                  persisted,
-                  resolution: { ok: true, name: entry.name, avatarUrl: entry.avatarUrl },
-                };
-              }
-              return {
-                ...row,
-                resolution: { ok: false, reason: entry?.reason },
-              };
+              return [{ ...row, resolution: { ok: false as const, reason: entry?.reason } }];
             });
+            return [...savedRows, ...rejectedRows];
           });
         } else {
           const targets = next?.targets ?? [];
@@ -15304,7 +15296,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       </div>
       {draftConflict ? (
         <div className="bd-section-note bd-warn" data-testid="substitute-draft-conflict" role="alert">
-          <p>{tr('settings.ownerDraftConflict')}</p>
+          <p>{tr('botDefaults.substituteDraftConflict')}</p>
           <button type="button" className="secondary" data-action="reload-substitute-mode" disabled={busy} onClick={resetDraftFromProps}>
             {tr('settings.ownerReload')}
           </button>
