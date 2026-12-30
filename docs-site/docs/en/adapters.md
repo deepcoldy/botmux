@@ -58,6 +58,7 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `atomcode` | AtomCode (via long-lived `atomcode acp` runner) | `atomcode` | local process | ✅ |
 | `codebuddy` | CodeBuddy Code (npm `@tencent-ai/codebuddy-code`) | `codebuddy` | local process | ✅ |
 | `onlyloops` | [OnlyLoops](https://github.com/onlyloops/onlyloops) | `onlyloops` | local process (ACP v1) | ✅ |
+| `arkloop` | ArkLoop CLI (`@byted/arkloop`, via persistent `arkloop acp` runner) | `arkloop` | local process (ACP v1) | ✅ |
 | `pi` | Pi | `pi` | local process | ✅ |
 | `oh-my-pi` | Oh My Pi (Pi fork) | `omp` | local process | ✅ |
 | `aiden` | Aiden (native agent) | `aiden` | local process | |

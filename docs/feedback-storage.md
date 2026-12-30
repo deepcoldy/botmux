@@ -110,6 +110,20 @@ PostgreSQL sources can migrate to it. See [Supabase migration](feedback-supabase
 for candidate configuration, SQL bootstrap, maintenance, verification and recovery.
 Generating the bootstrap SQL does not execute it or switch the active backend.
 
+### Upgrade an existing Supabase RPC
+
+Upgrading BotMux does not modify an active Supabase schema. When a release changes the generated RPC, generate and review the SQL again, then apply it in the target project's SQL editor or through an administrator-owned connection:
+
+```bash
+botmux feedback storage supabase-schema > /secure/supabase.sql
+```
+
+The SQL is idempotent for the same configured schema and installation identity. Applying it does not switch backends or migrate rows. Restart long-lived daemon and Dashboard processes afterward so they reopen the RPC and refresh cached capabilities; new CLI invocations open their own connections.
+
+The `migration_status` result advertises `feedback_footer_placement_v1` only after the footer-capable RPC is installed. Until then, `feedback.buttonPlacement: "footer"` is degraded to `standalone` before a final card is sent, and the CLI/daemon logs include the SQL reinstall and restart instructions. Existing standalone cards and feedback rows continue to work; no nested feedback delivery is written into an older RPC. A malformed or failed capability check uses the same standalone fallback rather than risking an unclickable card.
+
+### Request-stage webhook compatibility
+
 Webhook claims persist a request-stage marker in existing outbox error metadata.
 A claim abandoned before request admission can be recovered as known-unsent,
 including when SQLite contention prevents its immediate release. Admission

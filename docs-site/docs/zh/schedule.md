@@ -301,7 +301,7 @@ Dashboard 表单里也有「模型」和「思考强度」，留空就跟随 Bot
 | 每次新话题 | 每次都新起会话，模型**每次生效** |
 | 任务独立话题 / 指定话题 / 群消息顶层 | 只有创建会话那次生效，之后沿用会话启动时的模型 |
 
-思考强度可选 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`，具体能用哪几档看模型。支持按任务换模型的 CLI 有 Codex、Codex App、Claude Code、Grok、TRAE（TraeX）、Kimi、ZCode 和 Remote Runner。到点时如果 Bot 已换成不支持的 CLI，或模型不再支持该档位，会丢掉这一项照常执行并记一条警告，不会因此跳过。
+思考强度可选 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`，具体能用哪几档看模型。支持按任务换模型的 CLI 有 Codex、Codex App、Claude Code、Grok、TRAE（TraeX）、Kimi、ZCode、Antigravity 和 Remote Runner。到点时如果 Bot 已换成不支持的 CLI，或模型不再支持该档位，会丢掉这一项照常执行并记一条警告，不会因此跳过。
 
 ## 直到完成：有状态的跟进任务
 

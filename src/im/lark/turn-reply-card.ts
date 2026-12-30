@@ -18,6 +18,7 @@ import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import { normalizeBrand, type Brand } from './lark-hosts.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
+import { stripFeedbackElements } from './skill-feedback-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
 import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressElementId } from './task-progress-element-id.js';
@@ -550,7 +551,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   }
   // Feedback becomes clickable after runtime settlement, avoiding a feedback
   // callback racing with the last status PATCH.
-  if (!terminal) card.body.elements = card.body.elements.filter(element => element.element_id !== 'botmux_feedback');
+  if (!terminal) card.body.elements = stripFeedbackElements(card.body.elements);
   // Stamp before sizing so the publisher budget includes the footer carrier.
   const purpose = record.finalCard || pendingAsks.length ? 'turn-message' : 'runtime';
   const serialize = () => markGroupContextCardPurpose(JSON.stringify(card), purpose);

@@ -151,10 +151,11 @@ describe('retention terminal history and prior-notice bounded retention', () => 
     expect(result.noticeAudit?.oldAckChangesOnlyExactOldUuid).toBe(true);
     expect(result.noticeAudit?.duplicateOldAckNoMutation).toBe(true);
   }, 100_000);
-  it('RETENTION-OLD-PENDING-NOTICE original pending notice beyond 128 resolved notices retains its entire original identity', () => {
+  it('RETENTION-OLD-PENDING-NOTICE cancellation moves an unclaimed notice into the resolved window', () => {
     const result = exercise('old-pending-notice');
     expect(result.measurements.noticeUniqueCount).toBe(300);
-    expect(result.noticeAudit?.outsideResolvedWindow).toBe(true);
+    expect(result.measurements.priorTotalCount).toBe(128);
+    expect(result.resolvedPriorUUIDs).toEqual(result.expectedNewestUUIDs);
   }, 100_000);
   it('RETENTION-IDEMPOTENCY exact not-started retry transfers the original input once and duplicate/stale callbacks cannot change counts or successor token', () => {
     const result = exercise('idempotency');

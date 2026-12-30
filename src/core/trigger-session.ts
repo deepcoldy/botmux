@@ -83,6 +83,8 @@ import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
+import { resolveGroupAwareDefaultSettings } from './session-model.js';
+import type { GroupModelSettings } from './group-default-models.js';
 import { selectEntryAgent } from './entry-agent.js';
 import { resolveEntryAgent } from './resolve-entry-agent.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
@@ -1383,6 +1385,7 @@ async function triggerSessionTurnAdmitted(
 function resolveTriggerOpeningAgent(
   rule: ConnectorAgent | undefined, chatId: string | undefined,
   bot: ReturnType<typeof getBot>['config'], options: TriggerRequest['options'],
+  scope: 'thread' | 'chat',
 ) {
   let cliLaunchSnapshot;
   try {
@@ -1400,8 +1403,19 @@ function resolveTriggerOpeningAgent(
   }
   const openingCliId = cliLaunchSnapshot?.cliId ?? bot.cliId;
   const acceptsTaskOverride = allowsTaskModelOverride(openingCliId);
-  const defaultModel = cliLaunchSnapshot ? cliLaunchSnapshot.model ?? undefined : bot.model;
-  const defaultEffort = cliLaunchSnapshot ? cliLaunchSnapshot.reasoningEffort ?? undefined : bot.reasoningEffort;
+  const snapshotDefaultModel = cliLaunchSnapshot ? cliLaunchSnapshot.model ?? undefined : bot.model;
+  // Entry-Agent defaults outrank group defaults at launch. Other fresh trigger
+  // sessions inherit BOTH parts of the group snapshot before bot defaults.
+  const groupDefaults: GroupModelSettings = cliLaunchSnapshot?.entryAgent ? {} : resolveGroupAwareDefaultSettings(bot, {
+    chatId,
+    scope,
+    chatType: chatId ? 'group' : 'p2p',
+  }, openingCliId);
+  const defaultModel = cliLaunchSnapshot?.entryAgent
+    ? snapshotDefaultModel : groupDefaults.model ?? snapshotDefaultModel;
+  const defaultEffort = cliLaunchSnapshot
+    ? cliLaunchSnapshot.reasoningEffort ?? (cliLaunchSnapshot.entryAgent ? undefined : groupDefaults.reasoningEffort)
+    : groupDefaults.reasoningEffort ?? bot.reasoningEffort;
   const effectiveModel = typeof options?.model === 'string' && options.model.trim()
     ? options.model.trim()
     : defaultModel;
@@ -2814,7 +2828,7 @@ async function dispatchSessionTurn(
   let seededOpening: ReturnType<typeof resolveTriggerOpeningAgent> | undefined;
   if (shouldOpenOwnTopic && topicMessage !== null) {
     if (deps.connectorAgent?.kind !== 'weighted') {
-      seededOpening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
+      seededOpening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options, 'thread');
       if (seededOpening.kind === 'invalid') return { ok: false, errorCode: 'bad_request', error: seededOpening.error };
     }
     anchor = await sendMessage(larkAppId, chatId, topicMessage);
@@ -2878,7 +2892,9 @@ async function dispatchSessionTurn(
     } : undefined, internal?.authenticatedCreator?.evidenceId ?? triggerId, 'listener_history');
     // source=http already freezes an unknown birth. Do not widen the legacy
     // constructor wire with redundant flags or undefined internal fields.
-    const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
+    // Revalidate after any seed-send wait: the pre-seed check is only a fast
+    // failure, while this final config is the one createSession snapshots.
+    const opening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options, scope);
     if (opening.kind === 'invalid') return opening;
     if (admissionExpired()) {
       return { kind: 'denied' as const, response: {

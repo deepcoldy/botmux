@@ -20,7 +20,7 @@ const app = 'cli_dmstage';
 const owner = { openId: 'ou_owner', unionId: 'on_owner' };
 const peer = 'ou_colleague';
 const policy: PersonalSubstituteGlobalConfig = {
-  enabled: true, targetBotAppId: app, tieredAccessEnabled: true, targets: [owner],
+  enabled: true, targetBotAppId: app, targets: [owner],
   enableDm: true, transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
   chatScope: 'all', dmReplyMode: 'thread', chats: [],
 };
@@ -41,8 +41,11 @@ function message(self: boolean, dm = true): ImUserBridgeInboundMessage {
     text: dm || self ? 'ask question' : '@Owner ask question',
   };
 }
-function mode(patch = {}) {
-  return composeEffectiveSubstituteMode(app, undefined, { ...policy, ...patch }) as EffectivePersonalSubstituteMode;
+function mode(patch: Partial<PersonalSubstituteGlobalConfig> = {}) {
+  const bot = patch.effectiveGuestToolPolicy
+    ? { larkAppId: app, guestToolPolicy: patch.effectiveGuestToolPolicy }
+    : undefined;
+  return composeEffectiveSubstituteMode(app, undefined, { ...policy, ...patch }, bot) as EffectivePersonalSubstituteMode;
 }
 function admit(m: ImUserBridgeInboundMessage, patch = {}, dedup = new PersonalSubstituteMessageDedupLedger()) {
   return admitPersonalSubstituteInboundMessage({ message: m, mode: mode(patch), larkAppId: app,
@@ -106,11 +109,11 @@ describe.each([
           } else if (style === 'plain') {
             expect(url.endsWith('/messages?receive_id_type=chat_id')).toBe(true);
             expect(body).toMatchObject({ receive_id: m.chatId });
-            expect(plan.anchor).toBe(self ? m.chatId : m.rootMessageId ?? m.openMessageId);
+            expect(plan.anchor).toBe(m.chatId);
           } else {
             expect(url.endsWith('/messages/' + m.openMessageId + '/reply')).toBe(true);
             expect(body).toMatchObject({ reply_in_thread: style === 'thread' });
-            if (style === 'thread') expect(plan.anchor).toBe(m.openMessageId);
+            if (style === 'thread') expect(plan.anchor).toBe(dm ? m.openMessageId : m.chatId);
           }
         }
         const m = message(self, dm);
@@ -122,11 +125,13 @@ describe.each([
     }
   }
 
-  it('preserves the old plain DM context until a thread is requested', () => {
+  it('keeps the default DM reply chat-scoped until a thread is requested', () => {
     const dm = { ...message(self), parentMessageId: 'om_prior' };
     const previous = sendInput(dm, { dmReplyMode: undefined });
-    expect(previous.plan.anchor).toBe(self ? dm.chatId : dm.parentMessageId);
-    expect(previous.plan.target).toEqual({ mode: 'plain', chatId: dm.chatId });
+    expect(previous.plan.anchor).toBe(dm.chatId);
+    expect(previous.plan.target).toEqual(self
+      ? { mode: 'plain', chatId: dm.chatId }
+      : { mode: 'quote', rootMessageId: dm.openMessageId });
     const next = sendInput(dm, { dmReplyMode: 'thread' });
     expect(next.plan.anchor).toBe(dm.openMessageId);
     expect(next.plan.target).toEqual({ mode: 'thread', rootMessageId: dm.openMessageId });
@@ -387,7 +392,7 @@ describe('one-shot personal platform execution notices', () => {
     h.signal.abort();
   });
 
-  it.each(['complete', 'cancel', 'approval', 'failure', 'disabled', 'no prefix', 'external', 'paused', 'blocked', 'revoked'])
+  it.each(['complete', 'cancel', 'stale turn', 'failure', 'disabled', 'no prefix', 'external', 'paused', 'blocked', 'revoked'])
   ('does not notify on %s', async action => {
     const h = noticeHarness(message(false), { progressReminderSec: action === 'disabled' ? 0 : 3 });
     if (action === 'no prefix') delete h.input.ownerPolicy!.personalBridge!.source!.prefixedRequest;
@@ -395,7 +400,7 @@ describe('one-shot personal platform execution notices', () => {
     h.start();
     if (action === 'cancel') h.signal.abort();
     if (action === 'complete') h.stop();
-    if (action === 'failure' || action === 'approval') h.invalidate();
+    if (action === 'failure' || action === 'stale turn') h.invalidate();
     if (action === 'paused') stateStore.setPersonalSubstituteChatPaused(app, h.input.chatId, true);
     if (action === 'blocked') h.input.global.personalSubstitute!.excludedChats = [h.input.chatId];
     if (action === 'revoked') h.requestGrant.mockResolvedValueOnce({ ok: false, reason: 'not_authorized' } as any);
@@ -409,7 +414,7 @@ describe('one-shot personal platform execution notices', () => {
     }
   });
 
-  it.each(['pause', 'block', 'revoke', 'disable', 'remove', 'target', 'approval'])('rechecks %s after grant and before POST', async change => {
+  it.each(['pause', 'block', 'revoke', 'disable', 'remove', 'target', 'stale turn'])('rechecks %s after grant and before POST', async change => {
     const h = noticeHarness();
     const grant = h.requestGrant.getMockImplementation()!;
     h.requestGrant.mockImplementationOnce(async () => {
@@ -420,7 +425,7 @@ describe('one-shot personal platform execution notices', () => {
       if (change === 'disable') cfg.progressReminderSec = 0;
       if (change === 'remove') delete cfg.progressReminderSec;
       if (change === 'target') cfg.dmReplyMode = 'plain';
-      if (change === 'approval') h.invalidate();
+      if (change === 'stale turn') h.invalidate();
       return grant();
     });
     h.start();
@@ -569,25 +574,6 @@ it('freezes the format and reaction source for matched prefixes and verified bar
   }
 });
 
-it('keeps valid prefix intake alive next to a legacy approval-command prefix', async () => {
-  const handler = vi.fn();
-  const current = mode({ triggerPrefixes: ['/ok', '/ai'], groupTriggerPrefixes: ['/ok', '/ai'] });
-  const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, ownsSession: () => false,
-    resolveMode: () => current,
-    handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
-  const policy = inboundPolicy(current.personalSubstitute);
-  expect(policy.triggerPrefixes).toEqual(['/ai']);
-  expect(() => parseImUserBridgeInboundPollRequest({
-    platform: 'lark', sessionId: 's', since: 'now', waitSec: 20, effectivePolicy: policy,
-  })).not.toThrow();
-  const context = { pluginId: 'fixture', self: owner, effectivePolicy: policy };
-  await deliver({ ...message(false, false), text: '@Owner /ai 查一下' }, context);
-  expect(handler).toHaveBeenCalledOnce();
-  expect(handler.mock.calls[0][1].substituteTrigger.personalEvidence.bridge).toMatchObject({
-    prefixedRequest: true, reactionPluginId: 'fixture',
-  });
-});
-
 it.each(['all', 'allowlist'] as const)('keeps identity, scope and echo checks for bare questions in %s', async chatScope => {
   const handler = vi.fn();
   const current = mode({ chatScope, chats: ['oc_group', 'oc_peer', 'oc_me'], requireMention: false, triggerPrefixes: [],
@@ -602,13 +588,13 @@ it.each(['all', 'allowlist'] as const)('keeps identity, scope and echo checks fo
   const group = () => ({ ...message(false, false), text: '@Owner question' });
   const dm = (self = false) => ({ ...message(self), text: 'question' });
   for (const patch of [{ mentions: [] }, { text: 'question @Owner' },
-    { mentions: [{ openId: peer, name: 'Owner', isSelf: true }] }, { text: '@Owner /ok' },
+    { mentions: [{ openId: peer, name: 'Owner', isSelf: true }] },
     { isExternal: true }, { forwarded: true }, { hasAttachments: true }, { sender: message(true).sender }]) {
     await deliver({ ...group(), ...patch }, context);
   }
-  for (const patch of [{ p2pPeer: undefined }, { sender: message(true).sender }, { text: '/cancel' },
+  for (const patch of [{ p2pPeer: undefined }, { sender: message(true).sender },
     { isExternal: true }, { forwarded: true }, { hasAttachments: true }]) await deliver({ ...dm(), ...patch }, context);
-  for (const patch of [{ text: 'answer\n> AI reply' }, { openMessageId: 'om_receipt' }, { text: '/ok' },
+  for (const patch of [{ text: 'answer\n> AI reply' }, { openMessageId: 'om_receipt' }, { text: '/status' },
     { ownerSelfChat: undefined }, { forwarded: true }, { hasAttachments: true }]) await deliver({ ...dm(true), ...patch }, context);
   await deliver(dm(true), { ...context, hasSelfChat: false });
   await deliver(dm(), { ...context, effectivePolicy: inboundPolicy({ triggerPrefixes: ['ask'] }) });
@@ -716,7 +702,7 @@ it('isolates new native DM threads, carries the exact peer into the queue and dr
   for (const patch of [{ isExternal: true }, { forwarded: true }, { hasAttachments: true }, { p2pPeer: undefined },
     { sender: inputs[0].sender }, { sender: { ...guest.sender, senderType: 'app' } },
     { p2pPeer: { ...guest.p2pPeer!, isExternal: true } }, { p2pPeer: { ...guest.p2pPeer!, peerOpenId: 'ou_other' } },
-    { chatId: 'oc_else' }, { text: 'ask' }, { text: '/ok' }, { text: 'asking ask' },
+    { chatId: 'oc_else' }, { text: 'ask' }, { text: '/status' }, { text: 'asking ask' },
     { text: '@name ask ask', mentions: [{ name: 'name' }] }]) {
     const invalid = { ...message(false), ...patch } as ImUserBridgeInboundMessage;
     await deliver(invalid, context);
@@ -733,7 +719,7 @@ it('admits an authenticated external human DM only with allowExternal and keeps 
   const base = message(false);
   const external = { ...base, isExternal: true, p2pPeer: { ...base.p2pPeer!, isExternal: true } };
   expect(admit(external)).toMatchObject({ ok: false, reason: 'chat_not_allowed' });
-  expect(admit(external, { allowExternal: true, readOnlyTools: false, tieredAccessEnabled: false }))
+  expect(admit(external, { allowExternal: true, readOnlyTools: false }))
     .toMatchObject({ ok: true, readOnly: true, promptText: 'question' });
 
   for (const patch of [
@@ -868,14 +854,6 @@ it('sends a legacy parent-only topic anchor to the parent reply endpoint', async
   const [url, body] = post.mock.calls[0] as [string, { reply_in_thread?: boolean }];
   expect(url).toContain('/messages/om_parent/reply');
   expect(body.reply_in_thread).toBe(true);
-});
-
-it('rechecks platform capability for DM-only tiered access before final delivery', async () => {
-  const { input, post } = sendInput(message(false), { tieredAccessEnabled: false });
-  const probe = vi.spyOn(input.platform!, 'probe');
-  await sendSubstituteOwnerFinal(input);
-  expect(probe).toHaveBeenCalledOnce();
-  expect(post).toHaveBeenCalledOnce();
 });
 
 it('keeps a verified self chat sendable under the unified allowlist when enableDm uses the documented default', async () => {

@@ -20,6 +20,8 @@ export function botReadOnlyTurnDecision(input: {
   senderOpenId?: string;
   senderType?: string;
 }): BotReadOnlyTurnDecision | undefined {
+  // Raw historical Session rows may still carry the retired value even though
+  // BotConfig itself is normalized at load. Never let that row bypass the floor.
   if (input.sandbox !== 'readonly'
       && input.guestToolPolicy !== 'readonly'
       && input.guestToolPolicy !== 'tiered') return undefined;
@@ -58,7 +60,13 @@ export function freezeBotReadOnlySessionPolicy(
     substituteTranscriptDelivery?: boolean;
   },
   decision: BotReadOnlyTurnDecision | undefined,
-  turnTrust?: { external: boolean; trust: 'internal' | 'external' | 'unknown' },
+  turnTrust?: {
+    external: boolean;
+    trust: 'internal' | 'external' | 'unknown';
+    /** Authenticated bridge evidence is frozen on the marker so the worker
+     * never re-probes a human chat the Bot is not a member of. */
+    source?: 'im-user-bridge';
+  },
 ): void {
   if (!decision) return;
   session.readOnlySessionLane = decision.lane;

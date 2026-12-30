@@ -217,6 +217,7 @@ export interface PendingNudge {
   requestId: string;
   uuid: string;
   requestFingerprint: string;
+  autoMentionIntent?: string;
   ref: string;
   taskBatchId: string;
   targetChatId: string;
@@ -244,6 +245,7 @@ export interface NudgeOutcomeRecord {
   turnId: string;
   createdAt: string;
   requestFingerprint: string;
+  autoMentionIntent?: string;
   ref: string;
   taskBatchId: string;
   targetChatId: string;

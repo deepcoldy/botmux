@@ -327,13 +327,27 @@ export function normalizeBackgroundTaskPins(turnIds: unknown): string[] | undefi
  *  task the current worker still reports as running. All three replyTargets
  *  writers prune through this set. */
 export function replyTargetPinnedTurnIds(
-  ds: Pick<DaemonSession, 'session' | 'backgroundTaskPinnedTurnIds'> & {
+  ds: Pick<
+    DaemonSession,
+    'session' | 'backgroundTaskPinnedTurnIds' | 'acceptedInputTurns' | 'settledInputTurns'
+  > & {
     managedTurnOrigin?: { turnId?: string };
   },
 ): Set<string> {
   const pinned = cronPinnedTurnIds(ds.session.cronTaskReplyAnchors);
   for (const turnId of Object.keys(ds.session.scheduledWaitTurns ?? {})) pinned.add(turnId);
   for (const turnId of ds.backgroundTaskPinnedTurnIds ?? []) pinned.add(turnId);
+  // Live and just-settled input turns can still be asked for their destination
+  // by `thinking_superseded` / terminal settlement. Keep their routing records
+  // past the 32/256 count windows so destination checks never mistake a pruned
+  // topic anchor for a target-less chat-default trigger. Map keys are
+  // `turnId\0dispatchAttempt`; accepted entries also carry `.turnId`.
+  for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+    if (entry?.turnId) pinned.add(entry.turnId);
+  }
+  for (const key of ds.settledInputTurns?.keys() ?? []) {
+    pinned.add(key.split('\0', 1)[0]!);
+  }
   if (ds.managedTurnOrigin?.turnId) pinned.add(ds.managedTurnOrigin.turnId);
   return pinned;
 }
@@ -737,6 +751,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
   });
   const prior = pickTurnReplyTarget(ds.session, sourceTurnId);
   const context = frozenReplyContextForTurn(ds, sourceTurnId);
+  const pinned = replyTargetPinnedTurnIds(ds);
   ds.session.turnReplyContexts = { ...ds.session.turnReplyContexts,
     [turnId]: { target: structuredClone(context.target),
       ...(context.quoteTargetId ? { quoteTargetId: context.quoteTargetId } : {}) } };
@@ -755,7 +770,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
     } : {}),
     updatedAt: new Date().toISOString(),
   } };
-  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
+  commitReplyTargetPrune(ds.session, targets, pinned);
   ds.session.replyTargets = targets;
   return () => { Object.assign(ds.session, previous); };
 }
@@ -946,6 +961,7 @@ export function beginReplyTargetTurn(
     exactContexts[turnId],
     opts?.noAnswerRequired ? { noAnswerRequired: true } : undefined,
   );
+  const pinnedTurnIds = replyTargetPinnedTurnIds(ds);
   const overflow = Object.keys(exactContexts).length - TURN_REPLY_CONTEXTS_MAX;
   if (overflow > 0) {
     for (const staleTurnId of Object.keys(exactContexts).slice(0, overflow)) {
@@ -972,7 +988,7 @@ export function beginReplyTargetTurn(
     ...(opts?.participantsIncomplete ? { participantsIncomplete: true } : {}),
     ...(opts?.crossChatOrigin ? { crossChatOrigin: opts.crossChatOrigin } : {}),
   };
-  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
+  commitReplyTargetPrune(ds.session, targets, pinnedTurnIds);
   ds.session.replyTargets = targets;
 
   if (ds.scope !== 'chat' || (opts?.synthetic && !opts?.registerSharedTopic)) return;

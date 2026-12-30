@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard } from '../src/im/lark/md-card.js';
-import { renderFeedbackCard } from '../src/im/lark/skill-feedback-card.js';
+import { buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard, buildReplyCardFooterElements } from '../src/im/lark/md-card.js';
+import { buildFeedbackElement, containsFeedbackElement, renderFeedbackCard, stripFeedbackElements } from '../src/im/lark/skill-feedback-card.js';
+import { composeFinalCardSections } from '../src/im/lark/final-card-sections.js';
 import { buildOncallGroupColumn } from '../src/im/lark/oncall-group.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import MarkdownIt from 'markdown-it';
@@ -709,6 +710,170 @@ describe('feedback button alignment', () => {
       expect(row.horizontal_align).toBe('right');
       expect(row.columns.at(-1).element_id).toBe('botmux_oncall_group_column');
       expect(row.columns.slice(0, -1).every((column: any) => column.width === 'auto' && !('horizontal_align' in column))).toBe(true);
+    });
+  });
+
+  describe('buttonPlacement footer (inline in footer row)', () => {
+    const footerPolicy = make({ buttonPlacement: 'footer' });
+
+    it.each(['canonical', 'contextual'] as const)('embeds small feedback buttons inside a stretch footer column_set in %s replies', kind => {
+      const card = JSON.parse(kind === 'canonical'
+        ? buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy: footerPolicy }, brand: 'botmux' })
+        : buildContextualReplyCard({ title: 'reply', assistantText: 'answer', assistantLabel: 'assistant', feedback: { policy: footerPolicy }, brand: 'botmux' }));
+
+      // No standalone top-level botmux_feedback above hr.
+      expect(card.body.elements.some((el: any) => el.element_id === 'botmux_feedback')).toBe(false);
+      const chromeRow = card.body.elements.find((el: any) => el.element_id === 'botmux_reply_actions');
+      expect(chromeRow).toMatchObject({
+        tag: 'column_set',
+        element_id: 'botmux_reply_actions',
+        flex_mode: 'stretch',
+        horizontal_spacing: 'small',
+      });
+      expect(chromeRow.columns).toHaveLength(2);
+      expect(chromeRow.columns[0]).toMatchObject({
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+      });
+      expect(chromeRow.columns[0].elements[0].element_id).toBe('botmux_reply_footer');
+      expect(chromeRow.columns[1]).toMatchObject({
+        tag: 'column',
+        width: 'auto',
+        vertical_align: 'center',
+      });
+      const nestedFeedback = chromeRow.columns[1].elements[0];
+      expect(nestedFeedback).toMatchObject({
+        tag: 'column_set',
+        element_id: 'botmux_feedback',
+        flex_mode: 'flow',
+        horizontal_spacing: 'small',
+      });
+      for (const col of nestedFeedback.columns) {
+        expect(col).toMatchObject({ tag: 'column', width: 'auto', vertical_align: 'center' });
+        expect(col.elements[0].size).toBe('small');
+      }
+      expect(containsFeedbackElement(chromeRow)).toBe(true);
+    });
+
+    it('merges into an existing botmux_reply_actions row and upgrades flex_mode to stretch', () => {
+      const card = JSON.parse(buildCanonicalFinalReplyCard({
+        markdown: 'answer',
+        feedback: { policy: footerPolicy },
+        brand: 'botmux',
+        cardActions: { larkAppId: 'cli_a', chatId: 'oc_1', rootId: 'om_r', sessionId: 's1' },
+      }));
+      const chromeRow = card.body.elements.find((el: any) => el.element_id === 'botmux_reply_actions');
+      expect(chromeRow.flex_mode).toBe('stretch');
+      expect(chromeRow.columns).toHaveLength(3);
+      expect(chromeRow.columns[0].elements[0].element_id).toBe('botmux_reply_footer');
+      expect(chromeRow.columns[1].elements[0].tag).toBe('overflow');
+      expect(chromeRow.columns[2].elements[0].element_id).toBe('botmux_feedback');
+    });
+
+    it('keeps the proposal before a signature-less controls row when footer text is absent', () => {
+      // Empty brand/recipient/usage yields no footer markdown element, but the
+      // action control still builds the botmux_reply_actions chrome row.
+      const elements = [
+        { tag: 'markdown', content: 'answer' },
+        ...buildReplyCardFooterElements({ brand: '', actionMenu: { tag: 'overflow', value: { action: 'reply_card_menu' } } }),
+      ];
+      const card: any = { schema: '2.0', body: { elements } };
+      const proposal = { tag: 'column_set', element_id: 'botmux_completion_proposal', columns: [] };
+      composeFinalCardSections(card, {
+        completionProposal: proposal,
+        feedback: buildFeedbackElement(footerPolicy),
+        feedbackPlacement: footerPolicy.buttonPlacement,
+      });
+      const ids = card.body.elements.map((el: any) => el.element_id ?? el.tag);
+      const proposalIndex = ids.indexOf('botmux_completion_proposal');
+      const actionsIndex = ids.indexOf('botmux_reply_actions');
+      expect(proposalIndex).toBe(1);
+      expect(actionsIndex).toBe(3);
+      expect(card.body.elements[proposalIndex + 1].tag).toBe('hr');
+      const chromeRow = card.body.elements[actionsIndex];
+      expect(chromeRow.columns.at(-1).elements[0].element_id).toBe('botmux_feedback');
+    });
+
+    it('falls back to standalone placement when the card has no footer', () => {
+      const card = JSON.parse(buildCanonicalFinalReplyCard({
+        markdown: 'answer',
+        feedback: { policy: footerPolicy },
+        presentation: { footerPreferences: { replyFooterEnabled: false } },
+      }));
+      expect(card.body.elements.some((el: any) => el.element_id === 'botmux_reply_actions')).toBe(false);
+      const feedbackRow = card.body.elements.find((el: any) => el.element_id === 'botmux_feedback');
+      expect(feedbackRow).toBeDefined();
+      expect(feedbackRow.columns[0].elements[0].size).toBe('small');
+    });
+
+    it('re-composes idempotently without dropping the footer row', () => {
+      const card = JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy: footerPolicy }, brand: 'botmux' }));
+      composeFinalCardSections(card, {
+        feedback: buildFeedbackElement(footerPolicy),
+        feedbackPlacement: footerPolicy.buttonPlacement,
+      });
+      const chromeRows = card.body.elements.filter((el: any) => el.element_id === 'botmux_reply_actions');
+      expect(chromeRows).toHaveLength(1);
+      expect(chromeRows[0].columns).toHaveLength(2);
+      expect(chromeRows[0].columns[0].elements[0].element_id).toBe('botmux_reply_footer');
+      expect(chromeRows[0].columns[1].elements[0].element_id).toBe('botmux_feedback');
+    });
+
+    it('updates inline buttons in place and renders post-click follow-up elements below the footer row', () => {
+      const base = JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy: footerPolicy }, brand: 'botmux' }));
+      base.body.elements.find((el: any) => el.element_id === 'botmux_reply_actions').columns.push({
+        ...buildOncallGroupColumn(),
+        elements: [{ ...buildOncallGroupColumn().elements[0], behaviors: undefined }],
+      });
+
+      const afterNegative = renderFeedbackCard(base, footerPolicy, negativeState) as any;
+      const chromeIndex = afterNegative.body.elements.findIndex((el: any) => el.element_id === 'botmux_reply_actions');
+      expect(chromeIndex).toBeGreaterThanOrEqual(0);
+      const chromeRow = afterNegative.body.elements[chromeIndex];
+      const updatedButtons = chromeRow.columns[1].elements[0];
+      expect(updatedButtons.element_id).toBe('botmux_feedback');
+      expect(updatedButtons.columns.every((col: any) => col.elements[0].disabled === true && col.elements[0].size === 'small')).toBe(true);
+      // Restores omitted on-call callback behaviors alongside inline feedback.
+      expect(chromeRow.columns[2].elements[0].behaviors?.length).toBeGreaterThan(0);
+      // Follow-up elements appear immediately after the footer chrome row.
+      const trailingIds = afterNegative.body.elements.slice(chromeIndex + 1).map((el: any) => el.element_id);
+      expect(trailingIds).toEqual(['botmux_feedback_status', 'botmux_feedback_reasons', 'botmux_feedback_comment']);
+
+      // Re-rendering after reason + comment replaces trailing follow-ups without duplicating them.
+      const afterComment = renderFeedbackCard(afterNegative, footerPolicy, { ...negativeState, reasonKey: 'r1', comment: 'details' }) as any;
+      const chromeIndex2 = afterComment.body.elements.findIndex((el: any) => el.element_id === 'botmux_reply_actions');
+      expect(afterComment.body.elements.slice(chromeIndex2 + 1).map((el: any) => el.element_id))
+        .toEqual(['botmux_feedback_status', 'botmux_feedback_reasons', 'botmux_feedback_comment_done']);
+    });
+
+    it('strips inline feedback cleanly and unwraps a bare footer row', () => {
+      const bare = JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy: footerPolicy }, brand: 'botmux' }));
+      const strippedBare = stripFeedbackElements(bare.body.elements);
+      expect(strippedBare.some((el: any) => el.element_id === 'botmux_reply_actions')).toBe(false);
+      expect(strippedBare.at(-1)).toMatchObject({ tag: 'markdown', element_id: 'botmux_reply_footer' });
+
+      const withMenu = JSON.parse(buildCanonicalFinalReplyCard({
+        markdown: 'answer',
+        feedback: { policy: footerPolicy },
+        brand: 'botmux',
+        cardActions: { larkAppId: 'cli_a', chatId: 'oc_1', rootId: 'om_r', sessionId: 's1' },
+      }));
+      const strippedMenu = stripFeedbackElements(withMenu.body.elements);
+      const chromeRow = strippedMenu.find((el: any) => el.element_id === 'botmux_reply_actions');
+      expect(chromeRow.columns).toHaveLength(2);
+      expect(chromeRow.columns[0].elements[0].element_id).toBe('botmux_reply_footer');
+      expect(chromeRow.columns[1].elements[0].tag).toBe('overflow');
+    });
+
+    it('keeps standalone and unset cards byte-for-byte free of size props', () => {
+      const unset = make();
+      const standalone = make({ buttonPlacement: 'standalone' });
+      const cardUnset = buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy: unset }, brand: 'botmux' });
+      const cardStandalone = buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy: standalone }, brand: 'botmux' });
+      expect(cardStandalone).toBe(cardUnset);
+      expect(cardUnset).not.toContain('"size":"small"');
     });
   });
 });

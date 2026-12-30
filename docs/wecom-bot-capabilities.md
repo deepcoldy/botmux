@@ -239,6 +239,7 @@ A33+B43 的 76 项已分别计入上面两类，不另行相加。2026-11-25 移
 | 消息 / 反馈 | 反馈评论规则 | `feedback.negativeFollowup.comment` | 显式/feedback任务ID评论，受当前ACL/冻结策略/长度上限保护 | 已实现 | message行为评论不新建CLI轮；启用/必填/placeholder/最大长度被使用；不冒充原生文本输入组件 |
 | 消息 / 反馈 | 允许改选 | `feedback.allowReselect` | 历史已完成答案允许按策略改选反馈 | 已实现 | 独立历史反馈正例通过；旧答案控制动作仍拒绝，replay revision不增长 |
 | 消息 / 反馈 | 按钮对齐 | `feedback.buttonAlign` | 固定使用客户端默认按钮布局（无配置项） | 已实现 | B：仅官方模板卡默认排列，不提供飞书任意左右对齐 |
+| 消息 / 反馈 | 按钮位置 | `feedback.buttonPlacement` | 固定使用客户端默认按钮布局（无配置项） | 已实现 | B：仅官方模板卡默认排列，不提供飞书页脚行内联摆放 |
 | 消息 / 反馈 | 每聊天反馈覆盖 | `chatFeedbackPolicies` | native chatid 策略 → 本轮冻结规则与回调实时规则双重检查 | 已实现 | 与飞书一样只在配置文件维护，配置页不提供界面、保存其它项时原样保留；按群启停、请求者/指定 userid 审核者/已授权操作者范围；不套用飞书 oc_/ou_ 身份，撤权和旧代次均重验；验证：wecom-native-platform / wecom-card-publish-gates / dashboard-wecom-native-config-kept |
 | 消息 / 反馈 | 反馈Webhook扩展 | `feedbackWebhooks` | 原生任务与反馈事件 → 同事务 outbox → 签名 HTTPS 投递 | 已实现 | 与飞书一样只在配置文件维护（含 secretRef 引用的密钥存储），配置页不提供界面、保存其它项时原样保留；校验 DNS/地址并按事件/反馈 revision 重试与去重；验证：wecom-native-platform / dashboard-wecom-native-config-kept |
 | 消息 / 本地地址 | 隐藏本地路径与地址 | `hideLocalAddresses` | gateway进度与最终结果统一调用地址清洗器 | 已实现 | 独立message：等待进度时启用隐藏立即生效；本地路径/loopback/页脚均清洗 |

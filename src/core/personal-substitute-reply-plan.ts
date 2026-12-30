@@ -1,7 +1,7 @@
 import { isNativeTopicId } from './native-topic-id.js';
 import { larkThreadReply } from '../im/lark/thread-placement.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 
 export interface PersonalReplyPosition {
   chatId: string;
@@ -33,13 +33,15 @@ type PersonalBridgeSource = Omit<NonNullable<NonNullable<SubstituteOwnerTurnPoli
 };
 
 /** Distinguish authenticated external evidence from absence or contradiction.
- * External applies only to a peer-attested DM, never to a group or self chat. */
+ * External applies to peer-attested DMs and allowlisted native groups. */
 export function personalBridgeAudience(
   source: NonNullable<PersonalBridgeSource>, allowExternal = false,
 ): 'internal' | 'external' | undefined {
   if (source.internal === true) return source.p2pPeer?.isExternal === true ? undefined : 'internal';
-  return allowExternal === true && source.chatType === 'p2p' && source.p2pPeer?.isExternal === true
-    ? 'external' : undefined;
+  if (allowExternal !== true) return undefined;
+  if (source.chatType === 'p2p' && source.p2pPeer?.isExternal === true) return 'external';
+  if (source.nativeGroup === true && source.external === true) return 'external';
+  return undefined;
 }
 
 /** A format preference alone never upgrades a legacy turn or a Bot answer.
@@ -67,14 +69,13 @@ export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source
   // local to topic groups so a timeline quote never becomes a thread.
   const root = native?.rootMessageId ?? (chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
   const dm = chatType === 'p2p';
-  const tiered = tieredForScene(config, chatType);
-  // Legacy self and tiered DMs were plain. Older non-tiered DMs quoted
-  // unless the group preference was thread.
-  const legacyDm = source.ownerSelfChat || tiered || config.replyMode === 'thread' ? 'plain' : 'quote';
+  // Legacy self DMs were plain. Other DMs quoted unless the group preference
+  // was thread; an explicit dmReplyMode still takes precedence below.
+  const legacyDm = source.ownerSelfChat || config.replyMode === 'thread' ? 'plain' : 'quote';
   const mode = root ? 'thread' : dm ? config.dmReplyMode ?? legacyDm : config.replyMode ?? 'quote';
   const target: FrozenSessionReplyTarget = mode === 'plain'
     ? { mode, chatId } : { mode, rootMessageId: root ?? messageId };
-  const isolated = !!root || (dm && mode === 'thread') || (tiered && !source.ownerSelfChat);
+  const isolated = !!root || (dm && mode === 'thread');
   // A plain guest DM can refer back to a previous question without
   // converting a timeline quote into a Lark thread. Self chat stays chat-wide.
   const previous = dm && mode === 'plain' && isolated ? rootMessageId ?? parentMessageId : undefined;

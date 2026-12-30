@@ -2157,6 +2157,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Authoritative visitor tool policy once explicitly configured. Missing keeps
    * legacy sandbox/personal-substitute semantics; see core/guest-tool-policy.ts. */
   guestToolPolicy?: import('./core/guest-tool-policy.js').GuestToolPolicy;
+  /** Compatibility evidence migrated from legacy tiered access. It only tightens
+   * personal-substitute owner exemption and never enables an approval workflow. */
+  legacyUniqueOwnerRequired?: boolean;
   /** Six flat read-only tool categories. Missing/partial objects default each
    * category to true; explicit false values are preserved. Kept when the mode
    * changes so returning to readonly does not erase the administrator's choices. */
@@ -5366,8 +5369,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     let readOnlyTools: ReadOnlyToolOptions | undefined;
     let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
     let guestToolPolicy: BotConfig['guestToolPolicy'];
+    let legacyUniqueOwnerRequired = false;
     try {
       guestToolPolicy = normalizeGuestToolPolicy(entry.guestToolPolicy);
+      if (entry.legacyUniqueOwnerRequired !== undefined && typeof entry.legacyUniqueOwnerRequired !== 'boolean') {
+        throw new Error('legacyUniqueOwnerRequired must be boolean');
+      }
+      legacyUniqueOwnerRequired = entry.guestToolPolicy === 'tiered' || entry.legacyUniqueOwnerRequired === true;
       readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
       readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
     } catch (e) {
@@ -6113,6 +6121,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // readonly/scratch use their explicit strings; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
       guestToolPolicy,
+      ...(legacyUniqueOwnerRequired ? { legacyUniqueOwnerRequired: true } : {}),
       readOnlyTools,
       readOnlyExtensions,
       scratchStorage,

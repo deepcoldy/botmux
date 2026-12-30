@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
@@ -7,13 +7,14 @@ import * as runtime from '../src/core/personal-substitute-runtime.js';
 import * as policy from '../src/core/personal-substitute-config.js';
 import * as planning from '../src/core/personal-substitute-reply-plan.js';
 import * as stateStore from '../src/services/personal-substitute-state-store.js';
-import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import { legacyPersonalSubstituteOwnerOnlyForScene, personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import { supportsSubstituteDelivery } from '../src/core/personal-substitute-target-policy.js';
+import { config } from '../src/config.js';
+import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
+import { substituteReadOnlySupportReason } from '../src/core/substitute-mode-policy.js';
 import { createPersonalSubstituteInboundDelivery, PersonalSubstituteMessageDedupLedger } from '../src/core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from '../src/core/personal-substitute-native-p2p-poller.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
-import { handleTieredTurn, decideGuestTask, startGuestGovernance } from '../src/core/guest-governance/daemon.js';
-import { cardDecision } from '../src/core/guest-governance/ingress.js';
-import { GuestLedger } from '../src/core/guest-governance/ledger.js';
 import { personalOwnerDeliveryRequestId, sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
 import { hasNativeP2pSettlement } from '../src/services/session-store.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
@@ -22,7 +23,7 @@ import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
 const fixture = vi.hoisted(() => ({
   app: 'cli_dm_thread', owner: { openId: 'ou_owner', unionId: 'on_owner' }, chat: 'oc_direct',
-  agent: vi.fn(), execute: vi.fn(), ask: vi.fn(), post: vi.fn(),
+  post: vi.fn(),
   settings: {} as policy.PersonalSubstituteGlobalConfig,
 }));
 vi.mock('../src/bot-registry.js', () => ({
@@ -32,14 +33,6 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/global-config.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/global-config.js')>(),
   readGlobalConfig: () => ({ personalSubstitute: fixture.settings }) }));
-vi.mock('../src/services/guest-native/agent.js', () => ({ runNativeGuest: fixture.agent }));
-vi.mock('../src/core/guest-governance/bindings.js', () => ({
-  guestRuntime: () => ({ executable: 'fixture' }),
-  loadGuestBindings: async () => ({ revision: '1', tools: () => ({
-    names: ['modify'], inspect: () => ({ effect: 'write', description: 'write', revision: 'v1' }), execute: fixture.execute,
-  }) }),
-}));
-vi.mock('../src/im/lark/client.js', () => ({ sendUserMessageReceipt: fixture.ask }));
 vi.mock('../src/platform/credential-grant-client.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/platform/credential-grant-client.js')>(),
   requestCredentialGrant: async () => ({ ok: true, value: {
@@ -53,10 +46,11 @@ const { app, chat, owner } = fixture;
 const now = Date.now();
 const prepare = loadDaemonFunction('prepareSubstituteModeAdmission', {
   ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForReadOnly,
+  legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config, resolveBotCodexRpcInput,
+  substituteReadOnlySupportReason,
   isSubstituteEnabledForChat: () => true,
 });
 let directory: string;
-let close: () => void;
 let peer: string;
 let chats: object[];
 let metadata: Record<string, unknown>;
@@ -88,13 +82,6 @@ beforeEach(() => {
   fixture.post.mockImplementation(async () => ({ status: 200, json: { code: 0, data: {
     message_id: 'om_sent_' + fixture.post.mock.calls.length, thread_id: 'omt_topic',
   } } }));
-  fixture.ask.mockResolvedValue({ messageId: 'om_card', chatId: 'oc_approval' });
-  fixture.execute.mockResolvedValue({ publicSummary: 'approved receipt' });
-  fixture.agent.mockImplementation(async request => {
-    if (request.lane !== 'guest') await request.call({ tool: 'check_active_grants', target: 'current' });
-    await request.call({ tool: 'modify', target: 'repository', parameters: { branch: request.origin.rootId } });
-    return 'draft';
-  });
   peer = owner.openId;
   metadata = {};
   detail = [];
@@ -104,11 +91,8 @@ beforeEach(() => {
   turns = [];
   errors = [];
   sessions = new Set();
-  close = startGuestGovernance(app);
 });
 afterEach(async () => {
-  close();
-  await Promise.resolve();
   outputDeliveryJournal(directory, app).close();
   if (previousDir === undefined) delete process.env.SESSION_DATA_DIR;
   else process.env.SESSION_DATA_DIR = previousDir;
@@ -118,12 +102,11 @@ afterEach(async () => {
 // Restart the reader and discard its in-memory dedup ledger after every tick.
 async function tick({ chatId = chat, peerId = peer, messages = chats, reply = sendSubstituteOwnerFinal } = {}) {
   const readMode = () => runtime.resolveEffectiveSubstituteMode(app);
-  async function route(data: unknown, ctx: RoutingContext) {
+  async function route(_data: unknown, ctx: RoutingContext) {
     turns.push(ctx);
-    const handled = await handleTieredTurn(data, ctx, (id, chatId, trigger) =>
-      prepare(id, chatId, trigger, {}, ctx.personalBridgeInbound), false);
-    if (typeof handled !== 'function') return;
-    handled();
+    const rejection = await prepare(ctx.larkAppId, ctx.chatId, ctx.substituteTrigger!,
+      { cliId: 'codex-app', model: 'fixture' }, ctx.personalBridgeInbound);
+    if (rejection) throw new Error(rejection);
     sessions.add(ctx.runtimeRoutingAnchor!);
     const ownerPolicy = ctx.substituteTrigger!.ownerPolicy!;
     await reply({ bot: { larkAppId: app, larkAppSecret: 'fixture' },
@@ -181,7 +164,6 @@ it('opens a self DM thread, rediscovers only its children and continues the same
     expect(url).toContain('/messages/om_root/reply');
     expect(body.reply_in_thread).toBe(true);
   }
-  expect(fixture.agent).not.toHaveBeenCalled();
 });
 
 it('admits a prefixed first-seen topic root exactly once across restarts', async () => {
@@ -220,168 +202,28 @@ it('finds a manually opened thread independently of the chat watermark and rejec
   expect(turns.every(t => t.anchor === 'om_root')).toBe(true);
 });
 
-it('binds native peer proof to the guest approval and retains the root on the next turn', async () => {
+it('keeps a verified colleague on the same read-only native topic across follow-ups', async () => {
   peer = 'ou_guest';
   chats = [message('om_root')];
   await tick();
-  expect(fixture.ask).toHaveBeenCalledOnce();
-  expect(fixture.execute).not.toHaveBeenCalled();
-  expect(fixture.post).not.toHaveBeenCalled();
-  const card = JSON.parse(fixture.ask.mock.calls[0][2]);
-  const decision = cardDecision(app, { operator: { open_id: owner.openId },
-    context: { open_chat_id: 'oc_approval', open_message_id: 'om_card' }, action: { value: card.elements[1].actions[0].value } })!;
-  close();
-  await Promise.resolve();
-  close = startGuestGovernance(app);
-  expect(await decideGuestTask(decision.id, decision.input)).toBe(true);
-  expect(await decideGuestTask(decision.id, decision.input)).toBe(false);
-  await vi.waitFor(() => expect(fixture.post).toHaveBeenCalledOnce());
-  expect(fixture.execute).toHaveBeenCalledOnce();
-  fixture.agent.mockResolvedValueOnce('read-only answer');
+  expect(turns.map(t => t.messageId)).toEqual(['om_root']);
+  expect(turns[0]).toMatchObject({ scope: 'thread', anchor: 'om_root', substituteTrigger: { sessionLane: 'read-only' } });
+  expect(turns[0].substituteTrigger?.ownerPolicy?.personalBridge?.source).toMatchObject({
+    nativeP2p: true, nativeP2pEpoch: 0,
+    p2pPeer: { chatId: chat, peerOpenId: peer, isOwnerSelfChat: false, isExternal: false },
+  });
+  expect(fixture.post).toHaveBeenCalledOnce();
+
   chats = [];
   children = [child('om_followup', 1), child('om_no_prefix', 2, 'ordinary')];
   await tick();
-  expect(fixture.agent.mock.calls.map(([request]) => request.origin.rootId)).toEqual(['om_root', 'om_root', 'om_root']);
-  expect(fixture.agent.mock.calls[2][0].lane).toBe('guest');
+  expect(turns.map(t => t.messageId)).toEqual(['om_root', 'om_followup']);
+  expect(sessions.size).toBe(1);
   expect(fixture.post).toHaveBeenCalledTimes(2);
   for (const [url, body] of fixture.post.mock.calls) {
     expect(url).toContain('/messages/om_root/reply');
     expect(body.reply_in_thread).toBe(true);
   }
-});
-
-it('recovers a committed guest thread receipt without rerunning the approved tool or POST', async () => {
-  peer = 'ou_guest';
-  chats = [message('om_root')];
-  await tick();
-  const card = JSON.parse(fixture.ask.mock.calls[0][2]);
-  const decision = cardDecision(app, { operator: { open_id: owner.openId },
-    context: { open_chat_id: 'oc_approval', open_message_id: 'om_card' }, action: { value: card.elements[1].actions[0].value } })!;
-
-  // Restart with only the interval clock controlled. The approved execution and
-  // all storage/provider components remain real.
-  close();
-  await Promise.resolve();
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-  close = startGuestGovernance(app);
-  const ledger = new GuestLedger(join(directory, 'guest-governance', readdirSync(join(directory, 'guest-governance'))[0]));
-  const original = PersonalSubstituteNativeP2pStore.prototype.trackThread;
-  let failures = 2;
-  vi.spyOn(PersonalSubstituteNativeP2pStore.prototype, 'trackThread').mockImplementation(function (...args) {
-    if (failures-- > 0) throw new Error('injected_transient_track_failure');
-    return original.apply(this, args);
-  });
-  try {
-    expect(await decideGuestTask(decision.id, decision.input)).toBe(true);
-    await vi.waitFor(() => {
-      expect(fixture.post).toHaveBeenCalledOnce();
-      expect(failures).toBe(0);
-    });
-    expect(fixture.execute).toHaveBeenCalledOnce();
-
-    // Recovery may already have run while waitFor advances the fake interval.
-    // Assert only stable outcomes, never race an intermediate ledger snapshot.
-    await vi.advanceTimersByTimeAsync(30_001);
-    await vi.waitFor(() => expect(ledger.read(decision.id)?.state).toBe('completed'));
-    expect(fixture.execute).toHaveBeenCalledOnce();
-    expect(fixture.post).toHaveBeenCalledOnce();
-    expect(new PersonalSubstituteNativeP2pStore(directory).trackedThreads(app, owner.openId)).toMatchObject([
-      { thread: { rootMessageId: 'om_root' } },
-    ]);
-  } finally {
-    ledger.close();
-    close();
-    close = () => {};
-    vi.useRealTimers();
-  }
-});
-
-it.each(['two colleagues', 'two topics in one DM'])('keeps simultaneous approvals separate across restart (%s)', async scenario => {
-  const sameChat = scenario === 'two topics in one DM';
-  const first = { chatId: sameChat ? chat : 'oc_dm_a', senderId: 'ou_guest_a', rootId: 'om_root_1' };
-  const second = { chatId: sameChat ? chat : 'oc_dm_b', senderId: sameChat ? 'ou_guest_a' : 'ou_guest_b', rootId: 'om_root_2' };
-  const ask = ({ chatId, senderId, rootId }: typeof first) => ({
-    ...message(rootId, 'ask ' + rootId, senderId), chat_id: chatId,
-  });
-  fixture.ask.mockResolvedValueOnce({ messageId: 'om_card_1', chatId: 'oc_approval' })
-    .mockResolvedValueOnce({ messageId: 'om_card_2', chatId: 'oc_approval' });
-  fixture.execute.mockImplementation(async action => ({
-    publicSummary: action.parameters.branch === first.rootId ? 'alpha receipt' : 'beta receipt',
-  }));
-  fixture.post.mockImplementation(async (url: string) => ({ status: 200, json: { code: 0, data: {
-    message_id: 'om_sent_' + fixture.post.mock.calls.length,
-    thread_id: url.endsWith('/om_root_2/reply') ? 'omt_2' : 'omt_1',
-  } } }));
-  if (sameChat) {
-    peer = first.senderId;
-    await tick({ messages: [ask(first), ask(second)] });
-  } else {
-    await Promise.all([first, second].map(origin => tick({
-      chatId: origin.chatId, peerId: origin.senderId, messages: [ask(origin)],
-    })));
-  }
-  expect(fixture.ask).toHaveBeenCalledTimes(2);
-  expect(fixture.execute).not.toHaveBeenCalled();
-  expect(fixture.post).not.toHaveBeenCalled();
-  close();
-  await Promise.resolve();
-  close = startGuestGovernance(app);
-  const dir = join(directory, 'guest-governance');
-  const ledger = new GuestLedger(join(dir, readdirSync(dir)[0]));
-  try {
-    const cards = fixture.ask.mock.calls.map(([, recipient, json], i) => {
-      expect(recipient).toBe(owner.openId);
-      return cardDecision(app, { operator: { open_id: owner.openId },
-        context: { open_chat_id: 'oc_approval', open_message_id: 'om_card_' + (i + 1) },
-        action: { value: JSON.parse(json).elements[1].actions[0].value } })!;
-    });
-    const [a, b] = [first, second].map(origin => {
-      const card = cards.find(c => ledger.read(c.id)?.origin.rootId === origin.rootId)!;
-      const row = ledger.read(card.id)!;
-      expect(row).toMatchObject({ state: 'pending', origin });
-      expect(row.origin.delivery?.ownerPolicy.personalBridge?.source).toMatchObject({
-        nativeP2p: true, p2pPeer: { chatId: origin.chatId, peerOpenId: origin.senderId, isOwnerSelfChat: false, isExternal: false },
-      });
-      return card;
-    });
-    expect(await decideGuestTask(a.id, { ...a.input, card: b.input.card })).toBe(false);
-    expect(await decideGuestTask(b.id, { ...b.input, nonce: a.input.nonce })).toBe(false);
-    expect(fixture.execute).not.toHaveBeenCalled();
-    const approve = async ({ id, input }: typeof a, count: number) => {
-      expect(await decideGuestTask(id, input)).toBe(true);
-      expect(await decideGuestTask(id, input)).toBe(false);
-      await vi.waitFor(() => expect(fixture.post).toHaveBeenCalledTimes(count));
-      expect(ledger.read(id)?.state).toBe('completed');
-    };
-    await approve(b, 1);
-    expect(fixture.execute).toHaveBeenCalledOnce();
-    expect(fixture.execute.mock.calls[0][1]).toMatchObject({ approvalId: b.id, origin: second });
-    if (sameChat) {
-      // The first topic was opened manually while its approval was still pending.
-      chats = [{ ...ask(first), thread_id: 'omt_1', thread_message_position: '-1' }];
-      children = [
-        { ...child('om_follow', 1), thread_id: 'omt_2', root_id: second.rootId, parent_id: second.rootId },
-        { ...child('om_plain', 1, 'ordinary'), thread_id: 'omt_1', root_id: first.rootId, parent_id: first.rootId },
-      ];
-      fixture.agent.mockResolvedValueOnce('read-only answer');
-      await tick();
-      expect(hasNativeP2pSettlement(app, chat, 'om_plain', directory)).toBe(true);
-      expect(turns.map(t => t.messageId)).toEqual([first.rootId, second.rootId, 'om_follow']);
-      expect(fixture.agent.mock.calls.at(-1)![0]).toMatchObject({ lane: 'guest', origin: { ...second, messageId: 'om_follow' } });
-    }
-    expect(ledger.read(a.id)?.state).toBe('pending');
-    await approve(a, sameChat ? 3 : 2);
-    expect(fixture.execute).toHaveBeenCalledTimes(2);
-    expect(fixture.execute.mock.calls[1][1]).toMatchObject({ approvalId: a.id, origin: first });
-    expect(fixture.ask).toHaveBeenCalledTimes(2);
-    const destinations = sameChat ? [second, second, first] : [second, first];
-    expect(fixture.post.mock.calls.map(([url, body]) => [new URL(url).pathname, body.reply_in_thread]))
-      .toEqual(destinations.map(({ rootId }) => ['/open-apis/im/v1/messages/' + rootId + '/reply', true]));
-    const contents = fixture.post.mock.calls.map(([, body]) => body.content);
-    expect(contents[0]).toContain('beta receipt');
-    if (sameChat) expect(contents[1]).toContain('read-only answer');
-    expect(contents.at(-1)).toContain('alpha receipt');
-  } finally { ledger.close(); }
 });
 
 it('isolates two topics and the timeline even when the DM setting changes', async () => {
@@ -482,7 +324,6 @@ it('requires exact internal human peer proof even when owner_id and the prefix m
   chats = [message('om_outbound', 'ask question', owner.openId)];
   await tick();
   expect(turns).toEqual([]);
-  expect(fixture.ask).not.toHaveBeenCalled();
   expect(fixture.post).not.toHaveBeenCalled();
 });
 

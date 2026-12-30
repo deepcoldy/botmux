@@ -544,6 +544,7 @@ describe('Codex App worker queued-turn attribution', () => {
     ['join_first', 'success', false],
     ['om_first', 'steer-admit-reject-buffered', false],
     ['join_first', 'success', true],
+    ['om_first', 'success', 'lost-marker'],
   ] as const)('hands off tool identity before the next turn/start (%s, %s, restart=%s)', async (first, behavior, restart) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-handoff-'));
     tempDirs.add(root);
@@ -611,12 +612,20 @@ describe('Codex App worker queued-turn attribution', () => {
     if (restart) {
       // The daemon committed the first final but its ACK never reached the old worker.
       await hardKillWorkerOnly(child);
+      if (restart === 'lost-marker') {
+        // The runner still owns both frames, but no volatile attribution survived.
+        for (const name of readdirSync(env.FAKE_CODEX_MARKER_DIR)) {
+          if (/^\d+$/.test(name)) rmSync(join(env.FAKE_CODEX_MARKER_DIR, name));
+        }
+      }
       child = startWorker();
       child.send(replacementInit(sessionId, fakeCodex, '', {
         env, resume: true, cliSessionId: 'thread-fake', managedOriginAckGeneration: 1,
         codexAppGenerationCommits: [{ generation, committedThrough: seq }],
         codexAppRecoveredDispatches: [
-          { turnId: 'om_second', dispatchId: 'dispatch-second', content: 'second', state: 'prepared' },
+          { turnId: 'om_second', dispatchId: 'dispatch-second', content: 'second', state: 'prepared',
+            ...(restart === 'lost-marker' ? { requesterOpenId: 'ou_peer', requesterIsBot: true, deliverySink: 'lark' as const,
+              trustedCaller: { requestLarkAppId: 'app_worker_replacement', requestUserOpenId: 'ou_peer', senderType: 'bot' as const } } : {}) },
         ],
       }));
     } else {
