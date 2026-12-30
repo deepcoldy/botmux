@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BotConfig } from '../src/bot-registry.js';
 import { frozenReadOnlyWorkerInitFields } from '../src/core/bot-read-only-admission.js';
+import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
+import { storedRuntimeSessionAnchorId } from '../src/core/types.js';
 
 const APP_ID = 'local_readonly_birth';
 const ALL_OFF = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } as const;
@@ -179,10 +181,62 @@ describe('Bot readonly session birth persistence', () => {
     expect(unrestricted).not.toHaveProperty('readOnlySessionLane');
     expect(unrestricted).not.toHaveProperty('readOnlyTools');
 
+    // A read-only personal lane under an explicit policy has no Bot decision, but
+    // the worker still needs a frozen marker. Missing trust evidence fails
+    // closed to unknown/external instead of reviving the legacy internal floor.
     const external = store.createSession('oc_chat', 'om_personal_external', 'external task', 'group', 'thread', {
       source: 'ordinary-feishu', personalSubstituteSessionLane: 'read-only',
     });
-    expect(external).toMatchObject({ readOnlySessionLane: 'read-only', substituteReadOnly: { schemaVersion: 1 }, readOnlyTools: ALL_OFF });
+    expect(external.personalSubstituteSessionLane).toBe('read-only');
+    expect(external).not.toHaveProperty('readOnlySessionLane');
+    expect(external.substituteReadOnly).toMatchObject({
+      schemaVersion: 1, external: true, trust: 'unknown',
+    });
+    expect(external.readOnlyTools).toEqual(ALL_OFF);
+    expect(frozenReadOnlyWorkerInitFields(external)).toBeDefined();
+  });
+
+  it('freezes bare personal-lane trust under an explicit guestToolPolicy without a Bot lane', () => {
+    for (const policy of ['readonly', 'tiered'] as const) {
+      registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: policy });
+      const created = store.createSession('oc_chat', `om_bare_${policy}`, '/status', 'group', 'thread', {
+        source: 'ordinary-feishu',
+        personalSubstituteSessionLane: 'read-only',
+        personalSubstituteTrust: { external: false, trust: 'internal' },
+      });
+      store.init(APP_ID);
+      const restored = store.getSessionFresh(created.sessionId)!;
+      expect(restored.personalSubstituteSessionLane).toBe('read-only');
+      expect(restored.readOnlySessionLane).toBeUndefined();
+      expect(restored.substituteReadOnly).toMatchObject({
+        schemaVersion: 1, external: false, trust: 'internal',
+      });
+      expect(restored.readOnlyTools).toEqual(ALL_OFF);
+      expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
+    }
+  });
+
+  it('inherits the personal lane and marker through fork birth and launch-config copy', async () => {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'readonly' });
+    const source = store.createSession('oc_chat', 'om_personal_source', 'personal source', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      personalSubstituteSessionLane: 'read-only',
+      personalSubstituteTrust: { external: false, trust: 'internal' },
+    });
+    store.init(APP_ID);
+    const fresh = store.getSessionFresh(source.sessionId)!;
+    const child = store.createSession('oc_chat', 'om_personal_child', 'fork child', 'group', 'thread', {
+      source: 'fork', inherit: fresh,
+    });
+    // The first row already carries the lane (crash window before launch copy).
+    expect(child.personalSubstituteSessionLane).toBe('read-only');
+    expect(child.readOnlySessionLane).toBeUndefined();
+    expect(child.substituteReadOnly).toMatchObject({ schemaVersion: 1, trust: 'internal' });
+
+    inheritSessionLaunchConfiguration(fresh, child);
+    expect(child.personalSubstituteSessionLane).toBe('read-only');
+    expect(child.readOnlySessionLane).toBeUndefined();
+    expect(storedRuntimeSessionAnchorId(child)).toContain('personal-substitute:read-only');
   });
 
   it('persists an explicitly proven owner lane without a restricted marker', () => {
