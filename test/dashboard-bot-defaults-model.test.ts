@@ -516,6 +516,52 @@ describe('BotDescriptionControl deferred GET /description & synthetic event safe
   });
 });
 
+describe('integer settings', () => {
+  it.each(['9007199254740992', '9007199254740993', '9'.repeat(400)])('rejects unsafe integer input %#', value => {
+    expect([positiveIntegerOrNull(value), nonNegativeInteger(value, 50)]).toEqual(['invalid', null]);
+  });
+
+  it('accepts the largest safe integer', () => {
+    expect(positiveIntegerOrNull('9007199254740991')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(nonNegativeInteger('9007199254740991', 50)).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it.each([
+    ['maxLiveWorkers', 'save-session-cap'],
+    ['idleSuspendMinutes', 'save-idle-ttl'],
+    ['summaryLimit', 'save-summary-trigger'],
+    ['summarySinceHours', 'save-summary-trigger'],
+  ])('does not reset %s when the browser reports badInput with an empty value', async (name, action) => {
+    const request = vi.fn(async (_url: string, _init: RequestInit) => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+    vi.stubGlobal('fetch', request);
+    const validity = { badInput: true };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotDefaultsCard, {
+        bot: { larkAppId: 'cli_test', cliId: 'codex', maxLiveWorkers: 7, idleSuspendMinutes: 15 },
+        bots: [], cliState: CLI_STATE, activeTab: 'sessions', patchBot: vi.fn(),
+        brandEnabled: false, onTabChange: vi.fn(), onLocate: vi.fn(),
+        filterQuery: '', onFilterQuery: vi.fn(), modifiedOnly: false, onModifiedOnly: vi.fn(), onClearFilter: vi.fn(),
+      }), {
+        createNodeMock: el => (el.props as { 'data-input'?: string })['data-input'] === name ? { validity } : null,
+      });
+    });
+    activeRenderers.push(renderer);
+    const field = renderer.root.findByProps({ 'data-input': name });
+    const button = renderer.root.findByProps({ 'data-action': action });
+    act(() => field.props.onChange({ currentTarget: { value: '' } }));
+    request.mockClear();
+    await act(async () => button.props.onClick());
+    expect(request).not.toHaveBeenCalled();
+    // Deleting the invalid text also produces ''. The next save is intentional.
+    validity.badInput = false;
+    await act(async () => button.props.onClick());
+    expect(request).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(request.mock.calls[0]![1].body));
+    expect(body).toEqual(action === 'save-summary-trigger' ? { limit: 50, sinceHours: 24 } : { [name]: null });
+  });
+});
+
 describe('bot-defaults-model pure helpers', () => {
   it('resolves CLI selection keys for reasoning effort & runtime draft normalization', () => {
     expect(selectedAgentCliId('codex')).toBe('codex');
