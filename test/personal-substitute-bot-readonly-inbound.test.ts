@@ -8,6 +8,8 @@ import {
 } from '../src/core/personal-substitute-inbound.js';
 import {
   composeEffectiveSubstituteMode,
+  isPersonalSubstituteOwnerSender,
+  personalSubstituteTrustAdmission,
   type EffectivePersonalSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import {
@@ -22,6 +24,8 @@ import {
   substituteReadOnlySupportReason,
 } from '../src/core/substitute-mode-policy.js';
 import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
+import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import { createSubstituteChatTrustResolver } from '../src/services/substitute-chat-trust.js';
 import * as sessionStore from '../src/services/session-store.js';
 import {
   getBot,
@@ -192,8 +196,11 @@ async function deliver(
 
 /** Execute the real daemon gate extracted from src/daemon.ts. The scope mirrors
  * test/guest-lark.integration.test.ts but uses the live registry. */
-function loadAdmissionGate() {
-  const trustResolver = vi.fn(async () => ({ external: false, trust: 'internal' }));
+function loadAdmissionGate(options: {
+  resolveMode?: () => EffectivePersonalSubstituteMode | undefined;
+  trustResolver?: any;
+} = {}) {
+  const trustResolver = options.trustResolver ?? vi.fn(async () => ({ external: false, trust: 'internal' }));
   const scope: Record<string, unknown> = {
     botReadOnlyTurnDecision,
     botReadOnlySessionLaneMatches,
@@ -201,12 +208,17 @@ function loadAdmissionGate() {
     substituteReadOnlySessionAdmission,
     resolveBotCodexRpcInput,
     resolveSubstituteChatTrust: trustResolver,
+    resolveEffectiveSubstituteMode: options.resolveMode ?? (() => mode()),
+    isPersonalSubstituteOwnerSender,
+    personalSubstituteTrustAdmission,
+    personalSubstituteSessionLaneForReadOnly,
     getBot,
     getStrictOwnerOpenId,
     config: { codexRpcInputDefault: false },
   };
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
+  const validateBare = loadDaemonFunction('validateBarePersonalSubstituteAdmission', scope);
   const validateTrust = loadDaemonFunction('validateCurrentReadOnlySessionTrust', scope);
   return {
     resolve: scope.resolveDaemonBotReadOnly as (
@@ -215,6 +227,7 @@ function loadAdmissionGate() {
       trigger?: any,
     ) => any,
     validate,
+    validateBare,
     validateTrust,
     trustResolver,
   };
@@ -520,6 +533,7 @@ describe('WS route evidence matches daemon admission', () => {
         };
     const ctx: any = {
       larkAppId: APP,
+      chatId: 'oc_route_case',
       botReadOnly,
       botReadOnlySender: {
         openId: options.sender ?? OWNER,
@@ -629,5 +643,60 @@ describe('WS route evidence matches daemon admission', () => {
       session: { readOnlySessionLane: 'unrestricted' },
     } as unknown as DaemonSession;
     expect(gate.validate(ctx, ds, undefined)).toBe('bot_readonly_session_lane_mismatch');
+  });
+
+  it('accepts a bare personal turn only after matching fresh daemon trust evidence', async () => {
+    const { ctx } = routeCase({
+      label: 'internal owner bare command', triggerKind: 'bare', lane: 'unrestricted', readOnly: false,
+    });
+    const gate = loadAdmissionGate();
+    await expect(gate.validateBare(ctx)).resolves.toBeUndefined();
+    expect(gate.trustResolver).toHaveBeenCalledWith(APP, 'oc_route_case', { forceRefresh: true });
+  });
+
+  it('rejects stale internal bare evidence when daemon fresh trust is external', async () => {
+    const { ctx } = routeCase({
+      label: 'internal owner bare command', triggerKind: 'bare', lane: 'unrestricted', readOnly: false,
+    });
+    const gate = loadAdmissionGate({ resolveMode: () => mode({ allowExternal: true }) });
+    gate.trustResolver.mockResolvedValueOnce({ external: true, trust: 'external' });
+    await expect(gate.validateBare(ctx)).resolves.toBe('personal_policy_changed');
+    expect(gate.trustResolver).toHaveBeenCalledWith(APP, 'oc_route_case', { forceRefresh: true });
+  });
+
+  it('rejects a stale bare owner lane after the live personal target changes', async () => {
+    const { ctx } = routeCase({
+      label: 'internal owner bare command', triggerKind: 'bare', lane: 'unrestricted', readOnly: false,
+    });
+    const gate = loadAdmissionGate({
+      resolveMode: () => mode({ targets: [{ openId: COLLEAGUE, name: 'Replacement' }], readOnlyTools: true }),
+    });
+    await expect(gate.validateBare(ctx)).resolves.toBe('personal_policy_changed');
+  });
+
+  it('rejects an older daemon admission after a newer forced request completes first', async () => {
+    let releaseOlder!: (facts: { external: boolean; mode: 'group' }) => void;
+    let releaseNewer!: (facts: { external: boolean; mode: 'group' }) => void;
+    const fetchFacts = vi.fn()
+      .mockImplementationOnce(() => new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseOlder = resolve; }))
+      .mockImplementationOnce(() => new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseNewer = resolve; }));
+    const trustResolver = createSubstituteChatTrustResolver({ fetchFacts, now: () => 0, warn: vi.fn() });
+    const gate = loadAdmissionGate({ resolveMode: () => mode({ allowExternal: true }), trustResolver });
+    const { ctx } = routeCase({
+      label: 'internal owner bare command', triggerKind: 'bare', lane: 'unrestricted', readOnly: false,
+    });
+    const older = gate.validateBare(ctx);
+    const newer = gate.validateBare(ctx);
+    expect(fetchFacts).toHaveBeenCalledTimes(2);
+    releaseNewer({ external: true, mode: 'group' });
+    await expect(newer).resolves.toBe('personal_policy_changed');
+    releaseOlder({ external: false, mode: 'group' });
+    await expect(older).resolves.toBe('personal_policy_changed');
+  });
+
+  it('does not add a trust lookup for an ordinary turn without a personal lane', async () => {
+    const gate = loadAdmissionGate();
+    await expect(gate.validateBare({ larkAppId: APP, chatId: 'oc_ordinary' })).resolves.toBeUndefined();
+    expect(gate.trustResolver).not.toHaveBeenCalled();
   });
 });

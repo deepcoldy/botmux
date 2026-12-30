@@ -11341,6 +11341,78 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       expect(handlers.handleNewTopic).not.toHaveBeenCalled();
       expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     });
+
+    it('drops a bare command when chat trust changes during a later topic-header await', async () => {
+      configurePersonal({ allowExternal: true });
+      handlers.isSessionOwner.mockReturnValue(true);
+      mockResolveSubstituteChatTrust.mockResolvedValue({ external: false, trust: 'internal' });
+      handlers.validateTopicHeader.mockImplementation(async () => {
+        mockResolveSubstituteChatTrust.mockResolvedValue({ external: true, trust: 'external' });
+        return true;
+      });
+      const event = makeUserMessageEvent({
+        senderOpenId: OWNER, chatId: 'oc_bare_late_trust', messageId: 'om_bare_late_trust',
+        content: JSON.stringify({ text: '/t hello' }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(mockResolveSubstituteChatTrust).toHaveBeenCalledTimes(2);
+      expect(mockResolveSubstituteChatTrust).toHaveBeenNthCalledWith(
+        2, MY_APP_ID, 'oc_bare_late_trust', { forceRefresh: true },
+      );
+    });
+
+    it('drops a bare command when owner policy changes during a later topic-header await', async () => {
+      configurePersonal({ allowExternal: true, readOnlyTools: false });
+      handlers.isSessionOwner.mockReturnValue(true);
+      handlers.validateTopicHeader.mockImplementation(async () => {
+        personalRuntimeFixture.global = {
+          ...personalRuntimeFixture.global,
+          targets: [{ openId: GUEST, name: 'NewOwner' }],
+          readOnlyTools: true,
+        };
+        return true;
+      });
+      const event = makeUserMessageEvent({
+        senderOpenId: OWNER, chatId: 'oc_bare_late_policy', messageId: 'om_bare_late_policy',
+        content: JSON.stringify({ text: '/t hello' }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(mockResolveSubstituteChatTrust).toHaveBeenCalledTimes(2);
+      expect(mockResolveSubstituteChatTrust).toHaveBeenNthCalledWith(
+        2, MY_APP_ID, 'oc_bare_late_policy', { forceRefresh: true },
+      );
+    });
+
+    it('uses the bare personal lane for the early ownership probe', async () => {
+      configurePersonal({ readOnlyTools: false });
+      mockGetBot(MY_APP_ID).config.sandbox = false;
+      mockGetChatMode.mockResolvedValue('topic');
+      const rootId = 'om_bare_early_anchor';
+      const expected = personalSubstituteSessionRoutingAnchor(rootId, 'unrestricted');
+      handlers.isSessionOwner.mockImplementation(anchor => anchor === expected);
+      const event = makeUserMessageEvent({
+        senderOpenId: OWNER, chatId: 'oc_bare_early_anchor', rootId, threadId: 'omt_bare_early_anchor',
+        content: JSON.stringify({ text: '/status' }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+      // The first callback is decideRouting's visible-anchor probe. The second
+      // is the post-lane ownership decision that must not wait for final dispatch.
+      expect(handlers.isSessionOwner.mock.calls[1]?.[0]).toBe(expected);
+      expect(handlers.handleThreadReply.mock.calls[0][1].botReadOnlySender).toMatchObject({
+        openId: OWNER, senderType: 'user',
+      });
+    });
   });
 
   it.each([
@@ -11366,6 +11438,38 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     personalRuntimeFixture.global = mode === 'owner-removed'
       ? { ...personalRuntimeFixture.global, targets: [{ openId: 'ou_replacement_owner', name: 'Replacement' }] }
       : { ...personalRuntimeFixture.global, readOnlyTools: true };
+    releaseTrust({ external: false, trust: 'internal' });
+    await pending;
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute WS: transport drift cannot reuse the old broad owner lane', async () => {
+    setupBotState({ allowedUsers: ['ou_sub', 'ou_second'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true,
+      targetBotAppId: MY_APP_ID,
+      targets: [{ openId: 'ou_sub', name: 'Owner' }, { openId: 'ou_second', name: 'Second' }],
+      readOnlyTools: true,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    let releaseTrust!: (value: { external: boolean; trust: string }) => void;
+    mockResolveSubstituteChatTrust
+      .mockImplementationOnce(() => new Promise(resolve => { releaseTrust = resolve; }))
+      .mockResolvedValue({ external: false, trust: 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_second', chatId: 'oc_bare_transport_flip', rootId: 'om_bare_transport_flip',
+      threadId: 'omt_bare_transport_flip', content: JSON.stringify({ text: '/status' }),
+    });
+    const pending = capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(mockResolveSubstituteChatTrust).toHaveBeenCalledOnce());
+    personalRuntimeFixture.global = {
+      ...personalRuntimeFixture.global,
+      transport: 'platform', inboundTransport: 'plugin',
+    };
     releaseTrust({ external: false, trust: 'internal' });
     await pending;
     await flushEventWork();

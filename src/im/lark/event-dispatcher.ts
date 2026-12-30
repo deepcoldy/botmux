@@ -5630,7 +5630,7 @@ export interface RoutingContext {
   /** Current-sender Bot read-only decision, recomputed by daemon admission. */
   botReadOnly?: import('../../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
   /** Authenticated event evidence used only for daemon-side recomputation. */
-  botReadOnlySender?: { openId?: string; senderType?: string };
+  botReadOnlySender?: { openId?: string; userId?: string; unionId?: string; senderType?: string };
   /** The inbound message was sent at the top level of a regular group. This
    * remains true in `new-topic` mode even though its conversational route was
    * rewritten to a fresh thread, allowing sessionless group UI to stay flat. */
@@ -12010,6 +12010,25 @@ export function createLarkEventDispatcherRuntime(
       }
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
       let bareCommandTrust: import('../../core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy | undefined;
+      let bareCommandRequestedFingerprint: string | undefined;
+      const bareCommandPolicyFingerprint = (mode: typeof substituteCfg) => JSON.stringify({
+        tiered: mode?.personalSubstitute?.tieredAccessEnabled === true,
+        readOnlyTools: mode?.personalSubstitute?.readOnlyTools !== false,
+        allowExternal: mode?.personalSubstitute?.allowExternal === true,
+        transport: mode?.personalSubstitute?.transport ?? null,
+        inboundTransport: mode?.personalSubstitute?.inboundTransport ?? null,
+        // Owner authentication reads the composed target list, which may inherit
+        // legacy targets when the global personal block does not carry its own.
+        targets: (mode?.targets ?? []).map(target => [
+          target.appId ?? '', target.openId ?? '', target.userId ?? '', target.unionId ?? '',
+        ].join(':')).sort(),
+      });
+      const bareCommandSender = () => ({
+        openId: sender?.sender_id?.open_id,
+        userId: sender?.sender_id?.user_id,
+        unionId: sender?.sender_id?.union_id,
+        senderType: sender?.sender_type,
+      });
       const sessionOwnershipAnchor = () => {
         const lane = substituteTrigger?.personalSubstitute === true
           ? substituteTrigger.sessionLane
@@ -12086,31 +12105,19 @@ export function createLarkEventDispatcherRuntime(
         // substituteTrigger. Select their process-isolation lane from the same
         // authenticated sender and current trust evidence without changing
         // daemon command admission or inventing a read-only turn policy.
-        const policyFingerprint = (policy: typeof substituteCfg.personalSubstitute) => JSON.stringify({
-          tiered: policy?.tieredAccessEnabled === true,
-          readOnlyTools: policy?.readOnlyTools !== false,
-          allowExternal: policy?.allowExternal === true,
-          targets: (policy?.targets ?? []).map(target => [
-            target.appId ?? '', target.openId ?? '', target.userId ?? '', target.unionId ?? '',
-          ].join(':')).sort(),
-        });
-        const requestedPolicyFingerprint = policyFingerprint(substituteCfg.personalSubstitute);
+        bareCommandRequestedFingerprint = bareCommandPolicyFingerprint(substituteCfg);
         const { resolveSubstituteChatTrust } = await import('../../services/substitute-chat-trust.js');
         const trust = await resolveSubstituteChatTrust(larkAppId, chatId);
-        const currentPolicy = resolveEffectiveSubstituteMode(larkAppId)?.personalSubstitute;
-        if (!currentPolicy || policyFingerprint(currentPolicy) !== requestedPolicyFingerprint) {
+        const currentMode = resolveEffectiveSubstituteMode(larkAppId);
+        const currentPolicy = currentMode?.personalSubstitute;
+        if (!currentPolicy || bareCommandPolicyFingerprint(currentMode) !== bareCommandRequestedFingerprint) {
           // A policy edit during the trust await revokes this command's route.
           // Never execute it against the old unrestricted lane or guess a new lane.
           logger.info(`[personal-substitute:${larkAppId}] policy changed before bare command dispatch; dropping msg=${messageId}`);
           return;
         }
         const admission = personalSubstituteTrustAdmission(currentPolicy, trust, {
-          ownerSender: isPersonalSubstituteOwnerSender(substituteCfg, {
-            openId: sender?.sender_id?.open_id,
-            userId: sender?.sender_id?.user_id,
-            unionId: sender?.sender_id?.union_id,
-            senderType: sender.sender_type,
-          }),
+          ownerSender: isPersonalSubstituteOwnerSender(currentMode, bareCommandSender()),
         });
         if (!admission.allow) {
           logger.info(`[personal-substitute:${larkAppId}] external chat disabled for bare command; dropping msg=${messageId}`);
@@ -13136,6 +13143,36 @@ export function createLarkEventDispatcherRuntime(
       // original ask before the substitute turn runs. Keep the recovered scope/
       // anchor placement but drop the recovered-root metadata that drives ask match.
       const rootlessRecoveryCarries = rootlessTopicRecoveryIsCurrent() && !substituteTrigger;
+      // The early lane is needed by ownership probes, but later topic/chat-mode
+      // correction and prompt work can yield to operator edits and chat changes.
+      // Revalidate immediately before constructing the final context. A forced
+      // read is required because the early lookup populated the shared TTL cache.
+      if (!substituteTrigger && bareCommandSessionLane && bareCommandTrust
+          && bareCommandRequestedFingerprint !== undefined) {
+        const { resolveSubstituteChatTrust } = await import('../../services/substitute-chat-trust.js');
+        const trust = await resolveSubstituteChatTrust(larkAppId, chatId, { forceRefresh: true });
+        const currentMode = resolveEffectiveSubstituteMode(larkAppId);
+        const currentPolicy = currentMode?.personalSubstitute;
+        if (!currentPolicy || bareCommandPolicyFingerprint(currentMode) !== bareCommandRequestedFingerprint) {
+          logger.info(`[personal-substitute:${larkAppId}] policy changed after bare command ownership probes; dropping msg=${messageId}`);
+          return;
+        }
+        const admission = personalSubstituteTrustAdmission(currentPolicy, trust, {
+          ownerSender: isPersonalSubstituteOwnerSender(currentMode, bareCommandSender()),
+        });
+        if (!admission.allow) {
+          logger.info(`[personal-substitute:${larkAppId}] external chat disabled after bare command ownership probes; dropping msg=${messageId}`);
+          return;
+        }
+        const currentLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, currentPolicy.tieredAccessEnabled);
+        if (currentLane !== bareCommandSessionLane
+            || trust.external !== bareCommandTrust.external || trust.trust !== bareCommandTrust.trust) {
+          // The ownership probes already used the early lane. Do not dispatch a
+          // different final lane against their result; a later retry starts clean.
+          logger.info(`[personal-substitute:${larkAppId}] lane/trust changed after bare command ownership probes; dropping msg=${messageId}`);
+          return;
+        }
+      }
       const finalPersonalSubstituteSessionLane = substituteTrigger?.personalSubstitute === true
         ? substituteTrigger.sessionLane
         : bareCommandSessionLane;
@@ -13176,11 +13213,14 @@ export function createLarkEventDispatcherRuntime(
           : finalPersonalSubstituteRuntimeRoutingAnchor
             ? { runtimeRoutingAnchor: finalPersonalSubstituteRuntimeRoutingAnchor }
             : {}),
-        ...(botReadOnly ? { botReadOnly, botReadOnlySender: { openId: senderOpenId, senderType: sender?.sender_type } } : {}),
+        ...(botReadOnly ? { botReadOnly } : {}),
+        ...((botReadOnly || finalPersonalSubstituteSessionLane)
+          ? { botReadOnlySender: bareCommandSender() }
+          : {}),
         ...(finalPersonalSubstituteSessionLane
           ? { personalSubstituteSessionLane: finalPersonalSubstituteSessionLane }
           : {}),
-        ...(bareCommandTrust
+        ...(bareCommandTrust && !substituteTrigger
           ? { personalSubstituteTrust: bareCommandTrust }
           : {}),
         ...(crossChatFollowUp ? { crossChatThreadFollowUp: crossChatFollowUp } : {}),

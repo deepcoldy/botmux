@@ -5749,6 +5749,32 @@ function validateBotReadOnlyAdmission(
   return undefined;
 }
 
+/** Daemon-side authority for bare group slash commands, which intentionally have
+ * no substituteTrigger. Recompute from the authenticated sender, live personal
+ * policy and fresh chat trust; the dispatcher's early ownership evidence is only
+ * a request and may have aged across routing and admission awaits. */
+async function validateBarePersonalSubstituteAdmission(ctx: RoutingContext): Promise<string | undefined> {
+  if (ctx.substituteTrigger || !ctx.personalSubstituteSessionLane) return undefined;
+  const evidence = ctx.personalSubstituteTrust;
+  const sender = ctx.botReadOnlySender;
+  if (!evidence || !sender || sender.senderType !== 'user') return 'personal_policy_changed';
+  const trust = await resolveSubstituteChatTrust(ctx.larkAppId, ctx.chatId, { forceRefresh: true });
+  const mode = resolveEffectiveSubstituteMode(ctx.larkAppId);
+  const policy = mode?.personalSubstitute;
+  if (!policy) return 'personal_policy_changed';
+  const admission = personalSubstituteTrustAdmission(policy, trust, {
+    ownerSender: isPersonalSubstituteOwnerSender(mode, sender),
+    scene: 'group',
+  });
+  if (!admission.allow) return 'external_chat_disabled';
+  const lane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, policy.tieredAccessEnabled);
+  if (lane !== ctx.personalSubstituteSessionLane
+      || trust.external !== evidence.external || trust.trust !== evidence.trust) {
+    return 'personal_policy_changed';
+  }
+  return undefined;
+}
+
 async function prepareSubstituteModeAdmission(
   larkAppId: string,
   chatId: string,
@@ -35164,6 +35190,10 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
 }
 
 async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
+  // Bare personal commands must pass fresh admission before callback handling,
+  // saved workflows, observations or any other command side effect.
+  const barePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (barePersonalRejection) { await rejectSubstituteAdmission(ctx, barePersonalRejection); return; }
   // Callback paste-back is login bookkeeping, not a task. Intercept it before
   // feedback/fork handling and, in particular, before p2pMode=group preflight,
   // reservation, quota charging, group creation, or CLI startup.
@@ -38527,6 +38557,10 @@ async function handleThreadReplyAdmittedInner(
   replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
+  // As in new-topic admission, no saved workflow or other command side effect
+  // may run before fresh bare-personal evidence has been accepted.
+  const initialBarePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (initialBarePersonalRejection) { await rejectSubstituteAdmission(ctx, initialBarePersonalRejection); return; }
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   const turnInputOrder = nextTurnInputOrder();
   if (ctx.secretaryOrigin) {
@@ -39780,6 +39814,8 @@ async function handleThreadReplyAdmittedInner(
     }
     await rejectSubstituteAdmission(ctx, rejection);
   };
+  const resumedBarePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (resumedBarePersonalRejection) { await rejectPostContinuityAdmission(resumedBarePersonalRejection); return; }
   const resumedBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
   if (resumedBotReadOnlyRejection) { await rejectPostContinuityAdmission(resumedBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
