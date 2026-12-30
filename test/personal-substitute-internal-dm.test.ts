@@ -5,6 +5,7 @@ import { config } from '../src/config.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import {
   isPersonalSubstituteOwnerMessage, isPersonalSubstituteOwnerOutboundEcho, notePersonalSubstituteOwnerOutbound,
+  commitPersonalSubstituteOwnerOutbound,
 } from '../src/services/personal-substitute-state-store.js';
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { admitPersonalSubstituteInboundMessage, createPersonalSubstituteInboundDelivery,
@@ -594,7 +595,9 @@ it('recognizes a provider-bound rich post before taking an inbound lease even wi
   const m = message(true);
   const content = (id: string) => JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: m.text },
     { tag: 'at', user_id: id }]] } });
-  notePersonalSubstituteOwnerOutbound(app, 'synthetic-post', 'post', content(peer), [m.chatId], owner, m.createdAtMs);
+  const outbound = notePersonalSubstituteOwnerOutbound(app, 'synthetic-post', 'post', content(peer), [m.chatId], owner, m.createdAtMs);
+  // Cross the same provider-attempt fence as the real sender, but leave the HTTP receipt unresolved.
+  expect(commitPersonalSubstituteOwnerOutbound(outbound)).toBe(true);
   const ledger = new PersonalSubstituteMessageDedupLedger();
   const lease = vi.spyOn(ledger, 'claimWithLease');
   for (const replay of [{ postContent: content(peer) }, { postContent: content('@_user_1'),

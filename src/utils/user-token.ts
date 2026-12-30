@@ -135,6 +135,12 @@ function readUserTokenEpoch(appId: string, openId: string): number {
   return readUserTokenEpochUnlocked(appId, openId);
 }
 
+/** Read-only per-person token revocation epoch for callers that bind previews
+ * or probes to a specific authorization generation. Never mutates disk. */
+export function getUserTokenEpoch(appId: string, openId?: string): number {
+  return isUsableOpenId(openId) ? readUserTokenEpoch(appId, openId) : 0;
+}
+
 /**
  * Test-only. Runs after the callback has read the clicker's epoch and before
  * the locked replace, so a test can advance that epoch in the gap a second
@@ -827,6 +833,87 @@ export function checkUserTokenScopes(
     };
   } catch {
     return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+}
+
+export interface UserTokenMetadataSnapshot {
+  exists: boolean;
+  accessValid: boolean;
+  refreshValid: boolean;
+  hasScopeMetadata: boolean;
+  grantedRequiredScopes: string[];
+  missingRequiredScopes: string[];
+  explicitlyRequestedOnDemand: boolean;
+  authEpoch: number;
+  expiresAt?: string;
+  refreshExpiresAt?: string;
+  userName?: string;
+}
+
+/**
+ * Pure read-only inspection of one person's local bot-app token metadata.
+ *
+ * Strictly per-person (never falls back to unattributed per-app/legacy files),
+ * performs zero network I/O, never mutates disk, and NEVER exposes access or
+ * refresh token material or unrelated granted scopes.
+ */
+export function inspectUserTokenMetadata(
+  appId: string,
+  brand: Brand = 'feishu',
+  openId: string | undefined,
+  requiredScopes: readonly string[],
+): UserTokenMetadataSnapshot | null {
+  if (!isUsableOpenId(openId)) return null;
+  const required = [...new Set(requiredScopes.filter(scope => typeof scope === 'string' && scope.length > 0))];
+  const authEpoch = readUserTokenEpoch(appId, openId);
+  try {
+    const loaded = loadTokenForApp(appId, brand, openId);
+    if (!loaded) {
+      return {
+        exists: false,
+        accessValid: false,
+        refreshValid: false,
+        hasScopeMetadata: false,
+        grantedRequiredScopes: [],
+        missingRequiredScopes: required,
+        explicitlyRequestedOnDemand: false,
+        authEpoch,
+      };
+    }
+    const { token } = loaded;
+    const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
+    const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
+    const accessExpiryValid = isValid(token.expires_at);
+    const accessValid = hasAccessToken && accessExpiryValid;
+    const refreshMetadataValid = hasRefreshToken
+      && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
+    const refreshValid = !accessExpiryValid && refreshMetadataValid;
+    const storedScopes = splitScopes(token.scope);
+    const hasScopeMetadata = storedScopes.length > 0;
+    const isGranted = (scope: string) => storedScopes.some(granted => larkScopeSatisfies(scope, granted));
+    const grantedRequiredScopes = hasScopeMetadata ? required.filter(isGranted) : [];
+    const missingRequiredScopes = hasScopeMetadata ? required.filter(scope => !isGranted(scope)) : required;
+    const onDemand = token.onDemandScopes ?? [];
+    const explicitlyRequestedOnDemand = required.every(scope =>
+      !ON_DEMAND_USER_SCOPES.includes(scope) || onDemand.includes(scope));
+    const expiresAt = reportedExpiry(token.expires_at);
+    const refreshExpiresAt = reportedExpiry(token.refresh_expires_at);
+    const userName = typeof token.userName === 'string' && token.userName.trim() ? token.userName.trim() : undefined;
+    return {
+      exists: true,
+      accessValid,
+      refreshValid,
+      hasScopeMetadata,
+      grantedRequiredScopes,
+      missingRequiredScopes,
+      explicitlyRequestedOnDemand,
+      authEpoch,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+      ...(userName ? { userName } : {}),
+    };
+  } catch {
+    return null;
   }
 }
 
