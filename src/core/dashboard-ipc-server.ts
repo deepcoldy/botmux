@@ -5047,6 +5047,36 @@ function nativeWakeTaskIds(input: unknown): string[] | undefined {
   return [...new Set<string>(input)];
 }
 
+/** A finished turn takes its capability with it, so an isolated hook has no
+ * bearer left to show when a background task it launched settles later. With no
+ * turn live there is no authority to hand over either: prove only that the
+ * caller runs inside this session's attested process tree, and let the worker
+ * account for the wake. This grants nothing beyond the native-wake branch. */
+async function ownerlessNativeWakeProven(
+  req: IncomingMessage, ds: DaemonSession, sessionId: string,
+): Promise<boolean> {
+  let peerResolveDetail: string | undefined;
+  let proofRefusal: string | undefined;
+  const peer = await resolveLoopbackPeerProcesses({
+    remoteAddress: req.socket.remoteAddress,
+    remotePort: req.socket.remotePort,
+    localPort: req.socket.localPort,
+    onRefusal: detail => { peerResolveDetail = detail; },
+  });
+  const member = peer.ok ? attestSessionProcessLoopbackPeer({
+    sessionId, peer: peer.peer, findSession: findActiveBySessionId,
+    onRefusal: reason => { proofRefusal = reason; },
+  }) : null;
+  // The peer lookup awaited: a turn that went live meanwhile must be proven by
+  // its own capability, never by process membership alone.
+  if (member === ds && !ds.managedTurnOrigin?.turnId) return true;
+  const diag = member === ds
+    ? { reason: 'turn_became_live', detail: undefined }
+    : describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal });
+  logOriginAuthRefusal(sessionId, 'native_wake', diag.reason, ds, diag.detail);
+  return false;
+}
+
 /** Normal live revocation retains only the session-lifetime policy lookup and
  * rotates the anonymous live token. That exact callerless residue is not a
  * successor turn; any additional field fails closed. */
@@ -5136,8 +5166,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
   // 也允许（allowReceiver: true）；close/slash/cd 等 managed action 仍默认拒绝。
-  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body, { allowReceiver: true });
-  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  // Presence of this field is native intent. Invalid native input must never
+  // fall through to the ordinary claim/pop path and consume an IM envelope.
+  const nativeWakeRequested = Object.prototype.hasOwnProperty.call(body, 'nativeWakeTaskIds');
+  const ownerlessWake = nativeWakeRequested && !isTrustedHostIpcRequest(req)
+    && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId
+    && await ownerlessNativeWakeProven(req, ds, params.sessionId);
+  if (!ownerlessWake) {
+    const auth = sessionCliIpcAuth(req, ds, params.sessionId, body, { allowReceiver: true });
+    if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  }
   const fingerprint = typeof body?.fingerprint === 'string' ? body.fingerprint : '';
   if (!/^[a-f0-9]{64}$/.test(fingerprint)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_fingerprint' });
@@ -5149,9 +5187,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // 仅主 fingerprint/prefix 的单候选，兼容旧客户端与直接调路由的测试。
   const keyCandidates = parsePromptKeyCandidates(body?.keyCandidates, fingerprint, prefix);
   const w = ds?.worker;
-  // Presence of this field is native intent. Invalid native input must never
-  // fall through to the ordinary claim/pop path and consume an IM envelope.
-  const nativeWakeRequested = Object.prototype.hasOwnProperty.call(body, 'nativeWakeTaskIds');
   const wakeTasks = nativeWakeRequested ? nativeWakeTaskIds(body.nativeWakeTaskIds) : undefined;
   const hasNativeWakeDeadlineAt = Object.prototype.hasOwnProperty.call(body, 'nativeWakeDeadlineAt');
   const clientDeadlineAt = typeof body.nativeWakeDeadlineAt === 'number'
@@ -5238,6 +5273,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     }
     if (outcome.state !== 'settled' || !currentWorker()) {
       return blockedNativeWake('native_wake_worker_unavailable');
+    }
+    // Admitted because no turn was live. One that started during the worker
+    // round trip would otherwise lend this wake its authority.
+    if (ownerlessWake && attemptDs.managedTurnOrigin?.turnId) {
+      return blockedNativeWake('native_wake_owner_changed');
     }
     const disposition = outcome.disposition;
     const attemptOwner = attempt.owner;
