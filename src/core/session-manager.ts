@@ -101,6 +101,8 @@ import {
   isSuspendableBackendType,
   persistentBackendTargetForSession,
   probePersistentBackendTarget,
+  probePersistentBackendTargetAfterKill,
+  persistentSessionName,
   probePersistentBackendTargets,
   createHerdrAgentProbeBatch,
   persistentBackendTargetKey,
@@ -6402,6 +6404,46 @@ async function restoreActiveSessionsBeforeCapacityReady(
     }
 
     const tag = ds.session.sessionId.substring(0, 8);
+    // A read-only Codex App runner cannot inherit the old worker's MCP
+    // authority. Only replace an idle, delivered turn on its managed target.
+    // Leave in-flight and prepared dispatches to their existing recovery path.
+    const row = ds.session;
+    if (row.substituteReadOnly && row.cliId === 'codex-app'
+        && (backendType === 'tmux' || backendType === 'hc')
+        && row.lastTurn?.outcome === 'delivered' && row.lastTurn.turnId === row.lastCliInputTurnId
+        && row.ordinaryTurnRecovery?.status === 'completed'
+        && row.ordinaryTurnRecovery.currentTurnId === row.lastTurn.turnId
+        && !preparedOwners.get(row.sessionId) && !hasProtectedSessionMutationOwnership(ds)
+        && !deploymentContinuationCandidate(row)) {
+      if (!stillOwnsRestoreRegistration(ds) || ds.worker) continue;
+      // Legacy rows may omit socket metadata. Even an ambiguous name
+      // collision is enough to defer rather than terminate a neighbour.
+      const shared = [...activeSessions.values()].some(other => {
+        if (other === ds) return false;
+        const target = persistentBackendTargetForSession(other);
+        return target?.backendType === backendType && target.sessionName === backendTarget.sessionName;
+      });
+      if (shared || row.persistentBackendTarget !== backendTarget
+          || backendTarget.sessionName !== persistentSessionName(backendType, row.sessionId)
+          || probePersistentBackendTarget(backendTarget) !== 'exists') {
+        logger.warn(`[${tag}] Cannot confirm managed read-only backing; deferring restore`);
+        continue;
+      }
+      try {
+        killOwnedPersistentBackendTarget(backendTarget, row);
+        if (probePersistentBackendTargetAfterKill(backendTarget) !== 'missing') {
+          logger.warn(`[${tag}] Read-only backing retirement unconfirmed; deferring restore`);
+          continue;
+        }
+      } catch (error) {
+        logger.warn(`[${tag}] Read-only backing retirement failed; deferring restore: ${String(error)}`);
+        continue;
+      }
+      logger.info(`[${tag}] Cold-resuming delivered read-only session without replay`);
+      missingBackend.add(ds);
+      toReattach.push(ds);
+      continue;
+    }
     logger.info(`[${tag}] ${backendType} session alive, queued for re-attach`);
     toReattach.push(ds);
     // A pending external import selects a new native target. Never reattach the

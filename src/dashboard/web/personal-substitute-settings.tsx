@@ -238,6 +238,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     chatScope: source.chatScope === 'allowlist' || source.chatScope === 'blocklist' ? source.chatScope : 'all',
     chats: stringList(source.chats),
     alwaysOnChats: stringList(source.alwaysOnChats),
+    ownerBangChats: stringList(source.ownerBangChats),
     revision: typeof source.revision === 'string' ? source.revision : undefined,
     excludedChats: stringList(source.excludedChats),
     allowExternal: source.allowExternal === true,
@@ -337,6 +338,7 @@ export function personalSubstituteConfigForSave(
     chatScope: value.chatScope,
     chats: normalizedList(value.chats),
     alwaysOnChats: normalizedList(value.alwaysOnChats),
+    ownerBangChats: normalizedList(value.ownerBangChats),
     excludedChats: normalizedList(value.excludedChats),
     allowExternal: value.allowExternal,
     targets: normalizedTargets(value.targets),
@@ -1070,7 +1072,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   ].join(' · ');
 
   const listField = (
-    field: 'chats' | 'alwaysOnChats' | 'excludedChats' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'keywords',
+    field: 'chats' | 'alwaysOnChats' | 'ownerBangChats' | 'excludedChats' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'keywords',
     label: string,
     help: string,
     placeholder?: string,
@@ -1795,6 +1797,8 @@ export function PersonalSubstituteSettingsEditor(props: {
           <p className="settings-help">{tr('settings.personalSubstituteGroupRulesHelp')}</p>
           <ToggleRow title={tr('settings.personalSubstituteEnableGroup')} checked={draft.enableGroup} disabled={controlsDisabled} dataAction="personal-substitute-enable-group" onChange={enableGroup => patch({ enableGroup })} />
           <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention || pluginMentionRequired} disabled={controlsDisabled || pluginMentionRequired} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
+          {draft.transport === 'platform' && draft.inboundTransport === undefined
+            && listField('ownerBangChats', tr('settings.ownerBangChats'), tr('settings.ownerBangChatsHelp'), 'all-internal')}
           {listField('groupTriggerPrefixes', tr('settings.personalSubstituteGroupPrefixes'), tr('settings.personalSubstituteGroupPrefixesHelp'), '/ai\n!ai')}
           <ToggleRow
             title={tr('settings.personalSubstituteGroupPrefix')}

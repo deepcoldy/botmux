@@ -1221,6 +1221,49 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('ownership probe unavailable'));
   });
 
+  it.each(['missing', 'exists', 'custom', 'busy', 'error', 'shared'] as const)(
+    'restores a delivered read-only Codex App session only after verified retirement (%s)', async result => {
+      bot.cliId = 'codex-app';
+      const s = makeActivePersistentSession('om_read_only');
+      s.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+      const name = result === 'custom' ? 'unrelated' : TmuxBackend.sessionName(s.sessionId);
+      s.persistentBackendTarget = { backendType: 'tmux', sessionName: name, socketName: 'botmux' };
+      s.lastCliInputTurnId = result === 'busy' ? 'new' : 'done';
+      s.lastCliInput = 'never replay';
+      s.lastTurn = { turnId: 'done', outcome: 'delivered', at: Date.now() };
+      s.ordinaryTurnRecovery = { logicalTurnId: 'done', currentTurnId: 'done', status: 'completed', continuationsStarted: 0 };
+      sessionStore.updateSession(s);
+      if (result === 'shared') {
+        const other = makeActivePersistentSession('om_busy');
+        other.persistentBackendTarget = s.persistentBackendTarget;
+        other.lastCliInputTurnId = 'running';
+        sessionStore.updateSession(other);
+      }
+      const kill = vi.mocked(TmuxBackend.killSession).mockReset().mockImplementation(() => {
+        if (result === 'error') throw new Error('retirement failed');
+        if (result === 'missing') probe.result = 'missing';
+      });
+      const map = new Map<string, DaemonSession>();
+      wp.registry = map;
+      await restoreActiveSessions(map);
+      if (result === 'custom' || result === 'busy' || result === 'shared') expect(kill).not.toHaveBeenCalled();
+      else expect(kill).toHaveBeenCalledWith(name, 'botmux');
+      if (result === 'missing') {
+        expect(forkWorker).toHaveBeenCalledOnce();
+        expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({
+          session: expect.objectContaining({ substituteReadOnly: s.substituteReadOnly }),
+        }), '', true, { memoryNoticeAudience: 'owner-only' });
+      } else if (result !== 'busy') {
+        expect(forkWorker).not.toHaveBeenCalledWith(expect.objectContaining({
+          session: expect.objectContaining({ sessionId: s.sessionId }),
+        }), expect.anything(), expect.anything(), expect.anything());
+      }
+      expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
+      expect(closeSession).not.toHaveBeenCalled();
+      kill.mockReset();
+    },
+  );
+
   it('"missing" → keeps the active record for lazy cold-resume, does NOT close', async () => {
     // A missing backing pane is never an auto-close trigger for a managed
     // session: whether one pane crashed or the whole server is gone, the CLI

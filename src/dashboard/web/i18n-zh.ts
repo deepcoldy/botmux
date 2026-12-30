@@ -3162,6 +3162,8 @@ export const zh = {
   'settings.personalSubstituteIgnoreMutualHelp': '开启后忽略匹配对象发出的消息，包括本人自聊提问。',
   'settings.personalSubstituteGroupRules': '群聊规则',
   'settings.personalSubstituteGroupRulesHelp': '群聊继续使用上方选择的平台或插件链路；这里的 @要求与触发前缀只作用于群聊。',
+  'settings.ownerBangChats': '主人指令群（仅本人）',
+  'settings.ownerBangChatsHelp': '每行一个群 ID，单独填写 all-internal 覆盖代答范围内的全部内部群，留空关闭。关闭外部群并使用只读工具后，本人可全天发送 ! 或 ！ 加问题。手动暂停仍生效。',
   'settings.personalSubstituteGroupPrefixes': '群聊触发前缀',
   'settings.personalSubstituteGroupPrefixesHelp': '留空或关闭强制开关后可免前缀。独立插件收件时，同事仍须在开头真实 @本人，限内部群。旧版插件只识别两端共有的前缀。',
   'settings.personalSubstituteDmRules': '私聊规则',
