@@ -14,6 +14,8 @@ import { homedir, tmpdir } from 'node:os';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  prepareCardMarkdown,
+  resolveCardMarkdownImages,
   appendReplyCardFooterToV2Card,
   buildCardBodyElements,
   buildDiffCard,
@@ -667,6 +669,47 @@ describe('buildCardBodyElements', () => {
         ]],
       ] as const)('separates adjacent same-delimiter numbered blocks in a %s', (_label, source, expected) => {
         expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
+      });
+
+      it.each(['```', '~~~'])('keeps a hidden middle item starting with %s', middle => {
+        const source = ['```', middle, '```'].map((run, i) =>
+          '> ' + (i + 1) + '. ' + run + 'js\n> call(' + (i + 1) + ');\n> ' + run,
+        ).join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\ncall(1);\n```', '> 2.', middle + 'js\ncall(2);\n' + middle, '> 3.', '```js\ncall(3);\n```',
+        ]);
+      });
+
+      it('recovers a pair of backtick blocks hidden between tilde fences', () => {
+        const items = ['~~~', '```', '```', '~~~', '```'].map((run, i) => [
+          '> ' + (i + 1) + (i % 2 ? ')' : '.'),
+          run + 'js\n> call(' + i + ');\n> ' + run,
+        ]);
+        const input = items.map(([n, code]) => n + ' ' + code).join('\n');
+        expect(prepareCardMarkdown(input)).toBe(items.map(([n, code]) => n + '\n> ' + code).join('\n'));
+      });
+
+      it('preserves the quote indent and is stable when a prepared card is rendered again', () => {
+        const prepared = prepareCardMarkdown('  > 2. ```js\n  > run();\n  > ```');
+        expect(prepared).toBe('  > 2.\n  > ```js\n  > run();\n  > ```');
+        expect(prepareCardMarkdown(prepared)).toBe(prepared);
+      });
+
+      it('leaves a correctly indented second block intact', () => {
+        const source = '> 1. ```js\n> a();\n> ```\n> 2. ```js\n>    b();\n>    ```';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\na();\n```', '> 2.', '```js\nb();\n```',
+        ]);
+      });
+
+      it('never sends code examples to the reply image resolver', async () => {
+        const seen: string[] = [];
+        const markdown = await resolveCardMarkdownImages(
+          '> 1. ```md\n> ![code](code.png)\n> ```\n\n![photo](photo.png)',
+          async source => { seen.push(source); return 'img_v3_02k_photo'; },
+        );
+        expect(seen).toEqual(['photo.png']);
+        expect(markdown).toContain('![code](code.png)');
       });
 
       it('dedents quote continuation lines by the outer marker width', () => {

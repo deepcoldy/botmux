@@ -1675,7 +1675,7 @@ export async function resolveCardMarkdownImages(
   input: string,
   resolveSource: (source: string) => Promise<string | undefined>,
 ): Promise<string> {
-  input = unescapeFenceLines(input);
+  input = repairQuotedListFences(input);
   const references = cardMarkdownImageReferences(input);
   if (!references.length) return input;
   const env: Record<string, unknown> = {};
@@ -1787,7 +1787,7 @@ export function prepareCardMarkdown(
   cwd = process.cwd(),
   localHomeLinkMode: LocalHomeLinkMode = 'filesystem',
 ): string {
-  input = unescapeFenceLines(input);
+  input = repairQuotedListFences(input);
   return normalizeLocalHomeLinks(input, homedir(), cwd, existsSync, localHomeLinkMode);
 }
 
@@ -1885,7 +1885,6 @@ export function buildCardBodyElements(
   // Recover malformed quoted-list fences before any prose normalizer can
   // rewrite their future code contents. This also unescapes model-escaped
   // fences, so local-link normalization sees the repaired block structure.
-  input = repairQuotedListFences(input);
   input = prepareCardMarkdown(input, cwd, localHomeLinkMode);
   // Only sanitize at the rendering boundary: sandbox relay preparation runs
   // before --images uploads resolve img:N placeholders to real image keys.
@@ -1953,7 +1952,14 @@ interface BuildMarkdownElementsOptions {
 /** A complete fence normally owns its body. An unclosed numbered fence inside
  *  that body instead identifies the next malformed item: its opening line was
  *  swallowed before markdown-it could emit a token for it. */
-function hasOpenNumberedListFence(content: string): boolean {
+function hasOpenNumberedListFence(content: string, closer: string): boolean {
+  // An immediate sibling may already have a correctly indented body,
+  // or its opener may have moved below the marker in an earlier pass.
+  // Its matching close is either inside this token or at its end.
+  const adjacent = /^\d{1,9}[.)](?:[ \t]+|\n)(`{3,}|~{3,})/.exec(content);
+  if (adjacent && (closer.startsWith(adjacent[1]) || content.split('\n').some(
+    row => row.startsWith(adjacent[1]) && /^(`+|~+)[ \t]*$/.test(row),
+  ))) return true;
   const tokens = md.parse(content, {});
   for (let i = 0; i < tokens.length; i++) {
     const open = tokens[i];
@@ -1971,9 +1977,10 @@ function hasOpenNumberedListFence(content: string): boolean {
 /** A quote can repeat its marker without repeating the list's indentation:
  *  "> 2. ```js", "> run()", "> ```". Markdown-it then sees two openers.
  *  Move the first fence below its number only when a bare matching delimiter
- *  follows in the same quote. Repair one opener per parse so every later token
- *  map still points at the unmodified source lines. */
+ *  follows in the same quote. Store the inserted newline within the
+ *  original array slot, so sibling token positions remain valid. */
 function separateQuotedListFences(lines: string[], tokens: Token[]): boolean {
+  let changed = false;
   for (let i = 0; i < tokens.length; i++) {
     const open = tokens[i];
     if (open.type !== 'fence' || !open.map || open.map[1] !== open.map[0] + 1) continue;
@@ -1991,20 +1998,22 @@ function separateQuotedListFences(lines: string[], tokens: Token[]): boolean {
       if (!/^[ \t>]*>[ \t]*$/.test(prefix)) break;
       const last = lines[to - 1].replace(/^[ \t>]+/, '').trimEnd();
       if (to > from + 1 && last.startsWith(next.markup) && /^(`+|~+)$/.test(last)
-        && !hasOpenNumberedListFence(next.content)) break;
-      lines[open.map[0]] = `${marker}\n${prefix}${line.slice(line.indexOf(open.markup))}`;
-      return true;
+        && !hasOpenNumberedListFence(next.content, last)) break;
+      const fenceAt = line.indexOf(open.markup);
+      lines[open.map[0]] = `${line.slice(0, fenceAt).trimEnd()}\n${prefix}${line.slice(fenceAt)}`;
+      changed = true;
+      break;
     }
   }
-  return false;
+  return changed;
 }
 
-/** Reparse after every source-line insertion: a repaired fence can expose the
+/** Reparse after each batch of repairs. A repaired fence can expose the
  *  next malformed opener that was previously hidden inside a fence token. The
  *  original line count is a strict upper bound on the available openers. */
 function repairQuotedListFences(input: string): string {
   input = unescapeFenceLines(input);
-  if (!input.includes('>')) return input;
+  if (!input.includes('>') || !/\d[.)][ \t]/.test(input)) return input;
   const maxRepairs = input.split('\n').length;
   for (let repair = 0; repair < maxRepairs; repair++) {
     const tokens = md.parse(input, {});
