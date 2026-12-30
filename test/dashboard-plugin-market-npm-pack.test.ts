@@ -59,7 +59,9 @@ describe('parseNpmPackFilename', () => {
   });
 
   it('rejects the invalid __proto__ map key even if requested', () => {
-    const stdout = JSON.stringify({ __proto__: { filename } });
+    // Use raw JSON: an object literal's `__proto__` key sets the prototype and
+    // is omitted by JSON.stringify, so it would not create the target own key.
+    const stdout = '{"__proto__":{"filename":"plugin-1.2.3.tgz"}}';
     expect(() => parseNpmPackFilename(stdout, { ...plan, packageName: '__proto__' })).toThrow(PluginMarketError);
   });
 
