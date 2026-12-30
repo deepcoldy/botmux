@@ -22,7 +22,8 @@ import {
   type DurableLarkAdmissionReceipt,
 } from './durable-lark-admission.js';
 import {
-  matchesRemoteCheckpoint, ownersWithNewProviderCommit, providerOwnerCandidates, rememberRemoteCheckpoint,
+  isClearedRecoveredFailureReplay, matchesRemoteCheckpoint, ownersWithNewProviderCommit,
+  providerOwnerCandidates, rememberRemoteCheckpoint,
 } from './durable-primary-turn-admission.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 
@@ -142,17 +143,23 @@ function newerFailure(incoming: FailedTurnRecord, saved: FailedTurnRecord): bool
   return Number.isFinite(after) && Number.isFinite(before) && after > before;
 }
 
+function hasNewProviderCommit(current: Session, next: Session): boolean {
+  const previous = new Set((current.durablePrimaryInputCommits ?? []).map(proof => proof.turnId));
+  return (next.durablePrimaryInputCommits ?? []).some(proof => !previous.has(proof.turnId));
+}
+
 /** A rejected remote binding cannot introduce or resurrect orphan evidence.
- * A provider commit may still resolve this exact failure or report a newer
- * ordinary failure. Omission alone cannot prove resolution on a stale write. */
+ * A new provider commit may resolve this exact failure or report a newer
+ * ordinary failure. An unproven omission must preserve the recovery marker. */
 function failureOnRemoteConflict(
-  saved: Session['lastFailedTurn'], incoming: Session['lastFailedTurn'],
+  saved: Session['lastFailedTurn'], incoming: Session['lastFailedTurn'], allowRecoveryResolution = false,
 ): Session['lastFailedTurn'] {
   if (incoming?.recoveredRemoteTurn) return saved;
   if (!saved) return incoming;
   if (!incoming) return saved;
   if (sameFailure(incoming, saved)) {
-    const { recoveredRemoteTurn: _resolved, ...failure } = saved;
+    const failure = { ...saved };
+    if (allowRecoveryResolution && saved.recoveredRemoteTurn) delete failure.recoveredRemoteTurn;
     // A repeated stale admission is not a refund receipt. Keep the stored
     // retry payload and only advance its cooldown on a later stamped attempt.
     if (incoming.lastRetryAt && Number.isFinite(Date.parse(incoming.lastRetryAt))
@@ -163,6 +170,37 @@ function failureOnRemoteConflict(
     return failure;
   }
   return newerFailure(incoming, saved) ? incoming : saved;
+}
+
+/** An observed writer may update failure evidence, but stale retry metadata
+ * must not roll back the accepted count or cooldown. */
+function mergeObservedFailureRetry(saved: FailedTurnRecord, incoming: FailedTurnRecord): FailedTurnRecord {
+  if (incoming.lastRetryAt && Number.isFinite(Date.parse(incoming.lastRetryAt))
+    && incoming.retryCount >= saved.retryCount
+    && (!saved.lastRetryAt || Date.parse(incoming.lastRetryAt) > Date.parse(saved.lastRetryAt))) {
+    return incoming;
+  }
+  const merged = { ...incoming, retryCount: saved.retryCount };
+  if (saved.lastRetryAt) merged.lastRetryAt = saved.lastRetryAt;
+  else delete merged.lastRetryAt;
+  return merged;
+}
+
+function mergeSameGenerationFailure(current: Session, next: Session, live: Session): Session['lastFailedTurn'] {
+  const saved = current.lastFailedTurn;
+  const incoming = next.lastFailedTurn;
+  if (saved && incoming && !sameFailure(saved, incoming)) {
+    return newerFailure(incoming, saved) ? incoming : saved;
+  }
+  if (!matchesRemoteCheckpoint(live, current, 'lastFailedTurn')) {
+    return saved ? failureOnRemoteConflict(saved, incoming, hasNewProviderCommit(current, next)) : saved;
+  }
+  if (incoming?.recoveredRemoteTurn && !saved?.recoveredRemoteTurn
+    && isClearedRecoveredFailureReplay(live, current, incoming)) {
+    return saved;
+  }
+  if (!saved || !incoming) return incoming;
+  return mergeObservedFailureRetry(saved, incoming);
 }
 
 // A worker can bind an id for the first time in the current generation.
@@ -194,16 +232,7 @@ function preserveRemoteBackendLineage(
       const retained = new Set(next.activeTurnOwners.map(owner => owner.turnId));
       owners = owners.filter(owner => retained.has(owner.turnId));
     }
-    const saved = current.lastFailedTurn;
-    const failure = next.lastFailedTurn;
-    let lastFailedTurn = saved;
-    if (saved && failure && !sameFailure(saved, failure)) {
-      if (newerFailure(failure, saved)) lastFailedTurn = failure;
-    } else if (matchesRemoteCheckpoint(live, current, 'lastFailedTurn')) {
-      if (!failure?.recoveredRemoteTurn || !saved || saved.recoveredRemoteTurn) lastFailedTurn = failure;
-    } else if (saved) {
-      lastFailedTurn = failureOnRemoteConflict(saved, failure);
-    }
+    const lastFailedTurn = mergeSameGenerationFailure(current, next, live);
     return {
       ...next,
       remoteRunnerUsage: next.remoteRunnerUsage?.generation === prior && matchesRemoteCheckpoint(live, current, 'remoteRunnerUsage')
@@ -223,7 +252,7 @@ function preserveRemoteBackendLineage(
     remoteRunnerUsage: current.remoteRunnerUsage,
     openTodos: current.openTodos,
     activeTurnOwners: ownersWithNewProviderCommit(current, next, ownerCandidates),
-    lastFailedTurn: failureOnRemoteConflict(current.lastFailedTurn, next.lastFailedTurn),
+    lastFailedTurn: failureOnRemoteConflict(current.lastFailedTurn, next.lastFailedTurn, hasNewProviderCommit(current, next)),
   };
 }
 
@@ -235,6 +264,34 @@ function preserveSessionCheckpoints(
   const merged = preserveRemoteBackendLineage(current, preserveContractCheckpoint(current, next), live, ownerCandidates);
   rememberRemoteCheckpoint(live, next, merged, current);
   return merged;
+}
+
+const claimedRemoteFields = [
+  'remoteBackendState', 'remoteRunnerUsage', 'openTodos', 'activeTurnOwners', 'lastFailedTurn',
+] as const;
+
+/** Reconcile a still-materialized owner with its fenced re-claim before any new
+ * worker report is written. Canonical progress replaces stale live fields, while
+ * a still-matching baseline retains genuine reports made locally before claim. */
+export function synchronizeClaimedRemoteSession(live: Session, claimed: Session): boolean {
+  if (live.sessionId !== claimed.sessionId || live.larkAppId !== claimed.larkAppId) {
+    throw new Error('claimed remote Session identity does not match the reused local owner');
+  }
+  const before = cloneSession(live) as unknown as Session;
+  const merged = preserveSessionCheckpoints(claimed, before, live, providerOwnerCandidates(live, ''));
+  let changed = false;
+  for (const field of claimedRemoteFields) {
+    if (canonicalJson(live[field] ?? null) === canonicalJson(merged[field] ?? null)) continue;
+    changed = true;
+    if (merged[field] === undefined) delete live[field];
+    else live[field] = merged[field] as never;
+  }
+  // Transfer any detached clear into this object's replay evidence. The next
+  // fenced read still contains claimed, so retain that exact canonical baseline
+  // while merged may also carry genuine local progress made before the claim.
+  rememberRemoteCheckpoint(live, merged, merged, before);
+  rememberRemoteCheckpoint(live, claimed);
+  return changed;
 }
 
 const DURABLE_PRIMARY_INPUT_COMMIT_LIMIT = 64;
@@ -904,6 +961,7 @@ export async function commitDurableLarkRemoteSnapshot(input: {
         if (local.activeTurnOwners.length > 0) session.activeTurnOwners = local.activeTurnOwners;
         else delete session.activeTurnOwners;
       }
+      rememberRemoteCheckpoint(input.session, local, session, parsed.session);
       const projection: DurablePrimarySessionProjection = {
         version: DURABLE_PRIMARY_SESSION_VERSION,
         type: 'botmux.session.primary',

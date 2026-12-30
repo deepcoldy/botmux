@@ -10,12 +10,68 @@ export type DurablePrimaryExistingTurnDisposition = 'committed' | 'retry' | 'rea
 const remoteFields = ['remoteRunnerUsage', 'openTodos', 'activeTurnOwners', 'lastFailedTurn'] as const;
 type RemoteField = typeof remoteFields[number];
 type RemoteCheckpoint = Partial<Record<RemoteField, string[]>>;
+type RemoteFailure = NonNullable<Session['lastFailedTurn']>;
+type RemoteIdentitySource = Partial<Pick<Session, 'larkAppId' | 'sessionId' | 'remoteBackendState'>>;
+type RemoteFailureClearSession = RemoteIdentitySource & Pick<Session, 'lastFailedTurn'>;
 const remoteCheckpoints = new WeakMap<Session, RemoteCheckpoint>();
 
-function remoteValue(session: Session, field: RemoteField): string {
+function remoteIdentity(session: RemoteIdentitySource) {
   const state = session.remoteBackendState;
-  return canonicalJson([session.larkAppId ?? null, session.sessionId, state?.provider ?? null,
-    state?.generation ?? null, state?.remoteSessionId ?? null, session[field] ?? null]);
+  return [session.larkAppId ?? null, session.sessionId ?? null, state?.provider ?? null,
+    state?.generation ?? null, state?.remoteSessionId ?? null] as const;
+}
+
+function remoteValue(session: Session, field: RemoteField): string {
+  return canonicalJson([...remoteIdentity(session), session[field] ?? null]);
+}
+
+function sameRemoteFailure(a: RemoteFailure, b: RemoteFailure): boolean {
+  return a.turnId === b.turnId && a.failedAt === b.failedAt;
+}
+
+// A first false -> true recovery upgrade is new worker evidence; re-marking the
+// identical failure after its accepted clear is a replay. Keep a bounded,
+// lineage-scoped tombstone because the persisted record alone cannot distinguish
+// those transitions. Like the checkpoints, this proof is live-object local.
+const RECOVERED_FAILURE_CLEAR_LIMIT = 64;
+const recoveredFailureClears = new WeakMap<object, Set<string>>();
+
+function recoveredFailureClearKey(session: RemoteIdentitySource, failure: RemoteFailure): string {
+  return canonicalJson([...remoteIdentity(session), failure.turnId, failure.failedAt]);
+}
+
+function addRecoveredFailureClear(live: object, scope: RemoteIdentitySource, failure: RemoteFailure): void {
+  const clears = recoveredFailureClears.get(live) ?? new Set<string>();
+  const key = recoveredFailureClearKey(scope, failure);
+  clears.delete(key);
+  clears.add(key);
+  if (clears.size > RECOVERED_FAILURE_CLEAR_LIMIT) {
+    const oldest = clears.values().next().value;
+    if (oldest) clears.delete(oldest);
+  }
+  recoveredFailureClears.set(live, clears);
+}
+
+/** Capture the clear at the live terminal boundary too. A marker can be set and
+ * cleared before its first canonical write, which no store-side diff can see. */
+export function noteRecoveredRemoteTurnClear(session: RemoteFailureClearSession): void {
+  const failure = session.lastFailedTurn;
+  if (failure?.recoveredRemoteTurn) addRecoveredFailureClear(session, session, failure);
+}
+
+function rememberRecoveredFailureClear(live: Session, beforeWrite: Session, saved: Session): void {
+  const before = beforeWrite.lastFailedTurn;
+  if (!before?.recoveredRemoteTurn) return;
+  const after = saved.lastFailedTurn;
+  if (after && sameRemoteFailure(before, after) && after.recoveredRemoteTurn) return;
+  addRecoveredFailureClear(live, beforeWrite, before);
+}
+
+export function isClearedRecoveredFailureReplay(
+  live: Session, current: Session, incoming: RemoteFailure,
+): boolean {
+  return incoming.recoveredRemoteTurn === true
+    && (recoveredFailureClears.get(live)?.has(recoveredFailureClearKey(current, incoming)) ?? false);
 }
 
 /** Keep only the submitted fields the merge accepted. While a write has
@@ -35,6 +91,7 @@ export function rememberRemoteCheckpoint(
     if (!options.includes(value) && (submitted === saved || value === remoteValue(saved, field))) options.push(value);
     if (options.length) checkpoint[field] = options;
   }
+  if (beforeWrite) rememberRecoveredFailureClear(live, beforeWrite, saved);
   remoteCheckpoints.set(live, checkpoint);
 }
 

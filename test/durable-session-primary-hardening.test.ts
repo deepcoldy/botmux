@@ -34,6 +34,7 @@ import {
   durablePrimarySessionProjection,
   parseDurablePrimarySessionRecord,
   successorPrimarySessionValue,
+  synchronizeClaimedRemoteSession,
 } from '../src/services/durable-session-primary.js';
 
 if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
@@ -1476,6 +1477,28 @@ describe('durable-session-primary hardening', () => {
       }
     });
 
+    it('retains genuine live progress when the re-claimed canonical baseline is unchanged', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        const claimed = await claimDurableLarkActiveSession({
+          facade, sessionKey: key, expectedSessionId: live.sessionId, expectedLarkAppId: 'cli_test',
+        });
+        if (claimed.kind !== 'claimed') throw new Error(claimed.kind);
+        const nextUsage = { ...remoteFields(6).remoteRunnerUsage, generation: remote.generation };
+        live.remoteRunnerUsage = nextUsage;
+        expect(synchronizeClaimedRemoteSession(live, claimed.session)).toBe(false);
+        expect(live.remoteRunnerUsage).toEqual(nextUsage);
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_next'), session: live });
+        expect(read().remoteRunnerUsage).toEqual(nextUsage);
+      } finally {
+        await facade.stop();
+      }
+    });
+
     it.each(['admission', 'before', 'after', 'cancel'] as const)(
       'continues same-generation progress after an interrupted write (%s)',
       async phase => {
@@ -1627,6 +1650,150 @@ describe('durable-session-primary hardening', () => {
         live.openTodos = undefined;
         await checkpointDurableLarkSession({ facade, message: makeMessage('om_clear'), session: live });
         expect(parseDurablePrimarySessionRecord(records.get(key)!).session.openTodos).toBeUndefined();
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('continues every remote field after a committed remote snapshot loses its receipt', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const initial = remoteFields(5);
+        const live = makeSession({ remoteBackendState: remote, ...initial });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        const second = remoteFields(6);
+        second.remoteRunnerUsage.generation = remote.generation;
+        second.lastFailedTurn.failedAt = '2026-10-05T00:03:00.000Z';
+        live.remoteRunnerUsage = second.remoteRunnerUsage;
+        live.openTodos = second.openTodos;
+        live.activeTurnOwners = [...initial.activeTurnOwners, ...second.activeTurnOwners];
+        live.lastFailedTurn = second.lastFailedTurn;
+        const original = store.writeSession.bind(store);
+        vi.mocked(store.writeSession).mockImplementationOnce(async input => {
+          await original(input);
+          throw new Error('remote snapshot receipt lost after commit');
+        });
+        await expect(commitDurableLarkRemoteSnapshot({ facade, session: live })).rejects.toThrow(/receipt lost/);
+        expect(read().remoteRunnerUsage).toEqual(second.remoteRunnerUsage);
+
+        const third = remoteFields(7);
+        third.remoteRunnerUsage.generation = remote.generation;
+        live.remoteRunnerUsage = third.remoteRunnerUsage;
+        live.openTodos = third.openTodos;
+        live.activeTurnOwners = initial.activeTurnOwners;
+        delete live.lastFailedTurn;
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_third'), session: live });
+        expect(read()).toMatchObject({
+          remoteRunnerUsage: third.remoteRunnerUsage,
+          openTodos: third.openTodos,
+          activeTurnOwners: initial.activeTurnOwners,
+        });
+        expect(read().lastFailedTurn).toBeUndefined();
+
+        const fourth = remoteFields(8);
+        fourth.remoteRunnerUsage.generation = remote.generation;
+        live.remoteRunnerUsage = fourth.remoteRunnerUsage;
+        live.openTodos = fourth.openTodos;
+        live.activeTurnOwners = [];
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_fourth'), session: live });
+        expect(read().remoteRunnerUsage).toEqual(fourth.remoteRunnerUsage);
+        expect(read().openTodos).toEqual(fourth.openTodos);
+        expect(read().activeTurnOwners ?? []).toEqual([]);
+        expect(read().lastFailedTurn).toBeUndefined();
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('accepts the first recovery-marker upgrade for an observed scheduled failure', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        live.lastFailedTurn!.turnId = 'schedule:task:12345678-1234-1234-1234-123456789012';
+        const { recoveredRemoteTurn: _initiallyAbsent, ...ordinaryFailure } = live.lastFailedTurn!;
+        live.lastFailedTurn = ordinaryFailure;
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        // recordFailedTurnTerminal preserves failedAt for this scheduled evidence upgrade.
+        live.lastFailedTurn = { ...live.lastFailedTurn!, recoveredRemoteTurn: true };
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_recovered'), session: live });
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.lastFailedTurn?.recoveredRemoteTurn).toBe(true);
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('keeps retry count and cooldown monotonic on the observed lane', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        clearRecoveredRemoteTurnMarker(live);
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        markRetryAttempt(live, new Date('2026-10-05T00:05:00.000Z'));
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_retry'), session: live });
+        expect(read().lastFailedTurn).toMatchObject({ retryCount: 1, lastRetryAt: '2026-10-05T00:05:00.000Z' });
+
+        live.lastFailedTurn = { ...live.lastFailedTurn!, retryCount: 0 };
+        delete live.lastFailedTurn.lastRetryAt;
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_stale_retry'), session: live });
+        expect(read().lastFailedTurn).toMatchObject({ retryCount: 1, lastRetryAt: '2026-10-05T00:05:00.000Z' });
+
+        live.lastFailedTurn = structuredClone(read().lastFailedTurn);
+        markRetryAttempt(live, new Date('2026-10-05T00:06:00.000Z'));
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_new_retry'), session: live });
+        expect(read().lastFailedTurn).toMatchObject({ retryCount: 2, lastRetryAt: '2026-10-05T00:06:00.000Z' });
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('keeps a recovered marker for an unproven stale copy but allows provider-commit resolution', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const live = makeSession({ remoteBackendState: remote });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        live.lastFailedTurn = { ...remoteFields(5).lastFailedTurn };
+        clearRecoveredRemoteTurnMarker(live);
+        const recovered = structuredClone(live);
+        recovered.lastFailedTurn!.recoveredRemoteTurn = true;
+        await commitDurableLarkRemoteSnapshot({ facade, session: recovered });
+        expect(read().lastFailedTurn?.recoveredRemoteTurn).toBe(true);
+
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_stale'), session: live });
+        expect(read().lastFailedTurn?.recoveredRemoteTurn).toBe(true);
+
+        const resolved = structuredClone(live);
+        resolved.durablePrimaryInputCommits = appendDurablePrimaryInputCommit([], {
+          turnId: 'om_resolve', workerGeneration: 1, committedAt: '2026-10-05T00:06:00.000Z',
+        }, 64).history;
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_resolve'), session: resolved });
+        expect(read().lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('does not replay a recovery marker that was cleared before its first canonical write', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const live = makeSession({ remoteBackendState: remote });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        live.lastFailedTurn = { ...remoteFields(5).lastFailedTurn };
+        expect(clearRecoveredRemoteTurnMarker(live)).toBe(true);
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_clear'), session: live });
+        expect(read().lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+
+        live.lastFailedTurn = { ...remoteFields(5).lastFailedTurn };
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_replay'), session: live });
+        expect(read().lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
       } finally {
         await facade.stop();
       }
