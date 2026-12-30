@@ -53,6 +53,7 @@ import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
+import { trackOpeningRoute } from './opening-route.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -3281,13 +3282,14 @@ async function dispatchSessionTurn(
   }
   rememberInput(newDs, prompt, promptInput);
 
+  const openingRoute = trackOpeningRoute(newDs);
   const releaseInitialReservation = (): void => {
-    newDs.initialStartPending = false;
     newDs.pendingPrompt = undefined;
     newDs.pendingPromptEnqueuedAt = undefined;
     newDs.pendingCodexAppText = undefined;
     newDs.pendingCodexAppApplicationContext = undefined;
     newDs.pendingCodexAppMessageContext = undefined;
+    openingRoute.release();
   };
 
   // Idempotency claim (fresh async virtual only — validator guarantees this is
@@ -3375,9 +3377,9 @@ async function dispatchSessionTurn(
         try {
           const dispatchAttempt = prepareStableDispatch(newDs, true);
           armFinalOutputSuppression(newDs, dispatchAttempt);
-          forkWorker(newDs, promptInput, dispatchAttempt === undefined
+          openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
             ? triggerId
-            : { turnId: triggerId, dispatchAttempt });
+            : { turnId: triggerId, dispatchAttempt }, options));
           releaseInitialReservation();
         } catch (err) {
           waitDispatchThrew = true;
@@ -3512,7 +3514,8 @@ async function dispatchSessionTurn(
             if (value === 'rejected') admission.options.onDeferredLaunchFailed?.(triggerId);
           },
         } : admission.options;
-        const accepted = forkWorker(newDs, promptInput, forkArg, options);
+        const accepted = openingRoute.fork(
+          observed => forkWorker(newDs, promptInput, forkArg, observed), options);
         if (nativeSchedule && !accepted) admission.options.onDeferredLaunchFailed?.(triggerId);
       };
       // A slow reservation or lease write can outlive the request too. Use
@@ -3590,19 +3593,19 @@ async function dispatchSessionTurn(
     if (stableTurnId) {
       const dispatchAttempt = prepareStableDispatch(newDs, true);
       armFinalOutputSuppression(newDs, dispatchAttempt);
-      forkWorker(newDs, promptInput, dispatchAttempt === undefined
+      openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
         ? triggerId
-        : { turnId: triggerId, dispatchAttempt });
+        : { turnId: triggerId, dispatchAttempt }, options));
       releaseInitialReservation();
     }
     else if (loudTurnId) {
       prepareTriggerPresentation(newDs, true);
       armLoudFinalSuppression(newDs);
-      forkWorker(newDs, promptInput, loudTurnId);
+      openingRoute.fork(options => forkWorker(newDs, promptInput, loudTurnId, options));
       releaseInitialReservation();
     }
     else {
-      forkWorker(newDs, promptInput, triggerId);
+      openingRoute.fork(options => forkWorker(newDs, promptInput, triggerId, options));
       releaseInitialReservation();
     }
   } catch (err) {

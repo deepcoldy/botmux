@@ -97,7 +97,7 @@ describe('worker interrupt action integration', () => {
     // Ctrl+C 与 Worker 状态清理脱序）。分支内允许插入中断代际/存证失效等同级语句，
     // 所以用本分支自己的 break 收口，而不是钉死固定字符窗口。
     const caseBody = workerSource.slice(start, workerSource.indexOf('break;', start));
-    expect(caseBody).toContain('await handleTermAction(msg.key)');
+    expect(caseBody).toContain('await handleTermAction(msg.key, msg.stopTurnId, msg.laterTurnIds)');
   });
 
   it('rejects viewer/RPC Codex modes before any PTY control key is sent', () => {

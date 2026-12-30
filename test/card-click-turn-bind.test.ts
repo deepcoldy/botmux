@@ -673,7 +673,7 @@ describe('card click turn binder', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'card-click-postipc-p2p-'));
     dirs.push(dataDir);
     const ds = session({ chatType: 'p2p', scope: 'chat' });
-    const enforceTurnQuota = vi.fn(async () => true);
+    const enforceTurnQuota = vi.fn(async () => ({ outcome: 'allowed' }) as const);
     const binder = createCardClickTurnBinder({
       activeSessions: new Map([['oc_chat::cli_app', ds]]),
       dataDir: () => dataDir,

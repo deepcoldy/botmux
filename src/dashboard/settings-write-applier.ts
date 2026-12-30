@@ -75,10 +75,11 @@ import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 import {
-  missingSelfChat,
   normalizePersonalSubstituteConfig,
   nextPersonalSubstituteNativeP2pEpoch,
+  nextPersonalSubstituteNativeGroupEpoch,
   personalSubstituteNativeP2pActive,
+  personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
@@ -433,11 +434,11 @@ export type ApplySettingsWriteError =
   | 'invalid_codexNotifier'
   | `personalSubstitute_${string}`
   | 'invalid_personalSubstitute'
-  | 'invalid_personalSubstitute_dmScope'
   | 'invalid_personalSubstitute_dmReplyMode'
   | 'invalid_personalSubstitute_progressReminderSec'
   | 'invalid_personalSubstitute_replyFormat'
-  | 'personalSubstitute_self_chat_required'
+  | 'personalSubstitute_self_chat_signature_required'
+  | 'personalSubstitute_unprefixed_internal_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -1123,8 +1124,6 @@ export async function applySettingsWrite(
     const { revision, confirmAccessExpansion, ...incoming } = raw as Record<string, unknown>;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
-    // An explicit scope change is required to make DMs inherit a broader group policy.
-    if (incoming.dmScope === null) return { ok: false, error: 'invalid_personalSubstitute_dmScope' };
     if (incoming.progressReminderSec === null) return { ok: false, error: 'invalid_personalSubstitute_progressReminderSec' };
     if (incoming.replyFormat === null) return { ok: false, error: 'invalid_personalSubstitute_replyFormat' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
@@ -1162,7 +1161,17 @@ export async function applySettingsWrite(
       if (isNativeActive !== wasNativeActive || (isNativeActive && nativeAuthorityChanged)) {
         merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
       }
+      if (currentBlock.nativeGroupEpoch !== undefined) merged.nativeGroupEpoch = currentBlock.nativeGroupEpoch;
+      else delete merged.nativeGroupEpoch;
+      const wasNativeGroupActive = personalSubstituteNativeGroupActive(currentBlock as unknown as PersonalSubstituteGlobalConfig);
+      const isNativeGroupActive = personalSubstituteNativeGroupActive(merged as unknown as PersonalSubstituteGlobalConfig);
+      if (isNativeGroupActive !== wasNativeGroupActive || (isNativeGroupActive && nativeAuthorityChanged)) {
+        merged.nativeGroupEpoch = nextPersonalSubstituteNativeGroupEpoch(currentBlock.nativeGroupEpoch);
+      }
       for (const [key, value] of Object.entries(incoming)) {
+        // Managed activation generations are restored/advanced above from the
+        // latest locked block. A form null is not authority to reset cursors.
+        if (key === 'nativeP2pEpoch' || key === 'nativeGroupEpoch') continue;
         if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
             || key === 'customPrompt') && value === '')) {
           delete merged[key];
@@ -1206,7 +1215,6 @@ export async function applySettingsWrite(
       return { ok: false, error: reason as ApplySettingsWriteError };
     }
     const revalidate: BlockValidation<PersonalSubstituteGlobalConfig> = async next => {
-      if (missingSelfChat(next)) return { ok: false, error: 'personalSubstitute_self_chat_required' };
       if (next.targetBotAppId && deps.validatePersonalSubstituteTarget) {
         const validation = await deps.validatePersonalSubstituteTarget(next.targetBotAppId, next);
         if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };

@@ -2137,7 +2137,7 @@ function isTransientChatModeTransportError(error: unknown): boolean {
 /** `strict` records provenance: true only when the mode came from a successful
  *  chat.get classification (getChatModeStrict / getChatContext). Lenient
  *  getChatMode fallbacks are not cached, so callers that need proof (e.g. the
- *  substitute-card topicGroups gate) never treat a failed lookup as a confirmed
+ *  substitute-card write gate) never treat a failed lookup as a confirmed
  *  flat group. */
 const chatModeCache = new BoundedMap<string, { mode: ChatMode; cachedAt: number; strict: boolean }>(1000);
 const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a group is converted to topic mode

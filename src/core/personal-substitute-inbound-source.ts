@@ -1,6 +1,6 @@
 import type { LarkCapabilitiesProbe } from '../platform/lark-capabilities-client.js';
 import {
-  effectivePersonalSubstituteTriggerPrefixes,
+  effectivePersonalSubstituteSceneTriggerPrefixes,
   personalSubstituteInboundTransport,
   personalSubstituteTransport,
   type PersonalSubstituteGlobalConfig,
@@ -12,6 +12,7 @@ import type {
   ImUserBridgeInboundPollRequest,
   ImUserBridgeInboundPollResponse,
 } from './plugins/im-user-bridge/protocol.js';
+import { isValidEffectivePolicyPrefix } from './plugins/im-user-bridge/protocol.js';
 
 type Scene = ImUserBridgeInboundMessage['chatType'];
 type ReadCapabilities = Pick<LarkCapabilitiesProbe, 'readGroupAsUserSupported' | 'readP2pAsUserSupported'>;
@@ -28,7 +29,8 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
     readonly id: string,
     private readonly gateway: ImUserBridgeGateway,
     private readonly enabledPluginIds: readonly string[],
-    private readonly effectivePolicy?: ImUserBridgeEffectivePolicy,
+    readonly effectivePolicy?: ImUserBridgeEffectivePolicy,
+    readonly hasSelfChat = false,
   ) {}
 
   static async select(gateway: ImUserBridgeGateway, enabled: readonly string[], config: PersonalSubstituteGlobalConfig, signal: AbortSignal) {
@@ -38,7 +40,7 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
       && entry.capabilities.includes('inbound') && (!requireSend || entry.capabilities.includes('send')));
     if (ready.length !== 1) return { count: ready.length };
     return { count: 1, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
-      ready[0].policy ? pluginInboundPolicy(config) : undefined) };
+      ready[0].policy ? pluginInboundPolicy(config) : undefined, ready[0].policy?.hasSelfChat) };
   }
 
   async poll(request: ImUserBridgeInboundPollRequest, signal: AbortSignal) {
@@ -51,28 +53,43 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
 }
 
 type InboundPolicyConfig = Pick<PersonalSubstituteGlobalConfig,
-  'chatScope' | 'enableGroup' | 'enableDm' | 'dmScope' | 'chats' | 'excludedChats' | 'triggerPrefixes' | 'allowExternal'>;
+  'chatScope' | 'enableGroup' | 'enableDm' | 'chats' | 'excludedChats' | 'allowExternal'
+  | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'groupRequirePrefix' | 'dmRequirePrefix'>;
 
 export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectivePolicy {
   const openIds = (ids: string[] = []) => ids.filter(id => /^oc_[\w-]{1,251}$/.test(id));
   const groupScope = config.chatScope === 'allowlist' ? 'allowlist' : 'all_internal';
-  const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false ? 'disabled'
-    : (!config.dmScope || config.dmScope === 'inherit') && groupScope === 'allowlist' ? 'allowlist'
-      : config.dmScope ?? 'inherit';
-  // The shared list can only narrow both scenes when neither scene is open.
-  // Mixed scopes leave filtering to the host after the plugin polls, avoiding
-  // an empty/shared list accidentally dropping an all_internal DM or group.
-  const allowChatIds = groupScope === 'allowlist'
-    && dmScope !== 'all_internal_human' && dmScope !== 'disabled'
+  const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false
+    ? 'disabled' : 'all_internal_human';
+  // An open DM audience must not be narrowed by the shared group allowlist in
+  // the plugin. Host admission applies that same list to both scenes.
+  const allowChatIds = groupScope === 'allowlist' && dmScope === 'disabled'
     ? openIds(config.chats)
     : [];
+  // Historical strict-saved configs may contain the approval commands
+  // (/ok, /reject, /cancel) or other tokens the v1 wire parser rejects.
+  // Drop them at the policy boundary so one legacy value cannot make the
+  // whole long-poll request fail after upgrade. The host gate still reads the
+  // stored config; only the plugin subscription is sanitized.
+  const wirePrefixes = (values: readonly string[]) => values.filter(isValidEffectivePolicyPrefix);
+  const group = wirePrefixes(effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group'));
+  const dm = wirePrefixes(effectivePersonalSubstituteSceneTriggerPrefixes(config, 'p2p'));
+  const split = config.groupTriggerPrefixes !== undefined || config.dmTriggerPrefixes !== undefined;
   return {
     version: 1,
     groupScope: config.enableGroup === false ? 'disabled' : groupScope,
     dmScope,
     excludeChatIds: openIds(config.excludedChats),
-    triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(config),
-    ...(allowChatIds.length ? { allowChatIds } : {}),
+    allowChatIds,
+    // Older readers intersect their local list with this union. Send both
+    // overrides together so the other scene never inherits the union.
+    triggerPrefixes: [...new Set([
+      ...(config.enableGroup === false ? [] : group),
+      ...(config.enableDm === false ? [] : dm),
+    ])],
+    ...(split ? { groupTriggerPrefixes: group, dmTriggerPrefixes: dm } : {}),
+    groupRequirePrefix: group.length > 0 && config.groupRequirePrefix !== false,
+    dmRequirePrefix: dm.length > 0 && config.dmRequirePrefix !== false,
   };
 }
 

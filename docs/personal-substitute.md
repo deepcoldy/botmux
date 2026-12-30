@@ -4,15 +4,19 @@
 
 ## 快速配置
 
-在 Dashboard「全局设置 → AI 分身」选择目标 Bot、发送通道和收件来源，再配置触发规则。默认由插件收发，需要一个已认证、就绪且同时支持 `send` 和 `inbound` 的 `imUserBridge`。未就绪时可以保存关闭态配置。
+在 Dashboard「全局设置 → AI 分身」选择目标 Bot、发送通道和收件来源，再配置触发规则。此入口只负责**以本人身份代答**。默认由插件收发，需要一个已认证、就绪且同时支持 `send` 和 `inbound` 的 `imUserBridge`。未就绪时可以保存关闭态配置。
+
+团队公共 Bot，或平台未绑定、未开通 `im:message.send_as_user` 时，可改用目标 Bot 的「Bot 配置 → 群内代答（以 Bot 身份）」。将 Bot 拉入群后，它以自己的身份回复，不需要 `send_as_user`。平台探测提示区提供直达该 Bot「群内代答」区块的按钮；尚未选择目标 Bot 时链接落到 Bot 配置页。此跳转不会自动修改配置，也不会把运行中的本人身份代答降级为 Bot 身份。
+
+「自动跟随主人进新群」位于「高级选项」。它只是可选的实时接收覆盖增强；无 Bot 群可在完成群聊增量授权后自动补充轮询，不再要求为每个新群手动拉 Bot。
 
 ### 插件统一收件，平台以本人身份回复
 
-1. 群聊插件收件需给目标 Bot 启用一个已登录且支持 `inbound` 的插件，并将允许的群聊 ID 同时填入插件和分身白名单；平台模式的原生私聊不依赖此插件。
-2. 将发送通道 `transport` 设为 `platform`，绑定本人身份并确认平台的 `send_as_user` 授权。将收件来源 `inboundTransport` 设为 `plugin`，按需开启群聊和真人私聊。群内有无 Bot 都由插件接收分身消息；平台模式的真人私聊由私有 Bot 原生读取，未命中分身条件的直接 @Bot 和 Bot 私聊仍走原路。
-3. `auto` 的群聊仍需要恰好一个就绪插件，因为官方群聊读源暂未实现；平台模式的私聊由原生轮询独立处理。固定 `plugin` 只选择插件收件源，不会抢占已自动启用的原生私聊；显式 `platform` 会暂停插件/官方读源，但不替代 `enableDm` 的原生私聊开关。
+1. 群聊插件收件需给目标 Bot 启用一个已登录且支持 `inbound` 的插件，并将允许的群聊 ID 同时填入插件和分身白名单；平台模式的原生群聊/私聊不依赖此插件。
+2. 将发送通道 `transport` 设为 `platform`，绑定本人身份并确认平台的 `send_as_user` 授权。未显式固定收件来源时，平台模式自动启用原生群聊与真人私聊；未命中分身条件的直接 @Bot 和 Bot 私聊仍走原路。
+3. 未显式固定收件来源时，群聊无需手动选择“有 Bot / 无 Bot”模式：Bot 所在群走实时 WebSocket，无 Bot 群由私有 Bot 增量轮询补覆盖，二者按权威 Bot 群名单自动互斥并共享消息去重。显式 `auto` 或 `plugin` 的插件收件仍需恰好一个已就绪插件，其中 `plugin` 只选择插件收件源。平台模式仍独立轮询原生私聊：带前缀的内部私聊只由原生通道处理，只有同步了当前策略的插件可以补充接收免前缀提问。显式 `platform` 会暂停插件/官方读源，但不替代 `enableDm` 的原生私聊开关。
 
-收件来源选「跟随发送通道」会移除 `inboundTransport`，恢复原有行为。平台发送时只接收 Bot 所在群的 WS 消息，插件发送时仍需同一插件收发。更换收件来源不会改变发送通道。平台授权或发送失败时停止投递。
+收件来源选「跟随发送通道」会移除 `inboundTransport`，恢复默认行为。更换收件来源不会改变发送通道。平台授权或发送失败时停止投递。
 
 也可编辑 `~/.botmux/config.json`：
 
@@ -88,18 +92,31 @@
 ## 场景与会话范围
 
 - `enableGroup`：普通群与话题群，默认 `true`。
-- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。Bot 自身的私聊独立处理。
-- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
-- `dmScope` 省略或设为 `inherit` 时沿用群范围。配置文件也接受 `follow_chat_scope`。设为 `allowlist` 可单独限制私聊。
-- `owner_self_only` 要求开启私聊时在 `chats` 填写本人的自聊会话 ID，并由插件核验登录本人、发送者和会话对端三者一致。只凭本人发言无法触发。本人自聊仍须使用有效前缀，无需 @自己。
-- `all_internal_human` 允许已核验的本人自聊和内部同事主动发来的问题，需要插件收件、平台发送及完整前缀。主人发给同事的消息不会触发。未显式配置 Bot 策略时，旧版同事私聊仍走独立访客流程；目标 Bot 已显式配置时，以它的三档策略为准。普通只读查询可直接回答，敏感读取、写入等在分级审批下先向主人的 Bot 私聊发送审批卡。私聊文字 `/ok` 无效。
-- `chats`：`allowlist` 使用的会话 ID 列表。
-- `excludedChats`：硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
-- `topicGroups`：是否覆盖话题群，默认 `true`。
-- `topicActiveSessionTrigger`：已有活跃话题会话时是否仍允许个人替身触发，默认 `true`。
+- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。开启后覆盖已核验的本人自聊和内部同事私聊；外部联系人仍由 `allowExternal` 单独控制。Bot 自身的私聊独立处理。
+- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`，群聊与私聊统一应用。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
+- `chats`：`allowlist` 对群聊和私聊共用的会话 ID 白名单。
+- `excludedChats`：群聊和私聊共用的硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
+- 话题群与已有活跃会话的话题续聊始终开启。
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
 - `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
 - `disableControlCard`：是否关闭既有替身控制卡。
+
+## 有 Bot 群实时接收与无 Bot 群增量轮询
+
+平台发送通道下，启用全局分身与群聊、且未显式固定 `inboundTransport: "plugin"` 时，原生群聊链路自动生效，不需要再选择一种“群聊模式”：
+
+- 目标 Bot 已在群：由实时 WebSocket 接收。`PersonalSubstituteNativeGroupMembership` 以权威 Bot 群名单和 WebSocket 进退群事件维护成员状态。
+- 目标 Bot 不在群：由私有 Bot 使用机主用户态令牌增量读取群消息。Bot 后续入群/退群会切换接收路径，跨入口共用 `PersonalSubstituteMessageDedupLedger`，不会因路径交叠重复回复。
+- 下方「私有 Bot 群聊读取权限」的一键增量授权共请求 4 项零审批权限：`im:chat:read`、`im:message.p2p_msg:get_as_user`、`im:message.group_msg:get_as_user`、`im:message.reactions:write_only`，**不申请** `im:message.send_as_user`；最终回复仍复用中心平台的本人发送授权。缺少读取授权时不启动相应轮询，缺少发送授权时投递 fail-closed。
+- 「自动跟随主人进新群」已收进「高级选项」。它只增加 Bot 实时接收的覆盖范围，不是无 Bot 群轮询的前置条件。
+
+以下真实浏览器截图使用虚构 Bot、身份与权限数据，展示精简主面板、平台不支持 `send_as_user` 时的配置期回落入口，以及单 Bot「群内代答」的亮/暗色布局：
+
+| 场景 | 浅色 | 深色 |
+| --- | --- | --- |
+| AI 分身主面板（自动跟群已收进高级选项） | ![AI 分身主面板（浅色）](./assets/ai-twin-config-ia/ai-twin-main-light.png) | ![AI 分身主面板（深色）](./assets/ai-twin-config-ia/ai-twin-main-dark.png) |
+| 不支持 send_as_user 时的群内代答引导 | ![群内代答回落引导（浅色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-light.png) | ![群内代答回落引导（深色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-dark.png) |
+| 单 Bot 群内代答与旧配置迁移提示 | ![单 Bot 群内代答（浅色）](./assets/ai-twin-config-ia/bot-group-auto-reply-light.png) | ![单 Bot 群内代答（深色）](./assets/ai-twin-config-ia/bot-group-auto-reply-dark.png) |
 
 ## 私有 Bot 原生私聊
 
@@ -135,12 +152,14 @@
 轮询与投递语义：
 
 - 会话发现使用 `GET /open-apis/im/v1/chats`（用户态、`types=p2p`、活跃时间倒序），消息增量使用 `GET /open-apis/im/v1/messages`（`container_id_type=chat`、创建时间升序）。只接受明确标记为 `chat_mode=p2p` 且可确认内外部属性的会话；群聊绝不进入该链路。
-- 首次开启先持久化当前水位线，不回放历史私聊。新发现的既有单聊也从当前轮次起算。正常 daemon 重启会从持久化水位线继续；关闭原生私聊后再开启则建立新的无历史回放代际。`nativeP2pEpoch` 由服务端在启用、显式关闭 `enableDm`、切换 Bot 或机主时单调递增，浏览器不能回退它；配置读取异常只停止轮询，不会把游标当成已禁用状态删除。状态文件仅保存 Bot、机主、会话、消息 ID 和时间戳，权限为 `0600`，不保存正文或 token。
-- 消息先写入持久 pending 标记，再进入 daemon。原生回合的 Session/FIFO/opening 接单记录与该 Session 的 SQLite 写入同事务落入 `native_p2p_admissions`；若接单已提交而 cursor 尚未结算，恢复时只补游标，不重复执行 prompt。live-worker 回合固定串行，先把冻结输入写入 durable `queuedActivationTail` 并同事务登记 admission，再 promote 到 worker；worker 在 IPC 或提交回执前退出、或接单后收尾失败时，cursor 可凭已提交 admission 结算，输入由既有 FIFO 恢复。策略拒绝等确定未执行结果正常结算。明确没有接单记录才允许重投，读取失败则 fail-closed。
-- 当前只执行 `text` / `post` 文本回合；图片、文件、媒体及含这些附件的消息显式结算为不支持，不构造空 prompt。附件仍会经过回声抑制、owner presence、暂停与发送人门禁观察，本人发附件也会形成既有避让窗口。原生链路只让出同一范围内、符合触发条件的 Bot WebSocket 私聊候选，避免同一轮执行两次；未命中个人前缀的直接 Bot 私聊仍走原普通路由。即使 `dmRequirePrefix=false` 允许同事免前缀，机主自己发出的原生私聊也始终必须命中有效前缀，不会把机主与同事的普通聊天误触发为分身任务。
-- 原生 direct-P2P 沿用 legacy `replyMode`，其中 `thread` 按 `plain` 处理；`dmReplyMode` 只用于普通桥接私聊，不能覆盖原生选择。首次准入与 daemon 二次重验共用同一 reply planner。
-- 秒级查询重叠页由已结算消息 ID 去重，并与既有 `PersonalSubstituteMessageDedupLedger` 共同避免跨入口重复答复。活跃重叠窗口不会按容量淘汰证据；完整页链和发现链都持久化续页 token，且同一消息页链冻结原始 `start_time`，因此同秒超过两页或超过 200 个会话也能在后续轮次继续，不会反复停在同一页。续页 token 被供应商明确拒绝或响应无法继续时，只作废该 continuation 并从现有 watermark 重建查询，settled ID 与 pending 均保留。
-- 活跃期使用较短间隔，静默期逐步拉长（默认 1–15 秒）；429、5xx 和网络错误使用带抖动的有界指数退避（默认上限 60 秒）。每轮最多 2 页会话、16 个单聊、每个单聊 2 页消息，单轮串行执行。单个会话的普通 4xx 或入站失败按会话独立退避，不阻塞健康会话；全局限流、撤权、配置异常与停止仍会中止当前轮。停止或关闭设置会取消定时器和在途请求。
+- 首次获授权轮询时记录机主的起始水位，之后才发现的会话也从这个水位或更近的归档水位起算。daemon 重启沿用游标，关闭后重新启用则从新水位开始。启用、显式关闭 `enableDm`、切换 Bot 或机主时，服务端递增 `nativeP2pEpoch`，浏览器不能回退它。读取配置失败只暂停轮询，同一代的退避仍然有效。权限为 `0600` 的 JSON 文件保存标识、会话元数据、时间戳和分页状态，不保存消息正文或访问令牌。
+- 消息进入 daemon 前先标为 pending。原生回合接单时，Session、FIFO 或 opening 的写入与 `native_p2p_admissions` 在同一 SQLite 事务中提交。已有 worker 的输入先冻结并写入 `queuedActivationTail`，再串行发给 worker。即使 worker 在 IPC 或提交回执前退出，已有 FIFO 也能恢复已接单的输入。
+- 轮询器把已确定的处理结果（包括策略拒绝）写入 SQLite 的 `native_p2p_settlements`，然后更新 JSON 游标。恢复时若发现接单或结算记录，只补游标。两者均不存在才可重投，查询失败时停止处理。重启后旧投递才完成时，保留结算记录，旧轮次不会把消息 ID 或续页标记写入新游标。
+- 当前只执行 `text` / `post` 文本回合；图片、文件、媒体及含这些附件的消息显式结算为不支持，不构造空 prompt。附件仍会经过回声抑制、owner presence、暂停与发送人门禁观察，本人发附件也会形成既有避让窗口。原生链路只让出同一范围内、符合触发条件的 Bot WebSocket 私聊候选，避免同一轮执行两次；未命中个人前缀的直接 Bot 私聊仍走原普通路由。原生私聊要求本人和同事都带有效前缀，避免将普通聊天误作提问。
+- 原生 direct-P2P 沿用 legacy `replyMode`，其中 `thread` 按 `plain` 处理；`dmReplyMode` 只用于普通桥接私聊，不能覆盖原生选择。直达私聊始终以 `chatId` 作为会话锚点：不带 root 的普通追问以及带引用/回复标记的追问都续用同一 chat 会话，daemon 重启后也一样；只有明确的 `chatMode=topic` 才按话题根隔离。只读/主客分权仍使用各自 lane，不改变直达私聊的续聊范围。首次准入与 daemon 二次重验共用同一 reply planner。
+- 消息分页会保存续页标记并固定原始 `start_time`。标记失效时只重置续页进度，保留 pending 和已结算的消息 ID。查询末尾的重叠秒按消息 ID 去重，跨入口复用 `PersonalSubstituteMessageDedupLedger`。每位机主通常保留 200 个 JSON 游标，未完成的工作和当前活跃窗口可临时超出上限。淘汰前先在 SQLite 归档会话水位和剩余的结算 ID。
+- 每轮从活跃度最高的会话首页开始，符合条件的单聊不足 20 个时最多补一页。每轮串行读取最多 20 个单聊，每个单聊最多两页消息。仍在候选中的会话等到实际尝试读取才离开等候队列。单个会话退避时不占名额。恢复中断任务时，若遇到全局限流或网络请求重试耗尽，本轮立即结束。下次有可读的普通活跃会话时先读一个。同一份配置暂时读不到时，保留未读次序和这次优先机会。
+- 正常轮询间隔默认为 1–15 秒，空闲时逐渐拉长。限流、服务端错误和网络故障使用带抖动的指数退避，默认上限 60 秒。普通单聊请求失败或入站失败只影响该会话。全局限流、撤权、配置异常和停止会中止本轮，关闭时取消定时器和在途请求。
 - 缺少私有 Bot 的读取/表情权限时不解析 token、不请求 OpenAPI；平台模式缺少中心平台 `send_as_user` 授权时，最终发送同样 fail-closed。供应商明确拒绝或撤权后停止供应商轮询，直到本机授权状态变化。不会静默形成重试风暴，也不会退化为 Bot 或其他用户身份。
 - 复用 `ownerPresencePauseMinutes`、手动暂停、只读/主客分权与独立会话 lane。中心平台或私有 Bot 代发前都会按目标私有 Bot 的 `larkAppId`、会话、正文指纹与机主身份登记回声证据；证据无法持久化时，原生回合在任何 payload 类型下都于 provider POST 前失败，绝不带着回声回环风险继续发送。轮询器读回时在触发前拦截，本人亲自发言仍按原规则形成避让窗口。
 - 不发送 Bot 流式卡、进度状态卡或替身控制卡。`nativeP2pReactionReceipts !== false` 时，开始处理会继续使用私有 Bot 的本人 token 贴 `nativeP2pReactionEmoji`（默认 `Get`），完成后仅撤掉处理中表情；即使最终答复改走平台也不会误用插件反应网关。贴/撤失败只记录日志，不阻断正文。最终答复默认按 Markdown 富文本 `post` 以本人身份引用回复，平台模式由 `owner-platform-send.ts` 发送，插件原生模式由 `owner-bot-user-send.ts` 发送。标题、表格与中文标点邻接的加粗先转换为飞书可渲染形式，配置签名时末尾附独立引用块；裸 `<at>` 文本会被中和。超出 post 限制时复用既有 text 降级，并登记与实际请求体一致的持久回声证据，不会转成当前原生链路不支持的 `reply.md` 附件。
@@ -154,7 +173,7 @@
 
 ## 回复格式与进度提醒
 
-插件或私有 Bot 原生收件、平台以本人身份回复时，已核验的内部会话可对匹配 `triggerPrefixes` 的请求使用以下设置；原生私聊的合规免前缀回合也沿用同一默认格式。更换前缀无需更换格式。本人自聊直接回答，发送前会清理多余的代答前缀和裸提及标签，按配置统一署名。
+平台以本人身份回复时，以下设置适用于原生收件和已核验的插件提问，包括按策略允许的免前缀请求。本人自聊直接回答，发送前会清理多余的代答前缀和裸提及标签，按配置统一署名。
 
 默认回复格式在浅色与深色主题下的实际渲染：
 
@@ -176,18 +195,18 @@
 
 交给模型的正文为 `这个问题怎么回答？`，不包含 `/ai`。前缀按完整首 token 匹配，`/ai` 不会匹配 `/aix` 或 `/ai-pause`。剥离只发生在模型输入车道；`/ai /stop` 不会变成管理命令。
 
-插件收件并由平台回复时，在范围内的内部群里，绑定本人可以直接发送 `/ai 问题`。Bot WS 为这类请求让路，显式 @Bot 仍按 Bot 消息处理。开放所有内部群时，其他成员须 @本人并带完整前缀。插件提供的会话范围只会进一步收窄核心策略，详见[桥接协议](plugin-im-user-bridge.md)。
+插件收件并由平台回复时，在范围内的内部群里，绑定本人可以直接发送 `/ai 问题`。Bot WebSocket 会为插件提问让路，显式 @Bot 仍按 Bot 消息处理。开放所有内部群时，其他成员默认须在开头真实 @本人并带完整前缀。免前缀提问仍须在内部群开头真实 @本人。旧插件仅匹配共有前缀，按场景独立改词和免前缀收件需要支持[新策略字段](plugin-im-user-bridge.md)的插件。
 
 平台代发在发出请求前按来源消息和投递阶段记账。重放成功投递时复用已存回执。超时、断连、服务端错误或进程中断导致结果不明时，先核对原会话，系统不会自动二发或更换通道。可选的用户状态表情只撤回本轮持有回执的 `OnIt`，确认终稿送达后才标记 `DONE`。
 
 - `requireMention`：群聊是否必须 @本人，默认 `true`。设为 `false` 后可由前缀单独触发。
-- `triggerPrefixes`：默认 `['/ai', '!ai']`；Dashboard 支持逗号或空格分隔。不得与内置管理命令、`/substitute`、暂停/恢复口令冲突。**显式保存为空数组 `[]` 表示不要求触发前缀**：此时 `groupRequirePrefix` / `dmRequirePrefix` 暂不生效（偏好仍保留，重新填入前缀后自动恢复），群聊的 `requireMention`、白/黑名单、发送人过滤、关键词与在场暂停等门禁依旧生效；配置中完全省略该字段时沿用默认前缀。
+- `triggerPrefixes` 默认使用 `['/ai', '!ai']`，支持逗号或空格分隔。不得与内置命令、`/substitute`、`/ok`、`/reject`、`/cancel`、暂停或恢复口令冲突。显式保存 `[]` 会停用对应的强制前缀开关，重新填入后恢复原偏好。省略时保留默认前缀。
 - `groupTriggerPrefixes` / `dmTriggerPrefixes`：分别覆盖群聊与私聊的独立前缀列表；显式 `[]` 只放宽对应场景。未填写拆分字段的旧配置逐场景回退到 `triggerPrefixes`，行为不变。
 - `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
-- `dmRequirePrefix`：私聊是否必须有前缀，默认 `true`。
+- `dmRequirePrefix` 默认开启。插件收件、平台回复时，清空私聊前缀或关闭强制开关，允许内部同事在提供匹配的 `p2pPeer` 身份证明后直接提问。本人发给同事的普通消息不能据此触发。自聊还要求插件已绑定自聊 ID、允许本人提问，两端使用相同的固定单行签名。普通笔记也可能触发，斜杠开头的自聊文本、暂停或恢复口令、审批命令和签名回显不会触发。
+- 插件免前缀提问仅限内部会话，须关闭 `allowExternal`。缺少同步策略、身份不符、转发或带附件的消息均不受理。会话范围、发送人、暂停、正文关键词和访客审批规则仍生效。关键词匹配会去掉开头的提及和触发前缀。
 - `keywords`：可选的大小写不敏感关键词子串过滤，语义与既有替身关键词一致。
-- `ownerCommandChats` 默认空。限平台通道的只读代答或主客分权，需配置单个本人目标及其应用内 open ID。列入的群内，本人可用 `!`、`！`、`!!` 或 `！！` 加任意指令（两个叹号可混用全半角，也可用空格隔开），无需 @自己，也不受本人活跃暂停限制。手动暂停和群范围仍有效。其他成员的触发条件保持不变。
-- `trustedSenderOpenIds`：可信发送者可免前缀；若 `requireMention=true`，仍必须 @本人。它不绕过权限、只读、黑名单或外群边界。
+- `trustedSenderOpenIds` 和值班窗口允许 Bot WebSocket 路径放宽普通前缀限制，仍受提及要求、权限、只读、黑名单和外部会话限制。插件收件、平台回复时，两者均不能绕过场景强制前缀。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。
 - `ignoreMentionsBetweenTargets`：抑制配置对象之间的互触发。
 
@@ -208,7 +227,7 @@
 }
 ```
 
-- 值守期间可分别允许「群里 @本人免前缀」与「私聊免前缀」。`until` 是 epoch 毫秒；到达该时刻后，下一条消息自动恢复常规门控，不需要重启。
+- 在 Bot WebSocket 路径上，值守期间可分别允许「群里 @本人免前缀」与「私聊免前缀」。`until` 是 epoch 毫秒；到达该时刻后，下一条消息自动恢复常规门控，不需要重启。
 - `ownerPresencePauseMinutes=0`（默认）关闭主人发言静默。大于 0 时，本人在某会话发言后，该会话静默指定分钟数。记录使用原事件时间，历史补扫不会制造新的静默窗口。
 - `explicitPrefixBypassesPresencePause=true`（默认）允许他人在静默窗口内用明确触发（群聊为 @本人 + 前缀）唤起；它**不能**绕过手动暂停、黑名单、权限或外群规则。
 - `pauseCommand` / `resumeCommand` 可选且需精确匹配。只有配置目标本人且具备既有操作权限时才生效；暂停按 Bot + 会话持久化，显式前缀也不能绕过。恢复只解除手动暂停，不清除主人发言时间或其它规则。

@@ -818,6 +818,151 @@ describe('buildFollowUpContent', () => {
     expect(buildFollowUpContent('hello', SESSION_ID)).not.toContain('<custom_prompt>');
   });
 
+  function substituteXmlBlock(content: string, tag: 'substitute_trigger' | 'substitute_policy'): string {
+    const open = `<${tag}>`;
+    const start = content.indexOf(open);
+    if (start < 0) return '';
+    const close = `</${tag}>`;
+    const end = content.indexOf(close, start);
+    return content.slice(start, end < 0 ? undefined : end + close.length);
+  }
+
+  function personalTrigger(
+    chatType: 'p2p' | 'group',
+    ownerSendSignature: string | undefined,
+    extra: Record<string, unknown> = {},
+  ) {
+    return {
+      target: { name: 'Owner', openId: 'ou_owner' },
+      // A stale per-bot disclosure value must be ignored on the personal path.
+      disclosure: 'prefix' as const,
+      personalSubstitute: true as const,
+      ownerPolicy: {
+        personal: true as const,
+        transport: 'platform' as const,
+        ...(ownerSendSignature !== undefined ? { ownerSendSignature } : {}),
+        personalOwner: { openId: 'ou_owner' },
+        personalBridge: {
+          providerChatId: chatType === 'p2p' ? 'oc_dm' : 'oc_group',
+          source: {
+            chatType,
+            messageId: 'om_1',
+            internal: true as const,
+            senderOpenId: 'ou_colleague',
+            ...extra,
+          },
+        },
+      },
+    };
+  }
+
+  it.each([
+    ['colleague DM', 'p2p'],
+    ['group chat', 'group'],
+  ] as const)(
+    'renders personal substitute with an explicit empty signature as disclosure none (%s)',
+    (_label, chatType) => {
+      const trigger = personalTrigger(chatType, '');
+      const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+      const triggerBlock = substituteXmlBlock(content, 'substitute_trigger');
+      expect(triggerBlock).toContain('<disclosure>none</disclosure>');
+      expect(triggerBlock).not.toContain('<disclosure>prefix</disclosure>');
+      expect(triggerBlock).not.toContain('clearly disclose that you are answering for them');
+      expect(triggerBlock).toContain('答案正文');
+      expect(triggerBlock).not.toContain('系统会自动附加');
+
+      const opening = buildNewTopicPrompt(
+        'hello', SESSION_ID, 'codex', undefined, undefined, undefined,
+        undefined, undefined, undefined, 'zh', undefined,
+        { larkAppId: 'app_test', substituteTrigger: trigger },
+      );
+      const openingBlock = substituteXmlBlock(opening, 'substitute_trigger');
+      expect(openingBlock).toContain('<disclosure>none</disclosure>');
+      expect(openingBlock).not.toContain('clearly disclose');
+
+      const codex = buildFollowUpCliInput('hello', SESSION_ID, {
+        cliId: 'codex-app', substituteTrigger: trigger,
+      });
+      const policyValue = codex.codexAppInput?.additionalContext?.botmux_substitute_policy?.value ?? '';
+      const policyBlock = substituteXmlBlock(policyValue, 'substitute_policy');
+      expect(policyBlock).toContain('<match>personal_global_trigger</match>');
+      expect(policyBlock).toContain('<disclosure>none</disclosure>');
+      expect(policyBlock).not.toContain('clearly disclose that you are answering for them');
+      expect(policyBlock).toContain('答案正文');
+    },
+  );
+
+  it('keeps the automatic signature hint for a non-empty personal signature', () => {
+    const trigger = personalTrigger('group', '— AI signature');
+    const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+    const block = substituteXmlBlock(content, 'substitute_trigger');
+    expect(block).toContain('<disclosure>none</disclosure>');
+    expect(block).toContain('系统会自动附加统一的 AI 署名');
+  });
+
+  it('keeps the self-chat hint and suppresses the signature hint for an unsigned self DM', () => {
+    const trigger = personalTrigger('p2p', '', { ownerSelfChat: true });
+    // The helper's source sender is the colleague; the self-chat predicate
+    // matches it against the frozen personal owner.
+    trigger.ownerPolicy.personalOwner = { openId: 'ou_colleague' };
+    const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+    const block = substituteXmlBlock(content, 'substitute_trigger');
+    expect(block).toContain('<disclosure>none</disclosure>');
+    expect(block).toContain('主人本人在自聊中直接向你提问');
+    expect(block).not.toContain('系统会自动附加');
+    // Self-chat target identity stays out of the model view.
+    expect(block).not.toContain('ou_colleague');
+  });
+
+  it.each([
+    ['prefix', 'clearly disclose that you are answering for them.'],
+    ['none', 'Answer on behalf of that target when appropriate.'],
+  ] as const)('preserves legacy single-Bot substitute disclosure=%s behavior', (disclosure, sentence) => {
+    const trigger = { target: { openId: 'ou_owner' }, disclosure };
+    const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+    const triggerBlock = substituteXmlBlock(content, 'substitute_trigger');
+    expect(triggerBlock).toContain(`<disclosure>${disclosure}</disclosure>`);
+    expect(triggerBlock).toContain(sentence);
+
+    const codex = buildFollowUpCliInput('hello', SESSION_ID, {
+      cliId: 'codex-app', substituteTrigger: trigger,
+    });
+    const policyValue = codex.codexAppInput?.additionalContext?.botmux_substitute_policy?.value ?? '';
+    const policyBlock = substituteXmlBlock(policyValue, 'substitute_policy');
+    expect(policyBlock).toContain(`<match>configured_target_mention</match>`);
+    expect(policyBlock).toContain(`<disclosure>${disclosure}</disclosure>`);
+    expect(policyBlock).toContain(sentence);
+  });
+
+  it.each([
+    ['ingress flag without frozen policy', { personalSubstitute: true as const }],
+    ['frozen personal policy without ingress flag', {
+      ownerPolicy: { personal: true as const, ownerSendSignature: '' },
+    }],
+  ] as const)('never falls back to legacy disclosure for %s', (_label, personalShape) => {
+    const trigger = {
+      target: { openId: 'ou_owner' },
+      disclosure: 'prefix' as const,
+      ...personalShape,
+    };
+    const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+    const triggerBlock = substituteXmlBlock(content, 'substitute_trigger');
+    expect(triggerBlock).toContain('<disclosure>none</disclosure>');
+    // The body rule must also be emitted for a synthetic flag-only trigger
+    // without a frozen policy (the fallback instruction branch).
+    expect(triggerBlock).toContain('答案正文');
+    expect(triggerBlock).not.toContain('clearly disclose that you are answering for them');
+
+    const codex = buildFollowUpCliInput('hello', SESSION_ID, {
+      cliId: 'codex-app', substituteTrigger: trigger,
+    });
+    const policyValue = codex.codexAppInput?.additionalContext?.botmux_substitute_policy?.value ?? '';
+    const policyBlock = substituteXmlBlock(policyValue, 'substitute_policy');
+    expect(policyBlock).toContain('<disclosure>none</disclosure>');
+    expect(policyBlock).toContain('答案正文');
+    expect(policyBlock).not.toContain('clearly disclose that you are answering for them');
+  });
+
   it('places stable reminder before follow-up user content and omits redundant tags for codex', () => {
     const content = buildFollowUpContent('hello', SESSION_ID, {
       cliId: 'codex',

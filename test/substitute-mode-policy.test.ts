@@ -14,14 +14,14 @@ import type { PluginRegistryFile } from '../src/core/plugins/types.js';
 const base = { enabled: true, targets: [{ openId: 'ou_owner' }] };
 
 describe('substitute mode security configuration', () => {
-  it('keeps legacy defaults unchanged and persists only explicit opt-ins', () => {
+  it('keeps default disclosure and persists only explicit opt-ins', () => {
     expect(normalizeSubstituteMode(base)).toEqual({
       enabled: true,
       targets: [{ openId: 'ou_owner' }],
       disclosure: 'prefix',
-      topicGroups: true,
-      topicActiveSessionTrigger: true,
     });
+    expect(normalizeSubstituteMode({ ...base, topicGroups: false, topicActiveSessionTrigger: false }))
+      .toEqual(normalizeSubstituteMode(base));
     expect(normalizeSubstituteMode({
       ...base,
       replyAsOwner: true,
@@ -177,5 +177,100 @@ describe('substitute chat trust cache', () => {
       fetchFacts: vi.fn().mockResolvedValue({ external: true, mode: 'group' }),
     });
     await expect(resolve('cli_app', 'oc_external')).resolves.toEqual({ external: true, trust: 'external' });
+  });
+
+  it('forceRefresh bypasses fresh internal proof and publishes the newer result', async () => {
+    const fetchFacts = vi.fn()
+      .mockResolvedValueOnce({ external: false, mode: 'group' })
+      .mockResolvedValueOnce({ external: true, mode: 'group' });
+    const resolve = createSubstituteChatTrustResolver({ fetchFacts, now: () => 0, warn: vi.fn() });
+    await expect(resolve('cli_app', 'oc_chat')).resolves.toEqual({ external: false, trust: 'internal' });
+    await expect(resolve('cli_app', 'oc_chat', { forceRefresh: true })).resolves.toEqual({ external: true, trust: 'external' });
+    await expect(resolve('cli_app', 'oc_chat')).resolves.toEqual({ external: true, trust: 'external' });
+    expect(fetchFacts).toHaveBeenCalledTimes(2);
+  });
+
+  it('ordinary callers wait for an in-flight forced refresh instead of using older cached proof', async () => {
+    let releaseForced!: (facts: { external: boolean; mode: 'group' }) => void;
+    const fetchFacts = vi.fn()
+      .mockResolvedValueOnce({ external: false, mode: 'group' })
+      .mockImplementationOnce(() => new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseForced = resolve; }));
+    const resolve = createSubstituteChatTrustResolver({ fetchFacts, now: () => 0, warn: vi.fn() });
+    await expect(resolve('cli_app', 'oc_chat')).resolves.toEqual({ external: false, trust: 'internal' });
+    const forced = resolve('cli_app', 'oc_chat', { forceRefresh: true });
+    const ordinary = resolve('cli_app', 'oc_chat');
+    releaseForced({ external: true, mode: 'group' });
+    await expect(forced).resolves.toEqual({ external: true, trust: 'external' });
+    await expect(ordinary).resolves.toEqual({ external: true, trust: 'external' });
+  });
+
+  it('returns the latest forced result to ordinary callers on both sides of the refresh', async () => {
+    let releaseEarly!: (facts: { external: boolean; mode: 'group' }) => void;
+    let releaseForced!: (facts: { external: boolean; mode: 'group' }) => void;
+    const fetchFacts = vi.fn()
+      .mockImplementationOnce(() => new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseEarly = resolve; }))
+      .mockImplementationOnce(() => new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseForced = resolve; }));
+    const resolve = createSubstituteChatTrustResolver({ fetchFacts, now: () => 0, warn: vi.fn() });
+    const early = resolve('cli_app', 'oc_chat');
+    const fresh = resolve('cli_app', 'oc_chat', { forceRefresh: true });
+    const afterForce = resolve('cli_app', 'oc_chat');
+    expect(fetchFacts).toHaveBeenCalledTimes(2);
+    releaseForced({ external: true, mode: 'group' });
+    await expect(fresh).resolves.toEqual({ external: true, trust: 'external' });
+    releaseEarly({ external: false, mode: 'group' });
+    await expect(early).resolves.toEqual({ external: true, trust: 'external' });
+    await expect(afterForce).resolves.toEqual({ external: true, trust: 'external' });
+    await expect(resolve('cli_app', 'oc_chat')).resolves.toEqual({ external: true, trust: 'external' });
+    expect(fetchFacts).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns the newer result to an older forced caller when requests finish out of order', async () => {
+    let releaseOlder!: (facts: { external: boolean; mode: 'group' }) => void;
+    let releaseNewer!: (facts: { external: boolean; mode: 'group' }) => void;
+    const fetchFacts = vi.fn()
+      .mockImplementationOnce(() => new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseOlder = resolve; }))
+      .mockImplementationOnce(() => new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseNewer = resolve; }));
+    const resolve = createSubstituteChatTrustResolver({ fetchFacts, now: () => 0, warn: vi.fn() });
+    const older = resolve('cli_app', 'oc_chat', { forceRefresh: true });
+    const newer = resolve('cli_app', 'oc_chat', { forceRefresh: true });
+    releaseNewer({ external: true, mode: 'group' });
+    await expect(newer).resolves.toEqual({ external: true, trust: 'external' });
+    releaseOlder({ external: false, mode: 'group' });
+    await expect(older).resolves.toEqual({ external: true, trust: 'external' });
+    await expect(resolve('cli_app', 'oc_chat')).resolves.toEqual({ external: true, trust: 'external' });
+  });
+
+  it('evicts cache and request together across the old-request/new-cache capacity interleaving', async () => {
+    const target = 'oc_capacity_target';
+    let targetCalls = 0;
+    let releaseEarly!: (facts: { external: boolean; mode: 'group' }) => void;
+    let releaseForced!: (facts: { external: boolean; mode: 'group' }) => void;
+    const fetchFacts = vi.fn((_appId: string, chatId: string) => {
+      if (chatId !== target) return Promise.resolve({ external: false, mode: 'group' as const });
+      targetCalls += 1;
+      if (targetCalls === 1) {
+        return new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseEarly = resolve; });
+      }
+      if (targetCalls === 2) {
+        return new Promise<{ external: boolean; mode: 'group' }>(resolve => { releaseForced = resolve; });
+      }
+      return Promise.resolve({ external: true, mode: 'group' as const });
+    });
+    const resolve = createSubstituteChatTrustResolver({ fetchFacts, now: () => 0, warn: vi.fn() });
+
+    const early = resolve('cli_app', target);
+    for (let index = 0; index < 999; index += 1) {
+      await resolve('cli_app', `oc_other_${index}`);
+    }
+    releaseEarly({ external: false, mode: 'group' });
+    await expect(early).resolves.toEqual({ external: false, trust: 'internal' });
+
+    const forced = resolve('cli_app', target, { forceRefresh: true });
+    await resolve('cli_app', 'oc_capacity_overflow');
+    const duringForced = resolve('cli_app', target);
+    await expect(duringForced).resolves.toEqual({ external: true, trust: 'external' });
+    releaseForced({ external: true, mode: 'group' });
+    await expect(forced).resolves.toEqual({ external: true, trust: 'external' });
+    await expect(resolve('cli_app', target)).resolves.toEqual({ external: true, trust: 'external' });
   });
 });

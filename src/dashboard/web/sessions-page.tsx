@@ -149,6 +149,8 @@ import {
   type UserBridgeInfo,
   type UserBridgeReplyTarget,
 } from './session-history/UserBridgeComposer.js';
+import { NativeOwnerSendPanel } from './session-history/NativeOwnerSendPanel.js';
+import type { NativeOwnerDraftSource } from './session-history/native-owner-draft.js';
 
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
 import { useAssistantNotes, usePrivateHistory } from './session-history/AssistantComposer.js';
@@ -1246,6 +1248,7 @@ export function HistoryModal(props: {
   messageAction?: (messageId?: string) => React.ReactNode;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
+  onUseAsOwnerDraft?: (draft: NativeOwnerDraftSource) => void;
   onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element {
@@ -1354,6 +1357,7 @@ export function HistoryModal(props: {
                 initialPinVersion={initialPinVersion}
                 userBridge={props.userBridge}
                 onReply={props.onReply}
+                onUseAsOwnerDraft={props.onUseAsOwnerDraft}
                 onReactionsChange={props.onReactionsChange}
                 onRefreshHistory={props.onRefreshHistory}
               />
@@ -2559,6 +2563,7 @@ export function SessionsPage(): React.JSX.Element {
   } = useSessionHistoryState();
   const closeHistoryModal = useCallback(() => {
     resetHistoryModal();
+    setNativeOwnerDraft(null);
     setAssistantLinkId(null);
     clearHashQueryParam('history');
   }, [resetHistoryModal]);
@@ -2578,6 +2583,7 @@ export function SessionsPage(): React.JSX.Element {
     bridge: UserBridgeInfo | null;
   } | null>(null);
   const [historyReplyTarget, setHistoryReplyTarget] = useState<UserBridgeReplyTarget | null>(null);
+  const [nativeOwnerDraft, setNativeOwnerDraft] = useState<NativeOwnerDraftSource | null>(null);
   const historySessionId = historyState?.sessionId;
   const handleHistoryReactionsChange = useCallback((messageId: string, reactions: HistoryReaction[]): void => {
     if (historySessionId) updateHistoryReactions(historySessionId, messageId, reactions);
@@ -2587,6 +2593,7 @@ export function SessionsPage(): React.JSX.Element {
   ), [historySessionId, refreshHistoryModal]);
   useEffect(() => {
     setHistoryReplyTarget(null);
+    setNativeOwnerDraft(null);
   }, [historySessionId]);
   const handleHistoryBridgeChange = useCallback((bridge: UserBridgeInfo | null) => {
     if (!bridge || !historySessionId) {
@@ -2782,6 +2789,13 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const canUseNativeOwnerDraft = Boolean(
+    ui.hostTerminal
+    && historyRow
+    && !isWecomSource(historyRow)
+    && !historyRow.apiOnly
+    && !historyState?.accessError,
+  );
   const isAssistantLink = historyState !== null && assistantLinkId === historyState.sessionId;
   // hostTerminal (legacy owner) is an authoritative fallback: if the
   // /api/workbench/capabilities probe transiently fails and leaves the parsed
@@ -3685,6 +3699,7 @@ export function SessionsPage(): React.JSX.Element {
         state={historyWithNotes}
         userBridge={historyState && historyBridge?.sessionId === historyState.sessionId ? historyBridge.bridge : null}
         onReply={setHistoryReplyTarget}
+        onUseAsOwnerDraft={canUseNativeOwnerDraft ? setNativeOwnerDraft : undefined}
         onReactionsChange={handleHistoryReactionsChange}
         onRefreshHistory={historySessionId ? refreshActiveHistory : undefined}
         messageAction={id => {
@@ -3705,6 +3720,16 @@ export function SessionsPage(): React.JSX.Element {
         onLoadMore={loadMoreSessionHistory}
         footer={historyState ? (<>
           {assistantNotes?.error && <div role="status">{assistantNotes.error}</div>}
+          {canUseNativeOwnerDraft && nativeOwnerDraft ? (
+            <NativeOwnerSendPanel
+              sessionId={historyState.sessionId}
+              appId={historyRow?.larkAppId}
+              draft={nativeOwnerDraft}
+              onClose={() => setNativeOwnerDraft(null)}
+              onNavigateSettings={closeHistoryModal}
+              onSent={() => refreshHistoryModal(historyState.sessionId)}
+            />
+          ) : null}
           <UserBridgeComposer
             sessionId={historyState.sessionId}
             open={!!historyState}

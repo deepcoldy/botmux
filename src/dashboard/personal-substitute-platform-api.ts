@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { BotConfig } from '../bot-registry.js';
-import { isPersonalSubstituteDmScope, type PersonalSubstituteGlobalConfig } from '../core/personal-substitute-config.js';
+import type { PersonalSubstituteGlobalConfig } from '../core/personal-substitute-config.js';
 import { PlatformReadInboundSource } from '../core/personal-substitute-inbound-source.js';
 import type { PlatformBinding } from '../platform/binding.js';
 import {
@@ -8,12 +8,13 @@ import {
   probeLarkCapabilities,
   type LarkCapabilitiesProbe,
 } from '../platform/lark-capabilities-client.js';
+import { evaluateNativeOwnerSendGate } from '../core/native-owner-send-policy.js';
 import { jsonRes } from './http.js';
 import { isLegacyDashboardHostAdmin, type DashboardRequestIdentity } from './request-identity.js';
 
 export interface PersonalSubstitutePlatformApiDeps {
   readPersonal(): PersonalSubstituteGlobalConfig | undefined;
-  loadBot(appId: string): Pick<BotConfig, 'larkAppId' | 'apiOnly' | 'larkTransport' | 'ownerGroupFollow' | 'substituteMode'> | undefined;
+  loadBot(appId: string): Pick<BotConfig, 'larkAppId' | 'apiOnly' | 'larkTransport' | 'ownerGroupFollow' | 'substituteMode' | 'nativeOwnerSendEnabled'> | undefined;
   readBinding(platformUrl?: string): Pick<PlatformBinding, 'platformUrl' | 'machineToken' | 'machineId'> | null;
   probe: typeof probeLarkCapabilities;
 }
@@ -29,7 +30,7 @@ export interface PersonalSubstitutePlatformStatus {
 
 export type PersonalSubstitutePlatformQuery =
   | { ok: true; value: PersonalSubstitutePlatformStatus }
-  | { ok: false; error: 'personalSubstitute_target_required' | 'personalSubstitute_target_unknown' | 'personalSubstitute_platform_unavailable' };
+  | { ok: false; error: 'personalSubstitute_target_required' | 'personalSubstitute_target_unknown' | 'personalSubstitute_platform_unavailable' | 'native_owner_send_disabled' };
 
 /** Enabling the platform transport is a live capability assertion. Plugin and
  * disabled drafts never need platform network access. */
@@ -37,10 +38,13 @@ export async function validatePersonalSubstitutePlatformConfig(
   config: PersonalSubstituteGlobalConfig,
   deps: PersonalSubstitutePlatformApiDeps,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (config.dmScope !== undefined && !isPersonalSubstituteDmScope(config.dmScope)) {
-    return { ok: false, error: 'invalid_personalSubstitute_dmScope' };
-  }
   if (config.enabled !== true || config.transport !== 'platform') return { ok: true };
+  if (config.targetBotAppId) {
+    const targetBot = deps.loadBot(config.targetBotAppId);
+    if (targetBot && !evaluateNativeOwnerSendGate(targetBot, 'personal_substitute_platform').allowed) {
+      return { ok: false, error: 'native_owner_send_disabled' };
+    }
+  }
   const result = await queryPersonalSubstitutePlatformStatus(config, {}, deps);
   if (!result.ok) return result;
   const probe = result.value.platform;
@@ -68,6 +72,9 @@ export async function queryPersonalSubstitutePlatformStatus(
   if (!/^cli_[a-z0-9]+$/.test(appId)) return { ok: false, error: 'personalSubstitute_target_required' };
   const bot = deps.loadBot(appId);
   if (!bot || bot.apiOnly === true) return { ok: false, error: 'personalSubstitute_target_unknown' };
+  if (!evaluateNativeOwnerSendGate(bot, 'personal_substitute_platform').allowed) {
+    return { ok: false, error: 'native_owner_send_disabled' };
+  }
   const rawOwnerIds = options.unionIds ?? (config?.targets ?? bot.substituteMode?.targets ?? [])
     .map(target => target.appId ? '' : target.unionId?.trim() ?? '');
   const ownerIdentityComplete = rawOwnerIds.length > 0
@@ -139,7 +146,7 @@ export async function handlePersonalSubstitutePlatformStatusApi(
     ...(url.searchParams.has('unionId') ? { unionIds: url.searchParams.getAll('unionId') } : {}),
   }, deps);
   if (!result.ok) {
-    jsonRes(res, 400, result);
+    jsonRes(res, result.error === 'native_owner_send_disabled' ? 403 : 400, result);
     return true;
   }
   jsonRes(res, 200, { ok: true, ...result.value });

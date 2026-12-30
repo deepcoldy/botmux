@@ -69,32 +69,34 @@ type Switches = {
   readOnlyTools?: boolean;
   effectiveGuestToolPolicy?: 'off' | 'readonly' | 'tiered';
   targetBotAppId?: string | null;
-  dmScope?: 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
   enableDm?: boolean;
 };
 
 /** Audience expansion is independent of the selected tool mode. Opening every
  * internal human DM needs consent even when those guests remain read-only. */
 export function widensPersonalSubstituteAudience(before: Switches, after: Switches): boolean {
-  if (after.enabled !== true || after.enableDm === false || after.dmScope !== 'all_internal_human') return false;
+  if (after.enabled !== true || after.enableDm === false) return false;
   return before.enabled !== true || before.enableDm === false
-    || before.dmScope !== 'all_internal_human' || before.targetBotAppId !== after.targetBotAppId;
+    || before.targetBotAppId !== after.targetBotAppId;
 }
 
 export function loosensGuestAccess(before: Switches, after: Switches): boolean {
   if (after.enabled !== true) return false;
   const beforeAnyTiered = before.effectiveGuestToolPolicy !== undefined
     ? before.effectiveGuestToolPolicy === 'tiered'
-    : before.tieredAccessEnabled || (before.enableDm !== false && before.dmScope === 'all_internal_human');
+    : before.tieredAccessEnabled || before.enableDm !== false;
   const afterAnyTiered = after.effectiveGuestToolPolicy !== undefined
     ? after.effectiveGuestToolPolicy === 'tiered'
-    : after.tieredAccessEnabled || (after.enableDm !== false && after.dmScope === 'all_internal_human');
+    : after.tieredAccessEnabled || after.enableDm !== false;
   // Group tiered access is a separate scene from the legacy DM-only workflow.
   const beforeGroupTiered = before.effectiveGuestToolPolicy !== undefined
     ? before.effectiveGuestToolPolicy === 'tiered' : before.tieredAccessEnabled === true;
   const afterGroupTiered = after.effectiveGuestToolPolicy !== undefined
     ? after.effectiveGuestToolPolicy === 'tiered' : after.tieredAccessEnabled === true;
   if (afterGroupTiered) return !before.enabled || !beforeGroupTiered || before.targetBotAppId !== after.targetBotAppId;
+  // Removing the group tiered lane can expose unrestricted group writes even
+  // when the independent DM lane remains tiered.
+  if (beforeGroupTiered && after.readOnlyTools === false) return true;
   if (afterAnyTiered) return !before.enabled || !beforeAnyTiered || before.targetBotAppId !== after.targetBotAppId;
   if (after.readOnlyTools === false && before.targetBotAppId !== after.targetBotAppId) return true;
   return after.readOnlyTools === false && (!before.enabled || beforeAnyTiered || before.readOnlyTools !== false);

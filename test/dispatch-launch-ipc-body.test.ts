@@ -35,6 +35,10 @@ describe('dispatch launch IPC body parser', () => {
       schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION, protocol: 'v1' as const, dispatchId,
       kickoffDigest: digest, policyDigest: digest, launchIdentityDigest: digest,
     };
+    expect(parseDispatchLaunchIpcBody('reserve-root', JSON.stringify(start))).toEqual({
+      ok: true, body: { mutation: 'reserve-root', value: start },
+    });
+    expect(parseDispatchLaunchIpcBody('reserve-root', JSON.stringify({ ...start, extra: true }))).toEqual({ ok: false, error: 'bad_body' });
     expect(parseDispatchLaunchIpcBody('start', JSON.stringify(start))).toMatchObject({ ok: true });
     expect(parseDispatchLaunchIpcBody('cancel', JSON.stringify({
       schemaVersion: DISPATCH_LAUNCH_SCHEMA_VERSION, protocol: 'v1', dispatchId, reason: 'cancelled',

@@ -4,7 +4,9 @@ import {
   handlePersonalSubstitutePrivateBotP2pApi,
 } from '../src/dashboard/personal-substitute-private-bot-p2p-api.js';
 import {
+  PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES,
   PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
+  PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES,
   PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES,
 } from '../src/utils/lark-scope-catalog.js';
 import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
@@ -76,6 +78,11 @@ describe('native private-Bot P2P settings API', () => {
       ok: true, state: 'ready', ready: true,
       requiredScopes: [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES],
       grantedScopes: [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES], missingScopes: [],
+      group: {
+        state: 'ready', ready: true,
+        requiredScopes: [...PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES],
+        grantedScopes: [...PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES], missingScopes: [],
+      },
     });
     expect(result.checkScopes).toHaveBeenCalledWith(
       'cli_native', 'feishu', 'ou_owner', PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES,
@@ -101,15 +108,23 @@ describe('native private-Bot P2P settings API', () => {
     );
   });
 
-  it('uses only the three zero-approval read/reaction scopes when the platform sends replies', async () => {
+  it('uses exactly four zero-approval scopes for platform authorization without changing P2P readiness', async () => {
     const status = await invoke({ transport: 'platform' });
     expect(status.body).toEqual({
       ok: true, state: 'ready', ready: true,
       requiredScopes: [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES],
       grantedScopes: [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES], missingScopes: [],
+      group: {
+        state: 'ready', ready: true,
+        requiredScopes: [...PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES],
+        grantedScopes: [...PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES], missingScopes: [],
+      },
     });
     expect(status.checkScopes).toHaveBeenCalledWith(
       'cli_native', 'feishu', 'ou_owner', PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
+    );
+    expect(status.checkScopes).toHaveBeenCalledWith(
+      'cli_native', 'feishu', 'ou_owner', PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES,
     );
     expect(status.body.requiredScopes).toHaveLength(3);
     expect(status.body.requiredScopes).not.toContain('im:message.send_as_user');
@@ -120,12 +135,41 @@ describe('native private-Bot P2P settings API', () => {
       body: { appId: 'cli_native', openId: 'ou_owner' },
     });
     expect(authorization.status).toBe(200);
-    expect(authorization.body.requestedScopes).toEqual([...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES]);
+    expect(authorization.body.requestedScopes).toEqual([...PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES]);
+    expect(authorization.body.requestedScopes).toHaveLength(4);
     expect(authorization.body.requestedScopes).not.toContain('im:message.send_as_user');
     expect(authorization.authorize).toHaveBeenCalledWith(
-      'cli_native', 'app-secret', 'feishu', [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES],
-      'ou_owner', undefined, undefined,
+      'cli_native', 'app-secret', 'feishu', [...PRIVATE_BOT_PLATFORM_READ_AND_REACT_OAUTH_SCOPES],
+      'ou_owner', undefined, undefined, { excludeScopes: ['im:message.send_as_user'] },
     );
+  });
+
+  it('keeps legacy P2P ready and computes group readiness without requiring the P2P grant', async () => {
+    const checker = (granted: readonly string[]) => vi.fn((
+      _appId: string, _brand: string, _openId: string, scopes: readonly string[],
+    ) => {
+      const grantedScopes = scopes.filter(scope => granted.includes(scope));
+      const missingScopes = scopes.filter(scope => !granted.includes(scope));
+      return { state: missingScopes.length ? 'missing' : 'ready', grantedScopes, missingScopes };
+    });
+
+    const legacy = await invoke({
+      transport: 'platform', checkScopes: checker(PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES),
+    });
+    expect(legacy.body).toMatchObject({ state: 'ready', ready: true });
+    expect(legacy.body.group).toEqual({
+      state: 'missing', ready: false,
+      requiredScopes: [...PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES],
+      grantedScopes: ['im:chat:read', 'im:message.reactions:write_only'],
+      missingScopes: ['im:message.group_msg:get_as_user'],
+    });
+
+    const groupOnly = await invoke({
+      transport: 'platform', checkScopes: checker(PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES),
+    });
+    expect(groupOnly.body).toMatchObject({ state: 'missing', ready: false });
+    expect(groupOnly.body.missingScopes).toEqual(['im:message.p2p_msg:get_as_user']);
+    expect(groupOnly.body.group).toMatchObject({ state: 'ready', ready: true, missingScopes: [] });
   });
 
   it('retains the private-Bot send grant for direct plugin-mode delivery', async () => {

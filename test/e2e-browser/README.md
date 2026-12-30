@@ -18,7 +18,11 @@ bun run test:e2e-browser
 ```
 
 The command writes each run below `midscene_run/runs/<run-id>/`. Use
-`bun run report:dashboard` to browse historical reports.
+`bun run report:dashboard` to browse historical reports. The dashboard lists both
+legacy standalone HTML files and directory reports with an `index.html` and
+`report.json`. Deleting a directory report removes its whole folder, including
+the execution data and screenshots. Deleting a standalone report removes only
+that HTML file.
 
 ## Lanes and parallel runs
 

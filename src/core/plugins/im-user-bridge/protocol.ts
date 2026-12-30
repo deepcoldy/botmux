@@ -481,8 +481,12 @@ export interface ImUserBridgeEffectivePolicy {
   groupScope: ImUserBridgeInboundPolicy['groupScope'] | 'disabled';
   dmScope: ImUserBridgeInboundPolicy['dmScope'] | 'disabled' | 'inherit';
   excludeChatIds: string[];
-  allowChatIds?: string[];
+  allowChatIds: string[];
   triggerPrefixes: string[];
+  groupTriggerPrefixes?: string[];
+  dmTriggerPrefixes?: string[];
+  groupRequirePrefix?: boolean;
+  dmRequirePrefix?: boolean;
 }
 
 export interface ImUserBridgePluginStatusResponse {
@@ -576,7 +580,7 @@ export interface ImUserBridgeInboundMessage {
   chatMode: 'group' | 'topic' | 'direct';
   /** Present only for an explicitly opted-in, provider-verified self DM. */
   ownerSelfChat?: { chatId: string; peerOpenId: string };
-  p2pPeer?: { chatId: string; peerOpenId: string; isOwnerSelfChat: boolean; isExternal: false };
+  p2pPeer?: { chatId: string; peerOpenId: string; isOwnerSelfChat: boolean; isExternal: boolean };
   /** Wire post for pre-claim echo detection only. Never sent to the model. */
   postContent?: string;
   chatName?: string;
@@ -1068,13 +1072,16 @@ export function parseImUserBridgeInboundMessage(
   let p2pPeer: ImUserBridgeInboundMessage['p2pPeer'];
   if (record.p2pPeer !== undefined) {
     const peer = record.p2pPeer;
-    if (!isPlainObject(peer) || record.chatType !== 'p2p' || record.isExternal !== false || peer.isExternal !== false
+    if (!isPlainObject(peer) || record.chatType !== 'p2p'
+        || typeof peer.isExternal !== 'boolean' || peer.isExternal !== record.isExternal
+        || (record.isExternal === true && !!ownerSelfChat)
         || !chatId?.startsWith('oc_') || peer.chatId !== chatId || providerChatId !== chatId
         || (record.openChatId !== undefined && record.openChatId !== chatId)
         || typeof peer.peerOpenId !== 'string' || !/^ou_[\w-]{1,125}$/.test(peer.peerOpenId)
         || senderType !== 'user' || senderIdentity?.openId !== peer.peerOpenId
         || peer.isOwnerSelfChat !== !!ownerSelfChat || senderRecord.isSelf !== peer.isOwnerSelfChat) return invalid();
-    p2pPeer = { chatId, peerOpenId: peer.peerOpenId, isOwnerSelfChat: !!ownerSelfChat, isExternal: false };
+    p2pPeer = { chatId, peerOpenId: peer.peerOpenId, isOwnerSelfChat: !!ownerSelfChat,
+      isExternal: record.isExternal as boolean };
   }
   if (!Array.isArray(record.mentions) || record.mentions.length > PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS) invalid();
   const rawMentions = record.mentions as unknown[];
@@ -1121,6 +1128,15 @@ export function parseImUserBridgeInboundMessage(
   };
 }
 
+/** Wire-valid trigger token for v1 effective policies. Reserved approval
+ * commands and invisible control/format characters cannot be prefixes. */
+export function isValidEffectivePolicyPrefix(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^\S{1,32}$/u.test(value)
+    && !/[\p{Cc}\p{Cf}]/u.test(value)
+    && !/^\/(ok|reject|cancel)$/i.test(value);
+}
+
 export function parseImUserBridgeInboundPollRequest(raw: unknown): ImUserBridgeInboundPollRequest {
   if (!isPlainObject(raw) || !isValidImUserBridgePlatform(raw.platform)) {
     throw new Error('invalid_plugin_im_user_bridge_inbound_request');
@@ -1139,18 +1155,31 @@ export function parseImUserBridgeInboundPollRequest(raw: unknown): ImUserBridgeI
   const p = raw.effectivePolicy;
   let effectivePolicy: ImUserBridgeEffectivePolicy | undefined;
   if (p !== undefined) {
-    const chatIds = (value: unknown): value is string[] => Array.isArray(value) && value.every(isValidImUserBridgeChatId);
+    const chatIds = (value: unknown): value is string[] => Array.isArray(value)
+      && value.every(id => typeof id === 'string' && /^oc_[\w-]{1,251}$/.test(id));
+    const prefixes = (value: unknown): value is string[] => Array.isArray(value)
+      && value.every(isValidEffectivePolicyPrefix);
     if (!isPlainObject(p) || p.version !== 1
         || (p.groupScope !== 'allowlist' && p.groupScope !== 'all_internal' && p.groupScope !== 'disabled')
         || (p.dmScope !== 'owner_self_only' && p.dmScope !== 'allowlist' && p.dmScope !== 'all_internal_human'
           && p.dmScope !== 'inherit' && p.dmScope !== 'disabled')
-        || !chatIds(p.excludeChatIds) || (p.allowChatIds !== undefined && !chatIds(p.allowChatIds))
-        || !Array.isArray(p.triggerPrefixes) || !p.triggerPrefixes.every(v => typeof v === 'string' && /^\S{1,32}$/u.test(v))) {
+        || !chatIds(p.excludeChatIds) || !chatIds(p.allowChatIds) || !prefixes(p.triggerPrefixes)) {
       throw new Error('invalid_plugin_im_user_bridge_inbound_request');
     }
     effectivePolicy = { version: 1, groupScope: p.groupScope, dmScope: p.dmScope,
-      excludeChatIds: p.excludeChatIds, triggerPrefixes: p.triggerPrefixes,
-      ...(p.allowChatIds ? { allowChatIds: p.allowChatIds } : {}) };
+      excludeChatIds: p.excludeChatIds, allowChatIds: p.allowChatIds, triggerPrefixes: p.triggerPrefixes };
+    for (const key of ['groupTriggerPrefixes', 'dmTriggerPrefixes'] as const) {
+      if (!(key in p)) continue;
+      const value = p[key];
+      if (!prefixes(value)) throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+      effectivePolicy[key] = value;
+    }
+    for (const key of ['groupRequirePrefix', 'dmRequirePrefix'] as const) {
+      if (!(key in p)) continue;
+      const value = p[key];
+      if (typeof value !== 'boolean') throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+      effectivePolicy[key] = value;
+    }
   }
   return {
     platform: raw.platform,

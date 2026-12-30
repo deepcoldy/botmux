@@ -120,6 +120,30 @@ async function capture(page: Page, name: string, selector?: string, outputDir: s
 }
 
 describe('Bot configuration viewport', () => {
+  it('places the opt-in Codex adopt history between the launch directory and profile', async () => {
+    const {page, writes} = await openPage(1440, 920);
+    try {
+      const section = page.locator('#bd-section-agent');
+      const advanced = section.locator('details[data-bd-advanced-disclosure]');
+      await advanced.locator('summary').click();
+      const history = advanced.locator('input[data-input="codexAdoptHistoryDir"]');
+      await history.waitFor({state: 'visible'});
+      expect(await history.inputValue()).toBe('');
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({width, height: 920});
+        const launch = await advanced.locator('[data-input="agentCliConfigDir"]').boundingBox();
+        const field = await history.boundingBox();
+        const profile = await advanced.locator('[data-section="codex-profile"]').boundingBox();
+        expect(field!.y).toBeGreaterThan(launch!.y + launch!.height);
+        expect(profile!.y).toBeGreaterThan(field!.y + field!.height);
+        expect(field!.x + field!.width).toBeLessThanOrEqual(width);
+        if (width === 1440) await capture(page, 'codex-adopt-dashboard', '#bd-section-agent details[data-bd-advanced-disclosure]');
+      }
+      await history.fill('/tmp/example-codex-home');
+      expect(await advanced.locator('[data-input="agentCliConfigDir"]').inputValue()).toBe('');
+      expect(writes).toHaveLength(0);
+    } finally { await page.close(); }
+  });
   it('renders readonly tools in both themes, keeps 390px overflow-free, and recommends readonly for shared off bots', async () => {
     for (const width of [1440, 390]) {
       const {page, errors} = await openPage(width, width === 390 ? 844 : 1000, 'lark', true, false, false, 'readonly');
@@ -373,30 +397,33 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
-  it('allows legacy owner-reply opt-out and links to global migration', async () => {
+  it('shows read-only legacy migration guidance inside group auto-reply', async () => {
     const {page, errors} = await openPage(1280, 900, 'lark', false, true);
     try {
       await page.locator('#bd-tab-sessions').click();
       const section = page.locator(`#${botDefaultsSectionDomId('substitute')}`);
       await section.scrollIntoViewIfNeeded();
-      const owner = page.locator('[data-action="toggle-substitute-reply-as-owner"]');
-      await owner.scrollIntoViewIfNeeded();
+      expect(await page.locator('[data-action="toggle-substitute-reply-as-owner"]').count()).toBe(0);
+      expect(await page.locator('[data-action="toggle-substitute-read-only-tools"]').count()).toBe(0);
+      expect(await page.locator('[data-input="substituteOwnerSendSignature"]').count()).toBe(0);
+      expect(await page.locator('[data-substitute-bridge-status]').count()).toBe(0);
+      const globalLink = page.locator('[data-action="open-personal-substitute-settings"]').first();
+      await globalLink.waitFor({state: 'visible'});
+      expect(await globalLink.getAttribute('href')).toBe('#/settings?section=settings-personal-substitute');
+      expect(await section.locator('[data-testid="substitute-guest-tool-policy"] a').getAttribute('href'))
+        .toContain('tab=security&section=guest-tool-policy');
       for (const theme of ['light', 'dark'] as const) {
-        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        expect(await owner.isDisabled()).toBe(false);
-        expect(await owner.isChecked()).toBe(true);
-        const globalLink = page.locator('[data-action="open-personal-substitute-settings"]').first();
-        await globalLink.waitFor({state: 'visible'});
-        expect(await globalLink.getAttribute('href')).toBe('#/settings?section=settings-personal-substitute');
+        await setTheme(page, theme);
         await expect.poll(() => page.locator('[data-testid="legacy-reply-as-owner-warning"]').isVisible()).toBe(true);
         await section.scrollIntoViewIfNeeded();
         const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
         if (output) {
           mkdirSync(output, {recursive: true});
           await page.locator('[data-testid="legacy-reply-as-owner-warning"]').screenshot({path: join(output, `personal-substitute-legacy-${theme}.png`)});
+          await page.screenshot({path: join(output, `bot-group-auto-reply-${theme}.png`), animations: 'disabled'});
         }
         if (process.env.BOTMUX_SUBSTITUTE_SCREENSHOT && theme === 'dark') {
-          await page.locator('[data-testid="legacy-reply-as-owner-warning"]').screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT});
+          await page.screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT, animations: 'disabled'});
         }
       }
       expect(errors).toEqual([]);

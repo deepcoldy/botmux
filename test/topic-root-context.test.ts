@@ -43,6 +43,8 @@ import {
   isMessageMentioningSelf,
   isTopicContextHintStillPending,
   recordTopicContextHintPending,
+  resolveBareSelfMentionPromptBody,
+  resolveEffectiveMessageMentions,
   resolveExistingTopicRootId,
   type InboundTopicContextInput,
   type TopicContextHintDedupSession,
@@ -367,6 +369,105 @@ describe('isBareSelfMention', () => {
       self: SELF,
       resourceCount: 0,
     })).toBe(false);
+  });
+});
+
+describe('resolveEffectiveMessageMentions', () => {
+  it('unions structured mentions with inline post at nodes omitted from mentions[]', () => {
+    const post = parseEventMessage({
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_user_1' } },
+      message: {
+        message_id: 'om_post_mentions',
+        chat_id: 'oc_group_1',
+        chat_type: 'group',
+        message_type: 'post',
+        content: JSON.stringify({
+          zh_cn: {
+            title: '',
+            content: [
+              [{ tag: 'at', user_id: SELF.botOpenId, user_name: 'MyBot' }],
+              [{ tag: 'at', user_id: 'ou_other', user_name: 'Alice' }],
+            ],
+          },
+        }),
+      },
+    } as any);
+
+    const effective = resolveEffectiveMessageMentions({
+      msgType: 'post',
+      rawPostContent: post.parsed.rawPostContent,
+      mentions: post.parsed.mentions,
+    });
+    expect(effective.map(m => m.openId)).toEqual([SELF.botOpenId, 'ou_other']);
+  });
+});
+
+describe('resolveBareSelfMentionPromptBody', () => {
+  const bareInput = (overrides: Record<string, unknown> = {}) => ({
+    content: '@lcy',
+    bareSelfMention: true,
+    bareMentionHint: 'hint\n',
+    msgType: 'text',
+    mentions: [{ key: '@_user_1', name: 'lcy', openId: SELF.botOpenId }],
+    self: SELF,
+    ...overrides,
+  });
+
+  it('removes the addressing self @ by structured identity so the CLI body is empty', () => {
+    expect(resolveBareSelfMentionPromptBody(bareInput())).toBe('');
+  });
+
+  it('matches the bot by app_id when open_id is absent', () => {
+    expect(resolveBareSelfMentionPromptBody(bareInput({
+      content: '@AppBot',
+      mentions: [{ key: '@_user_1', name: 'AppBot', appId: SELF.larkAppId }],
+      self: { botOpenId: undefined, larkAppId: SELF.larkAppId },
+    }))).toBe('');
+  });
+
+  it('handles rich-text post at nodes missing from mentions[]', () => {
+    const post = parseEventMessage({
+      sender: { sender_type: 'user', sender_id: { open_id: 'ou_user_1' } },
+      message: {
+        message_id: 'om_bare_post_strip',
+        chat_id: 'oc_group_1',
+        chat_type: 'group',
+        message_type: 'post',
+        content: JSON.stringify({
+          zh_cn: {
+            title: '',
+            content: [[{ tag: 'at', user_id: SELF.botOpenId, user_name: 'MyBot' }]],
+          },
+        }),
+      },
+    } as any);
+
+    expect(resolveBareSelfMentionPromptBody({
+      content: post.parsed.content,
+      bareSelfMention: true,
+      bareMentionHint: 'hint\n',
+      msgType: post.parsed.msgType,
+      rawPostContent: post.parsed.rawPostContent,
+      mentions: post.parsed.mentions,
+      self: SELF,
+    })).toBe('');
+  });
+
+  it('keeps the literal body when the bare hint was not delivered (zero-injection/suppressed lane)', () => {
+    const original = '@lcy';
+    expect(resolveBareSelfMentionPromptBody(bareInput({ bareMentionHint: '' }))).toBe(original);
+  });
+
+  it('keeps the literal body for non-bare turns even when a hint is present', () => {
+    const original = '@lcy 帮我看下 @Alice';
+    expect(resolveBareSelfMentionPromptBody(bareInput({
+      content: original,
+      bareSelfMention: false,
+      mentions: [
+        { key: '@_user_1', name: 'lcy', openId: SELF.botOpenId },
+        { key: '@_user_2', name: 'Alice', openId: 'ou_alice' },
+      ],
+    }))).toBe(original);
   });
 });
 

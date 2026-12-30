@@ -138,8 +138,10 @@ const PREVIOUS_GROUP_CONTEXT_SETTINGS_FILE = process.env[GROUP_CONTEXT_SETTINGS_
 
 const APP_CLAUDE = 'cli_inbound_topic_claude';
 const APP_CODEX = 'cli_inbound_topic_codex';
+const APP_ZERO = 'cli_inbound_topic_zero';
 const BOT_OPEN_CLAUDE = 'ou_inbound_topic_claude';
 const BOT_OPEN_CODEX = 'ou_inbound_topic_codex';
+const BOT_OPEN_ZERO = 'ou_inbound_topic_zero';
 const OWNER = 'ou_inbound_topic_owner';
 const CHAT_NORMAL = 'oc_inbound_topic_normal';
 const CHAT_STRICT = 'oc_inbound_topic_strict';
@@ -149,7 +151,12 @@ const THREAD = 'omt_inbound_topic_1';
 
 let msgSeq = 0;
 
-function registerTestBot(appId: string, openId: string, cliId: 'claude-code' | 'codex-app'): void {
+function registerTestBot(
+  appId: string,
+  openId: string,
+  cliId: 'claude-code' | 'codex-app',
+  extraConfig: Record<string, unknown> = {},
+): void {
   registerBot({
     larkAppId: appId,
     larkAppSecret: 'secret',
@@ -157,6 +164,7 @@ function registerTestBot(appId: string, openId: string, cliId: 'claude-code' | '
     allowedUsers: [OWNER],
     defaultWorkingDir: mocks.dataDir,
     lang: 'zh',
+    ...extraConfig,
   } as any);
   const bot = getBot(appId);
   bot.resolvedAllowedUsers = [OWNER];
@@ -172,6 +180,8 @@ function makeInbound(opts: {
   anchor?: string;
   text: string;
   mentionSelf?: boolean;
+  selfName?: string;
+  extraMentions?: Array<{ name: string; openId: string }>;
   rootId?: string;
   parentId?: string;
   threadId?: string;
@@ -182,10 +192,23 @@ function makeInbound(opts: {
   const scope = opts.scope ?? 'thread';
   const messageId = `om_inbound_ctx_${++msgSeq}`;
   const mentionSelf = opts.mentionSelf ?? true;
+  const selfName = opts.selfName ?? 'TopicBot';
   const anchor = opts.anchor ?? (scope === 'chat' ? chatId : (opts.rootId ?? messageId));
-  const rawText = mentionSelf
-    ? (opts.text ? `@_user_1 ${opts.text}` : '@_user_1')
-    : opts.text;
+  const mentionRows: Array<Record<string, unknown>> = [];
+  const textParts: string[] = [];
+  let mentionSeq = 1;
+  if (mentionSelf) {
+    textParts.push('@_user_1');
+    mentionRows.push({ key: '@_user_1', name: selfName, id: { open_id: botOpenId }, id_type: 'open_id' });
+    mentionSeq = 2;
+  }
+  for (const extra of opts.extraMentions ?? []) {
+    const key = `@_user_${mentionSeq++}`;
+    textParts.push(key);
+    mentionRows.push({ key, name: extra.name, id: { open_id: extra.openId }, id_type: 'open_id' });
+  }
+  if (opts.text) textParts.push(opts.text);
+  const rawText = textParts.join(' ');
   const data = {
     sender: { sender_id: { open_id: OWNER }, sender_type: 'user' },
     message: {
@@ -198,9 +221,7 @@ function makeInbound(opts: {
       ...(opts.threadId ? { thread_id: opts.threadId } : {}),
       content: JSON.stringify({ text: rawText }),
       create_time: String(Date.now()),
-      mentions: mentionSelf
-        ? [{ key: '@_user_1', name: 'TopicBot', id: { open_id: botOpenId }, id_type: 'open_id' }]
-        : [],
+      mentions: mentionRows,
     },
   };
   return {
@@ -221,12 +242,15 @@ function seedActiveTopicSession(opts: {
   appId?: string;
   chatId?: string;
   anchor?: string;
+  scope?: 'thread' | 'chat';
   hasHistory?: boolean;
   soloSession?: boolean;
+  promptInjection?: 'default' | 'none';
 } = {}): DaemonSession {
   const appId = opts.appId ?? APP_CLAUDE;
   const chatId = opts.chatId ?? CHAT_NORMAL;
   const anchor = opts.anchor ?? ROOT;
+  const scope = opts.scope ?? 'thread';
   const ds = {
     session: {
       sessionId: `sess-live-${++msgSeq}`,
@@ -238,7 +262,8 @@ function seedActiveTopicSession(opts: {
       chatType: 'group',
       larkAppId: appId,
       ownerOpenId: OWNER,
-      scope: 'thread',
+      scope,
+      ...(opts.promptInjection ? { promptInjection: opts.promptInjection } : {}),
       cliId: 'claude-code',
       cliSessionId: 'cli-live-1',
     },
@@ -248,7 +273,7 @@ function seedActiveTopicSession(opts: {
     larkAppId: appId,
     chatId,
     chatType: 'group',
-    scope: 'thread',
+    scope,
     spawnedAt: Date.now() - 60_000,
     cliVersion: '1.0.0',
     lastMessageAt: Date.now() - 5_000,
@@ -274,6 +299,7 @@ beforeEach(async () => {
   process.env[GROUP_CONTEXT_SETTINGS_FILE_ENV] = join(mocks.dataDir, 'group-context-settings.json');
   registerTestBot(APP_CLAUDE, BOT_OPEN_CLAUDE, 'claude-code');
   registerTestBot(APP_CODEX, BOT_OPEN_CODEX, 'codex-app');
+  registerTestBot(APP_ZERO, BOT_OPEN_ZERO, 'claude-code', { promptInjection: 'none' });
   activeSessions.clear();
   setActiveSessionsRegistry(activeSessions);
   mocks.getChatMode.mockResolvedValue('group');
@@ -450,6 +476,113 @@ describe('inbound topic context & bare-@mention (real daemon routes)', () => {
     expect(String(mocks.sendWorkerInput.mock.calls[0]![1].content)).toContain(
       t('prompt.bare_mention_topic_followup', undefined, 'zh'),
     );
+  });
+
+  it('strips the addressing self @ from promptContent for a quoted bare mention in an existing chat session', async () => {
+    seedActiveTopicSession({ scope: 'chat', anchor: CHAT_NORMAL });
+
+    const quotedBare = makeInbound({
+      scope: 'chat',
+      anchor: CHAT_NORMAL,
+      rootId: 'om_quoted_question',
+      parentId: 'om_quoted_question',
+      text: '',
+    });
+    await handleThreadReply(quotedBare.data, quotedBare.ctx);
+
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const content = String(mocks.sendWorkerInput.mock.calls[0]![1].content);
+    expect(content).toContain('botmux quoted om_quoted_question');
+    expect(content).toContain(t('prompt.bare_mention_quoted', undefined, 'zh'));
+    // The routing-only addressing token must not survive into the CLI composer.
+    expect(content).not.toContain('@TopicBot');
+  });
+
+  it('strips a short-name self @ (e.g. @lcy) for a bare mention in an active topic', async () => {
+    seedActiveTopicSession();
+
+    const bare = makeInbound({
+      rootId: ROOT,
+      parentId: ROOT,
+      threadId: THREAD,
+      text: '',
+      selfName: 'lcy',
+    });
+    await handleThreadReply(bare.data, bare.ctx);
+
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const content = String(mocks.sendWorkerInput.mock.calls[0]![1].content);
+    expect(content).toContain(t('prompt.bare_mention_topic_followup', undefined, 'zh'));
+    expect(content).not.toContain('@lcy');
+  });
+
+  it('strips the addressing self @ on the first turn (handleNewTopic) in a normal group', async () => {
+    const bare = makeInbound({ scope: 'chat', anchor: CHAT_NORMAL, text: '' });
+    await handleNewTopic(bare.data, bare.ctx);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const content = String(mocks.forkWorker.mock.calls[0]![1].content);
+    expect(content).toContain(t('prompt.bare_mention_empty', undefined, 'zh'));
+    expect(content).not.toContain('@TopicBot');
+  });
+
+  it('keeps the self @ and other members’ @ when the message carries real prose', async () => {
+    seedActiveTopicSession();
+
+    const withProse = makeInbound({
+      rootId: ROOT,
+      parentId: ROOT,
+      threadId: THREAD,
+      text: '帮我看下这个报错',
+      extraMentions: [{ name: 'Alice', openId: 'ou_alice_peer' }],
+    });
+    await handleThreadReply(withProse.data, withProse.ctx);
+
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const content = String(mocks.sendWorkerInput.mock.calls[0]![1].content);
+    expect(content).toContain('@TopicBot');
+    expect(content).toContain('@Alice');
+    expect(content).toContain('帮我看下这个报错');
+  });
+
+  it('does not strip another bot’s @ in a quoted reply that does not address this bot', async () => {
+    seedActiveTopicSession({ scope: 'chat', anchor: CHAT_NORMAL });
+
+    const quotedOther = makeInbound({
+      scope: 'chat',
+      anchor: CHAT_NORMAL,
+      rootId: 'om_quoted_other',
+      parentId: 'om_quoted_other',
+      mentionSelf: false,
+      text: '',
+      extraMentions: [{ name: 'OtherBot', openId: 'ou_other_bot' }],
+    });
+    await handleThreadReply(quotedOther.data, quotedOther.ctx);
+
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const content = String(mocks.sendWorkerInput.mock.calls[0]![1].content);
+    expect(content).toContain('botmux quoted om_quoted_other');
+    expect(content).toContain('@OtherBot');
+    expect(content).not.toContain(t('prompt.bare_mention_quoted', undefined, 'zh'));
+  });
+
+  it('preserves the literal body under zero prompt injection instead of sending an empty prompt', async () => {
+    seedActiveTopicSession({ appId: APP_ZERO, promptInjection: 'none' });
+
+    const bare = makeInbound({
+      appId: APP_ZERO,
+      botOpenId: BOT_OPEN_ZERO,
+      rootId: ROOT,
+      parentId: ROOT,
+      threadId: THREAD,
+      text: '',
+    });
+    await handleThreadReply(bare.data, bare.ctx);
+
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const content = String(mocks.sendWorkerInput.mock.calls[0]![1].content);
+    expect(content.length).toBeGreaterThan(0);
+    expect(content).toContain('@TopicBot');
   });
 
   it('rolls back topicContextHintPending when sendWorkerInput refuses a turn (!accepted)', async () => {

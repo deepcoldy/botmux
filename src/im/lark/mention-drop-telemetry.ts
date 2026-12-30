@@ -29,11 +29,10 @@ export type MentionDropReason =
   | 'open_id_unknown'
   /** dispatcher 层斜杠命令处理器认不出 @ 本 bot，吞掉消息且不回复。 */
   | 'command_gate'
-  /** 替身模式的四个让路出口：认不出 @ 本 bot，按「只 @ 了替身对象」让路。 */
+  /** 替身模式的三个让路出口：认不出 @ 本 bot，按「只 @ 了替身对象」让路。 */
   | 'substitute_excluded_chat'
   | 'substitute_chat_off'
   | 'substitute_keyword_miss'
-  | 'substitute_topic_backoff'
   /** 发送方在黑名单。 */
   | 'sender_blocked'
   /** 发送方没有对话权限，授权申请卡也没发出去。 */

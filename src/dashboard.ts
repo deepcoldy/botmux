@@ -25,6 +25,7 @@ import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
 import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
+import { groupSerialInputOrOff } from './core/group-serial-input.js';
 // src/dashboard.ts
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
@@ -545,6 +546,10 @@ import {
 import {
   handlePersonalSubstitutePrivateBotP2pApi,
 } from './dashboard/personal-substitute-private-bot-p2p-api.js';
+import {
+  handleNativeOwnerSendDashboardRoutes,
+} from './dashboard/native-owner-send-api.js';
+import { NativeOwnerSendProbeCoordinator } from './core/native-owner-send-probe.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -2720,7 +2725,6 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
   const larkCli = getLarkCliVersionSnapshot();
   const personalSubstitute = global.personalSubstitute;
-  const hasLegacyOwnerReplies = botSnapshot.configs.some(bot => bot.substituteMode?.replyAsOwner === true);
   const personalTarget = botSnapshot.configs.find(bot => bot.larkAppId === personalSubstitute?.targetBotAppId);
   const deploymentIdentity: Pick<import('./services/deployment-identity.js').DeploymentIdentity, 'ownerUnionId' | 'ownerName'>
     = peekDeploymentIdentity(config.session.dataDir) ?? {};
@@ -2794,18 +2798,12 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       enableGroup: personalSubstitute?.enableGroup !== false,
       enableDm: personalSubstitute?.enableDm !== false,
       chatScope: personalSubstitute?.chatScope ?? 'all',
-      // A genuinely fresh policy uses the simplified all-human DM default.
-      // Existing global blocks and legacy per-Bot owner replies keep inheritance.
-      dmScope: personalSubstitute?.dmScope
-        ?? (personalSubstitute || hasLegacyOwnerReplies ? 'inherit' : 'all_internal_human'),
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
       replyFormat: personalSubstitute?.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT,
       progressReminderSec: personalSubstitute?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC,
       // Leave the field absent for existing installations with legacy DM behavior.
       dmReplyMode: personalSubstitute?.dmReplyMode,
-      topicGroups: personalSubstitute?.topicGroups !== false,
-      topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
       disableControlCard: personalSubstitute?.disableControlCard === true,
       requireMention: personalSubstitute?.requireMention !== false,
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
@@ -2958,6 +2956,9 @@ const personalSubstitutePrivateBotP2pApiDeps = {
   loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
   readPersonal: () => readGlobalConfig().personalSubstitute,
 };
+const offlineNativeOwnerSendProbeCoordinator = new NativeOwnerSendProbeCoordinator({
+  readGlobalConfig: () => readGlobalConfig(),
+});
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -4330,6 +4331,7 @@ function configuredBotAgentFields(configs?: readonly BotConfig[]): Map<string, C
       qoderPermissionMode: b.qoderPermissionMode,
       disableCliBypass: b.disableCliBypass,
       cliConfigDir: b.cliConfigDir,
+      codexAdoptHistoryDir: b.codexAdoptHistoryDir,
     }]));
   } catch {
     return new Map();
@@ -4411,6 +4413,7 @@ async function configuredBotDefaultsRecoveryRows(
           qoderPermissionMode: bot.qoderPermissionMode,
           disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
+          codexAdoptHistoryDir: bot.codexAdoptHistoryDir,
           promptInjection: bot.promptInjection,
           compiledWiki: bot.compiledWiki,
         }, {
@@ -4697,7 +4700,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           inChat: true,
           oncallChat: oncallChat ?? null,
           defaultModels: defaultModels ?? {},
-          serialInput: serialInput === true,
+          serialInput: groupSerialInputOrOff(serialInput),
           idleClose,
           ...(replyMode ? { replyMode } : {}),
           ...(groupChatPolicy ? { groupChatPolicy } : {}),
@@ -8979,6 +8982,21 @@ const server = createServer(async (req, res) => {
       }
       res.writeHead(upstream.status, headers);
       res.end(body);
+      return;
+    }
+
+    if (await handleNativeOwnerSendDashboardRoutes(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      loadBot: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
+      readGlobalConfig: () => readGlobalConfig(),
+      hasOnlineDaemon: appId => Boolean(registry.getByAppId(appId)),
+      ownerOfSession: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      readJsonBody,
+      isBodyTooLarge: err => err instanceof DashboardJsonBodyTooLargeError,
+      probeCoordinator: offlineNativeOwnerSendProbeCoordinator,
+    })) {
       return;
     }
 

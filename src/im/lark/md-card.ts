@@ -1583,7 +1583,13 @@ function dedentMarkdownFragment(text: string): string {
     .join('\n');
 }
 
-const LIST_MARKER_PREFIX = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+const LIST_MARKER_PREFIX = /^[ \t>]*(?:[-*+]|\d+[.)])[ \t]+/;
+
+/** A bare run of three or more identical bullets reparses as a thematic break.
+ *  Escape those literal bullets so the marker line stays a list paragraph. */
+function escapeThematicBreakRun(prefix: string): string {
+  return prefix.replace(/([-*])(?:[ \t]+\1){2,}$/, run => run.replace(/[-*]/g, '\\$&'));
+}
 
 /** Consume one source marker per list item opened on the block's own line.
  *  Further marker-like text can belong to a table header (e.g. `- 1. A | B`). */
@@ -1599,8 +1605,7 @@ function leadingListMarker(line: string, tokens: Token[], block: number): string
     length += match[0].length;
   }
   if (!length) return null;
-  // A bare run of three or more identical bullets reparses as a thematic break.
-  return line.slice(0, length).trim().replace(/([-*])(?:[ \t]+\1){2,}$/, run => run.replace(/[-*]/g, '\\$&'));
+  return escapeThematicBreakRun(line.slice(0, length).trim());
 }
 
 /** Remove a list marker prefix from the first line of a lifted quote. Quotes
@@ -1611,9 +1616,11 @@ function stripListMarkerBeforeQuote(source: string): string {
   const firstLine = firstLineEnd === -1 ? source : source.slice(0, firstLineEnd);
   if (!LIST_MARKER_PREFIX.test(firstLine)) return source;
   const quoteStart = firstLine.indexOf('>');
-  if (quoteStart < 0) return source;
-  const rest = firstLineEnd === -1 ? '' : source.slice(firstLineEnd + 1);
-  return firstLine.slice(quoteStart) + (rest ? `\n${rest}` : '');
+  if (quoteStart <= 0) return source;
+  const columns = leadingIndentColumns(firstLine.slice(0, quoteStart).replace(/[^\t]/g, ' '));
+  const rest = firstLineEnd === -1 ? '' : source.slice(firstLineEnd).split('\n')
+    .map(line => stripLeadingColumns(line, columns)).join('\n');
+  return firstLine.slice(quoteStart) + rest;
 }
 
 /**
@@ -1673,7 +1680,7 @@ export async function resolveCardMarkdownImages(
   input: string,
   resolveSource: (source: string) => Promise<string | undefined>,
 ): Promise<string> {
-  input = unescapeFenceLines(input);
+  input = repairQuotedListFences(input);
   const references = cardMarkdownImageReferences(input);
   if (!references.length) return input;
   const env: Record<string, unknown> = {};
@@ -1785,7 +1792,7 @@ export function prepareCardMarkdown(
   cwd = process.cwd(),
   localHomeLinkMode: LocalHomeLinkMode = 'filesystem',
 ): string {
-  input = unescapeFenceLines(input);
+  input = repairQuotedListFences(input);
   return normalizeLocalHomeLinks(input, homedir(), cwd, existsSync, localHomeLinkMode);
 }
 
@@ -1880,8 +1887,9 @@ export function buildCardBodyElements(
     } catch { /* A JSON fragment inside prose continues through Markdown. */ }
   }
   input = stripCodexCitationMarkers(input);
-  // Recover model-escaped fences first so markdown-it can classify their
-  // contents as code before local-link normalization inspects link tokens.
+  // Recover malformed quoted-list fences before any prose normalizer can
+  // rewrite their future code contents. This also unescapes model-escaped
+  // fences, so local-link normalization sees the repaired block structure.
   input = prepareCardMarkdown(input, cwd, localHomeLinkMode);
   // Only sanitize at the rendering boundary: sandbox relay preparation runs
   // before --images uploads resolve img:N placeholders to real image keys.
@@ -1944,6 +1952,84 @@ interface BuildMarkdownElementsOptions {
    * this flag so their established rendering stays byte-identical.
    */
   liftedQuote?: boolean;
+}
+
+/** A complete fence normally owns its body. An unclosed numbered fence inside
+ *  that body instead identifies the next malformed item: its opening line was
+ *  swallowed before markdown-it could emit a token for it. */
+function hasOpenNumberedListFence(content: string, closer: string): boolean {
+  // An immediate sibling may already have a correctly indented body,
+  // or its opener may have moved below the marker in an earlier pass.
+  // Its matching close is either inside this token or at its end.
+  const adjacent = /^\d{1,9}[.)](?:[ \t]+|\n)(`{3,}|~{3,})/.exec(content);
+  if (adjacent && (closer.startsWith(adjacent[1]) || content.split('\n').some(
+    row => row.startsWith(adjacent[1]) && /^(`+|~+)[ \t]*$/.test(row),
+  ))) return true;
+  const tokens = md.parse(content, {});
+  for (let i = 0; i < tokens.length; i++) {
+    const open = tokens[i];
+    if (open.type !== 'fence' || !open.map || open.map[1] !== open.map[0] + 1) continue;
+    const start = open.map[0];
+    for (let j = i - 1; j >= 0; j--) {
+      const parent = tokens[j];
+      if (parent.nesting !== 1 || parent.map?.[0] !== start) break;
+      if (parent.type === 'list_item_open' && /^\d/.test(parent.info)) return true;
+    }
+  }
+  return false;
+}
+
+/** A quote can repeat its marker without repeating the list's indentation:
+ *  "> 2. ```js", "> run()", "> ```". Markdown-it then sees two openers.
+ *  Move the first fence below its number only when a bare matching delimiter
+ *  follows in the same quote. Store the inserted newline within the
+ *  original array slot, so sibling token positions remain valid. */
+function separateQuotedListFences(lines: string[], tokens: Token[]): boolean {
+  let changed = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const open = tokens[i];
+    if (open.type !== 'fence' || !open.map || open.map[1] !== open.map[0] + 1) continue;
+    const line = lines[open.map[0]] ?? '';
+    const marker = leadingListMarker(line, tokens, i);
+    if (!marker?.includes('>') || !/\d/.test(marker)) continue;
+    for (let j = i + 1; j < tokens.length; j++) {
+      const next = tokens[j];
+      if (next.type === 'blockquote_close' || next.type === 'blockquote_open' || next.type === 'list_item_open') break;
+      if (next.type !== 'fence') continue;
+      if (!next.map || next.info.trim() || !next.markup.startsWith(open.markup)) break;
+      const [from, to] = next.map;
+      const closer = lines[from];
+      const prefix = closer.slice(0, closer.indexOf(next.markup));
+      if (!/^[ \t>]*>[ \t]*$/.test(prefix)) break;
+      const last = lines[to - 1].replace(/^[ \t>]+/, '').trimEnd();
+      if (to > from + 1 && last.startsWith(next.markup) && /^(`+|~+)$/.test(last)
+        && !hasOpenNumberedListFence(next.content, last)) break;
+      const fenceAt = line.indexOf(open.markup);
+      // Keep the source indentation (e.g. nested list columns) while escaping
+      // a trailing `- - -`/`* * *` run that markdown-it would read as an hr.
+      const sourcePrefix = escapeThematicBreakRun(line.slice(0, fenceAt).trimEnd());
+      lines[open.map[0]] = `${sourcePrefix}\n${prefix}${line.slice(fenceAt)}`;
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+
+/** Reparse after each batch of repairs. A repaired fence can expose the
+ *  next malformed opener that was previously hidden inside a fence token. The
+ *  original line count is a strict upper bound on the available openers. */
+function repairQuotedListFences(input: string): string {
+  input = unescapeFenceLines(input);
+  if (!input.includes('>') || !/\d[.)][ \t]/.test(input)) return input;
+  const maxRepairs = input.split('\n').length;
+  for (let repair = 0; repair < maxRepairs; repair++) {
+    const tokens = md.parse(input, {});
+    const lines = input.split('\n');
+    if (!separateQuotedListFences(lines, tokens)) break;
+    input = lines.join('\n');
+  }
+  return input;
 }
 
 function buildMarkdownElements(
@@ -2151,6 +2237,10 @@ function buildMarkdownElements(
         }
         if ((code.type !== 'fence' && code.type !== 'code_block') || !code.map) continue;
         pushSourceSlice(startLine, code.map[0]);
+        // Preserve the full prefix when it contains a step number. Pure bullet
+        // lists already lift code-only items without a separate empty bullet.
+        const listMarker = leadingListMarker(lines[code.map[0]] ?? '', tokens, nested);
+        if (listMarker && /\d/.test(listMarker)) buf.push(listMarker);
         flushBuf();
         const info = (code.info || '').trim();
         if (code.type === 'fence' && VEGA_LITE_FENCE_LANGS.has(info.split(/\s+/)[0]!.toLowerCase())) {

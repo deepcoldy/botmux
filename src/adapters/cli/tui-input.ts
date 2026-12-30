@@ -18,6 +18,23 @@ export function wrapBracketedPaste(content: string): string {
 }
 
 /**
+ * For adapters that submit a bracketed paste without a native receipt.
+ * A false result can mean a partial write. Never press Enter after such a
+ * paste, and never retry a submit key that may already have landed.
+ */
+export async function pasteThenEnter(pty: PtyHandle, content: string): Promise<void | { submitted: false }> {
+  if (pty.pasteText && pty.sendSpecialKeys) {
+    if (pty.pasteText(content) === false) return { submitted: false };
+    await delay(200);
+    if (pty.sendSpecialKeys('Enter') === false) return { submitted: false };
+  } else {
+    if (pty.write(wrapBracketedPaste(content)) === false) return { submitted: false };
+    await delay(1000);
+    if (pty.write('\r') === false) return { submitted: false };
+  }
+}
+
+/**
  * 一段原样转发给 TUI 的终端输入会不会提交输入框：bracketed paste 之外出现 CR / LF。
  * ESC、Ctrl-C、方向键、还留在输入框里的字符、粘贴内容本身都不算；ESC+CR、`\` 后回车
  * 这类在部分 TUI 里只是换行的组合按提交算，宁可多算。

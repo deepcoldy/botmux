@@ -11,6 +11,12 @@ import {
 } from '../src/core/fleet-runtime.js';
 import { drainFleetCommands, readFleetCommands } from '../src/core/fleet-command-queue.js';
 
+// Linux wraps before pid_max (at most 2^22), and macOS stops at 99,999.
+// A live, unrelated process can fail the command check before pidExists
+// gets to exercise the claim window (#6831). Keep both dead rows distinct.
+const deadPid = 4_194_304;
+const gatePid = deadPid + 1;
+
 const dirs: string[] = [];
 function tmp(): string { const d = mkdtempSync(join(tmpdir(), 'fleet-stagger-')); dirs.push(d); return d; }
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -279,7 +285,7 @@ describe('fleet cold-start staggering', () => {
       supervisorStartedAt: nowIso,
       procs: [
         { name: targetName, appId, pid: 0, status: 'stopped', restarts: 0, startedAt: nowIso },
-        { name: 'stagger-0', appId: '', pid: 999_999, status: 'online', restarts: 0, startedAt: nowIso },
+        { name: 'stagger-0', appId: '', pid: deadPid, status: 'online', restarts: 0, startedAt: nowIso },
       ],
     });
     const fleet: FleetBotSpec[] = Array.from({ length: 12 }, (_, i) =>
@@ -304,7 +310,7 @@ describe('fleet cold-start staggering', () => {
       processIdentityRuntime: {
         ...fleetProcessIdentityRuntime,
         pidExists: (pid) => {
-          if (!probed && pid === 999_999) {
+          if (!probed && pid === deadPid) {
             probed = true;
             // Mid-start probe: ownership claim is already on disk, reconcile is still running.
             probeResult = stopBotViaSupervisor(appId, () => 'claim-window-stop', () => new Date().toISOString(), 0);
@@ -365,7 +371,7 @@ describe('fleet cold-start staggering', () => {
       supervisorPid: 0,
       supervisorStartedAt: nowIso,
       procs: [
-        { name: resDeadOnline.name, appId: appIdDeadOnline, pid: 999_998, status: 'online', restarts: 0, startedAt: nowIso },
+        { name: resDeadOnline.name, appId: appIdDeadOnline, pid: deadPid, status: 'online', restarts: 0, startedAt: nowIso },
       ],
     });
     const fleet: FleetBotSpec[] = [
@@ -389,7 +395,7 @@ describe('fleet cold-start staggering', () => {
       processIdentityRuntime: {
         ...fleetProcessIdentityRuntime,
         pidExists: (pid) => {
-          if (!absentProbe && pid === 999_998) {
+          if (!absentProbe && pid === deadPid) {
             absentProbe = stopBotViaSupervisor(appIdAbsent, () => 'sync-absent-stop', () => new Date().toISOString(), 0);
           }
           return fleetProcessIdentityRuntime.pidExists(pid);
@@ -441,8 +447,8 @@ describe('fleet cold-start staggering', () => {
       supervisorPid: 0,
       supervisorStartedAt: nowIso,
       procs: [
-        { name: targetName, appId: appIdT, pid: 999_992, generation: 1, status: 'online', restarts: 0, startedAt: nowIso },
-        { name: gateName, appId: '', pid: 999_991, generation: 1, status: 'online', restarts: 0, startedAt: nowIso },
+        { name: targetName, appId: appIdT, pid: deadPid, generation: 1, status: 'online', restarts: 0, startedAt: nowIso },
+        { name: gateName, appId: '', pid: gatePid, generation: 1, status: 'online', restarts: 0, startedAt: nowIso },
       ],
     });
     const fleet: FleetBotSpec[] = [
@@ -467,7 +473,7 @@ describe('fleet cold-start staggering', () => {
       processIdentityRuntime: {
         ...fleetProcessIdentityRuntime,
         pidExists: (pid) => {
-          if (!probed && pid === 999_991) {
+          if (!probed && pid === gatePid) {
             probed = true;
             // T's retire terminal write is already on disk. It must still read
             // 'launching' (respawn pending), not a false 'stopped'.

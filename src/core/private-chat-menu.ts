@@ -69,11 +69,7 @@ export const PRIVATE_CHAT_MENU_GROUPS: readonly PrivateChatMenuGroup[] = [
         label: { zh: '恢复最近会话', en: 'Resume last session' },
         activeSessionGuideKey: 'private_chat_menu.resume_active',
       },
-      {
-        command: '/close',
-        label: { zh: '关闭会话', en: 'Close session' },
-        guideKey: 'private_chat_menu.confirm_in_chat',
-      },
+      { command: '/close', label: { zh: '关闭会话', en: 'Close session' } },
     ],
   },
   {

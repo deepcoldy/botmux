@@ -188,6 +188,8 @@ export interface SubmitGuard {
  *  re-spawns via `<cli> --resume <cliSessionId>` in `cwd`; the original CLI need
  *  not be running. */
 export interface ResumableSession {
+  /** Daemon-only scan source: null = legacy Codex default, absent = not captured. */
+  codexAdoptHistoryHome?: string | null;
   /** CLI-native session id passed to `--resume` (jsonl basename / rollout
    *  session_meta id / antigravity conversationId). */
   cliSessionId: string;
@@ -830,6 +832,9 @@ export interface CliAdapter {
      *  terminal keybinding). Worker surfaces this immediately. */
     failureReason?: string;
     recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>;
+    /** The paste itself may have been partial. Keep receipt checks read-only
+     *  even if the composer later appears to contain the intended draft. */
+    pasteUnconfirmed?: true;
     /** The input may have landed but consumption is not proven yet: a read-only probe the worker
      *  may poll later (without blocking the write path) for the same proof
      *  `ownershipProven` would have carried. Returns the owned native session

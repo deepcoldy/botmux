@@ -531,9 +531,12 @@ it('工单序号到达 JS 安全整数上限时显式耗尽，不生成无法寻
     }
     const verify = openDatabaseSyncOrThrow(dbPath);
     try {
-      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(12);
+      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(13);
       const ticketCols = verify.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name: string }>;
       expect(ticketCols.some(col => col.name === 'completed_worker_generation')).toBe(true);
+      expect(ticketCols.some(col => col.name === 'origin_root_message_id')).toBe(true);
+      const routerStateCols = verify.prepare('PRAGMA table_info(sa_router_state)').all() as Array<{ name: string }>;
+      expect(routerStateCols.some(col => col.name === 'last_origin_root_message_id')).toBe(true);
       const eventCols = verify.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name: string }>;
       expect(eventCols.some(col => col.name === 'worker_turns')).toBe(true);
       const externalCols = verify.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name: string }>;
@@ -589,5 +592,176 @@ it('工单序号到达 JS 安全整数上限时显式耗尽，不生成无法寻
     expect(store.claimFailureNotice('cli_r', key, 1200)).toBe(false);
     // 超过 60s 租约（原发送方疑似死亡）后可回收。
     expect(store.claimFailureNotice('cli_r', key, 62_000)).toBe(true);
+  });
+
+  it('持久化与清空工单 originRootMessageId 与 routerState.lastOriginRootMessageId', () => {
+    const { store } = createTempStore();
+    const created = store.createTicket({
+      routerAppId: 'cli_r',
+      title: '话题群工单',
+      originChatId: 'oc_topic_hub',
+      originMessageId: 'om_msg_1',
+      originRootMessageId: 'om_topic_root_1',
+      now: 1000,
+    });
+    expect(created.originRootMessageId).toBe('om_topic_root_1');
+    expect(store.getTicket('cli_r', created.ticketId)?.originRootMessageId).toBe('om_topic_root_1');
+
+    // 未传 originRootMessageId 的更新保留原值；显式传 null 清空
+    const claimed = store.beginTicketTurn('cli_r', created.ticketId, 'turn_1')!;
+    const preserved = store.markRoutedIfActive('cli_r', created.ticketId, {
+      workerTurnId: claimed.activeWorkerTurnId,
+      workerGeneration: claimed.activeWorkerGeneration,
+      now: 2000,
+    });
+    expect(preserved?.originRootMessageId).toBe('om_topic_root_1');
+
+    const switched = store.markRoutedIfActive('cli_r', created.ticketId, {
+      originChatId: 'oc_regular',
+      originRootMessageId: null,
+      workerTurnId: claimed.activeWorkerTurnId,
+      workerGeneration: claimed.activeWorkerGeneration,
+      now: 3000,
+    });
+    expect(switched?.originChatId).toBe('oc_regular');
+    expect(switched?.originRootMessageId).toBeUndefined();
+
+    // routerState 记录与清空 lastOriginRootMessageId
+    store.upsertRouterState('cli_r', {
+      homeChatId: 'oc_dm_home',
+      lastOriginChatId: 'oc_topic_hub',
+      lastOriginMessageId: 'om_msg_1',
+      lastOriginRootMessageId: 'om_topic_root_1',
+    }, 4000);
+    expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBe('om_topic_root_1');
+
+    store.upsertRouterState('cli_r', {
+      lastOriginChatId: 'oc_regular',
+      lastOriginMessageId: 'om_msg_2',
+      lastOriginRootMessageId: null,
+    }, 5000);
+    expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBeUndefined();
+  });
+
+  it('v12 升级到 v13 时为已有工单和 Router 状态补充话题根列并保留旧数据', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sa-store-v12-'));
+    tempDirs.push(dir);
+    const dbPath = superAgentDbPath(dir);
+    const legacy = openDatabaseSyncOrThrow(dbPath);
+    try {
+      legacy.exec(`
+        PRAGMA user_version = 12;
+        CREATE TABLE sa_tickets (
+          router_app_id TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL,
+          origin_chat_id TEXT NOT NULL,
+          origin_message_id TEXT,
+          owner_open_id TEXT,
+          worker_app_id TEXT,
+          worker_chat_id TEXT,
+          worker_thread_root TEXT,
+          worker_thread_id TEXT,
+          worker_session_id TEXT,
+          working_dir TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          last_routed_at INTEGER NOT NULL,
+          handback_count INTEGER NOT NULL DEFAULT 0,
+          active_worker_generation INTEGER NOT NULL DEFAULT 0,
+          active_worker_turn_id TEXT,
+          completed_worker_generation INTEGER,
+          PRIMARY KEY (router_app_id, ticket_id)
+        );
+        CREATE TABLE sa_router_state (
+          router_app_id TEXT PRIMARY KEY,
+          home_chat_id TEXT,
+          last_origin_chat_id TEXT,
+          last_origin_message_id TEXT,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE sa_routing_events (
+          event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          router_app_id TEXT NOT NULL,
+          source_message_id TEXT NOT NULL
+        );
+        INSERT INTO sa_tickets (
+          router_app_id, ticket_id, seq, title, status, origin_chat_id, origin_message_id,
+          created_at, updated_at, last_routed_at
+        ) VALUES ('cli_r', 'T-1', 1, '旧工单', 'running', 'oc_topic_hub', 'om_old_msg', 1, 1, 1);
+        INSERT INTO sa_router_state (
+          router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, updated_at
+        ) VALUES ('cli_r', 'oc_dm_home', 'oc_topic_hub', 'om_old_msg', 1);
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const store = new SuperAgentStore(dbPath);
+    try {
+      expect(store.getTicket('cli_r', 'T-1')).toMatchObject({
+        originChatId: 'oc_topic_hub',
+        originMessageId: 'om_old_msg',
+      });
+      expect(store.getTicket('cli_r', 'T-1')?.originRootMessageId).toBeUndefined();
+      expect(store.getRouterState('cli_r')).toMatchObject({
+        lastOriginChatId: 'oc_topic_hub',
+        lastOriginMessageId: 'om_old_msg',
+      });
+      expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBeUndefined();
+
+      store.upsertRouterState('cli_r', { lastOriginRootMessageId: 'om_topic_root' }, 2);
+      expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBe('om_topic_root');
+    } finally {
+      store.close();
+    }
+
+    const verify = openDatabaseSyncOrThrow(dbPath);
+    try {
+      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(13);
+      const ticketCols = verify.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name: string }>;
+      expect(ticketCols.some(col => col.name === 'origin_root_message_id')).toBe(true);
+      const stateCols = verify.prepare('PRAGMA table_info(sa_router_state)').all() as Array<{ name: string }>;
+      expect(stateCols.some(col => col.name === 'last_origin_root_message_id')).toBe(true);
+      const eventCols = verify.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name: string }>;
+      expect(eventCols.some(col => col.name === 'origin_root_message_id')).toBe(true);
+    } finally {
+      verify.close();
+    }
+  });
+
+  it('adoptWorkerBinding 复用同工单且未提供新锚点时保留 originRootMessageId', () => {
+    const { store } = createTempStore();
+    const input = {
+      routerAppId: 'cli_r',
+      title: '话题工单',
+      originChatId: 'oc_topic_hub',
+      originRootMessageId: 'om_topic_root',
+      workerAppId: 'cli_worker',
+      workerChatId: 'oc_worker_pool',
+      workerThreadRoot: 'om_worker_root',
+      workerSessionId: 'sess_worker',
+      now: 1000,
+    };
+
+    const first = store.adoptWorkerBinding(input);
+    expect(first.ok).toBe(true);
+
+    const second = store.adoptWorkerBinding({ ...input, originRootMessageId: undefined, now: 2000 });
+    expect(second.ok).toBe(true);
+    expect(second.ticket.originRootMessageId).toBe('om_topic_root');
+
+    const switched = store.adoptWorkerBinding({
+      ...input,
+      originChatId: 'oc_regular_group',
+      originRootMessageId: undefined,
+      now: 3000,
+    });
+    expect(switched.ok).toBe(true);
+    expect(switched.ticket.originChatId).toBe('oc_regular_group');
+    expect(switched.ticket.originRootMessageId).toBeUndefined();
   });
 });

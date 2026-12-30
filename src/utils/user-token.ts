@@ -24,7 +24,7 @@ import { readFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, renameSyn
 import { atomicWriteFileSync } from './atomic-write.js';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { logger } from './logger.js';
 import { withFileLockSync } from './file-lock.js';
 import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
@@ -135,6 +135,12 @@ function readUserTokenEpoch(appId: string, openId: string): number {
   return readUserTokenEpochUnlocked(appId, openId);
 }
 
+/** Read-only per-person token revocation epoch for callers that bind previews
+ * or probes to a specific authorization generation. Never mutates disk. */
+export function getUserTokenEpoch(appId: string, openId?: string): number {
+  return isUsableOpenId(openId) ? readUserTokenEpoch(appId, openId) : 0;
+}
+
 /**
  * Test-only. Runs after the callback has read the clicker's epoch and before
  * the locked replace, so a test can advance that epoch in the gap a second
@@ -235,6 +241,11 @@ interface PendingLogin {
   scopes?: string[];
   /** 这条链接显式申请的按需权限；回调拿到后记进 token 的 onDemandScopes。 */
   onDemandScopes?: string[];
+  /** Specialized flows may intentionally drop a grant only for the same
+   * initiator whose exact token baseline was used to build this link. */
+  excludedScopes?: string[];
+  /** SHA-256 of that baseline grant; never persist a second copy of its tokens. */
+  excludedScopeBaseline?: { openId: string; tokenVersion: string | null };
   createdAt: number;
 }
 
@@ -508,6 +519,14 @@ function sameTokenVersion(left: TokenStore, right: TokenStore): boolean {
     && left.scope === right.scope;
 }
 
+function tokenAuthorizationBaseline(token: TokenStore | undefined): string | null {
+  if (!token) return null;
+  return createHash('sha256').update(JSON.stringify([
+    token.access_token, token.refresh_token, token.expires_at, token.refresh_expires_at,
+    token.scope, [...(token.onDemandScopes ?? [])].sort(),
+  ])).digest('hex');
+}
+
 /**
  * The only token-file writer. The lock makes the final re-read, monotonic
  * scope check and atomic rename one cross-process critical section shared by
@@ -526,6 +545,7 @@ function replaceTokenForApp(
   epoch?: number,
   beforeWrite?: () => boolean,
   expectedPath?: string,
+  allowedDroppedScopes?: { scopes: readonly string[]; openId: string; tokenVersion: string | null },
 ): TokenReplacementResult {
   const path = tokenPathForApp(appId, openId);
   const dir = dirname(path);
@@ -591,7 +611,12 @@ function replaceTokenForApp(
       // 旧 token 里随默认集带来的按需权限，后续授权不再连带申请，新 token 不带它不算降权；
       // 本人显式授权过的（记在 onDemandScopes）照样受保护——包括授权期间才拿到的那份。
       const marked = current?.token.onDemandScopes ?? [];
-      const blocking = droppedScopes.filter(scope => !ON_DEMAND_USER_SCOPES.includes(scope) || marked.includes(scope));
+      const allowedDropped = new Set(allowedDroppedScopes
+        && allowedDroppedScopes.openId === openId
+        && allowedDroppedScopes.tokenVersion === tokenAuthorizationBaseline(current?.token)
+        ? allowedDroppedScopes.scopes : []);
+      const blocking = droppedScopes.filter(scope => !allowedDropped.has(scope)
+        && (!ON_DEMAND_USER_SCOPES.includes(scope) || marked.includes(scope)));
       if (blocking.length > 0) {
         return {
           saved: false,
@@ -808,6 +833,87 @@ export function checkUserTokenScopes(
     };
   } catch {
     return { state: 'unknown', grantedScopes: [], missingScopes: required };
+  }
+}
+
+export interface UserTokenMetadataSnapshot {
+  exists: boolean;
+  accessValid: boolean;
+  refreshValid: boolean;
+  hasScopeMetadata: boolean;
+  grantedRequiredScopes: string[];
+  missingRequiredScopes: string[];
+  explicitlyRequestedOnDemand: boolean;
+  authEpoch: number;
+  expiresAt?: string;
+  refreshExpiresAt?: string;
+  userName?: string;
+}
+
+/**
+ * Pure read-only inspection of one person's local bot-app token metadata.
+ *
+ * Strictly per-person (never falls back to unattributed per-app/legacy files),
+ * performs zero network I/O, never mutates disk, and NEVER exposes access or
+ * refresh token material or unrelated granted scopes.
+ */
+export function inspectUserTokenMetadata(
+  appId: string,
+  brand: Brand = 'feishu',
+  openId: string | undefined,
+  requiredScopes: readonly string[],
+): UserTokenMetadataSnapshot | null {
+  if (!isUsableOpenId(openId)) return null;
+  const required = [...new Set(requiredScopes.filter(scope => typeof scope === 'string' && scope.length > 0))];
+  const authEpoch = readUserTokenEpoch(appId, openId);
+  try {
+    const loaded = loadTokenForApp(appId, brand, openId);
+    if (!loaded) {
+      return {
+        exists: false,
+        accessValid: false,
+        refreshValid: false,
+        hasScopeMetadata: false,
+        grantedRequiredScopes: [],
+        missingRequiredScopes: required,
+        explicitlyRequestedOnDemand: false,
+        authEpoch,
+      };
+    }
+    const { token } = loaded;
+    const hasAccessToken = typeof token.access_token === 'string' && token.access_token.length > 0;
+    const hasRefreshToken = typeof token.refresh_token === 'string' && token.refresh_token.length > 0;
+    const accessExpiryValid = isValid(token.expires_at);
+    const accessValid = hasAccessToken && accessExpiryValid;
+    const refreshMetadataValid = hasRefreshToken
+      && (isValid(token.refresh_expires_at) || !token.refresh_expires_at);
+    const refreshValid = !accessExpiryValid && refreshMetadataValid;
+    const storedScopes = splitScopes(token.scope);
+    const hasScopeMetadata = storedScopes.length > 0;
+    const isGranted = (scope: string) => storedScopes.some(granted => larkScopeSatisfies(scope, granted));
+    const grantedRequiredScopes = hasScopeMetadata ? required.filter(isGranted) : [];
+    const missingRequiredScopes = hasScopeMetadata ? required.filter(scope => !isGranted(scope)) : required;
+    const onDemand = token.onDemandScopes ?? [];
+    const explicitlyRequestedOnDemand = required.every(scope =>
+      !ON_DEMAND_USER_SCOPES.includes(scope) || onDemand.includes(scope));
+    const expiresAt = reportedExpiry(token.expires_at);
+    const refreshExpiresAt = reportedExpiry(token.refresh_expires_at);
+    const userName = typeof token.userName === 'string' && token.userName.trim() ? token.userName.trim() : undefined;
+    return {
+      exists: true,
+      accessValid,
+      refreshValid,
+      hasScopeMetadata,
+      grantedRequiredScopes,
+      missingRequiredScopes,
+      explicitlyRequestedOnDemand,
+      authEpoch,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+      ...(userName ? { userName } : {}),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -1440,8 +1546,8 @@ function authorizationScopes(
   extraScopes: string[],
   openId: string,
   includeDefaultScopes = true,
+  existing: LoadedTokenStore | null | undefined = loadTokenForApp(appId, brand, openId),
 ): string[] {
-  const existing = loadTokenForApp(appId, brand, openId);
   return [...new Set([
     ...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []),
     ...extraScopes,
@@ -1740,7 +1846,7 @@ export function generateAuthUrl(
   openId?: string,
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
-  options: { redirectUri?: string; includeDefaultScopes?: boolean } = {},
+  options: { redirectUri?: string; includeDefaultScopes?: boolean; excludeScopes?: readonly string[] } = {},
 ): { authUrl: string; state: string; expiresAt?: number } {
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
@@ -1749,12 +1855,18 @@ export function generateAuthUrl(
   const redirectUri = options?.redirectUri ?? resolveOAuthRedirectUri();
 
   // By default, retain the ordinary login scopes and all existing user scopes.
-  // A specialized flow may omit only the default bundle; existing scopes still
-  // need to be carried forward to avoid silently downgrading its replacement token.
+  // A specialized flow may omit the default bundle or explicitly exclude a
+  // high-sensitivity grant that must never be requested on this channel.
   const includeDefaultScopes = options.includeDefaultScopes !== false;
-  const scopes = isUsableOpenId(openId)
-    ? authorizationScopes(appId, brand, extraScopes, openId, includeDefaultScopes)
-    : [...new Set([...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []), ...extraScopes])];
+  const excludedScopes = new Set(options.excludeScopes ?? []);
+  const verifiedOpenId = isUsableOpenId(openId) ? openId : undefined;
+  // Build inherited scopes and the exclusion authority from one exact snapshot.
+  const authorizationBaseline = verifiedOpenId
+    ? loadTokenForApp(appId, brand, verifiedOpenId) : undefined;
+  const scopes = (verifiedOpenId
+    ? authorizationScopes(appId, brand, extraScopes, verifiedOpenId, includeDefaultScopes, authorizationBaseline)
+    : [...new Set([...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []), ...extraScopes])])
+    .filter(scope => !excludedScopes.has(scope));
   const scope = scopes.join(' ');
   const params = new URLSearchParams({
     client_id: appId,
@@ -1778,11 +1890,18 @@ export function generateAuthUrl(
     ...(assertionConfig ? { clientAssertion: assertionConfig } : {}),
     brand,
     ...(openApiBaseUrl !== undefined ? { openApiBaseUrl } : {}),
-    ...(isUsableOpenId(openId) ? { openId, authEpoch: readUserTokenEpoch(appId, openId) } : {}),
+    ...(verifiedOpenId ? { openId: verifiedOpenId, authEpoch: readUserTokenEpoch(appId, verifiedOpenId) } : {}),
     scopes,
     ...(scopes.some(scope => ON_DEMAND_USER_SCOPES.includes(scope))
       ? { onDemandScopes: ON_DEMAND_USER_SCOPES.filter(scope => scopes.includes(scope)) }
       : {}),
+    ...(excludedScopes.size ? { excludedScopes: [...excludedScopes] } : {}),
+    ...(excludedScopes.size && verifiedOpenId ? {
+      excludedScopeBaseline: {
+        openId: verifiedOpenId,
+        tokenVersion: tokenAuthorizationBaseline(authorizationBaseline?.token),
+      },
+    } : {}),
     createdAt: Date.now(),
   });
   savePendingLogin(pendingLogins.get(state)!);
@@ -2493,6 +2612,10 @@ export async function handleCallbackUrlDetailed(
     const replacement = replaceTokenForApp(
       token, pending.appId, pending.brand, ownerOpenId, undefined, 'authorization', authEpoch,
       () => Date.now() - claim.pending.createdAt <= 5 * 60_000 && !authorizationCodeStateBlocked(state),
+      undefined,
+      samePerson && pending.excludedScopes && pending.excludedScopeBaseline
+        ? { scopes: pending.excludedScopes, ...pending.excludedScopeBaseline }
+        : undefined,
     );
     if (replacement.guardRefused) {
       return failed('❌ 授权已取消或已过期，本次没有保存。请由本人重新发起授权。', 'authorization_origin_changed');

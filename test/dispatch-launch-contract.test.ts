@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  DispatchLaunchOperationSchema,
+  DispatchLaunchPrepareRequestSchema,
   DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION,
   DISPATCH_LAUNCH_CONTROL_LIMITS,
   DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION,
@@ -539,5 +541,24 @@ describe('dispatch launch versioned codecs', () => {
       talkAuthorizationReceiptId: 'talk', quotaReceiptId: 'quota', workingDir: '/repo',
       capacityReservationId: 'slot', createdAt: NOW, committedAt: LATER,
     })).toThrow('authorized receipt must be unsettled');
+  });
+});
+
+describe('direct orchestration wire compatibility', () => {
+  it('keeps both legacy schemas strict and requires a reserved root before direct start', () => {
+    const base = operation();
+    const req = {
+      schemaVersion: 1, protocol: 'v1', directProtocol: 'v1', dispatchId: base.dispatchId,
+      source: { larkAppId: base.sourceLarkAppId, sessionId: base.sourceSessionId, turnId: base.sourceTurnId },
+      targetLarkAppId: base.targetLarkAppId, chatId: base.chatId, kickoff: base.kickoff,
+      requestedOverride: base.requestedOverride, expiresAt: base.expiresAt,
+    };
+    expect(DispatchLaunchPrepareRequestSchema.safeParse(req).success).toBe(false);
+    expect(parseDispatchLaunchPrepareRequest(req)).toEqual(req);
+    const reserved = { ...base, directProtocol: 'v1', state: 'root_reserved', rootMessageId: 'om_new' };
+    expect(DispatchLaunchOperationSchema.safeParse(reserved).success).toBe(false);
+    expect(parseDispatchLaunchOperation(reserved)).toEqual(reserved);
+    expect(() => parseDispatchLaunchOperation({ ...reserved, state: 'starting', rootMessageId: undefined })).toThrow();
+    expect(() => parseDispatchLaunchOperation({ ...reserved, state: 'starting', targetSessionId: 'child', kickoffTurnId: 'source-turn' })).toThrow();
   });
 });

@@ -18,6 +18,7 @@ import {
   type GroupChatPolicyConfig,
   type GroupChatPolicyOverride,
 } from './core/group-chat-policy.js';
+import { normalizeNativeOwnerSendEnabled } from './core/native-owner-send-policy.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
@@ -99,7 +100,7 @@ import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncal
 import { normalizeTraceGroupSettings, type TraceScope } from './utils/trace-group-regex.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
-import { normalizeGroupSerialInput } from './core/group-serial-input.js';
+import { normalizeGroupSerialInput, type GroupSerialInput } from './core/group-serial-input.js';
 import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
@@ -1528,13 +1529,6 @@ export interface SubstituteModeConfig {
    *  - 'quote': quote-reply the trigger message without creating a new topic.
    */
   replyMode?: 'thread' | 'quote';
-  /** 话题群支持：在话题群（chat_mode=topic）里也响应替身触发。替身回合沿话题
-   *  路由进该话题自己的会话（无会话则新开），与普通群「进群 chat-scope 会话」
-   *  同构。缺省 true；显式 false 关闭。 */
-  topicGroups?: boolean;
-  /** 话题里已有本 bot 活跃会话时是否仍触发替身（替身回合注入该会话）。false 时
-   *  回落到原让路行为（@别人=转交别人，保持沉默）。仅话题群路径生效，缺省 true。 */
-  topicActiveSessionTrigger?: boolean;
 }
 
 export interface VcMeetingAgentConfig {
@@ -1804,6 +1798,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
+  /** Optional Codex home for /adopt history; never used to configure a worker. */
+  codexAdoptHistoryDir?: string;
   /**
    * 通用启动前缀（按空格拆 token）：worker spawn 时把启动命令拼成
    * `<wrapperCli> <CLI 参数>`（首 token 当 bin 走 PATH 解析），无需 wrapper 脚本、跨系统。
@@ -1854,7 +1850,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Per-chat defaults captured only by newly created topics. */
   groupDefaultModels?: Record<string, GroupDefaultModels>;
   /** Explicit per-group FIFO for authenticated managed-session IM inputs. Default off; independent of Oncall. */
-  groupSerialInput?: Record<string, boolean>;
+  groupSerialInput?: Record<string, GroupSerialInput>;
   /** Per-group inactivity auto-close; absent entries are disabled. */
   groupIdleClose?: Record<string, GroupIdleCloseSettings>;
   /** Optional TraeX backend variant. Missing inherits TraeX global config. */
@@ -2446,6 +2442,13 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   groupChatPolicy?: GroupChatPolicyConfig;
   /** Per-chat override of `groupChatPolicy` (`chat_id` → override); wins over bot default. */
   chatGroupChatPolicies?: { [chatId: string]: GroupChatPolicyOverride };
+  /**
+   * Per-bot switch for native `im:message.send_as_user` owner sending.
+   * - `undefined`: new native features off by default; existing configured native Steward/AI Twin entries stay compatible.
+   * - `true`: explicitly enabled for this bot.
+   * - `false`: hard server-side block for all native `send_as_user` entries in this bot's scope.
+   */
+  nativeOwnerSendEnabled?: boolean;
   /**
    * Per-chat per-user grants: chat_id → 被授权的 open_id 列表。仅放行 canTalk，不给管理命令权。
    * 本字段及 globalGrants / quotaState / grantExpiryState / dispatchLaunchQuotaReceipts 是授权状态：
@@ -5586,6 +5589,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     const groupChatPolicy = normalizeGroupChatPolicyConfig(entry.groupChatPolicy);
     const chatGroupChatPolicies = normalizeChatGroupChatPolicyMap(entry.chatGroupChatPolicies);
+    const nativeOwnerSendEnabled = normalizeNativeOwnerSendEnabled(entry.nativeOwnerSendEnabled);
 
     // 授权状态五字段（chatGrants / globalGrants / quotaState / grantExpiryState /
     // dispatchLaunchQuotaReceipts）：daemon 用 SQLite 后端时启动即把它们并入授权库并从 bots.json
@@ -6010,6 +6014,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // loader requires an exact match so every accepted config is rollback-safe.
       cliPathOverride: entry.cliPathOverride,
       cliConfigDir,
+      codexAdoptHistoryDir: entryCliId === 'codex' ? normalizeCliConfigDir(entry.codexAdoptHistoryDir) : undefined,
       wrapperCli: typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()
         ? entry.wrapperCli.trim()
         : undefined,
@@ -6205,6 +6210,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       chatSoloGroupMentionBypass,
       groupChatPolicy,
       chatGroupChatPolicies,
+      ...(nativeOwnerSendEnabled !== undefined ? { nativeOwnerSendEnabled } : {}),
       chatGrants,
       globalGrants,
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
