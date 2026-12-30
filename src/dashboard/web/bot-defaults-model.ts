@@ -240,14 +240,16 @@ export function positiveIntegerOrNull(raw: string): number | null | 'invalid' {
   const value = raw.trim();
   if (!value) return null;
   if (!/^[1-9]\d*$/.test(value)) return 'invalid';
-  return Number(value);
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : 'invalid';
 }
 
 export function nonNegativeInteger(raw: string, fallback: number): number | null {
   const value = raw.trim();
   if (value === '') return fallback;
   if (!/^(0|[1-9]\d*)$/.test(value)) return null;
-  return Number(value);
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : null;
 }
 
 export function brandStateLabel(brand: string | null, tr: TranslatorFn): string {
