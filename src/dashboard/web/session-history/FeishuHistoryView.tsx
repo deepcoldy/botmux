@@ -1,12 +1,14 @@
 import type React from 'react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { botAvatarHtml, t, ui } from '../ui.js';
+import { useDashboardLocale } from '../react-hooks.js';
 import { historySenderKey } from '../sessions.js';
 import { FeishuCardRenderer } from './FeishuCardRenderer.js';
 import { FeishuImageLightbox, type LightboxImage } from './FeishuMediaRenderer.js';
 import { FeishuPostRenderer } from './FeishuPostRenderer.js';
 import { FeishuQuoteBar } from './FeishuQuoteBar.js';
 import { FeishuReactionBar } from './FeishuReactionBar.js';
+import { buildNativeOwnerDraftSource, type NativeOwnerDraftSource } from './native-owner-draft.js';
 import {
   formatShortTime,
   formatTimeDivider,
@@ -133,10 +135,12 @@ function MessageRow(props: {
   onOpenMergeForward: (messageId: string, title?: string) => void;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
+  onUseAsOwnerDraft?: (draft: NativeOwnerDraftSource) => void;
   onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element {
   const m = props.message;
+  const locale = useDashboardLocale();
   const sender = resolveSenderDisplay(m, props.ownerOpenId);
   const messageId = m.messageId ?? '';
   const openMessage = !m.deleted && m.msgType !== 'system' && messageId.startsWith('om_');
@@ -145,11 +149,14 @@ function MessageRow(props: {
     && props.onReply
     && userBridgeFeatureEnabled(props.userBridge, 'quote'),
   );
+  const ownerDraft = openMessage && props.onUseAsOwnerDraft
+    ? buildNativeOwnerDraftSource(m, sender.name, locale)
+    : null;
   const handleReactionsChange = props.onReactionsChange
     ? (reactions: HistoryReaction[]) => props.onReactionsChange?.(messageId, reactions)
     : undefined;
   const interactiveActions = openMessage && (
-    canReply || userBridgeFeatureEnabled(props.userBridge, 'react')
+    canReply || Boolean(ownerDraft) || userBridgeFeatureEnabled(props.userBridge, 'react')
   ) ? (
     <div className="fh-msg-actions">
       <FeishuReactionBar
@@ -160,6 +167,18 @@ function MessageRow(props: {
         onReactionsChange={handleReactionsChange}
         onRefreshHistory={props.onRefreshHistory}
       />
+      {ownerDraft ? (
+        <button
+          type="button"
+          className="fh-reply-action fh-owner-draft-action"
+          data-action="use-as-owner-draft"
+          data-source-message-id={ownerDraft.messageId}
+          aria-label={t('nativeOwnerSend.useAsDraftAria', { sender: ownerDraft.senderName })}
+          onClick={() => props.onUseAsOwnerDraft?.(ownerDraft)}
+        >
+          {t('nativeOwnerSend.useAsDraft')}
+        </button>
+      ) : null}
       {canReply ? (
         <button
           type="button"
@@ -401,6 +420,7 @@ export interface FeishuHistoryViewProps {
   initialPinVersion?: number;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
+  onUseAsOwnerDraft?: (draft: NativeOwnerDraftSource) => void;
   onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }
@@ -687,6 +707,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
                 onOpenMergeForward={handleOpenTopLevelMergeForward}
                 userBridge={props.userBridge}
                 onReply={props.onReply}
+                onUseAsOwnerDraft={props.onUseAsOwnerDraft}
                 onReactionsChange={props.onReactionsChange}
                 onRefreshHistory={props.onRefreshHistory}
               />

@@ -531,6 +531,7 @@ import {
   isMessageMentioningSelf,
   isTopicContextHintStillPending,
   recordTopicContextHintPending,
+  resolveBareSelfMentionPromptBody,
 } from './im/lark/topic-root-context.js';
 import { logger } from './utils/logger.js';
 import { errorMessage } from './utils/error-message.js';
@@ -36029,6 +36030,20 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   });
   const topicThreadContext = topicContextResult.topicHint;
   const bareMentionContext = topicContextResult.bareMentionHint;
+  // Bare @mention 的寻址 token 只用于路由，不应作为用户正文进入 CLI 输入框
+  // （Codex 等 TUI 会把末尾的 `@机器人名` 当文件/技能补全触发，回车被补全菜单
+  // 吃掉而 submit_unconfirmed）。仅在 bare 判定成立且引导 hint 确实下发时，按
+  // 结构化 mention 身份剥掉本 bot 的 @；zero-injection / suppressed 车道无 hint，
+  // 保持原文与既有契约，绝不发送空正文。
+  const bareSelfMentionPromptContent = resolveBareSelfMentionPromptBody({
+    content,
+    bareSelfMention,
+    bareMentionHint: bareMentionContext,
+    msgType: parsed.msgType,
+    rawPostContent: parsed.rawPostContent,
+    mentions: followupMentions,
+    self: { botOpenId: selfBotForHeader.botOpenId, larkAppId },
+  });
   const newTopicZeroInjection = zeroPromptInjectionForBot(larkAppId);
   const newTopicRefusalHint = refusals?.length
     ? (newTopicZeroInjection
@@ -36041,7 +36056,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     + (workflowGrillPrompt ?? '');
   const basePromptContent = newTopicZeroInjection
     ? zeroPromptTaskContent(content, larkAppId, parsed.rootId ?? parsed.messageId)
-    : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + content;
+    : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + bareSelfMentionPromptContent;
   const promptContent = newTopicRefusalHint ? `${basePromptContent}\n\n${newTopicRefusalHint}` : basePromptContent;
 
   // Resolve sender identity for <sender> tag injection. The first call to
@@ -39829,11 +39844,23 @@ async function handleThreadReplyAdmittedInner(
   const baseQuoteAndBotContext = threadTopicContextResult.topicHint + quoteHint + threadTopicContextResult.bareMentionHint + botSenderPrefix + reportHint;
   const initialCodexAppMessageContext = zeroInjection ? ''
     : (crossChatOrigin ? `${renderCrossChatReplyHint(crossChatOrigin)}\n` : '') + baseQuoteAndBotContext;
+  // 与 handleNewTopic 同一处理：bare @ 仅用于寻址，hint 下发后按结构化身份剥掉
+  // taskText 末尾的本 bot @，避免 Codex 等 TUI 的 @ 补全菜单吞掉回车。zero-injection
+  // / suppressed 车道无 bareMentionHint，helper 原样返回 taskText，不发空正文。
+  const bareSelfMentionTaskText = resolveBareSelfMentionPromptBody({
+    content: taskText,
+    bareSelfMention: threadBareSelfMention,
+    bareMentionHint: threadTopicContextResult.bareMentionHint,
+    msgType: parsed.msgType,
+    rawPostContent: parsed.rawPostContent,
+    mentions: parsed.mentions,
+    self: threadSelf,
+  });
   let promptContent = workflowPrompt !== undefined
     ? initialCodexAppMessageContext + initialCodexAppApplicationContext + workflowPrompt
     : zeroInjection
       ? zeroPromptTaskContent(taskText, larkAppId, parsed.rootId ?? ctx.recoveredThreadRootId ?? parsed.messageId, 'none')
-      : baseQuoteAndBotContext + initialCodexAppApplicationContext + taskText;
+      : baseQuoteAndBotContext + initialCodexAppApplicationContext + bareSelfMentionTaskText;
 
   // Reserve an existing worker:null owner before ANY post-routing await.
   // withBotTurnAdmission permits concurrent turns, so two
@@ -49954,6 +49981,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const ownerSendPlatformGate = createOwnerSendPlatformGate({
     readOwner: () => {
       try {
+        const bot = getBot(cfg.larkAppId).config;
+        if (bot.nativeOwnerSendEnabled === false) return undefined;
         const openId = getOwnerOpenId(cfg.larkAppId);
         return openId ? { openId } : undefined;
       } catch {
@@ -49964,6 +49993,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     probe: async unionId => {
       try {
         const bot = getBot(cfg.larkAppId).config;
+        if (bot.nativeOwnerSendEnabled === false) return undefined;
         const platformUrl = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
         const binding = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
         return binding ? await probeLarkCapabilities({ unionId }, { binding, timeoutMs: 5_000 }) : undefined;
