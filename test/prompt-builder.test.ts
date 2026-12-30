@@ -948,6 +948,9 @@ describe('buildFollowUpContent', () => {
     const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
     const triggerBlock = substituteXmlBlock(content, 'substitute_trigger');
     expect(triggerBlock).toContain('<disclosure>none</disclosure>');
+    // The body rule must also be emitted for a synthetic flag-only trigger
+    // without a frozen policy (the fallback instruction branch).
+    expect(triggerBlock).toContain('答案正文');
     expect(triggerBlock).not.toContain('clearly disclose that you are answering for them');
 
     const codex = buildFollowUpCliInput('hello', SESSION_ID, {
@@ -956,6 +959,7 @@ describe('buildFollowUpContent', () => {
     const policyValue = codex.codexAppInput?.additionalContext?.botmux_substitute_policy?.value ?? '';
     const policyBlock = substituteXmlBlock(policyValue, 'substitute_policy');
     expect(policyBlock).toContain('<disclosure>none</disclosure>');
+    expect(policyBlock).toContain('答案正文');
     expect(policyBlock).not.toContain('clearly disclose that you are answering for them');
   });
 
