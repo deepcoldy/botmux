@@ -116,6 +116,19 @@ it('does not parse first-person questions as a group delivery literal', () => {
   expect(intent.literal).toBeUndefined();
 });
 
+it('preserves whitespace in the literal delivery body', () => {
+  const raw = '告诉 项目群：  第一行\n\n  第二行\n';
+  const data = {
+    sender: { sender_type: 'user', sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId } },
+    message: { chat_id: owner.dmChatId, message_id: 'om_literal_space', chat_type: 'p2p', message_type: 'text',
+      content: JSON.stringify({ text: raw }) },
+  };
+  const ctx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, messageId: 'om_literal_space',
+    chatType: 'p2p', scope: 'chat', anchor: owner.dmChatId };
+  const intent = secretaryInput(binding, data, ctx, false)!.origin.deliveryIntent!;
+  expect(intent.literal?.text).toBe('  第一行\n\n  第二行\n');
+});
+
 it('keeps an overlong literal intent locked instead of degrading to free proposal', async () => {
   const text = `告诉 项目群：${'字'.repeat(4001)}`;
   const data = {
@@ -649,6 +662,23 @@ describe('request-bound delivery', () => {
     };
     await expect(requests.publish(origin.requestId, '进度', deps, () => true)).resolves.toBe('om_fallback_root');
     expect(fenceChecks).toBe(2);
+  });
+
+  it('blocks a second provider attempt after a duplicate notice settles in between', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const deps = delivery();
+    deps.listAuthorizedCandidateChats = async () => [{ chatId: origin.chatId, name: '项目群', chatMode: 'group' }];
+    deps.send = vi.fn(async () => 'om_duplicate');
+    deps.reply = async (_origin, _body, _kind, _uuid, check) => {
+      await check();
+      await requests.deliver('om_duplicate_turn', { revision: binding.revision },
+        { chat: origin.chatId, text: '进度' }, deps, () => {});
+      await check();
+      return 'om_main';
+    };
+    await expect(requests.publish(origin.requestId, '进度', deps, () => true)).rejects.toThrow('secretary_duplicate_notice');
   });
 
   it('recovers a legacy draft without audience and records the current audience', async () => {

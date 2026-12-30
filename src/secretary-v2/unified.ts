@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { scrubSecrets } from '../services/insight/scrub.js';
 import { containsTraeLoginSecret } from '../services/trae-login-message.js';
@@ -66,6 +66,9 @@ export type SecretaryDelivery = Access & {
 export type DeliveryIntent = Readonly<{ revision: number; literal?: Readonly<{ selector: string; text: string }> }>;
 
 const deliveryTimeout = 120_000;
+const NOTICE_SCAN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const REVIEW_INDEX_FILE = 'review-index.json';
+const REVIEW_INDEX_MAX_ENTRIES = 1000;
 
 export function mentionMarkup(openIds: string[]): string {
   return openIds.map(id => `<at user_id="${id}"></at>`).join(' ');
@@ -105,10 +108,11 @@ async function resolveDeliveryMentions(selectors: string[], binding: SecretaryBi
 const FIRST_PERSON_SELECTORS = new Set(['我', '我们', '俺', '俺们', '本人', '我自己', 'me', 'my', 'myself', 'i', 'we', 'us']);
 
 function deliveryIntent(text: string, revision: number): DeliveryIntent {
-  const match = /^(?:请)?(?:告诉|通知|发到|发送到|投送到)[ \t]*([^：:\r\n]{1,120})[：:]([\s\S]+)$/u.exec(text.trim());
+  const match = /^\s*(?:请)?(?:告诉|通知|发到|发送到|投送到)[ \t]*([^：:\r\n]{1,120})[：:]([\s\S]+)$/u.exec(text);
   const selector = match?.[1].trim();
-  const body = match?.[2].trim();
-  if (!selector || !body) return Object.freeze({ revision });
+  // 正文保留冒号后的原始空白与末尾换行；仅选择器做 trim，语法判断允许前导空白。
+  const body = match?.[2];
+  if (!selector || !body || !body.trim()) return Object.freeze({ revision });
   if (FIRST_PERSON_SELECTORS.has(selector.normalize('NFKC').trim().toLowerCase())) return Object.freeze({ revision });
   // 即使正文超长也保留字面锁定；deliver 会按长度拒绝，不能降级成可被模型改写的自由 proposal。
   return Object.freeze({ revision, literal: Object.freeze({ selector, text: body }) });
@@ -229,11 +233,11 @@ export function secretaryInput(binding: SecretaryBinding, data: any, ctx: Routin
   if (!gate) return null;
   // 双因子必须全部匹配；任一因子缺失/冲突由 secretaryIdentityAnomaly 走 fail-closed。
   if (classifySecretaryOwner(binding, data?.sender) !== 'owner') return null;
-  const { text, body, group, topicId } = gate;
+  const { text, group, topicId } = gate;
   const origin: SecretaryOrigin = {
     requestId: sha256Hex(JSON.stringify([ctx.larkAppId, binding.revision, ctx.chatId, ctx.messageId])).slice(0, 24),
     revision: binding.revision, chatId: ctx.chatId, messageId: ctx.messageId, createdAt: Date.now(),
-    ...(group ? { inputDigest: sha256Hex(text), allowPublicReply: true as const } : { deliveryIntent: deliveryIntent(body, binding.revision) }),
+    ...(group ? { inputDigest: sha256Hex(text), allowPublicReply: true as const } : { deliveryIntent: deliveryIntent(text.replace(/^(?:\s*@_user_\d+\s*)+/u, ''), binding.revision) }),
     ...(topicId ? { topicId, threadId: data?.message?.thread_id } : {}),
   };
   const turnId = group ? `secretary_${origin.requestId}` : ctx.messageId;
@@ -378,8 +382,92 @@ export class SecretaryRequests {
     }
   }
 
+  private *recentTickets(maxAgeMs: number = NOTICE_SCAN_MAX_AGE_MS): Iterable<Ticket> {
+    if (!existsSync(this.dir)) return;
+    const now = Date.now();
+    for (const name of readdirSync(this.dir)) {
+      if (!/^[a-f0-9]{24}\.json$/.test(name)) continue;
+      const path = join(this.dir, name);
+      try {
+        if (now - statSync(path).mtimeMs > maxAgeMs) continue;
+      } catch {
+        continue;
+      }
+      let ticket: Ticket | null;
+      try {
+        ticket = readJsonStrict<Ticket>(path);
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'secretary_state_corrupt') throw error;
+        logger.warn(`[secretary] skipping corrupt request ${name}`);
+        continue;
+      }
+      if (ticket?.origin?.revision === this.binding.revision && `${ticket.origin.requestId}.json` === name) yield ticket;
+    }
+  }
+
+  private readReviewIndex(): Record<string, { requestId: string; updatedAt: number }> {
+    const path = join(this.dir, REVIEW_INDEX_FILE);
+    if (!existsSync(path)) return {};
+    try {
+      const parsed = readJsonStrict<unknown>(path);
+      if (!parsed || typeof parsed !== 'object') return {};
+      const result: Record<string, { requestId: string; updatedAt: number }> = {};
+      for (const [reviewId, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (reviewId === REVIEW_INDEX_FILE || !/^om_[\w-]+$/.test(reviewId)) continue;
+        const requestId = typeof value === 'string' ? value : (value as { requestId?: unknown } | null)?.requestId;
+        if (typeof requestId === 'string' && /^[a-f0-9]{24}$/.test(requestId)) {
+          result[reviewId] = {
+            requestId,
+            updatedAt: typeof value === 'object' && value ? Number((value as { updatedAt?: unknown }).updatedAt) || 0 : 0,
+          };
+        }
+      }
+      return result;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeReviewIndex(index: Record<string, { requestId: string; updatedAt: number }>): void {
+    if (Object.keys(index).length > REVIEW_INDEX_MAX_ENTRIES) {
+      const sorted = Object.entries(index).sort(([, a], [, b]) => a.updatedAt - b.updatedAt);
+      for (const [reviewId] of sorted.slice(0, Object.keys(index).length - REVIEW_INDEX_MAX_ENTRIES)) delete index[reviewId];
+    }
+    writeJsonAtomic(join(this.dir, REVIEW_INDEX_FILE), index, { mode: 0o600, fsyncParentDir: true });
+  }
+
+  private indexReviewId(reviewId: string | undefined, requestId: string): void {
+    if (!reviewId || !/^om_[\w-]+$/.test(reviewId)) return;
+    withDirLock(this.dir, () => {
+      const index = this.readReviewIndex();
+      index[reviewId] = { requestId, updatedAt: Date.now() };
+      this.writeReviewIndex(index);
+    });
+  }
+
+  private lookupReviewIndex(reviewId: string): string | undefined {
+    const index = this.readReviewIndex();
+    const entry = index[reviewId];
+    if (!entry) return undefined;
+    const ticket = readJsonStrict<Ticket>(join(this.dir, `${entry.requestId}.json`));
+    if (ticket?.origin?.revision === this.binding.revision && ticket.reviewId === reviewId) return entry.requestId;
+    withDirLock(this.dir, () => {
+      const current = this.readReviewIndex();
+      if (current[reviewId]?.requestId === entry.requestId) {
+        delete current[reviewId];
+        this.writeReviewIndex(current);
+      }
+    });
+    return undefined;
+  }
+
   quotedDecision(messageId: string, publish: boolean) {
     if (!/^om_[\w-]+$/.test(messageId)) return;
+    const indexedRequestId = this.lookupReviewIndex(messageId);
+    if (indexedRequestId) {
+      const ticket = readJsonStrict<Ticket>(join(this.dir, `${indexedRequestId}.json`));
+      if (ticket?.reviewId === messageId) return { requestId: ticket.origin.requestId, proof: token(ticket), publish, reviewId: messageId };
+    }
     for (const ticket of this.tickets()) {
       if (ticket.reviewId === messageId) return { requestId: ticket.origin.requestId, proof: token(ticket), publish, reviewId: messageId };
     }
@@ -403,9 +491,12 @@ export class SecretaryRequests {
     return {
       card,
       uuid: `review-${requestId}-${proof}`,
-      bind: (id: string) => this.change(requestId, current => {
-        if (current.state === 'draft' && !current.reviewId && token(current) === proof && /^om_[\w-]+$/.test(id)) current.reviewId = id;
-      }),
+      bind: (id: string) => {
+        const bound = this.change(requestId, current => {
+          if (current.state === 'draft' && !current.reviewId && token(current) === proof && /^om_[\w-]+$/.test(id)) current.reviewId = id;
+        });
+        this.indexReviewId(bound.reviewId, requestId);
+      },
     };
   }
 
@@ -799,8 +890,7 @@ export class SecretaryRequests {
     const { requestId } = ticket.origin;
     const mentions = ticket.origin.outbound?.mentions ?? ticket.publicMentions ?? [];
     let fenceChecks = 0;
-    const check = async () => {
-      fenceChecks += 1;
+    const assertSendFacts = async () => {
       await this.verify(ticket.origin, deps);
       if (mentions.length) {
         const live = await resolveDeliveryMentions(mentions.map(member => member.selector), this.binding, ticket.origin.chatId, deps);
@@ -808,8 +898,15 @@ export class SecretaryRequests {
       }
       const currentInternal = await deps.internalGroup?.(ticket.origin.chatId).catch(() => false) === true;
       if (!currentInternal && (!ticket.draft || ticket.audience !== 'external')) throw new Error('secretary_audience_changed');
-      // 所有异步成员/受众检查完成后再核一次成员资格，避免检查间隙内主人退群仍进入写锁。
-      await this.verify(ticket.origin, deps);
+    };
+    const check = async () => {
+      fenceChecks += 1;
+      await assertSendFacts();
+      // 最后一轮复核覆盖成员、收件人与受众；随后只在同步写锁内提交，缩小异步检查间隙。
+      await assertSendFacts();
+      const duplicateRequestIds = Array.from(this.recentTickets())
+        .filter(other => sameNotice(ticket, other, text))
+        .map(other => other.origin.requestId);
       withDirLock(boardDirFor(this.dataDir, this.binding.secretaryAppId, this.binding.ownerUnionId), () => {
         const checked = this.change(requestId, current => {
           checkLive();
@@ -817,25 +914,25 @@ export class SecretaryRequests {
           const repeatProviderAttempt = fenceChecks > 1;
           if (current.state !== 'sending' || token(current) !== token(ticket)
             || (current.writeStarted && !repeatProviderAttempt)) throw new Error('secretary_delivery_stale');
-          if (current.origin.outbound) {
-            for (const other of this.tickets()) {
-              if (!sameNotice(current, other, text)) continue;
-              const overlapping = (other.sentAt ?? other.claimedAt ?? other.origin.createdAt) >= current.origin.createdAt;
-              if (other.state === 'sent' && overlapping) {
-                current.state = 'cancelled';
-                delete current.draft;
-                return;
-              }
-              if (other.writeStarted && ['sending', 'unknown'].includes(other.state)
-                && current.origin.createdAt <= (other.claimedAt ?? other.origin.createdAt) + deliveryTimeout) {
-                current.state = current.draft ? 'draft' : 'failed';
-                return;
-              }
+          for (const otherRequestId of duplicateRequestIds) {
+            const other = readJsonStrict<Ticket>(join(this.dir, `${otherRequestId}.json`));
+            if (!other || other.origin.requestId !== otherRequestId) continue;
+            if (!sameNotice(current, other, text)) continue;
+            const overlapping = (other.sentAt ?? other.claimedAt ?? other.origin.createdAt) >= current.origin.createdAt;
+            if (other.state === 'sent' && overlapping) {
+              current.state = 'cancelled';
+              delete current.draft;
+              return;
+            }
+            if (other.writeStarted && ['sending', 'unknown'].includes(other.state)
+              && current.origin.createdAt <= (other.claimedAt ?? other.origin.createdAt) + deliveryTimeout) {
+              current.state = current.draft ? 'draft' : 'failed';
+              return;
             }
           }
           current.writeStarted = true;
         });
-        if (!checked.writeStarted) throw new Error('secretary_duplicate_notice');
+        if (!checked.writeStarted || checked.state !== 'sending') throw new Error('secretary_duplicate_notice');
       });
     };
     const hasBotMention = mentions.some(member => member.openId !== this.binding.ownerOpenId);
@@ -868,7 +965,7 @@ export class SecretaryRequests {
     }, undefined, true);
     void this.refresh(latest, deps).catch(() => undefined);
     if (latest.origin.outbound) try {
-      for (const other of this.tickets()) {
+      for (const other of this.recentTickets()) {
         if (other.state !== 'draft' || other.origin.createdAt > latest.sentAt! || !sameNotice(latest, other, text)) continue;
         const expired = this.change(other.origin.requestId, current => {
           if (current.state === 'draft' && token(current) === token(other)) {
