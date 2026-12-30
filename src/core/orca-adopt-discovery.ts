@@ -8,7 +8,7 @@ import {
   type OrcaTerminalIdentity,
 } from '../services/orca-cli.js';
 import { scanLocalOrcaCliPids } from '../services/orca-processes.js';
-import { findCodexRolloutByPid } from '../services/codex-transcript.js';
+import { readCodexLiveSessionId } from '../services/codex-transcript.js';
 import { findCocoSessionByPid } from '../services/coco-transcript.js';
 import {
   findTraexRolloutByPid,
@@ -62,7 +62,7 @@ function sessionMetaForCliPid(
     const thread = findTraexThreadByPid(pid);
     return { sessionId: rollout?.cliSessionId ?? thread?.cliSessionId, title: thread?.title };
   }
-  if (cliId === 'codex') return { sessionId: findCodexRolloutByPid(pid)?.cliSessionId };
+  if (cliId === 'codex') return { sessionId: readCodexLiveSessionId(pid) };
   if (cliId === 'coco') return { sessionId: findCocoSessionByPid(pid)?.sessionId };
   return {};
 }

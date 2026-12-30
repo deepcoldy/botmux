@@ -606,50 +606,79 @@ describe('discoverAdoptableSessions', () => {
 
   it('should bind a Codex rollout opened by the native child below its Node launcher', () => {
     const cliSessionId = '019f829a-3c55-75c3-b408-bb44fd88c067';
-    setupMocks({
-      paneLines: 'codex:0.0 1000\n',
-      // npm's `codex` shim stays alive as a Node launcher. Its argv matches
-      // Codex before discovery reaches the native child that owns the rollout.
-      commMap: { 1000: 'zsh', 1001: 'node', 1002: 'codex' },
-      cmdlineMap: { 1001: ['node', '/opt/codex/bin/codex'] },
-      childMap: { 1000: [1001], 1001: [1002] },
-      cwdMap: { 1001: '/workspace/project', 1002: '/workspace/project' },
-      dimsMap: { 'codex:0.0': '160 50' },
-      procFdMap: {
-        1002: [`/home/testuser/.codex/sessions/2026/07/21/rollout-2026-07-21T03-00-00-${cliSessionId}.jsonl`],
-      },
-    });
+    const root = mkdtempSync(join(tmpdir(), 'botmux-codex-live-'));
+    const day = join(root, 'sessions', '2026', '07', '21');
+    mkdirSync(day, { recursive: true });
+    const rolloutPath = join(day, `rollout-2026-07-21T03-00-00-${cliSessionId}.jsonl`);
+    writeFileSync(rolloutPath, JSON.stringify({
+      type: 'session_meta', payload: { id: cliSessionId, cwd: '/workspace/project' },
+    }) + '\n');
+    // The same native pid also holds an internal/subagent rollout; the
+    // pid→id resolver must classify it and keep the top-level id.
+    const subagentSessionId = '019f829a-3c55-75c3-b408-bb44fd88c067'.replace('c067', 'c077');
+    const subagentPath = join(day, `rollout-2026-07-21T03-02-00-${subagentSessionId}.jsonl`);
+    writeFileSync(subagentPath, JSON.stringify({
+      type: 'session_meta',
+      payload: { id: subagentSessionId, source: { subagent: 'review' } },
+    }) + '\n');
+    try {
+      setupMocks({
+        paneLines: 'codex:0.0 1000\n',
+        // npm's `codex` shim stays alive as a Node launcher. Its argv matches
+        // Codex before discovery reaches the native child that owns the rollout.
+        commMap: { 1000: 'zsh', 1001: 'node', 1002: 'codex' },
+        cmdlineMap: { 1001: ['node', '/opt/codex/bin/codex'] },
+        childMap: { 1000: [1001], 1001: [1002] },
+        cwdMap: { 1001: '/workspace/project', 1002: '/workspace/project' },
+        dimsMap: { 'codex:0.0': '160 50' },
+        procFdMap: { 1002: [rolloutPath, subagentPath] },
+      });
 
-    const results = discoverAdoptableSessions('codex');
+      const results = discoverAdoptableSessions('codex');
 
-    expect(results).toHaveLength(1);
-    // The worker must poll the native pid so it can late-bind a rollout that
-    // is not open yet when `/adopt` first scans the pane.
-    expect(results[0]!.cliPid).toBe(1002);
-    expect(results[0]!.sessionId).toBe(cliSessionId);
+      expect(results).toHaveLength(1);
+      // The worker must poll the native pid so it can late-bind a rollout that
+      // is not open yet when `/adopt` first scans the pane.
+      expect(results[0]!.cliPid).toBe(1002);
+      expect(results[0]!.sessionId).toBe(cliSessionId);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('should keep the outer native Codex pid when it launches a shell with an inner Codex', () => {
     const outerSessionId = '019f829a-3c55-75c3-b408-bb44fd88c068';
     const innerSessionId = '019f829a-3c55-75c3-b408-bb44fd88c069';
-    setupMocks({
-      paneLines: 'codex:0.0 1000\n',
-      commMap: { 1000: 'zsh', 1001: 'codex', 1002: 'bash', 1003: 'codex' },
-      childMap: { 1000: [1001], 1001: [1002], 1002: [1003] },
-      cwdMap: { 1001: '/workspace/outer', 1003: '/workspace/inner' },
-      dimsMap: { 'codex:0.0': '160 50' },
-      procFdMap: {
-        1001: [`/home/testuser/.codex/sessions/2026/07/21/rollout-2026-07-21T03-00-00-${outerSessionId}.jsonl`],
-        1003: [`/home/testuser/.codex/sessions/2026/07/21/rollout-2026-07-21T03-01-00-${innerSessionId}.jsonl`],
-      },
-    });
+    const root = mkdtempSync(join(tmpdir(), 'botmux-codex-live-'));
+    const day = join(root, 'sessions', '2026', '07', '21');
+    mkdirSync(day, { recursive: true });
+    const outerPath = join(day, `rollout-2026-07-21T03-00-00-${outerSessionId}.jsonl`);
+    const innerPath = join(day, `rollout-2026-07-21T03-01-00-${innerSessionId}.jsonl`);
+    for (const [path, id, cwd] of [
+      [outerPath, outerSessionId, '/workspace/outer'],
+      [innerPath, innerSessionId, '/workspace/inner'],
+    ] as const) {
+      writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n');
+    }
+    try {
+      setupMocks({
+        paneLines: 'codex:0.0 1000\n',
+        commMap: { 1000: 'zsh', 1001: 'codex', 1002: 'bash', 1003: 'codex' },
+        childMap: { 1000: [1001], 1001: [1002], 1002: [1003] },
+        cwdMap: { 1001: '/workspace/outer', 1003: '/workspace/inner' },
+        dimsMap: { 'codex:0.0': '160 50' },
+        procFdMap: { 1001: [outerPath], 1003: [innerPath] },
+      });
 
-    const results = discoverAdoptableSessions('codex');
+      const results = discoverAdoptableSessions('codex');
 
-    expect(results).toHaveLength(1);
-    expect(results[0]!.cliPid).toBe(1001);
-    expect(results[0]!.sessionId).toBe(outerSessionId);
-    expect(results[0]!.cwd).toBe('/workspace/outer');
+      expect(results).toHaveLength(1);
+      expect(results[0]!.cliPid).toBe(1001);
+      expect(results[0]!.sessionId).toBe(outerSessionId);
+      expect(results[0]!.cwd).toBe('/workspace/outer');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('should discover seed and relay processes by comm (Claude Code forks)', () => {
