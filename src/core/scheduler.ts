@@ -37,6 +37,7 @@ import type {
   ScheduleMessageTriggerAttachment,
 } from '../types.js';
 import { parseChineseCronStep } from './schedule-cron-step.js';
+import { schedulePromptName } from './schedule-prompt.js';
 import { parseEnglishSchedule } from './schedule-english-nl.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import { assertScheduleTaskGeneration, scheduleTaskAuthorizationFingerprint } from './schedule-task-generation.js';
@@ -2053,12 +2054,12 @@ function parseTimeHM(s: string): { hour: number; minute: number; rest: string } 
   return null;
 }
 
-/** Parse Chinese NL → { parsed, rest } where rest is the remaining text after schedule. */
+/** Keep the entire /schedule body, including newlines, through every prefix match. */
 function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: string } | null {
   const s = input.trim();
 
   // 工作日每天 HH:MM
-  let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.*)/);
+  let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.*)/s);
   if (m) {
     const t = parseTimeHM(m[1]);
     if (t) {
@@ -2068,7 +2069,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 每天/每日 HH:MM
-  m = s.match(/^每[天日]\s*(.*)/);
+  m = s.match(/^每[天日]\s*(.*)/s);
   if (m) {
     const t = parseTimeHM(m[1]);
     if (t) {
@@ -2078,7 +2079,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 每周X HH:MM
-  m = s.match(/^每周([一二三四五六日天])\s*(.*)/);
+  m = s.match(/^每周([一二三四五六日天])\s*(.*)/s);
   if (m) {
     const day = WEEKDAY_MAP[m[1]] ?? 1;
     const t = parseTimeHM(m[2]);
@@ -2089,7 +2090,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 每月X号 HH:MM
-  m = s.match(/^每月(\d{1,2})[号日]\s*(.*)/);
+  m = s.match(/^每月(\d{1,2})[号日]\s*(.*)/s);
   if (m) {
     const dom = parseInt(m[1], 10);
     const t = parseTimeHM(m[2]);
@@ -2106,7 +2107,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // N分钟后
-  m = s.match(/^(\d+)\s*分钟后\s*(.*)/);
+  m = s.match(/^(\d+)\s*分钟后\s*(.*)/s);
   if (m) {
     const min = parseInt(m[1]);
     const runAt = new Date(Date.now() + min * 60_000).toISOString();
@@ -2114,7 +2115,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // N小时后
-  m = s.match(/^(\d+)\s*小时后\s*(.*)/);
+  m = s.match(/^(\d+)\s*小时后\s*(.*)/s);
   if (m) {
     const h = parseInt(m[1]);
     const runAt = new Date(Date.now() + h * 3600_000).toISOString();
@@ -2122,7 +2123,7 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   }
 
   // 明天 HH:MM
-  m = s.match(/^明天\s*(.*)/);
+  m = s.match(/^明天\s*(.*)/s);
   if (m) {
     const t = parseTimeHM(m[1]);
     if (t) {
@@ -2287,8 +2288,7 @@ export function parseNaturalSchedule(input: string): ParseNLResult | null {
   prompt = prompt.replace(/^["'"「](.+?)["'"」]$/, '$1').trim();
   if (!prompt) return null;
 
-  const name = prompt.length > 20 ? prompt.substring(0, 20) + '...' : prompt;
-  return { parsed, prompt, name };
+  return { parsed, prompt, name: schedulePromptName(prompt) };
 }
 
 function extractExecutionPositionModifier(prompt: string): {
@@ -4150,6 +4150,99 @@ export function toggleDelivery(id: string): {
   return { ok: true, deliver, executionPosition };
 }
 
+export interface ScheduleUpdateRoutingUpdates {
+  deliver?: 'origin' | 'new-topic';
+  resultDelivery?: ScheduleResultDelivery | null;
+  executionPosition?: ScheduleExecutionPosition;
+  chatId?: string;
+  chatIds?: readonly string[] | null;
+  rootMessageId?: string;
+}
+
+/** Settle the routing fields shared by the real update and Dashboard model
+ * validation. Keeping private-delivery redirection and root clearing here
+ * prevents the two paths from validating different sessions. */
+export function resolveScheduleUpdateRouting(
+  task: ScheduledTask,
+  updates: ScheduleUpdateRoutingUpdates,
+): { ok: false; error: string } | {
+  ok: true;
+  executionPosition?: ScheduleExecutionPosition;
+  finalExecutionPosition: ScheduleExecutionPosition;
+  finalResultDelivery?: ScheduleResultDelivery;
+  targets: scheduleStore.ScheduleChatTargets;
+  targetUpdate: boolean;
+  primaryChatChanged: boolean;
+  rootAfterPatch?: string;
+} {
+  const executionPosition = updates.executionPosition
+    ?? (updates.deliver === 'new-topic' ? 'new-topic' : undefined)
+    ?? updates.resultDelivery?.position;
+  let targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
+  let targets: scheduleStore.ScheduleChatTargets;
+  try {
+    targets = targetUpdate
+      ? scheduleStore.normalizeScheduleChatTargets({
+        chatId: updates.chatId ?? task.chatId,
+        chatIds: updates.chatIds !== undefined ? updates.chatIds : null,
+      })
+      : { chatId: task.chatId, chatIds: task.chatIds };
+    if (targetUpdate) {
+      assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId], task.chatIds ?? [task.chatId]);
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  const storedPosition: ScheduleExecutionPosition = task.executionPosition === 'task'
+    ? 'task' : resolveTaskExecutionPosition(task);
+  const finalExecutionPosition = executionPosition ?? updates.resultDelivery?.position ?? storedPosition;
+  const finalResultDelivery = updates.resultDelivery === null ? undefined
+    : updates.resultDelivery ?? task.resultDelivery;
+  const privateDelivery = isSchedulePrivateDelivery(finalResultDelivery);
+  if (privateDelivery) {
+    targets = { chatId: SCHEDULE_PRIVATE_CHAT_ID };
+    targetUpdate = true;
+    if (finalExecutionPosition === 'topic') return { ok: false, error: 'schedule_private_topic_unsupported' };
+  } else if (targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) {
+    if (!finalResultDelivery?.chats.length) return { ok: false, error: 'schedule_group_required' };
+    targets = { chatId: finalResultDelivery.chats[0]! };
+    targetUpdate = true;
+  }
+  const targetChatIds = targets.chatIds ?? [targets.chatId];
+  if (finalResultDelivery && targetChatIds.length > 1) return { ok: false, error: 'schedule_result_requires_single_execution_chat' };
+  if (finalResultDelivery && task.deliver === 'local') return { ok: false, error: 'schedule_result_local_conflict' };
+  if (finalExecutionPosition === 'topic' && targetChatIds.length > 1) {
+    return { ok: false, error: 'multiple_chats_topic_unsupported' };
+  }
+  if (finalExecutionPosition === 'task' && targetChatIds.length > 1) {
+    return { ok: false, error: 'multiple_chats_task_unsupported' };
+  }
+  const primaryChatChanged = targetUpdate && targets.chatId !== task.chatId;
+  const explicitRootMessageId = updates.rootMessageId?.trim();
+  const nextRootMessageId = primaryChatChanged
+    ? explicitRootMessageId : updates.rootMessageId ?? task.rootMessageId;
+  if (finalExecutionPosition === 'topic' && !nextRootMessageId) {
+    return { ok: false, error: 'topic_root_required' };
+  }
+  if (finalExecutionPosition === 'task' && explicitRootMessageId) {
+    return { ok: false, error: 'task_root_not_user_settable' };
+  }
+  const rootAfterPatch = finalExecutionPosition === 'task'
+    ? task.executionPosition === 'task' && !primaryChatChanged
+      ? task.rootMessageId?.trim() || undefined : undefined
+    : nextRootMessageId?.trim() || undefined;
+  return {
+    ok: true,
+    executionPosition,
+    finalExecutionPosition,
+    finalResultDelivery,
+    targets,
+    targetUpdate,
+    primaryChatChanged,
+    rootAfterPatch,
+  };
+}
+
 /**
  * Update editable fields of a scheduled task (name, prompt, schedule, silent,
  * execution targets, position and retained topic root).
@@ -4258,75 +4351,12 @@ export function updateTask(
     eventPatch.reasoningEffort = patch.reasoningEffort ?? null;
   }
 
-  const legacyPosition = updates.deliver === 'new-topic'
-    ? 'new-topic'
-    : undefined;
-  const executionPosition = updates.executionPosition ?? legacyPosition ?? updates.resultDelivery?.position;
-  let targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
-  let targets: scheduleStore.ScheduleChatTargets;
-  try {
-    targets = targetUpdate
-      ? scheduleStore.normalizeScheduleChatTargets({
-          chatId: updates.chatId ?? task.chatId,
-          chatIds: updates.chatIds !== undefined ? updates.chatIds : null,
-        })
-      : { chatId: task.chatId, chatIds: task.chatIds };
-    if (targetUpdate) {
-      assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId], task.chatIds ?? [task.chatId]);
-    }
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-  // A stored task-position row projects to 'topic' once its first-fire root
-  // exists (API projection), but edits must keep the dedicated-task semantics:
-  // no user-settable root and the chat-change rule belongs to task, not topic.
-  const storedPosition: ScheduleExecutionPosition = task.executionPosition === 'task'
-    ? 'task'
-    : resolveTaskExecutionPosition(task);
-  const finalExecutionPosition = executionPosition ?? updates.resultDelivery?.position ?? storedPosition;
-  const finalResultDelivery = updates.resultDelivery === null ? undefined
-    : updates.resultDelivery ?? task.resultDelivery;
-  const privateDelivery = isSchedulePrivateDelivery(finalResultDelivery);
-  if (privateDelivery) {
-    targets = { chatId: SCHEDULE_PRIVATE_CHAT_ID };
-    targetUpdate = true;
-    if (finalExecutionPosition === 'topic') return { ok: false, error: 'schedule_private_topic_unsupported' };
-  } else if (targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) {
-    if (!finalResultDelivery?.chats.length) return { ok: false, error: 'schedule_group_required' };
-    targets = { chatId: finalResultDelivery.chats[0]! };
-    targetUpdate = true;
-  }
-  const targetChatIds = targets.chatIds ?? [targets.chatId];
-  if (finalResultDelivery && targetChatIds.length > 1) return { ok: false, error: 'schedule_result_requires_single_execution_chat' };
-  if (finalResultDelivery && task.deliver === 'local') return { ok: false, error: 'schedule_result_local_conflict' };
-  if (finalExecutionPosition === 'topic' && targetChatIds.length > 1) {
-    return { ok: false, error: 'multiple_chats_topic_unsupported' };
-  }
-  if (finalExecutionPosition === 'task' && targetChatIds.length > 1) {
-    return { ok: false, error: 'multiple_chats_task_unsupported' };
-  }
-  const primaryChatChanged = targetUpdate && targets.chatId !== task.chatId;
-  const explicitRootMessageId = updates.rootMessageId?.trim();
-  const nextRootMessageId = primaryChatChanged
-    ? explicitRootMessageId
-    : updates.rootMessageId ?? task.rootMessageId;
-  if (finalExecutionPosition === 'topic' && !nextRootMessageId) {
-    return { ok: false, error: 'topic_root_required' };
-  }
-  // A task-position root is owned by the runtime (first fire / restart
-  // recovery writeback) — clients may never inject one.
-  if (finalExecutionPosition === 'task' && explicitRootMessageId) {
-    return { ok: false, error: 'task_root_not_user_settable' };
-  }
-  // Validate against the root that will actually remain after this patch, not
-  // the pre-edit root. Entering task position drops any foreign topic root;
-  // moving an already materialized task to another chat drops its old root;
-  // an in-place edit of the same task keeps the root it already owns.
-  const rootAfterPatch = finalExecutionPosition === 'task'
-    ? task.executionPosition === 'task' && !primaryChatChanged
-      ? task.rootMessageId?.trim() || undefined
-      : undefined
-    : nextRootMessageId?.trim() || undefined;
+  const routing = resolveScheduleUpdateRouting(task, updates);
+  if (!routing.ok) return { ok: false, error: routing.error };
+  const {
+    executionPosition, finalExecutionPosition, targets, targetUpdate,
+    primaryChatChanged, rootAfterPatch,
+  } = routing;
   const nextPosition = finalExecutionPosition;
   const nextFollowActive = updates.followActive ?? task.followActive;
   if (updates.followActive === true && nextPosition !== 'topic') {

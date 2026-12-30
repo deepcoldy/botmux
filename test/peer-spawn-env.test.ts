@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHostPluginMarket } from '../src/dashboard/plugin-market.js';
 import { queryTopicSearchOffMainThread } from '../src/dashboard/topic-search-client.js';
-import { verifyBinaryRestartTarget } from '../src/core/maintenance.js';
+import { probeBinaryRestartTargetVersionAsync, verifyBinaryRestartTarget } from '../src/core/maintenance.js';
 import { resetGithubReleaseTokenCache, resolveOptionalGithubApiToken } from '../src/core/plugins/github-release.js';
 import { initPlugin } from '../src/core/plugins/init.js';
 import { resolveGlobalInstallPlan } from '../src/utils/global-install.js';
@@ -63,7 +63,7 @@ describe('Dashboard child-process peer-secret isolation', () => {
     expect(readFileSync(output, 'utf8')).toBe('<unset>');
   });
 
-  it('keeps the secret out of the real restart-candidate version probe', () => {
+  it('keeps the secret out of the real restart-candidate version probe', async () => {
     const dir = tempDir('peer-binary-verify-env-');
     const candidate = join(dir, 'candidate-botmux');
     const output = join(dir, 'captured-secret');
@@ -73,6 +73,7 @@ describe('Dashboard child-process peer-secret isolation', () => {
     vi.stubEnv('CAPTURE_PATH', output);
 
     expect(verifyBinaryRestartTarget({ target: candidate, version: '1.0.0' })).toBe('999.0.0');
+    expect(await probeBinaryRestartTargetVersionAsync(candidate)).toBe('999.0.0');
     expect(readFileSync(output, 'utf8')).toBe('<unset>');
   });
 

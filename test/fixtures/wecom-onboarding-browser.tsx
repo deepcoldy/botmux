@@ -1,5 +1,6 @@
 import React, {useEffect, useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import '../helpers/dashboard-i18n-register.js';
 import {BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT} from '../../src/dashboard/web/bot-onboarding.js';
 import {BotDefaultsPage} from '../../src/dashboard/web/bot-defaults-page.js';
 import {publishProviderRoster} from '../../src/dashboard/web/provider-roster.js';

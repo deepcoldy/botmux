@@ -92,13 +92,18 @@ export async function openSupabaseFeedbackClient(
 
 export async function openSupabaseFeedbackStorage(
   dataDir: string, target: SupabaseTarget, instanceId: string, transport?: typeof fetch,
-): Promise<{ store: FeedbackStore; analytics: FeedbackAnalytics }> {
+): Promise<{ store: FeedbackStore; analytics: FeedbackAnalytics; capabilities: string[] }> {
   const client = await openSupabaseFeedbackClient(dataDir, target, transport);
+  let capabilities: string[] = [];
   try {
-    const meta = await client.call<{ version: number; instance_id: string; state: string }>('migration_status', [], instanceId);
+    const meta = await client.call<{ version: number; instance_id: string; state: string; capabilities?: unknown }>('migration_status', [], instanceId);
     if (meta.version !== 1 || meta.instance_id !== instanceId || meta.state !== 'active') {
       throw new Error('feedback_storage_target_not_active');
     }
+    // Pre-capability RPCs omit this field. Unknown/malformed values remain an
+    // empty set so a newer card layout can never write into an older RPC.
+    capabilities = Array.isArray(meta.capabilities) && meta.capabilities.every(value => typeof value === 'string')
+      ? [...meta.capabilities] : [];
   } catch (error) { await client.close(); throw error; }
   const lookupOperations = new Set(['getResponse', 'findDeliveryByPlatformMessage', 'findDeliveryById', 'getLatestFeedback', 'recordTurnTerminal']);
   const invoke = async (operation: string, args: unknown[]): Promise<unknown> => {
@@ -134,5 +139,5 @@ export async function openSupabaseFeedbackStorage(
   for (const method of ['summary', 'trend', 'reasons', 'deliveries']) {
     analyticsMethods[method] = (...args: unknown[]) => invoke(`analytics_${method}`, args);
   }
-  return { store: storeMethods as FeedbackStore, analytics: analyticsMethods as FeedbackAnalytics };
+  return { store: storeMethods as FeedbackStore, analytics: analyticsMethods as FeedbackAnalytics, capabilities };
 }

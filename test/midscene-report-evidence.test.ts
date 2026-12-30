@@ -1,8 +1,8 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { reportCases, testRunDump } from '../scripts/midscene-report-evidence.mjs';
+import { loadReportDumps, reportCases, testRunDump } from '../scripts/midscene-report-evidence.mjs';
 
 const PNG = (marker: string) => `data:image/png;base64,${Buffer.from(marker).toString('base64')}`;
 
@@ -64,5 +64,79 @@ describe('Midscene report evidence', () => {
     await writeFile(file, html);
     const [testCase] = await reportCases(testRunDump(html), 'feishu-core-group-modes', { html, reportFile: file });
     expect(testCase.screenshot?.bytes.toString()).toBe('restore');
+  });
+});
+
+describe('loadReportDumps error boundary', () => {
+  let root: string;
+  afterEach(async () => {
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  it('keeps corrupt inline dumps fatal to publication but tolerates them for the dashboard', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-evidence-dumps-'));
+    const file = join(root, 'index.html');
+    const html = reportHtml('failed')
+      + '<script type="midscene_web_dump">{"executions":[{"tasks":[</script>';
+    await writeFile(file, html);
+
+    // The publication path (reportCases/reportData) must still reject a report
+    // whose evidence is truncated, so prepare-midscene-pages skips it.
+    await expect(reportCases(testRunDump(html), 'feishu-core-group-modes', { html, reportFile: file }))
+      .rejects.toThrow();
+    await expect(loadReportDumps(html, file)).rejects.toThrow();
+
+    const tolerated = await loadReportDumps(html, file, { tolerateErrors: true });
+    expect(tolerated.dumps).toHaveLength(1);
+    expect(tolerated.parseErrors).toHaveLength(1);
+  });
+
+  it('keeps a corrupt directory group fatal to publication but tolerates it for the dashboard', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-evidence-groups-'));
+    const dir = join(root, 'report');
+    await mkdir(join(dir, 'data'), { recursive: true });
+    await writeFile(join(dir, 'index.html'), '<title>directory</title>');
+    await writeFile(join(dir, 'report.json'), JSON.stringify({
+      status: 'complete',
+      groups: [{ dumps: ['data/g1.json'] }, { dumps: ['data/g2.json'] }],
+    }));
+    await writeFile(join(dir, 'data', 'g1.json'), JSON.stringify({ executions: [] }));
+    await writeFile(join(dir, 'data', 'g2.json'), '{');
+    const entry = join(dir, 'index.html');
+
+    await expect(loadReportDumps('', entry)).rejects.toThrow();
+    const tolerated = await loadReportDumps('', entry, { tolerateErrors: true });
+    expect(tolerated.dumps).toHaveLength(1);
+    expect(tolerated.parseErrors).toHaveLength(1);
+  });
+
+  it('never downgrades a path containment escape, even with tolerance enabled', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-evidence-escape-'));
+    const dir = join(root, 'report');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'index.html'), '<title>escape</title>');
+    await writeFile(join(dir, 'report.json'), JSON.stringify({
+      groups: [{ dumps: ['../outside.json'] }],
+    }));
+    const entry = join(dir, 'index.html');
+    await expect(loadReportDumps('', entry, { tolerateErrors: true }))
+      .rejects.toThrow(/escapes the report directory/);
+  });
+
+  it('rejects a group directory symlinked outside the report root even with tolerance enabled', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-evidence-symlink-'));
+    const artifact = join(root, 'artifact');
+    const outsideData = join(root, 'outside-data');
+    await mkdir(join(artifact, 'data'), { recursive: true });
+    await mkdir(outsideData, { recursive: true });
+    await writeFile(join(outsideData, 'g1.json'), JSON.stringify({ executions: [] }));
+    await rm(join(artifact, 'data'), { recursive: true, force: true });
+    await symlink(outsideData, join(artifact, 'data'));
+    await writeFile(join(artifact, 'index.html'), '<title>symlink</title>');
+    await writeFile(join(artifact, 'report.json'), JSON.stringify({
+      groups: [{ dumps: ['data/g1.json'] }],
+    }));
+    await expect(loadReportDumps('', join(artifact, 'index.html'), { tolerateErrors: true }))
+      .rejects.toThrow(/escapes the report directory/);
   });
 });

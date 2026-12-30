@@ -54,6 +54,7 @@ import type { OncallGroupBusinessTarget } from '../../services/oncall-group-clie
 import type { OncallCustomFormMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides } from '../../services/oncall-group-policy.js';
 import { FeishuMentionAgentRow } from './entry-agent-field.js';
 import { GroupChatPolicyBotSection } from './group-chat-policy-bot-section.js';
+import { NativeOwnerSendBotSection } from './native-owner-send-bot-section.js';
 import { EntryAgentStats } from './entry-agent-stats.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
@@ -151,6 +152,7 @@ import {
   BOT_DEFAULTS_SECTIONS,
   botEffectiveSummary,
   botModifiedSectionIds,
+  botDefaultsHref,
   botDefaultsSectionDomId,
   codexArchiveInapplicableReason,
   findBotDefaultsSection,
@@ -2657,6 +2659,9 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /><GlobalGrantsEditor larkAppId={bot.larkAppId} tr={tr} /></section>
             {providerOf(bot) === 'lark' && !bot.apiOnly ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('group-chat-policy')}><GroupChatPolicyBotSection bot={bot} patchBot={patchBot} /></section>
+            ) : null}
+            {providerOf(bot) === 'lark' && !bot.apiOnly ? (
+              <section className="bd-tile" id={botDefaultsSectionDomId('native-owner-send')}><NativeOwnerSendBotSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('blocked-users')}><BlockedUsersEditor larkAppId={bot.larkAppId} tr={tr}
               onConfiguredChange={blockedUsersConfigured => patchBot(providerBotKey(bot), { blockedUsersConfigured })} /></section>
@@ -6004,7 +6009,7 @@ export function BotAgentSection(props: {
   const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
     ? ''
     : qoderPermissionMode;
-  const supportsTurnTimeout = isDsh || selectedCliId === 'dsh-web' || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo';
+  const supportsTurnTimeout = isDsh || selectedCliId === 'dsh-web' || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo' || selectedCliId === 'arkloop';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
@@ -10344,8 +10349,11 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, patchBot } = props;
-  const [tiers, setTiers] = useState<SandboxTiers>(() => normTiers(bot.sandboxPaths));
-  const [text, setText] = useState<string>(() => tiersToText(normTiers(bot.sandboxPaths)));
+  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
+  const [tiers, setTiers] = useState(saved);
+  const [{ text, invalidLine }, setEditor] = useState<{ text: string; invalidLine?: number }>(() => ({ text: tiersToText(saved) }));
+  const errorId = useId();
+  const invalid = invalidLine !== undefined;
   const [textMode, setTextMode] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -10359,8 +10367,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   // nodes and effective-access labels are accurate.
   const [homeRoot, setHomeRoot] = useState<string>('~');
 
-  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
-  useEffect(() => { setTiers(normTiers(bot.sandboxPaths)); setText(tiersToText(normTiers(bot.sandboxPaths))); }, [bot.sandboxPaths]);
+  useEffect(() => { setTiers(saved); setEditor({ text: tiersToText(saved) }); }, [saved]);
   const dirty = !tiersEqual(tiers, saved);
 
   const loadDir = useCallback(async (path: string) => {
@@ -10399,18 +10406,24 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       const strip = (arr: string[]) => arr.filter(p => (p.replace(/\/+$/, '') || '/') !== n);
       const t: SandboxTiers = { readWrite: strip(prev.readWrite), readOnly: strip(prev.readOnly), deny: strip(prev.deny) };
       if (next) t[next].push(path);
-      setText(tiersToText(t));
+      setEditor({ text: tiersToText(t) });
       return t;
     });
   }, [explicitTier]);
 
   function syncFromText(next: string) {
-    setText(next);
-    setTiers(textToTiers(next));
     setStatus(null);
+    const parsed = textToTiers(next);
+    if ('invalidLine' in parsed) {
+      setEditor({ text: next, invalidLine: parsed.invalidLine });
+      return;
+    }
+    setEditor({ text: next });
+    setTiers(parsed);
   }
 
   async function save() {
+    if (busy || invalid) return;
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/sandbox-paths`, tiers),
       setStatus,
@@ -10447,6 +10460,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             type="button"
             className={`bd-sbx-state bd-sbx-state-${explicit ?? 'inherit'}`}
             data-action="cycle-sandbox-path"
+            disabled={busy}
             data-path={path}
             title={explicit ? undefined : `${tr('botDefaults.sbxInherit')}: ${tierBadge(eff.access)}`}
             onClick={() => cycleNode(path)}
@@ -10466,7 +10480,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     );
   }
 
-  const testResult = testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
+  const testResult = !invalid && testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
 
   return (
     <section className="bd-section">
@@ -10483,7 +10497,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         </p>
       ) : null}
       <div className="actions" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <button type="button" className="bd-btn" onClick={() => setTextMode(m => !m)}>
+        <button type="button" className="bd-btn" disabled={busy || invalid} onClick={() => setTextMode(m => !m)}>
           {textMode ? tr('botDefaults.sbxPathsTreeMode') : tr('botDefaults.sbxPathsTextMode')}
         </button>
       </div>
@@ -10494,6 +10508,9 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           data-field="sandbox-paths-text"
           rows={8}
           value={text}
+          disabled={busy}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
           spellCheck={false}
           placeholder={'rw  ~/my-data\nro  ~/reference-repos\ndeny ~/my-data/secrets'}
           onChange={e => syncFromText(e.target.value)}
@@ -10502,6 +10519,12 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         <div className="bd-sbx-tree" data-field="sandbox-paths-tree">
           {roots.map(r => <TreeNode key={r.path} name={r.name} path={r.path} depth={0} />)}
         </div>
+      )}
+
+      {invalid && (
+        <p id={errorId} role="alert" className="bd-section-note bd-warn">
+          {tr('botDefaults.sbxInvalidLine', { line: invalidLine })}
+        </p>
       )}
 
       <div className="bd-sbx-tester">
@@ -10520,7 +10543,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       </div>
 
       <div className="actions">
-        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || !dirty} onClick={() => void save()}>
+        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || invalid || !dirty} onClick={() => void save()}>
           {tr('botDefaults.sbxPathsSave')}
         </button>
         <StatusSpan status={status} attr={{ 'data-sandbox-paths-status': '' }} />
@@ -11028,11 +11051,14 @@ export function CardBehaviorSection(props: {
   };
   const disableStreaming = props.saveCardVisibility ? visibilityValues.disableStreamingCard : localDisableStreaming;
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
+  const sandboxBlocked = botSandboxBlocksReplyCard(bot);
+  const showSandboxWarning = !props.supportedFields && sandboxBlocked;
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
   const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
   const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
+  const [sharedTopicAiTitle, setSharedTopicAiTitle] = useState(bot.streamingCardSharedTopicAiTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
   const [pendingReactionEmojis, setPendingReactionEmojis] = useState<{
@@ -11093,6 +11119,7 @@ export function CardBehaviorSection(props: {
     setEffortApplyNow(bot.claudeEffortApplyNow === true);
     setAdvisorButton(bot.claudeAdvisorButton === true);
     setAutoTitle(bot.streamingCardAutoTitle === true);
+    setSharedTopicAiTitle(bot.streamingCardSharedTopicAiTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
     setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
@@ -11112,7 +11139,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.streamingCardSharedTopicAiTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   useEffect(() => {
     setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
@@ -11248,7 +11275,7 @@ export function CardBehaviorSection(props: {
       <div className="bd-card-settings">
         {providerOf(bot) === 'lark' && !bot.apiOnly && <CardBehaviorExample
           cliId={bot.cliId ?? 'claude-code'}
-          unified={replyMode === 'unified' && !botSandboxBlocksReplyCard(bot)
+          unified={replyMode === 'unified' && !sandboxBlocked
             && supportsUnifiedReplyCardCli(bot.cliId ?? 'claude-code') && !['riff', 'mojo'].includes(bot.backendType ?? '')}
           separateStatus={!disableStreaming}
           reactions={!silentReactions} activity={cotEnabled} nativeCot={nativeCot} tools={showTools} pinStatus={pinStreamingCard}
@@ -11274,8 +11301,10 @@ export function CardBehaviorSection(props: {
                 }}
               />
             </div>
-            <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
-            {!props.supportedFields&&botSandboxBlocksReplyCard(bot) ? (
+            {(!showSandboxWarning || replyMode !== 'unified') && (
+              <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
+            )}
+            {showSandboxWarning ? (
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
@@ -11621,6 +11650,21 @@ export function CardBehaviorSection(props: {
               void savePatch({ streamingCardAutoTitle: checked }, 'auto-title', () => setAutoTitle(previous));
             }}
           />
+          {/* Keep the row mounted (disabled) when the parent switch is off so
+              the ⌘K field deep link always lands on a reachable control. */}
+          <ToggleRow
+            checked={sharedTopicAiTitle}
+            disabled={busy !== null || !autoTitle}
+            supported={!props.supportedFields} dataAction="toggle-streaming-card-shared-topic-ai-title"
+            title={tr('botDefaults.streamingCardSharedTopicAiTitle')}
+            description={tr('botDefaults.streamingCardSharedTopicAiTitleDescription')}
+            help={tr('botDefaults.streamingCardSharedTopicAiTitleHelp')}
+            onChange={checked => {
+              const previous = sharedTopicAiTitle;
+              setSharedTopicAiTitle(checked);
+              void savePatch({ streamingCardSharedTopicAiTitle: checked }, 'shared-topic-ai-title', () => setSharedTopicAiTitle(previous));
+            }}
+          />
           <div className="bd-card-button-grid" data-card-button-grid>
             {buttonOptions.map(option => {
               const visible = !hiddenButtons.includes(option.id);
@@ -11903,7 +11947,7 @@ export function CardBehaviorSection(props: {
         </section>
 
         {providerOf(bot) === 'lark' && !bot.apiOnly && supports('replyCardMermaid') &&
-          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={botSandboxBlocksReplyCard(bot)}
+          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={sandboxBlocked}
             disabled={busy !== null} putCardPref={putCardPref} />}
 
         {supports('privateCard')?<section className="bd-card-setting-group" data-card-manual-group>
@@ -12780,7 +12824,9 @@ function BotLoopBreakerControl(props: { bot: BotDefaultsRow; patchBot: PatchBot 
 function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
   const tr = useT();
   const initial = summaryRange(props.bot);
+  const limitRef = useRef<HTMLInputElement>(null);
   const [limit, setLimit] = useState(String(initial.limit));
+  const sinceHoursRef = useRef<HTMLInputElement>(null);
   const [sinceHours, setSinceHours] = useState(String(initial.sinceHours));
   const [memoryOn, setMemoryOn] = useState(props.bot.summaryMemory === true);
   const [memoryPath, setMemoryPath] = useState(summaryMemoryPath(props.bot));
@@ -12801,7 +12847,10 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     setStatus(null);
     const nextLimit = nonNegativeInteger(limit, 50);
     const nextSinceHours = nonNegativeInteger(sinceHours, 24);
-    if (nextLimit == null || nextSinceHours == null) {
+    // A malformed or overflowing number has value="" too. Check the live
+    // validity at save time: deleting the bad text may not fire onChange.
+    if (limitRef.current?.validity.badInput || sinceHoursRef.current?.validity.badInput
+      || nextLimit == null || nextSinceHours == null) {
       setStatus({ text: `✗ ${tr('botDefaults.summaryNumberInvalid')}` });
       return;
     }
@@ -12854,11 +12903,11 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       <div className="bd-row bd-summary-limits">
         <label>
           <span>{tr('botDefaults.summaryLimit')}</span>
-          <input type="number" min={0} step={1} data-input="summaryLimit" value={limit} disabled={busy} onChange={event => setLimit(event.currentTarget.value)} />
+          <input type="number" min={0} step={1} ref={limitRef} data-input="summaryLimit" value={limit} disabled={busy} onChange={event => setLimit(event.currentTarget.value)} />
         </label>
         <label>
           <span>{tr('botDefaults.summarySinceHours')}</span>
-          <input type="number" min={0} step={1} data-input="summarySinceHours" value={sinceHours} disabled={busy} onChange={event => setSinceHours(event.currentTarget.value)} />
+          <input type="number" min={0} step={1} ref={sinceHoursRef} data-input="summarySinceHours" value={sinceHours} disabled={busy} onChange={event => setSinceHours(event.currentTarget.value)} />
         </label>
       </div>
       <div className="actions">
@@ -14622,6 +14671,62 @@ function CommandTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot 
   );
 }
 
+type SubstituteModeEditorBody = BotSubstituteMode & {
+  substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
+  substituteIntentPlugin?: string;
+};
+
+const SUBSTITUTE_TARGET_SNAPSHOT_KEYS = ['appId', 'openId', 'userId', 'unionId', 'email', 'name', 'avatarUrl'] as const;
+
+/** Canonical projection used only to distinguish an edited draft from the last
+ * synchronized Bot snapshot. Legacy read-only fields deliberately do not join. */
+function substituteModeEditorSnapshot(body: SubstituteModeEditorBody): string {
+  const list = (values?: string[]) => [...new Set((values ?? []).map(value => value.trim()).filter(Boolean))];
+  return JSON.stringify({
+    enabled: body.enabled,
+    targets: body.targets.map(target => target.appId?.trim()
+      ? { appId: target.appId.trim().toLowerCase() }
+      : Object.fromEntries(SUBSTITUTE_TARGET_SNAPSHOT_KEYS.flatMap(key => {
+          const value = target[key]?.trim();
+          return value ? [[key, value]] : [];
+        }))),
+    ignoreMentionsBetweenTargets: body.ignoreMentionsBetweenTargets === true,
+    ignoredSenderOpenIds: list(body.ignoredSenderOpenIds),
+    keywords: list(body.keywords),
+    disclosure: body.disclosure === 'none' ? 'none' : 'prefix',
+    chats: list(body.chats),
+    excludedChats: list(body.excludedChats),
+    replyMode: body.replyMode === 'quote' ? 'quote' : 'thread',
+    disableControlCard: body.disableControlCard === true,
+    substituteTopicSessions: body.substituteTopicSessions === true,
+    codexAppSubstituteSteer: body.codexAppSubstituteSteer === true,
+    codexAppMixedSubstituteSteer: body.codexAppMixedSubstituteSteer === true,
+    substituteIntentPlugin: body.substituteIntentPlugin?.trim() ?? '',
+  });
+}
+
+function savedSubstituteModeEditorSnapshot(bot: BotDefaultsRow): string {
+  const mode = bot.substituteMode;
+  return substituteModeEditorSnapshot({
+    enabled: mode?.enabled === true,
+    targets: mode?.targets ?? [],
+    ignoreMentionsBetweenTargets: mode?.ignoreMentionsBetweenTargets === true,
+    ignoredSenderOpenIds: mode?.ignoredSenderOpenIds ?? [],
+    keywords: mode?.keywords ?? [],
+    disclosure: mode?.disclosure === 'none' ? 'none' : 'prefix',
+    chats: mode?.chats ?? [],
+    excludedChats: mode?.excludedChats ?? [],
+    replyMode: mode?.replyMode === 'quote' ? 'quote' : 'thread',
+    disableControlCard: mode?.disableControlCard === true,
+    substituteTopicSessions: bot.substituteTopicSessions === true,
+    codexAppSubstituteSteer: bot.codexAppSubstituteSteer === true,
+    codexAppMixedSubstituteSteer: bot.codexAppMixedSubstituteSteer === true,
+    substituteIntentPlugin: bot.substituteIntentPlugin ?? '',
+  });
+}
+
 export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const initial = props.bot.substituteMode ?? null;
@@ -14637,10 +14742,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
-  const [replyAsOwner, setReplyAsOwner] = useState(initial?.replyAsOwner === true);
-  const [readOnlyTools, setReadOnlyTools] = useState(initial?.readOnlyTools === true);
-  const [ownerSendSignature, setOwnerSendSignature] = useState(initial?.ownerSendSignature ?? '');
-  const [bridgeStatus, setBridgeStatus] = useState<{ kind: 'checking' | 'ready' | 'unavailable'; count: number }>({ kind: 'unavailable', count: 0 });
   const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
   const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
@@ -14658,6 +14759,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   const [busy, setBusy] = useState(false);
   const targetSequence = useRef(0);
   const skipModeSync = useRef(false);
+  const syncedAppId = useRef(props.bot.larkAppId);
+  const syncedSnapshot = useRef(savedSubstituteModeEditorSnapshot(props.bot));
+  const [draftConflict, setDraftConflict] = useState(false);
 
   // 拉取已安装且声明替身意图回调的插件作为下拉选项；列表只是配置辅助，
   // 运行时网关还会重新校验插件安装、启用与服务存活，失败一律回原路由。
@@ -14693,29 +14797,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     })();
     return () => { cancelled = true; };
   }, [props.bot.larkAppId]);
-
-  useEffect(() => {
-    if (!replyAsOwner) return;
-    const controller = new AbortController();
-    setBridgeStatus({ kind: 'checking', count: 0 });
-    void (async () => {
-      try {
-        const query = new URLSearchParams({ platform: 'lark', appId: props.bot.larkAppId });
-        const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
-        const body = await response.json().catch(() => null) as {
-          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
-        } | null;
-        if (controller.signal.aborted) return;
-        const count = response.ok && body ? (body.bridges ?? []).filter(bridge =>
-          bridge.ready === true && bridge.authenticated === true && bridge.capabilities?.includes('send') === true,
-        ).length : 0;
-        setBridgeStatus({ kind: count > 0 ? 'ready' : 'unavailable', count });
-      } catch {
-        if (!controller.signal.aborted) setBridgeStatus({ kind: 'unavailable', count: 0 });
-      }
-    })();
-    return () => controller.abort();
-  }, [props.bot.larkAppId, replyAsOwner]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -14792,18 +14873,17 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     return targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()];
   });
 
-  useEffect(() => {
-    if (skipModeSync.current) {
-      skipModeSync.current = false;
-      return;
-    }
+  const draftSnapshot = substituteModeEditorSnapshot(currentDraftBody());
+
+  function resetDraftFromProps(): void {
+    skipModeSync.current = false;
+    syncedAppId.current = props.bot.larkAppId;
+    syncedSnapshot.current = savedSubstituteModeEditorSnapshot(props.bot);
+    setDraftConflict(false);
     const next = props.bot.substituteMode ?? null;
     setEnabled(next?.enabled === true);
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
-    setReplyAsOwner(next?.replyAsOwner === true);
-    setReadOnlyTools(next?.readOnlyTools === true);
-    setOwnerSendSignature(next?.ownerSendSignature ?? '');
     setControlCard(next?.disableControlCard !== true);
     setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
     setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14816,9 +14896,30 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
-  }, [props.bot.larkAppId, props.bot.substituteMode]);
+  }
 
-  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; codexAppMixedSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  useEffect(() => {
+    const botChanged = syncedAppId.current !== props.bot.larkAppId;
+    if (!botChanged && skipModeSync.current) {
+      // The save response already resolved the visible rows. Keep those rows,
+      // but never mark rejected/unpersisted inputs as the synchronized baseline.
+      skipModeSync.current = false;
+      setDraftConflict(draftSnapshot !== syncedSnapshot.current);
+      return;
+    }
+    if (!botChanged && draftSnapshot !== syncedSnapshot.current) {
+      // A roster reload may report another entry's migration while this form is
+      // edited. Keep the whole draft, update the comparison baseline, and make
+      // the external change visible instead of silently discarding user input.
+      syncedSnapshot.current = savedSubstituteModeEditorSnapshot(props.bot);
+      setDraftConflict(true);
+      return;
+    }
+    resetDraftFromProps();
+  }, [props.bot.larkAppId, props.bot.substituteMode, props.bot.substituteTopicSessions,
+    props.bot.codexAppSubstituteSteer, props.bot.codexAppMixedSubstituteSteer, props.bot.substituteIntentPlugin]);
+
+  async function save(body: SubstituteModeEditorBody): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -14837,9 +14938,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setEnabled(next?.enabled === true);
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
-        setReplyAsOwner(next?.replyAsOwner === true);
-        setReadOnlyTools(next?.readOnlyTools === true);
-        setOwnerSendSignature(next?.ownerSendSignature ?? '');
         setControlCard(next?.disableControlCard !== true);
         setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
         setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14848,37 +14946,29 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setKeywordsText((next?.keywords ?? []).join('\n'));
         if (resolution.length) {
           skipModeSync.current = true;
+          // The persisted response is authoritative for every accepted row: the
+          // server may replace unionId with openId and omit a stale avatar. Keep
+          // only rejected local inputs beside those normalized rows; merging a
+          // resolution back into the old row would immediately invent a conflict.
+          const savedRows = (next?.targets ?? []).map(target => makeTargetDraft(target));
           setTargetRows(rows => {
-            const pending = [...resolution];
-            return rows.map(row => {
-              const input = row.idValue.trim();
+            const pending = resolution.filter(entry => entry?.ok === false);
+            const rejectedRows = rows.flatMap(row => {
+              const submitted = buildSubstituteTarget(row);
+              const input = String(submitted?.appId ?? submitted?.openId ?? submitted?.unionId
+                ?? submitted?.email ?? submitted?.userId ?? row.idValue).trim();
               const index = pending.findIndex(entry => String(entry.input ?? '').trim() === input);
-              if (index < 0) return row;
+              if (index < 0) return [];
               const entry = pending.splice(index, 1)[0];
-              if (entry?.ok === true) {
-                const persisted: BotSubstituteTarget = { ...row.persisted };
-                if (entry.openId) persisted.openId = entry.openId;
-                if (row.idField === 'email') persisted.email = input;
-                if (entry.name) persisted.name = entry.name;
-                if (entry.avatarUrl) persisted.avatarUrl = entry.avatarUrl;
-                return {
-                  ...row,
-                  name: entry.name ?? row.name,
-                  persisted,
-                  resolution: { ok: true, name: entry.name, avatarUrl: entry.avatarUrl },
-                };
-              }
-              return {
-                ...row,
-                resolution: { ok: false, reason: entry?.reason },
-              };
+              return [{ ...row, resolution: { ok: false as const, reason: entry?.reason } }];
             });
+            return [...savedRows, ...rejectedRows];
           });
         } else {
           const targets = next?.targets ?? [];
           setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
         }
-        props.patchBot(props.bot.larkAppId, {
+        const savedPatch: Partial<BotDefaultsRow> = {
           substituteMode: next,
           // 仅同步本次保存显式携带的选项；「关闭替身」等精简载荷不动它们。
           ...(body.substituteIntentPlugin !== undefined
@@ -14897,7 +14987,11 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
             : {}),
-        });
+        };
+        syncedAppId.current = props.bot.larkAppId;
+        syncedSnapshot.current = savedSubstituteModeEditorSnapshot({ ...props.bot, ...savedPatch });
+        setDraftConflict(false);
+        props.patchBot(props.bot.larkAppId, savedPatch);
         setStatus(unresolved.length
           ? { text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}: ${unresolved.join(', ')}` }
           : { text: `✓ ${tr('botDefaults.cardPrefSaved')}`, ok: true });
@@ -14919,6 +15013,28 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     }
   }
 
+  function currentDraftBody(): SubstituteModeEditorBody {
+    return {
+      enabled,
+      targets: targetRows.flatMap(row => {
+        const target = buildSubstituteTarget(row);
+        return target ? [target] : [];
+      }),
+      ignoreMentionsBetweenTargets: ignoreMutual,
+      ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders),
+      keywords: parseSubstituteChats(keywordsText),
+      disclosure,
+      chats: parseSubstituteChats(chatsText),
+      excludedChats: parseSubstituteChats(excludedChatsText),
+      replyMode,
+      disableControlCard: !controlCard,
+      substituteTopicSessions: topicSessions,
+      codexAppSubstituteSteer: substituteSteer,
+      codexAppMixedSubstituteSteer: mixedSteer,
+      substituteIntentPlugin: intentPlugin,
+    };
+  }
+
   function saveCurrent(): void {
     const targets: BotSubstituteTarget[] = [];
     let invalid = false;
@@ -14935,7 +15051,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
+    void save(currentDraftBody());
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -14950,6 +15066,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   return (
     <section className="bd-section bd-substitute-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionSubstitute')}</h3>
+      <p className="bd-section-note" data-testid="substitute-group-reply-intro">{tr('botDefaults.substituteGroupReplyIntro')}</p>
       <ToggleRow
         checked={enabled}
         disabled={busy}
@@ -14958,20 +15075,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteHelp')}
         onChange={setEnabled}
       />
-      <ToggleRow
-        checked={replyAsOwner}
-        disabled={busy || !replyAsOwner}
-        dataAction="toggle-substitute-reply-as-owner"
-        title={tr('botDefaults.substituteReplyAsOwner')}
-        help={tr('botDefaults.substituteReplyAsOwnerLegacyControlHelp')}
-        onChange={value => {
-          // Legacy installations may always turn owner delivery OFF; new
-          // owner-identity enablement is deliberately global-only.
-          if (replyAsOwner && !value) setReplyAsOwner(false);
-        }}
-      />
-      {replyAsOwner ? (
-        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="alert">
+      {initial?.replyAsOwner === true ? (
+        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="note">
           <strong>{tr('botDefaults.substituteReplyAsOwnerLegacyWarning')}</strong>
           <p>{tr('botDefaults.substituteReplyAsOwnerLegacyWarningHelp')}</p>
           <a href="#/settings?section=settings-personal-substitute" data-action="open-personal-substitute-settings">
@@ -14985,37 +15090,12 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           </a>
         </p>
       )}
-      {replyAsOwner && (
-        <div className="bd-row">
-          <p className="help" data-substitute-bridge-status={bridgeStatus.kind}>
-            {bridgeStatus.kind === 'checking'
-              ? tr('botDefaults.substituteBridgeChecking')
-              : bridgeStatus.kind === 'ready'
-                ? tr('botDefaults.substituteBridgeReady', { count: bridgeStatus.count })
-                : tr('botDefaults.substituteBridgeUnavailable')}
-          </p>
-          <label>
-            <FieldTitle help={tr('botDefaults.substituteOwnerSendSignatureHelp')}>{tr('botDefaults.substituteOwnerSendSignature')}</FieldTitle>
-            <textarea
-              data-input="substituteOwnerSendSignature"
-              rows={2}
-              maxLength={500}
-              value={ownerSendSignature}
-              disabled={busy}
-              onChange={event => setOwnerSendSignature(event.currentTarget.value)}
-            />
-          </label>
-        </div>
-      )}
-      <ToggleRow
-        checked={readOnlyTools}
-        disabled={busy}
-        dataAction="toggle-substitute-read-only-tools"
-        title={tr('botDefaults.substituteReadOnlyTools')}
-        help={tr('botDefaults.substituteReadOnlyToolsHelp')}
-        onChange={setReadOnlyTools}
-      />
-      {readOnlyTools && <p className="help" data-substitute-external-policy="">{tr('botDefaults.substituteExternalReadOnlyHelp')}</p>}
+      <p className="bd-section-note" data-testid="substitute-guest-tool-policy">
+        {tr('botDefaults.substituteGuestToolPolicyHelp')}{' '}
+        <a href={botDefaultsHref({ bot: props.bot.larkAppId, tab: 'security', section: 'guest-tool-policy' })}>
+          {tr('botDefaults.substituteGuestToolPolicyOpen')}
+        </a>
+      </p>
       <div className="bd-row">
         <label>
           <FieldTitle help={tr('botDefaults.substituteKeywordsHelp')}>{tr('botDefaults.substituteKeywords')}</FieldTitle>
@@ -15258,6 +15338,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           </button>
         </div>
       </div>
+      {draftConflict ? (
+        <div className="bd-section-note bd-warn" data-testid="substitute-draft-conflict" role="alert">
+          <p>{tr('botDefaults.substituteDraftConflict')}</p>
+          <button type="button" className="secondary" data-action="reload-substitute-mode" disabled={busy} onClick={resetDraftFromProps}>
+            {tr('settings.ownerReload')}
+          </button>
+        </div>
+      ) : null}
       <div className="actions">
         <button type="button" className="primary" data-action="save-substitute-mode" disabled={busy} onClick={saveCurrent}>
           {tr('botDefaults.substituteSave')}
@@ -15842,8 +15930,10 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const dormant = Number.isFinite(props.bot.dormantSessionCount) ? Number(props.bot.dormantSessionCount) : 0;
   const [cap, setCap] = useState<number | null>(initial);
   const effectiveCap = cap ?? 30;
+  const capRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState(initial == null ? '' : String(initial));
   const [ttl, setTtl] = useState<number | null>(initialTtl);
+  const ttlRef = useRef<HTMLInputElement>(null);
   const [ttlInput, setTtlInput] = useState(initialTtl == null ? '' : String(initialTtl));
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -15891,7 +15981,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   }
 
   function saveInput(): void {
-    const parsed = positiveIntegerOrNull(input);
+    const parsed = capRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(input);
     if (parsed === 'invalid') {
       setStatus({ text: `✗ ${tr('botDefaults.maxLiveWorkersInvalid')}` });
       return;
@@ -15900,7 +15990,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   }
 
   function saveTtlInput(): void {
-    const parsed = positiveIntegerOrNull(ttlInput);
+    const parsed = ttlRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(ttlInput);
     if (parsed === 'invalid') {
       setStatus({ text: `✗ ${tr('botDefaults.idleSuspendMinutesInvalid')}` });
       return;
@@ -15914,7 +16004,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
       <div className="bd-row bd-quota">
         <label>
           <FieldTitle help={tr('botDefaults.maxLiveWorkersHelp')}>{tr('botDefaults.maxLiveWorkers')}</FieldTitle>
-          <input type="number" min={1} step={1} data-input="maxLiveWorkers" placeholder={tr('botDefaults.maxLiveWorkersPlaceholder')} value={input} disabled={busy} onChange={event => setInput(event.currentTarget.value)} />
+          <input type="number" min={1} step={1} ref={capRef} data-input="maxLiveWorkers" placeholder={tr('botDefaults.maxLiveWorkersPlaceholder')} value={input} disabled={busy} onChange={event => setInput(event.currentTarget.value)} />
         </label>
         <small data-session-cap-state>{sessionCapStateLabel(cap, tr)}</small>
         <small className="bd-help bd-session-residency">{tr('botDefaults.maxLiveWorkersUsage', {
@@ -15927,7 +16017,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
       <div className="bd-row bd-quota">
         <label>
           <FieldTitle help={tr('botDefaults.idleSuspendMinutesHelp')}>{tr('botDefaults.idleSuspendMinutes')}</FieldTitle>
-          <input type="number" min={1} step={1} data-input="idleSuspendMinutes" placeholder={tr('botDefaults.idleSuspendMinutesPlaceholder')} value={ttlInput} disabled={busy} onChange={event => setTtlInput(event.currentTarget.value)} />
+          <input type="number" min={1} step={1} ref={ttlRef} data-input="idleSuspendMinutes" placeholder={tr('botDefaults.idleSuspendMinutesPlaceholder')} value={ttlInput} disabled={busy} onChange={event => setTtlInput(event.currentTarget.value)} />
         </label>
         <small data-idle-ttl-state>{ttl == null
           ? tr('botDefaults.idleSuspendMinutesStateDefault')
@@ -17212,6 +17302,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const [duration, setDuration] = useState(typeof props.bot.grantDefaultDurationMs === 'number' ? props.bot.grantDefaultDurationMs : null);
   const [durationInput, setDurationInput] = useState(String(props.bot.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS));
   const [quota, setQuota] = useState(typeof props.bot.messageQuotaDefaultLimit === 'number' ? props.bot.messageQuotaDefaultLimit : null);
+  const quotaRef = useRef<HTMLInputElement>(null);
   const [quotaInput, setQuotaInput] = useState(
     typeof props.bot.messageQuotaDefaultLimit === 'number' ? String(props.bot.messageQuotaDefaultLimit) : '',
   );
@@ -17364,7 +17455,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   }
 
   function saveQuota(): void {
-    const parsed = positiveIntegerOrNull(quotaInput);
+    const parsed = quotaRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(quotaInput);
     const quotaChanged = parsed !== quota;
     setStatus(null);
     if (!quotaChanged) {
@@ -17631,6 +17722,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
               min={1}
               max={MAX_GRANT_QUOTA}
               step={1}
+              ref={quotaRef}
               data-input="quotaLimit"
               placeholder={tr('botDefaults.quotaPlaceholder', { count: DEFAULT_GRANT_QUOTA })}
               value={quotaInput}

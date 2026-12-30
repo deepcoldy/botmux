@@ -10,7 +10,7 @@
  * funnelled through `deps`, so tests don't touch `~/.botmux`.
  */
 
-import { loosensGuestAccess, widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
+import { loosensGuestAccess, widensPersonalSubstituteAudience } from '../core/guest-tool-policy.js';
 import type {
   DashboardGlobalConfig,
   GlobalConfig,
@@ -435,8 +435,9 @@ export type ApplySettingsWriteError =
   | `personalSubstitute_${string}`
   | 'invalid_personalSubstitute'
   | 'invalid_personalSubstitute_dmReplyMode'
-  | 'invalid_personalSubstitute_progressReminderSec'
   | 'invalid_personalSubstitute_replyFormat'
+  | 'personalSubstitute_self_chat_signature_required'
+  | 'personalSubstitute_unprefixed_internal_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -1120,9 +1121,11 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
     const { revision, confirmAccessExpansion, ...incoming } = raw as Record<string, unknown>;
+    // Runtime-only policy is never client authority. Only the server-side Bot
+    // resolver below may recreate it for the expansion comparison.
+    delete incoming.effectiveGuestToolPolicy;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
-    if (incoming.progressReminderSec === null) return { ok: false, error: 'invalid_personalSubstitute_progressReminderSec' };
     if (incoming.replyFormat === null) return { ok: false, error: 'invalid_personalSubstitute_replyFormat' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
     // latest raw block in the write lock. Unknown keys from the REQUEST are
@@ -1130,6 +1133,9 @@ export async function applySettingsWrite(
     const apply = (current: unknown): Record<string, unknown> => {
       checkPersonalSubstituteRevision(current, revision, incoming);
       const currentBlock = mutableConfigBlock(current);
+      // A raw/competing write cannot smuggle runtime-only authority into the
+      // locked comparison either; it is stripped again before normalization.
+      delete currentBlock.effectiveGuestToolPolicy;
       const merged: Record<string, unknown> = {
         ...currentBlock,
         ...incoming,
@@ -1170,15 +1176,19 @@ export async function applySettingsWrite(
         // Managed activation generations are restored/advanced above from the
         // latest locked block. A form null is not authority to reset cursors.
         if (key === 'nativeP2pEpoch' || key === 'nativeGroupEpoch') continue;
-        if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
-            || key === 'customPrompt') && value === '')) {
+        if (value === null || (key === 'customPrompt' && value === '')) {
           delete merged[key];
         }
       }
-      // A hidden preference cannot be edited through a stale full-form save.
-      if (merged.tieredAccessEnabled === true || (currentBlock.tieredAccessEnabled === true && !Object.hasOwn(incoming, 'readOnlyTools'))) {
-        if (currentBlock.readOnlyTools === undefined) delete merged.readOnlyTools;
-        else merged.readOnlyTools = currentBlock.readOnlyTools;
+      // Legacy unique-owner evidence is server-managed migration authority, not
+      // a browser preference. Ignore incoming null/false/true and restore the
+      // latest locked value (including derivation from a raw retired block).
+      if (currentBlock.legacyUniqueOwnerRequired === true || currentBlock.tieredAccessEnabled === true) {
+        merged.legacyUniqueOwnerRequired = true;
+      } else if (currentBlock.legacyUniqueOwnerRequired === false) {
+        merged.legacyUniqueOwnerRequired = false;
+      } else {
+        delete merged.legacyUniqueOwnerRequired;
       }
       const withTargetPolicy = (block: Record<string, unknown>): Record<string, unknown> => {
         const appId = typeof block.targetBotAppId === 'string' ? block.targetBotAppId : '';
@@ -1186,12 +1196,10 @@ export async function applySettingsWrite(
           ? deps.resolveGuestToolPolicy(appId, block as unknown as PersonalSubstituteGlobalConfig) : undefined;
         const mode = typeof resolved === 'string' ? resolved
           : resolved?.source === 'configured' ? resolved.mode : undefined;
-        // Only an explicit Bot policy overrides the raw scene. In particular,
-        // legacy DM-only remains different from configured group tiered access.
+        // Only an explicit Bot policy overrides the legacy read-only preference.
         return mode ? {
           ...block,
           effectiveGuestToolPolicy: mode,
-          tieredAccessEnabled: mode === 'tiered',
           readOnlyTools: mode !== 'off',
         } : block;
       };

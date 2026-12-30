@@ -173,7 +173,7 @@ describe('native private-Bot P2P final delivery', () => {
     expect(content.zh_cn.content[1][0]).toMatchObject({ tag: 'md', text: '> 本条消息由AI回答' });
     expect(options.headers.authorization).toBe('Bearer fixture-user-token');
     expect(deps.noteOutbound).toHaveBeenCalledWith(
-      APP, 'native-final-request', 'post', body.content, ['oc_direct'], OWNER, expect.any(Number),
+      APP, 'native-final-request', 'post', body.content, ['oc_direct'], OWNER, expect.any(Number), undefined, expect.any(String),
     );
     expect(effectHooks.providerRequestStarted).toHaveBeenCalledWith(expect.objectContaining({
       provider: 'lark-send-as-user', providerUuid: body.uuid,
@@ -378,43 +378,6 @@ describe('native P2P intake with platform owner delivery', () => {
       expect.stringContaining('/om_trigger/reactions/reaction_platform_native'),
       expect.objectContaining({ headers: { authorization: 'Bearer fixture-read-react-token' } }),
     );
-  });
-
-  it('routes a native progress reminder through the frozen platform post channel', async () => {
-    const post = vi.fn(async () => ({
-      status: 200, json: { code: 0, data: { message_id: 'om_native_platform_reminder' } },
-    }));
-    await expect(sendSubstituteOwnerFinal({
-      bot,
-      global: {
-        ...globalConfig,
-        personalSubstitute: {
-          ...globalConfig.personalSubstitute, transport: 'platform' as const,
-          nativeP2pEnabled: false, progressReminderSec: 60,
-        },
-      },
-      sessionId: 'sess_native', chatId: 'oc_direct',
-      target: { mode: 'quote', rootMessageId: 'om_trigger' },
-      text: 'still working', ownerPolicy: platformOwnerPolicy,
-      phase: 'reminder', clientRequestId: 'native-platform-reminder',
-      platform: {
-        requestGrant: vi.fn(async () => ({
-          ok: true as const,
-          value: {
-            tool: 'lark-cli' as const, unionId: OWNER.unionId,
-            variables: { LARKSUITE_CLI_USER_ACCESS_TOKEN: 'fixture-platform-user-token' },
-            expiresAt: Date.now() + 60_000, grantedScopes: ['im:message.send_as_user'],
-          },
-        })),
-        post,
-      },
-    })).resolves.toEqual({ messageId: 'om_native_platform_reminder' });
-    expect(post).toHaveBeenCalledOnce();
-    const [url, body] = post.mock.calls[0];
-    expect(url).toContain('/open-apis/im/v1/messages/om_trigger/reply');
-    expect(body.msg_type).toBe('post');
-    expect(JSON.parse(body.content).zh_cn.content.at(-1)[0])
-      .toMatchObject({ tag: 'md', text: '> 本条消息由AI回答' });
   });
 
   it.each([

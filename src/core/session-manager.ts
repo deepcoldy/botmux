@@ -7,7 +7,7 @@ import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
-import { resolveSessionGroupSettings } from './session-model.js';
+import { resolveSessionGroupSettings, resolveSessionLaunchModel } from './session-model.js';
 import { isLeadOnlySession } from './lead-only.js';
 import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymentContinuationClaimCurrent, setDeploymentContinuation } from '../services/deployment-continuation.js';
 import { canTalk } from '../im/lark/event-dispatcher.js';
@@ -35,6 +35,8 @@ import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
 import * as sessionStore from '../services/session-store.js';
+import { rememberRemoteCheckpoint } from '../services/durable-primary-turn-admission.js';
+import { synchronizeClaimedRemoteSession } from '../services/durable-session-primary.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
 import {
@@ -60,6 +62,7 @@ import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
+import { trackOpeningRoute } from './opening-route.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -101,6 +104,9 @@ import {
   isSuspendableBackendType,
   persistentBackendTargetForSession,
   probePersistentBackendTarget,
+  probePersistentBackendTargetAfterKill,
+  persistentSessionName,
+  retireReadonlyPane,
   probePersistentBackendTargets,
   createHerdrAgentProbeBatch,
   persistentBackendTargetKey,
@@ -110,7 +116,7 @@ import {
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { modelMentions, personalAnswerInstruction, personalSelfChat } from './personal-substitute-prompt.js';
+import { PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION, modelMentions, personalAnswerInstruction, personalSelfChat } from './personal-substitute-prompt.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -1216,9 +1222,20 @@ export function renderBufferedSenderBlock(
   return note ? `${tag}\n${note}` : tag;
 }
 
+/** A personal-global turn is identified by either the ingress flag or the
+ *  frozen owner policy (admission rebuilds both together). This predicate is
+ *  the same source the admission revalidation uses, so a stale legacy
+ *  disclosure can never be rendered on a personal turn. */
+function isPersonalSubstituteTrigger(trigger: SubstituteTrigger): boolean {
+  return trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
+}
+
 function substituteInstruction(trigger: SubstituteTrigger): string {
-  const personal = personalAnswerInstruction(trigger.ownerPolicy);
-  if (personal) return personal;
+  if (isPersonalSubstituteTrigger(trigger)) {
+    // personalAnswerInstruction is non-empty for any personal policy; the
+    // fallback covers synthetic/preview triggers without a frozen policy.
+    return personalAnswerInstruction(trigger.ownerPolicy) || PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION;
+  }
   return trigger.disclosure === 'none'
     ? 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target when appropriate.'
     : 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target and clearly disclose that you are answering for them.';
@@ -1266,7 +1283,9 @@ function renderLegacySubstituteTarget(trigger: SubstituteTrigger): string {
  * terminal CLIs; Codex App uses the two trust-separated renderers below. */
 function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
+  const disclosure = isPersonalSubstituteTrigger(trigger)
+    ? 'none'
+    : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_trigger>',
     ...(personalSelfChat(trigger.ownerPolicy) ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
@@ -1281,7 +1300,9 @@ function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
  * this block because Codex App promotes it to developer-role context. */
 function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
+  const disclosure = isPersonalSubstituteTrigger(trigger)
+    ? 'none'
+    : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
     `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
@@ -3989,7 +4010,7 @@ function finalizeCliTurnInput(
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
   }
-  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops' || opts?.cliId === 'linbo') && opts.attachments?.length) {
+  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops' || opts?.cliId === 'linbo' || opts?.cliId === 'arkloop') && opts.attachments?.length) {
     const localImages = extractLocalImagePaths(opts.attachments);
     if (localImages?.length) {
       payload = { ...payload, localImages };
@@ -5039,7 +5060,8 @@ async function restoreActiveSessionsBeforeCapacityReady(
     const session = active[activeIndex]!;
     if (!session.principalLane
         || (!(session.principalLaneQueuedTurns?.length)
-          && !(session.principalLaneDispatchUnknownNotices?.length))) continue;
+          && !(session.principalLaneDispatchUnknownNotices?.length)
+          && !(session.principalLaneCapacityRejectionNotices?.length))) continue;
     try {
       let result: ReturnType<typeof reconcilePrincipalLaneRecovery> | undefined;
       let reconciledSession: Session | undefined;
@@ -6387,6 +6409,57 @@ async function restoreActiveSessionsBeforeCapacityReady(
     }
 
     const tag = ds.session.sessionId.substring(0, 8);
+    // A read-only Codex App runner cannot inherit the old worker's MCP
+    // authority. Only replace an idle, delivered turn on its managed target.
+    // Leave in-flight and prepared dispatches to their existing recovery path.
+    const row = ds.session;
+    if (row.substituteReadOnly && row.cliId === 'codex-app'
+        && (backendType === 'tmux' || backendType === 'hc')
+        && row.lastTurn?.outcome === 'delivered' && row.lastTurn.turnId === row.lastCliInputTurnId
+        && !!row.lastTurn.turnId
+        && (!row.ordinaryTurnRecovery || (row.ordinaryTurnRecovery.status === 'completed'
+          && row.ordinaryTurnRecovery.currentTurnId === row.lastTurn.turnId))
+        && !preparedOwners.get(row.sessionId) && !hasProtectedSessionMutationOwnership(ds)
+        && !deploymentContinuationCandidate(row)) {
+      if (!stillOwnsRestoreRegistration(ds) || ds.worker) continue;
+      // Check the unfiltered store too: quarantined rows never enter the registry.
+      // Only the witnessed tmux path verifies the exact pane at destruction time.
+      const conflicts = (other: Session) => other.status === 'active' && other.sessionId !== row.sessionId
+        && (other.persistentBackendTarget?.sessionName === backendTarget.sessionName
+          || persistentSessionName(backendType, other.sessionId) === backendTarget.sessionName);
+      const shared = sessions.some(conflicts) || sessionStore.listSessions().some(conflicts)
+        || [...activeSessions.values()].some(other => other !== ds
+          && (conflicts(other.session) || persistentBackendTargetForSession(other)?.sessionName === backendTarget.sessionName));
+      let cwdReady = true;
+      if (row.workingDir) {
+        try { cwdReady = statSync(row.workingDir).isDirectory(); } catch { cwdReady = false; }
+      }
+      if (shared || !cwdReady || row.persistentBackendTarget !== backendTarget
+          || backendTarget.backendType !== 'tmux' || !backendTarget.socketName || row.nativeStatusRelayWitness !== undefined
+          || backendTarget.sessionName !== persistentSessionName(backendType, row.sessionId)
+          || probePersistentBackendTarget(backendTarget) !== 'exists') {
+        logger.warn(`[${tag}] Cannot confirm managed read-only backing; deferring restore`);
+        continue;
+      }
+      try {
+        if (sessionStore.getSession(row.sessionId) !== row || !stillOwnsRestoreRegistration(ds) || ds.worker
+            || !retireReadonlyPane(backendTarget, row)) {
+          logger.warn(`[${tag}] Unverified read-only pane or changed owner; deferring restore`);
+          continue;
+        }
+        if (probePersistentBackendTargetAfterKill(backendTarget) !== 'missing') {
+          logger.warn(`[${tag}] Read-only backing retirement unconfirmed; deferring restore`);
+          continue;
+        }
+      } catch (error) {
+        logger.warn(`[${tag}] Read-only backing retirement failed; deferring restore: ${String(error)}`);
+        continue;
+      }
+      logger.info(`[${tag}] Cold-resuming delivered read-only session without replay`);
+      missingBackend.add(ds);
+      toReattach.push(ds);
+      continue;
+    }
     logger.info(`[${tag}] ${backendType} session alive, queued for re-attach`);
     toReattach.push(ds);
     // A pending external import selects a new native target. Never reattach the
@@ -6786,6 +6859,18 @@ function activeCanonicalTakeoverUnsupportedReason(
   return undefined;
 }
 
+/** Reuse an already-materialized owner after its fenced re-claim. Reconcile the
+ * exact runtime object with canonical progress before it writes another snapshot. */
+export function reuseClaimedDurableActiveRemoteSession(
+  owner: DaemonSession, claimed: Session, persist?: (session: Session) => void,
+): { session: Session; owner: DaemonSession } {
+  synchronizeClaimedRemoteSession(owner.session, claimed);
+  // Re-claim is the retry boundary for a prior local write failure too. Skipping
+  // an unchanged live object would leave its older on-disk row stuck indefinitely.
+  persist?.(owner.session);
+  return { session: owner.session, owner };
+}
+
 /**
  * Materialize one already-active canonical Remote Runner Session on this
  * replica after the caller has acquired its distributed Session lease. The
@@ -6878,6 +6963,7 @@ export async function takeOverDurableActiveRemoteSession(
       };
     }
 
+    rememberRemoteCheckpoint(persisted, canonical);
     const ds: DaemonSession = {
       session: persisted,
       worker: null,
@@ -7400,6 +7486,21 @@ export function resolveScheduledTaskExecutionPosition(
   if (task.executionPosition === 'top-level') return 'top-level';
   if (task.deliver === 'new-topic') return 'new-topic';
   return task.scope !== 'chat' && task.rootMessageId ? 'topic' : 'top-level';
+}
+
+/** Save-time scope for model/effort validation. A loud new-topic/task fire
+ * publishes an om_ seed and therefore launches a thread; their silent deferred
+ * sessions stay chat-scoped. Top-level chat-mode promotions are revalidated at
+ * fire time once the real anchor and regular-group mode are known. */
+export function resolveScheduledTaskModelValidationScope(
+  task: Pick<ScheduledTask,
+    'executionPosition' | 'scope' | 'rootMessageId' | 'deliver' | 'silent' | 'resultDelivery'>,
+): 'thread' | 'chat' {
+  if (isSchedulePrivateDelivery(task.resultDelivery)) return 'chat';
+  if (resolveScheduledTaskScope(task) === 'thread') return 'thread';
+  const position = resolveScheduledTaskExecutionPosition(task);
+  return task.silent !== true && (position === 'new-topic' || position === 'task')
+    ? 'thread' : 'chat';
 }
 
 async function buildScheduledTargetNotice(params: {
@@ -8164,12 +8265,6 @@ export async function executeScheduledTask(
   const firePrompt = silent
     ? `${buildSilentScheduleHint(task.name, localeForBot(larkAppId))}\n\n${effectivePrompt}`
     : effectivePrompt;
-  // Per-task model / effort, resolved against the bot that is about to run it.
-  // Stale intent is dropped with a warning rather than failing the run.
-  const modelOverride = resolveScheduleModelOverride(task, bot.config);
-  for (const warning of modelOverride.warnings) {
-    logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
-  }
 
   const key = sessionKey(anchor, larkAppId);
   const freezeScheduledReplyTarget = (selected: DaemonSession): void => {
@@ -8264,6 +8359,18 @@ export async function executeScheduledTask(
       const resumableOwner = isRelayableRealSession(existing)
         || !!existing.session.suspendedColdResume;
       if (isContinuation && resumableOwner) {
+        // This process is already running; resolve only for accurate logging,
+        // using the same immutable group snapshot that session actually owns.
+        const modelOverride = resolveScheduleModelOverride(task, bot.config, [{
+          chatId: existing.chatId,
+          scope: existing.scope ?? existing.session.scope ?? 'thread',
+          chatType: existing.chatType,
+          groupDefaultModelsSnapshot: existing.session.groupDefaultModels ?? null,
+          launchModel: resolveSessionLaunchModel(existing, bot.config),
+        }]);
+        for (const warning of modelOverride.warnings) {
+          logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
+        }
         // Model and effort are CLI process launch arguments, so a fire that
         // reuses this task's existing session runs on whatever that process
         // started with. Documented as fresh-spawn-only (ScheduledTask.model) and
@@ -8450,6 +8557,7 @@ export async function executeScheduledTask(
     const runtimeScope: 'thread' | 'chat' = privateDelivery ? 'chat' : deferredFreshTopic
       ? 'chat'
       : scope === 'chat' && anchor !== task.chatId ? 'thread' : scope;
+    const executionChatId = privateDelivery ? anchor : task.chatId;
     // 个人助理模式：定时会话归 chat 的主人（私聊 = 建任务的人），cwd 固定在主人的 work/；
     // 群未认领 → 本次失败（宁可漏一次，也不在共享目录里起会话）。
     const assistantSpawn = resolveAssistantSpawn(larkAppId, task.chatId, task.chatType === 'p2p' ? 'p2p' : 'group',
@@ -8457,7 +8565,6 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const executionChatId = privateDelivery ? anchor : task.chatId;
     const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
@@ -8491,10 +8598,6 @@ export async function executeScheduledTask(
       };
     }
     session.lastMessageAt = new Date(now).toISOString();
-    // Effort is persisted with the session (mirroring trigger-session): unlike
-    // the model it is not re-resolved from the bot on every spawn, so a later
-    // resume of this scheduled session must find it here.
-    if (modelOverride.reasoningEffort) session.reasoningEffort = modelOverride.reasoningEffort;
     sessionStore.updateSession(session);
     messageQueue.ensureQueue(anchor);
 
@@ -8515,10 +8618,6 @@ export async function executeScheduledTask(
       initialStartPending: true,
       pendingPrompt: firePrompt,
       pendingPromptEnqueuedAt: Date.now(),
-      // In-memory only, exactly like the trigger API's per-turn model: persisting
-      // it would let it outrank the bot's configured model for every later
-      // resume of this session (see resolveSessionLaunchModel).
-      ...(modelOverride.model ? { spawnModelOverride: modelOverride.model } : {}),
     };
     noteTurnStarted(ds, scheduledTurnId);
     freezeScheduledReplyTarget(ds);
@@ -8570,6 +8669,7 @@ export async function executeScheduledTask(
     ds.scheduledStagedInput = prompt;
     rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId, { preserveRecoveryCard: silent });
     if (silent) armSilentScheduledTurn(ds, scheduledTurnId);
+    const openingRoute = trackOpeningRoute(ds);
     try {
       if (!(await persistDispatch(ds))) {
         // Authorization refused before any external effect: roll back the new
@@ -8579,15 +8679,39 @@ export async function executeScheduledTask(
         await closeSession(session.sessionId);
         return 'deferred';
       }
-      if (forkWorker(ds, prompt, scheduledTurnId)) noteTurnDispatched(ds, scheduledTurnId);
+      // Settle model/effort after the last await, against the immutable group
+      // snapshot created above and the same live bot config used for this fork.
+      const liveBotCfg = getBot(larkAppId).config;
+      // Resolve the launch model on the real ds so launch-time routing (Codex
+      // defaultTasks backup route, pins, quota fallback) is included; the
+      // explicit task model path short-circuits inside the override resolver.
+      const launchModel = resolveSessionLaunchModel(ds, liveBotCfg);
+      const modelOverride = resolveScheduleModelOverride(task, liveBotCfg, [{
+        chatId: executionChatId,
+        scope: runtimeScope,
+        chatType: task.chatType === 'p2p' ? 'p2p' : 'group',
+        groupDefaultModelsSnapshot: session.groupDefaultModels ?? null,
+        launchModel,
+      }]);
+      for (const warning of modelOverride.warnings) {
+        logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
+      }
+      // Effort rides the durable session for later resumes; model stays a
+      // one-shot in-memory spawn override (mirroring trigger-session).
+      if (modelOverride.reasoningEffort) {
+        session.reasoningEffort = modelOverride.reasoningEffort;
+        sessionStore.updateSession(session);
+      }
+      if (modelOverride.model) ds.spawnModelOverride = modelOverride.model;
+      if (openingRoute.fork(options => forkWorker(ds, prompt, scheduledTurnId, options))) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
       await releaseStartRefusedForMissingDir(ds, err);
       throw err;
     }
-    ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
     ds.pendingPromptEnqueuedAt = undefined;
+    openingRoute.release();
 
     logger.info(`[scheduler] Task "${task.name}" (${task.id}) spawned (session: ${session.sessionId}, scope: ${runtimeScope}, anchor: ${anchor}, continuation: ${isContinuation}${silent ? ', silent' : ''})`);
     settleFollowActiveSession();

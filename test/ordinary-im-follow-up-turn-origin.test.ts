@@ -19,10 +19,14 @@ import { controllerForSession } from '../src/core/session-controller.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { resolveDaemonCurrentActor } from '../src/core/current-actor-attestation.js';
+import * as attestation from '../src/core/current-actor-attestation.js';
+import { hasManagedTurnOriginPending, managedTurnEpochValue } from '../src/core/managed-turn-epoch.js';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { NATIVE_WAKE_CLAIM_RETRY_MS } from '../src/services/claude-native-wake.js';
+import { fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
 import { logger } from '../src/utils/logger.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -699,6 +703,135 @@ describe('ordinary IM follow-up turn origin', () => {
     await new Promise(resolve => setImmediate(resolve));
     expect(s.ds.worker).toBeNull();
     expect(s.ds.pendingSuspendReason).toBeUndefined();
+  });
+
+  it('blocks ownerless wake admission while an authenticated origin publication awaits flushPrimary', async () => {
+    const { s } = await runToFollowUp();
+    const turnId = 'om_flush_pending_turn';
+    const capability = 'pending-turn-capability';
+    const execution = s.controller.admitInput(turnId);
+    s.scope.rememberExecution(execution, s.binding);
+    const emit = (message: any) => {
+      const payload = s.scope.run(s.binding, () => {
+        s.scope.enterTurn(turnId);
+        return s.ws.sessionEventMetadata(s.ws.workerIpcPayload(message));
+      });
+      return Promise.all(s.worker.listeners('message').map((listener: any) => listener.call(s.worker, payload)));
+    };
+    const prompt = '<task-notification>\n<task-id>pending-task</task-id>\n<status>completed</status>';
+    const body = JSON.stringify({
+      fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt), nativeWakeTaskIds: ['pending-task'],
+      nativeWakeRequestId: 'e'.repeat(32), nativeWakeDeadlineAt: Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS,
+    });
+    const claim = async () => {
+      const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/${SESSION}/prompt-ctx/claim`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body,
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SESSION ? s.ds : undefined);
+    s.ds.localProcessAttestation!.nativeWakeOwnerlessFence = true;
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({ ok: true, peer: { pid: 4242, procStart: '1' } } as any);
+    vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockReturnValue(s.ds);
+    vi.spyOn(s.worker, 'send').mockImplementation((message: any, callback?: (error: Error | null) => void) => {
+      s.toWorker.push(message);
+      if (message.nativeWake) s.worker.emit('message', {
+        type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
+      });
+      callback?.(null);
+      return true;
+    });
+    setIpcAuthSecret('pending-origin-secret');
+    ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let blockNextFlush = true;
+    vi.spyOn(s.controller, 'flushPrimary').mockImplementation(() => {
+      if (blockNextFlush) { blockNextFlush = false; return gate; }
+      return Promise.resolve();
+    });
+    s.ds.managedTurnOrigin = undefined;
+    const baselineEpoch = managedTurnEpochValue(s.ds);
+    const publication = emit({ type: 'managed_turn_origin', sessionId: SESSION, capability,
+      policyCapability: 'policy-capability', trustedCaller: caller('ou_follow_up_sender'),
+      identityTurnId: turnId, turnId });
+    await vi.waitFor(() => expect(hasManagedTurnOriginPending(s.ds)).toBe(true));
+
+    const beforeFlush = await claim();
+    expect(beforeFlush).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+    expect(s.toWorker.filter(message => message.type === 'prompt_submitted' && message.nativeWake)).toEqual([]);
+    expect(hasManagedTurnOriginPending(s.ds)).toBe(true);
+
+    release();
+    await publication;
+    expect(hasManagedTurnOriginPending(s.ds)).toBe(false);
+    expect(managedTurnEpochValue(s.ds)).toBe(baselineEpoch + 1);
+    expect(s.ds.managedTurnOrigin).toMatchObject({ turnId, capability });
+    await emit({ type: 'managed_turn_origin_revoked', sessionId: SESSION, capability, turnId });
+    expect(s.ds.managedTurnOrigin?.turnId).toBeUndefined();
+    expect(managedTurnEpochValue(s.ds)).toBe(baselineEpoch + 1);
+
+    expect(await claim()).toEqual({ status: 200, body: { ok: true } });
+    expect(s.toWorker.filter(message => message.type === 'prompt_submitted' && message.nativeWake)).toHaveLength(1);
+  });
+
+  it('keeps the origin fence through gateway defer until actual deferred delivery', async () => {
+    const { s } = await runToFollowUp();
+    const turnId = 'om_gateway_deferred_turn';
+    const capability = 'gateway-deferred-capability';
+    const execution = s.controller.admitInput(turnId);
+    s.scope.rememberExecution(execution, s.binding);
+    const metadataFor = (message: any) => s.scope.run(s.binding, () => {
+      s.scope.enterTurn(turnId);
+      return s.ws.sessionEventMetadata(s.ws.workerIpcPayload(message));
+    });
+    const publicationPayload = metadataFor({ type: 'managed_turn_origin', sessionId: SESSION, capability,
+      policyCapability: 'policy-capability', trustedCaller: caller('ou_follow_up_sender'),
+      identityTurnId: turnId, turnId });
+    const emit = (payload: any) => Promise.all(s.worker.listeners('message').map((listener: any) => listener.call(s.worker, payload)));
+    const prompt = '<task-notification>\n<task-id>deferred-task</task-id>\n<status>completed</status>';
+    const body = JSON.stringify({
+      fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt), nativeWakeTaskIds: ['deferred-task'],
+      nativeWakeRequestId: 'd'.repeat(32), nativeWakeDeadlineAt: Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS,
+    });
+    const claim = async () => {
+      const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/${SESSION}/prompt-ctx/claim`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body,
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SESSION ? s.ds : undefined);
+    s.ds.localProcessAttestation!.nativeWakeOwnerlessFence = true;
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({ ok: true, peer: { pid: 4242, procStart: '1' } } as any);
+    vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockReturnValue(s.ds);
+    vi.spyOn(s.worker, 'send').mockImplementation((message: any, callback?: (error: Error | null) => void) => {
+      s.toWorker.push(message);
+      if (message.nativeWake) s.worker.emit('message', {
+        type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
+      });
+      callback?.(null);
+      return true;
+    });
+    setIpcAuthSecret('deferred-origin-secret');
+    ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+
+    s.ds.managedTurnOrigin = undefined;
+    const baselineEpoch = managedTurnEpochValue(s.ds);
+    const gateway = vi.spyOn(s.controller.gateway, 'admit').mockReturnValueOnce({ kind: 'defer' } as any);
+    await emit(publicationPayload);
+    expect(hasManagedTurnOriginPending(s.ds)).toBe(true);
+    expect(await claim()).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+    expect(s.toWorker.filter(message => message.type === 'prompt_submitted' && message.nativeWake)).toEqual([]);
+
+    gateway.mockRestore();
+    await emit(publicationPayload); // Actual deferred delivery of the same eventId.
+    expect(hasManagedTurnOriginPending(s.ds)).toBe(false);
+    expect(managedTurnEpochValue(s.ds)).toBe(baselineEpoch + 1);
+    await emit(metadataFor({ type: 'managed_turn_origin_revoked', sessionId: SESSION, capability, turnId }));
+    expect(s.ds.managedTurnOrigin?.turnId).toBeUndefined();
+    expect(await claim()).toEqual({ status: 200, body: { ok: true } });
+    expect(s.toWorker.filter(message => message.type === 'prompt_submitted' && message.nativeWake)).toHaveLength(1);
   });
 
   it('warns when the current worker\'s turn origin or revocation is dropped, but not for a replaced worker', async () => {

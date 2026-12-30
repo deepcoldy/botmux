@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -122,6 +122,58 @@ export function normalizePluginMarket(value: unknown): PluginMarketEntry[] {
     seen.add(entry.id);
   }
   return parsed.data.plugins;
+}
+
+const NPM_VIEW_VERSION_KEY = 'version';
+const NPM_VIEW_INTEGRITY_KEY = 'dist.integrity';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function npmViewMetadataError(): PluginMarketError {
+  return new PluginMarketError(502, '无法核验软件包版本或完整性');
+}
+
+/**
+ * 解析 `npm view <package> version dist.integrity --json` 的 stdout。
+ *
+ * npm 11 及更早把多个字段放在单个对象里（`{ version, 'dist.integrity' }`）；
+ * npm 12 起改成只含一个元素的数组（`[{ version, 'dist.integrity' }]`）。
+ * 数组长度必须恰好为 1：多元素意味着命令命中了多个版本，静默取第一个会错配
+ * 版本与完整性。同时兼容 `dist.integrity` 的嵌套写法。JSON 非法、顶层为
+ * null/基本类型、空数组/多元素数组、元素不是对象、或缺少非空 string 字段时
+ * 一律抛出 502，由 prepare() 拒绝安装，绝不猜测或降级取值。
+ */
+export function parseNpmViewMetadata(stdout: string): { version: string; integrity: string } {
+  let value: unknown;
+  try {
+    value = JSON.parse(stdout);
+  } catch {
+    throw npmViewMetadataError();
+  }
+  if (Array.isArray(value)) {
+    if (value.length !== 1 || !isPlainRecord(value[0])) throw npmViewMetadataError();
+    value = value[0];
+  }
+  if (!isPlainRecord(value)) throw npmViewMetadataError();
+
+  const version = nonEmptyString(value[NPM_VIEW_VERSION_KEY]);
+  let integrity: string | undefined;
+  if (Object.prototype.hasOwnProperty.call(value, NPM_VIEW_INTEGRITY_KEY)) {
+    // 显式请求的扁平键存在却不是非空字符串时，不回退到其他位置猜测。
+    integrity = nonEmptyString(value[NPM_VIEW_INTEGRITY_KEY]);
+  } else if (isPlainRecord(value.dist)) {
+    integrity = nonEmptyString(value.dist.integrity);
+  }
+  if (!version || !integrity) throw npmViewMetadataError();
+  return { version, integrity };
 }
 
 export function createPluginMarket(deps: PluginMarketDependencies) {
@@ -373,8 +425,7 @@ export function createHostPluginMarket(isEnabled: (id: string) => boolean, optio
     },
     async metadata(name) {
       const { stdout } = await run('npm', ['view', name, 'version', 'dist.integrity', '--json', REGISTRY], 30_000);
-      const value = JSON.parse(stdout);
-      return { version: value.version, integrity: value['dist.integrity'] };
+      return parseNpmViewMetadata(stdout);
     },
     async resolveGithubRelease(target) {
       try {
@@ -455,11 +506,10 @@ export function createHostPluginMarket(isEnabled: (id: string) => boolean, optio
         const { stdout } = await run('npm', [
           'pack', `${plan.packageName}@${plan.version}`, '--ignore-scripts', '--json', '--pack-destination', dir, REGISTRY,
         ]);
-        const filename: unknown = JSON.parse(stdout)?.[0]?.filename;
-        if (typeof filename !== 'string' || basename(filename) !== filename || !filename.endsWith('.tgz')) {
-          throw new PluginMarketError(502, '下载的软件包格式无效');
-        }
-        const archive = join(dir, filename);
+        const archive = join(dir, parseNpmPackFilename(stdout, plan));
+        if (dirname(archive) !== dir) throw invalidNpmPack();
+        const stat = await lstat(archive).catch(() => undefined);
+        if (!stat?.isFile()) throw invalidNpmPack();
         const bytes = await readFile(archive);
         if (`sha512-${createHash('sha512').update(bytes).digest('base64')}` !== plan.integrity) {
           throw new PluginMarketError(409, '软件包完整性与确认版本不一致，已取消安装');
@@ -478,4 +528,53 @@ export function createHostPluginMarket(isEnabled: (id: string) => boolean, optio
     },
     async uninstall(guard) { await execCli(['plugin', 'uninstall-verified', guard.id, '--guard-json', JSON.stringify(guard)]); },
   });
+}
+
+function invalidNpmPack() {
+  return new PluginMarketError(502, '下载的软件包格式无效');
+}
+
+function isPackMapRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPackRecord(value: unknown): value is Record<string, unknown> {
+  return isPackMapRecord(value)
+    && !['__proto__', 'constructor', 'prototype'].some(key => Object.hasOwn(value, key));
+}
+
+export function parseNpmPackFilename(
+  stdout: string,
+  plan: Pick<PluginInstallPlan, 'packageName' | 'version' | 'integrity'>,
+): string {
+  let result: unknown;
+  try { result = JSON.parse(stdout); }
+  catch { throw invalidNpmPack(); }
+
+  // npm <= 11 returns an array; npm 12 keys the result by the full package name.
+  let entry: unknown;
+  if (Array.isArray(result) && result.length === 1) {
+    entry = result[0];
+  } else if (
+    isPackMapRecord(result)
+    && Object.keys(result).length === 1
+    && Object.hasOwn(result, plan.packageName)
+    // `constructor` and `prototype` are valid npm package names; only `__proto__`
+    // is rejected by the package-name schema and has special prototype semantics.
+    && plan.packageName !== '__proto__'
+  ) {
+    entry = result[plan.packageName];
+  } else {
+    throw invalidNpmPack();
+  }
+
+  if (!isPackRecord(entry)
+    || (Object.hasOwn(entry, 'name') && entry.name !== plan.packageName)
+    || (Object.hasOwn(entry, 'version') && entry.version !== plan.version)
+    || (Object.hasOwn(entry, 'integrity') && entry.integrity !== plan.integrity)
+    || !Object.hasOwn(entry, 'filename') || typeof entry.filename !== 'string'
+    || !/^[A-Za-z0-9._@+-]+\.tgz$/.test(entry.filename)) {
+    throw invalidNpmPack();
+  }
+  return entry.filename;
 }

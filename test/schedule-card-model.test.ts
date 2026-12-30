@@ -157,6 +157,49 @@ describe('schedule-card-model · toScheduleDetailDto', () => {
 });
 
 describe('schedule-card-model · computeNextNRuns', () => {
+  it.each([undefined, '2025-04-15T07:50:00.000Z'])(
+    'keeps the scheduled interval across detail refreshes (last run: %s)',
+    lastRunAt => {
+      // Newly created or rescheduled at 08:00. Neither the click nor the old run starts the interval.
+      const nextRunAt = '2025-04-15T08:30:00.000Z';
+      const task = makeTask({ parsed: interval(30), lastRunAt, nextRunAt });
+      for (const minutes of [7, 24]) {
+        const detail = toScheduleDetailDto(task, { nowMs: FIXED_NOW + minutes * 60_000, timezone: TZ, nextRunsCount: 2 });
+        expect(detail.nextRuns).toEqual([nextRunAt, '2025-04-15T09:00:00.000Z']);
+      }
+    },
+  );
+
+  it.each([undefined, 'bad date', '2025-04-15T07:30:00.000Z'])(
+    'falls back to the last interval run without a future plan (%s)',
+    nextRunAt => {
+      const task = makeTask({ parsed: interval(30), lastRunAt: '2025-04-15T07:50:00.000Z', nextRunAt });
+      expect(computeNextNRuns(task, 1, { nowMs: FIXED_NOW, timezone: TZ })).toEqual(['2025-04-15T08:20:00.000Z']);
+    },
+  );
+
+  it('ignores the retained interval plan while paused and keeps the previous cadence', () => {
+    const task = makeTask({
+      enabled: false,
+      parsed: interval(30),
+      lastRunAt: '2025-04-15T07:50:00.000Z',
+      nextRunAt: '2025-04-15T08:30:00.000Z',
+    });
+    expect(computeNextNRuns(task, 2, { nowMs: FIXED_NOW, timezone: TZ })).toEqual([
+      '2025-04-15T08:20:00.000Z',
+      '2025-04-15T08:50:00.000Z',
+    ]);
+  });
+
+  it('skips the first pass of the repeated hour when previewing cron during a clock rollback', () => {
+    const task = makeTask({ parsed: cron('* * * * *') });
+    const runs = computeNextNRuns(task, 2, {
+      nowMs: Date.parse('2027-11-07T06:05:00Z'),
+      timezone: 'America/New_York',
+    });
+    expect(runs).toEqual(['2027-11-07T07:00:00.000Z', '2027-11-07T07:01:00.000Z']);
+  });
+
   it('returns strictly increasing ISO timestamps for a cron task (fixed nowMs + Asia/Shanghai)', () => {
     const task = makeTask({ parsed: cron('0 9 * * *') }); // 09:00 daily, Shanghai
     const runs = computeNextNRuns(task, 3, { nowMs: FIXED_NOW, timezone: TZ });

@@ -66,6 +66,7 @@ import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as sandboxStore from '../src/services/sandbox-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as scheduler from '../src/core/scheduler.js';
+import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { scheduleSupportLines } from '../src/core/schedule-followup.js';
 import * as botRegistry from '../src/bot-registry.js';
 import { sanitizeLocalAddressText } from '../src/im/lark/local-address-policy.js';
@@ -9160,6 +9161,122 @@ describe('POST/PATCH /api/schedules — per-task model & effort', () => {
     });
   });
 
+  it('validates an effort-only new-topic task against every target group default', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+        oc_other: { antigravity: 'gemini-3-pro' },
+      };
+      const before = scheduleStore.listTasks(APP);
+      const body = {
+        chatIds: ['oc_target', 'oc_other'], executionPosition: 'new-topic', reasoningEffort: 'high',
+      };
+      const rejected = await create(base, body);
+      expect(rejected.status).toBe(400);
+      expect((await rejected.json()).field).toBe('reasoningEffort');
+      expect(scheduleStore.listTasks(APP)).toEqual(before);
+
+      getBot(APP).config.groupDefaultModels.oc_target = { antigravity: 'gemini-4-neon' };
+      const accepted = await create(base, body);
+      expect(accepted.status).toBe(200);
+      expect((await accepted.json()).task.reasoningEffort).toBe('high');
+    });
+  });
+
+  it('does not apply group defaults to a silent deferred new-topic save', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+      };
+      const res = await create(base, {
+        executionPosition: 'new-topic', silent: true, reasoningEffort: 'high',
+      });
+      expect(res.status).toBe(200);
+      expect((await res.json()).task.reasoningEffort).toBe('high');
+    });
+  });
+
+  it('PATCH validates the settled silent/scope fields together with effort', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+      };
+      const created = await create(base, { executionPosition: 'new-topic', silent: true });
+      const task = (await created.json()).task;
+      const patch = (body: Record<string, unknown>) => fetch(`${base}/api/schedules/${task.id}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+
+      const rejected = await patch({ silent: false, reasoningEffort: 'high' });
+      expect(rejected.status).toBe(400);
+      expect((await rejected.json()).field).toBe('reasoningEffort');
+      expect(scheduleStore.getTask(task.id, APP)?.reasoningEffort).toBeUndefined();
+
+      const accepted = await patch({ silent: true, reasoningEffort: 'high' });
+      expect(accepted.status).toBe(200);
+      expect(scheduleStore.getTask(task.id, APP)?.reasoningEffort).toBe('high');
+    });
+  });
+
+  it('PATCH validates against host authority rather than a divergent writable projection', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      const authority = ScheduleAuthorityStore.open(config.session.dataDir);
+      authority.initializeApp(APP, []);
+      scheduler.setScheduleAuthorityStore(authority);
+      try {
+        const created = await create(base, { chatId: 'oc_authority', executionPosition: 'new-topic' });
+        expect(created.status).toBe(200);
+        const task = (await created.json()).task;
+        scheduleStore.updateTask(task.id, { chatId: 'oc_projection' }, APP);
+        getBot(APP).config.groupDefaultModels = {
+          oc_authority: { antigravity: 'gemini-helium-low' },
+          oc_projection: { antigravity: 'gemini-3-pro' },
+        };
+
+        const res = await fetch(`${base}/api/schedules/${task.id}`, {
+          method: 'PATCH', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ reasoningEffort: 'high' }),
+        });
+
+        expect(res.status).toBe(400);
+        expect((await res.json()).field).toBe('reasoningEffort');
+        expect(scheduler.getRuntimeTask(task.id, APP)?.chatId).toBe('oc_authority');
+        expect(scheduler.getRuntimeTask(task.id, APP)?.reasoningEffort).toBeUndefined();
+      } finally {
+        scheduler.setScheduleAuthorityStore(null);
+        authority.close();
+      }
+    });
+  });
+
+  it('PATCH follows the implicit private-execution to group-delivery redirect', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      const task = scheduler.addTask({
+        name: '私聊执行', schedule: 'every 1h', prompt: '检查', workingDir: '/tmp',
+        chatId: 'oc_target', executionPosition: 'new-topic', larkAppId: APP,
+        owner: { kind: 'ownerless' },
+        resultDelivery: { users: ['ou_owner'], chats: [] },
+      });
+      expect(task.chatId).toBe('schedule-private');
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+      };
+
+      const res = await fetch(`${base}/api/schedules/${task.id}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          resultDelivery: { users: [], chats: ['oc_target'] }, reasoningEffort: 'high',
+        }),
+      });
+
+      expect(res.status).toBe(400);
+      expect((await res.json()).field).toBe('reasoningEffort');
+      expect(scheduleStore.getTask(task.id, APP)).toMatchObject({
+        chatId: 'schedule-private', reasoningEffort: undefined,
+      });
+    });
+  });
+
   it('400s a bogus effort value and a non-string model', async () => {
     await withServer('codex', 'gpt-5.5', async base => {
       expect((await create(base, { reasoningEffort: 'turbo' })).status).toBe(400);
@@ -10840,6 +10957,10 @@ describe('PUT /api/bot-substitute-mode', () => {
         larkAppId: appId,
         larkAppSecret: 'secret',
         cliId: 'claude-code',
+        substituteMode: {
+          enabled: false, targets: [{ userId: 'u_alice', name: 'Alice' }],
+          replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner',
+        },
       }], null, 2));
       loadBotConfigs().forEach((c: any) => registerBot(c));
       setLarkAppId(appId);
@@ -10885,13 +11006,29 @@ describe('PUT /api/bot-substitute-mode', () => {
       });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('topicGroups');
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('topicActiveSessionTrigger');
+
+      // Simulate the dedicated migration landing before a stale browser save.
+      // The HTTP route must not forward the old editor's true/signature values.
+      const migrated = JSON.parse(readFileSync(configPath, 'utf-8'));
+      delete migrated[0].substituteMode.replyAsOwner;
+      writeFileSync(configPath, JSON.stringify(migrated, null, 2));
+
       const cleared = await fetch(`http://127.0.0.1:${handle.port}/api/bot-substitute-mode`, {
         method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ enabled: true, targets: [{ userId: 'u_alice' }], keywords: [] }),
+        body: JSON.stringify({
+          enabled: true, targets: [{ userId: 'u_alice' }], keywords: [],
+          replyAsOwner: true, readOnlyTools: false, ownerSendSignature: '— stale',
+        }),
       });
       expect(cleared.status).toBe(200);
-      expect((await cleared.json()).substituteMode).not.toHaveProperty('keywords');
+      const clearedMode = (await cleared.json()).substituteMode;
+      expect(clearedMode).not.toHaveProperty('keywords');
+      expect(clearedMode).not.toHaveProperty('replyAsOwner');
+      expect(clearedMode).toMatchObject({ readOnlyTools: true, ownerSendSignature: '— owner' });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('keywords');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode).not.toHaveProperty('replyAsOwner');
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].substituteMode)
+        .toMatchObject({ readOnlyTools: true, ownerSendSignature: '— owner' });
       expect(getBot(appId).config.substituteMode).not.toHaveProperty('keywords');
       expect(getBot(appId).config.substituteMode).not.toHaveProperty('ignoredSenderOpenIds');
       expect(getBot(appId).config.substituteMode).not.toHaveProperty('ignoreMentionsBetweenTargets');

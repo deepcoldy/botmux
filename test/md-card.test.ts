@@ -14,6 +14,8 @@ import { homedir, tmpdir } from 'node:os';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  prepareCardMarkdown,
+  resolveCardMarkdownImages,
   appendReplyCardFooterToV2Card,
   buildCardBodyElements,
   buildDiffCard,
@@ -313,6 +315,40 @@ describe('buildCardBodyElements', () => {
     ]);
   });
 
+  it.each([
+    ['1.', '   ', '2. next'],
+    ['1. 2.', '      ', '2. next'],
+    ['1) 3. +', '        ', '2) next'],
+    ['- 2.', '     ', '- next'],
+    ['1.\t2.', '       ', '2. next'],
+  ])('keeps same-line numbering %s before a lifted code fence', (markers, indent, next) => {
+    const input = [markers + ' ```js', indent + '  run();', indent + '```', next].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([
+      { tag: 'markdown', content: markers },
+      { tag: 'markdown', content: '```js\n  run();\n```' },
+      { tag: 'markdown', content: next },
+    ]);
+  });
+
+  it('keeps same-line numbering on consecutive nested fences, including an empty one', () => {
+    const input = ['1. 2. ~~~js', '      run();', '      ~~~', '   3. ```', '      ```', '2. next'].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([
+      { tag: 'markdown', content: '1. 2.' },
+      { tag: 'markdown', content: '~~~js\nrun();\n~~~' },
+      { tag: 'markdown', content: '3.' },
+      { tag: 'markdown', content: '```\n```' },
+      { tag: 'markdown', content: '2. next' },
+    ]);
+  });
+
+  it('keeps same-line numbering before indented code without copying a marker from the code', () => {
+    expect(buildCardBodyElements('1. 2.     3. literal\n2. next')).toEqual([
+      { tag: 'markdown', content: '1. 2.' },
+      { tag: 'markdown', content: '```\n3. literal\n```' },
+      { tag: 'markdown', content: '2. next' },
+    ]);
+  });
+
   it('keeps code-only list items and empty code fences', () => {
     expect(buildCardBodyElements('- ```js\n  run();\n  ```\n- ```\n  ```')).toEqual([
       { tag: 'markdown', content: '```js\nrun();\n```' },
@@ -549,6 +585,174 @@ describe('buildCardBodyElements', () => {
         .toHaveLength(1);
       expect(contents.join('\n')).toContain('next');
       expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    describe('numbered code in a quote (#6910)', () => {
+      it.each([
+        ['> 1. ```js\n>    x();\n>    ```', ['> 1.', '```js\nx();\n```']],
+        ['> > 5) ~~~\n> >    2. literal\n> >    ~~~', ['> > 5)', '~~~\n2. literal\n~~~']],
+        ['> 1.     3. literal\n> 2. next', ['> 1.', '```\n3. literal\n```', '> 2. next']],
+        ['1. > - 7. ~~~~md\n   >      ```\n   >      ~~~~\n2. next',
+          ['1.', '> - 7.', '~~~~md\n```\n~~~~', '2. next']],
+      ] as const)('keeps the source marker before the code: %s', (source, expected) => {
+        expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
+      });
+
+      it.each(['', '   '])('keeps a lifted fence together with extra indent "%s"', indent => {
+        const prefix = '   > ' + indent;
+        const source = ['1. > 2. ```js', prefix + 'x();', prefix + '```', '2. next'].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '1.', '> 2.', '```js\nx();\n```', '2. next',
+        ]);
+      });
+
+      it('keeps the paragraph after the matching fence outside the code', () => {
+        const source = '12. > 4. ~~~js\n    > x();\n    > ~~~\n    > after\n13. next';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '12.', '> 4.', '~~~js\nx();\n~~~', '> after', '13. next',
+        ]);
+      });
+
+      it('does not steal a separate, complete code block inside the same quote', () => {
+        const source = '> 1. ```js\n> text\n> ```\n> 2. literal\n> ````';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\n```', 'text', '```\n2. literal\n```',
+        ]);
+      });
+
+      it('does not consume an unrelated fence or infer markers from literal code', () => {
+        const source = '> 1. ```js\n\n> ```\n> 2. literal\n> ```';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\n```', '```\n2. literal\n```',
+        ]);
+      });
+
+      it.each([
+        ['bare URL', 'https://example.com/a_b'],
+        ['image syntax', '![alt](https://example.com/a.png)'],
+        ['strong punctuation', '**label:**value'],
+      ])('does not run prose normalization on recovered code: %s', (_label, body) => {
+        const fence = ['```js', body, '```'].join('\n');
+        expect(markdownContents(buildCardBodyElements([
+          '> 1. ```js', `> ${body}`, '> ```',
+        ].join('\n')))).toEqual(['> 1.', fence]);
+        expect(markdownContents(buildCardBodyElements([
+          '1. > 2. ```js', `   > ${body}`, '   > ```',
+        ].join('\n')))).toEqual(['1.', '> 2.', fence]);
+      });
+
+      it('reparses until every exposed numbered fence is separated', () => {
+        const source = [
+          '> 1. ```js', '> a();', '> ```',
+          '> 2. ~~~js', '> b();', '> ~~~',
+        ].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\na();\n```',
+          '> 2.', '~~~js\nb();\n~~~',
+        ]);
+      });
+
+      it.each([
+        ['top-level quote', [
+          '> 1. ```js', '> a();', '> ```',
+          '> 2. ```js', '> b();', '> ```',
+        ].join('\n'), [
+          '> 1.', '```js\na();\n```', '> 2.', '```js\nb();\n```',
+        ]],
+        ['quote lifted from a list', [
+          '1. > 1. ```js', '   > a();', '   > ```',
+          '   > 2. ```js', '   > b();', '   > ```',
+          '2. next',
+        ].join('\n'), [
+          '1.', '> 1.', '```js\na();\n```',
+          '> 2.', '```js\nb();\n```', '2. next',
+        ]],
+      ] as const)('separates adjacent same-delimiter numbered blocks in a %s', (_label, source, expected) => {
+        expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
+      });
+
+      it.each(['```', '~~~'])('keeps a hidden middle item starting with %s', middle => {
+        const source = ['```', middle, '```'].map((run, i) =>
+          '> ' + (i + 1) + '. ' + run + 'js\n> call(' + (i + 1) + ');\n> ' + run,
+        ).join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\ncall(1);\n```', '> 2.', middle + 'js\ncall(2);\n' + middle, '> 3.', '```js\ncall(3);\n```',
+        ]);
+      });
+
+      it('recovers a pair of backtick blocks hidden between tilde fences', () => {
+        const items = ['~~~', '```', '```', '~~~', '```'].map((run, i) => [
+          '> ' + (i + 1) + (i % 2 ? ')' : '.'),
+          run + 'js\n> call(' + i + ');\n> ' + run,
+        ]);
+        const input = items.map(([n, code]) => n + ' ' + code).join('\n');
+        expect(prepareCardMarkdown(input)).toBe(items.map(([n, code]) => n + '\n> ' + code).join('\n'));
+      });
+
+      it('preserves the quote indent and is stable when a prepared card is rendered again', () => {
+        const prepared = prepareCardMarkdown('  > 2. ```js\n  > run();\n  > ```');
+        expect(prepared).toBe('  > 2.\n  > ```js\n  > run();\n  > ```');
+        expect(prepareCardMarkdown(prepared)).toBe(prepared);
+      });
+
+      it.each([
+        ['- - -', '\\- \\- \\-'],
+        ['* * *', '\\* \\* \\*'],
+      ])('escapes a thematic-break run in the preserved prefix: %s', (run, escaped) => {
+        const source = ['> 1. ' + run + ' ```js', '> x();', '> ```'].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1. ' + escaped, '```js\nx();\n```',
+        ]);
+      });
+
+      it('escapes the thematic-break run through a lifted outer list', () => {
+        const source = ['1. > 2. - - - ```js', '   > x();', '   > ```', '2. next'].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '1.', '> 2. \\- \\- \\-', '```js\nx();\n```', '2. next',
+        ]);
+      });
+
+      it('leaves a correctly indented second block intact', () => {
+        const source = '> 1. ```js\n> a();\n> ```\n> 2. ```js\n>    b();\n>    ```';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\na();\n```', '> 2.', '```js\nb();\n```',
+        ]);
+      });
+
+      it('never sends code examples to the reply image resolver', async () => {
+        const seen: string[] = [];
+        const markdown = await resolveCardMarkdownImages(
+          '> 1. ```md\n> ![code](code.png)\n> ```\n\n![photo](photo.png)',
+          async source => { seen.push(source); return 'img_v3_02k_photo'; },
+        );
+        expect(seen).toEqual(['photo.png']);
+        expect(markdown).toContain('![code](code.png)');
+      });
+
+      it('dedents quote continuation lines by the outer marker width', () => {
+        const source = '12. > first line\n    > second line\n13. next';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '12.', '> first line\n> second line', '13. next',
+        ]);
+      });
+
+      it.each([
+        ['info string', '> 1. ```js\n> x();\n> ```py',
+          ['> 1.', '```js\n```', 'x();', '```py\n```']],
+        ['different delimiter run', '> 1. ````js\n> x();\n> ```',
+          ['> 1.', '````js\n````', 'x();', '```\n```']],
+        ['different delimiter character', '> 1. ```js\n> x();\n> ~~~',
+          ['> 1.', '```js\n```', 'x();', '~~~\n~~~']],
+      ])('does not merge across a %s fence', (_label, source, expected) => {
+        expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
+      });
+
+      it('does not merge a nested quote line into the malformed fence', () => {
+        const source = '> 1. ```js\n> > quoted\n> ```';
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\n```', '> > quoted', '```\n```',
+        ]);
+      });
     });
 
     it('preserves ordered markers for quote-only list items', () => {

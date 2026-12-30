@@ -241,8 +241,8 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
       zeroPromptTerminalSync: () => opts.zeroPrompt === true && !opts.adoptMode && !opts.apiOnly,
       WORKER_STARTED_AT_MS: Date.now() - 1_000,
       send: (msg: Record<string, unknown>) => { sent.push(msg); },
-      emitTurnTerminal: (turnId: string, status: string, _err?: string, dispatchAttempt?: number) => {
-        terminals.push({ turnId, status, dispatchAttempt });
+      emitTurnTerminal: (turnId: string, status: string, _err?: string, dispatchAttempt?: number, outputDisposition?: string) => {
+        terminals.push({ turnId, status, dispatchAttempt, outputDisposition });
       },
       replyDeliveryMode: () => opts.replyDelivery ?? 'transcript',
       sessionId: 'session-monitor-test',
@@ -391,6 +391,50 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
       } as TranscriptEvent),
     };
   }
+
+  it('strips a trailing BOTMUX_NEEDS_INPUT line from an ordinary transcript IM turn', () => {
+    const base = Date.now() + 1_000;
+    const ev = makeTurnEvents(base);
+
+    const h = createHarness({ replyDelivery: 'transcript', foldBackgroundUpdates: true });
+    h.queue.mark('om_main', queueModule.makeFingerprint('帮我写个文件'), base, queueModule.normaliseForFingerprint('帮我写个文件'), 1);
+    h.feed([
+      ev.user('u1', 100, '帮我写个文件'),
+      ev.text('a1', 300, '已写好，但需要你确认路径\nBOTMUX_NEEDS_INPUT'),
+      ev.duration('d1', 400),
+    ]);
+
+    const finals = h.finals();
+    expect(finals).toHaveLength(1);
+    expect(String(finals[0]!.content)).toBe('已写好，但需要你确认路径');
+    expect(String(finals[0]!.content)).not.toContain('BOTMUX_NEEDS_INPUT');
+    // Ordinary turns keep ordinary routing; the trailer must not authorize a
+    // background-wake reply anchor or forwardLocalFinal bypass.
+    expect(finals[0]!.replyTurnId).toBeUndefined();
+
+    // A bare control line leaves no user-visible body: no empty final is posted,
+    // and the terminal records positive silence evidence.
+    const bare = createHarness({ replyDelivery: 'transcript', foldBackgroundUpdates: true });
+    bare.queue.mark('om_bare', queueModule.makeFingerprint('再试一次'), base, queueModule.normaliseForFingerprint('再试一次'), 1);
+    bare.feed([
+      ev.user('u-bare', 100, '再试一次'),
+      ev.text('a-bare', 300, 'BOTMUX_NEEDS_INPUT'),
+      ev.duration('d-bare', 400),
+    ]);
+    expect(bare.finals()).toHaveLength(0);
+    expect(bare.terminals.some(t => t.turnId === 'om_bare' && t.status === 'completed'
+      && t.outputDisposition === 'nothing_to_send')).toBe(true);
+
+    // Adopt mode keeps the literal token (its transcript is the only channel).
+    const adopted = createHarness({ replyDelivery: 'transcript', adoptMode: true });
+    adopted.queue.mark('om_adopt', queueModule.makeFingerprint('读一下'), base, queueModule.normaliseForFingerprint('读一下'), 1);
+    adopted.feed([
+      ev.user('u-adopt', 100, '读一下'),
+      ev.text('a-adopt', 300, 'adopted literal\nBOTMUX_NEEDS_INPUT'),
+      ev.duration('d-adopt', 400),
+    ]);
+    expect(String(adopted.finals()[0]?.content)).toContain('BOTMUX_NEEDS_INPUT');
+  });
 
   it.each([
     { label: 'zero-prompt (promptInjection: none)', zeroPrompt: true, replyDelivery: 'transcript' as const },

@@ -23,13 +23,15 @@ import {
   scheduleBotTurnFollowUpGrantId,
   validateScheduleBotTurnFollowUp,
 } from '../src/core/schedule-bot-turn-follow-up.js';
-import { countLiveTalkerTasks, effectiveTalkerSchedulePolicy, talkerSchedulePolicy, talkerScheduleScopeError } from '../src/core/schedule-talker.js';
+import { askAnswerForTurn, rememberAskAnswerTurn } from '../src/core/ask-answer-turn.js';
+import { askAnswerScheduleScopeAllowed, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, talkerSchedulePolicy, talkerScheduleScopeError } from '../src/core/schedule-talker.js';
 import {
   assertScheduledAuthorityCurrent,
   authorizeScheduledTurn,
   parseScheduledTurnId,
   readScheduledTaskFromAuthority,
 } from '../src/core/scheduled-turn-provenance.js';
+import { noteManagedTurnPublication } from '../src/core/managed-turn-epoch.js';
 import * as realScheduler from '../src/core/scheduler.js';
 import { parseSchedule } from '../src/core/scheduler.js';
 import { config } from '../src/config.js';
@@ -106,7 +108,8 @@ function harness(overrides: Record<string, unknown> = {}) {
       tools: ['lark-cli', 'bytedcli'] } } }),
     pickTurnReplyTarget, dispatchCallerFromReply, registryTurnMayAuthenticateHuman,
     isSilentMessageListenerSession, messageListenerSendBlocked,
-    getMessageChatId: vi.fn(async (): Promise<string | null> => null),
+    getMessageChatId: vi.fn(async (_app: string, messageId: string) =>
+      messageId === 'om_foreign_root' ? 'oc_other_chat' : 'oc_chat'),
     dispatchUserForTurn: async () => ({
       domain: 'botmux.dispatch-user.v2', deliveryId: 'delivery-1', messageId: turnId,
       sourceSessionId: 'source-session', sourceAppId: 'cli_source', sourceTurnId: 'om_human',
@@ -130,6 +133,7 @@ function harness(overrides: Record<string, unknown> = {}) {
     resolveDispatchSenderUnionId, resolveMessageSenderUnionId: vi.fn(async () => null),
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
     talkerSchedulePolicy, talkerScheduleScopeError, countLiveTalkerTasks,
+    askAnswerForTurn, askAnswerScheduleScopeAllowed,
     evaluateTalk: vi.fn(() => ({ allowed: true, reason: 'p2pOpen' })),
     computeInputHash,
     validateScheduleChildOneShot,
@@ -1617,6 +1621,7 @@ it('creates after same-turn revoke/republication without reviving the busy hint'
     currentGatewayCallerOpenId: (ds: any, turnId: string) => pickTurnReplyTarget(ds.session, turnId)?.senderOpenId,
     currentTurnProcessIdentities: () => undefined,
     noteTurnDispatchAttempt: vi.fn(), ensureAutomaticTaskContinuationLease: vi.fn(),
+    noteManagedTurnPublication,
     sessionController: undefined,
   };
   const dispatch = new Function('scope', 'msg', `with (scope) { ${ipcCode} }`);
@@ -2018,6 +2023,157 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     const result = await h.run();
     expect(result.status).toBe(403);
     expect(result.value.error).not.toMatch(/talker/);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+});
+
+/** The turn the daemon opens to hand a card answer back: a trigger id and no
+ *  inbound message. `clicker` is what the daemon recorded. */
+function cardAnswerHarness(turnId: string, clicker: string | null = 'ou_user_target',
+  rootMessageId: string | undefined = 'om_root') {
+  const h = harness();
+  h.scope.readGlobalConfig = () => ({});
+  h.ds.managedTurnOrigin.turnId = turnId;
+  h.body.originTurnId = turnId;
+  h.ds.activeInteractiveTurn = undefined;
+  h.ds.session.replyTargets = {};
+  if (clicker) rememberAskAnswerTurn(turnId, { larkAppId: 'cli_target', sessionId: 'target-session', openId: clicker, rootMessageId });
+  return h;
+}
+
+describe('schedule creation from the turn that hands a card answer back', () => {
+  const SCOPE = { status: 403, value: { error: 'schedule_ask_answer_scope_invalid' } };
+
+  it('creates a task owned by the administrator who clicked, in the current topic', async () => {
+    const h = cardAnswerHarness('trg_click_ok');
+    h.scope.getBot = () => ({ config: { triggerUserAuth: { enabled: true, tools: ['bytedcli'],
+      capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' } } });
+    expect(await h.run()).toMatchObject({ status: 201, value: { task: {
+      owner: { kind: 'human', openId: 'ou_user_target', unionId: 'on_user' },
+      chatId: 'oc_chat', rootMessageId: 'om_root', executionPosition: 'topic',
+    } } });
+    expect(h.scope.scheduler.addTask.mock.calls[0][1]).toEqual({
+      directTurn: { turnId: 'trg_click_ok', maxTasksPerTurn: SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN },
+      creatingTurn: { sessionId: 'target-session', turnId: 'trg_click_ok' },
+    });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses the same turn when the daemon recorded no click for it', async () => {
+    const h = cardAnswerHarness('trg_no_click', null);
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_delegation_disabled' } });
+    rememberAskAnswerTurn('trg_no_click', { larkAppId: 'cli_target', sessionId: 'other-session', openId: 'ou_user_target', rootMessageId: 'om_root' });
+    expect((await h.run()).status).toBe(403);
+    rememberAskAnswerTurn('trg_other_turn', { larkAppId: 'cli_target', sessionId: 'target-session', openId: 'ou_user_target', rootMessageId: 'om_root' });
+    expect((await h.run()).status).toBe(403);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['another topic', { rootMessageId: 'om_other_root' }],
+    ['another chat', { chatId: 'oc_other' }],
+    ['a new topic', { executionPosition: 'new-topic', rootMessageId: undefined }],
+    ['the top level of a chat while in a topic', { executionPosition: 'top-level', rootMessageId: undefined }],
+    ['following the active topic', { followActive: true }],
+    ['local delivery', { deliver: 'local' }],
+    ['extra recipients', { resultDelivery: { users: ['ou_recipient'], chats: [] } }],
+    ['until-done', { untilDone: { retryMinutes: 30 } }],
+  ])('refuses %s', async (_name, change) => {
+    const h = cardAnswerHarness('trg_click_scope');
+    Object.assign(h.body.task, change);
+    const result = await h.run();
+    expect(result.status).toBeGreaterThanOrEqual(400);
+    if (!('resultDelivery' in change)) expect(result).toMatchObject(SCOPE);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses a card root whose live chat differs from the session chat', async () => {
+    const h = cardAnswerHarness('trg_click_foreign_root', 'ou_user_target', 'om_foreign_root');
+    h.body.task.rootMessageId = 'om_foreign_root';
+    expect(await h.run()).toMatchObject(SCOPE);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the card root chat cannot be resolved', async () => {
+    const h = cardAnswerHarness('trg_click_root_unknown');
+    h.scope.getMessageChatId = vi.fn(async () => null);
+    expect(await h.run()).toMatchObject(SCOPE);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('refuses extra recipients for a top-level card even when the position matches', async () => {
+    const h = cardAnswerHarness('trg_click_recipients_top', 'ou_user_target', undefined);
+    Object.assign(h.body.task, {
+      executionPosition: 'top-level', rootMessageId: undefined,
+      resultDelivery: { users: ['ou_recipient'], chats: [] },
+    });
+    expect(await h.run()).toMatchObject(SCOPE);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('follows the card, not the topic that spoke last, in a shared chat session (talker=%s)', async talker => {
+    const make = (cardRoot: string | undefined) => {
+      const h = cardAnswerHarness('trg_click_shared', null);
+      h.ds.scope = h.ds.session.scope = 'chat';
+      h.ds.session.replyTargets = { trg_click_shared: { rootMessageId: 'om_topicB' } };
+      rememberAskAnswerTurn('trg_click_shared', { larkAppId: 'cli_target', sessionId: 'target-session',
+        openId: 'ou_user_target', rootMessageId: cardRoot });
+      if (talker) {
+        h.scope.getDashboardAdminOpenIds = () => [];
+        h.scope.getBot = () => ({ config: { scheduleCreateByTalkers: true } });
+      }
+      return h;
+    };
+    const inCardTopic = make('om_topicA');
+    inCardTopic.body.task.rootMessageId = 'om_topicA';
+    expect(await inCardTopic.run()).toMatchObject({ status: 201, value: { task: {
+      rootMessageId: 'om_topicA', creatorRootMessageId: 'om_topicA' } } });
+    const elsewhere = make('om_topicA');
+    elsewhere.body.task.rootMessageId = 'om_topicB';
+    expect(await elsewhere.run()).toMatchObject({ ...SCOPE, value: { ...SCOPE.value, cardRootMessageId: 'om_topicA' } });
+    const topLevelCard = make(undefined);
+    topLevelCard.body.task.rootMessageId = 'om_topicB';
+    expect(await topLevelCard.run()).toMatchObject(SCOPE);
+    Object.assign(topLevelCard.body.task, { executionPosition: 'top-level', rootMessageId: undefined });
+    expect((await topLevelCard.run()).status).toBe(201);
+  });
+
+  // 源码结构护栏(K4)：explicitAskContinuation 在 daemon.ts 里就地组装，没有可导入的入口；
+  // 点击记录少接一段，上面的行为用例照样绿，线上却一律拒绝。只核两处接线在不在。
+  it('is wired from the click to the recovery turn in the daemon', () => {
+    const wiring = source.statements.find(node => ts.isVariableStatement(node)
+      && node.getText(source).startsWith('const explicitAskContinuation'))!.getText(source);
+    expect(wiring).toContain('cardClickFor: askCardClickFor');
+    expect(wiring).toMatch(/dispatch: async \(receipt, key, cardClick\)[\s\S]*cardClick \? \{ cardClick \} : undefined/);
+  });
+
+  it('keeps the administrator, group-member and talker rules for the clicker', async () => {
+    const outsider = cardAnswerHarness('trg_click_outsider', 'ou_not_admin');
+    expect(await outsider.run()).toMatchObject({ status: 403, value: { error: 'schedule_delegation_operator_denied' } });
+    expect(outsider.scope.scheduler.addTask).not.toHaveBeenCalled();
+
+    const left = cardAnswerHarness('trg_click_left');
+    left.scope.listChatMemberOpenIds = async () => [];
+    expect(await left.run()).toMatchObject({ status: 403, value: { error: 'schedule_delegation_operator_denied' } });
+
+    const talker = cardAnswerHarness('trg_click_talker');
+    talker.scope.getDashboardAdminOpenIds = () => [];
+    talker.scope.getBot = () => ({ config: { scheduleCreateByTalkers: true } });
+    expect(await talker.run()).toMatchObject({ status: 201, value: { task: { ownerAccess: 'talk' } } });
+  });
+
+  it('ignores a recorded click when the turn was opened by a message', async () => {
+    const h = cardAnswerHarness('trg_click_bot');
+    h.ds.activeInteractiveTurn = { turnId: 'trg_click_bot', caller: {
+      senderType: 'bot', requestLarkAppId: 'cli_target', requestUserOpenId: 'ou_peer_bot' } };
+    expect((await h.run()).status).toBe(403);
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('stops working once that turn is no longer the live one', async () => {
+    const h = cardAnswerHarness('trg_click_stale');
+    h.ds.managedTurnOrigin.turnId = 'trg_next_turn';
+    expect((await h.run()).status).toBe(403);
     expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
   });
 });

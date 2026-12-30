@@ -26,8 +26,6 @@ import { executeSubstituteSessionReadTool } from './core/substitute-session-read
 import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
 import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
-import { applyGuestToolPolicyToPersonalSubstitute } from './core/guest-tool-policy.js';
-import { tieredForScene } from './core/personal-substitute-config.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
@@ -234,6 +232,8 @@ import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmissi
 import { isRemoteBackendType, killOwnedPersistentBackendTarget as retireOwnedPersistentBackendTarget, killPersistentBackendTarget as retirePersistentBackendTarget, killPersistentSession as retirePersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
+import { CompactPassthroughTurnTracker, isCompactPassthroughSupported } from './core/compact-passthrough-turn.js';
+import { isHumanInboundTurnId } from './core/reply-target.js';
 import { isCompactCommandContent, isLocalCliCommand } from './core/passthrough-commands.js';
 import {
   decodeTerminalWriteFrameSource,
@@ -405,6 +405,7 @@ import { resolveDarwinCodexCaBundle } from './utils/darwin-ca-bundle.js';
 import {
   handoffQueuedDurableInputsOnBackendExit,
   dropNoReplayPendingInputsOnBackendExit,
+  antigravityPtyBoardTurnBlocksTypeAhead,
   inputForcesSerialTurn,
   mergeQueuedCliInput,
   pendingInputMayFlush,
@@ -424,6 +425,7 @@ import {
   shouldStopPendingBatch,
   terminalReleasesDurableTurn,
   type PendingCliInput,
+  type PendingInputTypeAheadContext,
   type SpawnEffectiveInitialPrompt,
   automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt,
 } from './utils/pending-input-queue.js';
@@ -687,6 +689,7 @@ import {
   UNREAD_TURN_RELOCATE_RETRY_MS,
   type BridgeReadPosition,
 } from './services/claude-bridge-blind-turn.js';
+import { beginIdleCompaction, onlyIdleCompactionSince } from './services/claude-idle-compaction.js';
 import { terminalInputSubmits, wrapBracketedPaste } from './adapters/cli/tui-input.js';
 import { WebTerminalInputController, WebTerminalInputWireState } from './core/web-terminal-input-controller.js';
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
@@ -4576,21 +4579,21 @@ async function refreshSubstituteReadOnlyTrustForLaunch(
     () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
   );
   cfg.substituteReadOnly = resolved.marker;
+  // spawnCliBody normalizes the backend on a shallow CLONE of the init object,
+  // and restart/RPC callers can pass other clones. The dequeue trust gate
+  // (assertSubstituteReadOnlyExecutionTrust) and the MCP gateway host both read
+  // lastInitConfig, so mirror the resolved launch marker for the same session;
+  // otherwise a cold-start internal→unknown downgrade is compared against the
+  // stale internal snapshot and the first input is rejected before any CLI write.
+  if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
+    lastInitConfig.substituteReadOnly = resolved.marker;
+  }
   if (resolved.downgraded) log(`[substitute] cold launch downgraded internal snapshot to trust=${resolved.marker?.trust ?? 'unknown'}`);
 }
 
 async function assertSubstituteReadOnlyExecutionTrust(): Promise<void> {
   const cfg = lastInitConfig;
   if (!cfg) return;
-  // Tiered guest turns belong exclusively to the daemon-controlled one-shot
-  // adapter. A restored, previously read-only pane cannot accept new input.
-  const rawPolicy = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
-  const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
-  const policy = applyGuestToolPolicyToPersonalSubstitute(rawPolicy, bot ?? { larkAppId: cfg.larkAppId });
-  if (policy?.enabled && policy.targetBotAppId === cfg.larkAppId
-      && tieredForScene(policy, cfg.chatType ?? 'group')) {
-    throw new Error('tiered_guest_requires_isolated_dispatch');
-  }
   await assertSubstituteReadOnlyExecutionPolicy(
     cfg.substituteReadOnly,
     () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
@@ -6604,6 +6607,10 @@ let promptReadinessRevision = 0;
 
 function invalidatePromptReadinessEvidence(opts?: { preserveTraexStartupEvidence?: boolean }): void {
   promptReadinessRevision++;
+  if (idleCompactionTimer) {
+    clearTimeout(idleCompactionTimer);
+    idleCompactionTimer = undefined;
+  }
   if (!opts?.preserveTraexStartupEvidence) {
     if (typeof traexControlWriteRevision === 'number') traexControlWriteRevision++;
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
@@ -8416,7 +8423,14 @@ function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): 
  *  (utils/session-ready-local-signal.ts). One handler keeps the post-hook
  *  prompt fence, late-after-fallback and restart-count semantics identical. */
 function handleSessionReadySignal(msg: { source?: string; requestId?: string }): void {
-  if (msg.source === 'compact') bridgeBlindTurnWatch.noteCompactionFinished();
+  if (msg.source === 'compact') {
+    bridgeBlindTurnWatch.noteCompactionFinished();
+    if (idleCompaction && idleCompaction.finishedAt === undefined) idleCompaction.finishedAt = Date.now();
+    // The compaction is over: close the `/compact` round that started it.
+    // A passthrough that answers with content is never tracked here, so this
+    // can only settle a real compaction round.
+    settleCompletedCompactPassthroughTurns();
+  }
   // Claude-family SessionStart hooks run in parallel. This signal proves
   // the startup selector is behind us, but a slower project hook can still
   // be running and Claude does not render its real prompt until ALL hooks
@@ -9913,6 +9927,7 @@ const freshnessInputQueue = new CodexRunnerFreshnessInputQueue<
 >(
   () => codexRunnerFreshness,
   state => { codexRunnerFreshness = state; },
+  () => initPromptMaterialized ? undefined : cliSpawnGeneration,
 );
 const pendingMessages = freshnessInputQueue.normal;
 /** Async init must materialize its opening input before follow-ups may flush
@@ -10889,6 +10904,160 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
  * and come through this same function after the prompt returns. */
 const localPassthroughTurnTracker = new LocalPassthroughTurnTracker();
 
+/**
+ * The pending `/compact` passthrough turns of this worker.
+ *
+ * A `/compact` reaches the model and rewrites the CLI's transcript, but it
+ * produces no assistant reply — so no ordinary terminal ever arrives and the
+ * reply card would stay in "working" until the next user turn superseded it
+ * (and after a daemon restart it surfaced as a failed task). The completion
+ * evidence is Claude's SessionStart hook with `source=compact`, which
+ * {@link settleCompletedCompactPassthroughTurns} consumes.
+ */
+const compactPassthroughTurnTracker = new CompactPassthroughTurnTracker();
+
+/**
+ * How long a `/compact` turn may wait for the compaction-complete signal
+ * before it is failed. A real compaction takes seconds; the bound only exists
+ * so a lost hook cannot leave the card on "working" forever.
+ */
+const COMPACT_PASSTHROUGH_TIMEOUT_MS = 5 * 60_000;
+
+let compactPassthroughTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Arm the bounded wait for the compaction-complete signal. The timer follows
+ *  the EARLIEST pending deadline: arming a later round must not push an older
+ *  round's five-minute bound (takeExpired judges each entry by its own armedAt). */
+function armCompactPassthroughTimeout(): void {
+  if (compactPassthroughTimeoutTimer) clearTimeout(compactPassthroughTimeoutTimer);
+  const now = Date.now();
+  let delayMs = COMPACT_PASSTHROUGH_TIMEOUT_MS;
+  for (const item of compactPassthroughTurnTracker.peek()) {
+    const remaining = item.armedAtMs + COMPACT_PASSTHROUGH_TIMEOUT_MS - now;
+    if (remaining < delayMs) delayMs = remaining;
+  }
+  if (delayMs < 0) delayMs = 0;
+  compactPassthroughTimeoutTimer = setTimeout(() => {
+    compactPassthroughTimeoutTimer = null;
+    failExpiredCompactPassthroughTurns();
+  }, delayMs);
+  compactPassthroughTimeoutTimer.unref?.();
+}
+
+function clearCompactPassthroughTimeout(): void {
+  if (compactPassthroughTimeoutTimer) clearTimeout(compactPassthroughTimeoutTimer);
+  compactPassthroughTimeoutTimer = null;
+}
+
+/**
+ * Drain human rounds before a CLI generation is torn down (in-process restart /
+ * kill): the replacement generation's signals can never settle these entries,
+ * so without a terminal the reply card stays "working" forever. Maintenance
+ * markers are silent and are owned by the daemon status card.
+ */
+function drainPendingCompactPassthroughTurnsOnTeardown(reason: string): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
+  const pending = compactPassthroughTurnTracker.peek();
+  for (const entry of pending) {
+    if (!entry.human) continue;
+    emitTurnTerminal(entry.turnId, 'ambiguous', reason, entry.dispatchAttempt);
+  }
+  compactPassthroughTurnTracker.clear();
+  clearCompactPassthroughTimeout();
+}
+
+/**
+ * Arm a pending `/compact` turn after its bytes reached the CLI. Only the
+ * `/compact` command itself is tracked: a passthrough that answers with
+ * content (`/review`, `/btw`, custom commands) must never be settled by a
+ * compaction signal.
+ */
+function armCompactPassthroughTurn(
+  msg: Extract<DaemonToWorker, { type: 'raw_input' }>,
+  writeGeneration: number,
+  targetBackend: SessionBackend,
+): void {
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  if (writeGeneration !== currentGeneration) return;
+  if (typeof backend !== 'undefined' && backend !== targetBackend) return;
+  const isRemote = typeof effectiveBackendType === 'string' && isRemoteBackendType(effectiveBackendType);
+  const runnerFramed = typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true;
+  if (!isCompactPassthroughSupported({
+    content: msg.content,
+    turnId: msg.turnId,
+    cliId: lastInitConfig?.cliId,
+    isRemoteBackend: isRemote,
+    runnerFramedInput: runnerFramed,
+  })) {
+    return;
+  }
+  // Maintenance rounds (auto-compact:…) never get a worker terminal, but they
+  // must occupy their FIFO position so the completion signal is attributed to
+  // the oldest actual compaction, not the oldest human one. The card-button
+  // round mints a `compact-<uuid>` id (not a Lark message id) but is an
+  // authenticated human action and carries the explicit compactCardAction flag.
+  const human = (typeof msg.turnId === 'string' && isHumanInboundTurnId(msg.turnId))
+    || msg.compactCardAction === true;
+  const evicted = compactPassthroughTurnTracker.arm({
+    turnId: msg.turnId!,
+    cliSpawnGeneration: writeGeneration,
+    armedAtMs: Date.now(),
+    human,
+  });
+  for (const entry of evicted) {
+    if (!entry.human) continue;
+    // The bytes may have reached the CLI. Never guess success merely because
+    // the defensive in-memory bound displaced the turn.
+    emitTurnTerminal(entry.turnId, 'ambiguous', 'compact_passthrough_tracking_overflow', entry.dispatchAttempt);
+  }
+  armCompactPassthroughTimeout();
+}
+
+/**
+ * Settle the `/compact` turns the compaction-complete signal closes.
+ * Claude's SessionStart hook reports `source=compact` once the compaction
+ * finished; that is the only evidence that the round is really over.
+ */
+function settleCompletedCompactPassthroughTurns(): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
+  if (compactPassthroughTurnTracker.peek().length === 0) return;
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  const completed = compactPassthroughTurnTracker.takeCompleted({
+    cliSpawnGeneration: currentGeneration,
+    alreadySettled: (turnId, dispatchAttempt) =>
+      typeof turnTerminalEmitted === 'function' && turnTerminalEmitted(turnId, dispatchAttempt),
+  });
+  if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
+  else armCompactPassthroughTimeout();
+  for (const entry of completed) {
+    if (!entry.human) {
+      log(`Compaction signal consumed by a daemon maintenance round ${entry.turnId.slice(0, 12)}; no worker terminal`);
+      continue;
+    }
+    log(`Compaction finished; settling the /compact turn ${entry.turnId.slice(0, 12)}`);
+    emitTurnTerminal(entry.turnId, 'completed', undefined, entry.dispatchAttempt, 'nothing_to_send');
+  }
+}
+
+/** Fail the `/compact` turns whose completion signal never arrived. */
+function failExpiredCompactPassthroughTurns(): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
+  if (compactPassthroughTurnTracker.peek().length === 0) return;
+  const expired = compactPassthroughTurnTracker.takeExpired(Date.now(), COMPACT_PASSTHROUGH_TIMEOUT_MS);
+  if (expired.length === 0) {
+    // Still waiting: keep the bounded wait alive for the remaining turns.
+    armCompactPassthroughTimeout();
+    return;
+  }
+  if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
+  else armCompactPassthroughTimeout();
+  for (const entry of expired) {
+    if (!entry.human) continue; // daemon maintenance rounds are closed by the daemon status card
+    log(`Compaction did not report back within ${COMPACT_PASSTHROUGH_TIMEOUT_MS}ms; failing the /compact turn ${entry.turnId.slice(0, 12)}`);
+    emitTurnTerminal(entry.turnId, 'failed', 'compact_passthrough_timeout', entry.dispatchAttempt);
+  }
+}
+
 interface LocalPassthroughClaudePreStartEvidence {
   readonly turnId: string;
   readonly cliGeneration: number;
@@ -11254,6 +11423,11 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         idleDetector?.reset({ inputCycle: true });
         if (typeof armLocalPassthroughTurn === 'function') {
           armLocalPassthroughTurn(msg, writeGeneration, targetBackend, claudePreStart);
+        }
+        if (typeof armCompactPassthroughTurn === 'function') {
+          // A `/compact` writes no assistant reply, so it needs the compaction
+          // signal to close its turn (see settleCompletedCompactPassthroughTurns).
+          armCompactPassthroughTurn(msg, writeGeneration, targetBackend);
         }
         // `deliverRawInput` already advanced `currentBotmuxTurnId`, which
         // invalidates any prior turn's probe timer. If Antigravity kept an
@@ -15888,6 +16062,14 @@ async function handleCodexAppControlLine(
     )}\n`);
     return;
   }
+  // A locally committed submitted ACK may have been lost before the runner
+  // received it. Retirement explicitly tombstones that exact replay; do not
+  // let the idempotent fast path resurrect native execution after cancellation.
+  if (codexAppControlReplayWindow.isReplayRejected(identity.generation, record.seq)) {
+    rejectCodexAppControlMarker('signed submission replay was retired');
+    connection.socket.destroy();
+    return;
+  }
   // ACK loss is expected around endpoint replacement. The runner re-signs its
   // unacknowledged record against the fresh challenge; acknowledge that retry
   // without applying completed/final side effects twice.
@@ -15971,6 +16153,14 @@ async function handleCodexAppControlLine(
     connection.socket.destroy();
     return;
   }
+  if (!codexAppControlRecordApplicationGate.validateCommitFence(identity.generation, record.seq, application)) {
+    codexAppControlRecordApplicationGate.release(identity.generation, record.seq, application);
+    rejectCodexAppControlMarker('signed submission changed before the final ACK');
+    connection.socket.destroy();
+    return;
+  }
+  // No await is permitted between this exact-head/ledger fence and the replay
+  // commit: durable retirement must never cross the final signed ACK boundary.
   codexAppControlReplayWindow.commit(identity.generation, record.seq);
   codexAppControlRecordApplicationGate.release(
     identity.generation,
@@ -23490,10 +23680,35 @@ let claudeCompactionInputSnapshot: {
   writtenInput: typeof lastWrittenCliInput;
 } | undefined;
 
+// Separate from the blind-turn snapshot: an idle edge can arrive between
+// SessionStart(compact) and the unmatched UserPromptSubmit (#6893).
+let idleCompactionTimer: ReturnType<typeof setTimeout> | undefined;
+let idleCompaction: {
+  transcript: NonNullable<ReturnType<typeof beginIdleCompaction>>;
+  generation: number;
+  transcriptGeneration: number;
+  webInput: number;
+  rawInput: number;
+  writtenAt: number;
+  finishedAt?: number;
+} | undefined;
+
 function handleClaudeCompactionSignal(startedAtMs: number): void {
   if (lastInitConfig?.cliId !== 'claude-code') return;
+  if (idleCompactionTimer) clearTimeout(idleCompactionTimer);
+  idleCompactionTimer = undefined;
+  idleCompaction = undefined;
   if (lastWebTerminalSubmitAtMs >= startedAtMs || claudeAttachSubmittedSince(startedAtMs)) return;
   if (bridgeBlindTurnWatch.noteCompactionStarted(bridgeQueue.peek().length > 0, startedAtMs)) {
+    const transcript = isPromptReady && bridgeJsonlPath && !awaitingFirstPrompt && !activeNativeWakeEpisodeId
+      && !pendingMessages.length && !isFlushing && !cliSubmissionInFlight
+      && !backgroundAuthorityHold.isBackgroundHeld() && !backgroundTaskTracker.pending()
+      ? beginIdleCompaction(bridgeJsonlPath, startedAtMs) : undefined;
+    idleCompaction = transcript ? {
+      transcript, generation: cliSpawnGeneration, transcriptGeneration: bridgeTranscriptGeneration,
+      webInput: webTerminalInputGeneration,
+      rawInput: rawInputWriteGeneration, writtenAt: lastWrittenCliInputAtMs,
+    } : undefined;
     claudeCompactionInputSnapshot = {
       startedAtMs,
       webSubmitGeneration: webTerminalSubmitGeneration,
@@ -23501,6 +23716,39 @@ function handleClaudeCompactionSignal(startedAtMs: number): void {
     };
   }
   log('Claude PreCompact maintenance signal received; not a model reply');
+}
+
+/** Do not swallow the hook: a user typing directly into tmux has no managed
+ * receipt either. Check once after the normal stale-status grace period. The
+ * CLI may never repaint, so no further input or PTY edge should be required. */
+function recheckIdleCompactionSubmit(compact: NonNullable<typeof idleCompaction>, now: number): void {
+  const detector = idleDetector;
+  const target = backend;
+  const revision = promptReadinessRevision;
+  if (!target || !detector || compact.finishedAt === undefined || now < compact.finishedAt
+    || now - compact.finishedAt > 10_000 || detector.programStatusHeldBusy()
+    || backgroundAuthorityHold.isBackgroundHeld() || backgroundTaskTracker.pending()) return;
+
+  const timer = setTimeout(() => {
+    if (idleCompactionTimer !== timer) return;
+    idleCompactionTimer = undefined;
+    if (isPromptReady || detector !== idleDetector || target !== backend || cliRestartInProgress || closeRequested
+      || compact.generation !== cliSpawnGeneration || compact.transcriptGeneration !== bridgeTranscriptGeneration
+      || compact.transcript.path !== bridgeJsonlPath || idleCompaction !== undefined
+      || revision !== promptReadinessRevision || compact.webInput !== webTerminalInputGeneration
+      || compact.rawInput !== rawInputWriteGeneration || compact.writtenAt !== lastWrittenCliInputAtMs
+      || claudeAttachSubmittedSince(compact.transcript.startedAtMs) || pendingWebTerminalInput()
+      || isFlushing || injectionFlushing || commandLineWritesPending || cliSubmissionInFlight
+      || activeNativeWakeEpisodeId || tuiPromptBlocking || bareShellLaunchBlocked
+      || detector.programStatusHeldBusy() || lastProgramStatusBusyAtMs >= now
+      || bridgeQueue.peek().length || backgroundAuthorityHold.isBackgroundHeld() || backgroundTaskTracker.pending()
+      || !isStartupComposerVerifiedReadyForProgramStatusFallback(target)
+      || !onlyIdleCompactionSince(compact.transcript)) return;
+    log('Claude idle compaction has an empty composer and no new turn after the submit hook; rechecking idle');
+    detector.fireIdle();
+  }, parseTestMsEnv('BOTMUX_TEST_CLAUDE_COMPACTION_RECHECK_MS') ?? STALE_PROGRAM_STATUS_QUIET_MS);
+  idleCompactionTimer = timer;
+  timer.unref?.();
 }
 
 /** Prompt-ready edge: did the bridge read the turn Claude just ran? For an
@@ -25354,6 +25602,9 @@ function stopBridgeWatcher(): void {
   settleUnreadClaudeTurnLookOnTeardown();
   bridgeBlindTurnWatch.reset();
   claudeCompactionInputSnapshot = undefined;
+  if (idleCompactionTimer) clearTimeout(idleCompactionTimer);
+  idleCompactionTimer = undefined;
+  idleCompaction = undefined;
   // Attribution belongs to the CLI generation whose transcript we watched.
   // A fresh backend must not inherit a terminal/fingerprint from the exited
   // process; durable replay is owned by the receiver with a new attempt.
@@ -26002,9 +26253,24 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorNeedsInputDeliveryAllowed)
       || (!adoptMode && lastInitConfig?.apiOnly !== true && replyDeliveryMode() === 'transcript'
         && turn.isBackgroundWake === true && turn.backgroundWakeUnrouted !== true);
-    const needsInputFinal = needsInputProtocolEligible
+    // Stripping the protocol trailer is a presentation rule for every
+    // user-visible IM turn regardless of reply delivery mode (ordinary
+    // Lark/avatar turns included), independent of whether the trailer
+    // authorizes a fold bypass. Adopt and apiOnly sessions keep their
+    // historical raw-text contract.
+    const needsInputTrailerStripped = !adoptMode
+      && lastInitConfig?.apiOnly !== true;
+    // Eligible wakes also parse for the delivery-authority flag; presentation
+    // stripping parses everywhere else above.
+    const needsInputTrailerParsed = needsInputProtocolEligible || needsInputTrailerStripped;
+    const needsInputTrailer = needsInputTrailerParsed
       ? parseTrailingBridgeNeedsInput(assistantText)
       : { needsInput: false, content: assistantText };
+    // The needsInput authority (forwardLocalFinal / fold release) stays gated by
+    // needsInputProtocolEligible; only the stripped content is shared broadly.
+    const needsInputFinal = needsInputProtocolEligible
+      ? needsInputTrailer
+      : { needsInput: false, content: needsInputTrailer.content };
     if (assistantText.length === 0) {
       // All this turn said went out live as replies to the messages folded
       // into it: that is its output, so it settles as answered, with no final.
@@ -26093,10 +26359,14 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // only channel, and it may legitimately output that literal string as
     // content — shouldSuppressBridgeEmit(adoptMode) already refuses to interpret
     // the sentinel, so stripping here would break that contract.
-    const postText = bridgePostText(needsInputFinal.needsInput ? needsInputFinal.content : assistantText, adoptMode);
-    if (needsInputProtocolEligible && !needsInputFinal.needsInput && needsInputFinal.content !== assistantText) {
+    const postText = bridgePostText(needsInputFinal.content, adoptMode);
+    if (needsInputTrailerParsed
+      && needsInputTrailer.content !== assistantText
+      && postText.trim().length === 0) {
       // A recognised bare control line carries no user-visible request. It does
-      // not authorise the needs-input bypass, but must never leak as chat text.
+      // not authorise the needs-input bypass for a non-eligible turn, but must
+      // never leak as chat text; record positive silence so the terminal is not
+      // misclassified as boundary-unobserved.
       nothingToSendTurns.add(turn);
       continue;
     }
@@ -35883,6 +36153,7 @@ async function writeAdoptMessage(
               { turnId, dispatchAttempt },
               content,
               result?.recheck,
+              result?.pasteUnconfirmed,
             );
           }
           scheduleSubmitFailureNotify(
@@ -39639,7 +39910,7 @@ function handleVisibleStartupInteraction(data: string): boolean {
 // Codex App deliberately does not use terminal OSC (PR #597): its signed
 // Unix-socket channel is independent of terminal/backend rendering.
 function hasMinimaxFinalControl(cliId: string | undefined, adapter?: Pick<CliAdapter, 'runnerFramedInput'> | null): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops'
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || cliId === 'arkloop'
     || (cliId === 'doubao' && adapter?.runnerFramedInput === true);
 }
 
@@ -39795,6 +40066,15 @@ async function retireCodexAppDispatchForDurableReplay(
     return false;
   }
   const dispatchId = [...dispatchIds][0]!;
+  // Fence before the daemon await: cancellation may already have committed
+  // remotely while its ACK is pending or lost. A false result is ambiguous,
+  // so the marker intentionally remains until worker init reconciles the ledger.
+  if (reservation) {
+    if (!codexAppTurnDispatchQueue.markRetiring(reservation.handle)) return false;
+    if (reservation.submittedGeneration && reservation.submittedSeq !== undefined) {
+      codexAppControlReplayWindow.rejectReplay(reservation.submittedGeneration, reservation.submittedSeq);
+    }
+  }
   if (!await requestCodexAppDispatchTransition('cancel', [{
     dispatchId,
     turnId,
@@ -39837,19 +40117,19 @@ function restoreCodexAppAttestedTurn(
   if (prepared.length !== 1 || reservations.length !== 1) return;
   const entry = prepared[0];
   const sender = entry.requesterOpenId;
+  const caller = entry.trustedCaller;
   if (entry.turnId !== signedTurnId || entry.dispatchId !== reservations[0].dispatchId
       || entry.turnId !== reservations[0].turnId
       || entry.dispatchAttempt !== reservations[0].dispatchAttempt
       || entry.crossChatOrigin
       || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
-      || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId) return;
-  const caller: TrustedCaller = {
-    requestLarkAppId: lastInitConfig.larkAppId, requestUserOpenId: sender, senderType: 'user',
-  };
+      || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId
+      || !caller || caller.requestLarkAppId !== lastInitConfig.larkAppId
+      || caller.requestUserOpenId !== sender || caller.senderType !== 'user') return;
   adoptInitialActiveTurn({
     turnId: entry.turnId,
     dispatchAttempt: entry.dispatchAttempt, linkRefMode: entry.linkRefMode,
-    trustedCaller: caller, callerOpenId: sender,
+    trustedCaller: structuredClone(caller), callerOpenId: sender,
   });
   publishSandboxRelayCapability();
   log('Restored active Codex App human turn from the authenticated generation and exact durable dispatch');
@@ -39887,9 +40167,67 @@ async function confirmCodexAppSubmittedOrigin(head: { turnId: string; dispatchAt
 // A signed submission is a runner dequeue, not proof of native acceptance.
 // The dispatch head owns the attempt. Only a separate queue entry may take
 // over here, never an input folded into a running turn by turn/steer.
-async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string): Promise<boolean> {
+async function takeCodexAppSubmittedTurn(replyTurnId: unknown, generation?: string, seq?: number): Promise<boolean> {
   const head = codexAppTurnDispatchQueue.head();
   if (!head || head.turnId !== replyTurnId) return false;
+  const recoveredEntry = head.recovered
+    ? codexAppRecoveredDispatches.find(entry => entry.state === 'prepared'
+      && entry.dispatchId === head.dispatchId && entry.turnId === head.turnId
+      && entry.dispatchAttempt === head.dispatchAttempt)
+    : undefined;
+  if (generation !== undefined && seq !== undefined && Number.isSafeInteger(seq)) {
+    if (!codexAppTurnDispatchQueue.noteSubmitted(head.handle, generation, seq)) return false;
+    // The origin ACK and the signed control ACK are separate boundaries. Keep
+    // one synchronous fence through the latter so durable retirement cannot
+    // remove this exact head/ledger after the last await but before turn/start.
+    codexAppControlRecordApplicationGate.setCommitFence(generation, seq, () => {
+      const liveGeneration = codexAppControlStateValue?.status === 'active'
+        && codexAppControlStateValue.identities.length === 1
+        && codexAppControlStateValue.identities[0].generation === generation;
+      return liveGeneration && !head.retiring && codexAppTurnDispatchQueue.head() === head
+        && currentBotmuxTurnId === head.turnId && currentBotmuxDispatchAttempt === head.dispatchAttempt
+        && activeAuthorityMatchesMarker(head) && markerQueuedTurnStillLive(head)
+        && !workerSessionEventScope?.isExecutionSettled(head.turnId, head.dispatchAttempt)
+        && (!head.recovered || !!recoveredEntry && codexAppRecoveredDispatches.includes(recoveredEntry));
+    });
+  }
+  // The runner survives a worker restart with its own FIFO, even if the PID
+  // marker did not survive. A signed dequeue after a committed final can
+  // restore attribution only. Never write the input or replay the final here.
+  if (head.recovered && seq !== undefined && !queuedTypeAheadTurns.length && !activeTurnAuthority.snapshot()) {
+    const commit = codexAppGenerationCommits.find(c => c.generation === generation);
+    const entry = recoveredEntry;
+    const trustedCaller = entry?.trustedCaller;
+    const appId = lastInitConfig?.larkAppId;
+    const stillLive = () => codexAppControlStateValue?.status === 'active'
+      && codexAppControlStateValue.identities.length === 1
+      && codexAppControlStateValue.identities[0].generation === generation
+      && !head.retiring
+      && markerQueuedTurnStillLive(head)
+      && !workerSessionEventScope?.isExecutionSettled(head.turnId, head.dispatchAttempt);
+    if (!commit || commit.committedThrough <= 0 || !Number.isSafeInteger(seq) || seq <= commit.committedThrough
+        || !codexAppControlProven || !stillLive()
+        || !appId || lastInitConfig?.substituteReadOnly || !entry || !entry.dispatchId
+        || entry.dispatchId !== head.dispatchId || entry.turnId !== head.turnId
+        || entry.dispatchAttempt !== head.dispatchAttempt || entry.deliverySink !== 'lark'
+        || !entry.turnId.startsWith('om_') || (entry.replyTurnId && entry.replyTurnId !== entry.turnId)
+        || entry.crossChatOrigin || entry.vcMeetingImTurnOrigin || entry.codexAppSubstituteKey
+        || !entry.requesterOpenId?.startsWith('ou_') || typeof entry.requesterIsBot !== 'boolean'
+        || !trustedCaller || trustedCaller.requestLarkAppId !== appId
+        || trustedCaller.requestUserOpenId !== entry.requesterOpenId
+        || trustedCaller.senderType !== (entry.requesterIsBot ? 'bot' : 'user')
+        // replyTargetSender* describes the quoted/root message author and may
+        // differ from the authoritative requester; it is not an identity gate.
+        || codexAppRecoveredDispatches.some(other => other !== entry && other.turnId === entry.turnId)) return false;
+    adoptInitialActiveTurn({
+      turnId: entry.turnId, dispatchAttempt: entry.dispatchAttempt, linkRefMode: entry.linkRefMode,
+      trustedCaller: structuredClone(trustedCaller),
+    });
+    if (!publishSandboxRelayCapability()) return false;
+    // A cancellation or generation replacement can race the origin ACK.
+    // A socket reconnect alone does not invalidate the signed generation.
+    return await confirmCodexAppSubmittedOrigin(head) && stillLive();
+  }
   if (currentBotmuxTurnId !== head.turnId || currentBotmuxDispatchAttempt !== head.dispatchAttempt) {
     const next = queuedTypeAheadTurns[0];
     if (next?.turnId !== head.turnId || next.dispatchAttempt !== head.dispatchAttempt) return false;
@@ -40006,7 +40344,7 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
-  if (kind === 'runtime' && lastInitConfig?.cliId === 'linbo' && cliAdapter?.runnerFramedInput) {
+  if (kind === 'runtime' && (lastInitConfig?.cliId === 'linbo' || lastInitConfig?.cliId === 'arkloop') && cliAdapter?.runnerFramedInput) {
     if ((payload.threadId !== undefined
       && (typeof payload.threadId !== 'string'
         || (lastInitConfig.cliSessionId && payload.threadId !== lastInitConfig.cliSessionId)))
@@ -41009,7 +41347,7 @@ async function handleTrustedCodexAppMarker(
       }
       // Older runners omit the reply id. Never infer a handoff from liveness alone.
       if (activity.phase === 'submitted' && payload.replyTurnId !== undefined
-          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation)) {
+          && !await takeCodexAppSubmittedTurn(payload.replyTurnId, control?.generation, control?.seq)) {
         failCodexAppControlGeneration('Codex App submission could not acquire the dispatch head identity');
         return false;
       }
@@ -41973,6 +42311,7 @@ interface InputDeliveryQuarantine {
   turnId?: string;
   dispatchAttempt?: number;
   cancelReceipt?: () => void;
+  pasteUnconfirmed?: true;
   draftRescueAttempted?: true;
   submitWarningSent?: true;
   /** The deferred warning/terminal chain owns negative settlement once armed.
@@ -42148,6 +42487,7 @@ function armInputDeliveryQuarantine(
   item: Pick<PendingCliInput, 'turnId' | 'dispatchAttempt'>,
   draftContent: string,
   recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>,
+  pasteUnconfirmed?: true,
 ): InputDeliveryQuarantine | null {
   if (cliAdapter?.quarantineUnconfirmedSubmits !== true || backend !== target) return null;
   // The native terminal may have been emitted while writeInput was still
@@ -42160,6 +42500,7 @@ function armInputDeliveryQuarantine(
     backend: target,
     generation: cliSpawnGeneration,
     draftContent,
+    ...(pasteUnconfirmed ? { pasteUnconfirmed } : {}),
     ...(item.turnId ? { turnId: item.turnId } : {}),
     ...(item.dispatchAttempt !== undefined
       ? { dispatchAttempt: item.dispatchAttempt }
@@ -44055,6 +44396,10 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // A ready reported as working below (the argv-baked first prompt still runs,
   // or the turn only waits on its background agents/tasks) is not the turn's
   // end: that work still reports under this turn's authority.
+  const antigravityPendingSerializesHead = antigravityPendingTasks
+    && pendingMessages.length > 0
+    && (pendingMessages[0]?.queueAfterActiveTurn === true
+      || antigravityPtyBoardTurnBlocksTypeAhead(currentTypeAheadContext(), pendingMessages[0]?.turnId));
   const readyContinuesTurn = (spawnArgvInitialPromptBusy
       || ((backgroundTaskTracker.pendingTurnAgents() > 0 || antigravityPendingTasks) && !spawnArgvNeedsWorkingSeed))
     && !!renderer
@@ -44067,8 +44412,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
     // the current AGY tool is in the background is not its turn boundary:
     // releasing here lets the queued input replace the old send/report origin.
     // Ordinary type-ahead interruptions retain their existing behavior.
-    && (pendingMessages.length === 0
-      || (antigravityPendingTasks && pendingMessages[0]?.queueAfterActiveTurn === true))
+    && (pendingMessages.length === 0 || antigravityPendingSerializesHead)
     && pendingRawInputs.length === 0
     && pendingSessionRename === null
     && !isFlushing;
@@ -44359,7 +44703,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   //  - quiescence argv CLIs (Pi/MTR/OpenCode): first ready IS turn end
   //    — seed working then idle so card-off gets working→idle (review P2).
   const hasPendingWork =
-    pendingMessages.length > 0
+    (pendingMessages.length > 0 && !antigravityPendingSerializesHead)
     || pendingRawInputs.length > 0
     || pendingSessionRename !== null
     || isFlushing;
@@ -44819,6 +45163,13 @@ function dropFailedBridgeMark(bridgeTurnId?: string, dispatchAttempt?: number, d
   // surface user_notify/stuck_warning on submit failure, which does not clear
   // ds.acceptedInputTurns — settle their exact entry here so a dropped submit
   // cannot poison hasUnsettledAcceptedInput for the rest of this generation.
+  if (dispatchAttempt === undefined && (dropped || droppedStructured)) {
+    releaseActiveTurnAuthority('submit_failed_bridge_mark_dropped', { turnId: bridgeTurnId, dispatchAttempt });
+    if ((currentBotmuxTurnId !== bridgeTurnId || currentBotmuxDispatchAttempt === dispatchAttempt)
+      && !queuedTypeAheadTurns.some(queued => queued.turnId === bridgeTurnId && queued.dispatchAttempt !== dispatchAttempt)) {
+      markTurnRetired(bridgeTurnId);
+    }
+  }
   if (dispatchAttempt === undefined
     && (dropped || droppedStructured)
     && !(dropped?.isLocal ?? droppedStructured?.isLocal)
@@ -45037,7 +45388,8 @@ function scheduleSubmitFailureNotify(
     && quarantineAtSchedule?.turnId === turnIdentity?.turnId;
   // Only TRAE additionally presses submit once for a parked draft it can
   // recognise on screen (traexComposerHoldsInput).
-  const traexDraftRescue = lastInitConfig?.cliId === 'traex' && retainQuarantinedReceipt;
+  const traexDraftRescue = lastInitConfig?.cliId === 'traex' && retainQuarantinedReceipt
+    && !quarantineAtSchedule?.pasteUnconfirmed;
   const draftContent = quarantineAtSchedule?.draftContent ?? msg;
   if (lastInitConfig?.cliId === 'traex' && !retainQuarantinedReceipt) {
     // Explain why this submit has no parked-draft rescue: the chain below then
@@ -45049,6 +45401,9 @@ function scheduleSubmitFailureNotify(
             : !quarantineAtSchedule ? 'no input-delivery quarantine'
               : 'quarantine belongs to another turn';
     log(`TRAE draft rescue not armed for turn=${turnIdentity?.turnId ?? '-'}: ${why}`);
+  } else if (lastInitConfig?.cliId === 'traex'
+    && retainQuarantinedReceipt && quarantineAtSchedule?.pasteUnconfirmed) {
+    log(`TRAE draft rescue disabled for unconfirmed paste turn=${turnIdentity?.turnId ?? '-'}`);
   }
   // One line per distinct reason: after the warning this chain keeps polling
   // every 20s, and the same skip must not flood the worker log.
@@ -46902,6 +47257,34 @@ function restoreStalePendingInterruptionPromotion(): boolean {
   return true;
 }
 
+function currentTypeAheadContext(): PendingInputTypeAheadContext {
+  const authorityTurnId = typeof activeTurnAuthority !== 'undefined'
+    && typeof activeTurnAuthority?.snapshot === 'function'
+    ? activeTurnAuthority.snapshot()?.turnId
+    : undefined;
+  const currentDispatchAttempt = typeof currentBotmuxDispatchAttempt !== 'undefined'
+    ? currentBotmuxDispatchAttempt
+    : undefined;
+  const fallbackTurnId = typeof currentBotmuxTurnId === 'string'
+    && currentBotmuxTurnId
+    && !(typeof retiredTurnIds !== 'undefined' && retiredTurnIds.has(currentBotmuxTurnId))
+    && (typeof turnTerminalEmitted !== 'function'
+      || !turnTerminalEmitted(currentBotmuxTurnId, currentDispatchAttempt))
+    && !(typeof activeTurnAuthority !== 'undefined'
+      && typeof activeTurnAuthority?.matchesLastRelease === 'function'
+      && activeTurnAuthority.matchesLastRelease({
+        turnId: currentBotmuxTurnId,
+        dispatchAttempt: currentDispatchAttempt,
+      }))
+    ? currentBotmuxTurnId
+    : undefined;
+  return {
+    cliId: lastInitConfig?.cliId,
+    runnerFramedInput: typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true,
+    activeTurnId: authorityTurnId ?? fallbackTurnId,
+  };
+}
+
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
   const outstanding = pendingInterruptionPromotion;
@@ -46960,11 +47343,26 @@ function promotePendingHumanInterruption(): boolean {
     // A Codex RPC native turn takes only a human steer (hybridRpcInputMaySteer),
     // so a bot's @steer moved to the head there would only overtake the held bots.
     const promotionTarget = activeTurnAuthority.snapshot();
+    const promotionTypeAheadContext = currentTypeAheadContext();
     const steeredBotsMayJoin = !codexRpcEngine
       && (!!promotionTarget || isPromptReady || visibleTurnClosed());
     return promoteInteractiveInputPastSchedules(pendingMessages, input =>
-      !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
-    input => !activeTurnBlocks(input), steeredBotsMayJoin,
+      !activeTurnAuthority.blocks(turnAuthorityIdentity(input))
+      && pendingInputAllowsTypeAhead(
+        effectiveSupportsTypeAhead,
+        durableTurnInFlight,
+        input,
+        directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+        promotionTypeAheadContext,
+      ),
+    input => !activeTurnBlocks(input)
+      && pendingInputAllowsTypeAhead(
+        effectiveSupportsTypeAhead,
+        durableTurnInFlight,
+        input,
+        directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+        promotionTypeAheadContext,
+      ), steeredBotsMayJoin,
     info => {
       // The pure function has already unshifted the moved item to the head.
       const movedItem = pendingMessages[0]!;
@@ -47369,6 +47767,7 @@ async function flushPending(): Promise<void> {
         durableTurnInFlight,
         nextMsg,
         directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+        currentTypeAheadContext(),
       )
       || visibleTurnInputMayTypeAhead(nextMsg)
     );
@@ -47384,6 +47783,7 @@ async function flushPending(): Promise<void> {
     durableTurnInFlight,
     pendingMessages[0],
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+    currentTypeAheadContext(),
   ) || visibleTurnInputMayTypeAhead(pendingMessages[0])) && !activeTurnBlocks(pendingMessages[0] ?? {});
   // Native /rename is an administrative command, not a steer/queued model
   // message. It must wait for a real prompt even on type-ahead CLIs. Normal
@@ -47839,12 +48239,18 @@ async function flushPending(): Promise<void> {
       // promoted interactive message, or a head revealed after an async gate)
       // must never be written while the CLI is busy or as item #2+ of a batch,
       // even when activeTurnAuthority is empty.
-      if ((!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
+      const antigravityBgBlocksBoardHead = antigravityPtyBoardTurnBlocksTypeAhead(
+        currentTypeAheadContext(),
+        pendingMessages[0]?.turnId,
+      ) && typeof hasLiveAntigravityPendingTasks === 'function'
+        && hasLiveAntigravityPendingTasks();
+      if ((!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0 || antigravityBgBlocksBoardHead)
         && !pendingInputAllowsTypeAhead(
           effectiveSupportsTypeAhead,
           durableTurnInFlight,
           pendingMessages[0],
           directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+          currentTypeAheadContext(),
         )
         // A held bot input or queued schedule run at a closed visible turn
         // goes first and alone.
@@ -50013,7 +50419,7 @@ async function flushPending(): Promise<void> {
           antigravityEligibilityRecovery.clearArmedWrite();
         }
         if (!result.failureReason && !recoveryFailureReason && submissionBackend) {
-          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck);
+          deliveryQuarantine = armInputDeliveryQuarantine(submissionBackend, item, msg, result.recheck, result.pasteUnconfirmed);
           if (deliveryQuarantine) inflightInputs.forget(item);
         }
         if (structuredQuarantineHandoffPending) {
@@ -50328,6 +50734,10 @@ async function flushPending(): Promise<void> {
         item,
         pendingMessages[0],
         allowBackToBackWrites,
+        {
+          cliId: lastInitConfig?.cliId,
+          runnerFramedInput: cliAdapter?.runnerFramedInput === true,
+        },
       )) break;
     }
   } finally {
@@ -50638,11 +51048,13 @@ function sendToPty(
         runtimePtyInputPolicy().supportsTypeAhead,
       )
     : runtimePtyInputPolicy().supportsTypeAhead;
+  const sendTypeAheadContext = currentTypeAheadContext();
   const supportsTypeAhead = (pendingInputAllowsTypeAhead(
     sendSupportsTypeAhead,
     durableTurnInFlight,
     next,
     directRpcTurnBlocksTypeAhead() || programStatusBlockedHoldsTypeAhead(),
+    sendTypeAheadContext,
   ) && !activeTurnBlocks(next))
     // flushPending supersedes an idle background hold before writing it.
     || visibleTurnInputAllowsTypeAhead(
@@ -51959,6 +52371,7 @@ function checkStaleProgramStatus(): void {
     transcriptEndedForMs,
     backgroundTasksRunning: backgroundTaskTracker.pending(now)
       + (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld() ? 1 : 0),
+    currentTurnBackgroundAgentsRunning: backgroundTaskTracker.pendingTurnAgents?.() ?? 0,
   };
   const verdict = staleProgramStatusVerdict(evidence);
   if (verdict === 'stop') {
@@ -51980,6 +52393,14 @@ function checkStaleProgramStatus(): void {
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
   // the worker does not keep suppressing idle behind a now-released hold.
   if (isTraexNative) traexNativeContinuation.notePromptReady();
+  if (evidence.backgroundTasksRunning > 0) {
+    // The hold belongs to background work the ended turn launched, not to a
+    // lost terminal report: the model is idle and the tasks keep running.
+    log(`[program-status] working held for ${evidence.backgroundTasksRunning} background task(s) while the `
+      + `transcript closed the turn ${Math.round(evidence.transcriptEndedForMs! / 1000)}s ago and the screen is at the prompt `
+      + '— the model is idle, releasing the hold');
+    return;
+  }
   log(`[program-status] working held ${Math.round(evidence.programStatusQuietMs / 1000)}s with no report while the `
     + `transcript closed the turn ${Math.round(evidence.transcriptEndedForMs! / 1000)}s ago and the screen is at the prompt `
     + '— treating the lost terminal report as idle');
@@ -63007,6 +63428,11 @@ async function spawnCliBody(
     if (typeof clearSubmittedClaudeTurnIf === 'function') clearSubmittedClaudeTurnIf(undefined);
     if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
     if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
+    // Extracted-function harnesses may not inject this helper; production always
+    // has the module declaration, and the helper itself guards the tracker.
+    if (typeof drainPendingCompactPassthroughTurnsOnTeardown === 'function') {
+      drainPendingCompactPassthroughTurnsOnTeardown('compact_passthrough_cli_restart');
+    }
     bridgeQueue?.clearRecentUnobservedTurn?.();
     // Hybrid RPC mode: the `codex --remote` viewer just died — tear down the
     // paired app-server so it can't outlive the pane. A fresh spawn re-engages
@@ -63823,6 +64249,9 @@ function killCli(opts: {
   disarmBtwCapture();
   if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
   if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
+  if (typeof drainPendingCompactPassthroughTurnsOnTeardown === 'function') {
+    drainPendingCompactPassthroughTurnsOnTeardown('compact_passthrough_cli_kill');
+  }
   appRunnerControlDecoder.reset();
 }
 
@@ -67692,7 +68121,7 @@ function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
   // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
   // have no local PTY heartbeat here; applying the local quiet clock to either
   // would double-settle or falsely kill a healthy remote task.
-  const nativeTimeoutCli = ['dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo']
+  const nativeTimeoutCli = ['dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'onlyloops', 'linbo', 'arkloop']
     .includes(lastInitConfig?.cliId ?? '');
   if (!timeoutMs || nativeTimeoutCli
     || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {
@@ -68191,6 +68620,7 @@ function emitTurnTerminal(
   if (traexQuotaPending?.turnId === turnId) traexQuotaPending = undefined;
   if (traexModelAccessSwitchNotice?.action.turnId === turnId) traexModelAccessSwitchNotice = undefined;
   if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.drop(turnId, dispatchAttempt);
+  if (typeof compactPassthroughTurnTracker !== 'undefined') compactPassthroughTurnTracker.drop(turnId, dispatchAttempt);
   cancelSubmitFailureChainForTerminal(
     submitFailureChains,
     { turnId, dispatchAttempt },
@@ -69675,6 +70105,7 @@ function publishLocalProcessAttestation(
     ...(cliInstallEntry ? { cliInstallEntry } : {}),
     ...(cliInstallAtSpawn ? { cliInstallAtSpawn } : {}),
     cliSpawnGeneration,
+    nativeWakeOwnerlessFence: true,
     ...(statuslineLaunchGen ? { statuslineLaunchGen } : {}),
     ...(opts.statuslineReattach ? { statuslineReattach: true } : {}),
     ...(cliPid && cliProcStart && opts.nativeStatusRelayWitness ? { nativeStatusRelayWitness: opts.nativeStatusRelayWitness } : {}),
@@ -70255,6 +70686,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (isCodexAppCliId(msg.cliId)) {
         codexAppRecoveredDispatches = (msg.codexAppRecoveredDispatches ?? []).map(entry => ({
           ...entry,
+          trustedCaller: entry.trustedCaller ? structuredClone(entry.trustedCaller) : undefined,
           codexAppInput: entry.codexAppInput ? { ...entry.codexAppInput } : undefined,
         }));
         for (const entry of codexAppRecoveredDispatches) {
@@ -71169,6 +71601,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         } else if (!initialTurnCancelled && postInitReconcileToken) {
           acknowledgeQueuedActivationToken(postInitReconcileToken, msg.sessionId);
         }
+        // Re-check signed idle authority after init, never replay the input.
+        if (!closeRequested && freshnessInputQueue.takeDeferredPrompt(cliSpawnGeneration)) {
+          markPromptReady();
+        }
       } catch (err: any) {
         if (err instanceof CliSpawnSupersededError) return;
         initialInputOwnershipPending = false;
@@ -71500,6 +71936,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
                 },
                 (typeof directRpcTurnBlocksTypeAhead === 'function' && directRpcTurnBlocksTypeAhead())
                   || (typeof programStatusBlockedHoldsTypeAhead === 'function' && programStatusBlockedHoldsTypeAhead()),
+                currentTypeAheadContext(),
               )
             : (!durableTurnInFlight && !msgQueueAfterActiveTurn && msg.dispatchAttempt === undefined
               && !msg.vcMeetingImTurnOrigin && !msg.trustedCaller?.taskContinuation))
@@ -72952,6 +73389,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
 
     case 'prompt_submitted': {
       const nativeWake = msg.nativeWake;
+      // Ownerless admission is an exact attempt property, not merely a missing
+      // turnId. The daemon can lag the worker's first origin publication, so
+      // fence the worker's own authority before readiness, hold or direct-submit
+      // side effects. This synchronous check is atomic with the handler below.
+      if (nativeWake?.ownerlessAdmission && activeTurnAuthority.snapshot()) {
+        send({ type: 'prompt_submitted_processed', requestId: nativeWake.requestId, disposition: 'stale' });
+        break;
+      }
       // This wake check was sent for the old owner. A delayed IPC must not
       // treat a successor's turn as an unrecognized local submit.
       if (nativeWake?.turnId && activeTurnAuthority.snapshot()?.turnId && !activeTurnAuthority.matches(nativeWake)) {
@@ -72959,6 +73404,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       const wasPromptReady = isPromptReady;
+      const compact = idleCompaction;
+      idleCompaction = undefined; // Only the first submission after maintenance can use this evidence.
       revokePromptReadiness();
       // Native origin alone does not make a task our own. The launching turn's
       // hold already knows the tasks it owns, before delivery is in JSONL.
@@ -72997,6 +73444,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             return turnId ? { turnId } : undefined;
           })();
       const directSubmit = !fromKeepalive && !submitted;
+      if (compact && wasPromptReady && directSubmit && !nativeWake && msg.fingerprint) {
+        recheckIdleCompactionSubmit(compact, now);
+      }
       // Provenance is independent of the ready→working screen edge: emit it for
       // real direct-submits so a direct-submit after a terminal whose
       // prompt_ready never fired still opens the daemon's live-work episode.

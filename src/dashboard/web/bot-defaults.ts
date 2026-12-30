@@ -254,6 +254,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteControlCard',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
       'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.codexAppMixedSubstituteSteer', 'botDefaults.substituteIntentPlugin',
+    ],
+    legacyFieldKeys: [
       'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
     ],
   },
@@ -359,6 +361,12 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.groupChatPolicyMaxRounds',
     ],
   },
+  {
+    id: 'native-owner-send',
+    tab: 'security',
+    titleKey: 'botDefaults.sectionNativeOwnerSend',
+    fieldKeys: ['botDefaults.nativeOwnerSendToggle'],
+  },
   { id: 'blocked-users', tab: 'security', titleKey: 'blocked.sectionTitle' },
   {
     id: 'slash-commands',
@@ -388,6 +396,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.streamingCardFoldedLayout',
       'botDefaults.claudeEffortApplyNow', 'botDefaults.claudeAdvisorButton',
       'botDefaults.streamingCardAutoTitle',
+      'botDefaults.streamingCardSharedTopicAiTitle',
       'quietPreset.title', 'quietPreset.switch',
     ],
   },
@@ -787,7 +796,6 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   sandbox?: boolean;
   /** Four-state selection ('off' absent historically → derive from sandbox). */
   sandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
-  guestLaunchSupported?: boolean;
   /** Effective Bot-level visitor policy, including read-only legacy fallback. */
   guestToolPolicy?: {
     mode: import('../../core/guest-tool-policy.js').GuestToolPolicy;
@@ -910,6 +918,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   claudeEffortApplyNow?: boolean;
   claudeAdvisorButton?: boolean;
   streamingCardAutoTitle?: boolean;
+  streamingCardSharedTopicAiTitle?: boolean;
   pinStreamingCard?: boolean;
   silentTurnReactions?: boolean;
   receivedReactionEmoji?: string | null;
@@ -951,6 +960,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   botLoopBreakerDefault?: { enabled: boolean; limit: number };
   /** Per-bot default group free-talk & unattended bot-to-bot round policy. */
   groupChatPolicy?: import('../../core/group-chat-policy.js').GroupChatPolicyConfig | null;
+  /** Per-bot native Feishu send_as_user switch (tri-state: undefined/null = default off for new features, true = on, false = block all native paths). */
+  nativeOwnerSendEnabled?: boolean | null;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;
@@ -1108,14 +1119,19 @@ export type LoadBotsResult = {
   error: string | null;
 };
 
-function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'readonly' | 'oncall' | 'scratch' {
+export function configuredSandboxMode(bot: Pick<BotDefaultsRow, 'sandbox' | 'sandboxMode'>) {
   return bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
 }
 
-export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
-  const hasLocalSandbox = bot.cliId !== 'riff' && bot.localSandboxApplies !== false;
-  const sandbox = !hasLocalSandbox ? 'off' : bot.effectiveSandboxMode ?? bot.sandboxEnvForce
+export function effectiveSandboxMode(bot: Pick<BotDefaultsRow,
+  'cliId' | 'localSandboxApplies' | 'effectiveSandboxMode' | 'sandboxEnvForce' | 'readIsolation' | 'sandbox' | 'sandboxMode'
+>) {
+  if (bot.cliId === 'riff' || bot.localSandboxApplies === false) return 'off';
+  return bot.effectiveSandboxMode ?? bot.sandboxEnvForce
     ?? (bot.readIsolation ? 'oncall' : configuredSandboxMode(bot));
+}
+
+export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
   const follow = bot.apiOnly ? undefined : bot.ownerGroupFollow;
   return {
     cli: displayCliId(bot, sessionCli),
@@ -1123,7 +1139,7 @@ export function botEffectiveSummary(bot: BotDefaultsRow, sessionCli = '') {
     autoModel: bot.traexAutoModel?.enabled === true && !bot.traexAutoModelBlockedReason,
     workingDirMode: bot.defaultOncall?.enabled ? 'oncall' as const
       : bot.defaultWorkingDir?.trim() ? 'default' as const : 'manual' as const,
-    sandbox,
+    sandbox: effectiveSandboxMode(bot),
     followEnabled: follow?.enabled === true,
     followRuleCount: (follow?.includeRules?.length ?? 0) + (follow?.excludeRules?.length ?? 0),
   };
@@ -1213,10 +1229,11 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.grantRequestToOwnerDm || bot.p2pDeniedReply || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
     ['group-chat-policy', bot.groupChatPolicy != null],
+    ['native-owner-send', typeof bot.nativeOwnerSendEnabled === 'boolean'],
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.reactionEventTrigger || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.streamingCardSharedTopicAiTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.reactionEventTrigger || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')

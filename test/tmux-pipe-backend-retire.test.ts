@@ -123,6 +123,23 @@ describe.skipIf(!realTmux)('TmuxPipeBackend.retireSessionCreatedBySpawn', () => 
     return backend;
   };
 
+  it('retires only a marked single pane with the matching full application and session identity', async () => {
+    const { retireReadonlyPane } = await import('../src/core/persistent-backend.js');
+    const sessionId = '12345678-1234-4321-8123-123456789abc';
+    const target = { backendType: 'tmux' as const, sessionName: TmuxBackend.sessionName(sessionId), socketName: socket };
+    const row = { sessionId, larkAppId: 'app_test' } as import('../src/types.js').Session;
+    const backend = new TmuxPipeBackend(target.sessionName, { createSession: true, ownsSession: true });
+    expect(() => backend.spawn('/bin/sh', ['-c', 'sleep 300'], {
+      cwd: dir, cols: 80, rows: 24,
+      env: { PATH: process.env.PATH!, HOME: dir, BOTMUX_CODEX_INSTANCE_BINDING: 'retire-binding',
+        BOTMUX_SESSION_ID: sessionId, BOTMUX_LARK_APP_ID: row.larkAppId! },
+    })).toThrow(/injected post-create identity failure/);
+    expect(retireReadonlyPane(target, { ...row, larkAppId: 'other' })).toBe(false);
+    expect(retireReadonlyPane(target, { ...row, sessionId: sessionId.slice(0, -1) + '0' })).toBe(false);
+    expect(retireReadonlyPane(target, row)).toBe(true);
+    expect(tmux('has-session', '-t', '=' + target.sessionName).status).not.toBe(0);
+  });
+
   it('kills the session the failed spawn created', () => {
     const backend = failedSpawn();
     expect(sessionId()).toMatch(/^\$\d+$/);

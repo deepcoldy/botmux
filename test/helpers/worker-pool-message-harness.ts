@@ -35,6 +35,11 @@ import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
 import { getBotBrand } from '../../src/bot-registry.js';
 import { nativeP2pAdmissionWrite } from '../../src/core/personal-substitute-native-p2p-admission.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from '../../src/core/managed-turn-epoch.js';
 
 /**
  * Partial `vi.mock('../src/bot-registry.js')` factories omit getBotBrand;
@@ -97,6 +102,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // must be injected here. Master's scheduled-run branches call these two.
   if (!('scheduledSessionRun' in scope)) scope.scheduledSessionRun = scheduledSessionRun;
   if (!('parseScheduledTurnId' in scope)) scope.parseScheduledTurnId = parseScheduledTurnId;
+  // managed_turn_origin publishes the daemon-local successor epoch through this
+  // module import; extracted clauses cannot see worker-pool's imports directly.
+  if (!('noteManagedTurnPublication' in scope)) scope.noteManagedTurnPublication = noteManagedTurnPublication;
+  if (!('beginManagedTurnOriginPending' in scope)) scope.beginManagedTurnOriginPending = beginManagedTurnOriginPending;
+  if (!('settleManagedTurnOriginPending' in scope)) scope.settleManagedTurnOriginPending = settleManagedTurnOriginPending;
   // The turn_terminal branch revokes a webhook turn's per-turn credential and
   // its Git pre-dispatch anchors (PR #4055); these module imports are not in
   // the sliced branch's scope and must be injected like the other free bindings.
@@ -341,13 +351,6 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
       endSession: () => {},
     };
   }
-  if (!('personalSubstituteReminders' in scope)) {
-    scope.personalSubstituteReminders = {
-      begin: () => {},
-      end: () => {},
-      endSession: () => {},
-    };
-  }
   if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
   if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
   if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;
@@ -356,7 +359,6 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.substituteOwnerDeliveryDecision = () => 'not_requested';
   }
   if (!('resolveEffectiveSubstituteMode' in scope)) scope.resolveEffectiveSubstituteMode = () => undefined;
-  if (!('isPersonalSubstituteChatPaused' in scope)) scope.isPersonalSubstituteChatPaused = () => false;
   if (!('substituteOwnerTextRequestExceedsLimit' in scope)) {
     scope.substituteOwnerTextRequestExceedsLimit = () => false;
   }

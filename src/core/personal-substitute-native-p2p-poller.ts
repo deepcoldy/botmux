@@ -11,7 +11,10 @@ import {
 } from '../utils/user-token.js';
 import { privateBotP2pSubstituteScopes } from '../utils/lark-scope-catalog.js';
 import { larkScopeSatisfies } from '../utils/lark-scope-match.js';
-import { extractMessageTextForRouting } from '../im/lark/message-parser.js';
+import {
+  nativeRoutingText,
+  parseNativeInboundMentions,
+} from './personal-substitute-native-mentions.js';
 import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
 import { PersonalSubstituteNativeP2pStore } from '../services/personal-substitute-native-p2p-store.js';
 import {
@@ -20,6 +23,7 @@ import {
   recordNativeP2pSettlement,
 } from '../services/session-store.js';
 import type { OwnerBotUserBot } from './owner-bot-user-send.js';
+import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
   personalSubstituteNativeP2pActive,
@@ -197,10 +201,23 @@ function senderIdentity(raw: Record<string, unknown>): {
     unionId: nonEmptyString(nested?.union_id),
   };
   const restId = nonEmptyString(sender.id);
-  const restIdType = nonEmptyString(sender.id_type);
+  const restIdTypeSnake = nonEmptyString(sender.id_type);
+  const restIdTypeCamel = nonEmptyString(sender.idType);
+  if (restIdTypeSnake && restIdTypeCamel && restIdTypeSnake !== restIdTypeCamel) return undefined;
+  const restIdType = restIdTypeSnake ?? restIdTypeCamel;
   const restKey = restIdType === 'open_id' ? 'openId'
     : restIdType === 'user_id' ? 'userId'
       : restIdType === 'union_id' ? 'unionId' : undefined;
+  const appIds = [
+    nonEmptyString(nested?.app_id),
+    nonEmptyString(nested?.appId),
+    nonEmptyString(sender.app_id),
+    nonEmptyString(sender.appId),
+    ...(restIdType === 'app_id' && restId ? [restId] : []),
+  ].filter((value): value is string => !!value);
+  // Any explicit app identity/type is not a human sender. The id field may be
+  // absent while id_type still declares the app namespace.
+  if (appIds.length > 0 || restIdType === 'app_id') return undefined;
   // A REST id without a recognized namespace, or a contradictory WS/REST pair,
   // is never promoted to owner/guest authority.
   if (restId && (!restIdType || (restIdType !== 'app_id' && !restKey))) return undefined;
@@ -306,8 +323,11 @@ export class PersonalSubstituteNativeP2pPoller {
     let next: ActiveNativeP2pConfig | undefined;
     let key = '';
     try {
-      next = activeConfig(this.options.readMode(), this.options.larkAppId);
-      if (next) key = JSON.stringify([next.mode.personalSubstitute, next.mode.targets]);
+      const botConfig = this.bot();
+      if (evaluateNativeOwnerSendGate(botConfig, 'personal_substitute_private_bot').allowed) {
+        next = activeConfig(this.options.readMode(), this.options.larkAppId);
+        if (next) key = JSON.stringify([next.mode.personalSubstitute, next.mode.targets, botConfig.nativeOwnerSendEnabled ?? null]);
+      }
     } catch (error) {
       // Unknown authority stops in-flight work but is never a destructive reset.
       if (this.active) {
@@ -372,6 +392,12 @@ export class PersonalSubstituteNativeP2pPoller {
     signal: AbortSignal,
   ): Promise<{ token: string; credentialKey: string } | undefined> {
     const bot = this.bot();
+    const ownerGateEntry = personalSubstituteNativeP2pOwnerTransport(active?.mode?.personalSubstitute) === 'platform'
+      ? 'personal_substitute_platform'
+      : 'personal_substitute_private_bot';
+    if (!evaluateNativeOwnerSendGate(bot, ownerGateEntry).allowed) {
+      return undefined;
+    }
     const requiredScopes = this.requiredScopes(active);
     const checked = this.scopeStatus(bot, active);
     const key = credentialKey(checked);
@@ -553,6 +579,8 @@ export class PersonalSubstituteNativeP2pPoller {
         || typeof content !== 'string') return undefined;
     const sender = senderIdentity(raw) ?? { senderType: 'unknown' };
     const messageType = nonEmptyString(raw.msg_type) ?? nonEmptyString(raw.message_type) ?? '';
+    const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
+    const mentions = parseNativeInboundMentions(raw.mentions, content, messageType);
     const projection = {
       message_id: messageId,
       chat_id: chat.chatId,
@@ -561,21 +589,9 @@ export class PersonalSubstituteNativeP2pPoller {
       msg_type: messageType,
       content,
       create_time: String(createdAtMs),
-      mentions: raw.mentions,
+      mentions: rawMentions,
     };
-    const text = extractMessageTextForRouting(projection) ?? '';
-    const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
-    const mentions = rawMentions.flatMap(value => {
-      const mention = record(value);
-      const ids = record(mention?.id);
-      return [{
-        ...(nonEmptyString(mention?.key) ? { key: nonEmptyString(mention?.key) } : {}),
-        ...(nonEmptyString(mention?.name) ? { name: nonEmptyString(mention?.name) } : {}),
-        ...(nonEmptyString(ids?.open_id) ? { openId: nonEmptyString(ids?.open_id) } : {}),
-        ...(nonEmptyString(ids?.user_id) ? { userId: nonEmptyString(ids?.user_id) } : {}),
-        ...(nonEmptyString(ids?.union_id) ? { unionId: nonEmptyString(ids?.union_id) } : {}),
-      }];
-    });
+    const text = nativeRoutingText(messageType, content, projection, mentions);
     const self = ownerIsSender(active.owner, sender);
     const ownerOutboundEcho = self && isPersonalSubstituteOwnerOutboundEcho(
       this.options.larkAppId,
@@ -616,6 +632,7 @@ export class PersonalSubstituteNativeP2pPoller {
         sender: { ...sender, isSelf: self },
         mentions,
         text,
+        ...(messageType === 'post' ? { postContent: content } : {}),
         hasAttachments: (messageType !== 'text' && messageType !== 'post')
           || /["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(content),
         createdAtMs,

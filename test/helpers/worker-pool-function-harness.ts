@@ -4,7 +4,8 @@ import { groupContextSharingStatus } from '../../src/services/group-context-sett
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
 import { privateReplyEnabled } from '../../src/core/private-reply.js';
-import { fallbackTurnId } from '../../src/core/reply-target.js';
+import { fallbackTurnId, isPersonalSubstituteTurn } from '../../src/core/reply-target.js';
+import { personalSubstituteOwnerDmTarget } from '../../src/core/personal-substitute-owner-dm-card.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
@@ -69,6 +70,11 @@ import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-sw
 import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
 import { checkFinalOnlyRouterDelivery } from '../../src/core/superagent/final-delivery-guard.js';
 import { getBotBrand } from '../../src/bot-registry.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from '../../src/core/managed-turn-epoch.js';
 
 /** Partial bot-registry mocks can omit getBotBrand; accessing the missing mock
  * export throws even under typeof, so resolve it defensively. */
@@ -255,6 +261,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
   if (key === 'fallbackTurnId') return fallbackTurnId;
+  if (key === 'isPersonalSubstituteTurn') return isPersonalSubstituteTurn;
+  if (key === 'personalSubstituteOwnerDmTarget') return personalSubstituteOwnerDmTarget;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
@@ -296,6 +304,9 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;
+  if (key === 'noteManagedTurnPublication') return noteManagedTurnPublication;
+  if (key === 'beginManagedTurnOriginPending') return beginManagedTurnOriginPending;
+  if (key === 'settleManagedTurnOriginPending') return settleManagedTurnOriginPending;
   if (key === 'sameRuntime') return sameRuntime;
   if (key === 'decideCodexAppSettlementActivationToken') return decideCodexAppSettlementActivationToken;
   if (key === 'isOrdinaryImExecutionConsumed') return isOrdinaryImExecutionConsumed;

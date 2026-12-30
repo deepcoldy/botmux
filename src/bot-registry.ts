@@ -18,6 +18,7 @@ import {
   type GroupChatPolicyConfig,
   type GroupChatPolicyOverride,
 } from './core/group-chat-policy.js';
+import { normalizeNativeOwnerSendEnabled } from './core/native-owner-send-policy.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
@@ -2156,6 +2157,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Authoritative visitor tool policy once explicitly configured. Missing keeps
    * legacy sandbox/personal-substitute semantics; see core/guest-tool-policy.ts. */
   guestToolPolicy?: import('./core/guest-tool-policy.js').GuestToolPolicy;
+  /** Compatibility evidence migrated from legacy tiered access. It only tightens
+   * personal-substitute owner exemption and never enables an approval workflow. */
+  legacyUniqueOwnerRequired?: boolean;
   /** Six flat read-only tool categories. Missing/partial objects default each
    * category to true; explicit false values are preserved. Kept when the mode
    * changes so returning to readonly does not erase the administrator's choices. */
@@ -2441,6 +2445,13 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   groupChatPolicy?: GroupChatPolicyConfig;
   /** Per-chat override of `groupChatPolicy` (`chat_id` → override); wins over bot default. */
   chatGroupChatPolicies?: { [chatId: string]: GroupChatPolicyOverride };
+  /**
+   * Per-bot switch for native `im:message.send_as_user` owner sending.
+   * - `undefined`: new native features off by default; existing configured native Steward/AI Twin entries stay compatible.
+   * - `true`: explicitly enabled for this bot.
+   * - `false`: hard server-side block for all native `send_as_user` entries in this bot's scope.
+   */
+  nativeOwnerSendEnabled?: boolean;
   /**
    * Per-chat per-user grants: chat_id → 被授权的 open_id 列表。仅放行 canTalk，不给管理命令权。
    * 本字段及 globalGrants / quotaState / grantExpiryState / dispatchLaunchQuotaReceipts 是授权状态：
@@ -2790,6 +2801,14 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * true.
    */
   streamingCardAutoTitle?: boolean;
+  /**
+   * Opt-in (default off, requires streamingCardAutoTitle): in chat-scoped
+   * shared sessions (`regularGroupReplyMode: 'shared'`), asynchronously run
+   * a one-shot title summary for each new Feishu topic and cache it per topic
+   * root so unrelated topics get their own AI-summarized card title.
+   * Persisted only when true.
+   */
+  streamingCardSharedTopicAiTitle?: boolean;
   /**
    * Pin the current public streaming card. Default false; best-effort only.
    */
@@ -5358,8 +5377,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     let readOnlyTools: ReadOnlyToolOptions | undefined;
     let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
     let guestToolPolicy: BotConfig['guestToolPolicy'];
+    let legacyUniqueOwnerRequired = false;
     try {
       guestToolPolicy = normalizeGuestToolPolicy(entry.guestToolPolicy);
+      if (entry.legacyUniqueOwnerRequired !== undefined && typeof entry.legacyUniqueOwnerRequired !== 'boolean') {
+        throw new Error('legacyUniqueOwnerRequired must be boolean');
+      }
+      legacyUniqueOwnerRequired = entry.guestToolPolicy === 'tiered' || entry.legacyUniqueOwnerRequired === true;
       readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
       readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
     } catch (e) {
@@ -5581,6 +5605,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     const groupChatPolicy = normalizeGroupChatPolicyConfig(entry.groupChatPolicy);
     const chatGroupChatPolicies = normalizeChatGroupChatPolicyMap(entry.chatGroupChatPolicies);
+    const nativeOwnerSendEnabled = normalizeNativeOwnerSendEnabled(entry.nativeOwnerSendEnabled);
 
     // 授权状态五字段（chatGrants / globalGrants / quotaState / grantExpiryState /
     // dispatchLaunchQuotaReceipts）：daemon 用 SQLite 后端时启动即把它们并入授权库并从 bots.json
@@ -6104,6 +6129,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // readonly/scratch use their explicit strings; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
       guestToolPolicy,
+      ...(legacyUniqueOwnerRequired ? { legacyUniqueOwnerRequired: true } : {}),
       readOnlyTools,
       readOnlyExtensions,
       scratchStorage,
@@ -6201,6 +6227,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       chatSoloGroupMentionBypass,
       groupChatPolicy,
       chatGroupChatPolicies,
+      ...(nativeOwnerSendEnabled !== undefined ? { nativeOwnerSendEnabled } : {}),
       chatGrants,
       globalGrants,
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
@@ -6295,6 +6322,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       claudeAdvisorButton: entry.claudeAdvisorButton === true || undefined,
       claudeAdvisorButtonModel: normalizeClaudeAdvisorButtonModel(entry.claudeAdvisorButtonModel),
       streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
+      streamingCardSharedTopicAiTitle: entry.streamingCardSharedTopicAiTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       cotEnabled: resolveCotConfig(entry),

@@ -50,13 +50,11 @@
  *     (`--into` / another root) is still this turn's final: the transcript
  *     must not also become a card on the current anchor. A different chat, a
  *     `dispatch_report`, and a progress-only detour do not retire that prose.
- *     That comparison only ever runs for
- *     progress/kind-less sends. When the transcript final is available, only
- *     emit fallback if that final is materially longer than any single
- *     explicit send in the same window.
- *     This lets short progress updates surface a later substantive final
- *     answer, while same-size rewrites and short acknowledgements stay
- *     suppressed. Boundary handling intentionally also considers
+ *     In send mode, only unclassified legacy sends use the material-length
+ *     heuristic. Explicit progress and auxiliary sends can only suppress
+ *     a duplicate body. Transcript mode applies the duplicate check to
+ *     unclassified sends as well.
+ *     Boundary handling intentionally also considers
  *     queue items that haven't reached "ready" yet (passed in via
  *     nextBoundaryMs) — without that, a model that's still mid-tool-use
  *     for turn N+1 could leak a send credit into turn N's window.
@@ -820,25 +818,16 @@ function previewMatchesFinal(previewText: string, finalNormalized: string): bool
 }
 
 /**
- * transcript-mode duplicate test — the counterpart of {@link markerSetCoversFinal}.
- *
- * Under `send` the final is a FALLBACK, so "the model already sent something
- * comparable" is reason enough to drop it. Under `transcript` the final IS the
- * delivery channel, so the same reasoning would silently eat the turn's real
- * answer whenever the model also pushed something mid-turn (an attachment note,
- * a progress line) — and mid-turn sends are explicitly legitimate there.
- *
- * So the bar is inverted: suppress ONLY when the final is the same content that
- * already went out. A marker stores the fingerprint-normalized LENGTH plus a
- * bounded preview, never the full body, so "same content" is judged by exact
- * length equality confirmed by the preview prefix. Anything of a different
- * length is delivered.
+ * Duplicate check for transcript delivery and explicit non-final sends.
+ * Equal-length messages can share the entire bounded preview but differ in
+ * their conclusions. Prefer the digest of the normalized full text whenever
+ * available. Older markers retain the length and optional preview checks.
  *
  * Markers with no `contentLength` (`botmux send --images` with no body, and the
  * `--voice` path, whose marker is hand-assembled) cannot establish equality at
  * all, so they never suppress HERE — a duplicate message is a far cheaper
  * failure than a silently swallowed answer. This leniency applies only to
- * progress/kind-less markers: an explicit responseKind='final' marker, body or
+ * non-final and unclassified markers: an explicit responseKind='final' marker, body or
  * no body, is already an unconditional return-true in shouldSuppressBridgeEmit
  * before this function is reached, under every replyDelivery (an image-only or
  * voice `--response-kind final` IS the declared final delivery; letting the
@@ -854,8 +843,13 @@ function markerSetDuplicatesFinal(markers: readonly BridgeSendMarker[], finalTex
   // "empty final + zero markers" (markerSetCoversFinal returns false there).
   // So mirror that: suppress only when something actually went out this turn.
   if (!finalNormalized) return markers.length > 0;
+  let finalHash: string | undefined;
   return markers.some(marker => {
     if (marker.contentLength !== finalNormalized.length) return false;
+    if (marker.contentHash !== undefined) {
+      finalHash ??= createHash('sha256').update(finalNormalized).digest('hex');
+      return marker.contentHash === finalHash;
+    }
     return marker.previewText === undefined
       || previewMatchesFinal(marker.previewText, finalNormalized);
   });

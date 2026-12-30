@@ -253,22 +253,6 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 
 const CHAT = 'oc_chat';
 
-it('routes a task decision using only the authenticated DM and operator, even without an interactive session', async () => {
-  const guestDecision = vi.fn(async () => true);
-  const deps = { ...depsWith(undefined), guestDecision };
-  const event = { operator: { open_id: 'ou_real' }, context: { open_message_id: 'om_bound', open_chat_id: 'oc_real' },
-    action: { value: { action: 'guest_task_decision', approvalId: 'approval', nonce: 'unique', decision: 'approve',
-      open_id: 'ou_forged', chat_id: 'oc_forged', card: 'om_forged' } } };
-  const result = await handleCardAction(event, deps, LARK_APP_ID);
-  expect(result.toast.type).toBe('success');
-  expect(guestDecision).toHaveBeenCalledWith('approval', expect.objectContaining({
-    appId: LARK_APP_ID, openId: 'ou_real', card: 'om_bound', chatId: 'oc_real', nonce: 'unique', decision: 'approve',
-  }));
-  const lost = await handleCardAction({ ...event, context: {} }, deps, LARK_APP_ID);
-  expect(lost.toast.type).toBe('warning');
-  expect(guestDecision).toHaveBeenCalledTimes(1);
-});
-
 function substituteBotConfig(overrides: Record<string, unknown> = {}) {
   return {
     config: {

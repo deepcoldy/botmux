@@ -1,7 +1,104 @@
 import type { Session } from '../types.js';
 import type { DaemonSession } from '../core/types.js';
+import { canonicalJson } from '../utils/canonical-input-hash.js';
 
 export type DurablePrimaryExistingTurnDisposition = 'committed' | 'retry' | 'ready';
+
+// Usage and TODO reports have no timestamp or per-turn sequence. A full
+// Session can replace them only against a value this live replica observed.
+// Keep that evidence off the wire: a replayed JSON snapshot is not a writer.
+const remoteFields = ['remoteRunnerUsage', 'openTodos', 'activeTurnOwners', 'lastFailedTurn'] as const;
+type RemoteField = typeof remoteFields[number];
+type RemoteCheckpoint = Partial<Record<RemoteField, string[]>>;
+type RemoteFailure = NonNullable<Session['lastFailedTurn']>;
+type RemoteIdentitySource = Partial<Pick<Session, 'larkAppId' | 'sessionId' | 'remoteBackendState'>>;
+type RemoteFailureClearSession = RemoteIdentitySource & Pick<Session, 'lastFailedTurn'>;
+const remoteCheckpoints = new WeakMap<Session, RemoteCheckpoint>();
+
+function remoteIdentity(session: RemoteIdentitySource) {
+  const state = session.remoteBackendState;
+  return [session.larkAppId ?? null, session.sessionId ?? null, state?.provider ?? null,
+    state?.generation ?? null, state?.remoteSessionId ?? null] as const;
+}
+
+function remoteValue(session: Session, field: RemoteField): string {
+  return canonicalJson([...remoteIdentity(session), session[field] ?? null]);
+}
+
+function sameRemoteFailure(a: RemoteFailure, b: RemoteFailure): boolean {
+  return a.turnId === b.turnId && a.failedAt === b.failedAt;
+}
+
+// A first false -> true recovery upgrade is new worker evidence; re-marking the
+// identical failure after its accepted clear is a replay. Keep a bounded,
+// lineage-scoped tombstone because the persisted record alone cannot distinguish
+// those transitions. Like the checkpoints, this proof is live-object local.
+const RECOVERED_FAILURE_CLEAR_LIMIT = 64;
+const recoveredFailureClears = new WeakMap<object, Set<string>>();
+
+function recoveredFailureClearKey(session: RemoteIdentitySource, failure: RemoteFailure): string {
+  return canonicalJson([...remoteIdentity(session), failure.turnId, failure.failedAt]);
+}
+
+function addRecoveredFailureClear(live: object, scope: RemoteIdentitySource, failure: RemoteFailure): void {
+  const clears = recoveredFailureClears.get(live) ?? new Set<string>();
+  const key = recoveredFailureClearKey(scope, failure);
+  clears.delete(key);
+  clears.add(key);
+  if (clears.size > RECOVERED_FAILURE_CLEAR_LIMIT) {
+    const oldest = clears.values().next().value;
+    if (oldest) clears.delete(oldest);
+  }
+  recoveredFailureClears.set(live, clears);
+}
+
+/** Capture the clear at the live terminal boundary too. A marker can be set and
+ * cleared before its first canonical write, which no store-side diff can see. */
+export function noteRecoveredRemoteTurnClear(session: RemoteFailureClearSession): void {
+  const failure = session.lastFailedTurn;
+  if (failure?.recoveredRemoteTurn) addRecoveredFailureClear(session, session, failure);
+}
+
+function rememberRecoveredFailureClear(live: Session, beforeWrite: Session, saved: Session): void {
+  const before = beforeWrite.lastFailedTurn;
+  if (!before?.recoveredRemoteTurn) return;
+  const after = saved.lastFailedTurn;
+  if (after && sameRemoteFailure(before, after) && after.recoveredRemoteTurn) return;
+  addRecoveredFailureClear(live, beforeWrite, before);
+}
+
+export function isClearedRecoveredFailureReplay(
+  live: Session, current: Session, incoming: RemoteFailure,
+): boolean {
+  return incoming.recoveredRemoteTurn === true
+    && (recoveredFailureClears.get(live)?.has(recoveredFailureClearKey(current, incoming)) ?? false);
+}
+
+/** Keep only the submitted fields the merge accepted. While a write has
+ * no receipt the store may contain either the original or proposed value.
+ * Neither grants authority until it matches the next fenced read. */
+export function rememberRemoteCheckpoint(
+  live: Session, submitted: Session, saved = submitted, beforeWrite?: Session,
+): void {
+  if (!submitted.remoteBackendState || !saved.remoteBackendState) return;
+  const known = remoteCheckpoints.get(live);
+  const checkpoint: RemoteCheckpoint = {};
+  for (const field of remoteFields) {
+    const options: string[] = [];
+    const previous = beforeWrite && remoteValue(beforeWrite, field);
+    if (previous && known?.[field]?.includes(previous)) options.push(previous);
+    const value = remoteValue(submitted, field);
+    if (!options.includes(value) && (submitted === saved || value === remoteValue(saved, field))) options.push(value);
+    if (options.length) checkpoint[field] = options;
+  }
+  if (beforeWrite) rememberRecoveredFailureClear(live, beforeWrite, saved);
+  remoteCheckpoints.set(live, checkpoint);
+}
+
+/** Read in the exact-write lane, after earlier checkpoints on this same live Session. */
+export function matchesRemoteCheckpoint(live: Session, current: Session, field: RemoteField): boolean {
+  return remoteCheckpoints.get(live)?.[field]?.includes(remoteValue(current, field)) ?? false;
+}
 
 // Observations must not add fields to ordinary routing/Session serialization.
 const durableAdmissionReceipts = new WeakMap<object, number>();
@@ -26,6 +123,27 @@ export function tryDurableTakeover(
   return admit();
 }
 
+const REMOTE_ACTIVE_TURN_OWNER_LIMIT = 16;
+// Do not persist provenance. Only the live provider callback may vouch for
+// a sibling input when another message freezes the full Session first. The
+// Session target survives session-store Object.assign round-trips; entry
+// objects do not. Keep a bounded canonical fingerprint per observed turn so a
+// cloned entry must still match the exact authority seen by this process.
+const observedOwners = new WeakMap<Session, Map<string, string>>();
+
+function observeRemoteActiveTurnOwner(
+  session: Session,
+  entry: NonNullable<Session['activeTurnOwners']>[number],
+): void {
+  const observed = observedOwners.get(session) ?? new Map<string, string>();
+  observed.set(entry.turnId, canonicalJson(entry));
+  const retained = new Set((session.activeTurnOwners ?? []).map(owner => owner.turnId));
+  for (const turnId of observed.keys()) {
+    if (!retained.has(turnId)) observed.delete(turnId);
+  }
+  observedOwners.set(session, observed);
+}
+
 /** Persist only host-authenticated authority for a provider-committed turn.
  * The recovered-turn gate additionally requires the exact current commit proof,
  * so this record alone never authorizes execution. */
@@ -46,8 +164,40 @@ export function rememberRemoteActiveTurnOwner(
   ds.session.activeTurnOwners = [
     ...(ds.session.activeTurnOwners ?? []).filter(owner => owner.turnId !== active.turnId),
     entry,
-  ].slice(-16);
+  ].slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
+  observeRemoteActiveTurnOwner(ds.session, entry);
   return true;
+}
+
+/** Capture before JSON cloning strips the distinction between live owner
+ * observations and unrelated history restored from a stale snapshot. */
+export function providerOwnerCandidates(session: Session, messageId: string): ReadonlySet<string> {
+  const ids = new Set([messageId]);
+  const observed = observedOwners.get(session);
+  for (const owner of session.activeTurnOwners ?? []) {
+    if (observed?.get(owner.turnId) === canonicalJson(owner)) ids.add(owner.turnId);
+  }
+  return ids;
+}
+
+/** Add owners only alongside a new provider commit. Replaying a proof must
+ * never restore a retired owner, even when the original writer retries. */
+export function ownersWithNewProviderCommit(
+  current: Session, next: Session, candidates?: ReadonlySet<string>,
+): Session['activeTurnOwners'] {
+  const saved = current.activeTurnOwners;
+  if (!candidates || !current.larkAppId || !next.activeTurnOwners?.length) return saved;
+  const merged = [...(saved ?? [])];
+  for (const owner of next.activeTurnOwners) {
+    const { turnId } = owner;
+    if (!candidates.has(turnId) || merged.some(entry => entry.turnId === turnId)
+      || current.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
+      || !next.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
+      || owner.caller?.requestLarkAppId !== current.larkAppId
+      || (owner.controller && owner.controller.requestLarkAppId !== current.larkAppId)) continue;
+    merged.push(owner);
+  }
+  return merged.length === (saved?.length ?? 0) ? saved : merged.slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
 }
 
 /** Restore authority only for the exact provider-owned turn being recovered.
@@ -68,6 +218,9 @@ export function restoreRemoteActiveTurnOwner(ds: DaemonSession, turnId: string):
 
 /** Terminal evidence ends steer eligibility but leaves other bounded history. */
 export function forgetRemoteActiveTurnOwner(ds: DaemonSession, turnId: string): boolean {
+  const observed = observedOwners.get(ds.session);
+  observed?.delete(turnId);
+  if (observed?.size === 0) observedOwners.delete(ds.session);
   const previous = ds.session.activeTurnOwners;
   if (!previous?.some(owner => owner.turnId === turnId)) return false;
   const next = previous.filter(owner => owner.turnId !== turnId);

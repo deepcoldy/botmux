@@ -53,6 +53,8 @@ export interface FrozenCard {
   /** 冻结时的 idle 卡头标签：'silent' = 判定无需回复；'completed' = transcript
    *  模式下最终回复卡已投递。新写入以此为准，`silentIdle` 仅为读旧盘保留。 */
   idleLabel?: 'silent' | 'completed' | 'failed';
+  /** Exact owner-authored delivery outcome captured when this card was frozen. */
+  ownerDelivery?: { status: 'delivered' | 'failed'; reason?: string };
 }
 
 /** Resolve effective display mode for a frozen card.
@@ -254,6 +256,9 @@ export interface DaemonSession {
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
+    /** This exact worker generation rejects ownerless native wakes before any
+     * readiness/hold/direct-submit side effect when its own authority is live. */
+    nativeWakeOwnerlessFence?: true;
   };
   /** Per-worker-generation HMAC key for the protected local-service proxy.
    * It exists only in daemon/worker memory and crosses only their private IPC. */
@@ -937,6 +942,10 @@ export interface DaemonSession {
     dispatchAttempt?: number;
     workerGeneration: number;
   };
+  /** Last raw screen frame's cotHoldForBackground, used to avoid releasing a
+   * background-reaction deferral at new-turn admission while a Monitor hold is
+   * still being reported. Transient presentation state. */
+  lastScreenCotHoldForBackground?: boolean;
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {
@@ -1068,6 +1077,16 @@ export interface DaemonSession {
    *  idle 时卡头显示「已完成」而非「等待输入」。清理点与 `silentIdleTurnId`
    *  完全一致（每个新轮次入口）。内存态，不落盘。 */
   completedIdleTurnId?: string;
+  /** Exact personal-owner delivery outcome for the current owner-DM live card.
+   * Set only after the owner-authored final send settles, never from CLI idle. */
+  personalOwnerDmDelivery?: {
+    turnId: string;
+    status: 'delivered' | 'failed';
+    reason?: string;
+    ownerOpenId: string;
+    cardId?: string;
+    cardNonce?: string;
+  };
   failedIdleTurnId?: string;
   /** Last user-visible output carrier observed for each in-flight turn. The
    *  worker reconstructs explicit-send entries from the durable turn-sends
@@ -1651,6 +1670,13 @@ export interface DaemonSession {
      * these old descendants; the long-lived CLI root itself is the exception. */
     preexistingProcessIdentities?: string[];
   };
+  /** Daemon-local successor epoch, advanced only by a distinct turn-bearing
+   * execution publication. Anonymous rotations/revokes do not change it. */
+  managedTurnEpoch?: import('./managed-turn-epoch.js').ManagedTurnEpoch;
+  /** Authenticated managed-origin events between ingest and actual delivery
+   * (including deferred replay). Keyed by contract eventId when available and
+   * pruned whenever the worker generation changes. */
+  managedTurnOriginPending?: Map<unknown, import('./managed-turn-epoch.js').ManagedTurnPending>;
   /** Bounded per-worker-generation tombstone set of revoked managed-origin
    *  capabilities. Prevents an async-delayed `managed_turn_origin` from
    *  reinstalling a capability whose `managed_turn_origin_revoked` already

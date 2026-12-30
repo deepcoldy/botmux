@@ -15,15 +15,16 @@ const emptyScenario = fixtureParams.get('scenario') === 'empty';
 const legacyEmailScenario = fixtureParams.get('scenario') === 'legacy-email';
 const platformScenarioName = fixtureParams.get('scenario') ?? '';
 const platformScenario = [
-  'platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported',
+  'platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported', 'platform-unbound',
   'platform-missing-identity', 'platform-probe-failed', 'native-ready', 'native-unauthorized',
   'native-group-upgrade',
 ].includes(platformScenarioName);
 const modernScenario = platformScenarioName === 'modern';
 const platformMissingIdentity = platformScenarioName === 'platform-missing-identity';
 const platformProbeFailed = platformScenarioName === 'platform-probe-failed';
+const platformUnbound = platformScenarioName === 'platform-unbound';
 const platformReady = ![
-  'platform-unauthorized', 'platform-unsupported', 'platform-missing-identity', 'platform-probe-failed',
+  'platform-unauthorized', 'platform-unsupported', 'platform-unbound', 'platform-missing-identity', 'platform-probe-failed',
 ].includes(platformScenarioName);
 const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
@@ -36,7 +37,7 @@ const nativeGroupReady = nativeP2pScenario
   ? fixtureParams.get('scenario') === 'native-ready'
   : platformScenario && platformReady;
 const guestPolicyParam = fixtureParams.get('policy');
-const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'readonly' || guestPolicyParam === 'tiered'
+const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'readonly'
   ? { mode: guestPolicyParam, source: 'configured' as const } : undefined;
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
@@ -58,9 +59,6 @@ const personalSubstitute = {
     : legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
   enableGroup: true,
   enableDm: true,
-  chatScope: 'all',
-  chats: ['oc_demo_engineering'],
-  excludedChats: ['oc_demo_external'],
   allowExternal: false,
   replyMode: 'quote',
   requireMention: true,
@@ -73,20 +71,9 @@ const personalSubstitute = {
   nativeP2pEnabled: false,
   nativeP2pReactionReceipts: true,
   nativeP2pReactionEmoji: 'Get',
-  keywords: ['请代答', '帮忙回复'],
   trustedSenderOpenIds: ['ou_demo_collaborator'],
   ignoredSenderOpenIds: ['ou_demo_muted'],
   ignoreMentionsBetweenTargets: true,
-  dutyMode: {
-    enabled: true,
-    until: Date.parse('2026-12-21T18:00:00+08:00'),
-    allowMentionWithoutPrefix: true,
-    allowDmWithoutPrefix: false,
-  },
-  ownerPresencePauseMinutes: 30,
-  explicitPrefixBypassesPresencePause: true,
-  pauseCommand: '/ai-pause',
-  resumeCommand: '/ai-resume',
   customPrompt: '仅回答已确认的事实；不确定时明确说明，不替本人作承诺。',
   readOnlyTools: true,
   defaultOwnerTarget: { unionId: 'on_demo_dashboard_owner', name: 'Dashboard 示例机主' },
@@ -97,7 +84,6 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario || modernScenario ? false : true,
     readOnlySupported: true,
-    guestLaunchSupported: true,
     ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
@@ -108,7 +94,6 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario || modernScenario ? false : true,
     readOnlySupported: true,
-    guestLaunchSupported: true,
     ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     defaultOwnerTarget: { openId: 'ou_demo_other_owner', name: '另一示例机主' },
@@ -191,12 +176,12 @@ window.fetch = async (input, init) => {
       ownerGroupFollow: { enabled: followEnabled },
       ownerIdentityComplete: !platformMissingIdentity,
       platform: {
-        bound: true,
+        bound: !platformUnbound,
         endpointDeployed: true,
-        sendAsUserSupported: platformProbeFailed ? false : !unsupported,
+        sendAsUserSupported: platformProbeFailed || platformUnbound ? false : !unsupported,
         larkUserScopesStatus: 'known',
         userAuthorizedSendAsUser: platformReady,
-        ...(platformProbeFailed ? { reason: 'invalid_response' } : {}),
+        ...(platformProbeFailed ? { reason: 'invalid_response' } : platformUnbound ? { reason: 'unbound' } : {}),
         ...(unsupported || !platformReady ? { larkUserScopesError: 'scope_unavailable' } : {}),
         readGroupAsUserSupported: false,
         readP2pAsUserSupported: false,

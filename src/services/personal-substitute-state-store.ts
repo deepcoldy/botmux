@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { config } from '../config.js';
@@ -7,6 +8,10 @@ import { outputDeliveryJournal } from './output-delivery-journal.js';
 import { resolvePostBody } from '../im/lark/message-parser.js';
 import { personalCardFingerprint, storedCardFingerprint } from './personal-substitute-card-echo.js';
 import { ownerMarkdownTextPostNodes } from '../core/owner-send-markdown-post.js';
+import {
+  isOwnerSendEvidenceTransactionCommitted,
+  prepareOwnerSendEvidenceTransaction,
+} from './owner-send-evidence-transaction.js';
 
 type OwnerOutboundEntry = {
   chatIds: string[];
@@ -16,21 +21,49 @@ type OwnerOutboundEntry = {
   /** Explicit frozen identity aliases for a trusted signature bot. */
   mentionAliases?: Record<string, string[]>;
   createdAt: number;
+  /** Per-attempt write marker used strictly for safe pre-POST rollback. */
+  attemptId?: string;
+  /** Undefined is legacy committed evidence; false is invisible until durable commit. */
+  committed?: boolean;
+  transactionId?: string;
 };
+
+export interface OwnerOutboundRollbackHandle {
+  readonly larkAppId: string;
+  readonly clientRequestId: string;
+  readonly attemptId: string;
+  readonly storePath: string;
+  readonly entryKey: string;
+  readonly entry: OwnerOutboundEntry;
+  readonly previousEntry?: OwnerOutboundEntry;
+  readonly evictedEntries?: Array<readonly [string, OwnerOutboundEntry]>;
+}
+
+function outboundEntryKey(clientRequestId: string, attemptId: string): string {
+  return `${clientRequestId}\0${attemptId}`;
+}
+
+function outboundKeyBelongsToRequest(key: string, clientRequestId: string): boolean {
+  return key === clientRequestId || key.startsWith(`${clientRequestId}\0`);
+}
+
+function outboundRequestIdForKey(key: string): string {
+  return key.split('\0', 1)[0]!;
+}
 
 type Store = {
   schemaVersion: 1;
-  paused: Record<string, string[]>;
-  ownerSpokeAt: Record<string, Record<string, number>>;
   ownerMessages: Record<string, Record<string, { chatId: string; chatIds?: string[]; sentAt: number }>>;
   /** Exact pre-POST owner answer evidence, partitioned by Bot and request. */
   ownerOutbox: Record<string, Record<string, OwnerOutboundEntry>>;
 };
 
-const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {}, ownerOutbox: {} };
-const MAX_PRESENCE_CHATS_PER_BOT = 2_048;
+const EMPTY: Store = {
+  schemaVersion: 1,
+  ownerMessages: {},
+  ownerOutbox: {},
+};
 const MAX_OWNER_MESSAGES_PER_BOT = 2_048;
-const PRESENCE_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
 const OWNER_MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const lastValid = new Map<string, Store>();
 type PendingOwnerMessageBatch = {
@@ -79,21 +112,6 @@ function normalize(raw: unknown): Store {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid();
   const record = raw as Record<string, unknown>;
   if (record.schemaVersion !== undefined && record.schemaVersion !== 1) invalid();
-  if (record.paused !== undefined) {
-    if (!record.paused || typeof record.paused !== 'object' || Array.isArray(record.paused)) invalid();
-    for (const chats of Object.values(record.paused as Record<string, unknown>)) {
-      if (!Array.isArray(chats) || chats.some(chat => typeof chat !== 'string' || !chat.trim())) invalid();
-    }
-  }
-  if (record.ownerSpokeAt !== undefined) {
-    if (!record.ownerSpokeAt || typeof record.ownerSpokeAt !== 'object' || Array.isArray(record.ownerSpokeAt)) invalid();
-    for (const chats of Object.values(record.ownerSpokeAt as Record<string, unknown>)) {
-      if (!chats || typeof chats !== 'object' || Array.isArray(chats)) invalid();
-      for (const timestamp of Object.values(chats as Record<string, unknown>)) {
-        if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || timestamp < 0) invalid();
-      }
-    }
-  }
   if (record.ownerMessages !== undefined) {
     if (!record.ownerMessages || typeof record.ownerMessages !== 'object' || Array.isArray(record.ownerMessages)) invalid();
     for (const messages of Object.values(record.ownerMessages as Record<string, unknown>)) {
@@ -108,24 +126,7 @@ function normalize(raw: unknown): Store {
       }
     }
   }
-  const paused: Store['paused'] = {};
-  const ownerSpokeAt: Store['ownerSpokeAt'] = {};
   const ownerMessages: Store['ownerMessages'] = {};
-  if (record.paused && typeof record.paused === 'object' && !Array.isArray(record.paused)) {
-    for (const [appId, chats] of Object.entries(record.paused)) {
-      if (!appId || !Array.isArray(chats)) continue;
-      const ids = [...new Set(chats.filter((chat): chat is string => typeof chat === 'string' && !!chat.trim()).map(chat => chat.trim()))];
-      if (ids.length) paused[appId] = ids;
-    }
-  }
-  if (record.ownerSpokeAt && typeof record.ownerSpokeAt === 'object' && !Array.isArray(record.ownerSpokeAt)) {
-    for (const [appId, chats] of Object.entries(record.ownerSpokeAt)) {
-      if (!appId || !chats || typeof chats !== 'object' || Array.isArray(chats)) continue;
-      const entries = Object.entries(chats).filter((entry): entry is [string, number] =>
-        !!entry[0] && typeof entry[1] === 'number' && Number.isSafeInteger(entry[1]) && entry[1] >= 0);
-      if (entries.length) ownerSpokeAt[appId] = Object.fromEntries(entries);
-    }
-  }
   if (record.ownerMessages && typeof record.ownerMessages === 'object' && !Array.isArray(record.ownerMessages)) {
     for (const [appId, messages] of Object.entries(record.ownerMessages)) {
       if (!appId || !messages || typeof messages !== 'object' || Array.isArray(messages)) continue;
@@ -156,7 +157,7 @@ function normalize(raw: unknown): Store {
       if (!appId || !requests || typeof requests !== 'object' || Array.isArray(requests)) invalid();
       for (const [clientRequestId, value] of Object.entries(requests as Record<string, unknown>)) {
         // Echo evidence is best-effort and TTL-bounded: one unusable entry
-        // (empty key/chat ids, wrong shape) must not make pause/spoke state
+        // (empty key/chat ids, wrong shape) must not make the remaining evidence
         // unreadable for the whole process. Drop just that entry on read.
         if (!clientRequestId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
         const entry = value as Record<string, unknown>;
@@ -164,7 +165,10 @@ function normalize(raw: unknown): Store {
           || entry.chatIds.some(chatId => typeof chatId !== 'string' || !chatId.trim())
           || (entry.msgType !== 'text' && entry.msgType !== 'post' && entry.msgType !== 'interactive')
           || typeof entry.contentKey !== 'string'
-          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0) {
+          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0
+          || (entry.committed !== undefined && typeof entry.committed !== 'boolean')
+          || (entry.transactionId !== undefined && (typeof entry.transactionId !== 'string'
+            || !/^[A-Za-z0-9_-]{8,64}$/.test(entry.transactionId)))) {
           continue;
         }
         const chatIds = [...new Set<string>((entry.chatIds as string[]).map(chatId => chatId.trim()))];
@@ -190,18 +194,24 @@ function normalize(raw: unknown): Store {
           // A malformed alias map can never be used for identity matching.
           // Drop the whole entry rather than stripping aliases and keeping an
           // entry whose mention identity is unverifiable; the throw must not
-          // abort normalization of the remaining paused/outbox state.
+          // abort normalization of the remaining echo/outbox state.
           continue;
         }
+        const attemptId = typeof entry.attemptId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(entry.attemptId)
+          ? entry.attemptId
+          : undefined;
         (ownerOutbox[appId] ??= {})[clientRequestId] = {
           chatIds, msgType: entry.msgType as OwnerOutboundEntry['msgType'], contentKey: entry.contentKey as string,
           ...(owner ? { owner } : {}), ...(mentionAliases ? { mentionAliases } : {}),
           createdAt: entry.createdAt as number,
+          ...(attemptId ? { attemptId } : {}),
+          ...(typeof entry.committed === 'boolean' ? { committed: entry.committed as boolean } : {}),
+          ...(typeof entry.transactionId === 'string' ? { transactionId: entry.transactionId as string } : {}),
         };
       }
     }
   }
-  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages, ownerOutbox };
+  return { schemaVersion: 1, ownerMessages, ownerOutbox };
 }
 
 function readStore(): Store {
@@ -218,7 +228,8 @@ function readStore(): Store {
     const cached = lastValid.get(path);
     if (cached) return structuredClone(cached);
     // A cold process cannot prove that an existing malformed/unreadable store
-    // was unpaused. Fail the personal route instead of manufacturing EMPTY.
+    // contains no delivered echo evidence. Fail the personal route instead of
+    // manufacturing EMPTY and risking an owner-answer loop.
     throw new Error('personal_substitute_state_unavailable', { cause: error });
   }
 }
@@ -237,60 +248,6 @@ function mutate<T>(fn: (store: Store) => T, durable = false): T {
     writeStore(path, store, durable);
     return result;
   });
-}
-
-export function isPersonalSubstituteChatPaused(larkAppId: string, chatId: string): boolean {
-  return readStore().paused[larkAppId]?.includes(chatId) ?? false;
-}
-
-export function setPersonalSubstituteChatPaused(larkAppId: string, chatId: string, paused: boolean): void {
-  mutate(store => {
-    const chats = new Set(store.paused[larkAppId] ?? []);
-    if (paused) chats.add(chatId);
-    else chats.delete(chatId);
-    if (chats.size) store.paused[larkAppId] = [...chats].sort();
-    else delete store.paused[larkAppId];
-  });
-}
-
-/** Record the original event creation time (clamped to observation time), so a
- * durable replay of an old owner message cannot start a fresh silence window. */
-export function notePersonalSubstituteOwnerSpoke(
-  larkAppId: string,
-  chatId: string,
-  eventAt: number,
-  now = Date.now(),
-): void {
-  notePersonalSubstituteOwnerSpokeAliases(larkAppId, [chatId], eventAt, now);
-}
-
-/** Freeze every alias before one store mutation. A retry must never observe the
- * current event's timestamp on only a subset of its authenticated chat aliases. */
-export function notePersonalSubstituteOwnerSpokeAliases(
-  larkAppId: string,
-  chatIds: readonly string[],
-  eventAt: number,
-  now = Date.now(),
-): void {
-  const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
-  const chats = [...new Set(chatIds.filter(Boolean))];
-  if (chats.length === 0) return;
-  mutate(store => {
-    const byBot = store.ownerSpokeAt[larkAppId] ?? {};
-    for (const chatId of chats) {
-      if ((byBot[chatId] ?? -1) < at) byBot[chatId] = at;
-    }
-    const entries = Object.entries(byBot)
-      .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
-    if (entries.length) store.ownerSpokeAt[larkAppId] = Object.fromEntries(entries);
-    else delete store.ownerSpokeAt[larkAppId];
-  });
-}
-
-export function personalSubstituteOwnerSpokeAt(larkAppId: string, chatId: string): number | undefined {
-  return readStore().ownerSpokeAt[larkAppId]?.[chatId];
 }
 
 /** Persist the provider-returned message ID after a successful owner send. This
@@ -322,7 +279,9 @@ function persistPersonalSubstituteOwnerMessageAliases(
     if (clientRequestId) {
       const outbox = store.ownerOutbox[larkAppId];
       if (outbox) {
-        delete outbox[clientRequestId];
+        for (const key of Object.keys(outbox)) {
+          if (outboundKeyBelongsToRequest(key, clientRequestId)) delete outbox[key];
+        }
         if (Object.keys(outbox).length === 0) delete store.ownerOutbox[larkAppId];
       }
     }
@@ -613,42 +572,118 @@ export function notePersonalSubstituteOwnerOutbound(
   owner?: { openId?: string; unionId?: string },
   now = Date.now(),
   mentionAliases?: Record<string, readonly string[]>,
-): void {
-  // An entry with an empty key or no routable chat can never be matched later,
-  // and normalize() rejects such records — writing one would poison the whole
-  // store on the next cold read. Drop the evidence instead.
-  if (!larkAppId || !clientRequestId || !clientRequestId.trim()) return;
+  transactionId?: string,
+): OwnerOutboundRollbackHandle | undefined {
+  if (!larkAppId || !clientRequestId || !clientRequestId.trim()) return undefined;
   const normalizedChatIds = [...new Set(
     (chatIds ?? [])
       .filter((chatId): chatId is string => typeof chatId === 'string' && chatId.trim().length > 0)
       .map(chatId => chatId.trim()),
   )];
-  if (normalizedChatIds.length === 0) return;
+  if (normalizedChatIds.length === 0) return undefined;
   const card = msgType === 'interactive' ? personalCardEvidence(content, owner?.openId, normalizedChatIds) : undefined;
-  if (msgType === 'interactive' && !card) {
-    throw new Error('invalid_card_evidence');
-  }
+  if (msgType === 'interactive' && !card) throw new Error('invalid_card_evidence');
   const contentKey = card ?? ownerOutboundContentKey(msgType, content);
   const normalizedAliases = normalizeMentionAliases(mentionAliases);
+  const attemptId = randomBytes(8).toString('hex');
+  const currentStorePath = filePath();
+  const entryKey = outboundEntryKey(clientRequestId, attemptId);
+  const evictedEntries: Array<readonly [string, OwnerOutboundEntry]> = [];
+  const writtenEntry: OwnerOutboundEntry = {
+    chatIds: normalizedChatIds, msgType, contentKey,
+    ...(owner ? { owner } : {}), ...(normalizedAliases ? { mentionAliases: normalizedAliases } : {}),
+    createdAt: now,
+    attemptId,
+    committed: false,
+    ...(transactionId ? { transactionId } : {}),
+  };
+  prepareOwnerSendEvidenceTransaction(transactionId);
   mutate(store => {
-    const outbox = store.ownerOutbox[larkAppId] ?? {};
-    // Re-insert retries so equal-millisecond writes still have a durable newest
-    // order without adding another persisted sequence counter.
-    delete outbox[clientRequestId];
-    outbox[clientRequestId] = {
-      chatIds: normalizedChatIds, msgType, contentKey,
-      ...(owner ? { owner } : {}), ...(normalizedAliases ? { mentionAliases: normalizedAliases } : {}),
-      createdAt: now,
-    };
-    // Small fixed-size card digests must survive bursts of unrelated posts.
-    let cards = 0, others = 0;
-    const newestFirst = Object.entries(outbox).reverse()
-      .sort((a, b) => b[1].createdAt - a[1].createdAt)
-      .filter(([, entry]) => entry.msgType === 'interactive'
-        ? ++cards <= MAX_OWNER_MESSAGES_PER_BOT : ++others <= MAX_OWNER_OUTBOX_ENTRIES);
-    store.ownerOutbox[larkAppId] = Object.fromEntries(newestFirst.reverse());
-    if (card && !store.ownerOutbox[larkAppId][clientRequestId]) throw new Error('card_evidence_evicted');
+    const outbox = store.ownerOutbox[larkAppId] ??= {};
+    const limit = msgType === 'interactive' ? MAX_OWNER_MESSAGES_PER_BOT : MAX_OWNER_OUTBOX_ENTRIES;
+    const liveCount = Object.values(outbox)
+      .filter(entry => entry.msgType === msgType && entry.committed === false).length;
+    if (liveCount + 1 > limit) throw new Error('outbox_capacity_exceeded');
+    outbox[entryKey] = writtenEntry;
+
+    for (const interactive of [false, true]) {
+      const typeLimit = interactive ? MAX_OWNER_MESSAGES_PER_BOT : MAX_OWNER_OUTBOX_ENTRIES;
+      const entries = Object.entries(outbox)
+        .filter(([, entry]) => (entry.msgType === 'interactive') === interactive);
+      const live = entries.filter(([, entry]) => entry.committed === false);
+      const committed = entries.filter(([, entry]) => entry.committed !== false)
+        .reverse().sort((a, b) => b[1].createdAt - a[1].createdAt);
+      if (live.length > typeLimit) throw new Error('outbox_capacity_exceeded');
+      const kept = [...live, ...committed].slice(0, typeLimit);
+      const keptKeys = new Set(kept.map(([key]) => key));
+      if (!interactive) {
+        for (const [key, entry] of committed) {
+          if (!keptKeys.has(key)) evictedEntries.push([key, structuredClone(entry)]);
+        }
+      }
+      for (const [key] of entries) delete outbox[key];
+      for (const [key, entry] of kept.reverse()) outbox[key] = entry;
+    }
+    if (outbox[entryKey]?.attemptId !== attemptId) throw new Error('outbox_capacity_exceeded');
   }, !!card);
+  return {
+    larkAppId,
+    clientRequestId,
+    attemptId,
+    storePath: currentStorePath,
+    entryKey,
+    entry: structuredClone(writtenEntry),
+    ...(evictedEntries.length > 0 ? { evictedEntries } : {}),
+  };
+}
+
+/** Persist the committed-before-POST marker. False means the caller must not POST. */
+export function commitPersonalSubstituteOwnerOutbound(
+  handle: OwnerOutboundRollbackHandle | undefined,
+): boolean {
+  if (!handle) return true;
+  try {
+    if (!existsSync(handle.storePath)) return false;
+    withFileLockSync(handle.storePath, () => {
+      const store = readStore();
+      const current = store.ownerOutbox[handle.larkAppId]?.[handle.entryKey];
+      if (!current || current.attemptId !== handle.attemptId) throw new Error('outbox_attempt_missing');
+      current.committed = true;
+      writeStore(handle.storePath, store, handle.entry.msgType === 'interactive');
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Delete only this attempt and restore committed entries evicted by its admission. */
+export function rollbackPersonalSubstituteOwnerOutbound(
+  handle: OwnerOutboundRollbackHandle | undefined,
+  now = Date.now(),
+): void {
+  if (!handle) return;
+  try {
+    const path = handle.storePath;
+    if (!existsSync(path)) return;
+    withFileLockSync(path, () => {
+      const store = readStore();
+      const outbox = store.ownerOutbox[handle.larkAppId] ??= {};
+      if (outbox[handle.entryKey]?.attemptId === handle.attemptId) delete outbox[handle.entryKey];
+      let nonCardCount = Object.values(outbox).filter(e => e.msgType !== 'interactive').length;
+      for (const [evKey, evEntry] of handle.evictedEntries ?? []) {
+        if (nonCardCount >= MAX_OWNER_OUTBOX_ENTRIES) break;
+        if (outbox[evKey]) continue;
+        if (now - evEntry.createdAt > OWNER_OUTBOX_EVENT_WINDOW_MS) continue;
+        outbox[evKey] = structuredClone(evEntry);
+        nonCardCount += 1;
+      }
+      if (Object.keys(outbox).length === 0) delete store.ownerOutbox[handle.larkAppId];
+      writeStore(path, store, false);
+    });
+  } catch {
+    // Best-effort cleanup must never mask the primary pre-POST failure.
+  }
 }
 
 type EchoMessage = {
@@ -668,7 +703,9 @@ export function personalCardEchoStatus(
   const eventAt = Number(message.create_time);
   if (!Number.isSafeInteger(eventAt) || eventAt < 0) return;
   const candidates = Object.entries(readStore().ownerOutbox[larkAppId] ?? {}).filter(([, entry]) =>
-    entry.msgType === 'interactive' && entry.owner?.openId === owner && entry.chatIds.includes(message.chat_id)
+    entry.committed !== false
+    && isOwnerSendEvidenceTransactionCommitted(entry.transactionId)
+    && entry.msgType === 'interactive' && entry.owner?.openId === owner && entry.chatIds.includes(message.chat_id)
     && eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
     && eventAt - entry.createdAt <= OWNER_OUTBOX_EVENT_WINDOW_MS);
   if (!candidates.length) return;
@@ -680,7 +717,7 @@ export function personalCardEchoStatus(
     })) return 'match';
     if (actual?.layout) return;
   } catch { /* An opaque WS envelope may still have a readable user_dsl. */ }
-  return { pending: candidates.flatMap(([id]) => activeCardPosts.get(activeCardKey(larkAppId, id)) ?? []) };
+  return { pending: candidates.flatMap(([id]) => activeCardPosts.get(activeCardKey(larkAppId, outboundRequestIdForKey(id))) ?? []) };
 }
 
 /** Match an inbound echo against a frozen pre-POST body and aliases, before any
@@ -700,7 +737,9 @@ export function isPersonalSubstituteOwnerOutboundEcho(
     const openId = sender.sender_id?.open_id;
     const unionId = sender.sender_id?.union_id;
     return Object.values(readStore().ownerOutbox[larkAppId] ?? {}).some(entry =>
-      entry.msgType === msgType && eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
+      entry.committed !== false
+      && isOwnerSendEvidenceTransactionCommitted(entry.transactionId)
+      && entry.msgType === msgType && eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
       && eventAt - entry.createdAt <= OWNER_OUTBOX_EVENT_WINDOW_MS
       && entry.chatIds.includes(message.chat_id)
       && ownerOutboundStoredContentMatches(entry.contentKey, inbound, entry.mentionAliases)
