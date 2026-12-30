@@ -31,6 +31,7 @@ import {
   parseScheduledTurnId,
   readScheduledTaskFromAuthority,
 } from '../src/core/scheduled-turn-provenance.js';
+import { noteManagedTurnPublication } from '../src/core/managed-turn-epoch.js';
 import * as realScheduler from '../src/core/scheduler.js';
 import { parseSchedule } from '../src/core/scheduler.js';
 import { config } from '../src/config.js';
@@ -1619,6 +1620,7 @@ it('creates after same-turn revoke/republication without reviving the busy hint'
     currentGatewayCallerOpenId: (ds: any, turnId: string) => pickTurnReplyTarget(ds.session, turnId)?.senderOpenId,
     currentTurnProcessIdentities: () => undefined,
     noteTurnDispatchAttempt: vi.fn(), ensureAutomaticTaskContinuationLease: vi.fn(),
+    noteManagedTurnPublication,
     sessionController: undefined,
   };
   const dispatch = new Function('scope', 'msg', `with (scope) { ${ipcCode} }`);

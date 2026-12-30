@@ -1,3 +1,5 @@
+export const FEEDBACK_FOOTER_PLACEMENT_CAPABILITY = 'feedback_footer_placement_v1';
+
 export interface PostgresTarget {
   host: string;
   port: number;

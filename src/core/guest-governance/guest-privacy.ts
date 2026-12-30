@@ -8,7 +8,7 @@ const directories = [
   '.config', '.local/share', '.local/state',
   '.bytedcli', '.cache/bytedcli', '.lark-cli', '.flux', '.flux-*',
   '.ssh', '.gnupg', '.aws', '.kube', '.docker', '.claude', '.codex', '.gemini', '.trae',
-  '.linbo', '.cache/linbo', 'Documents/Linbo/Home', '.doubao-cli', '.botmux', '.orca',
+  '.linbo', '.cache/linbo', 'Documents/Linbo/Home', '.ark-agent-loop', '.arkcli-bytecloud', '.doubao-cli', '.botmux', '.orca',
   '.kaboo-cli', '.agents', '.local/bin', '.local/lib', '.pi', '.omp', '.dsh',
 ];
 const files = [

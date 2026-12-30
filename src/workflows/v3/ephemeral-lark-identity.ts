@@ -12,6 +12,7 @@ import type { DaemonSession } from '../../core/types.js';
 import type { Session, WorkerToDaemon } from '../../types.js';
 import { snapshotProcessIdentities } from '../../core/current-actor-attestation.js';
 import { sessionIdentityBinDir } from '../../core/cli-identity.js';
+import { noteManagedTurnPublication } from '../../core/managed-turn-epoch.js';
 import { cleanupLarkToolBinding, resolveLarkToolDataDir } from '../../core/lark-tool-binding.js';
 import type { BackendType } from '../../adapters/backend/types.js';
 import type { WorkerHandle } from '../shared/worker-process.js';
@@ -165,6 +166,7 @@ export function registerV3EphemeralLarkIdentity(input: {
             ...(event.cliPid !== undefined ? { cliPid: event.cliPid } : {}),
             ...(event.cliProcStart !== undefined ? { cliProcStart: event.cliProcStart } : {}),
             ...(event.cliSpawnGeneration !== undefined ? { cliSpawnGeneration: event.cliSpawnGeneration } : {}),
+            ...(event.nativeWakeOwnerlessFence === true ? { nativeWakeOwnerlessFence: true as const } : {}),
             ...(event.enginePid !== undefined ? { enginePid: event.enginePid } : {}),
             ...(event.engineProcStart !== undefined ? { engineProcStart: event.engineProcStart } : {}),
             workerGeneration: input.workerGeneration,
@@ -188,6 +190,7 @@ export function registerV3EphemeralLarkIdentity(input: {
           const previous = ds.managedTurnOrigin;
           const sameExecution = previous?.turnId === input.attemptId && previous.capability === event.capability;
           const preexistingProcessIdentities = processSnapshot(sameExecution);
+          noteManagedTurnPublication(ds, event);
           ds.managedTurnOrigin = {
             capability: event.capability,
             turnId: input.attemptId,

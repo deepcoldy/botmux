@@ -1213,14 +1213,16 @@ function gate(over: Partial<AutoCompactEligibilitySnapshot> = {}): AutoCompactEl
 }
 
 describe('idle auto-compact with long-running background tasks', () => {
-  it('a watcher shell running for hours does not hold it back; the threshold gate still waits for it', () => {
+  it('a watcher shell running for hours does not hold it back; neither does the threshold gate', () => {
     // A CI / release watcher launched with run_in_background: the main turn
     // ended, the worker reports backgroundTasks on every frame.
     const ds = makeDs('bg000001', { enabled: true });
     edge(ds, 'idle', T0);
     const watching = gate({ backgroundTaskCount: 2 });
     const h = harness({ blockers: () => autoCompactBlockers(watching) });
-    expect(isAutoCompactEligible(watching)).toBe(false);
+    // The threshold compact tolerates the same exclusion: /compact rewrites
+    // the conversation, the watcher keeps running in the CLI process.
+    expect(isAutoCompactEligible(watching)).toBe(true);
     expect(h.sweepAt([ds], T0 + 54 * MIN)).toBe(0);
     expect(h.sweepAt([ds], T0 + 55 * MIN)).toBe(1);
   });

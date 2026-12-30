@@ -18454,6 +18454,12 @@ async function cmdSend(
     && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
     feedbackPolicy = undefined;
   }
+  if (feedbackPolicy?.buttonPlacement === 'footer' && effectiveResponseKind === 'final') {
+    const { gateFeedbackFooterPlacement } = await import('./services/feedback-footer-placement.js');
+    const gated = await gateFeedbackFooterPlacement({ dataDir: resolveDataDir(), policy: feedbackPolicy });
+    feedbackPolicy = gated.policy;
+    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认页脚内联能力（${gated.reason}），本次已降级为独立反馈行；Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程`);
+  }
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
   const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
@@ -19972,7 +19978,9 @@ async function cmdSend(
           ...(completionProposalRecord
             ? { completionProposal: buildCompletionProposalElement(completionProposalRecord) }
             : {}),
-          ...(feedbackPolicy ? { feedback: buildFeedbackElement(feedbackPolicy) } : {}),
+          ...(feedbackPolicy
+            ? { feedback: buildFeedbackElement(feedbackPolicy), feedbackPlacement: feedbackPolicy.buttonPlacement }
+            : {}),
         });
       }
       if (feedbackPolicy && effectiveResponseKind === 'final') {
@@ -27710,6 +27718,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
   else if (__entrySubcommand === 'onlyloops-runner') await import('./onlyloops-runner.js');
   else if (__entrySubcommand === 'linbo-runner') await import('./linbo-runner.js');
+  else if (__entrySubcommand === 'arkloop-runner') await import('./arkloop-runner.js');
   else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');

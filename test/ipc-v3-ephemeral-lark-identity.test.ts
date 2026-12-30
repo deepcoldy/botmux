@@ -12,6 +12,10 @@ import * as tokens from '../src/utils/user-token.js';
 import { config } from '../src/config.js';
 import { prepareLarkToolEnv, larkToolBindingPath, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { sessionIdentityBinDir } from '../src/core/cli-identity.js';
+import * as attestation from '../src/core/current-actor-attestation.js';
+import { managedTurnEpochValue } from '../src/core/managed-turn-epoch.js';
+import { NATIVE_WAKE_CLAIM_RETRY_MS } from '../src/services/claude-native-wake.js';
+import { fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { syntheticSessionUuid, type WorkerHandle } from '../src/workflows/shared/worker-process.js';
 import {
@@ -595,6 +599,55 @@ describe('v3 ephemeral lark-tool IPC identity', () => {
     // prior registration was torn down. A leaked map entry would make this throw.
     expect(() => register('ou_sender')).not.toThrow();
     expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin?.callerOpenId).toBe('ou_sender');
+  });
+
+  it('delivers an ownerless native wake through the v3 registry and worker ACK', async () => {
+    const worker = Object.assign(new EventEmitter(), {
+      pid: process.pid, connected: true, killed: false,
+      send: vi.fn((message: any, callback?: (error: Error | null) => void) => {
+        if (message.nativeWake) worker.emit('message', {
+          type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
+        });
+        callback?.(null);
+        return true;
+      }),
+    }) as any;
+    registration = registerV3EphemeralLarkIdentity({
+      dataDir: dir, sessionId, runId, attemptId, worker, workerGeneration: 1, backendType: 'tmux',
+      botSnapshot: { larkAppId: 'cli_bound', cliId: 'claude-code', workingDir: dir },
+      chatBinding: { larkAppId: 'cli_bound', chatId: 'oc_chat', chatType: 'group', rootMessageId: 'om_root', ownerOpenId: 'ou_sender' },
+    });
+    registration.update({
+      type: 'local_process_attestation', backendType: 'tmux', credentialIsolated: false,
+      cliPid: process.pid, cliProcStart, cliSpawnGeneration: 1, nativeWakeOwnerlessFence: true,
+    });
+    registration.update({ type: 'managed_turn_origin', sessionId, capability: 'worker-capability', turnId: attemptId });
+    registration.update({ type: 'managed_turn_origin_revoked', sessionId, capability: 'worker-capability', turnId: attemptId });
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({ ok: true, peer: { pid: 4242, procStart: '1' } } as any);
+    vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockImplementation(() => findV3EphemeralLarkIdentity(sessionId)!);
+
+    const prompt = '<task-notification>\n<task-id>task-v3</task-id>\n<status>completed</status>';
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/${sessionId}/prompt-ctx/claim`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
+        fingerprint: fingerprintPromptText(prompt), prefix: prefixOf(prompt), nativeWakeTaskIds: ['task-v3'],
+        nativeWakeRequestId: 'c'.repeat(32), nativeWakeDeadlineAt: Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS,
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(worker.send).toHaveBeenCalledTimes(1);
+    expect(worker.send.mock.calls[0][0].nativeWake).toMatchObject({ taskIds: ['task-v3'], ownerlessAdmission: true });
+    expect(managedTurnEpochValue(findV3EphemeralLarkIdentity(sessionId)!)).toBe(1);
+  });
+
+  it('preserves the ownerless fence and advances the epoch for an accepted publication', () => {
+    register('ou_sender');
+    registration!.update({
+      type: 'local_process_attestation', backendType: 'pty', credentialIsolated: false,
+      cliPid: process.pid, cliProcStart, cliSpawnGeneration: 1, nativeWakeOwnerlessFence: true,
+    });
+    expect(findV3EphemeralLarkIdentity(sessionId)?.localProcessAttestation?.nativeWakeOwnerlessFence).toBe(true);
+    expect(managedTurnEpochValue(findV3EphemeralLarkIdentity(sessionId)!)).toBe(1);
   });
 
   it('fails closed for a hosted user call without current-turn process proof', async () => {

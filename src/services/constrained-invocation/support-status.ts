@@ -52,4 +52,5 @@ export const modelOnlyAssessments: Readonly<Record<CliId, ModelOnlyAssessment>> 
   codebuddy: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 CodeBuddy Code TUI；原生 -p 有 --tools ""（关闭全部内置工具）、--strict-mcp-config 与 --setting-sources，但插件、技能与登录态隔离尚未验证。' },
   onlyloops: { group: 'native-acp', status: 'verification_required', reason: 'onlyloops_model_only_isolation_unverified', detail: '本地适配器通过 ACP v1（onlyloops acp）运行完整 Agent 循环；尚未验证空工具及独立认证的 model-only 契约。' },
   linbo: { group: 'native-print', status: 'verification_required', reason: 'linbo_model_only_isolation_unverified', detail: '本地适配器通过 print/json（linbo -p - --json）运行完整 Agent 循环；尚未验证空工具及独立认证的 model-only 契约。' },
+  arkloop: { group: 'native-acp', status: 'verification_required', reason: 'arkloop_model_only_isolation_unverified', detail: '本地适配器通过 ACP v1（arkloop acp）运行完整 Agent 循环；尚未验证空工具及独立认证的 model-only 契约。' },
 };
