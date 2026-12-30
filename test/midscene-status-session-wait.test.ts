@@ -78,6 +78,29 @@ describe('status session reply recovery', () => {
     await assertion;
     expect(reopen).toHaveBeenCalledOnce();
   });
+
+  it('restores topic focus after reopening before reading the reply', async () => {
+    vi.useFakeTimers();
+    let text = `/status\nSession: ${OLD_SESSION}\nStatus: 等待中`;
+    const page = pageWithText(() => text);
+    const events: string[] = [];
+    const reopen = vi.fn(async () => {
+      events.push('reopen');
+      text = `/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
+    });
+    const refocus = vi.fn(async () => {
+      events.push('refocus');
+    });
+    const waiting = waitForNewStatusSession(
+      page, new Set([OLD_SESSION]), 60_000, reopen, undefined, refocus,
+    );
+    const assertion = expect(waiting).resolves.toBe(NEW_SESSION);
+    await vi.advanceTimersByTimeAsync(60_001);
+    await assertion;
+    const reopenAt = events.lastIndexOf('reopen');
+    expect(reopenAt).toBeGreaterThanOrEqual(0);
+    expect(events[reopenAt + 1]).toBe('refocus');
+  });
 });
 
 // The topic scope walker is an in-page string evaluated by Playwright. Calling
@@ -1176,6 +1199,43 @@ if (hasChromium) {
         await expect(
           waitForNewStatusSession(page, new Set([HISTORICAL_SESSION]), 1_000, undefined, ROOT_MESSAGE),
         ).rejects.toThrow(/No \/status reply with a new session id/);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('re-establishes a blurred current composer during polling', async () => {
+      const page = await openPage(`
+        <div id="main">
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+      // Model a Feishu rerender moving activeElement away after the send.
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
+      const refocus = vi.fn(async () => {
+        await page.evaluate(() => {
+          document.querySelector<HTMLElement>('#sidePanel [contenteditable="true"]')
+            ?.focus({ preventScroll: true });
+        });
+      });
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set([HISTORICAL_SESSION]), 5_000, undefined, ROOT_MESSAGE, refocus),
+        ).resolves.toBe(NEW_SESSION);
+        expect(refocus).toHaveBeenCalled();
       } finally {
         await page.close();
       }

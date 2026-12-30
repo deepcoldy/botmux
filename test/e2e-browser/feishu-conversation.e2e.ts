@@ -31,6 +31,7 @@ import {
   replyAfterCommand,
   scrollThreadToBottom,
   scrollConversation,
+  topicReplyFocus,
 } from './helpers.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
 
@@ -418,6 +419,9 @@ async function readStatusTopicText(page: Page, rootMessage: string): Promise<str
  * view reopens through awaitCommandReply without relaxing that exact-id rule.
  * When rootMessage is present, the echo and UUID must also belong to that
  * probe's own topic, not a hidden or unrelated /status conversation.
+ * `refocus` restores the same topic composer used to send the command after a
+ * rerender, new-message click or reopen; without it a lost-focus tie stays
+ * fail closed rather than falling back to a background panel.
  */
 export async function waitForNewStatusSession(
   page: Page,
@@ -425,12 +429,25 @@ export async function waitForNewStatusSession(
   timeoutMs = 60_000,
   reopen?: () => Promise<void>,
   rootMessage?: string,
+  refocus?: () => Promise<void>,
 ): Promise<string> {
+  const nudge = async () => {
+    await scrollConversation(page);
+    // Feishu may rerender or move focus to a new-message pill while polling.
+    // Reuse the exact topic-composer focus path that sent the command instead
+    // of assuming the activeElement survives until the answer is read.
+    await refocus?.();
+  };
+  const reopenAndRefocus = reopen && refocus ? async () => {
+    await reopen();
+    // awaitCommandReply reads immediately after reopen; restore ownership first.
+    await refocus();
+  } : reopen;
   const match = await awaitCommandReply(
     {
       read: () => rootMessage ? readStatusTopicText(page, rootMessage) : page.locator('body').innerText(),
-      nudge: () => scrollConversation(page),
-      reopen,
+      nudge,
+      reopen: reopenAndRefocus,
       isPageClosed: () => page.isClosed(),
       now: () => Date.now(),
       sleep: (ms) => page.waitForTimeout(ms),
@@ -517,10 +534,11 @@ export function registerMidsceneSuites(): void {
       const first = followUpMessage('cmd');
       await startTopic(live, first);
       const reopen = reopenTopic(agent, page, first);
+      const refocus = topicReplyFocus(page, agent);
 
       const seen = await visibleStatusSessions(page);
       await typeThreadReply(agent, page, '/status');
-      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen, first);
+      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen, first, refocus);
       // An idle CLI may be suspended between turns, so a live session reports
       // either state; what /close must change is the session id.
       await expectStatusLine(page, liveSession, ['运行中', '等待中']);
@@ -538,7 +556,7 @@ export function registerMidsceneSuites(): void {
       // started a CLI: a different id, and 「等待中」 instead of 「运行中」.
       await typeThreadReply(agent, page, '/status');
       // A new id alone proves the closed session no longer owns the topic.
-      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen, first);
+      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen, first, refocus);
       await expectStatusLine(page, placeholder, ['等待中']);
 
       // Close the placeholder too so the topic leaves no session behind.
