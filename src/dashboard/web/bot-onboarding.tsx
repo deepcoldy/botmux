@@ -212,11 +212,9 @@ function defaultFormState(): OnboardingFormState {
 export function isOnboardingSubmitDisabled(
   submitting: boolean,
   sessionMode: 'checking' | 'reuse' | 'qr',
-  connection: 'feishu' | 'manual' | 'local' = 'feishu',
+  connection: OnboardingFormState['connection'] | 'wecom' = 'feishu',
 ): boolean {
-  if (submitting) return true;
-  if (connection === 'local' || connection === 'manual') return false;
-  return sessionMode === 'checking';
+  return submitting || (connection === 'feishu' && sessionMode === 'checking');
 }
 
 /**
@@ -920,7 +918,15 @@ function OnboardingForm(props: {
   const [showSecret, setShowSecret] = useState(false);
   const [existingApps, setExistingApps] = useState<Array<{ clientId: string; name: string; description?: string }>>([]);
   const [existingAppsError, setExistingAppsError] = useState('');
-  const appSource = props.form.appSource;
+  // 切到企业微信时保留飞书表单草稿，但不能沿用飞书的接入方式。
+  const effectiveConnection = props.platform === 'wecom' ? 'wecom'
+    : props.form.connection === 'local' && props.allowLocal ? 'local'
+    : props.form.connection === 'manual' && props.allowManual ? 'manual'
+    : 'feishu';
+  const wecom = effectiveConnection === 'wecom';
+  const local = effectiveConnection === 'local';
+  const manual = effectiveConnection === 'manual';
+  const appSource = effectiveConnection === 'feishu' ? props.form.appSource : undefined;
   const webSessionStatus = props.cliState.webSession.status;
   useEffect(() => {
     if (appSource !== 'existing' || webSessionStatus !== 'ready') {
@@ -1026,11 +1032,6 @@ function OnboardingForm(props: {
     { value: 'hosted', label: t('botOnboarding.accessModeHosted') },
     { value: 'direct', label: t('botOnboarding.accessModeDirect') },
   ];
-  // 企业微信流程不用飞书的接入方式：本地 / 手动都按「否」算，下面飞书专属的字段都不出现。
-  const wecom = props.platform === 'wecom';
-  const local = !wecom && props.form.connection === 'local' && props.allowLocal;
-  const manual = !wecom && props.form.connection === 'manual' && props.allowManual;
-  const effectiveConnection: OnboardingFormState['connection'] = local ? 'local' : manual ? 'manual' : 'feishu';
 
   return (
     <form id="onboarding-form" className="onboarding-form" onSubmit={props.onSubmit}>
@@ -1082,7 +1083,7 @@ function OnboardingForm(props: {
           </div>
         </>
       ) : null}
-      {effectiveConnection === 'feishu' ? <div className="onboarding-session" aria-live="polite" hidden={wecom}>
+      {effectiveConnection === 'feishu' ? <div className="onboarding-session" aria-live="polite">
         {props.sessionMode === 'checking' ? (
           <p>{t('botOnboarding.sessionChecking')}</p>
         ) : props.cliState.webSession.status === 'ready' ? (
@@ -1119,7 +1120,7 @@ function OnboardingForm(props: {
           </div>
         )}
       </div> : null}
-      {effectiveConnection === 'feishu' && props.form.appSource === 'existing' ? (
+      {appSource === 'existing' ? (
         <label className="onboarding-field">
           <span>{t('botOnboarding.existingAppLabel')}</span>
           <input
@@ -1297,7 +1298,7 @@ function OnboardingForm(props: {
           />
         </div>
       ) : null}
-      {effectiveConnection === 'feishu' && !wecom ? (
+      {effectiveConnection === 'feishu' ? (
         <label className="onboarding-field onboarding-checkbox">
           <span className="onboarding-checkbox-row">
             <input
@@ -1362,7 +1363,7 @@ function OnboardingForm(props: {
           // form never blocks the dashboard event loop on shell rc files. It is
           // a useful warning, not an authoritative gate: submit runs the full
           // shell-aware server check and returns cli_not_found when necessary.
-          disabled={isOnboardingSubmitDisabled(props.submitting, wecom ? 'qr' : props.sessionMode, effectiveConnection)}
+          disabled={isOnboardingSubmitDisabled(props.submitting, props.sessionMode, effectiveConnection)}
         >
           {props.submitting
             ? (local
