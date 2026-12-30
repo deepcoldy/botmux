@@ -2181,6 +2181,57 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ enabled: false, ownerSendSignature: '' });
   });
 
+  it('persists blank done emoji as explicit disable, trims valid codes, resets on null, and rejects invalid values', async () => {
+    const disableDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        personalSubstitute: { enabled: false, nativeP2pReactionEmoji: 'OnIt', nativeP2pDoneReactionEmoji: 'THUMBSUP' },
+      })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { nativeP2pDoneReactionEmoji: '' },
+    }, disableDeps)).ok).toBe(true);
+    expect(composedLockedBlock(disableDeps, 'personalSubstitute')).toEqual({
+      enabled: false,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: '',
+    });
+
+    const resetDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        personalSubstitute: { enabled: false, nativeP2pReactionEmoji: 'OnIt', nativeP2pDoneReactionEmoji: '' },
+      })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { nativeP2pReactionEmoji: null, nativeP2pDoneReactionEmoji: null },
+    }, resetDeps)).ok).toBe(true);
+    const resetBlock = composedLockedBlock(resetDeps, 'personalSubstitute');
+    expect(resetBlock).toEqual({ enabled: false });
+    expect(resetBlock).not.toHaveProperty('nativeP2pReactionEmoji');
+    expect(resetBlock).not.toHaveProperty('nativeP2pDoneReactionEmoji');
+
+    const trimDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: { enabled: false } })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { nativeP2pDoneReactionEmoji: ' CheckMark ' },
+    }, trimDeps)).ok).toBe(true);
+    expect(composedLockedBlock(trimDeps, 'personalSubstitute')).toEqual({
+      enabled: false,
+      nativeP2pDoneReactionEmoji: 'CheckMark',
+    });
+
+    const invalidDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: { enabled: false } })),
+    });
+    expect(await applySettingsWrite({
+      personalSubstitute: { nativeP2pDoneReactionEmoji: 'bad emoji' },
+    }, invalidDeps)).toEqual({
+      ok: false,
+      error: 'invalid_personalSubstitute_nativeP2pDoneReactionEmoji',
+    });
+    expect(invalidDeps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+  });
+
   it('surfaces target validation errors and supports a disabled target clear', async () => {
     const validatePersonalSubstituteTarget = vi.fn(async () => ({ ok: false as const, error: 'personalSubstitute_target_unknown' }));
     const deps = makeDeps({ validatePersonalSubstituteTarget });

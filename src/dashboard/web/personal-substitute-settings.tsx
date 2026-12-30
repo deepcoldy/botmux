@@ -69,7 +69,7 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'nativeGroupEpoch' | 'inboundTransport' | 'dmReplyMode' | 'effectiveGuestToolPolicy' | 'legacyUniqueOwnerRequired'
+  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'nativeGroupEpoch' | 'inboundTransport' | 'dmReplyMode' | 'effectiveGuestToolPolicy' | 'legacyUniqueOwnerRequired' | 'nativeP2pDoneReactionEmoji'
 >> & {
   dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
   inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'];

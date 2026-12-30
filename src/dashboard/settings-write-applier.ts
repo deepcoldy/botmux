@@ -437,6 +437,8 @@ export type ApplySettingsWriteError =
   | 'invalid_personalSubstitute_dmReplyMode'
   | 'invalid_personalSubstitute_progressReminderSec'
   | 'invalid_personalSubstitute_replyFormat'
+  | 'invalid_personalSubstitute_nativeP2pReactionEmoji'
+  | 'invalid_personalSubstitute_nativeP2pDoneReactionEmoji'
   | 'personalSubstitute_self_chat_signature_required'
   | 'personalSubstitute_unprefixed_internal_required'
   | 'invalid_codexNotifier_enabled'

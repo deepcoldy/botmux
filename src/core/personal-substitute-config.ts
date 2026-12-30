@@ -17,6 +17,35 @@ export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
 export const DEFAULT_NATIVE_P2P_REACTION_EMOJI = 'Get';
+export const DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI = 'DONE';
+export const PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE = /^[A-Za-z0-9_]{1,128}$/;
+
+export interface ResolvedPersonalSubstituteReactionConfig {
+  enabled: boolean;
+  processingEmoji: string;
+  /** `null` when explicitly disabled with `""`; defaults to `'DONE'` when omitted. */
+  doneEmoji: string | null;
+}
+
+/** Resolve unified personal-substitute status reaction config.
+ * - Omitted `nativeP2pReactionReceipts` defaults to `true`.
+ * - Omitted `nativeP2pReactionEmoji` defaults to `'Get'`.
+ * - Omitted `nativeP2pDoneReactionEmoji` defaults to `'DONE'` (zero-migration upgrade);
+ *   explicit empty string `""` maps to `doneEmoji: null` (processing-only). */
+export function resolvePersonalSubstituteReactionConfig(
+  config?: Pick<
+    PersonalSubstituteGlobalConfig,
+    'nativeP2pReactionReceipts' | 'nativeP2pReactionEmoji' | 'nativeP2pDoneReactionEmoji'
+  >,
+): ResolvedPersonalSubstituteReactionConfig {
+  const enabled = config?.nativeP2pReactionReceipts !== false;
+  const processingEmoji = config?.nativeP2pReactionEmoji?.trim() || DEFAULT_NATIVE_P2P_REACTION_EMOJI;
+  const rawDone = config?.nativeP2pDoneReactionEmoji;
+  const doneEmoji = rawDone === undefined
+    ? DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI
+    : (rawDone.trim() || null);
+  return { enabled, processingEmoji, doneEmoji };
+}
 
 /** Effective trigger tokens for storage projection and runtime admission.
  * An explicit empty list is a supported "no prefix" policy and must survive
@@ -224,9 +253,12 @@ export interface PersonalSubstituteGlobalConfig {
   nativeP2pEpoch?: number;
   /** Independent group activation generation, advanced on both group edges. */
   nativeGroupEpoch?: number;
-  /** Default ON for active native P2P; never enables the poller by itself. */
+  /** Default ON for personal-substitute status reactions across all scenes; never enables polling by itself. */
   nativeP2pReactionReceipts?: boolean;
   nativeP2pReactionEmoji?: string;
+  /** Done reaction emoji after confirmed final delivery. Omitted defaults to
+   * `'DONE'`; explicit empty string `""` disables the done reaction. */
+  nativeP2pDoneReactionEmoji?: string;
   keywords?: string[];
   trustedSenderOpenIds?: string[];
   ignoredSenderOpenIds?: string[];
@@ -254,7 +286,7 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode',
   'replyFormat', 'progressReminderSec', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix',
-  'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'keywords',
+  'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeGroupEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'nativeP2pDoneReactionEmoji', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
   'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
   'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'legacyUniqueOwnerRequired',
@@ -397,9 +429,14 @@ export function normalizePersonalSubstituteConfig(
       });
   }
   read('nativeP2pReactionEmoji', typeof input.nativeP2pReactionEmoji === 'string'
-    && /^[A-Za-z0-9_]{1,128}$/.test(input.nativeP2pReactionEmoji.trim())
+    && PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(input.nativeP2pReactionEmoji.trim())
     ? input.nativeP2pReactionEmoji.trim() : undefined,
   value => { out.nativeP2pReactionEmoji = value; });
+  read('nativeP2pDoneReactionEmoji', typeof input.nativeP2pDoneReactionEmoji === 'string'
+    && (input.nativeP2pDoneReactionEmoji.trim() === ''
+      || PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(input.nativeP2pDoneReactionEmoji.trim()))
+    ? input.nativeP2pDoneReactionEmoji.trim() : undefined,
+  value => { out.nativeP2pDoneReactionEmoji = value; });
   for (const key of ['nativeP2pEpoch', 'nativeGroupEpoch'] as const) {
     read(key, typeof input[key] === 'number'
       && Number.isSafeInteger(input[key]) && (input[key] as number) >= 0

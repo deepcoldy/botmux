@@ -50,7 +50,7 @@ vi.mock('../src/core/turn-cli-identity.js', async () => {
 });
 
 import { personalSubstituteReactions } from '../src/core/personal-substitute-reactions.js';
-import * as bridgeGateway from '../src/core/plugins/im-user-bridge/gateway.js';
+import * as ownerBotUserSend from '../src/core/owner-bot-user-send.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
@@ -678,27 +678,36 @@ describe('turn reaction screen_update behavioral gate', () => {
     const worker = makeFakeWorker();
     const ds = makeDs({ session, worker, workerPort: 9999 });
     const turnId = 'om_personal_' + status;
-    const react = vi.fn(async (_platform, _payload, opts) => {
-      opts.onDispatch?.();
-      return { ok: true, pluginId: 'fixture', reactionId: 'rx_created' };
+    const ops: Array<[string, string]> = [];
+    const addSpy = vi.spyOn(ownerBotUserSend, 'addOwnerReactionViaPrivateBot').mockImplementation(async input => {
+      ops.push(['add', input.emojiType]);
+      return { ok: true, reactionId: 'rx_created' };
     });
-    const gateway = vi.spyOn(bridgeGateway, 'createImUserBridgeGateway').mockReturnValue({ react } as unknown as bridgeGateway.ImUserBridgeGateway);
+    const delSpy = vi.spyOn(ownerBotUserSend, 'deleteOwnerReactionViaPrivateBot').mockImplementation(async input => {
+      ops.push(['remove', input.reactionId]);
+      return { ok: true };
+    });
     try {
       __testOnly_setupWorkerHandlers(ds, worker);
       personalSubstituteReactions.begin(APP, ds.chatId, turnId, {
-        personal: true, transport: 'platform', personalBridge: { providerChatId: ds.chatId, source: {
-          chatType: 'group', messageId: turnId, internal: true, reactionPluginId: 'fixture',
-        } },
+        personal: true,
+        transport: 'platform',
+        personalOwner: { openId: 'ou_owner_fixture' },
+        personalBridge: {
+          providerChatId: ds.chatId,
+          source: { chatType: 'group', messageId: turnId, internal: true },
+        },
       }, session.sessionId);
       await flush();
       worker.emit('message', { type: 'turn_terminal', sessionId: session.sessionId, turnId, status });
       await flush();
-      expect(react.mock.calls.map(([, p]) => [p.action, p.emojiType, p.reactionId])).toEqual([
-        ['add', 'OnIt', undefined], ['remove', 'OnIt', 'rx_created'],
-      ]);
+      expect(ops).toEqual([['add', 'Get'], ['remove', 'rx_created']]);
       expect(mocks.addReaction).not.toHaveBeenCalled();
       expect(mocks.removeReaction).not.toHaveBeenCalled();
-    } finally { gateway.mockRestore(); }
+    } finally {
+      addSpy.mockRestore();
+      delSpy.mockRestore();
+    }
   });
 
   it('delivered partial output never becomes DONE', async () => {

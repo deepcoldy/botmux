@@ -606,7 +606,7 @@ import {
 } from './services/vc-meeting-im-reply.js';
 import { recordVcMeetingListenerMessage } from './services/vc-meeting-listener-message-store.js';
 import { isValidPluginId, normalizePluginIdList } from './core/plugins/ids.js';
-import { resolveEffectivePluginIds, updateBotPluginOverride } from './core/plugins/effective.js';
+import { isPluginEnabledAnywhere, resolveEffectivePluginIds, tryReadBotsForPluginRefresh, updateBotPluginOverride } from './core/plugins/effective.js';
 import type { PluginCardActionRoutingRecord } from './core/plugins/card-actions/gateway.js';
 import {
   assertPluginBindingTransition,
@@ -28567,8 +28567,11 @@ async function cmdPlugin(args: string[]): Promise<void> {
       }
       throw err;
     }
-    const enabledPlugins = normalizePluginIdList(readGlobalConfig().plugins) ?? [];
-    if (enabledPlugins.includes(result.record.id)) {
+    if (isPluginEnabledAnywhere(
+      result.record.id,
+      readGlobalConfig(),
+      () => tryReadBotsForPluginRefresh(BOTS_JSON_FILE, parseBotConfigsJson),
+    )) {
       const { materializePlugin } = await import('./core/plugins/materializer.js');
       materializePlugin(result.record.id);
     }
@@ -28728,8 +28731,7 @@ async function cmdPlugin(args: string[]): Promise<void> {
           assertPluginBindingTransitionForCli(pluginId, false, current);
           updateGlobalPluginBinding(pluginId, false);
         }
-        const stillReferenced = (normalizePluginIdList(readGlobalConfig().plugins) ?? []).includes(pluginId)
-          || loadBotsJson().some(bot => (normalizePluginIdList(bot.plugins) ?? []).includes(pluginId));
+        const stillReferenced = isPluginEnabledAnywhere(pluginId, readGlobalConfig(), () => loadBotsJson());
         if (!stillReferenced) dematerializePlugin(pluginId);
       }
       console.log(`✅ 已${enable ? '启用' : '禁用'}${botSelector ? ` Bot(${botSelector})` : '机器默认'}插件: ${pluginId}`);

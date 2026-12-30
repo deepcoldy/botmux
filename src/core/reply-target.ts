@@ -332,6 +332,7 @@ export function replyTargetPinnedTurnIds(
     'session' | 'backgroundTaskPinnedTurnIds' | 'acceptedInputTurns' | 'settledInputTurns'
   > & {
     managedTurnOrigin?: { turnId?: string };
+    pendingAckReactions?: DaemonSession['pendingAckReactions'];
   },
 ): Set<string> {
   const pinned = cronPinnedTurnIds(ds.session.cronTaskReplyAnchors);
@@ -348,6 +349,7 @@ export function replyTargetPinnedTurnIds(
   for (const key of ds.settledInputTurns?.keys() ?? []) {
     pinned.add(key.split('\0', 1)[0]!);
   }
+  for (const ack of ds.pendingAckReactions ?? []) pinned.add(ack.turnId ?? ack.messageId);
   if (ds.managedTurnOrigin?.turnId) pinned.add(ds.managedTurnOrigin.turnId);
   return pinned;
 }

@@ -1381,7 +1381,7 @@ import {
 import { parseCollabKickoffRequest, validateCollabKickoffPrepare, type CollabKickoffMutation } from './core/collab-kickoff-ipc.js';
 import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readCollabKickoffOperation } from './core/collab-kickoff-store.js';
 import { collabPayloadHash } from './services/collab-group-config.js';
-import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplySenderIdentity, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
+import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isPersonalSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplySenderIdentity, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isCrossPrincipalSerialGroupInput, isOtherSenderSerialGroupInput, isSerialGroupInput, resolveThreadReplyCodexAppSteerPolicy, shouldDivertCrossPrincipalInput, trustedSessionController } from './core/trusted-session-controller.js';
@@ -1689,11 +1689,11 @@ import {
   resolveEffectiveSubstituteMode,
 } from './core/personal-substitute-runtime.js';
 import {
-  DEFAULT_NATIVE_P2P_REACTION_EMOJI,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteNativeGroupActive,
+  resolvePersonalSubstituteReactionConfig,
 } from './core/personal-substitute-config.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
 import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
@@ -5912,7 +5912,17 @@ async function prepareSubstituteModeAdmission(
         stewardSignature: bot.steward?.ownerSendSignature,
         hasAttachments: evidence.hasAttachments,
       });
-      if (!decision.ok) return `personal_gate_${decision.reason}`;
+      if (!decision.ok) {
+        const senderExplicitlyBlocked = (!!evidence.sender.openId
+          && mode.personalSubstitute.ignoredSenderOpenIds?.includes(evidence.sender.openId) === true)
+          || mode.personalSubstitute.ignoreMentionsBetweenTargets === true;
+        if (nativeGroup && ownerMatchesTarget && !senderExplicitlyBlocked
+            && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
+            && decision.reason === 'sender_ignored' && !decision.explicitPrefix) {
+          return 'personal_policy_changed';
+        }
+        return `personal_gate_${decision.reason}`;
+      }
       if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
       // The native-group owner exemption above trusts the ingress-verified
       // prefix evidence; require the live gate to still see that prefix.
@@ -5966,6 +5976,9 @@ async function prepareSubstituteModeAdmission(
   }
   const nativeDirectSource = trigger.personalEvidence?.bridge?.nativeP2p === true
     || trigger.personalEvidence?.bridge?.nativeGroup === true;
+  const personalReaction = mode?.personalSubstitute
+    ? resolvePersonalSubstituteReactionConfig(mode.personalSubstitute)
+    : undefined;
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
@@ -5973,9 +5986,12 @@ async function prepareSubstituteModeAdmission(
       transport: nativeDirectSource
         ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
         : mode.personalSubstitute.transport ?? 'plugin' as const,
-      ...(nativeDirectSource
-          && mode.personalSubstitute.nativeP2pReactionReceipts !== false
-        ? { privateBotReactionEmoji: mode.personalSubstitute.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI }
+      ...(personalReaction ? { personalReaction } : {}),
+      ...(nativeDirectSource && personalReaction?.enabled
+        ? {
+            privateBotReactionEmoji: personalReaction.processingEmoji,
+            privateBotDoneReactionEmoji: personalReaction.doneEmoji ?? '',
+          }
         : {}),
       ...(personalBridgeInbound && (trigger.personalEvidence?.bridge?.prefixedRequest
           || trigger.personalEvidence?.bridge?.unprefixedRequest
@@ -6154,15 +6170,18 @@ export async function noteTurnReceived(
   // never reach this inbound-message acceptance point at all.
   let reactionId: string;
   try {
-    const nativeP2pPolicy = ds.session.replyTargets?.[_turnId ?? triggerMessageId]?.substituteOwnerPolicy;
-    const nativeP2pTurn = nativeP2pPolicy?.transport === 'private-bot'
-      || nativeP2pPolicy?.personalBridge?.source?.nativeP2p === true
-      || nativeP2pPolicy?.personalBridge?.source?.nativeGroup === true;
+    const reactionTurnId = _turnId ?? triggerMessageId;
+    // All personal-substitute turns (native P2P/group, plugin inbound, Bot WS)
+    // drive status reactions synchronously through PersonalSubstituteReactions
+    // once admitted, never blocking admission or using Bot tenant_access_token.
+    const isPersonalTurn = ds.session.substitutePersonalSession === true
+      || ds.session.substitutePersonalBridge === true
+      || isPersonalSubstituteTurn(ds, reactionTurnId);
     const pendingReaction = triggerMessageId.startsWith('secretary_')
       || triggerMessageId.startsWith('reaction_')
-      || (ds.session.substitutePersonalBridge === true && !nativeP2pTurn)
+      || isPersonalTurn
       ? undefined
-      : startTurnReceivedReaction(ds, triggerMessageId, nativeP2pTurn ? _turnId ?? triggerMessageId : triggerMessageId, receivedReactionEmoji);
+      : startTurnReceivedReaction(ds, triggerMessageId, triggerMessageId, receivedReactionEmoji);
     if (!pendingReaction) return;
     const received = await pendingReaction;
     if (received === undefined) return;
@@ -34431,10 +34450,20 @@ function markIngressAdmitted(ctx: RoutingContext, ds?: DaemonSession): void {
   else ctx.ingressAdmission = { admitted: true };
   // Silent refusals and slash commands also consume ingress. Only actual
   // worker or queue admissions supply the session owning this exact input.
-  if (ctx.personalBridgeInbound && ds?.session.substitutePersonalBridge === true
+  // All personal-substitute worker turns (native P2P/group, plugin inbound,
+  // Bot WS) register synchronously here so any subsequent exit/failure retracts
+  // even an in-flight add by exact reactionId and never falls back to Bot token.
+  if (ds && (ds.session.substitutePersonalSession === true || ds.session.substitutePersonalBridge === true)
     && ds.larkAppId === ctx.larkAppId && ds.chatId === ctx.chatId) {
-    personalSubstituteReactions.begin(ctx.larkAppId, ctx.chatId, ctx.messageId,
-      ds.session.replyTargets?.[ctx.messageId]?.substituteOwnerPolicy, ds.session.sessionId);
+    const turnId = ds.session.replyTargets?.[ctx.messageId]
+      ? ctx.messageId
+      : (ctx.anchor && ds.session.replyTargets?.[ctx.anchor] ? ctx.anchor : ctx.messageId);
+    const ownerPolicy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy
+      ?? ctx.substituteTrigger?.ownerPolicy;
+    if (ownerPolicy?.personal === true) {
+      personalSubstituteReactions.begin(ctx.larkAppId, ctx.chatId, ctx.messageId,
+        ownerPolicy, ds.session.sessionId, turnId);
+    }
   }
 }
 
@@ -36960,12 +36989,20 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
     const forkOptions = primaryAdmission?.options ?? {};
     const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
-    const forkAccepted = await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+    let forkAccepted = false;
+    try {
+      forkAccepted = await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+    } catch (err) {
+      personalSubstituteReactions.end(larkAppId, chatId, messageId);
+      throw err;
+    }
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
     settleOpeningAck(forkAccepted);
     if (forkAccepted) {
       markDurablePrimaryInputReachedWorker(ctx);
+    } else {
+      personalSubstituteReactions.end(larkAppId, chatId, messageId);
     }
     logger.info(`Session ${session.sessionId} ready (no projects to select), total active: ${getActiveCount()}`);
   }
@@ -41269,10 +41306,17 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = ctx.nativeGroupSubstituteInbound ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      let forkAccepted = false;
+      try {
+        forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      } catch (err) {
+        personalSubstituteReactions.end(larkAppId, autoCreateChatId, parsed.messageId);
+        throw err;
+      }
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
+      else personalSubstituteReactions.end(larkAppId, autoCreateChatId, parsed.messageId);
     }
 
     return;
@@ -46695,7 +46739,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         logger.warn(`[${tag(ds)}] queued /fork cancellation failed: ${String(error)}`));
     },
     async onSessionClosed(session, context) {
-      if (session.substitutePersonalBridge) {
+      if (session.substitutePersonalBridge || session.substitutePersonalSession) {
         personalSubstituteReminders.endSession(session.sessionId);
         personalSubstituteReactions.endSession(session.sessionId);
       }
