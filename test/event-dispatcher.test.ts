@@ -10861,6 +10861,39 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(routed.runtimeRoutingAnchor).not.toBe(routed.anchor);
   });
 
+  it('personalSubstitute WS: ignores stale legacy disclosure prefix with an empty signature', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'never',
+      substituteMode: {
+        enabled: true,
+        targets: [{ openId: 'ou_sub', name: 'Owner' }],
+        disclosure: 'prefix',
+      },
+    });
+    personalRuntimeFixture.global = {
+      enabled: true,
+      targetBotAppId: MY_APP_ID,
+      targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      ownerSendSignature: '',
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@_sub /ai please answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        personalSubstitute: true,
+        disclosure: 'none',
+        ownerPolicy: expect.objectContaining({ personal: true, ownerSendSignature: '' }),
+      }),
+    }));
+  });
+
   it('passes an unmatched owner /cancel to normal routing and consumes a non-owner approval attempt', async () => {
     setupBotState({ allowedUsers: ['ou_sub', USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {

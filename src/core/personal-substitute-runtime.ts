@@ -66,7 +66,11 @@ export function composeEffectiveSubstituteMode(
   return {
     enabled: true,
     targets,
-    disclosure: legacy?.disclosure ?? 'prefix',
+    // The machine-wide personal twin has no per-bot disclosure switch:
+    // attribution is carried by the native send_as_user identity and the
+    // owner signature. Never inherit a stale legacy substituteMode.disclosure
+    // (e.g. "prefix" left on the target Bot's bots.json) into this path.
+    disclosure: 'none',
     // The global block is authoritative for every exposed trigger/delivery
     // field. Only the target list inherits implicitly; migration copies the
     // remaining legacy fields explicitly so hidden per-bot rules cannot survive.
