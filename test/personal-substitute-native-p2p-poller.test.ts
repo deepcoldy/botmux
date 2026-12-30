@@ -566,6 +566,48 @@ describe('native private-Bot P2P adaptive polling', () => {
     }
   });
 
+  it('parses REST string-id mentions without confusing app_id with a human id', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const delivered: ImUserBridgeInboundMessage[] = [];
+    const items = [
+      {
+        ...rawMessage('om_rest_mention', NOW + 1, '/ai hello', 'ou_peer', true),
+        mentions: [{
+          id: 'ou_owner', id_type: 'open_id', key: '@_user_1', name: 'Owner',
+        }],
+      },
+      {
+        ...rawMessage('om_app_mention', NOW + 2, '/ai hi', 'ou_peer', true),
+        mentions: [{
+          id: 'cli_app', id_type: 'app_id', key: '@_user_1', name: 'App',
+        }],
+      },
+    ];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false,
+        } } };
+      }
+      return { status: 200, json: { code: 0, data: { items, has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      delivered.push(message);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toHaveLength(2));
+      expect(delivered[0]!.mentions).toEqual([
+        { openId: 'ou_owner', key: '@_user_1', name: 'Owner' },
+      ]);
+      expect(delivered[1]!.mentions).toEqual([{ key: '@_user_1', name: 'App' }]);
+      expect(delivered[1]!.mentions[0]!.openId).toBeUndefined();
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('continues a frozen page chain after 100 same-second messages and a restart', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
     const items = Array.from({ length: 101 }, (_, index) =>

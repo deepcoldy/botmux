@@ -11,7 +11,10 @@ import {
 } from '../utils/user-token.js';
 import { privateBotP2pSubstituteScopes } from '../utils/lark-scope-catalog.js';
 import { larkScopeSatisfies } from '../utils/lark-scope-match.js';
-import { extractMessageTextForRouting } from '../im/lark/message-parser.js';
+import {
+  nativeRoutingText,
+  parseNativeInboundMentions,
+} from './personal-substitute-native-mentions.js';
 import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
 import { PersonalSubstituteNativeP2pStore } from '../services/personal-substitute-native-p2p-store.js';
 import {
@@ -563,6 +566,8 @@ export class PersonalSubstituteNativeP2pPoller {
         || typeof content !== 'string') return undefined;
     const sender = senderIdentity(raw) ?? { senderType: 'unknown' };
     const messageType = nonEmptyString(raw.msg_type) ?? nonEmptyString(raw.message_type) ?? '';
+    const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
+    const mentions = parseNativeInboundMentions(raw.mentions, content);
     const projection = {
       message_id: messageId,
       chat_id: chat.chatId,
@@ -571,21 +576,9 @@ export class PersonalSubstituteNativeP2pPoller {
       msg_type: messageType,
       content,
       create_time: String(createdAtMs),
-      mentions: raw.mentions,
+      mentions: rawMentions,
     };
-    const text = extractMessageTextForRouting(projection) ?? '';
-    const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
-    const mentions = rawMentions.flatMap(value => {
-      const mention = record(value);
-      const ids = record(mention?.id);
-      return [{
-        ...(nonEmptyString(mention?.key) ? { key: nonEmptyString(mention?.key) } : {}),
-        ...(nonEmptyString(mention?.name) ? { name: nonEmptyString(mention?.name) } : {}),
-        ...(nonEmptyString(ids?.open_id) ? { openId: nonEmptyString(ids?.open_id) } : {}),
-        ...(nonEmptyString(ids?.user_id) ? { userId: nonEmptyString(ids?.user_id) } : {}),
-        ...(nonEmptyString(ids?.union_id) ? { unionId: nonEmptyString(ids?.union_id) } : {}),
-      }];
-    });
+    const text = nativeRoutingText(messageType, content, projection, mentions);
     const self = ownerIsSender(active.owner, sender);
     const ownerOutboundEcho = self && isPersonalSubstituteOwnerOutboundEcho(
       this.options.larkAppId,

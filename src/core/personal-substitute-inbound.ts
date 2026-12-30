@@ -945,9 +945,12 @@ export function createPersonalSubstituteInboundDelivery(
       return;
     }
 
-    if (nativeGroup && message.sender.isSelf) {
-      // Echo, owner presence and pause/resume have already been evaluated above.
-      // Owner speech is observation only in a native group, never an execution.
+    if (nativeGroup && message.sender.isSelf && !admission.gate.explicitPrefix) {
+      // Plain owner speech is observation/presence only in a native group.
+      // An explicit configured prefix (and the target mention gate) is allowed
+      // through to execution, matching the WS group and native owner DM legs.
+      // Echo/signature/pause checks above already rejected AI answers and
+      // known outbound echoes, so this cannot re-enter the answer loop.
       admission.completeClaim('ignored');
       return;
     }

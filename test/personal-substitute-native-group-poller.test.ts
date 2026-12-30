@@ -756,6 +756,226 @@ describe('native group adaptive polling', () => {
   });
 });
 
+describe('native group REST mention identity and owner self-trigger', () => {
+  const REST_OWNER_MENTION = {
+    id: OWNER.openId,
+    id_type: 'open_id',
+    key: '@_user_1',
+    name: OWNER.name,
+  };
+
+  function restMessage(
+    id: string,
+    text: string,
+    options: {
+      sender?: 'owner' | 'guest';
+      mentions?: unknown[];
+      msgType?: string;
+      content?: string;
+    } = {},
+  ) {
+    const senderOpenId = options.sender === 'owner' ? OWNER.openId : 'ou_guest';
+    return {
+      message_id: id,
+      chat_id: 'oc_group',
+      msg_type: options.msgType ?? 'text',
+      create_time: String(NOW + 1),
+      sender: { id: senderOpenId, id_type: 'open_id', sender_type: 'user' },
+      body: { content: options.content ?? JSON.stringify({ text }) },
+      ...(options.mentions !== undefined ? { mentions: options.mentions } : {}),
+    };
+  }
+
+  function restGet(items: any[]) {
+    return vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: {
+          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
+        } } };
+      }
+      return { status: 200, json: { code: 0, data: { items, has_more: false } } };
+    });
+  }
+
+  function harness(modePatch: Record<string, unknown> = {}, depsPatch: Record<string, unknown> = {}) {
+    const handled: any[] = [];
+    const handleNewTopic = vi.fn(async (_data: unknown, ctx: any) => {
+      ctx.ingressAdmission.admitted = true;
+      handled.push(ctx);
+    });
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: APP,
+      resolveMode: () => nativeMode({ triggerPrefixes: ['/bot'], ...modePatch }),
+      ownsSession: () => false,
+      handleNewTopic,
+      handleThreadReply: handleNewTopic,
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(),
+        isKnownOwnerEcho: () => false,
+        isPaused: () => false,
+        ownerSpokeAt: () => undefined,
+        ...depsPatch,
+      },
+    });
+    return { deliver, handled };
+  }
+
+  async function settled(store: PersonalSubstituteNativeP2pStore, ids: string[]) {
+    await eventually(() => {
+      const cursor = store.cursor(APP, OWNER.openId, 'oc_group');
+      expect(cursor).toBeTruthy();
+      for (const id of ids) expect(cursor!.settledMessageIds.has(id)).toBe(true);
+    });
+  }
+
+  async function startWith(
+    items: any[],
+    modePatch: Record<string, unknown> = {},
+    depsPatch: Record<string, unknown> = {},
+  ) {
+    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
+    const { deliver, handled } = harness(modePatch, depsPatch);
+    const seen: ImUserBridgeInboundMessage[] = [];
+    const wrapped = async (message: ImUserBridgeInboundMessage, context?: unknown) => {
+      seen.push(message);
+      await deliver(message, context as any);
+    };
+    const get = restGet(items);
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, wrapped));
+    poller.start();
+    return { store, handled, seen, poller };
+  }
+
+  it('admits a colleague @owner /bot trigger carried in the real REST string-id shape', async () => {
+    const { store, handled, seen, poller } = await startWith([
+      restMessage('om_rest_colleague', '@Owner /bot hello', { mentions: [REST_OWNER_MENTION] }),
+    ]);
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(seen[0]!.mentions).toEqual([
+        { openId: OWNER.openId, key: '@_user_1', name: OWNER.name },
+      ]);
+      expect(handled[0].messageId).toBe('om_rest_colleague');
+      expect(handled[0].substituteTrigger.promptText).toBe('hello');
+      expect(handled[0].nativeGroupSubstituteInbound).toBe(true);
+      await settled(store, ['om_rest_colleague']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('admits a colleague prefixless @owner question when prefixes are optional', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_rest_bare', '@Owner hello', { mentions: [REST_OWNER_MENTION] }),
+    ], { groupRequirePrefix: false });
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(handled[0].substituteTrigger.promptText).toBe('hello');
+      await settled(store, ['om_rest_bare']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('allows the owner explicit @owner /bot self-trigger to execute', async () => {
+    const { store, handled, seen, poller } = await startWith([
+      restMessage('om_rest_owner_bot', '@Owner /bot hello', {
+        sender: 'owner',
+        mentions: [REST_OWNER_MENTION],
+      }),
+    ]);
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(seen[0]!.sender).toMatchObject({ isSelf: true, openId: OWNER.openId });
+      expect(handled[0].messageId).toBe('om_rest_owner_bot');
+      expect(handled[0].substituteTrigger.promptText).toBe('hello');
+      expect(handled[0].substituteTrigger.sessionLane).toBe('unrestricted');
+      expect(handled[0].nativeGroupSubstituteInbound).toBe(true);
+      await settled(store, ['om_rest_owner_bot']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('keeps owner plain speech observation-only without an explicit prefix', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_rest_owner_plain', '@Owner hello', {
+        sender: 'owner',
+        mentions: [REST_OWNER_MENTION],
+      }),
+    ], { groupRequirePrefix: false });
+    try {
+      await settled(store, ['om_rest_owner_plain']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('never executes a known owner outbound echo even with an explicit prefix', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_rest_echo', '@Owner /bot hello', {
+        sender: 'owner',
+        mentions: [REST_OWNER_MENTION],
+      }),
+    ], {}, {
+      isKnownOwnerEcho: (_chatIds: string[], messageIds: string[]) => messageIds.includes('om_rest_echo'),
+    });
+    try {
+      await settled(store, ['om_rest_echo']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not promote an app_id or unknown id_type mention to the owner identity', async () => {
+    const items = [
+      restMessage('om_app_mention', '@Bot /bot hi', {
+        mentions: [{ id: 'cli_bot', id_type: 'app_id', key: '@_user_1', name: 'Bot' }],
+      }),
+      restMessage('om_unknown_type', '@Someone /bot hi', {
+        mentions: [{ id: 'ou_unresolved', id_type: 'tenant_key', key: '@_user_1', name: 'Someone' }],
+      }),
+    ];
+    const { store, handled, seen, poller } = await startWith(items);
+    try {
+      await settled(store, ['om_app_mention', 'om_unknown_type']);
+      expect(handled).toHaveLength(0);
+      expect(seen[0]!.mentions[0]).toEqual({ key: '@_user_1', name: 'Bot' });
+      expect(seen[0]!.mentions[0]!.openId).toBeUndefined();
+      expect(seen[1]!.mentions[0]!).toEqual({ key: '@_user_1', name: 'Someone' });
+      expect(seen[1]!.mentions[0]!.openId).toBeUndefined();
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('extracts and renders inline at nodes of a post when top-level mentions are empty', async () => {
+    const postContent = JSON.stringify({
+      zh_cn: {
+        content: [[
+          { tag: 'at', user_id: OWNER.openId, user_name: OWNER.name },
+          { tag: 'text', text: ' /bot hello' },
+        ]],
+      },
+    });
+    const { store, handled, seen, poller } = await startWith([
+      restMessage('om_post_at', '', { msgType: 'post', content: postContent, mentions: [] }),
+    ]);
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(seen[0]!.mentions).toEqual([{ openId: OWNER.openId, name: OWNER.name }]);
+      expect(seen[0]!.text).toBe(`@${OWNER.name} /bot hello`);
+      expect(handled[0].substituteTrigger.promptText).toBe('hello');
+      await settled(store, ['om_post_at']);
+    } finally {
+      await poller.stop();
+    }
+  });
+});
+
 describe('native group reply anchors', () => {
   function inbound(chatMode: 'group' | 'topic'): ImUserBridgeInboundMessage {
     return {
