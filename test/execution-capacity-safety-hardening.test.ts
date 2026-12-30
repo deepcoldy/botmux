@@ -31,6 +31,7 @@ import {
   markExecutionCapacitySpawn,
   observeExecutionCapacityScreen,
   reconcileExecutionCapacity,
+  settleExecutionCapacityTurnWithOutcome,
   reconcileExecutionCapacityStaleSlots,
   releaseExecutionCapacityAfterSuspend,
   releaseExecutionCapacityAfterTeardown,
@@ -312,7 +313,7 @@ describe('execution-capacity forceQueue held-slot leak and followup hardening', 
     expect(heldCount()).toBe(1);
   });
 
-  it('counts only records with in-flight work, excluding queued cold-replacement lease holders', () => {
+  it('excludes queued idle replacement leases but counts executing sessions', () => {
     const p = policy({ defaultPerInitiator: 2, totalPerBot: 2, maxColdStartsPerDrain: 10 });
     // s1 is genuinely executing with one in-flight turn.
     const s1 = makeSession('ou_self');
@@ -340,6 +341,43 @@ describe('execution-capacity forceQueue held-slot leak and followup hardening', 
     const notice = recordOf(s3.sessionId)?.queueNotice;
     expect(notice?.position).toBe(2);
     expect(notice?.activeCount).toBe(1);
+  });
+
+  it('counts a held slot with background work after the foreground turn settles', () => {
+    const p = policy({ defaultPerInitiator: 1, totalPerBot: 1 });
+    const s1 = makeSession('ou_bg');
+    const g1 = admitExecutionCapacity({ botId: APP, sessionId: s1.sessionId, request: makeRequest('bg-1'), policy: p, bootId: BOOT });
+    if (g1.kind !== 'dispatch') throw new Error('expected bg dispatch');
+    markExecutionCapacityDispatch(APP, s1.sessionId, g1.token, 'bg-1', 1, { ownerEpoch: g1.ownerEpoch });
+    const settled = settleExecutionCapacityTurnWithOutcome(
+      APP, s1.sessionId, 'turn:bg-1', 1, undefined, g1.ownerEpoch, { backgroundTasks: 1 },
+    );
+    expect(settled.released).toBe(false);
+    expect(recordOf(s1.sessionId)?.token).toBe(g1.token);
+    expect(recordOf(s1.sessionId)?.backgroundTasks).toBe(1);
+
+    const s2 = makeSession('ou_waiter');
+    expect(admitExecutionCapacity({
+      botId: APP, sessionId: s2.sessionId, request: makeRequest('bg-waiter', 10_100), policy: p, bootId: BOOT,
+    }).kind).toBe('waiting');
+    expect(recordOf(s2.sessionId)?.queueNotice?.activeCount).toBe(1);
+  });
+
+  it('does not count the queued record own retained lease in activeCount', () => {
+    const p = policy({ defaultPerInitiator: 1, totalPerBot: 1, maxColdStartsPerDrain: 10 });
+    const s1 = makeSession('ou_self');
+    const g1 = admitExecutionCapacity({ botId: APP, sessionId: s1.sessionId, request: makeRequest('self-1'), policy: p, bootId: BOOT });
+    if (g1.kind !== 'dispatch') throw new Error('expected self dispatch');
+    markExecutionCapacityDispatch(APP, s1.sessionId, g1.token, 'self-1', 1, { ownerEpoch: g1.ownerEpoch });
+    settleExecutionCapacityTurn(APP, s1.sessionId, 'turn:self-1', 1, undefined, g1.ownerEpoch);
+
+    expect(admitExecutionCapacity({
+      botId: APP, sessionId: s1.sessionId, request: makeRequest('self-replace', 10_100),
+      policy: p, bootId: BOOT, forceQueue: true,
+    }).kind).toBe('waiting');
+    const notice = recordOf(s1.sessionId)?.queueNotice;
+    expect(notice?.position).toBe(1);
+    expect(notice?.activeCount).toBe(0);
   });
 
   it('preserves active execution state when evicting pending items on a legacy corrupted held+inFlight waiting record', () => {
