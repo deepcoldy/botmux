@@ -25,12 +25,13 @@ vi.mock('../src/im/lark/transport/connection.js', () => ({
   }),
 }));
 
-import { __testOnly_resetBotRegistry, registerBot, type BotConfig } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, registerBot, reloadBotOpenApiBaseUrl, type BotConfig } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { setSessionHistoryLiveObserver } from '../src/dashboard/session-history-live-bridge.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { MessageWithdrawnError } from '../src/im/lark/client.js';
 import {
+  __pollMessageListenersOnceForTest,
   __recoverDurablePrimaryIngressOnceForTest,
   __resetChatStatsForTest,
   __resetEventClaimsForTest,
@@ -53,6 +54,7 @@ import {
   LARK_CODE_MONTHLY_QUOTA_EXCEEDED,
   LarkApiError,
 } from '../src/im/lark/lark-errors.js';
+import { _resetReverifyForTest } from '../src/im/lark/mention-reverify.js';
 import {
   clearVisibleThreadMessages,
   getVisibleThreadMessage,
@@ -74,6 +76,10 @@ import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.
 import {
   _resetCacheForTest as resetSeenMessages,
   claimMessageOnce,
+  claimTimes,
+  hasClaimedMessage,
+  hasRecalledMessage,
+  recordRecalledMessage,
 } from '../src/services/seen-message-store.js';
 import {
   isSubstituteEnabledForChat,
@@ -337,6 +343,52 @@ describe('checkLateInboundMessageRecalled (unit)', () => {
   });
 });
 
+describe('seen-message-store scoped recall evidence persistence & isolation (unit)', () => {
+  it('persists across cache reset (restart), isolates app/domain/chat/tenant/TTL, and does not pollute delivery claims', () => {
+    resetSeenMessages();
+    const baseNow = Date.now();
+    const scopeA = { chatId: 'oc_unit_a', domainScope: 'feishu|https://open.feishu.cn', tenantKey: 'tenant_1' };
+    const scopeLark = { chatId: 'oc_unit_a', domainScope: 'lark|https://open.larksuite.com', tenantKey: 'tenant_1' };
+
+    recordRecalledMessage('cli_store_a', 'om_store_1', scopeA, baseNow);
+    // Must not pollute ordinary delivery claims or outage-recovery watermarks.
+    expect(hasClaimedMessage('cli_store_a', 'om_store_1', baseNow)).toBe(false);
+    expect(claimTimes('cli_store_a', baseNow).latestAt).toBeUndefined();
+
+    // Simulate restart (drop in-memory cache, keep disk sidecar).
+    resetSeenMessages();
+
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', scopeA, baseNow + 5_000)).toBe(true);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', { chatId: 'oc_unit_a', domainScope: scopeA.domainScope }, baseNow + 5_000)).toBe(true);
+
+    // Negative isolation checks: app, domain/brand, chat, tenant, expiry (past 24h).
+    expect(hasRecalledMessage('cli_store_b', 'om_store_1', scopeA, baseNow + 5_000)).toBe(false);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', scopeLark, baseNow + 5_000)).toBe(false);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', { ...scopeA, chatId: 'oc_unit_b' }, baseNow + 5_000)).toBe(false);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', { ...scopeA, tenantKey: 'tenant_2' }, baseNow + 5_000)).toBe(false);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', scopeA, baseNow + 25 * 60 * 60_000)).toBe(false);
+
+    // Multi-tenant coexistence: tenant_2 recall coexists with tenant_1 without overwriting it.
+    recordRecalledMessage('cli_store_a', 'om_store_1', { ...scopeA, tenantKey: 'tenant_2' }, baseNow + 1_000);
+    resetSeenMessages();
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', scopeA, baseNow + 6_000)).toBe(true);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', { ...scopeA, tenantKey: 'tenant_2' }, baseNow + 6_000)).toBe(true);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', { ...scopeA, tenantKey: 'tenant_3' }, baseNow + 6_000)).toBe(false);
+
+    // Multi-domain coexistence on same (app, chat, messageId).
+    recordRecalledMessage('cli_store_a', 'om_store_1', scopeLark, baseNow + 2_000);
+    resetSeenMessages();
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', scopeA, baseNow + 7_000)).toBe(true);
+    expect(hasRecalledMessage('cli_store_a', 'om_store_1', scopeLark, baseNow + 7_000)).toBe(true);
+
+    // Unscoped tenant (e.g. history recovery) matches tenant-scoped WS lookup on same (app, domain, chat).
+    recordRecalledMessage('cli_store_a', 'om_hist_notenant', { chatId: 'oc_unit_a', domainScope: scopeA.domainScope }, baseNow);
+    resetSeenMessages();
+    expect(hasRecalledMessage('cli_store_a', 'om_hist_notenant', scopeA, baseNow + 5_000)).toBe(true);
+    expect(hasRecalledMessage('cli_store_a', 'om_hist_notenant', { ...scopeA, chatId: 'oc_unit_b' }, baseNow + 5_000)).toBe(false);
+  });
+});
+
 // ─── Part B: End-to-end integration against real event-dispatcher + fake Feishu HTTP server ───
 
 type FakeMessageBehavior =
@@ -536,6 +588,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     __testOnly_resetBotRegistry();
     __resetEventClaimsForTest();
     __resetChatStatsForTest();
+    _resetReverifyForTest();
     __resetAnchorQueues();
     resetSeenMessages();
     resetTriggeredMessages();
@@ -554,6 +607,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     __testOnly_resetBotRegistry();
     __resetEventClaimsForTest();
     __resetChatStatsForTest();
+    _resetReverifyForTest();
     __resetAnchorQueues();
     resetSeenMessages();
     resetTriggeredMessages();
@@ -564,6 +618,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     appId: string;
     botOpenId: string;
     woke: Array<{ handler: 'new-topic' | 'thread-reply'; messageId: string; chatId: string; forwardSeedId?: string }>;
+    handlers: EventHandlers;
     runtime: ReturnType<typeof createLarkEventDispatcherRuntime>;
     receive: (event: any) => any;
     recall: (event: any) => any;
@@ -668,6 +723,7 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
       appId,
       botOpenId,
       woke,
+      handlers,
       runtime,
       receive: (event: any) => dispatcher.handles.get('im.message.receive_v1')(event),
       recall: (event: any) => dispatcher.handles.get('im.message.recalled_v1')(event),
@@ -1999,5 +2055,1005 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     await vi.waitFor(() => {
       expect(outboundCalls.some(call => call.op === 'forward' && call.targetId === messageId)).toBe(true);
     });
+  });
+
+  it('real listener poll with unresolved mention before private-oncall WS forwards exactly once, and stale listener poll skips recalled messages', async () => {
+    const appId = `cli_real_poll_oncall_${++appSeq}`;
+    const botOpenId = `ou_real_poll_oncall_${appSeq}`;
+    const oncallChat = 'oc_real_poll_oncall';
+    const listenerChat = 'oc_real_poll_listener';
+    const msgOncall = 'om_real_poll_oncall_1';
+    const msgRecalled = 'om_real_poll_recalled_1';
+    const now = Date.now();
+    chatModes.set(oncallChat, 'group');
+    chatModes.set(listenerChat, 'group');
+
+    const listenerRule = {
+      enabled: true,
+      prompt: 'listen',
+      senderPolicy: { includeSenderTypes: ['user' as const] },
+      messagePolicy: { includeMsgTypes: ['text' as const], scope: 'all' as const },
+      replyPolicy: { mode: 'thread' as const, sessionMode: 'per_message' as const },
+    };
+    const bot = createBot({
+      appId,
+      botOpenId,
+      allowedUsers: [USER_OPEN_ID],
+      configPatch: {
+        oncallGroup: { enabled: true, chatIds: [oncallChat], privateIntakeChatIds: [oncallChat] },
+        allowedChatGroups: [oncallChat, listenerChat],
+        groupMessageListenerOverrides: {
+          [oncallChat]: { mode: 'custom', listener: listenerRule },
+          [listenerChat]: { mode: 'custom', listener: listenerRule },
+        },
+      },
+    });
+
+    // Confirm msgRecalled is deleted via updated_v1 first (writes recall evidence only, no delivery claim).
+    messageBehaviors.set(behaviorKey(appId, msgRecalled), {
+      kind: 'item',
+      item: { message_id: msgRecalled, chat_id: listenerChat, msg_type: 'text', deleted: true },
+    });
+    await bot.update({ header: { event_id: 'evt_poll_rec_upd' }, message: { message_id: msgRecalled, chat_id: listenerChat } });
+    await vi.waitFor(() => {
+      expect(hasRecalledMessage(appId, msgRecalled, { chatId: listenerChat, domainScope: `feishu|${baseUrl}` })).toBe(true);
+    }, 3000);
+    expect(hasClaimedMessage(appId, msgRecalled)).toBe(false);
+
+    // History poll sees:
+    //  1) msgOncall with unresolved mention in private-intake group (poll claims delivery, does NOT forward/trigger)
+    //  2) msgRecalled as a stale non-deleted row in regular listener group (must be skipped via recall evidence!)
+    chatHistoryRows.set(oncallChat, [{
+      message_id: msgOncall,
+      chat_id: oncallChat,
+      chat_type: 'group',
+      msg_type: 'text',
+      create_time: String(now - 2_000),
+      sender: { id: USER_OPEN_ID, sender_type: 'user', id_type: 'open_id' },
+      body: { content: JSON.stringify({ text: '@_user_1 private help' }) },
+      mentions: [],
+    }]);
+    chatHistoryRows.set(listenerChat, [{
+      message_id: msgRecalled,
+      chat_id: listenerChat,
+      chat_type: 'group',
+      msg_type: 'text',
+      create_time: String(now - 2_000),
+      sender: { id: USER_OPEN_ID, sender_type: 'user', id_type: 'open_id' },
+      body: { content: JSON.stringify({ text: 'stale recalled listener row' }) },
+      mentions: [],
+    }]);
+
+    await __pollMessageListenersOnceForTest(appId, bot.handlers, now);
+    expect(hasClaimedMessage(appId, msgOncall)).toBe(true);
+    expect(outboundCalls.filter(c => c.op === 'forward' && c.targetId === msgOncall)).toHaveLength(0);
+    expect(bot.woke.filter(w => w.messageId === msgRecalled)).toEqual([]);
+
+    // Realtime WS now arrives with resolved @bot mention for msgOncall -> forwards ONCE!
+    const wsEv = groupEvent(msgOncall, oncallChat, 'private help', String(now - 2_000), { mentionBotOpenId: botOpenId });
+    bot.receive(wsEv);
+    await vi.waitFor(() => {
+      expect(outboundCalls.filter(c => c.op === 'forward' && c.targetId === msgOncall)).toHaveLength(1);
+    }, 3000);
+
+    // Duplicate WS delivery of the same message_id must NOT forward a 2nd time!
+    bot.receive({ ...wsEv, header: { ...wsEv.header, event_id: 'evt_dup_poll_ws' } });
+    await new Promise(r => setTimeout(r, 120));
+    expect(outboundCalls.filter(c => c.op === 'forward' && c.targetId === msgOncall)).toHaveLength(1);
+  });
+
+  it('persists history recall evidence across durable-primary restart without polluting seen-message watermarks or suppressing sibling messages', async () => {
+    const appId = 'cli_primary_hist_reboot';
+    const botOpenId = 'ou_bot_primary_hist_reboot';
+    const grpChat = 'oc_primary_hist_reboot';
+    const recalledId = 'om_primary_hist_recalled';
+    const unmentionedRecalledId = 'om_primary_hist_unmentioned';
+    const aliveId = 'om_primary_hist_alive';
+    const now = Date.now();
+    chatModes.set(grpChat, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+
+    createBot({
+      appId,
+      botOpenId,
+      runtimeOptions: { enqueuePrimary: async () => true },
+    });
+    chatHistoryRows.set(grpChat, [
+      {
+        message_id: recalledId,
+        chat_id: grpChat,
+        chat_type: 'group',
+        msg_type: 'text',
+        create_time: String(now - 5 * 60_000),
+        deleted: true,
+        body: { content: JSON.stringify({ text: 'deleted in outage' }) },
+      },
+      {
+        message_id: unmentionedRecalledId,
+        chat_id: grpChat,
+        chat_type: 'group',
+        msg_type: 'text',
+        create_time: String(now - 10_000),
+        deleted: true,
+        body: { content: JSON.stringify({ text: 'unmentioned deleted' }) },
+      },
+    ]);
+    await __recoverDurablePrimaryIngressOnceForTest({
+      larkAppId: appId,
+      enqueue: async () => true,
+      now,
+      since: now - 10 * 60_000,
+      listChats: async () => [{ chatId: grpChat, chatMode: 'group' }],
+    });
+
+    // History recovery must NOT pollute seen-message-store claim watermarks.
+    expect(hasClaimedMessage(appId, recalledId)).toBe(false);
+    expect(claimTimes(appId).latestAt).toBeUndefined();
+
+    // Simulate full durable-primary restart (in-memory recall map & bot registry wiped).
+    while (cleanups.length > 0) cleanups.pop()!();
+    transports.clear();
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    resetSeenMessages();
+
+    const restarted = createBot({
+      appId,
+      botOpenId,
+      runtimeOptions: { enqueuePrimary: async () => true },
+    });
+    messageBehaviors.set(behaviorKey(appId, recalledId), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+    messageBehaviors.set(behaviorKey(appId, aliveId), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+
+    const primaryCtx = () => ({
+      claim: { event: { createdAt: now } },
+      claimToken: 'tok_hist_reboot',
+      signal: new AbortController().signal,
+      isLeaseCurrent: () => true,
+    } as any);
+
+    const recalledRes = await restarted.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: `im.message.receive_v1:${appId}:${recalledId}`,
+      eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${appId}:${grpChat}`,
+      messageId: recalledId,
+      data: groupEvent(recalledId, grpChat, 'stale redelivery after restart', String(now - 5 * 60_000), { mentionBotOpenId: botOpenId }),
+    }, primaryCtx());
+    expect(recalledRes).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(restarted.woke).toEqual([]);
+    expect(lookupLog.filter(l => l.messageId === recalledId)).toHaveLength(0);
+    expect(getGroupContextMessage(appId, grpChat, recalledId)).toMatchObject({ deleted: true });
+
+    // Even a fresh-age unmentioned recalled redelivery must short-circuit before
+    // BotLoopBreaker.humanMessage or group-context plaintext ingestion can run.
+    const breaker = BotLoopBreaker.open(config.session.dataDir, appId);
+    const loopKey = botLoopKey(grpChat, undefined, PEER_BOT_OPEN_ID);
+    expect(breaker.admitBotMessage(loopKey, 'om_loop_1', 1)).toBe(true);
+    expect(breaker.admitBotMessage(loopKey, 'om_loop_2', 1)).toBe(false);
+    const unmentionedRes = await restarted.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: `im.message.receive_v1:${appId}:${unmentionedRecalledId}`,
+      eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${appId}:${grpChat}`,
+      messageId: unmentionedRecalledId,
+      data: groupEvent(unmentionedRecalledId, grpChat, 'fresh unmentioned recalled text', String(now - 10_000)),
+    }, primaryCtx());
+    expect(unmentionedRes).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(breaker.admitBotMessage(loopKey, 'om_loop_3', 1)).toBe(false);
+    expect(getGroupContextMessage(appId, grpChat, unmentionedRecalledId)).toMatchObject({ deleted: true });
+
+    // An unconfirmed sibling message in the same chat still fails open on HTTP 500.
+    const aliveRes = await restarted.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: `im.message.receive_v1:${appId}:${aliveId}`,
+      eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${appId}:${grpChat}`,
+      messageId: aliveId,
+      data: groupEvent(aliveId, grpChat, 'valid delayed question', String(now - 5 * 60_000), { mentionBotOpenId: botOpenId }),
+    }, primaryCtx());
+    expect(aliveRes.kind).toBe('admitted');
+    expect(restarted.woke.map(w => w.messageId)).toEqual([aliveId]);
+  });
+
+  it('prevents durable-primary captureHumanInput from accepting a fresh-age message already confirmed deleted in history', async () => {
+    const appId = 'cli_primary_fresh_capture';
+    const botOpenId = 'ou_bot_primary_fresh_cap';
+    const grpChat = 'oc_primary_fresh_cap';
+    const msgId = 'om_primary_fresh_cap';
+    const now = Date.now();
+    const captured: string[] = [];
+    chatModes.set(grpChat, 'group');
+    const bot = createBot({
+      appId,
+      botOpenId,
+      runtimeOptions: { enqueuePrimary: async () => true },
+      handlersPatch: {
+        hasPendingHumanInputCapture: () => true,
+        captureHumanInput: (d) => { captured.push(d.message.message_id); return true; },
+      },
+    });
+    chatHistoryRows.set(grpChat, [{
+      message_id: msgId,
+      chat_id: grpChat,
+      chat_type: 'group',
+      msg_type: 'text',
+      create_time: String(now - 15_000),
+      deleted: true,
+      body: { content: JSON.stringify({ text: 'yes' }) },
+    }]);
+    await __recoverDurablePrimaryIngressOnceForTest({
+      larkAppId: appId,
+      enqueue: async () => true,
+      now,
+      since: now - 60_000,
+      listChats: async () => [{ chatId: grpChat, chatMode: 'group' }],
+    });
+
+    const res = await bot.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: `im.message.receive_v1:${appId}:${msgId}`,
+      eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${appId}:${grpChat}`,
+      messageId: msgId,
+      data: groupEvent(msgId, grpChat, 'yes', String(now - 15_000), { mentionBotOpenId: botOpenId }),
+    }, {
+      claim: { event: { createdAt: now } },
+      claimToken: 'tok_cap',
+      signal: new AbortController().signal,
+      isLeaseCurrent: () => true,
+    } as any);
+
+    expect(res).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(captured).toEqual([]);
+    expect(lookupLog.filter(l => l.messageId === msgId)).toHaveLength(0);
+  });
+
+  it('isolates persisted recall evidence strictly by app, domain/brand, tenant, and chat', async () => {
+    const appA = 'cli_iso_scope_a';
+    const appB = 'cli_iso_scope_b';
+    const chatA = 'oc_iso_chat_a';
+    const chatB = 'oc_iso_chat_b';
+    const msgChat = 'om_iso_chat';
+    const msgBrand = 'om_iso_brand';
+    const msgTenant = 'om_iso_tenant';
+    const msgApp = 'om_iso_app';
+    const now = Date.now();
+    chatModes.set(chatA, 'group');
+    chatModes.set(chatB, 'group');
+
+    const botA = createBot({ appId: appA, botOpenId: 'ou_bot_iso_a' });
+    const botB = createBot({ appId: appB, botOpenId: 'ou_bot_iso_b' });
+
+    chatHistoryRows.set(chatA, [
+      { message_id: msgChat, chat_id: chatA, chat_type: 'group', msg_type: 'text', create_time: String(now - 5 * 60_000), deleted: true, body: { content: '{}' } },
+      { message_id: msgBrand, chat_id: chatA, chat_type: 'group', msg_type: 'text', create_time: String(now - 5 * 60_000), deleted: true, body: { content: '{}' } },
+      { message_id: msgApp, chat_id: chatA, chat_type: 'group', msg_type: 'text', create_time: String(now - 5 * 60_000), deleted: true, body: { content: '{}' } },
+    ]);
+    await __recoverDurablePrimaryIngressOnceForTest({
+      larkAppId: appA,
+      enqueue: async () => true,
+      now,
+      since: now - 10 * 60_000,
+      listChats: async () => [{ chatId: chatA, chatMode: 'group' }],
+    });
+    await botA.recall({
+      header: { tenant_key: 'tenant_alpha' },
+      event: { chat_id: chatA, message_id: msgTenant, recall_time: String(now) },
+    });
+
+    // Different chat_id on same app -> NOT suppressed.
+    messageBehaviors.set(behaviorKey(appA, msgChat), { kind: 'item', item: { message_id: msgChat, chat_id: chatB, msg_type: 'text', deleted: false } });
+    botA.receive(groupEvent(msgChat, chatB, 'valid in chat B', String(now - 5 * 60_000), { mentionBotOpenId: botA.botOpenId }));
+
+    // Different tenant_key on same app & chat -> NOT suppressed.
+    messageBehaviors.set(behaviorKey(appA, msgTenant), { kind: 'item', item: { message_id: msgTenant, chat_id: chatA, msg_type: 'text', deleted: false } });
+    const tenantBEv = groupEvent(msgTenant, chatA, 'valid in tenant B', String(now - 5 * 60_000), { mentionBotOpenId: botA.botOpenId });
+    (tenantBEv.header as any).tenant_key = 'tenant_beta';
+    botA.receive(tenantBEv);
+
+    // Different app on same chat -> NOT suppressed.
+    messageBehaviors.set(behaviorKey(appB, msgApp), { kind: 'item', item: { message_id: msgApp, chat_id: chatA, msg_type: 'text', deleted: false } });
+    botB.receive(groupEvent(msgApp, chatA, 'valid in app B', String(now - 5 * 60_000), { mentionBotOpenId: botB.botOpenId }));
+
+    await vi.waitFor(() => {
+      expect(botA.woke.map(w => w.messageId)).toEqual(expect.arrayContaining([msgChat, msgTenant]));
+      expect(botB.woke.map(w => w.messageId)).toEqual([msgApp]);
+    });
+
+    // Different brand ('lark' vs 'feishu') on same appId & chatA -> NOT suppressed across restart.
+    while (cleanups.length > 0) cleanups.pop()!();
+    transports.clear();
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    resetSeenMessages();
+
+    const botLarkBrand = createBot({ appId: appA, botOpenId: 'ou_bot_iso_a', configPatch: { brand: 'lark' } });
+    messageBehaviors.set(behaviorKey(appA, msgBrand), { kind: 'item', item: { message_id: msgBrand, chat_id: chatA, msg_type: 'text', deleted: false } });
+    botLarkBrand.receive(groupEvent(msgBrand, chatA, 'valid on lark brand', String(now - 5 * 60_000), { mentionBotOpenId: botLarkBrand.botOpenId }));
+    await vi.waitFor(() => {
+      expect(botLarkBrand.woke.map(w => w.messageId)).toEqual([msgBrand]);
+    });
+  });
+
+  it('runs deleted cleanup before skipMessage in history recovery and refuses mismatched chat_id rows', async () => {
+    const bot = createBot();
+    const grpChat = 'oc_hist_skip_order';
+    const otherChat = 'oc_hist_other_chat';
+    const msgSkipped = 'om_hist_skip_order';
+    const msgMismatch = 'om_hist_chat_mismatch';
+    const now = Date.now();
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+
+    upsertGroupContextMessage(bot.appId, {
+      messageId: msgSkipped,
+      chatId: grpChat,
+      senderId: USER_OPEN_ID,
+      senderType: 'user',
+      msgType: 'text',
+      text: 'cached before skipMessage',
+      resourceRefs: [],
+      createTime: now - 30_000,
+      sourceAppId: bot.appId,
+    });
+    upsertGroupContextMessage(bot.appId, {
+      messageId: msgMismatch,
+      chatId: otherChat,
+      senderId: USER_OPEN_ID,
+      senderType: 'user',
+      msgType: 'text',
+      text: 'alive in other chat',
+      resourceRefs: [],
+      createTime: now - 30_000,
+      sourceAppId: bot.appId,
+    });
+
+    chatHistoryRows.set(grpChat, [
+      { message_id: msgSkipped, chat_id: grpChat, chat_type: 'group', msg_type: 'text', create_time: String(now - 30_000), deleted: true, body: { content: '{}' } },
+      { message_id: msgMismatch, chat_id: otherChat, chat_type: 'group', msg_type: 'text', create_time: String(now - 30_000), deleted: true, body: { content: '{}' } },
+    ]);
+
+    const persistRecall = vi.fn(async () => undefined);
+    const skipOrder: string[] = [];
+    const summary = await __recoverDurablePrimaryIngressOnceForTest({
+      larkAppId: bot.appId,
+      enqueue: async () => true,
+      now,
+      since: now - 60_000,
+      listChats: async () => [{ chatId: grpChat, chatMode: 'group' }],
+      persistPrimaryGroupContextRecall: async (input) => {
+        skipOrder.push(`persist:${input.messageId}`);
+        await persistRecall(input);
+      },
+      skipMessage: (raw) => {
+        skipOrder.push(`skip:${raw.message_id}`);
+        return raw?.deleted === true;
+      },
+    });
+
+    expect(summary.enqueued).toBe(0);
+    expect(skipOrder.indexOf(`persist:${msgSkipped}`)).toBeGreaterThanOrEqual(0);
+    expect(skipOrder.indexOf(`persist:${msgSkipped}`)).toBeLessThan(skipOrder.indexOf(`skip:${msgSkipped}`));
+    expect(getGroupContextMessage(bot.appId, grpChat, msgSkipped)).toMatchObject({ deleted: true });
+    expect(getGroupContextMessage(bot.appId, otherChat, msgMismatch)).toMatchObject({ deleted: false });
+    expect(persistRecall).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles updated_v1 deleted readback under cold chat-mode HTTP 500 across warm/cold/p2p/restart/chat-mismatch', async () => {
+    const appId = 'cli_upd_cold_matrix';
+    const botOpenId = 'ou_bot_upd_matrix';
+    const warmGrp = 'oc_upd_warm_grp';
+    const coldGrp = 'oc_upd_cold_grp';
+    const coldDm = 'oc_upd_cold_dm';
+    const mismatchChat = 'oc_upd_mismatch_other';
+    const now = Date.now();
+    const persisted: Array<{ chatId: string; messageId: string }> = [];
+
+    const bot = createBot({
+      appId,
+      botOpenId,
+      configPatch: { assistantMode: true, assistantAllowMultiUserGroups: false },
+      runtimeOptions: {
+        enqueuePrimary: async () => true,
+        persistPrimaryGroupContextRecall: async (r) => { persisted.push({ chatId: r.chatId, messageId: r.messageId }); },
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    chatModes.set(warmGrp, 'group');
+    chatModes.set(coldGrp, 'group');
+    chatModes.set(coldDm, 'p2p');
+    chatModeErrors.add(warmGrp);
+    chatModeErrors.add(coldGrp);
+    chatModeErrors.add(coldDm);
+
+    upsertGroupContextMessage(appId, {
+      messageId: 'om_upd_warm',
+      chatId: warmGrp,
+      senderId: USER_OPEN_ID,
+      senderType: 'user',
+      msgType: 'text',
+      text: 'warm cached plaintext',
+      resourceRefs: [],
+      createTime: now - 30_000,
+      sourceAppId: appId,
+    });
+    upsertGroupContextMessage(appId, {
+      messageId: 'om_upd_mismatch',
+      chatId: mismatchChat,
+      senderId: USER_OPEN_ID,
+      senderType: 'user',
+      msgType: 'text',
+      text: 'alive in mismatch chat',
+      resourceRefs: [],
+      createTime: now - 30_000,
+      sourceAppId: appId,
+    });
+
+    messageBehaviors.set(behaviorKey(appId, 'om_upd_warm'), { kind: 'item', item: { message_id: 'om_upd_warm', chat_id: warmGrp, msg_type: 'text', deleted: true } });
+    messageBehaviors.set(behaviorKey(appId, 'om_upd_cold_grp'), { kind: 'item', item: { message_id: 'om_upd_cold_grp', chat_id: coldGrp, msg_type: 'text', deleted: true } });
+    messageBehaviors.set(behaviorKey(appId, 'om_upd_cold_dm'), { kind: 'item', item: { message_id: 'om_upd_cold_dm', chat_id: coldDm, msg_type: 'text', deleted: true } });
+    messageBehaviors.set(behaviorKey(appId, 'om_upd_mismatch'), { kind: 'item', item: { message_id: 'om_upd_mismatch', chat_id: mismatchChat, msg_type: 'text', deleted: true } });
+
+    const runUpd = (chatId: string, msgId: string) => bot.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: `im.message.updated_v1:${appId}:${msgId}`,
+      eventType: 'lark.im.message.updated_v1',
+      partitionKey: `${appId}:${chatId}`,
+      messageId: msgId,
+      data: { header: { event_id: `evt_${msgId}` }, message: { message_id: msgId, chat_id: chatId } },
+    }, {
+      claim: { event: { createdAt: now } },
+      claimToken: `tok_${msgId}`,
+      signal: new AbortController().signal,
+      isLeaseCurrent: () => true,
+    } as any);
+
+    const warmRes = await runUpd(warmGrp, 'om_upd_warm');
+    expect(warmRes).toEqual({ kind: 'ignored', reason: 'message_recalled' });
+    expect(getGroupContextMessage(appId, warmGrp, 'om_upd_warm')).toMatchObject({ deleted: true });
+    expect(persisted).toEqual([{ chatId: warmGrp, messageId: 'om_upd_warm' }]);
+
+    const dmRetry = await runUpd(coldDm, 'om_upd_cold_dm');
+    expect(dmRetry).toEqual({ kind: 'retry', reason: 'message_recalled_chat_mode_unknown' });
+    expect(getGroupContextMessage(appId, coldDm, 'om_upd_cold_dm')).toBeUndefined();
+    expect(persisted).toHaveLength(1);
+
+    chatModeErrors.delete(coldDm);
+    const dmSettled = await runUpd(coldDm, 'om_upd_cold_dm');
+    expect(dmSettled).toEqual({ kind: 'ignored', reason: 'message_recalled' });
+    expect(getGroupContextMessage(appId, coldDm, 'om_upd_cold_dm')).toBeUndefined();
+    expect(persisted).toHaveLength(1);
+
+    const grpRetry = await runUpd(coldGrp, 'om_upd_cold_grp');
+    expect(grpRetry).toEqual({ kind: 'retry', reason: 'message_recalled_chat_mode_unknown' });
+    expect(getGroupContextMessage(appId, coldGrp, 'om_upd_cold_grp')).toBeUndefined();
+
+    const mismatchRes = await runUpd(warmGrp, 'om_upd_mismatch');
+    expect(mismatchRes).toEqual({ kind: 'ignored', reason: 'message_recalled_chat_mismatch' });
+    expect(getGroupContextMessage(appId, mismatchChat, 'om_upd_mismatch')).toMatchObject({ deleted: false });
+
+    while (cleanups.length > 0) cleanups.pop()!();
+    transports.clear();
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    resetSeenMessages();
+    chatModeErrors.delete(coldGrp);
+
+    const restarted = createBot({
+      appId,
+      botOpenId,
+      runtimeOptions: {
+        enqueuePrimary: async () => true,
+        persistPrimaryGroupContextRecall: async (r) => { persisted.push({ chatId: r.chatId, messageId: r.messageId }); },
+      },
+    });
+    const grpSettled = await restarted.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: `im.message.updated_v1:${appId}:om_upd_cold_grp`,
+      eventType: 'lark.im.message.updated_v1',
+      partitionKey: `${appId}:${coldGrp}`,
+      messageId: 'om_upd_cold_grp',
+      data: { header: { event_id: 'evt_om_upd_cold_grp_retry' }, message: { message_id: 'om_upd_cold_grp', chat_id: coldGrp } },
+    }, {
+      claim: { event: { createdAt: now } },
+      claimToken: 'tok_retry',
+      signal: new AbortController().signal,
+      isLeaseCurrent: () => true,
+    } as any);
+    expect(grpSettled).toEqual({ kind: 'ignored', reason: 'message_recalled' });
+    expect(getGroupContextMessage(appId, coldGrp, 'om_upd_cold_grp')).toMatchObject({ deleted: true });
+    expect(persisted).toContainEqual({ chatId: coldGrp, messageId: 'om_upd_cold_grp' });
+
+    lookupLog.length = 0;
+    messageBehaviors.set(behaviorKey(appId, 'om_upd_warm'), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+    const redeliveryRes = await restarted.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: `im.message.receive_v1:${appId}:om_upd_warm`,
+      eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${appId}:${warmGrp}`,
+      messageId: 'om_upd_warm',
+      data: groupEvent('om_upd_warm', warmGrp, 'delayed after updated_v1 deleted', String(now - 5 * 60_000), { mentionBotOpenId: botOpenId }),
+    }, {
+      claim: { event: { createdAt: now } },
+      claimToken: 'tok_redeliv',
+      signal: new AbortController().signal,
+      isLeaseCurrent: () => true,
+    } as any);
+    expect(redeliveryRes).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(restarted.woke).toEqual([]);
+    expect(lookupLog.filter(l => l.messageId === 'om_upd_warm')).toHaveLength(0);
+  });
+
+  it('persists mention-reverify deleted recall across restart, emits live recall, guards chat_id mismatch, and avoids p2p group-context writes', async () => {
+    const appId = 'cli_reverify_full_guard';
+    const botOpenId = 'ou_bot_reverify_full';
+    const grpChat = 'oc_rev_grp';
+    const otherChat = 'oc_rev_other';
+    const dmChat = 'oc_rev_dm';
+    const msgDeleted = 'om_rev_del_persist';
+    const msgMismatch = 'om_rev_chat_mismatch';
+    const msgDm = 'om_rev_dm_cold';
+    const now = Date.now();
+    const liveRecalls: string[] = [];
+    setSessionHistoryLiveObserver(ev => {
+      if (ev.kind === 'recall') liveRecalls.push(`${ev.chatId ?? ''}:${ev.messageId}`);
+    });
+
+    const bot1 = createBot({ appId, botOpenId });
+    chatModes.set(grpChat, 'group');
+    chatModes.set(otherChat, 'group');
+    chatModes.set(dmChat, 'p2p');
+    chatModeErrors.add(dmChat);
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+
+    upsertGroupContextMessage(appId, {
+      messageId: msgDeleted,
+      chatId: grpChat,
+      senderId: USER_OPEN_ID,
+      senderType: 'user',
+      msgType: 'text',
+      text: 'cached unresolved mention',
+      resourceRefs: [],
+      createTime: now - 30_000,
+      sourceAppId: appId,
+    });
+    upsertGroupContextMessage(appId, {
+      messageId: msgMismatch,
+      chatId: otherChat,
+      senderId: USER_OPEN_ID,
+      senderType: 'user',
+      msgType: 'text',
+      text: 'alive in other chat',
+      resourceRefs: [],
+      createTime: now - 30_000,
+      sourceAppId: appId,
+    });
+
+    messageBehaviors.set(behaviorKey(appId, msgDeleted), {
+      kind: 'sequence',
+      items: [
+        { message_id: msgDeleted, chat_id: grpChat, msg_type: 'text', body: { content: JSON.stringify({ text: '@_user_1 unresolved' }) }, mentions: [] },
+        { message_id: msgDeleted, chat_id: grpChat, msg_type: 'text', deleted: true, body: { content: JSON.stringify({ text: '@_user_1 unresolved' }) } },
+      ],
+    });
+    messageBehaviors.set(behaviorKey(appId, msgMismatch), {
+      kind: 'sequence',
+      items: [
+        { message_id: msgMismatch, chat_id: grpChat, msg_type: 'text', body: { content: JSON.stringify({ text: '@_user_1 unresolved' }) }, mentions: [] },
+        { message_id: msgMismatch, chat_id: otherChat, msg_type: 'text', deleted: true, body: { content: '{}' } },
+      ],
+    });
+    messageBehaviors.set(behaviorKey(appId, msgDm), {
+      kind: 'sequence',
+      items: [
+        { message_id: msgDm, chat_id: dmChat, msg_type: 'text', body: { content: JSON.stringify({ text: '@_user_1 unresolved dm' }) }, mentions: [] },
+        { message_id: msgDm, chat_id: dmChat, msg_type: 'text', deleted: true, body: { content: '{}' } },
+      ],
+    });
+
+    const previousDelays = process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+    process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = '10,20,40';
+    try {
+      await bot1.update({ header: { event_id: 'evt_rev_full_1' }, message: { message_id: msgDeleted, chat_id: grpChat } });
+      await bot1.update({ header: { event_id: 'evt_rev_full_2' }, message: { message_id: msgMismatch, chat_id: grpChat } });
+      await bot1.update({ header: { event_id: 'evt_rev_full_3' }, message: { message_id: msgDm, chat_id: dmChat } });
+      await vi.waitFor(() => {
+        expect(lookupLog.filter(l => l.messageId === msgDeleted)).toHaveLength(2);
+        expect(lookupLog.filter(l => l.messageId === msgMismatch)).toHaveLength(2);
+        expect(lookupLog.filter(l => l.messageId === msgDm)).toHaveLength(2);
+        expect(getGroupContextMessage(appId, grpChat, msgDeleted)).toMatchObject({ deleted: true });
+      }, 5000);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(lookupLog.filter(l => l.messageId === msgDeleted)).toHaveLength(2);
+      expect(liveRecalls).toContain(`${grpChat}:${msgDeleted}`);
+      expect(getGroupContextMessage(appId, otherChat, msgMismatch)).toMatchObject({ deleted: false });
+      expect(liveRecalls).not.toContain(`${otherChat}:${msgMismatch}`);
+      expect(getGroupContextMessage(appId, dmChat, msgDm)).toBeUndefined();
+    } finally {
+      if (previousDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+      else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = previousDelays;
+    }
+
+    while (cleanups.length > 0) cleanups.pop()!();
+    transports.clear();
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    resetSeenMessages();
+    lookupLog.length = 0;
+
+    const bot2 = createBot({ appId, botOpenId });
+    messageBehaviors.set(behaviorKey(appId, msgDeleted), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+    bot2.receive(groupEvent(msgDeleted, grpChat, 'delayed after reverify deleted', String(now - 5 * 60_000), { mentionBotOpenId: botOpenId }));
+    await new Promise(resolve => setTimeout(resolve, 120));
+    expect(bot2.woke).toEqual([]);
+    expect(lookupLog.filter(l => l.messageId === msgDeleted)).toHaveLength(0);
+  });
+
+  it('suppresses recalled messages after restart in durable-primary inbox (ingress, capture & wake) and private-intake groups without swallowing ordinary seen-only or cross-scope messages', async () => {
+    const primaryApp = 'cli_r4_primary_e2e';
+    const primaryBotOpenId = 'ou_bot_r4_primary_e2e';
+    const primaryChat = 'oc_r4_primary_e2e';
+    const primaryOtherChat = 'oc_r4_primary_other_e2e';
+    const pUpdWake = 'om_r4_p_upd_wake';
+    const pUpdCap = 'om_r4_p_upd_cap';
+    const pSeenOnly = 'om_r4_p_seen_only';
+    const pValid500 = 'om_r4_p_valid_500';
+    const now = Date.now();
+    chatModes.set(primaryChat, 'group');
+    chatModes.set(primaryOtherChat, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+
+    const p1 = createBot({
+      appId: primaryApp,
+      botOpenId: primaryBotOpenId,
+      runtimeOptions: { enqueuePrimary: async () => true, persistPrimaryGroupContextRecall: async () => {} },
+    });
+    for (const mid of [pUpdWake, pUpdCap]) {
+      messageBehaviors.set(behaviorKey(primaryApp, mid), {
+        kind: 'item',
+        item: { message_id: mid, chat_id: primaryChat, msg_type: 'text', deleted: true },
+      });
+      await p1.runtime.processDurableMessage({
+        larkAppId: primaryApp,
+        eventId: `im.message.updated_v1:${primaryApp}:${mid}`,
+        eventType: 'lark.im.message.updated_v1',
+        partitionKey: `${primaryApp}:${primaryChat}`,
+        messageId: mid,
+        data: { header: { event_id: `evt_${mid}` }, message: { message_id: mid, chat_id: primaryChat } },
+      }, {
+        claim: { event: { createdAt: now } },
+        claimToken: `tok_${mid}`,
+        signal: new AbortController().signal,
+        isLeaseCurrent: () => true,
+      } as any);
+    }
+    claimMessageOnce(primaryApp, pSeenOnly);
+
+    const oncallApp = 'cli_r4_oncall_e2e';
+    const oncallOtherApp = 'cli_r4_oncall_other_e2e';
+    const oncallBotOpenId = 'ou_bot_r4_oncall_e2e';
+    const oncallChat = 'oc_r4_oncall_e2e';
+    const oncallOtherChat = 'oc_r4_oncall_other_e2e';
+    const ocUpd = 'om_r4_oc_upd';
+    const ocRev = 'om_r4_oc_rev';
+    const ocSeenOnly = 'om_r4_oc_seen_only';
+    const ocValid500 = 'om_r4_oc_valid_500';
+    chatModes.set(oncallChat, 'group');
+    chatModes.set(oncallOtherChat, 'group');
+    const oncallCfg: Partial<BotConfig> = {
+      oncallGroup: {
+        enabled: true,
+        chatIds: [oncallChat, oncallOtherChat],
+        privateIntakeChatIds: [oncallChat, oncallOtherChat],
+      },
+      allowedChatGroups: [oncallChat, oncallOtherChat],
+    };
+
+    const oc1 = createBot({ appId: oncallApp, botOpenId: oncallBotOpenId, configPatch: oncallCfg });
+    messageBehaviors.set(behaviorKey(oncallApp, ocUpd), {
+      kind: 'item',
+      item: { message_id: ocUpd, chat_id: oncallChat, msg_type: 'text', deleted: true },
+    });
+    messageBehaviors.set(behaviorKey(oncallApp, ocRev), {
+      kind: 'sequence',
+      items: [
+        { message_id: ocRev, chat_id: oncallChat, msg_type: 'text', body: { content: JSON.stringify({ text: '@_user_1 help' }) }, mentions: [] },
+        { message_id: ocRev, chat_id: oncallChat, msg_type: 'text', deleted: true, body: { content: '{}' } },
+      ],
+    });
+    const prevDelays = process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+    process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = '10,20,40';
+    try {
+      await oc1.update({ header: { event_id: 'evt_oc_upd_e2e' }, message: { message_id: ocUpd, chat_id: oncallChat } });
+      await oc1.update({ header: { event_id: 'evt_oc_rev_e2e' }, message: { message_id: ocRev, chat_id: oncallChat } });
+      await vi.waitFor(() => {
+        expect(lookupLog.filter(l => l.appId === oncallApp && l.messageId === ocRev)).toHaveLength(2);
+      }, 5000);
+    } finally {
+      if (prevDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+      else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = prevDelays;
+    }
+    claimMessageOnce(oncallApp, ocSeenOnly);
+
+    while (cleanups.length > 0) cleanups.pop()!();
+    transports.clear();
+    __testOnly_resetBotRegistry();
+    __resetEventClaimsForTest();
+    resetSeenMessages();
+    lookupLog.length = 0;
+    outboundCalls.length = 0;
+
+    const captured: string[] = [];
+    const primaryEnqueued: string[] = [];
+    const p2 = createBot({
+      appId: primaryApp,
+      botOpenId: primaryBotOpenId,
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => {
+          primaryEnqueued.push(`${input?.data?.message?.chat_id ?? ''}:${input?.data?.message?.message_id ?? ''}`);
+          return { kind: 'inserted' as const };
+        },
+        persistPrimaryGroupContextRecall: async () => {},
+      },
+      handlersPatch: {
+        hasPendingHumanInputCapture: (d) => d.message.message_id === pUpdCap,
+        captureHumanInput: (d) => {
+          if (d.message.message_id !== pUpdCap) return false;
+          captured.push(d.message.message_id);
+          return true;
+        },
+      },
+    });
+    for (const mid of [pUpdWake, pUpdCap, pSeenOnly, pValid500]) {
+      messageBehaviors.set(behaviorKey(primaryApp, mid), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+    }
+    p2.receive(groupEvent(pUpdWake, primaryChat, 'recalled ingress skip', String(now - 5 * 60_000), { mentionBotOpenId: primaryBotOpenId }));
+    p2.receive(groupEvent(pSeenOnly, primaryChat, 'seen only ingress allow', String(now - 5 * 60_000), { mentionBotOpenId: primaryBotOpenId }));
+    p2.receive(groupEvent(pUpdWake, primaryOtherChat, 'other chat ingress allow', String(now - 5 * 60_000), { mentionBotOpenId: primaryBotOpenId }));
+    await vi.waitFor(() => {
+      expect(primaryEnqueued).toEqual([
+        `${primaryChat}:${pSeenOnly}`,
+        `${primaryOtherChat}:${pUpdWake}`,
+      ]);
+    }, 3000);
+    expect(hasClaimedMessage(primaryApp, pUpdWake)).toBe(false);
+    expect(hasClaimedMessage(primaryApp, pUpdCap)).toBe(false);
+
+    const pCtx = () => ({
+      claim: { event: { createdAt: now } },
+      claimToken: 'tok_r4_p2',
+      signal: new AbortController().signal,
+      isLeaseCurrent: () => true,
+    } as any);
+    expect(await p2.runtime.processDurableMessage({
+      larkAppId: primaryApp, eventId: `ev:${pUpdWake}`, eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${primaryApp}:${primaryChat}`, messageId: pUpdWake,
+      data: groupEvent(pUpdWake, primaryChat, 'recalled wake', String(now - 5 * 60_000), { mentionBotOpenId: primaryBotOpenId }),
+    }, pCtx())).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(await p2.runtime.processDurableMessage({
+      larkAppId: primaryApp, eventId: `ev:${pUpdCap}`, eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${primaryApp}:${primaryChat}`, messageId: pUpdCap,
+      data: groupEvent(pUpdCap, primaryChat, 'recalled cap', String(now - 5 * 60_000), { mentionBotOpenId: primaryBotOpenId }),
+    }, pCtx())).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(captured).toEqual([]);
+    expect((await p2.runtime.processDurableMessage({
+      larkAppId: primaryApp, eventId: `ev:${pSeenOnly}`, eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${primaryApp}:${primaryChat}`, messageId: pSeenOnly,
+      data: groupEvent(pSeenOnly, primaryChat, 'seen only no recall', String(now - 5 * 60_000), { mentionBotOpenId: primaryBotOpenId }),
+    }, pCtx())).kind).toBe('admitted');
+    expect((await p2.runtime.processDurableMessage({
+      larkAppId: primaryApp, eventId: `ev:${pValid500}`, eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${primaryApp}:${primaryChat}`, messageId: pValid500,
+      data: groupEvent(pValid500, primaryChat, 'valid first 500', String(now - 5 * 60_000), { mentionBotOpenId: primaryBotOpenId }),
+    }, pCtx())).kind).toBe('admitted');
+    expect(p2.woke.map(w => w.messageId)).toEqual([pSeenOnly, pValid500]);
+    expect(lookupLog.filter(l => l.appId === primaryApp && (l.messageId === pUpdWake || l.messageId === pUpdCap))).toHaveLength(0);
+
+    const oc2 = createBot({ appId: oncallApp, botOpenId: oncallBotOpenId, configPatch: oncallCfg });
+    const ocOther = createBot({ appId: oncallOtherApp, botOpenId: 'ou_bot_r4_oc_other', configPatch: oncallCfg });
+    for (const mid of [ocUpd, ocRev, ocSeenOnly, ocValid500]) {
+      messageBehaviors.set(behaviorKey(oncallApp, mid), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+    }
+    messageBehaviors.set(behaviorKey(oncallOtherApp, ocUpd), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+
+    oc2.receive(groupEvent(ocUpd, oncallChat, 'recalled upd', String(now - 5 * 60_000), { mentionBotOpenId: oncallBotOpenId }));
+    oc2.receive(groupEvent(ocRev, oncallChat, 'recalled rev', String(now - 5 * 60_000), { mentionBotOpenId: oncallBotOpenId }));
+    oc2.receive(groupEvent(ocSeenOnly, oncallChat, 'seen only no recall', String(now - 5 * 60_000), { mentionBotOpenId: oncallBotOpenId }));
+    oc2.receive(groupEvent(ocValid500, oncallChat, 'valid first 500', String(now - 5 * 60_000), { mentionBotOpenId: oncallBotOpenId }));
+    oc2.receive(groupEvent(ocUpd, oncallOtherChat, 'same id in different chat', String(now - 5 * 60_000), { mentionBotOpenId: oncallBotOpenId }));
+    ocOther.receive(groupEvent(ocUpd, oncallChat, 'same id in different app', String(now - 5 * 60_000), { mentionBotOpenId: 'ou_bot_r4_oc_other' }));
+
+    await vi.waitFor(() => {
+      const forwards = outboundCalls.filter(c => c.op === 'forward');
+      expect(forwards).toHaveLength(4);
+    }, 5000);
+    expect(outboundCalls.filter(c => c.op === 'forward' && c.appId === oncallApp && c.targetId === ocRev)).toEqual([]);
+    expect(outboundCalls.filter(c => c.op === 'forward' && c.appId === oncallApp && c.targetId === ocUpd)).toHaveLength(1);
+    expect(outboundCalls.filter(c => c.op === 'forward').map(c => `${c.appId}:${c.targetId}`)).toEqual(expect.arrayContaining([
+      `${oncallApp}:${ocSeenOnly}`,
+      `${oncallApp}:${ocValid500}`,
+      `${oncallApp}:${ocUpd}`,
+      `${oncallOtherApp}:${ocUpd}`,
+    ]));
+  });
+
+  it('hardens failover capture recall hydration, updated_v1 retry under 500, hot domain switch, cross-tenant re-entry, abort fencing, and runtime.close timer cleanup', async () => {
+    const now = Date.now();
+    const failApp = 'cli_adv_failover_cap';
+    const failChat = 'oc_adv_failover_cap';
+    const captured: string[] = [];
+    chatModes.set(failChat, 'group');
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    const replica = createBot({
+      appId: failApp,
+      botOpenId: 'ou_bot_adv_fail',
+      runtimeOptions: {
+        enqueuePrimary: async () => true,
+        readPrimaryGroupContextRecalls: async () => [
+          { messageId: 'om_fo_fresh', recallTime: now - 5_000 },
+          { messageId: 'om_fo_late', recallTime: now - 5_000 },
+        ],
+      },
+      handlersPatch: {
+        hasPendingHumanInputCapture: () => true,
+        captureHumanInput: (d) => { captured.push(d.message.message_id); return true; },
+      },
+    });
+    messageBehaviors.set(behaviorKey(failApp, 'om_fo_late'), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+    const mkCtx = (signal?: AbortSignal) => ({
+      claim: { event: { createdAt: now } },
+      claimToken: 'tok_adv',
+      signal: signal ?? new AbortController().signal,
+      isLeaseCurrent: () => true,
+    } as any);
+    expect(await replica.runtime.processDurableMessage({
+      larkAppId: failApp, eventId: 'ev:fo_fresh', eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${failApp}:${failChat}`, messageId: 'om_fo_fresh',
+      data: groupEvent('om_fo_fresh', failChat, 'yes', String(now - 10_000), { mentionBotOpenId: replica.botOpenId }),
+    }, mkCtx())).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(await replica.runtime.processDurableMessage({
+      larkAppId: failApp, eventId: 'ev:fo_late', eventType: 'lark.im.message.receive_v1',
+      partitionKey: `${failApp}:${failChat}`, messageId: 'om_fo_late',
+      data: groupEvent('om_fo_late', failChat, 'yes', String(now - 5 * 60_000), { mentionBotOpenId: replica.botOpenId }),
+    }, mkCtx())).toEqual({ kind: 'ignored', reason: 'late_message_recalled' });
+    expect(captured).toEqual([]);
+
+    const updApp = 'cli_adv_upd_retry500';
+    const updChat = 'oc_adv_upd_retry500';
+    chatModes.set(updChat, 'group');
+    chatModeErrors.add(updChat);
+    const persistedUpd: string[] = [];
+    const updBot = createBot({
+      appId: updApp,
+      botOpenId: 'ou_bot_adv_upd',
+      runtimeOptions: {
+        enqueuePrimary: async () => true,
+        persistPrimaryGroupContextRecall: async r => { persistedUpd.push(r.messageId); },
+      },
+    });
+    messageBehaviors.set(behaviorKey(updApp, 'om_upd_retry500'), {
+      kind: 'item',
+      item: { message_id: 'om_upd_retry500', chat_id: updChat, msg_type: 'text', deleted: true },
+    });
+    const a1 = await updBot.runtime.processDurableMessage({
+      larkAppId: updApp, eventId: 'ev:upd_r1', eventType: 'lark.im.message.updated_v1',
+      partitionKey: `${updApp}:${updChat}`, messageId: 'om_upd_retry500',
+      data: { header: { event_id: 'evt_r1' }, message: { message_id: 'om_upd_retry500', chat_id: updChat } },
+    }, mkCtx());
+    expect(a1).toEqual({ kind: 'retry', reason: 'message_recalled_chat_mode_unknown' });
+    chatModeErrors.delete(updChat);
+    messageBehaviors.set(behaviorKey(updApp, 'om_upd_retry500'), { kind: 'httpError', status: 500, code: 99991500, msg: 'internal' });
+    const a2 = await updBot.runtime.processDurableMessage({
+      larkAppId: updApp, eventId: 'ev:upd_r1', eventType: 'lark.im.message.updated_v1',
+      partitionKey: `${updApp}:${updChat}`, messageId: 'om_upd_retry500',
+      data: { header: { event_id: 'evt_r1' }, message: { message_id: 'om_upd_retry500', chat_id: updChat } },
+    }, mkCtx());
+    expect(a2).toEqual({ kind: 'retry', reason: 'message_recalled_readback_failed' });
+    const abortCtrl = new AbortController();
+    abortCtrl.abort(new Error('leadership lost'));
+    messageBehaviors.set(behaviorKey(updApp, 'om_upd_retry500'), {
+      kind: 'item',
+      item: { message_id: 'om_upd_retry500', chat_id: updChat, msg_type: 'text', deleted: true },
+    });
+    await expect(updBot.runtime.processDurableMessage({
+      larkAppId: updApp, eventId: 'ev:upd_r1', eventType: 'lark.im.message.updated_v1',
+      partitionKey: `${updApp}:${updChat}`, messageId: 'om_upd_retry500',
+      data: { header: { event_id: 'evt_r1' }, message: { message_id: 'om_upd_retry500', chat_id: updChat } },
+    }, mkCtx(abortCtrl.signal))).rejects.toThrow('leadership lost');
+    expect(persistedUpd).toEqual([]);
+
+    const hotApp = 'cli_adv_hot_domain';
+    const hotChat = 'oc_adv_hot_domain';
+    chatModes.set(hotChat, 'group');
+    const hotBot = createBot({ appId: hotApp, botOpenId: 'ou_bot_adv_hot' });
+    let releaseHold!: () => void;
+    let hitHold!: () => void;
+    const holdHit = new Promise<void>(r => { hitHold = r; });
+    const holdRelease = new Promise<void>(r => { releaseHold = r; });
+    messageBehaviors.set(behaviorKey(hotApp, 'om_hot_dom'), {
+      kind: 'hold',
+      release: holdRelease,
+      onHit: hitHold,
+      thenItem: { message_id: 'om_hot_dom', chat_id: hotChat, msg_type: 'text', deleted: true },
+    });
+    hotBot.receive(groupEvent('om_hot_dom', hotChat, 'late on domain A', String(now - 5 * 60_000), { mentionBotOpenId: hotBot.botOpenId }));
+    await holdHit;
+    const switchedUrl = 'https://open-alt.example.test';
+    reloadBotOpenApiBaseUrl(hotApp, switchedUrl);
+    releaseHold();
+    await new Promise(r => setTimeout(r, 80));
+    expect(hasRecalledMessage(hotApp, 'om_hot_dom', { chatId: hotChat, domainScope: `feishu|${baseUrl}` })).toBe(true);
+    expect(hasRecalledMessage(hotApp, 'om_hot_dom', { chatId: hotChat, domainScope: `feishu|${switchedUrl}` })).toBe(false);
+
+    const mtApp = 'cli_adv_mt_reentry';
+    const mtChat = 'oc_adv_mt_reentry';
+    chatModes.set(mtChat, 'group');
+    const mtBot = createBot({ appId: mtApp, botOpenId: 'ou_bot_adv_mt' });
+    await mtBot.recall({
+      header: { tenant_key: 'tenant_A' },
+      event: { chat_id: mtChat, message_id: 'om_mt_upd', recall_time: String(now) },
+    });
+    messageBehaviors.set(behaviorKey(mtApp, 'om_mt_upd'), {
+      kind: 'item',
+      item: {
+        message_id: 'om_mt_upd',
+        chat_id: mtChat,
+        msg_type: 'text',
+        deleted: false,
+        sender: { id: USER_OPEN_ID, sender_type: 'user', id_type: 'open_id' },
+        body: { content: JSON.stringify({ text: '@_user_1 hello tenant B' }) },
+        mentions: [{ key: '@_user_1', id: mtBot.botOpenId, id_type: 'open_id', name: 'Bot' }],
+      },
+    });
+    await mtBot.update({
+      header: { event_id: 'evt_mt_upd_b', tenant_key: 'tenant_B' },
+      message: { message_id: 'om_mt_upd', chat_id: mtChat },
+    });
+    await vi.waitFor(() => {
+      expect(mtBot.woke.map(w => w.messageId)).toContain('om_mt_upd');
+    });
+
+    const closeApp = 'cli_adv_close_reverify';
+    const closeChat = 'oc_adv_close_reverify';
+    chatModes.set(closeChat, 'group');
+    const closeBot = createBot({ appId: closeApp, botOpenId: 'ou_bot_adv_close' });
+    let releaseCloseHold!: () => void;
+    let hitCloseHold!: () => void;
+    const closeHoldHit = new Promise<void>(r => { hitCloseHold = r; });
+    const closeHoldRelease = new Promise<void>(r => { releaseCloseHold = r; });
+    messageBehaviors.set(behaviorKey(closeApp, 'om_close_rev'), {
+      kind: 'sequence',
+      items: [
+        { message_id: 'om_close_rev', chat_id: closeChat, msg_type: 'text', body: { content: JSON.stringify({ text: '@_user_1 pending' }) }, mentions: [] },
+        { message_id: 'om_close_rev', chat_id: closeChat, msg_type: 'text', deleted: true, body: { content: '{}' } },
+      ],
+    });
+    messageBehaviors.set(behaviorKey(closeApp, 'om_close_inflight'), {
+      kind: 'hold',
+      release: closeHoldRelease,
+      onHit: hitCloseHold,
+      thenItem: { message_id: 'om_close_inflight', chat_id: closeChat, msg_type: 'text', body: { content: JSON.stringify({ text: '@_user_1 inflight' }) }, mentions: [] },
+    });
+    const prevDelays = process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+    process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = '200,400';
+    try {
+      await closeBot.update({ header: { event_id: 'evt_close_rev' }, message: { message_id: 'om_close_rev', chat_id: closeChat } });
+      await vi.waitFor(() => {
+        expect(lookupLog.filter(l => l.appId === closeApp && l.messageId === 'om_close_rev')).toHaveLength(1);
+      }, 2000);
+      const inflightUpdate = closeBot.update({ header: { event_id: 'evt_close_inflight' }, message: { message_id: 'om_close_inflight', chat_id: closeChat } });
+      await closeHoldHit;
+      await new Promise(r => setTimeout(r, 15));
+      closeBot.runtime.close();
+      releaseCloseHold();
+      await inflightUpdate;
+      await new Promise(r => setTimeout(r, 300));
+      expect(lookupLog.filter(l => l.appId === closeApp && l.messageId === 'om_close_rev')).toHaveLength(1);
+      expect(lookupLog.filter(l => l.appId === closeApp && l.messageId === 'om_close_inflight')).toHaveLength(1);
+      expect(hasRecalledMessage(closeApp, 'om_close_rev', { chatId: closeChat, domainScope: `feishu|${baseUrl}` })).toBe(false);
+    } finally {
+      if (prevDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+      else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = prevDelays;
+    }
   });
 });

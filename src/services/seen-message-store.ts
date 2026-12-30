@@ -39,13 +39,28 @@ const CLAIM_EVIDENCE_TTL_MS = 24 * 60 * 60_000;
 const EVIDENCE_COMPACT_WRITES = 1000;
 const LISTENER_PREFLIGHT_PREFIX = 'listener-preflight-';
 
+export interface RecallEvidenceScope {
+  chatId?: string;
+  domainScope?: string;
+  tenantKey?: string;
+}
+
+interface RecallEvidenceEntry {
+  messageId: string;
+  chatId: string;
+  domainScope: string;
+  unscopedAt?: number;
+  tenants: Record<string, number>;
+  latestAt: number;
+}
+
 interface ClaimEvidenceState {
   /** message_id → 认领时间；仅时间上限，不做条数淘汰。 */
   claims: Map<string, number>;
   /** 显式释放必须留墓碑，防止旧平铺 JSON 在下次启动时把认领复活。 */
   releases: Map<string, number>;
-  /** 飞书权威确认的撤回/删除证据；与普通 delivery claim 分离，避免轮询认领误伤后续 WS 路由。 */
-  recalls: Map<string, number>;
+  /** 飞书权威确认的撤回/删除证据；与普通 delivery claim 分离，按 (domainScope, chatId, messageId) 隔离并支持多租户共存。 */
+  recalls: Map<string, RecallEvidenceEntry>;
   pendingWrites: number;
   /** 本次从盘读到的、未被 sidecar 覆盖的旧格式证据，用于判断旧版是否可能已裁剪。 */
   legacy: { rawCount: number; latestAt?: number; activityAt?: number };
@@ -92,6 +107,51 @@ function applyEvidenceRelease(state: ClaimEvidenceState, messageId: string, at: 
   return true;
 }
 
+function normalizeScopeToken(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function recallBucketKey(messageId: string, chatId: string, domainScope: string): string {
+  return `${domainScope}\0${chatId}\0${messageId}`;
+}
+
+function applyEvidenceRecall(
+  state: ClaimEvidenceState,
+  messageId: string,
+  at: number,
+  chatId: string,
+  domainScope: string,
+  tenantKey: string,
+): boolean {
+  if (!messageId || messageId.startsWith(LISTENER_PREFLIGHT_PREFIX)) return false;
+  const key = recallBucketKey(messageId, chatId, domainScope);
+  let entry = state.recalls.get(key);
+  let changed = false;
+  if (!entry) {
+    entry = { messageId, chatId, domainScope, tenants: {}, latestAt: at };
+    changed = true;
+  }
+  if (tenantKey) {
+    if ((entry.tenants[tenantKey] ?? -Infinity) >= at) return false;
+    entry.tenants[tenantKey] = at;
+    changed = true;
+  } else {
+    if ((entry.unscopedAt ?? -Infinity) >= at) return false;
+    entry.unscopedAt = at;
+    changed = true;
+  }
+  if (!changed) return false;
+  entry.latestAt = Math.max(entry.latestAt, at);
+  state.recalls.delete(key);
+  state.recalls.set(key, entry);
+  while (state.recalls.size > MAX_ENTRIES) {
+    const oldestKey = state.recalls.keys().next().value;
+    if (oldestKey === undefined) break;
+    state.recalls.delete(oldestKey);
+  }
+  return true;
+}
+
 function readEvidence(larkAppId: string, now: number): ClaimEvidenceState {
   const state: ClaimEvidenceState = { claims: new Map(), releases: new Map(), recalls: new Map(), pendingWrites: 0, legacy: { rawCount: 0 } };
   const file = evidenceFileFor(larkAppId);
@@ -106,7 +166,16 @@ function readEvidence(larkAppId: string, now: number): ClaimEvidenceState {
         if (record?.v !== 1 || typeof id !== 'string' || !Number.isSafeInteger(at) || at < now - CLAIM_EVIDENCE_TTL_MS) continue;
         if (record.kind === 'claim') applyEvidenceClaim(state, id, at, true);
         else if (record.kind === 'release') applyEvidenceRelease(state, id, at);
-        else if (record.kind === 'recall' && !id.startsWith(LISTENER_PREFLIGHT_PREFIX)) state.recalls.set(id, at);
+        else if (record.kind === 'recall' && !id.startsWith(LISTENER_PREFLIGHT_PREFIX)) {
+          applyEvidenceRecall(
+            state,
+            id,
+            at,
+            normalizeScopeToken(record.chatId),
+            normalizeScopeToken(record.domainScope),
+            normalizeScopeToken(record.tenantKey),
+          );
+        }
       } catch { /* 单行损坏不抹掉其它仍可用的证据。 */ }
     }
   } catch (err) {
@@ -120,11 +189,35 @@ function compactEvidence(larkAppId: string, state: ClaimEvidenceState, now = Dat
   const cutoff = now - CLAIM_EVIDENCE_TTL_MS;
   for (const [id, at] of state.claims) if (at < cutoff) state.claims.delete(id);
   for (const [id, at] of state.releases) if (at < cutoff) state.releases.delete(id);
-  for (const [id, at] of state.recalls) if (at < cutoff) state.recalls.delete(id);
+  for (const [key, entry] of state.recalls) {
+    if (entry.unscopedAt !== undefined && entry.unscopedAt < cutoff) delete entry.unscopedAt;
+    let latestAt = entry.unscopedAt ?? -Infinity;
+    let hasTenant = false;
+    for (const [tenant, at] of Object.entries(entry.tenants)) {
+      if (at < cutoff) delete entry.tenants[tenant];
+      else {
+        hasTenant = true;
+        latestAt = Math.max(latestAt, at);
+      }
+    }
+    if (entry.unscopedAt === undefined && !hasTenant) state.recalls.delete(key);
+    else entry.latestAt = latestAt;
+  }
   const lines: string[] = [];
   for (const [id, at] of state.claims) lines.push(JSON.stringify({ v: 1, kind: 'claim', id, at }));
   for (const [id, at] of state.releases) lines.push(JSON.stringify({ v: 1, kind: 'release', id, at }));
-  for (const [id, at] of state.recalls) lines.push(JSON.stringify({ v: 1, kind: 'recall', id, at }));
+  for (const entry of state.recalls.values()) {
+    const scopeFields = {
+      ...(entry.chatId ? { chatId: entry.chatId } : {}),
+      ...(entry.domainScope ? { domainScope: entry.domainScope } : {}),
+    };
+    if (entry.unscopedAt !== undefined) {
+      lines.push(JSON.stringify({ v: 1, kind: 'recall', id: entry.messageId, at: entry.unscopedAt, ...scopeFields }));
+    }
+    for (const [tenantKey, at] of Object.entries(entry.tenants)) {
+      lines.push(JSON.stringify({ v: 1, kind: 'recall', id: entry.messageId, at, ...scopeFields, tenantKey }));
+    }
+  }
   const file = evidenceFileFor(larkAppId);
   try {
     mkdirSync(dirname(file), { recursive: true });
@@ -135,11 +228,22 @@ function compactEvidence(larkAppId: string, state: ClaimEvidenceState, now = Dat
   }
 }
 
-function appendEvidence(larkAppId: string, state: ClaimEvidenceState, kind: 'claim' | 'release' | 'recall', messageId: string, at: number): void {
+function appendEvidence(
+  larkAppId: string,
+  state: ClaimEvidenceState,
+  kind: 'claim' | 'release' | 'recall',
+  messageId: string,
+  at: number,
+  scope?: { chatId?: string; domainScope?: string; tenantKey?: string },
+): void {
   const file = evidenceFileFor(larkAppId);
+  const record: Record<string, unknown> = { v: 1, kind, id: messageId, at };
+  if (scope?.chatId) record.chatId = scope.chatId;
+  if (scope?.domainScope) record.domainScope = scope.domainScope;
+  if (scope?.tenantKey) record.tenantKey = scope.tenantKey;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, `${JSON.stringify({ v: 1, kind, id: messageId, at })}\n`);
+    appendFileSync(file, `${JSON.stringify(record)}\n`);
   } catch (err) {
     logger.warn(`[seen-message-store] evidence append failed (${file}): ${err}`);
   }
@@ -333,20 +437,53 @@ export function claimMessageOnce(larkAppId: string, messageId: string, now = Dat
   return true;
 }
 
-/** 记录飞书权威确认的撤回/删除证据；与普通投递 claim 分离，避免轮询认领阻断后续 WS 路由。 */
-export function recordRecalledMessage(larkAppId: string, messageId: string, now = Date.now()): void {
+/** 记录飞书权威确认的撤回/删除证据；与普通投递 claim 分离，并按 (app, domain, chat, tenant?) 隔离。 */
+export function recordRecalledMessage(
+  larkAppId: string,
+  messageId: string,
+  scopeOrNow?: RecallEvidenceScope | number,
+  nowArg?: number,
+): void {
   if (!messageId || messageId.startsWith(LISTENER_PREFLIGHT_PREFIX)) return;
+  const scope = typeof scopeOrNow === 'object' && scopeOrNow !== null ? scopeOrNow : undefined;
+  const now = typeof scopeOrNow === 'number' ? scopeOrNow : (nowArg ?? Date.now());
+  const chatId = normalizeScopeToken(scope?.chatId);
+  const domainScope = normalizeScopeToken(scope?.domainScope);
+  const tenantKey = normalizeScopeToken(scope?.tenantKey);
   const cache = load(larkAppId);
-  if ((cache.evidence.recalls.get(messageId) ?? -Infinity) >= now) return;
-  cache.evidence.recalls.set(messageId, now);
-  appendEvidence(larkAppId, cache.evidence, 'recall', messageId, now);
+  if (!applyEvidenceRecall(cache.evidence, messageId, now, chatId, domainScope, tenantKey)) return;
+  appendEvidence(larkAppId, cache.evidence, 'recall', messageId, now, {
+    ...(chatId ? { chatId } : {}),
+    ...(domainScope ? { domainScope } : {}),
+    ...(tenantKey ? { tenantKey } : {}),
+  });
 }
 
-/** 是否存在 24h 内的权威撤回证据；不读取普通 delivery claim。 */
-export function hasRecalledMessage(larkAppId: string, messageId: string, now = Date.now()): boolean {
+/** 是否存在 24h 内的权威撤回证据；不读取普通 delivery claim，且严格匹配 (app, domain, chat, tenant?)。 */
+export function hasRecalledMessage(
+  larkAppId: string,
+  messageId: string,
+  scopeOrNow?: RecallEvidenceScope | number,
+  nowArg?: number,
+): boolean {
   if (!messageId) return false;
-  const at = load(larkAppId).evidence.recalls.get(messageId);
-  return at !== undefined && at >= now - CLAIM_EVIDENCE_TTL_MS;
+  const scope = typeof scopeOrNow === 'object' && scopeOrNow !== null ? scopeOrNow : undefined;
+  const now = typeof scopeOrNow === 'number' ? scopeOrNow : (nowArg ?? Date.now());
+  const chatId = normalizeScopeToken(scope?.chatId);
+  const domainScope = normalizeScopeToken(scope?.domainScope);
+  const tenantKey = normalizeScopeToken(scope?.tenantKey);
+  const entry = load(larkAppId).evidence.recalls.get(recallBucketKey(messageId, chatId, domainScope));
+  if (!entry) return false;
+  const cutoff = now - CLAIM_EVIDENCE_TTL_MS;
+  if (entry.unscopedAt !== undefined && entry.unscopedAt >= cutoff) return true;
+  if (tenantKey) {
+    const at = entry.tenants[tenantKey];
+    return at !== undefined && at >= cutoff;
+  }
+  for (const at of Object.values(entry.tenants)) {
+    if (at >= cutoff) return true;
+  }
+  return false;
 }
 
 /**
