@@ -316,12 +316,18 @@ export class SessionContractStore {
   resultBinding(ref: ContractSessionRef, turnId: string, dispatchAttempt?: number): TurnResultBinding | undefined {
     return this.entity(ref, 'result_binding', JSON.stringify([turnId, dispatchAttempt ?? null]));
   }
+  resultBindingsForTurn(ref: ContractSessionRef, turnId: string): TurnResultBinding[] {
+    const rows = this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='result_binding' AND json_extract(value,'$.ref.turnId')=?")
+      .all(sessionKey(ref), turnId) as Array<{ value: string }>;
+    return rows.map(row => JSON.parse(row.value) as TurnResultBinding);
+  }
   rememberResultDelivery(ref: ContractSessionRef, turnId: string, dispatchAttempt: number | undefined,
     output: TurnResult['output'], receipt: TurnDeliveryReceipt): void {
     this.transaction(() => {
       const id = JSON.stringify([turnId, dispatchAttempt ?? null]);
       const previous = this.entity<{ output: TurnResult['output']; receipt: TurnDeliveryReceipt }>(ref, 'result_delivery', id);
-      if (previous?.receipt.status === 'delivered') return;
+      if (previous?.receipt.status === 'delivered'
+        || (previous?.receipt.status === 'suppressed' && receipt.status !== 'delivered')) return;
       this.saveEntity(ref, 'result_delivery', id, receipt.status, { output, receipt });
       const execution = this.executions(ref, turnId, dispatchAttempt)[0];
       if (execution) this.applyInside(ref, { type: 'execution_output', execution: execution.ref,

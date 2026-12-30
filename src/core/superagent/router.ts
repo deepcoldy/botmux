@@ -12,6 +12,7 @@
  */
 import {
   SUPERAGENT_LIMITS,
+  isExcludedChatId,
   isExternalAllChatsGroup,
   isFinalOnlyOrigin,
   isGlobalRouterSurface,
@@ -135,6 +136,9 @@ export function decideSuperAgentInboundRoute(input: {
     return { kind: 'duplicate', event: existing };
   }
 
+  // F3 允许非全局群的订阅直通，空 ID 不能作为订阅键。
+  if (typeof message.chatId !== 'string' || !message.chatId.trim()) return { kind: 'not_surface' };
+
   const onGlobalSurface = isGlobalRouterSurface(config, message.chatId, message.chatType, {
     isOwner: message.senderIsOwner === true,
     dmOpen: message.dmOpen === true,
@@ -181,9 +185,11 @@ export function decideSuperAgentInboundRoute(input: {
     }
   }
 
-  // F3 在普通关联群保留订阅直通；但 excluded、all_chats 外部群和开放 DM 必须与
-  // F1/F2 共用同一 Owner/入口面闸，不能借 rootId 绕开 not_surface。
-  const subscriptionNeedsSurface = config.excludedChatIds?.includes(message.chatId) === true
+  // F3 在普通关联群保留订阅直通；但 excluded、all_chats 外部群、开放 DM 与无法确认
+  // chatType 的入站消息必须与 F1/F2 共用同一 Owner/入口面闸，不能借 rootId 绕开 not_surface。
+  const chatTypeKnown = message.chatType === 'group' || message.chatType === 'p2p';
+  const subscriptionNeedsSurface = !chatTypeKnown
+    || isExcludedChatId(config, message.chatId)
     || isExternalAllChatsGroup(config, message.chatId, message.chatType)
     || (message.chatType === 'p2p' && message.dmOpen === true);
   if (message.rootId && (!subscriptionNeedsSurface || onGlobalSurface)) {
@@ -248,7 +254,7 @@ export function renderSuperAgentRouterContextBlock(input: {
   const { activeTickets, recentDoneTickets = [], config, currentChatId, homeChatId } = input;
   const unified = config.routerSessionMode !== 'per_chat';
   const finalOnly = isFinalOnlyOrigin(config, currentChatId);
-  const lines: string[] = [
+  const defaultLines: string[] = [
     '<botmux_superagent_router>',
     '你是当前用户的全局 Super-Agent 路由中枢（Control Plane）。职责是理解意图、维护全局任务脉络、将具体执行路由到隔离的子订阅 Agent Thread，而不是在当前全局会话里亲自执行长耗时代码修改或阻塞任务。',
     ...(unified
@@ -276,6 +282,12 @@ export function renderSuperAgentRouterContextBlock(input: {
       : '6. 路由完成后用简短一句告知用户已路由到哪个工单号，并提示用户后续直接引用该回执卡或加 `#T-N` 即可零延迟直通对应子 Thread。',
     '7. 查看更多命令与工单详情：`botmux superagent sessions` / `botmux superagent list` / `botmux superagent show <T-N>` / `botmux superagent close <T-N>` / `botmux superagent guide`。',
   ];
+  const replacePrompt = config.routerPromptMode === 'replace'
+    && typeof config.routerPrompt === 'string'
+    && config.routerPrompt.trim().length > 0;
+  const lines: string[] = replacePrompt
+    ? ['<botmux_superagent_router>', config.routerPrompt!]
+    : [...defaultLines];
 
   if (config.defaultWorkerChatId) {
     lines.push(`默认子 Thread 承载群：${config.defaultWorkerChatId}（当前全局入口：${currentChatId}）。`);
@@ -283,7 +295,7 @@ export function renderSuperAgentRouterContextBlock(input: {
   if (config.defaultWorkerAppId) {
     lines.push(`默认执行 Worker Bot：${config.defaultWorkerAppId}。`);
   }
-  if (config.routerPrompt) {
+  if (config.routerPrompt && !replacePrompt) {
     lines.push('', '用户附加路由规则：', config.routerPrompt);
   }
   if (finalOnly) {

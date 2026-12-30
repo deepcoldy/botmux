@@ -18,7 +18,7 @@ import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
-import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { buildReplyConsoleUrl, buildReplyTraceUrl } from './core/dashboard-url.js';
 import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
@@ -47,6 +47,7 @@ import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-g
  *   botmux top-notice set <message_id> — set one message as the current Lark chat top notice
  *   botmux delete <id>    — close a session by ID prefix
  *   botmux delete all     — close all active sessions
+ *   botmux session rotate --handoff-file <file> — ask a person to confirm switching this topic to a new session
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
  *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
@@ -257,19 +258,21 @@ import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
-import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, validateNewTopicRepoDispatchArgs, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, unsupportedDirectLaunchOption, validateNewTopicRepoDispatchArgs, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
 } from './core/dispatch-task-tree-json.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
 import { createDispatchModelProbe } from './cli/dispatch-model-probe.js';
+import { requestDirectDispatch } from './cli/direct-dispatch.js';
 import { isCodexReasoningEffort, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
 import { resolveDispatchLaunchSpec } from './core/dispatch-launch-spec.js';
 import {
   canonicalizeDispatchLaunchKickoff,
   createDispatchLaunchId,
   dispatchLaunchInspection,
+  type DispatchLaunchOperationV1,
   type DispatchLaunchPrepareRequestV1,
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
@@ -536,7 +539,7 @@ import {
   recordedSessionWorkerAlive,
   signalRecordedSessionWorker,
 } from './core/session-worker-identity.js';
-import { DEFAULT_MAX_LIVE_WORKERS } from './core/idle-worker-sweeper.js';
+import { DEFAULT_MAX_LIVE_WORKERS } from './core/live-worker-cap.js';
 import {
   createWhiteboard,
   ensureDefaultWhiteboard,
@@ -5227,7 +5230,11 @@ async function cmdStatus(): Promise<void> {
     readFleetStatusSnapshot,
   } = await import('./core/fleet-runtime.js');
   const { RETRY_PROCESS_IDENTITY_TIMEOUT_MS } = await import('./utils/process-identity.js');
-  const { formatLarkConnectionStatus } = await import('./cli/lark-connection-status.js');
+  const {
+    activeLarkMonthlyQuota,
+    formatLarkConnectionStatus,
+    formatLarkMonthlyQuotaNotes,
+  } = await import('./cli/lark-connection-status.js');
   // The longer retry is opt-in for the one-shot status command only: shared
   // list/scan callers keep a single inspection per PID (see
   // InspectFleetProcessOptions).
@@ -5283,6 +5290,9 @@ async function cmdStatus(): Promise<void> {
           ? 'unknown'
           : formatLarkConnectionStatus({ ...r, alive: attestedAlive }, descriptor)
         : null;
+      const larkMonthlyQuota = r.appId && attestedAlive === true
+        ? activeLarkMonthlyQuota({ ...r, alive: true }, descriptor)
+        : undefined;
       return {
         name: r.name,
         kind: classifyFleetStatusMemberKind(r, DASHBOARD_PROCESS_NAME),
@@ -5296,6 +5306,7 @@ async function cmdStatus(): Promise<void> {
         version,
         ipcPort: descriptor?.ipcPort ?? null,
         larkWs,
+        ...(larkMonthlyQuota ? { larkMonthlyQuota } : {}),
       };
     });
     console.log(JSON.stringify(buildFleetStatusJsonPayload({
@@ -5332,6 +5343,7 @@ async function cmdStatus(): Promise<void> {
     const ws = r.appId ? formatLarkConnectionStatus(r, descriptorByApp.get(r.appId)) : '—';
     console.log(`  ${r.name.padEnd(nameW)}  ${pidCol.padStart(7)}  ${shown.padEnd(9)}  ${String(r.restarts).padStart(4)}  ${exitCol.padEnd(4)}  ${shownVerCells[i]!.padEnd(verW)}  ${ws}`);
   }
+  for (const note of formatLarkMonthlyQuotaNotes(status.rows, descriptorByApp)) console.log(note);
   // Why a WeCom connection is down when its gateway stopped it itself.
   if (hasWecomRows) {
     const { productionWecomStatusNoteDeps, wecomStatusNotes } = await import('./cli/wecom/status-notes.js');
@@ -8432,7 +8444,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -9040,6 +9052,51 @@ async function cmdChatManager(argv: string[]): Promise<void> {
   else { console.error(JSON.stringify(body)); process.exitCode = 1; }
 }
 
+/** `botmux session rotate --handoff-file <文件>`：为**自己这张**会话登记交接内容并
+ *  发出确认卡。命令成功只代表卡片已送达；切换由卡片上的真人点击触发，见
+ *  docs/session-rotate.md。 */
+async function cmdSessionRotate(argv: string[]): Promise<void> {
+  const { readSessionRotateHandoff, SESSION_ROTATE_USAGE } = await import('./cli/session-rotate.js');
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(SESSION_ROTATE_USAGE);
+    return;
+  }
+  const input = readSessionRotateHandoff(argv);
+  if (!input.ok) {
+    console.error(`✗ ${input.error}\n${SESSION_ROTATE_USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  const ctx = findAncestorSessionContext();
+  if (!ctx?.sessionId) {
+    console.error(JSON.stringify({ ok: false, error: 'missing_session_context' }));
+    process.exitCode = 1;
+    return;
+  }
+  let discoveredPort: number | undefined;
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
+  const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (!ipcPort) {
+    console.error(JSON.stringify({ ok: false, error: 'daemon_offline' }));
+    process.exitCode = 1;
+    return;
+  }
+  let response: Response;
+  try { response = await postSessionCliIpc(ipcPort, ctx.sessionId, 'rotate', { handoff: input.handoff }); }
+  catch {
+    console.error(JSON.stringify({ ok: false, error: 'daemon_unreachable' }));
+    process.exitCode = 1;
+    return;
+  }
+  const body = await response.json().catch(() => ({})) as { ok?: boolean; error?: string };
+  if (!response.ok || !body.ok) {
+    console.error(JSON.stringify({ ok: false, error: body.error ?? `http_${response.status}` }));
+    process.exitCode = 1;
+    return;
+  }
+  console.log(JSON.stringify({ ...body, note: '确认卡已送达。请正常结束本轮，不要等待点击；确认后由 daemon 关闭本会话。' }));
+}
+
 const SESSION_RENAME_USAGE = '用法: botmux session rename "<标题>"（只改当前会话；会话自动识别，不接受 --session-id 等参数指定其他会话）';
 
 /** `botmux session rename "<标题>"`：agent 在会话内更新 botmux canonical 标题。
@@ -9233,9 +9290,8 @@ async function cmdBoard(argv: string[]): Promise<void> {
   console.log(json ? JSON.stringify(result, null, 2) : formatBoardResult(action, result));
 }
 
-async function cmdSteward(argv: string[]): Promise<void> {
-  const { runStewardCommand } = await import('./cli/steward-command.js');
-  process.exitCode = await runStewardCommand(argv, {
+function createStewardCommandDeps() {
+  return {
     resolveSession: async () => {
       const sessionId = findAncestorSessionId();
       if (!sessionId) throw new Error('missing_session_context');
@@ -9246,10 +9302,16 @@ async function cmdSteward(argv: string[]): Promise<void> {
       if (!ipcPort) throw new Error('daemon_offline');
       return { sessionId: session.sessionId, ipcPort };
     },
-    post: (ipcPort, sessionId, body, signal) => postSessionCliIpc(ipcPort, sessionId, 'steward', body, signal),
-    readFile: path => readFileSync(path, 'utf8'),
+    post: (ipcPort: number, sessionId: string, body: Record<string, unknown>, signal: AbortSignal) =>
+      postSessionCliIpc(ipcPort, sessionId, 'steward', body, signal),
+    readFile: (path: string) => readFileSync(path, 'utf8'),
     readStdin,
-  });
+  };
+}
+
+async function cmdSteward(argv: string[]): Promise<void> {
+  const { runStewardCommand } = await import('./cli/steward-command.js');
+  process.exitCode = await runStewardCommand(argv, createStewardCommandDeps());
 }
 
 async function cmdSuperAgent(argv: string[]): Promise<void> {
@@ -9668,13 +9730,14 @@ function applySendModelDisplayNames(larkAppId: string, snapshot: CardUsageSnapsh
 
 /** A render snapshot owns display policy and timing independently from usage. */
 async function readReplyCardRenderSnapshotForSend(
-  session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number,
+  session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number, finalSend = false,
 ): Promise<ReplyCardRenderSnapshot> {
   try {
     const port = findDaemon(larkAppId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
     if (port) {
       const query = new URLSearchParams();
       if (turnId) query.set('turnId', turnId);
+      if (turnId && finalSend) query.set('final', '1');
       if (dispatchAttempt !== undefined) query.set('dispatchAttempt', String(dispatchAttempt));
       const response = await fetchDaemonIpc(port, `/api/sessions/${encodeURIComponent(session.sessionId)}/reply-render-snapshot?${query}`, {
         method: 'GET', signal: AbortSignal.timeout(1_500),
@@ -9693,13 +9756,15 @@ async function readReplyCardRenderSnapshotForSend(
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
+  const traceUrl = buildReplyTraceUrl(session.sessionId);
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
   const contextSharing = session.chatType === 'group'
     ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
     resolveNamedSessionTitle(session)),
     ...(contextSharing ? { contextSharing } : {}),
-    ...(consoleUrl ? { consoleUrl } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}),
+    ...(traceUrl ? { traceUrl } : {}) };
 }
 
 /**
@@ -10493,6 +10558,7 @@ const SEND_HELP_BODY = [
   '                                       显式允许该已启用插件声明的 callback action',
   '       --layout result|progress|risk|blocked|handoff',
   '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
+  '       --reply-format text|post|card  开启「让模型选择回复格式」后，选择普通气泡、富文本或卡片',
   '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
   '       --footer-extra <文本>           可选；向本条回复页脚追加单行自定义信息（模板中对应 {extra}，≤128 字）',
   '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
@@ -12245,9 +12311,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
           throw error;
         }
         if (response) {
-          const body = await response.json() as { ok?: boolean; task?: any; error?: string; detail?: string };
+          const body = await response.json() as { ok?: boolean; task?: any; error?: string; detail?: string; cardRootMessageId?: string };
           if (!response.ok || body.ok !== true || !body.task) {
-            const daemonMessage = scheduleIpcErrorMessage(body.error);
+            const daemonMessage = scheduleIpcErrorMessage(body.error, body.cardRootMessageId);
             // A live owning daemon can make a more specific, authority-backed
             // decision than the CLI's preliminary creator probe. Preserve the
             // probe error only for unrecognized / legacy daemon responses; in
@@ -13303,11 +13369,33 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       ...(chatLocked ? { currentChatId: quotedSession.chatId } : {}),
     }, {
       getMessageDetail, expandMergeForward, resolveMergedCard: resolveMergedCardContent,
-      downloadResources: async (resAppId, resMessageId, resources) => {
-        const { downloadResources } = await import('./core/session-manager.js');
+      downloadResources: async (resAppId, resMessageId, resources, sender) => {
+        const [{ downloadResources }, { isNonHumanResourceSender }, { isKnownPeerBot }] = await Promise.all([
+          import('./core/session-manager.js'),
+          import('./utils/lark-sender.js'),
+          import('./im/lark/event-dispatcher.js'),
+        ]);
         lookup.checkCurrent();
-        // 个人助理模式：附件落在 owner 自己的桶
-        return downloadResources(resAppId, resMessageId, resources, undefined, (quotedSession as any).assistantOwnerOpenId, 'shared');
+        // 个人助理模式：附件落在 owner 自己的桶。机器人消息不能借用人类 OAuth。
+        const selfBotOpenId = getBot(resAppId).botOpenId;
+        const senderIsBot = isNonHumanResourceSender({
+          senderType: sender?.senderType,
+          senderOpenId: sender?.senderId,
+          senderAppId: sender?.senderAppId,
+          selfBotOpenId,
+          senderIsBot: sender?.senderId
+            ? isKnownPeerBot(config.session.dataDir, resAppId, sender.senderId)
+            : false,
+        });
+        return downloadResources(
+          resAppId,
+          resMessageId,
+          resources,
+          undefined,
+          (quotedSession as any).assistantOwnerOpenId,
+          'shared',
+          { senderType: sender?.senderType, senderIsBot },
+        );
       },
       decorate: message => {
         lookup.checkCurrent();
@@ -13495,6 +13583,7 @@ import { attachOncallGroupButton, recordOncallGroupDelivery, prepareNativeOncall
 import { OncallGroupStore } from './services/oncall-group-store.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from './im/lark/workflow-sidebar-entry.js';
 import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
+import { ADAPTIVE_REPLIES_ENV, adaptiveBubble, adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
@@ -13770,7 +13859,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--reply-origin', '--to-session', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--reply-format', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -14269,6 +14358,7 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
     // so offline card rendering does not silently fall back to the default rate.
     pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
+    adaptiveReplies: process.env[ADAPTIVE_REPLIES_ENV] === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 
   const session: SessionData = {
@@ -15240,7 +15330,10 @@ async function cmdSend(
     );
     process.exit(1);
   }
-  const mentionArgs = argValues(rest, '--mention');  // "open_id:Display Name"
+  const publicRequests = sendPlan.invocation.flags['--secretary-public'];
+  const requestedMentions = argValues(rest, '--mention');
+  const secretaryMentions = publicRequests ? requestedMentions : [];
+  const mentionArgs = publicRequests ? [] : requestedMentions;
   const rawMentions: Array<{ identifier: string; name: string }> = [];
   for (const mention of mentionArgs) {
     const separatorIndex = mention.indexOf(':');
@@ -15310,7 +15403,7 @@ async function cmdSend(
   const noQuote = rest.includes('--no-quote') || !!originTurnId?.startsWith('secretary_');
   // @ hard-gate: every reply must explicitly choose one of these.
   const mentionBack = rest.includes('--mention-back');
-  const noMention = rest.includes('--no-mention');
+  const noMention = rest.includes('--no-mention') || secretaryMentions.length > 0;
   // Prose conversion is independent of the explicit addressing decision.
   const noAutoMention = rest.includes('--no-auto-mention');
   // --attention[=kind]: raise a hand — post this message AND light the dashboard
@@ -15477,8 +15570,8 @@ async function cmdSend(
   }
   if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
   const secretaryRequest = originTurnId?.startsWith('secretary_') ? originTurnId.slice('secretary_'.length) : undefined;
-  const publicRequests = sendPlan.invocation.flags['--secretary-public'];
   if (publicRequests && (!secretaryRequest || publicRequests.length !== 1 || publicRequests[0] !== secretaryRequest
+    || mentionBack || (secretaryMentions.length && rest.includes('--no-mention'))
     || isSlashSend || asChoice || urgent.requested || attention.requested || durableCoordinationPrimary)) {
     throw new Error('secretary_public_request_mismatch');
   }
@@ -15490,9 +15583,15 @@ async function cmdSend(
   // 个人助理模式的权威事实源是磁盘上的 live bots.json：普通无 send-cred 的 CLI
   // 路径不会 registerBot，内存 getBot 会抛 "Bot not registered"。lookupCliLiveBotConfig
   // 直接 loadBotConfigs()，在该路径也能读到 assistantMode；读不到才按非助理处理。
+  let adaptiveReplies = false;
   let secretaryAssistantMode = false;
   try {
     const liveLookup = lookupCliLiveBotConfig(secretaryAppIdForGuard);
+    const liveBot = liveLookup.status === 'loaded' ? liveLookup.live : undefined;
+    // The env-pinned Riff identity is authoritative for its own session. Never
+    // let a warm sandbox's stale bots.json override the worker's frozen choice.
+    const adaptiveBot = envPinnedRiffBot?.larkAppId === secretaryAppIdForGuard ? envPinnedRiffBot : liveBot;
+    adaptiveReplies = !!adaptiveBot && adaptiveRepliesEnabled(adaptiveBot);
     secretaryAssistantMode = liveLookup.status === 'loaded' && liveLookup.live?.assistantMode === true;
   } catch { secretaryAssistantMode = false; }
   // 既有 secretary_ 请求一旦产生就始终保留来源绑定/改投约束，即使之后模式切到
@@ -15506,7 +15605,7 @@ async function cmdSend(
       if (binding?.status !== 'on' || secretaryRedirect || s.chatId !== binding.dmChatId
         || secretaryRequest !== undefined && (effectiveResponseKind !== 'final' || !noMention || customCardRequested
           || asVoice || images.length || videos.length || files.length || diff.requested || preview)) {
-        console.error('秘书主会话禁止改投。群请求请按本次来源说明发送纯文本 final，使用 --no-mention。');
+        console.error('秘书主会话禁止改投。群请求请按来源说明发送纯文本 final，用 --no-mention 或配合 --secretary-public 使用 --mention。');
         process.exit(2);
       }
     }
@@ -16558,17 +16657,37 @@ async function cmdSend(
     process.exit(2);
   }
   let publicOrigin: import('./secretary-v2/unified.js').SecretaryOrigin | undefined;
+  let secretaryReview: ReturnType<import('./secretary-v2/unified.js').SecretaryRequests['reviewCard']> | undefined;
   // 既有 secretary_ 请求始终走草稿/公开转换，不因当前 assistantMode 切换而豁免。
   if (secretaryRequest !== undefined) {
     const { SecretaryRequests } = await import('./secretary-v2/unified.js');
     const { getBinding } = await import('./secretary-v2/bindings.js');
     const binding = getBinding(sendDataDir, s.larkAppId);
     if (binding?.status !== 'on' || binding.dmChatId !== s.chatId || originTurnId !== currentTurnId || preparedText !== undefined
-      || customCard || completionProposalVisible || /<at\b|```/i.test(content)) throw new Error('secretary_preview_requires_plain_text');
+      || customCard || completionProposalVisible) throw new Error('secretary_preview_requires_plain_text');
     const requests = new SecretaryRequests(sendDataDir, binding);
     content = stripTrailingOaiMemoryCitation(content);
-    if (publicRequests) publicOrigin = requests.publicTarget(secretaryRequest, content);
-    if (!publicOrigin) content = requests.preview(secretaryRequest, content);
+    if (!publicRequests && secretaryAssistantMode) {
+      content = requests.preview(secretaryRequest, content, undefined, 'internal');
+      secretaryReview = requests.reviewCard(secretaryRequest);
+    } else {
+      const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
+      const response = await postCurrentSessionDaemonRoute({
+        path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: s.larkAppId, requireOriginClaim: true,
+        body: { action: 'reply.prepare', requestId: secretaryRequest, text: content, mentions: secretaryMentions, reviewOnly: !publicRequests },
+      });
+      const plan = await response.json() as { ok?: boolean; review?: boolean; preview?: string; error?: string };
+      if (!response.ok || !plan.ok || typeof plan.review !== 'boolean') throw new Error(plan.error ?? 'secretary_public_turn_invalid');
+      if (plan.review) {
+        if (!plan.preview) throw new Error('secretary_draft_invalid');
+        content = plan.preview;
+        secretaryReview = requests.reviewCard(secretaryRequest);
+      } else {
+        if (!publicRequests) throw new Error('secretary_public_review_required');
+        publicOrigin = requests.publicTarget(secretaryRequest, content, secretaryMentions);
+        if (!publicOrigin) throw new Error('secretary_public_review_required');
+      }
+    }
   }
   const currentTurnCrossChatOrigin = currentTurnId
     ? crossChatOriginForSend({
@@ -16873,6 +16992,10 @@ async function cmdSend(
     sourceScope: (originSession ?? s).scope,
     sourceRootMessageId: (originSession ?? s).rootMessageId,
   });
+  const replyFormat = adaptiveReplies && currentTurnId?.startsWith('om_') && s.chatId.startsWith('oc_')
+    && !scheduledResultTargets && !vcMeetingManagedSendOrigin && !overrideChatId && !sendInto && !sendTopLevel
+    && !currentTurnCrossChatOrigin && !isOriginDocCommentTurn && !s.workflowNode && !s.replyTargets?.[currentTurnId]?.substitute && !privateReplyEnabled(s, currentTurnId)
+    ? argValue(rest, '--reply-format') ?? 'auto' : undefined;
   const turnRequestIdentityInput: TurnRequestIdentityInput = {
     content: expectedLinkRenderedContent,
     destination: isOriginDocCommentTurn
@@ -16909,13 +17032,15 @@ async function cmdSend(
             : undefined,
         },
     addressing: {
-      mentions: mentionArgs,
+      mentions: requestedMentions,
       mentionBack,
       noMention,
       ...(noAutoMention ? { noAutoMention: true } : {}),
       replyTargetSenderOpenId,
     },
     presentation: {
+      // Identity depends on the request, never the live toggle at retry time.
+      replyFormat: argValue(rest, '--reply-format'),
       voice: asVoice,
       slash: isSlashSend,
       layout: replyLayout,
@@ -18352,6 +18477,12 @@ async function cmdSend(
     && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
     feedbackPolicy = undefined;
   }
+  if (feedbackPolicy?.buttonPlacement === 'footer' && effectiveResponseKind === 'final') {
+    const { gateFeedbackFooterPlacement } = await import('./services/feedback-footer-placement.js');
+    const gated = await gateFeedbackFooterPlacement({ dataDir: resolveDataDir(), policy: feedbackPolicy });
+    feedbackPolicy = gated.policy;
+    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认页脚内联能力（${gated.reason}），本次已降级为独立反馈行；Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程`);
+  }
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
   const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
@@ -18753,6 +18884,7 @@ async function cmdSend(
   let unifiedReplyUsed = false;
   /** The final is only visible as the reply card's Markdown attachment. */
   let answerIsAttachment = false;
+  let answerIsBubble = false;
   let replyCardDeliveredTarget: ReturnType<typeof resolveSendTarget> | undefined;
 
   // Quote chain (普通群): the primary message replies to the turn's target so
@@ -18812,7 +18944,7 @@ async function cmdSend(
       const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
       const response = await postCurrentSessionDaemonRoute({
         path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: appId, requireOriginClaim: true,
-        body: { action: 'reply.public', requestId: publicOrigin.requestId, text: content },
+        body: { action: 'reply.public', requestId: publicOrigin.requestId, text: content, mentions: secretaryMentions },
       });
       const receipt = await response.json() as { ok?: boolean; messageId?: string; error?: string };
       if (!response.ok || !receipt.ok || !receipt.messageId) throw new Error(receipt.error ?? 'secretary_no_receipt');
@@ -19033,6 +19165,20 @@ async function cmdSend(
         return await dispatchPrimaryUnlocked(content, type, revalidated, frozen?.uuid ?? uuid);
       } finally { checkStandaloneWindow = undefined; }
     };
+    if (frozen?.msgType) {
+      type = frozen.msgType;
+      answerIsBubble = true;
+      return send(frozen.content);
+    }
+    if (answerIsBubble && frozen) {
+      type = 'interactive';
+      answerIsBubble = false;
+    }
+    if (answerIsBubble && (type === 'text' || type === 'post')) {
+      if (context?.reusedPublication) throw new FinalPublicationUnknownError();
+      if (uuid && context) context.checkpointCard({ content: body, uuid, msgType: type });
+      return send(body);
+    }
     if (!frozen && context?.reusedPublication && mermaidCandidate) {
       // A previous Mermaid send has no frozen original. Never mint a new layout
       // under the same provider UUID after settings or cache contents change.
@@ -19078,7 +19224,7 @@ async function cmdSend(
           return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid, context);
         },
         primarySentAtMs,
-        () => primaryMarkerMetadata(markerContent, terminalCarrier),
+        () => primaryMarkerMetadata(markerContent, answerIsBubble ? 'non_patchable' : terminalCarrier),
         legacyTurnRequestIdentity,
       );
     } catch (error) {
@@ -19489,7 +19635,8 @@ async function cmdSend(
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
-      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt,
+        effectiveResponseKind === 'final' && !footerLeavesSessionThread());
       const named = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
       const trimmed = named.contextSharing !== undefined && footerLeavesSessionChat()
@@ -19587,6 +19734,9 @@ async function cmdSend(
     }
     if (publicOrigin) {
       messageId = await dispatchPrimary(content, 'text', false, undefined, content, 'non_patchable');
+    } else if (secretaryReview) {
+      messageId = await dispatchPrimary(secretaryReview.card, 'interactive', false, secretaryReview.uuid, content, 'non_patchable');
+      secretaryReview.bind(messageId);
     } else if (customCard && !customFinal) {
       messageId = await dispatchPrimary(JSON.stringify(customCard), 'interactive', false, undefined, text, 'non_patchable');
     } else if (isSlashSend) {
@@ -19686,7 +19836,7 @@ async function cmdSend(
         } catch { /* best-effort delivery index for replay healing */ }
       }
     } else {
-      // 回复一律卡片（纯文本 post 路径已删）。
+      // Build the canonical card first so required controls always win.
       const customReplyCard = customCard as unknown as ReplyCardV2 | undefined;
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
         || sandboxEnabled();
@@ -19854,7 +20004,9 @@ async function cmdSend(
           ...(completionProposalRecord
             ? { completionProposal: buildCompletionProposalElement(completionProposalRecord) }
             : {}),
-          ...(feedbackPolicy ? { feedback: buildFeedbackElement(feedbackPolicy) } : {}),
+          ...(feedbackPolicy
+            ? { feedback: buildFeedbackElement(feedbackPolicy), feedbackPlacement: feedbackPolicy.buttonPlacement }
+            : {}),
         });
       }
       if (feedbackPolicy && effectiveResponseKind === 'final') {
@@ -20131,9 +20283,16 @@ async function cmdSend(
           } catch { /* absence fails closed at click */ }
         }
       } else {
+        const bubble = replyFormat && !customCard && !preview && !replyLayout && !footerExtra
+          && !imageKeys.length && !files.length && !videoAttachments.length && !pluginCardActionId
+          && !completionProposalRecord && !feedbackBaseCard && !oncallGroupCard && !attention.requested
+          && !urgent.requested && !durableCoordinationPrimary && !explicitKnownBotMention && !usedIds.size
+          && !replyCardMenu && !mermaidReply && !(replyKey && replyStore.read(replyKey))
+          ? adaptiveBubble(text, replyFormat === 'auto' ? undefined : replyFormat, footerRecipients) : undefined;
+        answerIsBubble = !!bubble;
         messageId = await dispatchPrimary(
-          standaloneCard,
-          'interactive',
+          bubble?.content ?? standaloneCard,
+          bubble?.msgType ?? 'interactive',
           false,
           completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : undefined,
           text,
@@ -20227,7 +20386,7 @@ async function cmdSend(
         { messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
     }
 
-    if (oncallGroupCard && messageId) {
+    if (!answerIsBubble && oncallGroupCard && messageId) {
       recordOncallGroupDelivery(resolveDataDir(), { appId, chatId: targetChatId, messageId, sessionId: sid, rootId: s.scope === 'chat' ? s.chatId : s.rootMessageId,
         questionId: oncallTurnId ?? messageId,
         deliveredTarget: takeLarkDeliveryTarget(appId, messageId) ?? replyCardDeliveredTarget ?? sendTarget,
@@ -20243,7 +20402,7 @@ async function cmdSend(
     // Schema-2 custom finals cross the same composition/delivery path above.
     // Non-card attachments and managed VC sends retain their existing exclusions.
     if (effectiveResponseKind === 'final' && !pureFileSend && !pureVideoSend && !vcMeetingManagedSendOrigin && messageId) {
-      const carriesFeedbackControl = !!feedbackPolicy;
+      const carriesFeedbackControl = !answerIsBubble && !!feedbackPolicy;
       const deliveryTurnId = currentTurnId ?? `send:${messageId}`;
       const correlationDiscriminator = currentTurnId ? messageId : undefined;
       let directNativeTurnId: string | undefined;
@@ -20356,7 +20515,7 @@ async function cmdSend(
             sentAtMs,
             messageId,
             text,
-            (!customCard || customFinal) && !pureFileSend && !pureVideoSend && !answerIsAttachment
+            (!customCard || customFinal) && !pureFileSend && !pureVideoSend && !answerIsAttachment && !answerIsBubble
               ? 'standard_reply_card'
               : 'non_patchable',
             { attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) },
@@ -21768,7 +21927,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   新开话题: 发一条顶层「子项目」种子消息，在它线程里把 bot @ 进来各起独立会话。
   --repo:   单 --bot-app 新话题走同机认证 IPC，由目标 daemon 校验 /repo 权限和目录范围并锁定会话目录；
             其它形态仍发送 /repo 预设，spawn 时不弹「选仓库」卡、不用手点。
-  --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格；新话题使用；与 --into 同用仅限 --start-in 首轮启动，不指定覆盖时由每个目标自行启动。
+  --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格。新话题要求来源和目标 daemon 都支持三阶段直连派单，
+            结果投递为 relay，不支持 --steer 或委托选项。与 --into 同用仅限 --start-in 首轮启动。
   --standby: 配合 --repo——只把 bot 拉起来定好目录待命（不派简报），之后用 --into 派具体任务。
   --into:   不建种子，直接回到已有话题线程 @ bot 追加一条。
   --session-mode resume|fresh（仅配合 --into）: 该话题里目标 bot 的会话已关闭时怎么接：
@@ -21782,7 +21942,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
             回执里的 primeMessageId / threadRootId 只证明消息已发出；新会话是否起来要事后用
             botmux observe 确认（rootMessageId 等于话题根、closed 为 false、workingDirectory 为目录）。
   返回 JSON：seedMessageId / threadRootId 仍为 om_...；新增 threadId 为 omt_... 或 null。
-  普通群和话题群均在话题回复成功后读取 threadId；--standby 在 /repo 回复后读取，--into 读取已有根消息。
+  直连派单用目标 Bot 从根消息读取 threadId；普通群的根尚无话题回复时可能返回 null。
+  其它派单在话题回复成功后读取 threadId；--standby 在 /repo 回复后读取，--into 读取已有根消息。
   threadId 查询失败、超时或暂不可用时返回 null，不改变派发/接单结果；不要将 om_... 用作话题链接。
   多话题协作关闭时，仅「单 --bot-app + title + brief-file + --result-delivery publish」自动降级为
   legacy-fallback（顶层种子 + 话题内 kickoff）；其它新建话题形态仍按 multi_topic_disabled 拒绝。
@@ -21791,7 +21952,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   --title <t>           子项目标题（新开话题时必填）
   --bot-app <spec>      推荐；稳定 App 身份，可重复；spec = larkAppId[:角色]。
                         派单前按双方 receiver 视角建立并回读 talk-only exact chatGrant，
-                        发送后等待目标 session 接单确认；已有话题可用 --repo 启动首轮任务，选仓权限由目标端验证
+                        消息派发会等待目标 session 接单确认。三阶段直连派单在 Worker 启动后返回 awaiting_proof。
+                        已有话题可用 --repo 启动首轮任务，选仓权限由目标端验证。
   --bot <spec>          兼容外部/旧链路；spec = open_id[:名字[:角色]]，不保证本机双向授权
   --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可让它进入对方正在跑的这一轮
   --brief-file <path|-> 从文件读取简报；- 读标准输入（正文含反引号、路径、多行时配单引号 heredoc）
@@ -21852,6 +22014,24 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
   if (dispatchArgs.into !== undefined && !dispatchArgs.into.trim()) {
     console.error(JSON.stringify({ success: false, errorCode: 'INVALID_INTO_ROOT', detail: '--into 需要非空的话题根消息 id（om_…）。' }));
+    process.exit(2);
+  }
+  const unsupportedOption = !process.env.BOTMUX_SEND_RELAY && unsupportedDirectLaunchOption(dispatchArgs);
+  if (unsupportedOption) {
+    let zeroInjection = false;
+    if (unsupportedOption === '--result-delivery') {
+      const { loadBotConfigs } = await import('./bot-registry.js');
+      const targets = dispatchArgs.botApps.map(spec => spec.split(':', 1)[0]?.trim());
+      try {
+        zeroInjection = loadBotConfigs().some(cfg => targets.includes(cfg.larkAppId) && cfg.promptInjection === 'none');
+      } catch { /* Unknown target configuration still rejects the unsupported combination. */ }
+    }
+    console.error(JSON.stringify({
+      success: false, option: unsupportedOption, transportState: 'failed', acceptanceState: 'not_requested',
+      errorCode: zeroInjection ? 'RESULT_DELIVERY_TARGET_UNSUPPORTED' : 'CONFLICTING_OPTIONS',
+      detail: zeroInjection ? '零注入目标只支持自动回传（--result-delivery relay）。'
+        : `新话题启动规格不支持此选项组合：${unsupportedOption}。`,
+    }));
     process.exit(2);
   }
   const multiTopicEnabled = dispatchArgs.into ? true : isMultiTopicOrchestrationEnabled();
@@ -21983,10 +22163,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
   if (hasLaunchOverride && botSpecs.length > 1) {
     console.error('--model/--reasoning-effort 只允许一个 Worker 目标。');
-    process.exit(1);
-  }
-  if (hasLaunchOverride && repo && !topicStart && !newTopicRepoLaunch && botSpecs.length !== 1) {
-    console.error('--repo 与 launch spec 同用时仍需一个 --bot open_id 走既有 operate 授权入口。');
     process.exit(1);
   }
   if (dispatchArgs.model !== undefined && !requestedModel) {
@@ -22169,13 +22345,15 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       process.exit(1);
     }
   }
-  const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
   const appId = s.larkAppId!;
+  const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
 
   // Silent listener tasks may only orchestrate inside other groups: their
   // seed/prime messages and task-tree cards must never land in the source
-  // group. --into derives its chat from a real message id, so resolve the
-  // actual destination instead of trusting a --chat-id-only view.
+  // group. This gate must precede target validation/parsing so a silent source
+  // is refused with the policy error even when --bot-app names an unknown bot.
+  // --into derives its chat from a real message id, so resolve the actual
+  // destination instead of trusting a --chat-id-only view.
   const silentDispatchSources = [dispatchOrigin, s].filter(source => isSilentMessageListenerSession(source));
   if (silentDispatchSources.length > 0) {
     const dispatchDestination = intoRoot
@@ -22206,6 +22384,15 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     if (!parsedBotApps.some(item => item.appId === targetAppId)) parsedBotApps.push({ appId: targetAppId, role });
   }
 
+  const directLaunch = newTopicRepoLaunch || (hasLaunchOverride && !topicStart && !intoRoot && !repo);
+  if (directLaunch) {
+    const missing = [appId, parsedBotApps[0]!.appId].filter(id => findDaemon(id)?.dispatchDirectOrchestrationProtocol !== 'v1');
+    if (missing.length) {
+      console.error(JSON.stringify({ success: false, taskSent: false, errorCode: 'DISPATCH_PROTOCOL_UPGRADE_REQUIRED',
+        detail: `请升级并运行支持三阶段直连派单的 daemon：${missing.join(', ')}。` }));
+      process.exit(2);
+    }
+  }
   const dispatchRoute = (path: string, body: Record<string, unknown>) => postCurrentSessionDaemonRoute({
     path, sessionId: sid, larkAppId: appId, originClaim: dispatchOriginClaim, body,
   });
@@ -22299,7 +22486,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
 
   let requestedLaunch: { model?: string; reasoningEffort?: CodexReasoningEffort } | undefined;
-  let effectiveRuntime: { model: string; reasoningEffort?: CodexReasoningEffort } | undefined;
   if (hasLaunchOverride) {
     const target = botConfigs.find(cfg => cfg.larkAppId === parsedBotApps[0]!.appId)!;
     const adapter = createCliAdapterSync(
@@ -22322,7 +22508,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     });
     if (!resolved.ok) { console.error(resolved.error); process.exit(1); }
     requestedLaunch = resolved.requested;
-    effectiveRuntime = resolved.effective;
   }
 
   try {
@@ -22362,7 +22547,14 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
   };
 
-  const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
+  const syncTaskTree = (dispatchRoot: string) => syncDispatchTaskTreeAfterDispatch({
+    originClaim: dispatchOriginClaim, sessionId: sid, larkAppId: appId, dispatchRoot,
+    ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
+    ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
+    ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
+  });
+
+  const launchTarget = async (target: { appId: string; openId?: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
     const requestedWorkingDir = !startTopic && newTopicRepoLaunch ? repo : undefined;
     const requiresDirectoryProof = Boolean(startTopic || requestedWorkingDir);
@@ -22372,7 +22564,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId || (requiresDirectoryProof && origin?.sessionId !== sid)) {
+    if (!sourceTurnId || origin?.sessionId !== sid) {
       throw new Error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
     }
     if (requiresDirectoryProof) await assertDispatchOriginLive();
@@ -22380,6 +22572,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
       protocol: 'v1',
+      ...(directLaunch ? { directProtocol: 'v1' as const } : {}),
       dispatchId,
       source: { larkAppId: appId, sessionId: sid, turnId: sourceTurnId },
       targetLarkAppId: target.appId,
@@ -22394,39 +22587,52 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       requestedOverride: requestedLaunch ?? null,
       expiresAt: new Date((shared?.launchedAt ?? Date.now()) + 10 * 60_000).toISOString(),
     };
-    const sourceConfig = botConfigs.find(cfg => cfg.larkAppId === appId);
-    // Older targets accept ordinary hosted launches without the optional proof.
-    const sourceAppCredential = resolveCliDispatchSourceCredential(
-      resolveDataDir(),
-      sourceConfig,
-      requiresDirectoryProof,
-    );
-    const coordinator = createDispatchLaunchSourceCoordinator({
-      sourceLarkAppId: appId,
-      ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
-      store: createDispatchLaunchOperationStore({ dataDir: resolveDataDir(), ownerLarkAppId: appId }),
-      targetDaemon,
-      now: () => new Date(),
-    });
-    const prepared = await coordinator.prepare(request);
-    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
-    if (requiresDirectoryProof) await assertDispatchOriginLive();
+    let operation: DispatchLaunchOperationV1;
+    let preparedState: string | undefined;
     const sentAtMs = performance.timeOrigin + performance.now();
-    const started = await coordinator.start(dispatchId);
-    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
-    const operation = started.operation;
+    if (directLaunch) {
+      const result = await requestDirectDispatch(() => dispatchRoute(`/api/sessions/${encodeURIComponent(sid)}/dispatch-direct`, {
+        request, targetOpenId: target.openId,
+      }));
+      if (!result.ok) {
+        return { success: false, ...(result.uncertain ? {} : { taskSent: false }), targetAppIds: [target.appId],
+          dispatchId, errorCode: result.errorCode, message: result.message };
+      }
+      operation = result.operation;
+    } else {
+      const sourceConfig = botConfigs.find(cfg => cfg.larkAppId === appId);
+      // Older targets accept ordinary hosted launches without the optional proof.
+      const sourceAppCredential = resolveCliDispatchSourceCredential(
+        resolveDataDir(),
+        sourceConfig,
+        requiresDirectoryProof,
+      );
+      const coordinator = createDispatchLaunchSourceCoordinator({
+        sourceLarkAppId: appId,
+        ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
+        store: createDispatchLaunchOperationStore({ dataDir: resolveDataDir(), ownerLarkAppId: appId }),
+        targetDaemon,
+        now: () => new Date(),
+      });
+      const prepared = await coordinator.prepare(request);
+      if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
+      if (requiresDirectoryProof) await assertDispatchOriginLive();
+      const started = await coordinator.start(dispatchId);
+      if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
+      operation = started.operation;
+      preparedState = prepared.operation.state;
+    }
     // Direct launches bypass the daemon kickoff post. Their only Lark anchor
-    // is the topic root (kickoffTurnId belongs to the source conversation).
+    // is the topic root. The follow binding belongs to the source turn.
     if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
       // Attribute the binding to the exact turn put into the launch request;
       // never borrow the caller's turn across an explicit --session-id.
-      const launchBindingTurnId = origin.sessionId === sid ? sourceTurnId : undefined;
-      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, launchBindingTurnId);
+      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, sourceTurnId);
     }
-    const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
+    const launchStage = sharedLaunchStage(preparedState, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
-      taskSent: operation.state === 'awaiting_proof',
+      ...(directLaunch && operation.state === 'delivery_unknown' ? {} : { taskSent: operation.state === 'awaiting_proof' }),
       mode: startTopic ? 'topic-start' : 'dispatch',
       sourceSessionId: sid,
       targetAppIds: [target.appId],
@@ -22575,7 +22781,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     try {
       const appIds = parsedBotApps.map(item => item.appId);
       const resolvedBots = await resolveLocalBots(appIds);
-      await ensureLocalBotCollaboration(targetChatId, [appId, ...appIds]);
+      if (!directLaunch) await ensureLocalBotCollaboration(targetChatId, [appId, ...appIds]);
       appBots = resolvedBots.map(bot => ({
         openId: bot.openId,
         name: bot.name,
@@ -22631,10 +22837,23 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if ((requestedLaunch && effectiveRuntime && (!repo || newTopicRepoLaunch)) || newTopicRepoLaunch) {
-    const receipt = await launchTarget(parsedBotApps[0]!);
-    console.log(JSON.stringify(receipt));
-    if (!receipt.success) process.exitCode = 1;
+  if (directLaunch) {
+    const target = parsedBotApps[0]!;
+    const receipt = await launchTarget({ ...target, openId: appBots[0]!.openId });
+    if (!receipt.success || !('threadRootId' in receipt) || !receipt.threadRootId) {
+      console.log(JSON.stringify(receipt));
+      process.exitCode = 1;
+      return;
+    }
+    const dispatchRoot = receipt.threadRootId;
+    await syncTaskTree(dispatchRoot);
+    const projectSynced = await trySyncProjectDispatch({
+      originClaim: dispatchOriginClaim, sessionId: sid, larkAppId: appId,
+      action: { ...buildProjectDispatchSyncAction({ existingDispatch: false, dispatchRoot, title: title.trim(), purpose: brief,
+        owners: bots.map(bot => bot.name ?? bot.openId), status: 'in_progress', progress: 0 }), directPhase: 'start' },
+    });
+    // The target posted R and can read it even when the source cannot. Use the one bounded lookup there.
+    console.log(JSON.stringify({ ...receipt, projectSynced, threadId: await resolveDispatchThreadId(target.appId, dispatchRoot) }));
     return;
   }
   // The kickoff is rebuilt per root: an exact-root dispatch posts the brief
@@ -22757,15 +22976,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         acceptedBotAppIds: acceptance?.acceptedBotAppIds,
         missingBotAppIds: acceptance?.missingBotAppIds,
       });
-      await syncDispatchTaskTreeAfterDispatch({
-        originClaim: dispatchOriginClaim,
-        sessionId: sid,
-        larkAppId: s.larkAppId,
-        dispatchRoot: intoRoot,
-        ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
-        ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
-        ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
-      });
+      await syncTaskTree(intoRoot);
       const projectSynced = await trySyncProjectDispatch({
         originClaim: dispatchOriginClaim,
         sessionId: sid,
@@ -22817,10 +23028,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       bots: built.mentionedOpenIds,
       purpose: brief,
       owners: bots.map(bot => bot.name ?? bot.openId),
-      ...(requestedLaunch && effectiveRuntime ? {
-        requestedLaunch,
-        effectiveRuntime,
-      } : {}),
     });
     const registrationBody: any = await registration.json().catch(() => ({}));
     if (!registration.ok || registrationBody?.ok !== true) {
@@ -22890,15 +23097,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         acceptedBotAppIds: acceptance?.acceptedBotAppIds,
         missingBotAppIds: acceptance?.missingBotAppIds,
       });
-    await syncDispatchTaskTreeAfterDispatch({
-      originClaim: dispatchOriginClaim,
-      sessionId: sid,
-      larkAppId: s.larkAppId,
-      dispatchRoot: seedId,
-      ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
-      ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
-      ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
-    });
+    await syncTaskTree(seedId);
     const projectSynced = await trySyncProjectDispatch({
         originClaim: dispatchOriginClaim,
       sessionId: sid,
@@ -22931,10 +23130,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       bots: built.mentionedOpenIds,
       collaborationReady: parsedBotApps.length > 0,
       projectSynced,
-      ...(requestedLaunch && effectiveRuntime ? {
-        requestedLaunch,
-        effectiveRuntime,
-      } : {}),
       ...(acceptance ? {
         accepted,
         acceptedBotAppIds: acceptance.acceptedBotAppIds,
@@ -22965,15 +23160,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         acceptanceState: 'failed',
         errorCode: 'TRANSPORT_FAILED',
       });
-      await syncDispatchTaskTreeAfterDispatch({
-        originClaim: dispatchOriginClaim,
-        sessionId: sid,
-        larkAppId: s.larkAppId,
-        dispatchRoot: dispatchRootForLifecycle,
-        ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
-        ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
-        ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
-      });
+      await syncTaskTree(dispatchRootForLifecycle);
       await trySyncProjectDispatch({
         originClaim: dispatchOriginClaim,
         sessionId: sid,
@@ -23919,9 +24106,15 @@ botmux create-group — 用一组机器人新建飞书群
 用法:
   botmux create-group --bot <name|larkAppId> [--bot ...] [--name "群名"]
                       [--chat-mode group|topic]
-                      [--working-dir <path>]
-                      [--kickoff-bot <open_id|larkAppId> --kickoff-prompt "文本"]
+                      [--working-dir <path> | --worktree <repoPath>
+                        [--worktree-branch <name>] [--worktree-base <ref>]]
+                      [--kickoff-bot <name|open_id|larkAppId>
+                        (--kickoff-prompt "文本" | --kickoff-prompt-file <path|->)
+                        [--kickoff-as-owner]]
                       [--json-status]
+
+原生派单（建任务群 + 隔离 worktree + 长任务正文 + 单 Bot 群 owner 唤醒）:
+  botmux create-group --bot <名> --name "<任务>" --worktree <仓库> --kickoff-prompt-file <文件> --kickoff-as-owner --json-status
 
 参数:
   --bot <ref>     至少一个，可多次。ref 推荐用 bot 显示名（同 botmux send 的 @<name>）或完整 larkAppId；
@@ -23937,14 +24130,34 @@ botmux create-group — 用一组机器人新建飞书群
                  topic = 话题群（每条顶层消息自成一个话题）；group = 普通群（默认）。
                  不传则不带 chat_mode，沿用飞书默认普通群。
   --working-dir <path>
-                 可选；创建成功后，把新群为所有成功入群的 bot 绑定到该目录（等价于逐个 /oncall bind），
+                 可选；创建成功后，把新群为所有成功入群的本机 bot 绑定到该目录（等价于逐个 /oncall bind），
                  下次在群里开新话题时直接使用该目录，跳过仓库选择卡片。也可写作 --cwd / --dir。
-  --kickoff-bot <open_id|larkAppId>  可选；建群成功后由 creator @ 该 bot 并发送 --kickoff-prompt，
-                 支持传 botOpenId（ou_...）或 larkAppId（cli_...），触发该 bot 自动开始工作（如 PR review）。
-                 需配合 --kickoff-prompt 使用。该 bot 必须已在 --bot 列表中（即已是群成员）。
-  --kickoff-prompt "文本"  可选；与 --kickoff-bot 配合使用，@ bot 后发送的 prompt 文本。
-  --json-status    可选；在 chatId 后追加一行结构化完成状态。默认 stdout 无论完整成功或
-                   部分失败都保持历史兼容，只输出单行 chatId；显式 kickoff 未发出时以非零退出表示。
+  --worktree <repoPath>
+                 可选；从既有 Git 仓库新建隔离 worktree，登记到 Botmux 的 worktree 清理账本，
+                 并只给 kickoff 目标（未 kickoff 时为 creator）绑定新目录。与 --working-dir/--cwd/--dir 互斥。
+                 默认从远端默认分支创建；--worktree-base <ref> 指定新分支基点，--worktree-branch <name>
+                 指定分支。省略分支名时按群名/任务正文生成安全 wt/... 名称，纯中文等无 ASCII slug 时加时间戳。
+                 chat.create 失败且尚未产生 chatId 时自动清理干净的新 worktree；chatId 一旦产生就保留，
+                 错误和 --json-status 都会给出 worktreePath / worktreeBranch / chatId，禁止盲目重建。
+  --kickoff-bot <name|open_id|larkAppId>
+                 可选；目标必须在 --bot 列表中。显示名 / cliId 的解析规则与 --bot 一致，
+                 也支持 botOpenId（ou_...）或 larkAppId（cli_...）。只有一个本机 Bot 且有 kickoff 正文时可省略。
+                 默认由 creator @ 目标发送；creator 自发会被飞书忽略，单 Bot 任务群须加 --kickoff-as-owner。
+  --kickoff-prompt "文本"  可选；kickoff 正文，与 --kickoff-prompt-file 互斥。
+  --kickoff-prompt-file <path|->
+                 从 UTF-8 文件读取长任务正文；- 表示 stdin。空正文、非 UTF-8 或超过 128 KiB 会在建群前报错。
+  --kickoff-as-owner
+                 在支持 send-as-owner 的管家会话中，以 owner 身份发送 kickoff；预检返回认证 session owner 的
+                 union_id，并在任何副作用前转换成 creator 视角 open_id。该 owner 入群并成功受让群主后才发送。
+                 回读确认单 Bot 时不带多余 @，多 Bot 或成员数不确定时使用目标 app 自身 /bot/v3/info 的实时
+                 显示名结构化 @（缓存只作提示；发送前名字变化会停止）。建群前预检 im:message.send_as_user 与
+                 Bot @ 所需的 im:chat.members:read；不可用就直接失败，不创建群或 worktree，也绝不悄悄降级成
+                 creator 自发。发送使用 chatId 绑定的幂等键。
+  --json-status    可选；在 chatId 后追加一行结构化完成状态。使用 --worktree 时新增
+                   worktreePath / worktreeBranch / worktreeBound / worktreeBindingError；不使用时字段保持缺省。
+                   目标绑定失败不会发送 kickoff，success=false 且非零退出；已有 chatId 必须复用，禁止重建。
+                   默认 stdout 无论完整成功或部分失败都保持历史兼容，只输出单行 chatId；显式 kickoff 未发出时
+                   以非零退出表示。
 
 建群后 @ 群主提醒（本机全局开关，默认开）:
   botmux create-group owner-notice [status|on|off]
@@ -23964,7 +24177,7 @@ botmux create-group — 用一组机器人新建飞书群
   用途：把「同团队、已 opt-in」的**别人机器上的** agent（用 bots list --scope team 发现到的 appId）
   和它们各自的 owner 一起拉进一个平台代建的聚焦新群，全程 machine-auth。
   正因为发起人在别人 bot 进群前 @不到它，这条只认 appId、不依赖任何飞书 @，天然绕开视角问题。
-  --agent 至少一个、可多次、按 appId 去重。团队模式忽略 --bot/--chat-mode/--kickoff/--working-dir
+  --agent 至少一个、可多次、按 appId 去重。团队模式忽略 --bot/--chat-mode/--kickoff/--working-dir/--worktree
   （那些是本机建群用的）。
   未传 --team：本机唯一团队则自动用它，多个要求显式指定。
   （往**已存在**的团队群补人是独立命令：botmux bots invite --chat <chatId> --team X --agent ...）
@@ -23973,10 +24186,12 @@ botmux create-group — 用一组机器人新建飞书群
   - 第一个解析到的 bot 作为 creator（决定建群身份 + 初始群主 + open_id app scope）。
   - 邀请用户 / 转让群主 / @通知 对象都从 creator 的 resolvedAllowedUsers 取首个 open_id（email 自动转换；
     转不出来或为空则跳过对应步骤，stderr warning）。@通知 受上面的 owner-notice 开关控制。
-  - 不依赖 botmux 会话，任何环境都能跑。
+  - 普通建群与 creator kickoff 不依赖 botmux 会话，任何有飞书传输身份的环境都能跑；
+    --kickoff-as-owner 则必须在支持该能力的当前管家会话中运行。
   - --working-dir 会先校验路径存在且是目录；绑定失败不会重复建群，会在 stderr 给出逐 bot 结果。
-  - --kickoff-bot/--kickoff-prompt：creator 建群后 @ 指定 bot 并发 prompt；该 bot 收到 @ 会自动起会话。
-    注意：creator 不能 @ 自己（自消息被忽略），故 --kickoff-bot 应选 creator 之外的 bot。
+  - --worktree 会先校验仓库、分支名和 base，再建隔离目录；建群前失败自动回滚，已产生 chatId 后保留。
+  - --kickoff-bot + 正文：creator 建群后 @ 指定 bot 并发 prompt；该 bot 收到 @ 会自动起会话。
+    creator 自消息会被忽略，因此 creator 就是目标时必须显式加 --kickoff-as-owner；未加会在建群前清晰报错。
 
 输出协议（skill 友好）:
   - chat.create 成功拿到 chatId 后立即向 stdout 写单行 chatId，不等待后续 bot 邀请、grant、
@@ -24053,10 +24268,26 @@ botmux create-group — 用一组机器人新建飞书群
     name,
     chatMode: chatModeArg,
     workingDir: workingDirArg,
+    worktree: worktreeArg,
+    worktreeBranch,
+    worktreeBase,
     kickoffBot,
-    kickoffPrompt,
+    kickoffPrompt: kickoffPromptArg,
+    kickoffPromptFile,
+    kickoffAsOwner,
     jsonStatus,
   } = parsedArgs;
+
+  const { readCreateGroupKickoffPrompt } = await import('./cli/create-group-prompt.js');
+  const promptInput = readCreateGroupKickoffPrompt({
+    prompt: kickoffPromptArg,
+    promptFile: kickoffPromptFile,
+  });
+  if (!promptInput.ok) {
+    console.error(promptInput.error);
+    process.exit(1);
+  }
+  const kickoffPrompt = promptInput.prompt;
 
   let bindWorkingDir: string | undefined;
   let bindWorkingDirResolved: string | undefined;
@@ -24166,15 +24397,27 @@ botmux create-group — 用一组机器人新建飞书群
     kickoffBot,
     kickoffPrompt,
     resolved.larkAppIds,
-    botInfoEntries.map(b => ({ larkAppId: b.larkAppId, botOpenId: b.botOpenId })),
+    botInfoEntries.map(b => ({
+      larkAppId: b.larkAppId, botOpenId: b.botOpenId, botName: b.botName, cliId: b.cliId,
+    })),
     botConfigs.map(c => c.larkAppId),
+    { allowCreator: kickoffAsOwner, botConfigs },
   );
   if (!kickoff.ok) {
     console.error(kickoff.error);
     process.exit(1);
   }
+  for (const warning of kickoff.ambiguousWarnings ?? []) console.error(`⚠️  --kickoff-bot ${warning}`);
 
-  // Register bots so getBotClient works inside service
+  let ownerKickoffTargetName = kickoff.targetLarkAppId
+    ? botInfoEntries.find(b => b.larkAppId === kickoff.targetLarkAppId)?.botName?.trim() || undefined
+    : undefined;
+  if (kickoffAsOwner && kickoff.targetLarkAppId && !ownerKickoffTargetName) {
+    console.error('--kickoff-as-owner 需要目标 Bot 的准确显示名，用于成员数不确定时的安全 @ 与完整授权预检；请先启动该 Bot daemon 刷新 bots-info.json。');
+    process.exit(1);
+  }
+
+  // Register bots before any live target-profile lookup or group service call.
   const fullConfigs = loadBotConfigs();
   const needed = new Set(resolved.larkAppIds);
   try {
@@ -24184,25 +24427,122 @@ botmux create-group — 用一组机器人新建飞书群
     process.exit(1);
   }
 
-  // Derive user_open_id from creator's allowedUsers (creator app scope only).
-  // resolveAllowedUsers converts emails → open_ids via creator's Lark client.
-  const creatorCfg = fullConfigs.find(c => c.larkAppId === creatorLarkAppId);
-  const allowedRaw = creatorCfg?.allowedUsers ?? [];
-  const { resolveAllowedUsers } = await import('./im/lark/client.js');
-  let creatorAllowedOpenIds: string[] = [];
-  try {
-    creatorAllowedOpenIds = await resolveAllowedUsers(creatorLarkAppId, allowedRaw);
-  } catch (err: any) {
-    console.error(`⚠️  解析 creator allowedUsers 失败: ${err?.message ?? err}（继续创建空群）`);
+  if (kickoffAsOwner && kickoff.targetLarkAppId) {
+    try {
+      const { fetchCreateGroupOwnerTargetName } = await import('./cli/create-group-owner-kickoff.js');
+      const { fetchBotProfileFromLark } = await import('./im/lark/event-dispatcher.js');
+      ownerKickoffTargetName = await fetchCreateGroupOwnerTargetName(kickoff.targetLarkAppId, {
+        fetchProfile: fetchBotProfileFromLark,
+      });
+    } catch {
+      console.error('--kickoff-as-owner 无法通过目标 Bot 自身凭证取得实时显示名，未创建群或 worktree；请检查该 Bot 的 /bot/v3/info 可用性。');
+      process.exit(1);
+    }
   }
-  const targetOpenId = creatorAllowedOpenIds[0];
-  if (!targetOpenId) {
-    console.error('⚠️  creator bot 的 allowedUsers 没有可用 open_id — 将创建仅含 bot 的群（跳过邀请/转让/@通知）。');
+
+  let ownerKickoffOwnerUnionId: string | undefined;
+  let ownerKickoffOwnerOpenId: string | undefined;
+  if (kickoffAsOwner && kickoff.targetLarkAppId && kickoff.prompt) {
+    const { preflightCreateGroupOwnerKickoff } = await import('./cli/create-group-owner-kickoff.js');
+    const { STEWARD_IPC_TIMEOUT_MS } = await import('./cli/steward-command.js');
+    const stewardDeps = createStewardCommandDeps();
+    const preflight = await preflightCreateGroupOwnerKickoff({
+      prompt: kickoff.prompt,
+      // Validate the maximum real payload whenever the display name is known;
+      // a single-Bot send later omits this mention.
+      targetBotName: ownerKickoffTargetName,
+    }, {
+      post: async body => {
+        const session = await stewardDeps.resolveSession();
+        return stewardDeps.post(
+          session.ipcPort, session.sessionId, body, AbortSignal.timeout(STEWARD_IPC_TIMEOUT_MS),
+        );
+      },
+    });
+    if (!preflight.ok) {
+      console.error(preflight.error);
+      process.exit(1);
+    }
+    ownerKickoffOwnerUnionId = preflight.ownerUnionId;
+  }
+
+  // Legacy creator-owned groups keep the first allowedUsers invite. The owner
+  // delegated path instead invites the authenticated Steward owner by union_id;
+  // copying either app's open_id across apps is forbidden.
+  const creatorCfg = fullConfigs.find(c => c.larkAppId === creatorLarkAppId);
+  let targetOpenId: string | undefined;
+  if (!kickoffAsOwner) {
+    const allowedRaw = creatorCfg?.allowedUsers ?? [];
+    const { resolveAllowedUsers } = await import('./im/lark/client.js');
+    let creatorAllowedOpenIds: string[] = [];
+    try {
+      creatorAllowedOpenIds = await resolveAllowedUsers(creatorLarkAppId, allowedRaw);
+    } catch (err: any) {
+      console.error(`⚠️  解析 creator allowedUsers 失败: ${err?.message ?? err}（继续创建空群）`);
+    }
+    targetOpenId = creatorAllowedOpenIds[0];
+    if (!targetOpenId) {
+      console.error('⚠️  creator bot 的 allowedUsers 没有可用 open_id — 将创建仅含 bot 的群（跳过邀请/转让/@通知）。');
+    }
+  } else {
+    // Resolve the authenticated owner in the creator app's scope BEFORE any
+    // worktree/chat side effect. Empty, malformed and transient failures all
+    // fail closed; an ownerless group cannot later satisfy send-as-user.
+    try {
+      const { resolveAllowedUsersWithMap } = await import('./im/lark/client.js');
+      const unionId = ownerKickoffOwnerUnionId ?? '';
+      if (!/^on_[A-Za-z0-9_-]{1,125}$/.test(unionId)) throw new Error('owner_union_id_required');
+      const resolvedOwner = await resolveAllowedUsersWithMap(creatorLarkAppId, [unionId]);
+      const openId = resolvedOwner.map.get(unionId) ?? '';
+      if (!/^ou_[A-Za-z0-9_-]{1,160}$/.test(openId)) throw new Error('owner_open_id_unresolved');
+      ownerKickoffOwnerOpenId = openId;
+    } catch {
+      console.error('--kickoff-as-owner 无法把管家 session owner 的 union_id 转换为 creator 应用视角的 open_id，未创建群或 worktree；请检查 creator 的通讯录可见范围与授权。');
+      process.exit(1);
+    }
+  }
+
+  let preparedWorktree: import('./cli/create-group-worktree.js').PreparedCreateGroupWorktree | undefined;
+  if (worktreeArg !== undefined) {
+    const { prepareCreateGroupWorktree } = await import('./cli/create-group-worktree.js');
+    try {
+      preparedWorktree = await prepareCreateGroupWorktree({
+        repoPath: worktreeArg,
+        branch: worktreeBranch,
+        baseRef: worktreeBase,
+        name,
+        prompt: kickoff.prompt,
+        larkAppId: kickoff.targetLarkAppId ?? creatorLarkAppId,
+      });
+      bindWorkingDir = preparedWorktree.creation.path;
+      bindWorkingDirResolved = preparedWorktree.creation.path;
+      console.error(`✅ 已创建隔离 worktree：${preparedWorktree.creation.path}（${preparedWorktree.creation.branch}，base ${preparedWorktree.creation.baseRef}）`);
+    } catch (err: any) {
+      console.error(err?.message ?? String(err));
+      process.exit(1);
+    }
   }
 
   const { createGroupWithBots } = await import('./services/group-creator.js');
   let result;
   let createdChatId: string | undefined;
+  const readCurrentWorktreeBindingError = (chatId: string): string | null => {
+    if (!preparedWorktree) return null;
+    const target = kickoff.targetLarkAppId ?? creatorLarkAppId;
+    try {
+      // Read the shared file again. This process's registered BotConfig and
+      // CreateGroupResult are both stale after a human/peer unbind.
+      const current = loadBotConfigs().find(cfg => cfg.larkAppId === target);
+      const binding = current?.oncallChats?.find(row => row.chatId === chatId);
+      if (!binding) return `${target}: binding_missing`;
+      if (resolve(binding.workingDir) !== resolve(preparedWorktree.creation.path)) {
+        return `${target}: binding_changed`;
+      }
+      return null;
+    } catch (error) {
+      return `${target}: binding_unreadable (${error instanceof Error ? error.message : String(error)})`;
+    }
+  };
   try {
     result = await createGroupWithBots({
       creatorLarkAppId,
@@ -24210,12 +24550,21 @@ botmux create-group — 用一组机器人新建飞书群
       remoteLarkAppIds: remoteBots.map(b => b.larkAppId),
       name: name?.trim() || undefined,
       chatMode: resolvedChatMode.chatMode,
-      userOpenIds: targetOpenId ? [targetOpenId] : [],
-      transferOwnerTo: targetOpenId,
-      notifyOwnerOpenId: targetOpenId,
+      userOpenIds: kickoffAsOwner
+        ? (ownerKickoffOwnerOpenId ? [ownerKickoffOwnerOpenId] : [])
+        : (targetOpenId ? [targetOpenId] : []),
+      transferOwnerTo: kickoffAsOwner ? ownerKickoffOwnerOpenId : targetOpenId,
+      transferOwnerUnionId: kickoffAsOwner ? ownerKickoffOwnerUnionId : undefined,
+      notifyOwnerOpenId: kickoffAsOwner ? ownerKickoffOwnerOpenId : targetOpenId,
       bindWorkingDir,
-      kickoffBotLarkAppId: kickoff.targetLarkAppId,
-      kickoffPrompt: kickoff.prompt,
+      bindWorkingDirLarkAppIds: preparedWorktree
+        ? [kickoff.targetLarkAppId ?? creatorLarkAppId]
+        : undefined,
+      kickoffBotLarkAppId: kickoffAsOwner ? undefined : kickoff.targetLarkAppId,
+      kickoffPrompt: kickoffAsOwner ? undefined : kickoff.prompt,
+      beforeKickoffSend: preparedWorktree ? () => createdChatId
+        ? readCurrentWorktreeBindingError(createdChatId)
+        : `${kickoff.targetLarkAppId ?? creatorLarkAppId}: chat_id_missing` : undefined,
       // Best-effort: rejected invitees are already reported as invalidBotIds,
       // and a failed grant is reported as collaborationError — neither skips
       // owner transfer, notify or kickoff. Pairs whose receiver already lets the
@@ -24228,6 +24577,9 @@ botmux create-group — 用一组机器人新建飞书群
           (receiver, subject) => !trustsSameOwnerSiblingApp(dataDir, receiver, subject));
       },
       onChatCreated: (chatId) => {
+        if (typeof chatId !== 'string' || !chatId.trim()) {
+          throw new Error('chat.create 未返回有效 chatId');
+        }
         createdChatId = chatId;
         // This is the create side-effect commit point. Flush it before any
         // follow-up invite/grant/transfer work so wrappers can recover the
@@ -24236,8 +24588,12 @@ botmux create-group — 用一组机器人新建飞书群
       },
     });
   } catch (err: any) {
+    const originalError = err?.message ?? String(err);
     if (createdChatId) {
-      console.error(`⚠️  群 ${createdChatId} 已创建，但后续初始化失败: ${err?.message ?? err}；请勿重建，先检查并复用该群。`);
+      const worktreeNote = preparedWorktree
+        ? `；worktree 已保留并登记：${preparedWorktree.creation.path}（${preparedWorktree.creation.branch}），chatId=${createdChatId}`
+        : '';
+      console.error(`⚠️  群 ${createdChatId} 已创建，但后续初始化失败: ${originalError}；请勿重建，先检查并复用该群${worktreeNote}。`);
       if (jsonStatus) {
         writeFileSync(1, `${JSON.stringify({
           success: false,
@@ -24247,11 +24603,25 @@ botmux create-group — 用一组机器人新建飞书群
           shareLinkError: null,
           collaborationReady: false,
           kickoffAccepted: false,
-          error: err?.message ?? String(err),
+          error: originalError,
+          ...(preparedWorktree ? {
+            worktreePath: preparedWorktree.creation.path,
+            worktreeBranch: preparedWorktree.creation.branch,
+            worktreeBound: false,
+            worktreeBindingError: originalError,
+          } : {}),
         })}\n`);
       }
     } else {
-      console.error(`建群失败: ${err?.message ?? err}`);
+      let rollbackNote = '';
+      if (preparedWorktree) {
+        const { rollbackCreateGroupWorktree } = await import('./cli/create-group-worktree.js');
+        const rollback = await rollbackCreateGroupWorktree(preparedWorktree);
+        rollbackNote = rollback.error
+          ? `；worktree 回滚未完成: ${rollback.error}`
+          : rollback.removed ? `；已清理新建 worktree: ${preparedWorktree.creation.path}` : '';
+      }
+      console.error(`建群失败: ${originalError}${rollbackNote}`);
     }
     process.exit(1);
   }
@@ -24262,7 +24632,99 @@ botmux create-group — 用一组机器人新建飞书群
   if (joinedRemote.length > 0) console.error(`✅ 已拉入其他机器上的 bot：${joinedRemote.map(b => b.botName).join('、')}`);
   const collaborationReady = !result.collaborationError;
   const kickoffRequested = !!kickoff.targetLarkAppId && !!kickoff.prompt;
+  let worktreeBindingError = preparedWorktree
+    ? (result.worktreeBindingError !== undefined
+      ? result.worktreeBindingError
+      : `${kickoff.targetLarkAppId ?? creatorLarkAppId}: binding_missing`)
+    : null;
 
+  if (kickoffAsOwner && kickoffRequested && kickoff.targetLarkAppId && kickoff.prompt) {
+    if (worktreeBindingError) {
+      result.kickoffError = `worktree_binding_failed: ${worktreeBindingError}`;
+    } else if (invalidBots.has(kickoff.targetLarkAppId)) {
+      result.kickoffError = 'invitee_rejected';
+    } else if (!result.ownerTransferredTo || result.transferError) {
+      // A successful owner transfer is also the membership proof required by
+      // send-as-user. Never attempt a known-unusable late owner send.
+      result.kickoffError = `owner_membership_unconfirmed: ${result.transferError ?? 'owner_transfer_not_confirmed'}`;
+    } else {
+      // Only a confirmed one-bot readback may omit @. Accepted-but-unseen or
+      // unknown-outcome invites/stewards make the safe fallback a bot mention.
+      const joinedStewardCount = result.stewardJoins?.filter(steward => steward.ok).length ?? 0;
+      const knownMultiBot = joinedBotAppIds.length + joinedRemote.length + joinedStewardCount > 1;
+      let observedBotCount: number | undefined;
+      if (!knownMultiBot) {
+        try {
+          const { getChatBotCount } = await import('./services/groups-store.js');
+          observedBotCount = await getChatBotCount(creatorLarkAppId, result.chatId);
+        } catch { observedBotCount = undefined; }
+        if (observedBotCount !== 1) {
+          console.error('ℹ️  新群 Bot 数量回读不确定或不等于 1，owner kickoff 将保守使用结构化 @。');
+        }
+      }
+      const multiBotChat = knownMultiBot || observedBotCount !== 1;
+      let mentionName: string | undefined;
+      if (multiBotChat) {
+        try {
+          const { fetchCreateGroupOwnerTargetName } = await import('./cli/create-group-owner-kickoff.js');
+          const { fetchBotProfileFromLark } = await import('./im/lark/event-dispatcher.js');
+          const liveName = await fetchCreateGroupOwnerTargetName(kickoff.targetLarkAppId, {
+            fetchProfile: fetchBotProfileFromLark,
+          });
+          if (liveName !== ownerKickoffTargetName) {
+            result.kickoffError = 'kickoff_bot_display_name_changed_during_create';
+          } else {
+            mentionName = liveName;
+          }
+        } catch {
+          result.kickoffError = 'kickoff_bot_display_name_unavailable';
+        }
+      }
+      if (multiBotChat && !mentionName) {
+        result.kickoffError ??= 'kickoff_bot_display_name_unavailable';
+      } else {
+        const lateBindingError = readCurrentWorktreeBindingError(result.chatId);
+        if (lateBindingError) {
+          worktreeBindingError = lateBindingError;
+          result.kickoffError = `worktree_binding_failed: ${lateBindingError}`;
+        } else {
+          const { sendCreateGroupOwnerKickoff } = await import('./cli/create-group-owner-kickoff.js');
+          const { runStewardCommand } = await import('./cli/steward-command.js');
+          const sent = await sendCreateGroupOwnerKickoff({
+            chatId: result.chatId,
+            prompt: kickoff.prompt,
+            targetBotName: mentionName,
+            expectedBinding: preparedWorktree ? {
+              larkAppId: kickoff.targetLarkAppId,
+              workingDir: preparedWorktree.creation.path,
+            } : undefined,
+          }, {
+            run: async argv => {
+              let stdout = '';
+              const code = await runStewardCommand(argv, {
+                ...createStewardCommandDeps(),
+                write: text => { stdout += text; },
+                writeError: () => { /* JSON captures the sanitized failure above. */ },
+              });
+              return { code, stdout };
+            },
+          });
+          if (sent.ok) {
+            result.kickoffMessageId = sent.messageId;
+            result.kickoffError = null;
+            if (sent.replayed) console.error(`ℹ️  owner kickoff 命中幂等重放（${sent.clientRequestId}）`);
+          } else {
+            result.kickoffMessageId = null;
+            result.kickoffError = sent.error;
+          }
+        }
+      }
+    }
+  }
+
+  // Refresh before human output as well as JSON; a stale "bound 1/1" line must
+  // not contradict a later unbind.
+  worktreeBindingError ??= readCurrentWorktreeBindingError(result.chatId);
   // Human-readable summary + warnings → stderr.
   const link = chatAppLink(result.chatId, botBrand(creatorCfg));
   console.error(`✅ 群已创建：${link}`);
@@ -24307,11 +24769,16 @@ botmux create-group — 用一组机器人新建飞书群
   if (bindWorkingDir) {
     const ok = result.oncallBindings.filter(b => b.ok).length;
     const failed = result.oncallBindings.filter(b => !b.ok);
-    console.error(`✅ oncall 绑定目录：${bindWorkingDir} → ${bindWorkingDirResolved}（成功 ${ok}/${result.oncallBindings.length}）`);
+    console.error(worktreeBindingError
+      ? `⚠️  oncall 绑定当前不可用: ${worktreeBindingError}（建群时成功 ${ok}/${result.oncallBindings.length}）`
+      : `✅ oncall 绑定目录：${bindWorkingDir} → ${bindWorkingDirResolved}（成功 ${ok}/${result.oncallBindings.length}）`);
     for (const b of failed) {
       console.error(`⚠️  ${b.larkAppId} 绑定失败: ${b.error ?? 'unknown'}`);
     }
   }
+  // A send may have crossed the wire before a human unbind. Never print a
+  // success snapshot that contradicts the binding visible at completion time.
+  worktreeBindingError ??= readCurrentWorktreeBindingError(result.chatId);
   const completion = createGroupCompletionStatus({
     chatId: result.chatId,
     shareLink: result.shareLink,
@@ -24320,6 +24787,12 @@ botmux create-group — 用一组机器人新建飞书群
     kickoffRequested,
     kickoffMessageId: result.kickoffMessageId,
     kickoffError: result.kickoffError,
+    worktree: preparedWorktree ? {
+      path: preparedWorktree.creation.path,
+      branch: preparedWorktree.creation.branch,
+      bound: !worktreeBindingError,
+      bindingError: worktreeBindingError,
+    } : undefined,
   });
   if (shouldWriteCreateGroupCompletionStatus(completion, jsonStatus)) {
     console.log(JSON.stringify(completion));
@@ -27271,6 +27744,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
   else if (__entrySubcommand === 'onlyloops-runner') await import('./onlyloops-runner.js');
   else if (__entrySubcommand === 'linbo-runner') await import('./linbo-runner.js');
+  else if (__entrySubcommand === 'arkloop-runner') await import('./arkloop-runner.js');
   else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
@@ -29275,6 +29749,10 @@ switch (command) {
     // other session subcommand stays in cli/session-command.ts.
     if (process.argv[3] === 'rename') {
       await cmdSessionRename(process.argv.slice(4));
+      break;
+    }
+    if (process.argv[3] === 'rotate') {
+      await cmdSessionRotate(process.argv.slice(4));
       break;
     }
     const { cmdSession } = await import('./cli/session-command.js');

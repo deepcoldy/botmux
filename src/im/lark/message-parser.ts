@@ -2,7 +2,15 @@ import type { LarkMessage, LarkMention } from '../../types.js';
 import { containsTraeLoginSecret } from '../../services/trae-login-message.js';
 import { getMessageDetail, type LarkRequestOptions } from './client.js';
 import { logger } from '../../utils/logger.js';
-import { getAllBots, effectiveBotDisplayName } from '../../bot-registry.js';
+import {
+  buildHistoryMentionNames,
+  buildMentionKeyRegex,
+  collectNumericPrefixedMentionKeys,
+  fillMissingMentionNames,
+  findProtectedMentionSpans,
+  resolveLocalBotDisplayName,
+  type MentionNameResolutionOptions,
+} from './history-mention-names.js';
 import {
   REPLY_CARD_FOOTER_ELEMENT_ID,
   REPLY_CARD_FOOTER_MARKER,
@@ -19,6 +27,8 @@ import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-refere
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
 import { isLabeledReplyFooterRecipients, isUnsignedReplyFooterLine, startsWithReplyFooterSessionName } from '../../services/reply-card-render.js';
+import { unwrapSidebarWebUrlAppLink } from './lark-hosts.js';
+import { unwrapSidebarAppLinksInMarkdown } from './card-markdown-urls.js';
 
 // Event data structure from WSClient im.message.receive_v1
 // sender is at data top-level, NOT inside data.message
@@ -812,6 +822,9 @@ export function parseEventMessage(
     message.mentions ?? [],
     numberer,
     name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+    // Live events must render exactly as delivered: no local registry name
+    // backfill that could change the command lane (see PR #6746 review P1).
+    { enableLocalFill: false },
   );
   const parsed: LarkMessage = {
     messageId: message.message_id,
@@ -834,16 +847,36 @@ export function parseEventMessage(
   return { parsed, resources, data };
 }
 
-/** `resolveMentions`: render `@_user_N` placeholders with the message's own
- *  structured `mentions[]` (the REST list/get shapes carry them) exactly as the
- *  event parser does, instead of dropping them. Opt-in: default output is
- *  unchanged for every existing caller. */
-export function parseApiMessage(msg: any, numberer?: ImgNumberer, options?: { resolveMentions?: boolean }): LarkMessage {
+/**
+ * Parse a Feishu REST API message (`im/v1/messages` list or get).
+ *
+ * Mention resolution is enabled whenever `options?.resolveMentions` is true, or
+ * by default whenever `msg.mentions` is an array on the API payload (pass
+ * `{ resolveMentions: false }` to explicitly disable). Caller-supplied
+ * `larkAppId` / `mentionNames` fill missing mention display names locally
+ * without extra API calls or raw ID exposure.
+ */
+export function parseApiMessage(
+  msg: any,
+  numberer?: ImgNumberer,
+  options?: { resolveMentions?: boolean } & MentionNameResolutionOptions,
+): LarkMessage {
   const msgType = msg.msg_type ?? 'text';
   const rawContent = msg.body?.content ?? '';
-  const mentions = options?.resolveMentions
-    ? (Array.isArray(msg.mentions) ? msg.mentions as RawEventData['message']['mentions'] : [])
+  const resolveEnabled = options?.resolveMentions ?? Array.isArray(msg?.mentions);
+  const mentions = resolveEnabled
+    ? (Array.isArray(msg?.mentions) ? msg.mentions as RawEventData['message']['mentions'] : [])
     : undefined;
+  const mentionOptions: MentionNameResolutionOptions | undefined =
+    resolveEnabled && (
+      options?.larkAppId || options?.mentionNames || options?.enableLocalFill === false
+    )
+      ? {
+        larkAppId: options?.larkAppId,
+        mentionNames: options?.mentionNames,
+        ...(options?.enableLocalFill === false ? { enableLocalFill: false as const } : {}),
+      }
+      : undefined;
   // sender_name is only present when the fetch opted in via with_sender_name=true
   // (all client.ts message read paths do). Covers bot senders too — the one case
   // local rosters can't resolve for third-party bots.
@@ -857,6 +890,7 @@ export function parseApiMessage(msg: any, numberer?: ImgNumberer, options?: { re
     mentions,
     numberer,
     name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+    mentionOptions,
   );
   return {
     messageId: msg.message_id ?? '',
@@ -953,9 +987,9 @@ export function postMentionRefs(rawContent: string, topLevel?: unknown): Array<{
     for (const m of Array.isArray(topLevel) ? topLevel : []) {
       if (!m || typeof m !== 'object') continue;
       const identity = mentionIdentity(m); const openId = mentionOpenId(m); const appId = mentionAppId(m);
-      const entry = { name: String((m as any).name ?? ''), ...(openId ? { openId } : {}), ...(appId ? { appId } : {}),
+      const entry = { name: String((m as any).name ?? '').trim(), ...(openId ? { openId } : {}), ...(appId ? { appId } : {}),
         ...(identity.userId ? { userId: identity.userId } : {}), ...(identity.unionId ? { unionId: identity.unionId } : {}) };
-      for (const id of [openId, appId, identity.userId, identity.unionId]) if (id) enrich.set(id, entry);
+      for (const id of [openId, appId, identity.userId, identity.unionId, (m as any).key]) if (typeof id === 'string' && id) enrich.set(id, entry);
     }
     const out: Array<{ key: string; name: string; openId?: string; appId?: string; userId?: string; unionId?: string }> = [];
     const seen = new Set<string>();
@@ -966,7 +1000,8 @@ export function postMentionRefs(rawContent: string, topLevel?: unknown): Array<{
         if (seen.has(target)) continue;
         seen.add(target);
         const known = enrich.get(target);
-        const name = String(node.user_name ?? known?.name ?? 'unknown');
+        const inlineName = typeof node.user_name === 'string' ? node.user_name.trim() : '';
+        const name = inlineName || known?.name || 'unknown';
         if (known) { out.push({ key: `@_at:${target}`, ...known, name }); continue; }
         const openId = typeof node.user_id === 'string' && node.user_id ? node.user_id : undefined;
         out.push({ key: `@_at:${target}`, name, ...(openId ? { openId } : {}) });
@@ -981,6 +1016,47 @@ export function postMentionRefs(rawContent: string, topLevel?: unknown): Array<{
 function normalizeApiMessageContent(msgType: string, rawContent: string): string {
   if (msgType !== 'interactive') return rawContent;
   return unwrapUserDslContent(rawContent) ?? rawContent;
+}
+
+export function extractMessageTextForRouting(message: any): string | null {
+  if (!message?.content) return null;
+  try {
+    const obj = JSON.parse(message.content);
+    // text shape: {"text":"..."}. Lark stuffs placeholder keys like "@_user_1"
+    // into obj.text; the human name only lives in message.mentions[].name. We
+    // must resolve keys → @${name} so stripLeadingMentions can strip them
+    // before parseTopicHeader sees the content. Mirrors the
+    // resolveMentions logic in parseEventMessage.
+    if (typeof obj?.text === 'string') {
+      let text: string = unwrapParagraphWrappedText(obj.text);
+      const mentions = message?.mentions;
+      if (Array.isArray(mentions)) {
+        for (const m of mentions) {
+          if (m?.key && m?.name) {
+            text = text.split(m.key).join(`@${m.name}`);
+          }
+        }
+      }
+      return text;
+    }
+    // post shape: {"zh_cn":{"content":[[{tag:"text",text:"..."},{tag:"at",...}]]}}
+    // Post messages keep @mentions as separate `at` nodes (not embedded in
+    // text), so the joined text-node content is already clean of placeholders.
+    const inner = obj?.zh_cn ?? obj?.en_us ?? obj;
+    if (Array.isArray(inner?.content)) {
+      const parts: string[] = [];
+      for (const para of inner.content) {
+        if (!Array.isArray(para)) continue;
+        for (const node of para) {
+          if (node?.tag === 'text' && typeof node.text === 'string') {
+            parts.push(node.text);
+          }
+        }
+      }
+      return parts.length > 0 ? parts.join('') : null;
+    }
+  } catch { /* malformed content — skip */ }
+  return null;
 }
 
 /** Resolve post body from either wrapped {"zh_cn":{title,content}} or unwrapped {title,content} format */
@@ -1210,200 +1286,300 @@ function matchesMentionId(m: any, id: string): boolean {
   return false;
 }
 
-function lookupBotDisplayName(id: string): string | undefined {
-  if (!id) return undefined;
-  try {
-    const list = getAllBots();
-    if (Array.isArray(list)) {
-      const b = list.find(bot => bot.botOpenId === id || bot.config?.larkAppId === id);
-      if (b) return effectiveBotDisplayName(b);
-    }
-  } catch { /* best-effort */ }
-  return undefined;
+function lookupBotDisplayName(id: string, larkAppId?: string): string | undefined {
+  return resolveLocalBotDisplayName(id, larkAppId);
 }
 
-export function resolveMentions(text: string, mentions?: Array<any>, onMentionName?: (name: string) => void): string {
+function isBroadcastMentionEntry(m: any): boolean {
+  if (!m || typeof m !== 'object') return false;
+  if (typeof m.key === 'string' && m.key.trim().toLowerCase() === '@_all') return true;
+  const openId = m.openId ?? mentionOpenId(m);
+  if (typeof openId === 'string' && openId.trim().toLowerCase() === 'all') return true;
+  if (typeof m.id === 'string' && m.id.trim().toLowerCase() === 'all') return true;
+  return false;
+}
+
+function withProtectedSpansMasked(
+  text: string,
+  extraStrings: readonly string[],
+  transform: (masked: string) => string,
+): string {
+  const spans = findProtectedMentionSpans(text);
+  if (spans.length === 0) return transform(text);
+
+  let prefix = '\uE000BMPROT';
+  while (text.includes(prefix) || extraStrings.some(s => s.includes(prefix))) {
+    prefix += '_';
+  }
+  const tokens: Array<{ token: string; literal: string }> = [];
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (let idx = 0; idx < spans.length; idx++) {
+    const span = spans[idx]!;
+    const literal = text.slice(span.start, span.end);
+    const token = `${prefix}${idx}\uE001`;
+    tokens.push({ token, literal });
+    chunks.push(text.slice(cursor, span.start), token);
+    cursor = span.end;
+  }
+  chunks.push(text.slice(cursor));
+
+  let resolved = transform(chunks.join(''));
+  for (const { token, literal } of tokens) {
+    resolved = resolved.split(token).join(literal);
+  }
+  return resolved;
+}
+
+export function resolveMentions(
+  text: string,
+  mentions?: Array<any>,
+  onMentionName?: (name: string) => void,
+  options?: MentionNameResolutionOptions,
+): string {
   if (!text) return '';
 
-  const mentionList = (mentions ?? []).filter(
+  const enrichedMentions = fillMissingMentionNames(mentions, options);
+  const mentionList = (enrichedMentions ?? []).filter(
     (m: any) => m && typeof m.name === 'string' && m.name.trim().length > 0,
   );
-  const consumed = new Set<any>();
+  // Keep raw non-broadcast mention slots in document order (including entries
+  // whose name is still missing) so Pass 2 positional alignment never skips a
+  // nameless slot and steals the next participant's name.
+  const positionalSlots = (enrichedMentions ?? []).filter(
+    (m: any) => m && typeof m === 'object' && !isBroadcastMentionEntry(m),
+  );
+  const knownNamesForCollision = [
+    ...mentionList.map((m: any) => String(m.name)),
+    ...(options?.mentionNames ? [...options.mentionNames.values()] : []),
+  ];
 
-  const byKey = new Map<string, typeof mentionList[number]>();
-  for (const mention of mentionList) {
-    if (typeof mention.key === 'string' && mention.key.startsWith('@') && !byKey.has(mention.key)) {
-      byKey.set(mention.key, mention);
-    }
-  }
-  // Feishu numbers are one token: a missing @_user_10 must never match @_user_1.
-  // Other structured keys are literal and may contain regexp punctuation.
-  const customKeys = [...byKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
-  const keys = customKeys.length
-    ? new RegExp(['@_user_\\d+', ...customKeys.sort((a, b) => b.length - a.length).map(escapeRegExp)].join('|'), 'g')
-    : /@_user_\d+/g;
-  const renderKeys = (raw: string) => {
-    const spans: string[] = [];
-    let cursor = 0;
-    for (const match of raw.matchAll(keys)) {
-      const key = match[0];
-      const member = byKey.get(key);
-      spans.push(raw.slice(cursor, match.index));
-      cursor = match.index + key.length;
-      if (member) {
-        spans.push(`@${member.name.trim()}`);
-        onMentionName?.(member.name);
+  return withProtectedSpansMasked(text, knownNamesForCollision, (source) => {
+    const consumed = new Set<any>();
+
+    const byKey = new Map<string, typeof mentionList[number]>();
+    // Every non-broadcast slot keyed by its declared key, including nameless
+    // entries: a literal `@_user_N` placeholder in the source consumes its
+    // positional slot even when it renders to nothing, so later <at> tags must
+    // not reuse that slot and shift a named participant onto the wrong tag.
+    const slotByKey = new Map<string, any>();
+    for (const slot of positionalSlots) {
+      if (typeof slot?.key === 'string' && slot.key.startsWith('@') && !slotByKey.has(slot.key)) {
+        slotByKey.set(slot.key, slot);
       }
-      else if (raw[match.index - 1] === ' ' && raw[cursor] === ' ') cursor++;
     }
-    return spans.join('') + raw.slice(cursor);
-  };
-
-  // Resolve <at ...> tags (Lark card markdown / rich text inline mentions)
-  // Use negative lookahead to prevent swallowed nested tags across malformed inputs.
-  const AT_TAG_RE = /<at\b([^>]*?)(?:\/>|>((?:(?!<at\b)[\s\S])*?)<\/at>)/gis;
-  let result: string;
-  if (AT_TAG_RE.test(text)) {
-    AT_TAG_RE.lastIndex = 0;
-    // Only explicit keys actually present in the source claim entries before
-    // cross-app tags fall back to the remaining structured mentions.
-    for (const [key] of text.matchAll(keys)) {
-      const member = byKey.get(key);
-      if (member) consumed.add(member);
-    }
-
-    interface TagMatch {
-      fullMatch: string;
-      start: number;
-      end: number;
-      id: string;
-      nameAttr: string;
-      innerText: string;
-      resolved?: string;
-    }
-
-    const tagMatches: TagMatch[] = [];
-
-    let match: RegExpExecArray | null;
-    while ((match = AT_TAG_RE.exec(text)) !== null) {
-      const fullMatch = match[0];
-      const start = match.index;
-      const end = start + fullMatch.length;
-      const attrs = match[1] || '';
-      const body = match[2];
-
-      const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
-      const id = idMatch ? renderKeys(idMatch[1]) : '';
-
-      const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
-      const nameAttr = nameMatch ? renderKeys(nameMatch[1]).trim() : '';
-
-      const innerText = renderKeys(body ?? '').trim();
-
-      tagMatches.push({ fullMatch, start, end, id, nameAttr, innerText });
-    }
-
-    // Pass 1: Exact matches & explicit naming
-    // Matches by ID against mentionList, @all, local bot registry, or explicit inner text / name attribute.
-    let exactIdMatchCount = 0;
-
-    for (const tag of tagMatches) {
-      if (tag.id.toLowerCase() === 'all') {
-        tag.resolved = '@所有人';
-        continue;
+    for (const mention of mentionList) {
+      if (typeof mention.key === 'string' && mention.key.startsWith('@') && !byKey.has(mention.key)) {
+        byKey.set(mention.key, mention);
       }
+    }
+    // Feishu numbers are one token: a missing @_user_10 must never match @_user_1,
+    // while declared numeric-prefix custom keys (e.g. @_user_1a, named or nameless)
+    // match whole so their prefix is never truncated or misattributed.
+    const keys = buildMentionKeyRegex([
+      ...byKey.keys(),
+      ...collectNumericPrefixedMentionKeys(enrichedMentions),
+    ]);
+    const renderKeys = (raw: string) => {
+      const spans: string[] = [];
+      let cursor = 0;
+      for (const match of raw.matchAll(keys)) {
+        const key = match[0];
+        const member = byKey.get(key);
+        spans.push(raw.slice(cursor, match.index));
+        cursor = match.index + key.length;
+        if (member) {
+          spans.push(`@${member.name.trim()}`);
+          onMentionName?.(member.name);
+        }
+        else if (raw[match.index - 1] === ' ' && raw[cursor] === ' ') cursor++;
+      }
+      return spans.join('') + raw.slice(cursor);
+    };
 
-      if (tag.id) {
-        const exact = mentionList.find(m => matchesMentionId(m, tag.id));
-        if (exact) {
-          consumed.add(exact);
-          tag.resolved = `@${exact.name.trim()}`;
-          exactIdMatchCount++;
-          continue;
+    // Resolve <at ...> tags (Lark card markdown / rich text inline mentions)
+    // Use negative lookahead to prevent swallowed nested tags across malformed inputs.
+    const AT_TAG_RE = /<at\b([^>]*?)(?:\/>|>((?:(?!<at\b)[\s\S])*?)<\/at>)/gis;
+    let result: string;
+    if (AT_TAG_RE.test(source)) {
+      AT_TAG_RE.lastIndex = 0;
+      // Only explicit keys actually present in the source claim entries before
+      // cross-app tags fall back to the remaining structured mentions. Consume
+      // the slot regardless of whether its name could be resolved.
+      const consumedSourceKeys: Array<{ index: number; slotIndex: number }> = [];
+      for (const keyMatch of source.matchAll(keys)) {
+        const key = keyMatch[0];
+        // Consume the entry rendering actually used (the first named entry) so
+        // a duplicate key with a nameless first slot cannot leave the named
+        // entry for positional fallback and render the mention twice. Fall back
+        // to the raw slot for nameless-only keys.
+        const consumedSlot = byKey.get(key) ?? slotByKey.get(key);
+        if (consumedSlot) {
+          consumed.add(consumedSlot);
+          consumedSourceKeys.push({
+            index: keyMatch.index ?? 0,
+            slotIndex: positionalSlots.indexOf(consumedSlot),
+          });
         }
       }
 
-      if (tag.innerText && !/<at\b/i.test(tag.innerText)) {
-        tag.resolved = `@${tag.innerText}`;
-        continue;
+      interface TagMatch {
+        fullMatch: string;
+        start: number;
+        end: number;
+        id: string;
+        nameAttr: string;
+        innerText: string;
+        resolved?: string;
       }
 
-      if (tag.nameAttr) {
-        tag.resolved = `@${tag.nameAttr}`;
-        continue;
+      const tagMatches: TagMatch[] = [];
+
+      let match: RegExpExecArray | null;
+      while ((match = AT_TAG_RE.exec(source)) !== null) {
+        const fullMatch = match[0];
+        const start = match.index;
+        const end = start + fullMatch.length;
+        const attrs = match[1] || '';
+        const body = match[2];
+
+        const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
+        const id = idMatch ? renderKeys(idMatch[1]) : '';
+
+        const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
+        const nameAttr = nameMatch ? renderKeys(nameMatch[1]).trim() : '';
+
+        const innerText = renderKeys(body ?? '').trim();
+
+        tagMatches.push({ fullMatch, start, end, id, nameAttr, innerText });
       }
 
-      if (tag.id) {
-        const botName = lookupBotDisplayName(tag.id);
-        if (botName) {
-          tag.resolved = `@${botName}`;
-          continue;
-        }
-      }
-    }
+      // Pass 1: Exact matches & explicit naming
+      // Matches by ID against mentionList, @all, known names / local bot registry, or explicit inner text / name attribute.
+      let exactIdMatchCount = 0;
 
-    // Pass 2: Positional fallback for remaining unresolved tags
-    // ONLY in cross-app forwarding scenarios where NO tag had an exact ID match.
-    // When exactIdMatchCount > 0, the message and mentions share the same ID namespace,
-    // so any unmatched tag ID must not steal an unclaimed mention.
-    if (exactIdMatchCount === 0) {
-      // Propagate resolved names across duplicate tag IDs if any sibling resolved
       for (const tag of tagMatches) {
-        if (tag.resolved === undefined && tag.id) {
-          const sibling = tagMatches.find(t => t !== tag && t.id === tag.id && t.resolved !== undefined);
-          if (sibling) {
-            tag.resolved = sibling.resolved;
+        if (tag.id.toLowerCase() === 'all') {
+          tag.resolved = '@所有人';
+          continue;
+        }
+
+        if (tag.id) {
+          const exact = mentionList.find(m => matchesMentionId(m, tag.id));
+          if (exact) {
+            consumed.add(exact);
+            tag.resolved = `@${exact.name.trim()}`;
+            exactIdMatchCount++;
+            continue;
+          }
+        }
+
+        if (tag.innerText && !/<at\b/i.test(tag.innerText)) {
+          tag.resolved = `@${tag.innerText}`;
+          continue;
+        }
+
+        if (tag.nameAttr) {
+          tag.resolved = `@${tag.nameAttr}`;
+          continue;
+        }
+
+        if (tag.id) {
+          const knownName = (options?.enableLocalFill !== false ? options?.mentionNames?.get(tag.id)?.trim() : undefined)
+            || lookupBotDisplayName(tag.id, options?.larkAppId);
+          if (knownName) {
+            tag.resolved = `@${knownName}`;
+            continue;
           }
         }
       }
 
-      const remainingTags = tagMatches.filter(t => t.resolved === undefined);
-      const remainingMentions = mentionList.filter(m => !consumed.has(m));
+      // Pass 2: Positional fallback for remaining unresolved tags
+      // ONLY in cross-app forwarding scenarios where NO tag had an exact ID match.
+      // When exactIdMatchCount > 0, the message and mentions share the same ID namespace,
+      // so any unmatched tag ID must not steal an unclaimed mention.
+      if (exactIdMatchCount === 0) {
+        // Propagate resolved names across duplicate tag IDs if any sibling resolved
+        for (const tag of tagMatches) {
+          if (tag.resolved === undefined && tag.id) {
+            const sibling = tagMatches.find(t => t !== tag && t.id === tag.id && t.resolved !== undefined);
+            if (sibling) {
+              tag.resolved = sibling.resolved;
+            }
+          }
+        }
 
-      // In cross-app scenarios, Lark delivers mentions in the same document order as the tags.
-      // If tag count and mention count are aligned (or 1-to-1), assign by position.
-      // If counts diverge (e.g. 2 tags but 1 mention), avoid guessing to prevent false attribution.
-      if (remainingTags.length > 0 && remainingMentions.length > 0) {
-        if (remainingTags.length === remainingMentions.length) {
-          for (let i = 0; i < remainingTags.length; i++) {
-            const tag = remainingTags[i];
-            const m = remainingMentions[i];
+        const remainingTags = tagMatches.filter(t => t.resolved === undefined);
+        const remainingSlots = positionalSlots.filter(m => !consumed.has(m));
+
+        // In cross-app scenarios, Lark delivers mentions in the same document order as the tags.
+        // If tag count and slot count are aligned (or 1 remaining tag), pair by slot position
+        // without skipping nameless slots so an unknown mention never steals the next person's name.
+        if (remainingTags.length > 0 && remainingSlots.length > 0) {
+          if (remainingTags.length === remainingSlots.length) {
+            for (let i = 0; i < remainingTags.length; i++) {
+              const tag = remainingTags[i];
+              const m = remainingSlots[i];
+              consumed.add(m);
+              if (typeof m?.name === 'string' && m.name.trim()) {
+                tag.resolved = `@${m.name.trim()}`;
+              }
+            }
+          } else if (remainingTags.length === 1 && remainingSlots.length >= 1) {
+            const tag = remainingTags[0];
+            const m = remainingSlots[0];
             consumed.add(m);
-            tag.resolved = `@${m.name.trim()}`;
+            if (typeof m?.name === 'string' && m.name.trim()) {
+              tag.resolved = `@${m.name.trim()}`;
+            }
+          } else if (remainingTags.length > remainingSlots.length && remainingSlots.length === 1) {
+            // More unresolved tags than remaining slots: only bind a lone
+            // remaining named slot to the first unresolved tag when a top-level
+            // literal placeholder earlier in the source already anchored
+            // document order by consuming a preceding slot. Never skip a
+            // leading nameless slot or guess without positional evidence.
+            const firstTag = remainingTags[0]!;
+            const m = remainingSlots[0]!;
+            const slotIndex = positionalSlots.indexOf(m);
+            const hasPrecedingAnchor = consumedSourceKeys.some(
+              c =>
+                c.index < firstTag.start
+                && c.slotIndex >= 0
+                && c.slotIndex < slotIndex
+                && !tagMatches.some(t => c.index >= t.start && c.index < t.end),
+            );
+            if (hasPrecedingAnchor && typeof m?.name === 'string' && m.name.trim()) {
+              consumed.add(m);
+              firstTag.resolved = `@${m.name.trim()}`;
+            }
           }
-        } else if (remainingTags.length === 1 && remainingMentions.length >= 1) {
-          const tag = remainingTags[0];
-          const m = remainingMentions[0];
-          consumed.add(m);
-          tag.resolved = `@${m.name.trim()}`;
         }
       }
-    }
 
-    // Render original text spans once. Display names inserted by either kind
-    // of mention must not be interpreted as keys or markup in a later pass.
-    const chunks: string[] = [];
-    let cursor = 0;
-    const renderText = (raw: string) => renderKeys(mentions === undefined ? raw : raw.replace(/<\/at>/gi, ''));
-    for (const tag of tagMatches) {
-      chunks.push(renderText(text.slice(cursor, tag.start)));
-      const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch) : '');
-      if (tag.resolved?.startsWith('@')) {
-        const renderedName = tag.resolved.slice(1).trim();
-        if (renderedName) onMentionName?.(renderedName);
+      // Render original text spans once. Display names inserted by either kind
+      // of mention must not be interpreted as keys or markup in a later pass.
+      const chunks: string[] = [];
+      let cursor = 0;
+      const renderText = (raw: string) => renderKeys(mentions === undefined ? raw : raw.replace(/<\/at>/gi, ''));
+      for (const tag of tagMatches) {
+        chunks.push(renderText(source.slice(cursor, tag.start)));
+        const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch) : '');
+        if (tag.resolved?.startsWith('@')) {
+          const renderedName = tag.resolved.slice(1).trim();
+          if (renderedName) onMentionName?.(renderedName);
+        }
+        chunks.push(replacement);
+        cursor = tag.end;
+        if (!replacement && source[tag.start - 1] === ' ' && source[cursor] === ' ') cursor++;
       }
-      chunks.push(replacement);
-      cursor = tag.end;
-      if (!replacement && text[tag.start - 1] === ' ' && text[cursor] === ' ') cursor++;
+      chunks.push(renderText(source.slice(cursor)));
+      result = chunks.join('');
+    } else {
+      result = renderKeys(source);
     }
-    chunks.push(renderText(text.slice(cursor)));
-    result = chunks.join('');
-  } else {
-    result = renderKeys(text);
-  }
 
-
-  return result.trim();
+    return result.trim();
+  });
 }
 
 function normalizeFenceLanguage(lang: unknown): string {
@@ -1425,8 +1601,52 @@ function renderPostCodeBlock(node: any): string {
   return `${fence}${lang}\n${code}\n${fence}`;
 }
 
-function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
-  if (node.tag === 'text') return node.text ?? '';
+function resolvePostTextMentionKeys(
+  raw: string,
+  byKey: ReadonlyMap<string, string>,
+  declaredNumericKeys: readonly string[],
+  onMentionName?: (name: string) => void,
+): string {
+  if (!raw) return raw;
+  const pattern = buildMentionKeyRegex([...byKey.keys(), ...declaredNumericKeys]);
+  return withProtectedSpansMasked(raw, [...byKey.values()], (source) => {
+    const spans: string[] = [];
+    let cursor = 0;
+    for (const match of source.matchAll(pattern)) {
+      const key = match[0];
+      const name = byKey.get(key);
+      spans.push(source.slice(cursor, match.index));
+      cursor = match.index + key.length;
+      if (name) {
+        spans.push(`@${name}`);
+        onMentionName?.(name);
+      } else if (source[match.index - 1] === ' ' && source[cursor] === ' ') {
+        // Match resolveMentions' unmatched-key space collapse.
+        cursor++;
+      }
+    }
+    return spans.join('') + source.slice(cursor);
+  });
+}
+
+function renderPostNode(
+  node: any,
+  numberer?: ImgNumberer,
+  onMentionName?: (name: string) => void,
+  postMentions?: {
+    enriched: readonly any[];
+    byKey: ReadonlyMap<string, string>;
+    declaredNumericKeys: readonly string[];
+    options?: MentionNameResolutionOptions;
+  },
+): string {
+  if (node.tag === 'text') {
+    const raw = node.text ?? '';
+    const isCodeStyled = Array.isArray(node.style) && node.style.includes('code');
+    return !isCodeStyled && postMentions
+      ? resolvePostTextMentionKeys(raw, postMentions.byKey, postMentions.declaredNumericKeys, onMentionName)
+      : raw;
+  }
   if (node.tag === 'a') {
     // Titled links keep their destination only in href. Preserve it just as
     // card anchors do, without duplicating links whose label is already a URL.
@@ -1436,8 +1656,40 @@ function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name
       : (text || node.href || '');
   }
   if (node.tag === 'at') {
-    if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
-    return `@${node.user_name ?? 'unknown'}`;
+    if (!postMentions) {
+      // Live event path: exact legacy rendering (no local name backfill).
+      if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+      return `@${node.user_name ?? 'unknown'}`;
+    }
+    const inlineName = typeof node.user_name === 'string' ? node.user_name.trim() : '';
+    if (inlineName) {
+      onMentionName?.(inlineName);
+      return `@${inlineName}`;
+    }
+    const userId = typeof node.user_id === 'string' ? node.user_id.trim() : '';
+    if (userId.toLowerCase() === 'all') return '@所有人';
+    if (userId && postMentions) {
+      const fromKey = postMentions.byKey.get(userId);
+      if (fromKey) {
+        onMentionName?.(fromKey);
+        return `@${fromKey}`;
+      }
+      const exact = postMentions.enriched.find(
+        m => typeof m?.name === 'string' && m.name.trim() && matchesMentionId(m, userId),
+      );
+      if (exact) {
+        const name = exact.name.trim();
+        onMentionName?.(name);
+        return `@${name}`;
+      }
+      const known = postMentions.options?.mentionNames?.get(userId)?.trim()
+        || lookupBotDisplayName(userId, postMentions.options?.larkAppId);
+      if (known) {
+        onMentionName?.(known);
+        return `@${known}`;
+      }
+    }
+    return '@unknown';
   }
   if (node.tag === 'code_block') return `\n${renderPostCodeBlock(node)}\n`;
   if (node.tag === 'media') {
@@ -1497,22 +1749,49 @@ export function extractAuthoredMessageText(msgType: string, rawContent: string, 
   return title ? `${title}\n${body}` : body;
 }
 
-function extractTextContent(msgType: string, rawContent: string, mentions?: RawEventData['message']['mentions'], numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
+function extractTextContent(
+  msgType: string,
+  rawContent: string,
+  mentions?: RawEventData['message']['mentions'],
+  numberer?: ImgNumberer,
+  onMentionName?: (name: string) => void,
+  mentionOptions?: MentionNameResolutionOptions,
+): string {
   try {
     if (msgType === 'text') {
       const parsed = JSON.parse(rawContent);
       const text = typeof parsed.text === 'string'
         ? unwrapParagraphWrappedText(parsed.text)
         : rawContent;
-      return resolveMentions(text, mentions, onMentionName);
+      return resolveMentions(text, mentions, onMentionName, mentionOptions);
     }
     if (msgType === 'post') {
       const parsed = JSON.parse(rawContent);
       const { title, content } = resolvePostBody(parsed);
+      const fillEnabled = mentionOptions?.enableLocalFill !== false;
+      // Live event rendering keeps the legacy post output (raw text nodes and
+      // `user_name ?? 'unknown'` at nodes); local backfill is history-only.
+      const enriched = fillEnabled
+        ? (fillMissingMentionNames(mentions, mentionOptions) ?? [])
+        : (mentions ?? []);
+      const byKey = new Map<string, string>();
+      for (const m of enriched) {
+        if (fillEnabled && typeof m?.key === 'string' && m.key.startsWith('@') && typeof m?.name === 'string' && m.name.trim() && !byKey.has(m.key)) {
+          byKey.set(m.key, m.name.trim());
+        }
+      }
+      const postMentions = fillEnabled && (mentions !== undefined || mentionOptions !== undefined)
+        ? {
+          enriched,
+          byKey,
+          declaredNumericKeys: collectNumericPrefixedMentionKeys(enriched),
+          options: mentionOptions,
+        }
+        : undefined;
       const body = content
         .map((paragraph: any[]) => {
           const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-          return joinPostNodeText(nodes, node => renderPostNode(node, numberer, onMentionName));
+          return joinPostNodeText(nodes, node => renderPostNode(node, numberer, onMentionName, postMentions));
         })
         .filter(Boolean)
         .join('\n');
@@ -1541,7 +1820,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       return AUDIO_PLACEHOLDER;
     }
     if (msgType === 'interactive') {
-      return extractCardContent(rawContent, numberer, mentions, onMentionName);
+      return extractCardContent(rawContent, numberer, mentions, onMentionName, mentionOptions);
     }
     if (msgType === 'merge_forward') {
       return '[合并转发消息]';
@@ -1549,9 +1828,9 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
     if (msgType === 'share_chat') {
       return formatShareChatContent(rawContent);
     }
-    return resolveMentions(rawContent, mentions, onMentionName);
+    return resolveMentions(rawContent, mentions, onMentionName, mentionOptions);
   } catch {
-    return resolveMentions(rawContent, mentions, onMentionName);
+    return resolveMentions(rawContent, mentions, onMentionName, mentionOptions);
   }
 }
 
@@ -2129,9 +2408,15 @@ function extractRenderedCardContent(rawContent: string): string | undefined {
  * This is similar to post message body.  We also handle the original card JSON
  * (header/config/elements with tag objects) for locally-cached cards.
  */
-export function extractCardContent(rawContent: string, numberer?: ImgNumberer, mentions?: RawEventData['message']['mentions'], onMentionName?: (name: string) => void): string {
+export function extractCardContent(
+  rawContent: string,
+  numberer?: ImgNumberer,
+  mentions?: RawEventData['message']['mentions'],
+  onMentionName?: (name: string) => void,
+  mentionOptions?: MentionNameResolutionOptions,
+): string {
   const rendered = extractRenderedCardContent(rawContent);
-  if (rendered !== undefined) return resolveCardMentions(rendered, mentions, onMentionName);
+  if (rendered !== undefined) return resolveCardMentions(rendered, mentions, onMentionName, mentionOptions);
 
   try {
     const card = JSON.parse(rawContent);
@@ -2151,7 +2436,7 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
         }
       }
       if (card[RESOLVED_MENTIONS_APPLIED_KEY] === true) return mergedText;
-      return resolveCardMentions(mergedText, mentions, onMentionName);
+      return resolveCardMentions(mergedText, mentions, onMentionName, mentionOptions);
     }
 
     // Template-based card — no inline content to extract
@@ -2324,7 +2609,7 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
       }
     }
     const cleaned = visibleParts.join('\n');
-    return resolveCardMentions(cleaned || '[卡片]', mentions, onMentionName);
+    return resolveCardMentions(cleaned || '[卡片]', mentions, onMentionName, mentionOptions);
   } catch {
     return '[卡片]';
   }
@@ -2538,17 +2823,36 @@ export async function resolveMergedCardContent(
   larkAppId: string, messageId: string, numberer?: ImgNumberer, requestOptions?: LarkRequestOptions,
   readDetail: typeof getMessageDetail = getMessageDetail,
   mentions?: RawEventData['message']['mentions'],
+  mentionOptions?: MentionNameResolutionOptions,
 ): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; renderedMentionNames: string[]; updateTime?: number } | null> {
   const [aRes, bRes] = await Promise.all([
     readDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
     readDetail(larkAppId, messageId, { userCardContent: true, ...requestOptions }).catch(() => null),
   ]);
-  const aContent = aRes?.items?.[0]?.body?.content;
-  const bContent = bRes?.items?.[0]?.body?.content;
+  const aItem = aRes?.items?.[0];
+  const bItem = bRes?.items?.[0];
+  const aContent = aItem?.body?.content;
+  const bContent = bItem?.body?.content;
   if (!aContent && !bContent) return null;
   const structuredContent = (bContent ?? aContent)!;
-  const structuredMessage = bContent != null ? bRes?.items?.[0] : aRes?.items?.[0];
+  const structuredMessage = bContent != null ? bItem : aItem;
   const updateTime = Number(structuredMessage?.update_time);
+  const fillEnabled = mentionOptions?.enableLocalFill !== false;
+  // Live event path keeps the base behavior: only the event's own mentions are
+  // used; REST-detail mention fallback and local name maps are history-only.
+  const apiMentionsA = fillEnabled && Array.isArray(aItem?.mentions) && aItem.mentions.length > 0 ? aItem.mentions : undefined;
+  const apiMentionsB = fillEnabled && Array.isArray(bItem?.mentions) && bItem.mentions.length > 0 ? bItem.mentions : undefined;
+  const mentionsA = (mentions && mentions.length > 0 ? mentions : undefined) ?? apiMentionsA ?? apiMentionsB ?? [];
+  const mentionsB = (mentions && mentions.length > 0 ? mentions : undefined) ?? apiMentionsB ?? apiMentionsA ?? [];
+  const effectiveMentionOptions: MentionNameResolutionOptions = fillEnabled
+    ? {
+      larkAppId: mentionOptions?.larkAppId ?? larkAppId,
+      mentionNames: mentionOptions?.mentionNames ?? buildHistoryMentionNames(
+        larkAppId,
+        [aItem, bItem].filter(Boolean),
+      ),
+    }
+    : { enableLocalFill: false };
   // Resources BEFORE text so the shared numberer assigns [图片 N] in attachment
   // order and the text extraction below reuses those numbers (same ordering
   // contract as parseEventMessage / buildForwardedTree). Callers that don't
@@ -2556,8 +2860,12 @@ export async function resolveMergedCardContent(
   const resources = extractResources('interactive', structuredContent, numberer);
   const namesA: string[] = [];
   const namesB: string[] = [];
-  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer, mentions, name => { namesA.push(name); }) : '';
-  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer, mentions, name => { namesB.push(name); }) : '';
+  const textA = aContent
+    ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer, mentionsA, name => { namesA.push(name); }, effectiveMentionOptions)
+    : '';
+  const textB = bContent
+    ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer, mentionsB, name => { namesB.push(name); }, effectiveMentionOptions)
+    : '';
   const merged = mergeCardText(textA, textB);
   if (!merged) return null;
   // mergeCardText uses B as the base whenever B has meaningful content. A-only
@@ -2590,14 +2898,17 @@ export async function resolveEventCard(
     : undefined;
   let resolved: Awaited<ReturnType<typeof resolveMergedCardContent>> = null;
   try {
-    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id, undefined, undefined, readDetail, eventMentions);
+    resolved = await resolveMergedCardContent(
+      larkAppId, data.message.message_id, undefined, undefined, readDetail, eventMentions,
+      { enableLocalFill: false },
+    );
   } catch { /* fall through to local unwrap */ }
   if (resolved) {
     const structured = (() => { try { return JSON.parse(resolved!.structuredContent); } catch { return {}; } })();
     data.message.content = JSON.stringify({ ...structured,
       [RESOLVED_TEXT_KEY]: resolved.text,
       [RESOLVED_MENTION_NAMES_KEY]: resolved.renderedMentionNames,
-      ...(eventMentions ? { [RESOLVED_MENTIONS_APPLIED_KEY]: true } : {}),
+      [RESOLVED_MENTIONS_APPLIED_KEY]: true,
     });
     if (resolved.updateTime !== undefined) data.message.update_time = String(resolved.updateTime);
     return;
@@ -2648,6 +2959,7 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'config_toggle', 'config_set', 'config_quota', 'config_quota_open',
   'config_quota_save', 'config_text_open', 'config_text_save',
   'grant_chat', 'grant_global', 'grant_deny',
+  'bot_round_continue', 'bot_round_exempt', 'bot_round_stop',
   'relay_search', 'relay_page', 'relay_select', 'relay_confirm',
   // host-overload alert + codex notifier cards
   'overload_noop', 'overload_clean_stopped', 'overload_suspend_idle',
@@ -2699,7 +3011,7 @@ function normalizeCardLinkUrl(value: unknown): string | undefined {
     ) {
       return undefined;
     }
-    return trimmed;
+    return unwrapSidebarWebUrlAppLink(trimmed) ?? trimmed;
   } catch {
     return undefined;
   }
@@ -3071,44 +3383,14 @@ function findHttpUrlSpansForMentionMask(text: string): Array<{ start: number; en
 }
 
 /** Resolve card mentions in visible text/labels while keeping extracted HTTP(S)
- *  link targets verbatim (a mention key like `@_user_1` appearing inside a URL
- *  path or query must never be rewritten into `@DisplayName`). */
+ *  link targets and code spans/blocks verbatim (handled centrally by resolveMentions). */
 function resolveCardMentions(
   text: string,
   mentions?: Array<any>,
   onMentionName?: (name: string) => void,
+  options?: MentionNameResolutionOptions,
 ): string {
-  if (!text || (!text.includes('http://') && !text.includes('https://') && !/https?:\/\//i.test(text))) {
-    return resolveMentions(text, mentions, onMentionName);
-  }
-  const spans = findHttpUrlSpansForMentionMask(text);
-  if (spans.length === 0) return resolveMentions(text, mentions, onMentionName);
-
-  const mentionNames = (mentions ?? [])
-    .map((m: any) => (typeof m?.name === 'string' ? m.name : ''))
-    .filter(Boolean);
-  let prefix = '\uE000BMURL';
-  while (text.includes(prefix) || mentionNames.some(name => name.includes(prefix))) {
-    prefix += '_';
-  }
-  const tokens: Array<{ token: string; url: string }> = [];
-  const chunks: string[] = [];
-  let cursor = 0;
-  for (let idx = 0; idx < spans.length; idx++) {
-    const span = spans[idx]!;
-    const url = text.slice(span.start, span.end);
-    const token = `${prefix}${idx}\uE001`;
-    tokens.push({ token, url });
-    chunks.push(text.slice(cursor, span.start), token);
-    cursor = span.end;
-  }
-  chunks.push(text.slice(cursor));
-
-  let resolved = resolveMentions(chunks.join(''), mentions, onMentionName);
-  for (const { token, url } of tokens) {
-    resolved = resolved.split(token).join(url);
-  }
-  return resolved;
+  return resolveMentions(text, mentions, onMentionName, options);
 }
 
 /** Fold an image's alt text into its placeholder: `[图片 2]` + alt →
@@ -3234,7 +3516,7 @@ export function cardLinkUrl(value: unknown): string | undefined {
  *  table into extra rows. */
 function cardTableCellText(value: unknown): string {
   const text = nestedCardText(value);
-  return stripTrailingGroupContextCardPurposeMarker(text ?? '')
+  return unwrapSidebarAppLinksInMarkdown(stripTrailingGroupContextCardPurposeMarker(text ?? ''))
     .replace(/\r\n?/g, '\n')
     .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
@@ -3381,7 +3663,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
       const visibleText = typeof text === 'string'
         ? (isPlainText
           ? stripTrailingGroupContextCardPurposeMarker(text)
-          : resolveCardMarkdownHrefVars(stripTrailingGroupContextCardPurposeMarker(text), el.text?.href ?? el.href))
+          : unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(stripTrailingGroupContextCardPurposeMarker(text), el.text?.href ?? el.href)))
         : text;
       if (visibleText) parts.push(visibleText);
     }
@@ -3407,7 +3689,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
         const strippedField = stripTrailingGroupContextCardPurposeMarker(rawField);
         const visibleField = isPlainField
           ? strippedField
-          : resolveCardMarkdownHrefVars(strippedField, f?.text?.href ?? f?.href ?? el.href);
+          : unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(strippedField, f?.text?.href ?? f?.href ?? el.href));
         if (visibleField) parts.push(visibleField);
       }
     }
@@ -3467,7 +3749,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
           ?? (n?.i18n !== undefined || n?.property !== undefined ? nestedCardText(n) : undefined);
         if (typeof rawNote !== 'string' || !rawNote) return '';
         if (n?.tag === 'plain_text' || n?.text?.tag === 'plain_text') return rawNote;
-        return resolveCardMarkdownHrefVars(rawNote, n?.href ?? n?.text?.href ?? el.href);
+        return unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(rawNote, n?.href ?? n?.text?.href ?? el.href));
       })
       .filter(Boolean);
     if (noteTexts.length) parts.push(noteTexts.join(' '));

@@ -1,4 +1,7 @@
 import type { ReplyCardV2 } from './md-card.js';
+import type { FeedbackButtonPlacement } from '../../services/feedback-policy.js';
+import { REPLY_CARD_ACTIONS_ELEMENT_ID } from './reply-card-actions.js';
+import { stripFeedbackElements } from './skill-feedback-card.js';
 
 export const FINAL_CARD_PROPOSAL_ELEMENT_ID = 'botmux_completion_proposal';
 export const FINAL_CARD_FEEDBACK_ELEMENT_ID = 'botmux_feedback';
@@ -22,18 +25,70 @@ export function composeFinalCardSections(
   sections: {
     completionProposal?: Record<string, unknown>;
     feedback?: Record<string, unknown>;
+    feedbackPlacement?: FeedbackButtonPlacement;
   },
 ): ReplyCardV2 {
-  const elements = card.body.elements.filter((element) =>
-    !containsElementId(element, FINAL_CARD_PROPOSAL_ELEMENT_ID)
-    && !containsElementId(element, FINAL_CARD_FEEDBACK_ELEMENT_ID));
+  const elements = stripFeedbackElements(
+    card.body.elements.filter((element) => !containsElementId(element, FINAL_CARD_PROPOSAL_ELEMENT_ID)),
+  );
   const footerIndex = elements.findIndex(element => containsElementId(element, FINAL_CARD_FOOTER_ELEMENT_ID));
-  const insertionIndex = footerIndex > 0
-    && (elements[footerIndex - 1] as { tag?: unknown } | undefined)?.tag === 'hr'
-    ? footerIndex - 1
+
+  // Locate the chrome row before computing the insertion point. A footer with
+  // no signature text (empty brand/recipient/usage) still renders its controls
+  // in a `botmux_reply_actions` row but carries no footer element id, so the
+  // actions-row fallback is the only anchor.
+  let inlineFooterTargetIndex = -1;
+  if (sections.feedback && sections.feedbackPlacement === 'footer') {
+    inlineFooterTargetIndex = footerIndex >= 0
+      ? footerIndex
+      : elements.findIndex(element => (element as { element_id?: unknown })?.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID);
+  }
+  const anchorIndex = inlineFooterTargetIndex >= 0
+    ? inlineFooterTargetIndex
     : footerIndex >= 0 ? footerIndex : elements.length;
-  const insertion = [sections.completionProposal, sections.feedback]
-    .filter((element): element is Record<string, unknown> => !!element);
+  const insertionIndex = anchorIndex > 0
+    && (elements[anchorIndex - 1] as { tag?: unknown } | undefined)?.tag === 'hr'
+    ? anchorIndex - 1
+    : anchorIndex;
+
+  let inlineFooterMerged = false;
+  if (sections.feedback && sections.feedbackPlacement === 'footer' && inlineFooterTargetIndex >= 0) {
+    const targetFooterIndex = inlineFooterTargetIndex;
+    const footerRow = elements[targetFooterIndex] as Record<string, unknown>;
+    const feedbackColumn = {
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [sections.feedback],
+    };
+    if (footerRow.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID && Array.isArray(footerRow.columns)) {
+      footerRow.flex_mode = 'stretch';
+      footerRow.columns.push(feedbackColumn);
+    } else {
+      elements[targetFooterIndex] = {
+        tag: 'column_set',
+        element_id: REPLY_CARD_ACTIONS_ELEMENT_ID,
+        flex_mode: 'stretch',
+        horizontal_spacing: 'small',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            vertical_align: 'center',
+            elements: [footerRow],
+          },
+          feedbackColumn,
+        ],
+      };
+    }
+    inlineFooterMerged = true;
+  }
+
+  const insertion = [
+    sections.completionProposal,
+    inlineFooterMerged ? undefined : sections.feedback,
+  ].filter((element): element is Record<string, unknown> => !!element);
   elements.splice(insertionIndex, 0, ...insertion);
   card.body.elements = elements;
   return card;

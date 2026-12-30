@@ -11,6 +11,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import {
   downloadMessageResource,
   getMessageDetail,
@@ -35,6 +36,14 @@ import {
   structuredMentionRefs,
   unwrapUserDslContent,
 } from '../im/lark/message-parser.js';
+import {
+  buildHistoryMentionNames,
+  buildMentionKeyRegex,
+  collectNumericPrefixedMentionKeys,
+  fillMissingMentionNames,
+  findProtectedMentionSpans,
+  type MentionNameResolutionOptions,
+} from '../im/lark/history-mention-names.js';
 import { extractFeishuCardMarkdownImageKeys } from '../im/lark/card-markdown-image-references.js';
 import { fetchMergeForwardItems } from '../im/lark/merge-forward.js';
 import { ResourceTooLargeError } from '../im/lark/resource-range-download.js';
@@ -55,6 +64,7 @@ import { isSchedulePrivateSessionChatId } from '../core/types.js';
 import { InvalidLocalHistoryCursorError } from './session-history-local.js';
 import type { Session } from '../types.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
+import { listObservedBots as listLocalObservedBots } from '../services/observed-bots-store.js';
 
 // Lazily shared default protection boundary for direct reaction/card probes
 // that do not inject a checker. Reads the same durable index the daemon writer
@@ -105,9 +115,18 @@ export interface HistoryCardHeader {
   textTags?: Array<{ text: string; color?: string }>;
 }
 
+export interface HistoryLocalizedCardBlock {
+  kind: 'plain' | 'markdown';
+  text: string;
+  sourceTag?: string;
+  elementId?: string;
+}
+
 export interface HistoryLocalizedCardText {
   title?: string;
-  blocks: Array<{ kind: 'plain' | 'markdown'; text: string }>;
+  blocks: HistoryLocalizedCardBlock[];
+  /** True when the localized card contains bot-round confirmation control buttons. */
+  isBotRoundControl?: boolean;
 }
 
 export interface HistoryCardData {
@@ -189,6 +208,9 @@ export interface SessionHistorySessionRecord {
   cliId?: Session['cliId'];
   cliSessionId?: string;
   workingDir?: string;
+  backendType?: Session['backendType'];
+  /** Non-persisted live launch projection supplied by the daemon route. */
+  traeHome?: string;
   scheduledRun?: Session['scheduledRun'];
   scheduledRuns?: Session['scheduledRuns'];
 }
@@ -199,7 +221,6 @@ const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const RESOURCE_KEY_RE = /^[A-Za-z0-9._-]{1,256}$/;
 const URL_IN_TEXT_RE = /\bhttps?:\/\/[^\s<>"'`]+/gi;
 const AT_TAG_RE = /<at\b([^>]*?)(?:\/>|>((?:(?!<at\b)[\s\S])*?)<\/at>)/gi;
-const MENTION_PLACEHOLDER_RE = /@_user_\d+/g;
 const ALLOWED_STYLES = new Set<HistoryTextStyle>(['bold', 'italic', 'underline', 'lineThrough', 'code']);
 
 export const MAX_MEDIA_PROXY_BYTES = 25 * 1024 * 1024; // 25 MiB
@@ -477,12 +498,18 @@ function normalizeStyles(raw: unknown): HistoryTextStyle[] | undefined {
   return styles.length ? styles : undefined;
 }
 
-export function extractHistoryMentions(rawMsg: any): HistoryMention[] {
+export function extractHistoryMentions(
+  rawMsg: any,
+  mentionOptions?: MentionNameResolutionOptions,
+): HistoryMention[] {
   const out: HistoryMention[] = [];
   const seenKeys = new Set<string>();
   const seenIds = new Set<string>();
 
-  const top = structuredMentionRefs(rawMsg?.mentions) ?? [];
+  const enrichedRawMentions = Array.isArray(rawMsg?.mentions)
+    ? fillMissingMentionNames(rawMsg.mentions, mentionOptions)
+    : undefined;
+  const top = structuredMentionRefs(enrichedRawMentions) ?? [];
   for (const m of top) {
     const id = m.openId ?? m.appId ?? m.userId ?? m.unionId;
     const idType = m.openId ? 'open_id' : m.appId ? 'app_id' : m.userId ? 'user_id' : m.unionId ? 'union_id' : undefined;
@@ -500,7 +527,7 @@ export function extractHistoryMentions(rawMsg: any): HistoryMention[] {
   }
 
   if (rawMsg?.msg_type === 'post' && typeof rawMsg?.body?.content === 'string') {
-    const inline = postMentionRefs(rawMsg.body.content, rawMsg.mentions) ?? [];
+    const inline = postMentionRefs(rawMsg.body.content, enrichedRawMentions) ?? [];
     for (const m of inline) {
       const id = m.openId ?? m.appId ?? m.userId ?? m.unionId;
       if (seenKeys.has(m.key) || (id && seenIds.has(id))) continue;
@@ -596,46 +623,68 @@ export function parseInlineTextParts(
   mentions: readonly HistoryMention[] = [],
   style?: HistoryTextStyle[],
   linkify: boolean = true,
+  declaredNumericKeys?: readonly string[],
 ): HistoryMessagePart[] {
   if (!text) return [];
+  if (style && style.includes('code')) {
+    const parts: HistoryMessagePart[] = [];
+    pushTextWithLinksAndBreaks(parts, text, style, false);
+    return parts;
+  }
   const mentionByKey = new Map<string, HistoryMention>();
   const mentionById = new Map<string, HistoryMention>();
   for (const m of mentions) {
-    if (m.key) mentionByKey.set(m.key, m);
+    const cleanName = typeof m.name === 'string' ? m.name.trim() : '';
+    if (!cleanName) continue;
+    if (typeof m.key === 'string' && m.key.startsWith('@') && m.key.length > 1 && !mentionByKey.has(m.key)) {
+      mentionByKey.set(m.key, m);
+    }
     for (const id of [m.id, m.openId, m.appId, m.userId, m.unionId]) {
-      if (id) mentionById.set(id, m);
+      if (id && !mentionById.has(id)) mentionById.set(id, m);
     }
   }
 
   interface MatchSpan {
     start: number;
     end: number;
-    part: HistoryMessagePart;
+    part?: HistoryMessagePart;
   }
+  const protectedSpans = findProtectedMentionSpans(text);
+  const insideProtectedSpan = (start: number, end: number): boolean =>
+    protectedSpans.some(span => start < span.end && end > span.start);
   const spans: MatchSpan[] = [];
 
-  MENTION_PLACEHOLDER_RE.lastIndex = 0;
+  const mentionTokenRe = buildMentionKeyRegex([
+    ...mentionByKey.keys(),
+    ...collectNumericPrefixedMentionKeys(mentions),
+    ...(declaredNumericKeys ?? []),
+  ]);
   let m: RegExpExecArray | null;
-  while ((m = MENTION_PLACEHOLDER_RE.exec(text)) !== null) {
+  while ((m = mentionTokenRe.exec(text)) !== null) {
     const key = m[0];
+    if (insideProtectedSpan(m.index, m.index + key.length)) continue;
     const resolved = mentionByKey.get(key);
     if (resolved) {
+      const isAll = resolved.id?.toLowerCase() === 'all' || key.toLowerCase() === '@_all';
       spans.push({
         start: m.index,
         end: m.index + key.length,
         part: {
           type: 'mention',
           key,
-          name: resolved.name,
+          name: resolved.name.trim(),
           ...(resolved.id ? { id: resolved.id } : {}),
-          ...(resolved.id === 'all' ? { isAll: true } : {}),
+          ...(isAll ? { isAll: true } : {}),
         },
       });
+    } else if (/^@_user_\d+/.test(key)) {
+      spans.push({ start: m.index, end: m.index + key.length });
     }
   }
 
   AT_TAG_RE.lastIndex = 0;
   while ((m = AT_TAG_RE.exec(text)) !== null) {
+    if (insideProtectedSpan(m.index, m.index + m[0].length)) continue;
     const attrs = m[1] || '';
     const inner = (m[2] ?? '').trim();
     const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
@@ -645,7 +694,7 @@ export function parseInlineTextParts(
     const fromMentions = id ? mentionById.get(id) : undefined;
     const name = isAll
       ? '所有人'
-      : (fromMentions?.name || inner || nameMatch?.[1]?.trim() || id || 'unknown');
+      : (fromMentions?.name || inner || nameMatch?.[1]?.trim() || 'unknown');
     spans.push({
       start: m.index,
       end: m.index + m[0].length,
@@ -660,18 +709,41 @@ export function parseInlineTextParts(
 
   spans.sort((a, b) => a.start - b.start);
   const parts: HistoryMessagePart[] = [];
+  let pendingText = '';
   let cursor = 0;
+  const flushPendingText = (): void => {
+    if (!pendingText) return;
+    pushTextWithLinksAndBreaks(parts, pendingText, style, linkify);
+    pendingText = '';
+  };
   for (const span of spans) {
     if (span.start < cursor) continue;
     if (span.start > cursor) {
-      pushTextWithLinksAndBreaks(parts, text.slice(cursor, span.start), style, linkify);
+      pendingText += text.slice(cursor, span.start);
     }
-    parts.push(span.part);
-    cursor = span.end;
+    if (span.part) {
+      flushPendingText();
+      parts.push(span.part);
+      cursor = span.end;
+    } else {
+      let nextCursor = span.end;
+      const atLineStart = (parts.length === 0 && pendingText.length === 0) || pendingText.endsWith('\n');
+      const prevIsSpace = pendingText.endsWith(' ');
+      const nextIsSpace = text[nextCursor] === ' ';
+      if (prevIsSpace && nextIsSpace) {
+        nextCursor++;
+      } else if (atLineStart && nextIsSpace) {
+        nextCursor++;
+      } else if (prevIsSpace && (nextCursor === text.length || text[nextCursor] === '\n')) {
+        pendingText = pendingText.slice(0, -1);
+      }
+      cursor = nextCursor;
+    }
   }
   if (cursor < text.length) {
-    pushTextWithLinksAndBreaks(parts, text.slice(cursor), style, linkify);
+    pendingText += text.slice(cursor);
   }
+  flushPendingText();
   return parts;
 }
 
@@ -680,12 +752,17 @@ function parsePositiveNumber(v: unknown): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-export function parsePostParts(rawContent: string, mentions: readonly HistoryMention[] = []): HistoryMessagePart[] {
+export function parsePostParts(
+  rawContent: string,
+  mentions: readonly HistoryMention[] = [],
+  mentionNames?: ReadonlyMap<string, string>,
+  declaredNumericKeys?: readonly string[],
+): HistoryMessagePart[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawContent);
   } catch {
-    return rawContent ? parseInlineTextParts(rawContent, mentions) : [];
+    return rawContent ? parseInlineTextParts(rawContent, mentions, undefined, true, declaredNumericKeys) : [];
   }
   if (!isPlainObject(parsed)) return [];
   const legacy = resolvePostBody(parsed);
@@ -705,10 +782,14 @@ export function parsePostParts(rawContent: string, mentions: readonly HistoryMen
     parts.push({ type: 'title', text: title.trim() });
   }
 
+  const mentionByKey = new Map<string, HistoryMention>();
   const mentionById = new Map<string, HistoryMention>();
   for (const m of mentions) {
+    const cleanName = typeof m.name === 'string' ? m.name.trim() : '';
+    if (!cleanName) continue;
+    if (m.key && !mentionByKey.has(m.key)) mentionByKey.set(m.key, m);
     for (const id of [m.id, m.openId, m.appId, m.userId, m.unionId]) {
-      if (id) mentionById.set(id, m);
+      if (id && !mentionById.has(id)) mentionById.set(id, m);
     }
   }
 
@@ -730,7 +811,7 @@ export function parsePostParts(rawContent: string, mentions: readonly HistoryMen
         const text = typeof node.text === 'string' ? node.text : '';
         if (!text) continue;
         const style = normalizeStyles(node.style);
-        inlineChildren.push(...parseInlineTextParts(text, mentions, style, true));
+        inlineChildren.push(...parseInlineTextParts(text, mentions, style, true, declaredNumericKeys));
       } else if (tag === 'a') {
         const href = typeof node.href === 'string' ? node.href.trim() : '';
         const text = typeof node.text === 'string' && node.text ? node.text : href;
@@ -742,17 +823,21 @@ export function parsePostParts(rawContent: string, mentions: readonly HistoryMen
         }
       } else if (tag === 'at') {
         const userId = typeof node.user_id === 'string' ? node.user_id.trim() : '';
-        const isAll = userId.toLowerCase() === 'all';
-        const known = userId ? mentionById.get(userId) : undefined;
+        const known = userId ? (mentionByKey.get(userId) ?? mentionById.get(userId)) : undefined;
+        const isAll = userId.toLowerCase() === 'all'
+          || userId.toLowerCase() === '@_all'
+          || known?.id?.toLowerCase() === 'all'
+          || known?.key?.toLowerCase() === '@_all';
+        const resolvedId = known?.id ?? (userId && !userId.startsWith('@') ? userId : (isAll ? 'all' : undefined));
         const name = isAll
           ? '所有人'
           : (typeof node.user_name === 'string' && node.user_name.trim()
             ? node.user_name.trim()
-            : known?.name || userId || 'unknown');
+            : known?.name.trim() || (userId ? mentionNames?.get(userId)?.trim() : undefined) || 'unknown');
         inlineChildren.push({
           type: 'mention',
           name,
-          ...(userId ? { id: userId } : {}),
+          ...(resolvedId ? { id: resolvedId } : {}),
           ...(isAll ? { isAll: true } : {}),
         });
       } else if (tag === 'img') {
@@ -928,28 +1013,82 @@ function extractLocalizedBlockText(field: unknown): string | undefined {
   return hasVisibleCardText(cleaned) ? cleaned : undefined;
 }
 
-function visibleLocaleBlocks(elements: unknown): HistoryLocalizedCardText['blocks'] {
+const BOTMUX_HEADING_ELEMENT_ID_RE = /^botmux_md_h[12]_\d+$/;
+const BOT_ROUND_CONTROL_ACTION_NAMES = new Set([
+  'bot_round_continue',
+  'bot_round_exempt',
+  'bot_round_stop',
+]);
+
+function isHostRuntimeElementId(id: string | undefined): boolean {
+  return Boolean(id && id.startsWith('botmux_') && !BOTMUX_HEADING_ELEMENT_ID_RE.test(id));
+}
+
+function localizedElementHasBotRoundAction(node: unknown): boolean {
+  if (!isPlainObject(node)) return false;
+  const directAction = isPlainObject(node.value) && typeof node.value.action === 'string' ? node.value.action : '';
+  if (BOT_ROUND_CONTROL_ACTION_NAMES.has(directAction)) return true;
+  if (Array.isArray(node.behaviors)) {
+    for (const behavior of node.behaviors) {
+      if (isPlainObject(behavior) && isPlainObject(behavior.value)
+          && typeof behavior.value.action === 'string'
+          && BOT_ROUND_CONTROL_ACTION_NAMES.has(behavior.value.action)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function visibleLocaleBlocks(elements: unknown): {
+  blocks: HistoryLocalizedCardText['blocks'];
+  isBotRoundControl: boolean;
+} {
   const blocks: HistoryLocalizedCardText['blocks'] = [];
-  if (!Array.isArray(elements)) return blocks;
-  function add(node: unknown): void {
+  let isBotRoundControl = false;
+  if (!Array.isArray(elements)) return { blocks, isBotRoundControl };
+  function readElementId(obj: Record<string, unknown>, parentId?: string): string | undefined {
+    // Preserve host-owned runtime parent IDs so a provider-generated child id
+    // cannot mask a runtime wrapper (e.g. botmux_turn_plan / botmux_turn_status).
+    if (isHostRuntimeElementId(parentId)) return parentId;
+    const id = typeof obj.element_id === 'string' ? obj.element_id.trim() : '';
+    return id || parentId;
+  }
+  function add(node: unknown, sourceTag: string, elementId?: string): void {
     if (!isPlainObject(node) || (node.tag !== 'plain_text' && node.tag !== 'markdown' && node.tag !== 'lark_md')) return;
     const text = extractLocalizedBlockText(node);
-    if (text) blocks.push({ kind: node.tag === 'plain_text' ? 'plain' : 'markdown', text });
+    if (!text) return;
+    const resolvedId = readElementId(node, elementId);
+    blocks.push({
+      kind: node.tag === 'plain_text' ? 'plain' : 'markdown',
+      text,
+      sourceTag,
+      ...(resolvedId ? { elementId: resolvedId } : {}),
+    });
   }
   for (const element of elements) {
     if (!isPlainObject(element)) continue;
+    const elId = readElementId(element);
     if (element.tag === 'div') {
-      add(element.text);
+      add(element.text, 'div', elId);
       if (Array.isArray(element.fields)) {
-        for (const field of element.fields) if (isPlainObject(field)) add(field.text);
+        for (const field of element.fields) {
+          if (isPlainObject(field)) add(field.text, 'div', readElementId(field, elId));
+        }
       }
     } else if (element.tag === 'action' && Array.isArray(element.actions)) {
-      for (const action of element.actions) if (isPlainObject(action) && action.tag === 'button') add(action.text);
-    } else {
-      add(element);
+      for (const action of element.actions) {
+        if (isPlainObject(action) && action.tag === 'button') {
+          if (localizedElementHasBotRoundAction(action)) isBotRoundControl = true;
+          add(action.text, 'button', readElementId(action, elId));
+        }
+      }
+    } else if (typeof element.tag === 'string') {
+      if (element.tag === 'button' && localizedElementHasBotRoundAction(element)) isBotRoundControl = true;
+      add(element, element.tag, elId);
     }
   }
-  return blocks;
+  return { blocks, isBotRoundControl };
 }
 
 function localizedCardText(card: Record<string, unknown>): HistoryCardData['localizedText'] {
@@ -961,9 +1100,11 @@ function localizedCardText(card: Record<string, unknown>): HistoryCardData['loca
   const cache = new Map<string, HistoryLocalizedCardText | undefined>();
   function read(locale: string): HistoryLocalizedCardText | undefined {
     if (!cache.has(locale)) {
-      const blocks = visibleLocaleBlocks(bodies[locale]);
+      const { blocks, isBotRoundControl } = visibleLocaleBlocks(bodies[locale]);
       const label = extractCardTextField(titles?.[locale]) ?? extractCardTextField(title);
-      cache.set(locale, blocks.length ? { blocks, ...(label ? { title: label } : {}) } : undefined);
+      cache.set(locale, blocks.length
+        ? { blocks, ...(label ? { title: label } : {}), ...(isBotRoundControl ? { isBotRoundControl: true } : {}) }
+        : undefined);
     }
     return cache.get(locale);
   }
@@ -1143,6 +1284,8 @@ export interface BuildStructuredMessageOptions {
     structuredContent: string;
     updateTime?: number;
   } | null;
+  larkAppId?: string;
+  mentionNames?: ReadonlyMap<string, string>;
 }
 
 function systemNotice(raw: string): string {
@@ -1177,7 +1320,11 @@ export function buildStructuredHistoryMessage(
   rawMsg: any,
   options: BuildStructuredMessageOptions = {},
 ): StructuredHistoryMessage {
-  const parsed = parseApiMessage(rawMsg, undefined, { resolveMentions: true });
+  const mentionOptions: MentionNameResolutionOptions | undefined =
+    options.larkAppId || options.mentionNames
+      ? { larkAppId: options.larkAppId, mentionNames: options.mentionNames }
+      : undefined;
+  const parsed = parseApiMessage(rawMsg, undefined, { resolveMentions: true, ...mentionOptions });
   const msgType = parsed.msgType;
   const rawContent = typeof rawMsg?.body?.content === 'string' ? rawMsg.body.content : '';
   const deleted = rawMsg?.deleted === true;
@@ -1194,7 +1341,8 @@ export function buildStructuredHistoryMessage(
     ? rawMsg.thread_id.trim()
     : undefined;
 
-  const mentions = extractHistoryMentions(rawMsg);
+  const mentions = extractHistoryMentions(rawMsg, mentionOptions);
+  const declaredNumericKeys = collectNumericPrefixedMentionKeys(rawMsg?.mentions);
   let content = parsed.content;
   let card: HistoryCardData | undefined;
   let parts: HistoryMessagePart[] = [];
@@ -1207,9 +1355,9 @@ export function buildStructuredHistoryMessage(
       const obj = JSON.parse(rawContent);
       if (typeof obj?.text === 'string') text = obj.text;
     } catch { /* raw text fallback */ }
-    parts = parseInlineTextParts(text, mentions, undefined, true);
+    parts = parseInlineTextParts(text, mentions, undefined, true, declaredNumericKeys);
   } else if (msgType === 'post') {
-    parts = parsePostParts(rawContent, mentions);
+    parts = parsePostParts(rawContent, mentions, options.mentionNames, declaredNumericKeys);
   } else if (msgType === 'image') {
     try {
       const obj = JSON.parse(rawContent);
@@ -1712,6 +1860,7 @@ export interface HistoryEnrichContext {
   botInfosRaw?: unknown;
   getUserProfile?: typeof getUserProfile;
   listChatBotMembers?: typeof listChatBotMembers;
+  listObservedBots?: typeof listLocalObservedBots;
 }
 
 function collectHumanSenderIds(messages: readonly StructuredHistoryMessage[], out: Set<string>): void {
@@ -1737,6 +1886,28 @@ function applyEnrichmentRecursive(
   }));
 }
 
+// Sender metadata is presentation-only. Never let one slow contact or bot probe
+// hold the first paint hostage to the much longer general Lark request timeout.
+const HISTORY_ENRICHMENT_TIMEOUT_MS = 2_000;
+
+function observedHistoryBotMembers(ctx: HistoryEnrichContext): ChatBotMember[] {
+  try {
+    const listObserved = ctx.listObservedBots ?? listLocalObservedBots;
+    return listObserved(config.session.dataDir, ctx.appId, ctx.chatId).map(observed => ({
+      larkAppId: '',
+      openId: observed.openId,
+      name: observed.name,
+      displayName: observed.name,
+      source: 'introduce',
+      hasTeamRole: false,
+      mentionable: true,
+      mentionSource: 'observed',
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function enrichStructuredMessages(
   messages: StructuredHistoryMessage[],
   ctx: HistoryEnrichContext,
@@ -1747,14 +1918,27 @@ export async function enrichStructuredMessages(
   const profileFetcher = ctx.getUserProfile ?? getUserProfile;
   const membersFetcher = ctx.listChatBotMembers ?? listChatBotMembers;
 
+  // Start both legs before awaiting either one. The display-cache opt-in is
+  // deliberately scoped to history rendering; membership-mutation callers keep
+  // their live reads and strict authorization lookups never use this cache.
+  const botMembersPromise = withLarkCallTimeout(
+    Promise.resolve().then(() => membersFetcher(ctx.appId, ctx.chatId, { cache: true })),
+    HISTORY_ENRICHMENT_TIMEOUT_MS,
+    'history bot sender enrichment',
+  ).catch(() => observedHistoryBotMembers(ctx));
   const senders = new Map<string, { name: string; avatarUrl?: string } | null>();
-  await Promise.all([
-    ...[...humanIds].map(async id => {
-      senders.set(id, await profileFetcher(ctx.appId, id).catch(() => null));
-    }),
-  ]);
+  const profilesPromise = Promise.all([...humanIds].map(async id => {
+    const profile = await withLarkCallTimeout(
+      Promise.resolve().then(() => profileFetcher(ctx.appId, id, 'open_id', {
+        timeoutMs: HISTORY_ENRICHMENT_TIMEOUT_MS,
+      })),
+      HISTORY_ENRICHMENT_TIMEOUT_MS,
+      'history user sender enrichment',
+    ).catch(() => null);
+    senders.set(id, profile);
+  }));
 
-  const resolvedBotMembers = await membersFetcher(ctx.appId, ctx.chatId).catch(() => [] as ChatBotMember[]);
+  const [, resolvedBotMembers] = await Promise.all([profilesPromise, botMembersPromise]);
   const { botMembers, botInfos } = seedSessionHistoryIdentity(
     ctx.appId,
     ctx.self,
@@ -1948,6 +2132,24 @@ export async function handleSessionHistoryGet(
     } catch {
       // Any malformed cache projection is a miss, never a terminal history error.
     }
+    if (cachedPage && typeof historyCache.isProtectedProjection === 'function') {
+      // The real cache checks the whole page against one CURRENT durable ledger
+      // snapshot, not just the transient fence. This covers memory/unflushed
+      // hits whose protection began AND delivered between reads. No await is
+      // allowed between this final authority check and sendJson below.
+      if (historyCache.isProtectedProjection(session, cachedPage)) cachedPage = undefined;
+    } else if (cachedPage && deps.chatFenceActive) {
+      // Compatibility for lightweight injected cache doubles. Production uses
+      // the full synchronous authority check above; retain the older async fence
+      // contract for isolated route tests and alternate cache implementations.
+      try {
+        const check = deps.chatFenceActive(session.chatId);
+        const active = typeof check === 'boolean' ? check : await check;
+        if (active) cachedPage = undefined;
+      } catch {
+        cachedPage = undefined;
+      }
+    }
     if (cachedPage) {
       sendJson(res, 200, cachedPage);
       return;
@@ -2107,11 +2309,19 @@ export async function handleSessionHistoryGet(
     const deferredCardIds = cardResolveIds.filter(mid => !fullyResolvedCardIds.has(mid));
     const deferredCardCount = deferredCardIds.length;
 
+    const selfIdentity = deps.getSelfIdentity(appId);
+    const botInfosRaw = deps.readBotInfosRaw();
+    const mentionNames = buildHistoryMentionNames(appId, page.messages, {
+      ...selfIdentity,
+      botInfosRaw,
+    });
     const structured = page.messages.map((rawMsg: any) => {
       const msgId = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
       return buildStructuredHistoryMessage(rawMsg, {
         cardSnapshot: msgId ? snapshots.get(msgId) : undefined,
         resolvedCard: msgId ? (resolvedCards.get(msgId) ?? null) : null,
+        larkAppId: appId,
+        mentionNames,
       });
     });
     registerHistoryAccess(registry, session, structured, page.threadId);
@@ -2222,7 +2432,9 @@ export async function handleSessionHistoryGet(
       ...(deferredCardCount > 0 ? { deferredCardCount, deferredCardIds } : {}),
     };
     sendJson(res, 200, responseBody);
-    if (!pageToken && (preferCache || forceRefresh)) {
+    if (!pageToken && (preferCache || forceRefresh || preload)) {
+      // A remote preload is also a cache warm: it deliberately skips cold card
+      // resolution, but its final protected list projection is still reusable.
       // Projection and disk I/O happen after the response. The bounded memory
       // copy is immediately visible to the next cache-preferred open. Resolve the
       // current fence state at merge time so a pre-fence stale page cannot clear
@@ -2235,6 +2447,14 @@ export async function handleSessionHistoryGet(
           } catch {
             fenceActive = true;
           }
+        }
+        if (fenceActive) {
+          // The response was already finalized before this asynchronous check.
+          // It may contain raw rows that predate the fence; reconcileRemotePage
+          // can preserve an existing mask but cannot make such a new raw row safe.
+          // Drop the whole projection and let the next read take the live,
+          // authoritatively redacted path instead of caching a pre-fence page.
+          return;
         }
         try {
           await historyCache.storeRemote(session, appId, responseBody, { cardFenceBaseline, fenceActive });
@@ -2495,6 +2715,13 @@ export async function handleSessionHistoryMergeForwardGet(
       childrenByParent.set(parent, list);
     }
 
+    const selfIdentity = deps.getSelfIdentity(appId);
+    const botInfosRaw = deps.readBotInfosRaw();
+    const mentionNames = buildHistoryMentionNames(appId, allItems, {
+      ...selfIdentity,
+      botInfosRaw,
+    });
+
     const MAX_DEPTH = 5;
     const walk = (parentId: string, depth: number, ancestors: string[]): StructuredHistoryMessage[] => {
       const children = childrenByParent.get(parentId) ?? [];
@@ -2502,7 +2729,11 @@ export async function handleSessionHistoryMergeForwardGet(
       for (const item of children) {
         const subId = typeof item?.message_id === 'string' ? item.message_id : '';
         const snapshot = item?.msg_type === 'interactive' && subId ? getCardSnapshotEntry(subId) : undefined;
-        const msg = buildStructuredHistoryMessage(item, { cardSnapshot: snapshot });
+        const msg = buildStructuredHistoryMessage(item, {
+          cardSnapshot: snapshot,
+          larkAppId: appId,
+          mentionNames,
+        });
 
         // Keep the outer forward `messageId` (verified in this session's chat) as
         // the primary download ID — matching `buildForwardedTree` — so cross-chat

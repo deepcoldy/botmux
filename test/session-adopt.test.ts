@@ -11,7 +11,7 @@
  * Run:  pnpm vitest run test/session-adopt.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, openSync, closeSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -577,6 +577,367 @@ describe('Adopt card actions', () => {
     });
   });
 
+  describe('opt-in Codex adopt history', () => {
+    let root: string;
+    let daemonHome: string;
+    let desktopHome: string;
+    let overrideHome: string;
+    let originalHome: string | undefined;
+    let trackedCacheKeys: Set<string>;
+
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), 'botmux-adopt-homes-'));
+      daemonHome = join(root, 'daemon');
+      desktopHome = join(root, 'desktop');
+      overrideHome = join(root, 'override');
+      trackedCacheKeys = new Set();
+      originalHome = process.env.CODEX_HOME;
+      process.env.CODEX_HOME = daemonHome;
+      liveDiscovery.empty = true;
+      // These stores contain standalone CLI history, not an owned Botmux session.
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValue(undefined);
+      vi.mocked(sessionStore.listSessions).mockReturnValue([]);
+      // Real rollouts in disjoint stores: a nonempty picker alone is not proof.
+      for (const [home, id] of [
+        [daemonHome, 'daemon-only'], [desktopHome, 'desktop-only'], [overrideHome, 'override-only'],
+      ]) {
+        const day = join(home, 'sessions', '2026', '12', '29');
+        mkdirSync(day, { recursive: true });
+        writeFileSync(join(day, 'rollout-' + id + '.jsonl'), [
+          { type: 'session_meta', payload: { id, cwd: root } },
+          { type: 'event_msg', payload: { type: 'user_message', message: id } },
+        ].map(record => JSON.stringify(record)).join('\n') + '\n');
+      }
+    });
+    afterEach(async () => {
+      const { clearAdoptCandidates } = await import('../src/services/adopt-picker.js');
+      for (const key of trackedCacheKeys) clearAdoptCandidates(key);
+      if (originalHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = originalHome;
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    function setup(override?: string, launchHome = desktopHome) {
+      const bot = getBot(APP_ID);
+      vi.mocked(getBot).mockReturnValue({ ...bot, config: { ...bot.config, cliId: 'codex',
+        cliConfigDir: launchHome, codexAdoptHistoryDir: override } });
+      const ds = makeDaemonSession();
+      ds.session.cliId = 'codex';
+      const deps = makeDeps(new Map([[sessionKey(ROOT_ID, APP_ID), ds]]));
+      return { ds, deps };
+    }
+    // Mirror the production cache identity: managed launch env when unset,
+    // explicit source when configured (including the invalid-source sentinel).
+    async function cacheKey(deps: CardHandlerDeps) {
+      const { adoptPickerCacheKey } = await import('../src/services/adopt-picker.js');
+      const { resolveAdoptDiscoveryEnv } = await import('../src/core/session-env-resolve.js');
+      const { codexAdoptHistorySource } = await import('../src/services/codex-adopt-history.js');
+      const bot = getBot(APP_ID).config;
+      const ds = deps.activeSessions.get(sessionKey(ROOT_ID, APP_ID));
+      const adoptEnv = resolveAdoptDiscoveryEnv(process.env, bot, ds?.session);
+      const source = codexAdoptHistorySource(bot, ds);
+      const pickerEnv = bot.cliId === 'codex' && source !== null ? { ...adoptEnv, CODEX_HOME: source ?? '' } : adoptEnv;
+      const key = adoptPickerCacheKey(ROOT_ID, bot.cliId, ds, pickerEnv);
+      trackedCacheKeys.add(key);
+      return key;
+    }
+    async function render(
+      deps: CardHandlerDeps,
+      callback: boolean,
+      sink: { response?: unknown } = {},
+    ) {
+      const { getCachedAdoptCandidates, clearAdoptCandidates } = await import('../src/services/adopt-picker.js');
+      if (callback) {
+        clearAdoptCandidates(await cacheKey(deps));
+        sink.response = await handleCardAction({
+          action: { value: { action: 'adopt_page', root_id: ROOT_ID, page: 0 } },
+          operator: { open_id: 'ou_user' }, context: { open_message_id: 'om_card_msg' },
+        }, deps, APP_ID);
+      } else {
+        const { handleCommand } = await import('../src/core/command-handler.js');
+        await handleCommand('/adopt', ROOT_ID, { messageId: 'om_test', rootId: ROOT_ID,
+          senderId: 'ou_user', senderType: 'user', msgType: 'text', content: '/adopt', createTime: '0' },
+        { ...deps, getActiveCount: () => 1 }, APP_ID);
+      }
+      return getCachedAdoptCandidates(await cacheKey(deps), Date.now())?.resumable.map(row => row.cliSessionId);
+    }
+    // Exercise the actual button payload, not a key manufactured by the test.
+    async function confirmButton(deps: CardHandlerDeps, id: string) {
+      const cards = await import('../src/im/lark/card-builder.js');
+      const real = await vi.importActual<typeof cards>('../src/im/lark/card-builder.js');
+      vi.mocked(cards.buildAdoptSelectCard)
+        .mockImplementationOnce(real.buildAdoptSelectCard)
+        .mockImplementationOnce(real.buildAdoptSelectCard);
+      await render(deps, false);
+      const first = JSON.parse(vi.mocked(deps.sessionReply).mock.calls.at(-1)![1]);
+      const click = (value: Record<string, unknown>) => ({
+        action: { value }, operator: { open_id: 'ou_user' }, context: { open_message_id: 'om_card_msg' },
+      });
+      function button(o: any, action: string): Record<string, unknown> | undefined {
+        if (!o || typeof o !== 'object') return;
+        if (o.type === 'callback' && o.value?.action === action
+            && (o.value.entry_key === 'resume:' + id || o.value.entry_key?.endsWith('/' + id))) return o.value;
+        for (const v of Object.values(o)) { const found = button(v, action); if (found) return found; }
+      }
+      const select = button(first, 'adopt_pick');
+      expect(select).toBeDefined();
+      const selected = await handleCardAction(click(select!), deps, APP_ID);
+      const confirm = button(selected, 'adopt_confirm');
+      expect(confirm).toBeDefined();
+      return click(confirm!);
+    }
+
+    describe.each(['direct', 'confirm'] as const)('Codex exact history ID via %s', path => {
+      function addRollout(index: number) {
+        const id = '019ebfca-4b59-7131-a924-' + String(index).padStart(12, '0');
+        const file = join(desktopHome, 'sessions', '2026', '12', '29', `rollout-2026-12-29T00-00-00-${id}.jsonl`);
+        writeFileSync(file, [
+          { type: 'session_meta', payload: { id, cwd: desktopHome } },
+          { type: 'event_msg', payload: { type: 'user_message', message: 'external task ' + index } },
+        ].map(row => JSON.stringify(row)).join('\n') + '\n');
+        const stamp = 1_750_000_000 + index;
+        utimesSync(file, stamp, stamp);
+        return id;
+      }
+
+      async function select(deps: CardHandlerDeps, id: string) {
+        if (path === 'confirm') {
+          const button = await confirmButton(deps, id);
+          return () => handleCardAction(button, deps, APP_ID);
+        }
+        const { handleCommand } = await import('../src/core/command-handler.js');
+        return () => handleCommand('/adopt', ROOT_ID, { messageId: 'om_direct', rootId: ROOT_ID,
+          senderId: 'ou_user', senderType: 'user', msgType: 'text', content: '/adopt ' + id, createTime: '0' },
+        { ...deps, getActiveCount: () => 1 }, APP_ID);
+      }
+
+      it.each([false, true])('imports a session beyond the newest 20 (explicit home=%s)', async explicit => {
+        const { ds, deps } = setup(explicit ? desktopHome : undefined);
+        // Include the existing fixture in the ordering so the target lands at position 21.
+        utimesSync(join(desktopHome, 'sessions', '2026', '12', '29', 'rollout-desktop-only.jsonl'), 1, 1);
+        const target = addRollout(1);
+        const submit = await select(deps, target);
+        for (let i = 2; i <= 21; i++) addRollout(i);
+        const listed = await render(deps, false);
+        expect(listed).toHaveLength(20);
+        expect(listed).not.toContain(target);
+
+        await submit();
+        expect(ds.session.cliSessionId).toBe(target);
+        expect(ds.session.workingDir).toBe(desktopHome);
+        expect(forkWorker).toHaveBeenCalledTimes(1);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.anything());
+      });
+
+      it('still excludes a history ID that became managed before admission', async () => {
+        const { ds, deps } = setup(desktopHome);
+        const target = addRollout(1);
+        const submit = await select(deps, target);
+        vi.mocked(sessionStore.collectBotmuxSessionIdentities).mockReturnValueOnce(new Set([target]));
+        await submit();
+        expect(ds.session.cliSessionId).toBeUndefined();
+        expect(forkWorker).not.toHaveBeenCalled();
+      });
+    });
+
+    async function setupExpiredConfirm(id: string, cliPid: number) {
+      const { ds, deps } = setup(desktopHome);
+      const day = join(desktopHome, 'sessions', '2026', '12', '29');
+      mkdirSync(day, { recursive: true });
+      const file = join(day, `rollout-2026-12-29T10-00-00-${id}.jsonl`);
+      writeFileSync(file, [
+        { type: 'session_meta', payload: { id, cwd: desktopHome } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'external task live check' } },
+      ].map(row => JSON.stringify(row)).join('\n') + '\n');
+      utimesSync(file, 1_750_000_000, 1_750_000_000);
+      const button = await confirmButton(deps, id);
+      const { clearAdoptCandidates } = await import('../src/services/adopt-picker.js');
+      clearAdoptCandidates(await cacheKey(deps));
+      const discovery = await import('../src/core/session-discovery.js');
+      vi.mocked(discovery.discoverAdoptableSessions).mockImplementationOnce(() => [{
+        source: 'tmux',
+        sessionId: id,
+        tmuxTarget: 'probe:0.0',
+        cliPid,
+        cwd: desktopHome,
+        paneCols: 80,
+        paneRows: 24,
+        lastOutputAt: Date.now(),
+        title: 'live probe',
+        cliId: 'codex',
+      }] as any);
+      return { ds, deps, button, file };
+    }
+
+    it('rechecks live panes after the confirm snapshot expires before resume import', async () => {
+      const id = '019ebfca-4b59-7131-a924-000000000078';
+      const { ds, deps, button, file } = await setupExpiredConfirm(id, process.pid);
+      const fd = openSync(file, 'r');
+      try {
+        await handleCardAction(button, deps, APP_ID);
+      } finally {
+        closeSync(fd);
+      }
+
+      // A same-id pane is live (resolved through real open fds): do not resume-import.
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1]).toMatch(/已被占用|already in use/i);
+    });
+
+    it('stops confirm and keeps the card when a live Codex fd table cannot be enumerated', async () => {
+      const id = '019ebfca-4b59-7131-a924-000000000079';
+      const { ds, deps, button } = await setupExpiredConfirm(id, 99_999_999);
+      vi.mocked(deleteMessage).mockClear();
+      await handleCardAction(button, deps, APP_ID);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1])
+        .toMatch(/暂时无法确认|Unable to verify/i);
+      // The stale card is retained so the user can retry after re-running /adopt.
+      expect(deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('blocks a confirm on a fresh snapshot whose first render could not enumerate Codex fds', async () => {
+      const { ds, deps } = setup(desktopHome);
+      const id = '019ebfca-4b59-7131-a924-000000000080';
+      const day = join(desktopHome, 'sessions', '2026', '12', '29');
+      mkdirSync(day, { recursive: true });
+      const file = join(day, `rollout-2026-12-29T10-01-00-${id}.jsonl`);
+      writeFileSync(file, [
+        { type: 'session_meta', payload: { id, cwd: desktopHome } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'fresh snapshot live check' } },
+      ].map(row => JSON.stringify(row)).join('\n') + '\n');
+      const discovery = await import('../src/core/session-discovery.js');
+      // First render lists the history (plain picker ignores the flag) but the
+      // dead pid makes live rollout enumeration fail closed.
+      vi.mocked(discovery.discoverAdoptableSessions).mockImplementationOnce(() => [{
+        source: 'tmux', tmuxTarget: 'probe:0.0', cliPid: 99_999_999,
+        cwd: desktopHome, paneCols: 80, paneRows: 24, lastOutputAt: Date.now(),
+        title: 'dead codex pane', cliId: 'codex',
+      }] as any);
+
+      // confirmButton renders /adopt, selects the row and returns the confirm click.
+      const button = await confirmButton(deps, id);
+      await handleCardAction(button, deps, APP_ID);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1])
+        .toMatch(/暂时无法确认|Unable to verify/i);
+    });
+
+    it.each([false, true])('does not relabel an in-flight scan after clearing the override (callback=%s)', async callback => {
+      const { deps } = setup(overrideHome);
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { enrichAdoptLiveSessions } = await import('../src/services/adopt-live-enrich.js');
+      vi.mocked(enrichAdoptLiveSessions).mockImplementationOnce(async sessions => {
+        started.resolve(); await release.promise; return sessions;
+      });
+      const responseSink: { response?: unknown } = {};
+      const pending = render(deps, callback, responseSink);
+      await started.promise;
+      delete getBot(APP_ID).config.codexAdoptHistoryDir;
+      release.resolve();
+      expect(await pending).toBeUndefined();
+      const changedMessage = /历史目录已变更|history directory changed/i;
+      if (callback) {
+        expect(responseSink.response).toMatchObject({ toast: { type: 'warning' } });
+        expect(JSON.stringify(responseSink.response)).toMatch(changedMessage);
+      } else {
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toMatch(changedMessage);
+      }
+      expect(await render(deps, true)).toEqual(['desktop-only']);
+    });
+    it('refuses the original confirm button even when a newer card lists the same id in another store', async () => {
+      const { ds, deps } = setup(desktopHome);
+      for (const home of [desktopHome, daemonHome]) {
+        const day = join(home, 'sessions', '2026', '12', '29');
+        writeFileSync(join(day, 'rollout-identical.jsonl'), [
+          { type: 'session_meta', payload: { id: 'duplicate-id', cwd: day } },
+          { type: 'event_msg', payload: { type: 'user_message', message: 'shared native id' } },
+        ].map(r => JSON.stringify(r)).join('\n') + '\n');
+      }
+      const oldButton = await confirmButton(deps, 'duplicate-id');
+      Object.assign(getBot(APP_ID).config, { codexAdoptHistoryDir: daemonHome, cliConfigDir: daemonHome });
+      const newButton = await confirmButton(deps, 'duplicate-id');
+      await handleCardAction(oldButton, deps, APP_ID);
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      await handleCardAction(newButton, deps, APP_ID);
+      expect(ds.session.workingDir).toBe(join(daemonHome, 'sessions', '2026', '12', '29'));
+    });
+    it('does not import a legacy direct lookup after the operator selects a new store', async () => {
+      const { ds, deps } = setup(undefined, daemonHome);
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { enrichAdoptLiveSessions } = await import('../src/services/adopt-live-enrich.js');
+      vi.mocked(enrichAdoptLiveSessions).mockImplementationOnce(async sessions => {
+        started.resolve(); await release.promise; return sessions;
+      });
+      const { handleCommand } = await import('../src/core/command-handler.js');
+      const pending = handleCommand('/adopt', ROOT_ID, { messageId: 'om_test', rootId: ROOT_ID,
+        senderId: 'ou_user', senderType: 'user', msgType: 'text', content: '/adopt daemon-only', createTime: '0' },
+      { ...deps, getActiveCount: () => 1 }, APP_ID);
+      await Promise.race([started.promise, pending.then(() => { throw new Error('Direct lookup skipped history discovery'); })]);
+      getBot(APP_ID).config.codexAdoptHistoryDir = desktopHome;
+      release.resolve();
+      await pending;
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(forkWorker).not.toHaveBeenCalled();
+    });
+    it.each([false, true])('keeps the managed launch history when unset (callback=%s)', async callback => {
+      expect(await render(setup().deps, callback)).toEqual(['desktop-only']);
+    });
+    it.each([false, true])('lists only the configured history (callback=%s)', async callback => {
+      expect(await render(setup(overrideHome).deps, callback)).toEqual(['override-only']);
+    });
+    it('revalidates in the configured home before admitting the imported ID', async () => {
+      const { ds, deps } = setup(desktopHome);
+      await handleCardAction(await confirmButton(deps, 'desktop-only'), deps, APP_ID);
+      expect(ds.session.cliSessionId).toBe('desktop-only');
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.anything());
+    });
+    it('refuses a history-only match when this topic has a different frozen launch home', async () => {
+      const { ds, deps } = setup(desktopHome);
+      Object.assign(ds.session, { agentFrozen: true, cliConfigDir: daemonHome });
+      await handleCardAction(await confirmButton(deps, 'desktop-only'), deps, APP_ID);
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(ds.session.cliConfigDir).toBe(daemonHome);
+      expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toMatch(/目录不一致|directories differ/i);
+    });
+    it('discards stale card history after clearing the override, even before cache expiry', async () => {
+      const { deps } = setup(overrideHome);
+      expect(await render(deps, false)).toEqual(['override-only']);
+      delete getBot(APP_ID).config.codexAdoptHistoryDir;
+      await handleCardAction({
+        action: { value: { action: 'adopt_search', root_id: ROOT_ID }, input_value: '' },
+        operator: { open_id: 'ou_user' }, context: { open_message_id: 'om_card_msg' },
+      }, deps, APP_ID);
+      const { getCachedAdoptCandidates } = await import('../src/services/adopt-picker.js');
+      expect(getCachedAdoptCandidates(await cacheKey(deps), Date.now())?.resumable.map(r => r.cliSessionId)).toEqual(['desktop-only']);
+    });
+    it('keeps the source check for deferred admission without changing the launch configuration', async () => {
+      const { ds, deps } = setup(desktopHome);
+      vi.mocked(forkWorker).mockImplementationOnce((_ds, _prompt, _resume, opts) => {
+        opts?.onAdmission?.('deferred');
+        return true;
+      });
+      await handleCardAction(await confirmButton(deps, 'desktop-only'), deps, APP_ID);
+      const source = ds.session.pendingSharedResumeImportPrevious?.selectedCodexHistoryHome;
+      expect(source).toBe(realpathSync(desktopHome));
+      const { canImportCodexAdoptHistory } = await import('../src/services/codex-adopt-history.js');
+      const bot = getBot(APP_ID).config;
+      expect(canImportCodexAdoptHistory(source!, bot, ds)).toBe(true);
+      expect(canImportCodexAdoptHistory(source!, { ...bot, cliConfigDir: daemonHome }, ds)).toBe(false);
+      expect(canImportCodexAdoptHistory(source!, { ...bot, readIsolation: true }, ds)).toBe(false);
+      expect(ds.session.cliConfigDir).toBeUndefined();
+    });
+  });
+
   describe('adopt_confirm (resume)', () => {
     // 29 on-disk transcripts, newest first. The 9 newest belong to sessions
     // still running in panes, so the card lists hist-10 … hist-29.
@@ -776,6 +1137,43 @@ describe('Adopt card actions', () => {
       expect(forkWorker).not.toHaveBeenCalled();
       expect(ds.session.cliSessionId).toBeUndefined();
       expect(replies(deps)).toContain('已不存在');
+    });
+
+    it('uses the frozen Codex home when rebuilding and confirming a history card', async () => {
+      const { codexAdoptHomes } = await import('./helpers/codex-adopt-home.js');
+      const { buildAdoptSelectCard } = await import('../src/im/lark/card-builder.js');
+      const { bot, daemon, cleanup } = await codexAdoptHomes();
+      const previous = vi.mocked(getBot).getMockImplementation();
+      const current = getBot(APP_ID);
+      vi.mocked(getBot).mockReturnValue({
+        ...current, config: { ...current.config, cliId: 'codex', cliConfigDir: daemon.home },
+      });
+      try {
+        resumeStore.list = undefined;
+        const { ds, deps } = setup();
+        const refresh = () => handleCardAction({
+          action: { value: { action: 'adopt_page', page: 0, root_id: ROOT_ID, search: '' } },
+          operator: { open_id: 'ou_user' },
+          context: { open_message_id: 'om_card_msg' },
+        }, deps, APP_ID);
+        // A changed home on the same visible root must not reuse another
+        // account's still-warm history snapshot.
+        const ids = () => vi.mocked(buildAdoptSelectCard).mock.calls.at(-1)?.[3]?.map(row => row.cliSessionId);
+        Object.assign(ds.session, { cliId: 'codex', agentFrozen: true, cliConfigDir: daemon.home });
+        await refresh();
+        expect(ids()).toEqual([daemon.id]);
+        ds.session.cliConfigDir = bot.home;
+        await refresh();
+        expect(ids()).toEqual([bot.id]);
+        await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${bot.id}`), deps, APP_ID);
+        await flush();
+        expect(ds.session.cliSessionId).toBe(bot.id);
+        expect(ds.workingDir).toBe(bot.home);
+      } finally {
+        if (previous) vi.mocked(getBot).mockImplementation(previous);
+        else vi.mocked(getBot).mockReset();
+        cleanup();
+      }
     });
 
     it('forwards per-bot ATOMCODE_HOME env on atomcode adopt_confirm and cache-miss adopt_page re-query (honoring cliLaunchSnapshot skipBotSet)', async () => {

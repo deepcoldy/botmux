@@ -61,6 +61,34 @@ async function invoke(identity: DashboardRequestIdentity | null, method = 'GET',
 }
 
 describe('personal substitute platform status API', () => {
+  it('ignores a residual DM scope before probing and still requires platform authorization for self chat', async () => {
+    const ready = deps();
+    const config = { ...ready.readPersonal()!, enableDm: true, chats: ['oc_self'], chatScope: 'all' as const,
+      inboundTransport: 'plugin' as const, dmScope: 'owner_self_only' as const, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }] };
+    expect(await validatePersonalSubstitutePlatformConfig({ ...config, dmScope: 'all' as never }, ready))
+      .toEqual({ ok: true });
+    expect(ready.probe).toHaveBeenCalled();
+    expect(await validatePersonalSubstitutePlatformConfig(config, ready)).toEqual({ ok: true });
+    expect(await validatePersonalSubstitutePlatformConfig(config, deps({ ...READY, userAuthorizedSendAsUser: false })))
+      .toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });
+  });
+
+  it('keeps raw read scopes distinct from implemented readers and requires platform sends even with plugin inbound', async () => {
+    const ready = deps({ ...READY, readGroupAsUserSupported: true });
+    const config = { ...ready.readPersonal()!, enableDm: true, chats: ['oc_dm'], chatScope: 'allowlist' as const };
+    const status = await queryPersonalSubstitutePlatformStatus(config, {}, ready);
+    expect(status).toMatchObject({ ok: true, value: { platformInbound: {
+      group: { supported: true, ready: false, implemented: false, reason: 'platform_inbound_not_implemented' },
+      p2p: { supported: false, ready: false, implemented: false },
+    } } });
+    for (const inboundTransport of ['plugin', 'auto'] as const) {
+      const candidate = { ...config, inboundTransport };
+      expect(await validatePersonalSubstitutePlatformConfig(candidate, ready)).toEqual({ ok: true });
+      expect(await validatePersonalSubstitutePlatformConfig(candidate, deps({ ...READY, userAuthorizedSendAsUser: false })))
+        .toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });
+    }
+  });
+
   it('uses the saved target owner and direct binding without exposing credentials', async () => {
     const result = await invoke(HOST_ADMIN);
     expect(result).toMatchObject({ handled: true, status: 200 });

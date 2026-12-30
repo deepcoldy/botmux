@@ -14,6 +14,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../../services/sqlite-compat.js';
 import {
+  MAX_SAFE_TICKET_SEQ,
   SUPERAGENT_LIMITS,
   isTicketActiveStatus,
   isTicketReusableStatus,
@@ -31,13 +32,14 @@ import {
 } from './model.js';
 
 export const SUPERAGENT_DB_FILENAME = 'superagent.sqlite';
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 13;
 
 export interface SuperAgentRouterState {
   routerAppId: string;
   homeChatId?: string;
   lastOriginChatId?: string;
   lastOriginMessageId?: string;
+  lastOriginRootMessageId?: string;
   updatedAt: number;
 }
 
@@ -48,6 +50,7 @@ export interface CreateTicketInput {
   status?: SuperAgentTicketStatus;
   originChatId: string;
   originMessageId?: string;
+  originRootMessageId?: string;
   ownerOpenId?: string;
   workerAppId?: string;
   workerChatId?: string;
@@ -56,6 +59,8 @@ export interface CreateTicketInput {
   workerSessionId?: string;
   workingDir?: string;
   initialSubscriptions?: Array<{ kind: SuperAgentSubscriptionKind; chatId: string; refId: string }>;
+  /** 由 reserveTicketId 预占的工单号；提供时不再自增序号（用于种子消息标题提前带工单号）。 */
+  reservedTicketId?: string;
   now?: number;
 }
 
@@ -88,6 +93,7 @@ export interface UpdateTicketInput {
   workerSessionId?: string;
   originChatId?: string;
   originMessageId?: string;
+  originRootMessageId?: string | null;
   workingDir?: string;
   lastRoutedAt?: number;
   now?: number;
@@ -100,6 +106,7 @@ export interface ClaimRoutingEventInput {
   sourcePreview?: string;
   parentMessageId?: string;
   rootMessageId?: string;
+  originRootMessageId?: string;
   path: SuperAgentRoutingPath;
   ticketId?: string;
   targetAppId?: string;
@@ -190,6 +197,7 @@ interface TicketRow {
   status: string;
   origin_chat_id: string;
   origin_message_id: string | null;
+  origin_root_message_id: string | null;
   owner_open_id: string | null;
   worker_app_id: string | null;
   worker_chat_id: string | null;
@@ -226,6 +234,7 @@ interface RoutingEventRow {
   source_preview: string | null;
   parent_message_id: string | null;
   root_message_id: string | null;
+  origin_root_message_id: string | null;
   path: string;
   ticket_id: string | null;
   target_app_id: string | null;
@@ -253,6 +262,7 @@ function rowToTicket(row: TicketRow): SuperAgentTicket {
     status: row.status as SuperAgentTicketStatus,
     originChatId: row.origin_chat_id,
     ...(row.origin_message_id ? { originMessageId: row.origin_message_id } : {}),
+    ...(row.origin_root_message_id ? { originRootMessageId: row.origin_root_message_id } : {}),
     ...(row.owner_open_id ? { ownerOpenId: row.owner_open_id } : {}),
     ...(row.worker_app_id ? { workerAppId: row.worker_app_id } : {}),
     ...(row.worker_chat_id ? { workerChatId: row.worker_chat_id } : {}),
@@ -322,6 +332,7 @@ function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
     ...(row.source_preview ? { sourcePreview: row.source_preview } : {}),
     ...(row.parent_message_id ? { parentMessageId: row.parent_message_id } : {}),
     ...(row.root_message_id ? { rootMessageId: row.root_message_id } : {}),
+    ...(row.origin_root_message_id ? { originRootMessageId: row.origin_root_message_id } : {}),
     path: row.path as SuperAgentRoutingPath,
     ...(row.ticket_id ? { ticketId: row.ticket_id } : {}),
     ...(row.target_app_id ? { targetAppId: row.target_app_id } : {}),
@@ -423,6 +434,7 @@ export class SuperAgentStore {
           status TEXT NOT NULL,
           origin_chat_id TEXT NOT NULL,
           origin_message_id TEXT,
+          origin_root_message_id TEXT,
           owner_open_id TEXT,
           worker_app_id TEXT,
           worker_chat_id TEXT,
@@ -472,6 +484,7 @@ export class SuperAgentStore {
           source_preview TEXT,
           parent_message_id TEXT,
           root_message_id TEXT,
+          origin_root_message_id TEXT,
           path TEXT NOT NULL,
           ticket_id TEXT,
           target_app_id TEXT,
@@ -497,6 +510,7 @@ export class SuperAgentStore {
           home_chat_id TEXT,
           last_origin_chat_id TEXT,
           last_origin_message_id TEXT,
+          last_origin_root_message_id TEXT,
           updated_at INTEGER NOT NULL
         );
 
@@ -744,6 +758,30 @@ export class SuperAgentStore {
           this.db.exec('ALTER TABLE sa_internal_completions ADD COLUMN corrective INTEGER NOT NULL DEFAULT 0;');
         }
       }
+      if (version < 13) {
+        const ticketCols = this.db.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name?: string }>;
+        if (!ticketCols.some(c => c.name === 'origin_root_message_id')) {
+          this.db.exec('ALTER TABLE sa_tickets ADD COLUMN origin_root_message_id TEXT;');
+        }
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS sa_router_state (
+            router_app_id TEXT PRIMARY KEY,
+            home_chat_id TEXT,
+            last_origin_chat_id TEXT,
+            last_origin_message_id TEXT,
+            last_origin_root_message_id TEXT,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+        const routerStateCols = this.db.prepare('PRAGMA table_info(sa_router_state)').all() as Array<{ name?: string }>;
+        if (!routerStateCols.some(c => c.name === 'last_origin_root_message_id')) {
+          this.db.exec('ALTER TABLE sa_router_state ADD COLUMN last_origin_root_message_id TEXT;');
+        }
+        const routingEventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+        if (routingEventCols.length > 0 && !routingEventCols.some(c => c.name === 'origin_root_message_id')) {
+          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN origin_root_message_id TEXT;');
+        }
+      }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     }
   }
@@ -770,6 +808,36 @@ export class SuperAgentStore {
     return this.runInTx(() => this.createTicketInTx(input));
   }
 
+  /**
+   * 预占下一个工单号（T-N）。发种子消息前需要先拿到编号，飞书话题标题才能以【T-N】开头；
+   * 事务内自增保证并发 route 不会撞号。预占后建单失败也不回收编号，允许序号出现空洞。
+   */
+  reserveTicketId(routerAppId: string): string {
+    return this.runInTx(() => this.allocateTicketSeqInTx(routerAppId).ticketId);
+  }
+
+  private allocateTicketSeqInTx(routerAppId: string): { ticketId: string; seq: number } {
+    const seqRow = this.db
+      .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
+      .get(routerAppId) as { next_seq?: number } | undefined;
+    const seq = seqRow ? Number(seqRow.next_seq) : 1;
+    // 异常迁移或手工修改可能留下非正计数器；T-0、T--1 均无法寻址。
+    if (seq < 1) throw new Error(`invalid superagent ticket sequence for ${routerAppId} at seq ${seq}`);
+    // SQLite INTEGER 经 JS Number 读取；越过安全整数后工单 ID 无法被
+    // normalizeTicketId 寻址，且 seq+1 会停止递增触发唯一键冲突。显式耗尽，不写精度丢失的计数器。
+    if (!Number.isSafeInteger(seq) || seq >= MAX_SAFE_TICKET_SEQ) {
+      throw new Error(`superagent ticket sequence exhausted for ${routerAppId} at seq ${seq}`);
+    }
+    this.db
+      .prepare(`
+        INSERT INTO sa_ticket_seq (router_app_id, next_seq)
+        VALUES (?, ?)
+        ON CONFLICT(router_app_id) DO UPDATE SET next_seq = excluded.next_seq
+      `)
+      .run(routerAppId, seq + 1);
+    return { ticketId: `T-${seq}`, seq };
+  }
+
   private createTicketInTx(input: CreateTicketInput): SuperAgentTicket {
     const now = input.now ?? Date.now();
     const title = truncateField(input.title, SUPERAGENT_LIMITS.maxTitleChars) || '未命名任务';
@@ -777,27 +845,36 @@ export class SuperAgentStore {
     const status: SuperAgentTicketStatus = input.status ?? 'running';
 
     {
-      const seqRow = this.db
-        .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
-        .get(input.routerAppId) as { next_seq?: number } | undefined;
-      const seq = seqRow ? Number(seqRow.next_seq) : 1;
-      this.db
-        .prepare(`
-          INSERT INTO sa_ticket_seq (router_app_id, next_seq)
-          VALUES (?, ?)
-          ON CONFLICT(router_app_id) DO UPDATE SET next_seq = excluded.next_seq
-        `)
-        .run(input.routerAppId, seq + 1);
-
-      const ticketId = `T-${seq}`;
+      const reservedMatch = input.reservedTicketId ? /^T-([1-9][0-9]*)$/.exec(input.reservedTicketId) : null;
+      if (input.reservedTicketId && !reservedMatch) {
+        throw new Error(`invalid reserved ticket id: ${input.reservedTicketId}`);
+      }
+      const reservedSeq = reservedMatch ? Number(reservedMatch[1]) : null;
+      if (reservedSeq !== null && (!Number.isSafeInteger(reservedSeq) || reservedSeq >= MAX_SAFE_TICKET_SEQ)) {
+        throw new Error(`invalid reserved ticket id: ${input.reservedTicketId}`);
+      }
+      const allocated = reservedMatch
+        ? { ticketId: input.reservedTicketId!, seq: reservedSeq! }
+        : this.allocateTicketSeqInTx(input.routerAppId);
+      const { ticketId, seq } = allocated;
+      if (reservedMatch) {
+        // 预占编号可能来自旧库或跨进程恢复，确保序号表不会落后于已使用的编号。
+        this.db
+          .prepare(`
+            INSERT INTO sa_ticket_seq (router_app_id, next_seq)
+            VALUES (?, ?)
+            ON CONFLICT(router_app_id) DO UPDATE SET next_seq = MAX(next_seq, excluded.next_seq)
+          `)
+          .run(input.routerAppId, seq + 1);
+      }
       this.db
         .prepare(`
           INSERT INTO sa_tickets (
             router_app_id, ticket_id, seq, title, summary, status,
-            origin_chat_id, origin_message_id, owner_open_id,
+            origin_chat_id, origin_message_id, origin_root_message_id, owner_open_id,
             worker_app_id, worker_chat_id, worker_thread_root, worker_thread_id, worker_session_id,
             working_dir, created_at, updated_at, last_routed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
@@ -808,6 +885,7 @@ export class SuperAgentStore {
           status,
           input.originChatId,
           input.originMessageId ?? null,
+          input.originRootMessageId ?? null,
           input.ownerOpenId ?? null,
           input.workerAppId ?? null,
           input.workerChatId ?? null,
@@ -865,6 +943,9 @@ export class SuperAgentStore {
       const nextWorkerSessionId = patch.workerSessionId !== undefined ? patch.workerSessionId : current.workerSessionId;
       const nextOriginChatId = patch.originChatId !== undefined ? patch.originChatId : current.originChatId;
       const nextOriginMessageId = patch.originMessageId !== undefined ? patch.originMessageId : current.originMessageId;
+      const nextOriginRootMessageId = patch.originRootMessageId !== undefined
+        ? (patch.originRootMessageId ?? undefined)
+        : current.originRootMessageId;
       const nextWorkingDir = patch.workingDir !== undefined ? patch.workingDir : current.workingDir;
       const nextLastRoutedAt = patch.lastRoutedAt ?? current.lastRoutedAt;
 
@@ -873,7 +954,7 @@ export class SuperAgentStore {
           UPDATE sa_tickets
           SET title = ?, summary = ?, status = ?,
               worker_app_id = ?, worker_chat_id = ?, worker_thread_root = ?, worker_thread_id = ?, worker_session_id = ?,
-              origin_chat_id = ?, origin_message_id = ?, working_dir = ?, updated_at = ?, last_routed_at = ?,
+              origin_chat_id = ?, origin_message_id = ?, origin_root_message_id = ?, working_dir = ?, updated_at = ?, last_routed_at = ?,
               completed_worker_generation = ?
           WHERE router_app_id = ? AND ticket_id = ?
         `)
@@ -888,6 +969,7 @@ export class SuperAgentStore {
           nextWorkerSessionId ?? null,
           nextOriginChatId,
           nextOriginMessageId ?? null,
+          nextOriginRootMessageId ?? null,
           nextWorkingDir ?? null,
           now,
           nextLastRoutedAt,
@@ -1028,6 +1110,11 @@ export class SuperAgentStore {
           workingDir: input.workingDir,
           originChatId: input.originChatId,
           originMessageId: input.originMessageId,
+          originRootMessageId: input.originRootMessageId !== undefined
+            ? input.originRootMessageId
+            : (existing.originChatId === input.originChatId
+              ? existing.originRootMessageId
+              : null),
           lastRoutedAt: now,
           now,
         })!;
@@ -1080,6 +1167,7 @@ export class SuperAgentStore {
     patch: {
       workerSessionId?: string;
       originChatId?: string;
+      originRootMessageId?: string | null;
       sourceMessageId?: string;
       workerTurnId?: string;
       workerGeneration?: number;
@@ -1093,6 +1181,9 @@ export class SuperAgentStore {
       if (!current) return undefined;
       const hasTurnClaim = patch.workerGeneration !== undefined || patch.workerTurnId !== undefined;
       const startsNewChain = !!patch.sourceMessageId && patch.sourceMessageId !== current.originMessageId;
+      const nextOriginRootMessageId = patch.originRootMessageId !== undefined
+        ? (patch.originRootMessageId ?? null)
+        : (current.originRootMessageId ?? null);
       const allowFlag = patch.allowDoneReopen === true ? 1 : 0;
 
       if (hasTurnClaim) {
@@ -1115,6 +1206,7 @@ export class SuperAgentStore {
                 worker_session_id = COALESCE(?, worker_session_id),
                 origin_chat_id = COALESCE(?, origin_chat_id),
                 origin_message_id = COALESCE(?, origin_message_id),
+                origin_root_message_id = ?,
                 handback_count = ?, last_routed_at = ?, updated_at = ?
             WHERE router_app_id = ? AND ticket_id = ?
               AND active_worker_generation = ? AND active_worker_turn_id = ?
@@ -1126,6 +1218,7 @@ export class SuperAgentStore {
             patch.workerSessionId ?? null,
             patch.originChatId ?? null,
             patch.sourceMessageId ?? null,
+            nextOriginRootMessageId,
             startsNewChain ? 0 : current.handbackCount,
             now,
             now,
@@ -1150,6 +1243,7 @@ export class SuperAgentStore {
               worker_session_id = COALESCE(?, worker_session_id),
               origin_chat_id = COALESCE(?, origin_chat_id),
               origin_message_id = COALESCE(?, origin_message_id),
+              origin_root_message_id = ?,
               handback_count = ?, last_routed_at = ?, updated_at = ?
           WHERE router_app_id = ? AND ticket_id = ? AND active_worker_turn_id IS NULL
             AND (status IN ('open', 'running', 'waiting') OR (? = 1 AND status = 'done'))
@@ -1158,6 +1252,7 @@ export class SuperAgentStore {
           patch.workerSessionId ?? null,
           patch.originChatId ?? null,
           patch.sourceMessageId ?? null,
+          nextOriginRootMessageId,
           startsNewChain ? 0 : current.handbackCount,
           now,
           now,
@@ -1521,6 +1616,7 @@ export class SuperAgentStore {
             UPDATE sa_routing_events
             SET path = ?, ticket_id = ?, target_app_id = ?, target_chat_id = ?, target_thread_root = ?,
                 source_preview = COALESCE(?, source_preview),
+                origin_root_message_id = COALESCE(?, origin_root_message_id),
                 recovery_payload = COALESCE(?, recovery_payload),
                 worker_turns = ?,
                 lease_owner = ?, lease_attempt = lease_attempt + 1,
@@ -1534,6 +1630,7 @@ export class SuperAgentStore {
             input.targetChatId ?? null,
             input.targetThreadRoot ?? null,
             input.sourcePreview ?? null,
+            input.originRootMessageId ?? null,
             input.recoveryPayload ?? null,
             workerTurns,
             input.leaseOwner ?? null,
@@ -1551,9 +1648,9 @@ export class SuperAgentStore {
         .prepare(`
           INSERT INTO sa_routing_events (
             router_app_id, source_chat_id, source_message_id, source_preview, parent_message_id, root_message_id,
-            path, ticket_id, target_app_id, target_chat_id, target_thread_root,
+            origin_root_message_id, path, ticket_id, target_app_id, target_chat_id, target_thread_root,
             status, lease_owner, lease_attempt, handback_count, detail, recovery_payload, worker_turns, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, 1, 0, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, 1, 0, ?, ?, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
@@ -1562,6 +1659,7 @@ export class SuperAgentStore {
           input.sourcePreview ?? null,
           input.parentMessageId ?? null,
           input.rootMessageId ?? null,
+          input.originRootMessageId ?? null,
           input.path,
           input.ticketId ?? null,
           input.targetAppId ?? null,
@@ -1805,12 +1903,13 @@ export class SuperAgentStore {
 
   getRouterState(routerAppId: string): SuperAgentRouterState | undefined {
     const row = this.db
-      .prepare('SELECT router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, updated_at FROM sa_router_state WHERE router_app_id = ?')
+      .prepare('SELECT router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, last_origin_root_message_id, updated_at FROM sa_router_state WHERE router_app_id = ?')
       .get(routerAppId) as {
         router_app_id: string;
         home_chat_id: string | null;
         last_origin_chat_id: string | null;
         last_origin_message_id: string | null;
+        last_origin_root_message_id: string | null;
         updated_at: number;
       } | undefined;
     if (!row) return undefined;
@@ -1819,13 +1918,14 @@ export class SuperAgentStore {
       ...(row.home_chat_id ? { homeChatId: row.home_chat_id } : {}),
       ...(row.last_origin_chat_id ? { lastOriginChatId: row.last_origin_chat_id } : {}),
       ...(row.last_origin_message_id ? { lastOriginMessageId: row.last_origin_message_id } : {}),
+      ...(row.last_origin_root_message_id ? { lastOriginRootMessageId: row.last_origin_root_message_id } : {}),
       updatedAt: Number(row.updated_at),
     };
   }
 
   upsertRouterState(
     routerAppId: string,
-    patch: { homeChatId?: string; lastOriginChatId?: string; lastOriginMessageId?: string },
+    patch: { homeChatId?: string; lastOriginChatId?: string; lastOriginMessageId?: string; lastOriginRootMessageId?: string | null },
     now = Date.now(),
   ): SuperAgentRouterState {
     return this.runInTx(() => {
@@ -1833,18 +1933,22 @@ export class SuperAgentStore {
       const homeChatId = patch.homeChatId ?? existing?.homeChatId ?? null;
       const lastOriginChatId = patch.lastOriginChatId ?? existing?.lastOriginChatId ?? null;
       const lastOriginMessageId = patch.lastOriginMessageId ?? existing?.lastOriginMessageId ?? null;
+      const lastOriginRootMessageId = patch.lastOriginRootMessageId !== undefined
+        ? (patch.lastOriginRootMessageId ?? null)
+        : (existing?.lastOriginRootMessageId ?? null);
       this.db
         .prepare(`
           INSERT INTO sa_router_state (
-            router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, updated_at
-          ) VALUES (?, ?, ?, ?, ?)
+            router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, last_origin_root_message_id, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(router_app_id) DO UPDATE SET
             home_chat_id = excluded.home_chat_id,
             last_origin_chat_id = excluded.last_origin_chat_id,
             last_origin_message_id = excluded.last_origin_message_id,
+            last_origin_root_message_id = excluded.last_origin_root_message_id,
             updated_at = excluded.updated_at
         `)
-        .run(routerAppId, homeChatId, lastOriginChatId, lastOriginMessageId, now);
+        .run(routerAppId, homeChatId, lastOriginChatId, lastOriginMessageId, lastOriginRootMessageId, now);
       return this.getRouterState(routerAppId)!;
     });
   }

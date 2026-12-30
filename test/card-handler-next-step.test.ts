@@ -64,10 +64,10 @@ vi.mock('../src/im/lark/identity-cache.js', () => ({
 }));
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
   isKnownPeerBot: () => false,
-  evaluateTalk: () => ({ allowed: true, reason: 'allowedUser' }),
+  evaluateTalk: (...args: unknown[]) => mocks.evaluateTalk(...args),
   canOperate: (..._args: unknown[]) => mocks.canOperate(),
   canTalk: () => true,
-  grantCommandRestriction: () => ({ blocked: false }),
+  grantCommandRestriction: (...args: unknown[]) => ({ blocked: mocks.grantBlocked(...args) }),
   isTrustedSameOwnerSiblingBot: () => false,
 }));
 vi.mock('../src/services/team-bots-store.js', () => ({ isTeamBot: () => false }));
@@ -99,26 +99,27 @@ const CLICKER = 'ou_clicker';
 mocks.dataDir = mkdtempSync(join(tmpdir(), 'botmux-next-step-click-'));
 afterAll(() => rmSync(mocks.dataDir, { recursive: true, force: true }));
 
-function liveSession(rootMessageId: string): DaemonSession {
+function liveSession(rootMessageId: string, chatType: 'group' | 'p2p' = 'group'): DaemonSession {
   return {
-    session: { sessionId: SID, chatId: 'oc_chat', rootMessageId, scope: 'thread', larkAppId: APP, ownerOpenId: 'ou_owner', workingDir: '/tmp' },
+    session: { sessionId: SID, chatId: 'oc_chat', rootMessageId, scope: chatType === 'p2p' ? 'chat' : 'thread', larkAppId: APP, ownerOpenId: 'ou_owner', workingDir: '/tmp' },
     worker: { killed: false },
     larkAppId: APP,
     chatId: 'oc_chat',
-    chatType: 'group',
-    scope: 'thread',
+    chatType,
+    scope: chatType === 'p2p' ? 'chat' : 'thread',
     hasHistory: true,
     workingDir: '/tmp',
   } as unknown as DaemonSession;
 }
 
-function setup(noteTurnReceived = async () => {}, rootMessageId = ROOT) {
-  const ds = liveSession(rootMessageId);
+function setup(noteTurnReceived = async () => {}, rootMessageId = ROOT, chatType: 'group' | 'p2p' = 'group') {
+  const ds = liveSession(rootMessageId, chatType);
   ds.session.status = 'active';
   ds.currentTurnId = 'om_completed';
   ds.lastTurnTerminalTurnId = 'om_completed';
   ds.lastTurnTerminalStatus = 'completed';
-  const activeSessions = new Map<string, DaemonSession>([[sessionKey(rootMessageId, APP), ds]]);
+  const mapKey = chatType === 'p2p' ? ds.chatId : rootMessageId;
+  const activeSessions = new Map<string, DaemonSession>([[sessionKey(mapKey, APP), ds]]);
   const beginNewTurn = vi.fn();
   const binder = createCardClickTurnBinder({
     activeSessions,
@@ -126,6 +127,7 @@ function setup(noteTurnReceived = async () => {}, rootMessageId = ROOT) {
     noteTurnReceived,
     beginNewTurn,
     trustedCallerForInboundTurn: async (app, openId) => ({ senderType: 'user', requestUserOpenId: openId, requestLarkAppId: app }),
+    enforceTurnQuota: (...args: unknown[]) => mocks.enforceQuota(...args),
   });
   const sessionReply = vi.fn(async () => 'om_ack');
   const deps = { activeSessions, sessionReply, lastRepoScan: new Map(), cardClickTurn: binder.accept } as any;
@@ -142,13 +144,15 @@ function simulateRestoredCompletedTurn(ds: DaemonSession, turnId = 'om_completed
 }
 
 /** The callback Lark delivers for the row's button, as the reply card built it. */
-function nextStepClick(text: string, operator = CLICKER): any {
-  const token = issueSessionCardClickTurn({ dataDir: mocks.dataDir, larkAppId: APP, sessionId: SID, prompt: text })!;
+function nextStepClick(text: string, operator = CLICKER, chatId = 'oc_chat', chatType: 'group' | 'p2p' = 'group'): any {
+  const token = issueSessionCardClickTurn({
+    dataDir: mocks.dataDir, larkAppId: APP, sessionId: SID, chatId, chatType, prompt: text,
+  })!;
   const element = buildNextStepElement({ text, ...token }) as any;
   return {
     operator: { open_id: operator },
     action: { value: element.columns[1].elements[0].behaviors[0].value },
-    context: { open_message_id: 'om_reply_card' },
+    context: { open_message_id: 'om_reply_card', open_chat_id: chatId },
   };
 }
 
@@ -166,6 +170,9 @@ beforeEach(() => {
   delete mocks.botConfig.groupSerialInput;
   vi.mocked(forkWorker).mockClear();
   mocks.canOperate.mockReset().mockReturnValue(true);
+  mocks.evaluateTalk.mockReset().mockReturnValue({ allowed: true, reason: 'allowedUser' });
+  mocks.grantBlocked.mockReset().mockReturnValue(false);
+  mocks.enforceQuota.mockReset().mockResolvedValue({ outcome: 'allowed' });
   mocks.sendWorkerInput.mockReset().mockReturnValue(true);
   mocks.sendMessage.mockClear();
   vi.mocked(getMessageDetail).mockReset();
@@ -249,6 +256,118 @@ describe('next-step button click', () => {
   });
 });
 
+describe('p2pOpen DM continuation without operate permission', () => {
+  it('sends a non-editable suggestion as the DM user through the quota gate', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
+    const { deps, sessionReply } = setup(async () => {}, ROOT, 'p2p');
+    const result = await click(nextStepClick('继续查日志', CLICKER, 'oc_chat', 'p2p'), deps);
+    expect(result.toast.type).toBe('info');
+    expect(mocks.evaluateTalk).toHaveBeenCalledWith(APP, 'oc_chat', CLICKER, undefined, undefined, 'p2p');
+    expect(mocks.enforceQuota).toHaveBeenCalledWith(expect.objectContaining({
+      chatId: 'oc_chat', chatType: 'p2p', senderOpenId: CLICKER, prompt: '继续查日志',
+    }));
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    expect(sessionReply).toHaveBeenCalled();
+  });
+
+  it('sends an editable suggestion after the p2p gate', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
+    const { deps } = setup(async () => {}, ROOT, 'p2p');
+    const token = nextStepIo.issue({ ...liveSession(ROOT, 'p2p') }, '确认这一步', 'om_completed')!;
+    const row = buildNextStepElement({ text: '确认这一步', ...token, editable: true }) as any;
+    const data = {
+      operator: { open_id: CLICKER },
+      context: { open_message_id: 'om_reply_card', open_chat_id: 'oc_chat' },
+      action: {
+        value: row.elements[0].elements[1].behaviors[0].value,
+        form_value: { [NEXT_STEP_PROMPT_FIELD]: '改成别的' },
+      },
+    };
+    const result = await click(data, deps);
+    expect(result.toast.type).toBe('info');
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const [, input] = mocks.sendWorkerInput.mock.calls[0] as unknown as [unknown, { content: string }];
+    expect(input.content).toBe('改成别的');
+  });
+
+  it('rejects a card forwarded to another chat with the chat-mismatch toast', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
+    const { deps } = setup(async () => {}, ROOT, 'p2p');
+    const data = nextStepClick('转发来的按钮', CLICKER, 'oc_other', 'p2p');
+    const result = await click(data, deps);
+    expect(result.toast).toEqual({ type: 'error', content: t('card.click_turn.chat_mismatch') });
+    expect(mocks.enforceQuota).not.toHaveBeenCalled();
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+  });
+
+  it('rejects a callback missing open_chat_id', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    const { deps } = setup(async () => {}, ROOT, 'p2p');
+    const data = nextStepClick('缺少会话来源', CLICKER, 'oc_chat', 'p2p');
+    delete data.context.open_chat_id;
+    const result = await click(data, deps);
+    expect(result.toast.type).toBe('error');
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+  });
+
+  it('keeps blocked and grant-restricted users out even with a valid DM card', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: false, reason: 'blocked' });
+    const blocked = await click(nextStepClick('被拉黑', CLICKER, 'oc_chat', 'p2p'), setup(async () => {}, ROOT, 'p2p').deps);
+    expect(blocked.toast).toEqual({ type: 'error', content: t('card.click_turn.blocked') });
+
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'chatGrant' });
+    mocks.grantBlocked.mockReturnValue(true);
+    const grant = await click(nextStepClick('只有授权', CLICKER, 'oc_chat', 'p2p'), setup(async () => {}, ROOT, 'p2p').deps);
+    expect(grant.toast).toEqual({ type: 'error', content: t('card.click_turn.grant_blocked') });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+  });
+
+  it('surfaces quota denial and starts nothing', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
+    mocks.enforceQuota.mockResolvedValue({ outcome: 'denied' });
+    const { deps } = setup(async () => {}, ROOT, 'p2p');
+    const result = await click(nextStepClick('超额了', CLICKER, 'oc_chat', 'p2p'), deps);
+    expect(result.toast).toEqual({ type: 'error', content: t('card.click_turn.quota_denied') });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges handled as info and rejects a second click as replay', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
+    mocks.enforceQuota.mockResolvedValue({ outcome: 'handled' });
+    const { deps } = setup(async () => {}, ROOT, 'p2p');
+    const data = nextStepClick('交给外部', CLICKER, 'oc_chat', 'p2p');
+
+    const handled = await click(data, deps);
+    expect(handled.toast).toEqual({ type: 'info', content: t('card.click_turn.handled') });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+
+    const replay = await click(data, deps);
+    expect(replay.toast).toEqual({ type: 'error', content: t('card.click_turn.replayed') });
+    expect(mocks.enforceQuota).toHaveBeenCalledTimes(1);
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+  });
+
+  it('reports a block revocation that lands during turn preparation before dispatch', async () => {
+    mocks.canOperate.mockReturnValue(false);
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'p2pOpen' });
+    const noteTurnReceived = async () => {
+      mocks.evaluateTalk.mockReturnValue({ allowed: false, reason: 'blocked' });
+    };
+    const { deps, sessionReply } = setup(noteTurnReceived, ROOT, 'p2p');
+    await click(nextStepClick('准备中被拉黑', CLICKER, 'oc_chat', 'p2p'), deps);
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect(sessionReply).toHaveBeenCalledWith(
+      expect.any(String), t('card.click_turn.blocked'), 'text', APP,
+    );
+  });
+});
+
 function editableClick(prompt?: string, responseToTurnId = 'om_completed') {
   const text = '查 CI 结果';
   const token = nextStepIo.issue(liveSession(ROOT), text, responseToTurnId)!;
@@ -258,7 +377,7 @@ function editableClick(prompt?: string, responseToTurnId = 'om_completed') {
   return {
     row, panel, field, submit,
     data: {
-      operator: { open_id: CLICKER }, context: { open_message_id: 'om_reply_card' },
+      operator: { open_id: CLICKER }, context: { open_message_id: 'om_reply_card', open_chat_id: 'oc_chat' },
       action: { value: submit.behaviors[0].value,
         ...(prompt === undefined ? {} : { form_value: { [NEXT_STEP_PROMPT_FIELD]: prompt } }) },
     },

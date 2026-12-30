@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isolatedAppConfirmed } from './services/constrained-invocation/isolation.js';
 import { boundSteerKey, matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -44,11 +45,10 @@ import {
   parseTokenUsagePair,
 } from './services/codex-app-token-usage.js';
 import {
-  CODEX_BROWSER_DYNAMIC_TOOL,
   CodexBrowserBroker,
   type DynamicToolCallParams,
 } from './services/codex-browser-broker.js';
-import type { CodexBrowserFamily } from './core/codex-browser-config.js';
+import { parseBrowserExtensions, type BrowserExtensionConfig, type CodexBrowserFamily } from './core/codex-browser-config.js';
 import type { CodexServiceTier } from './services/codex-service-tier.js';
 import {
   isCodexReasoningEffort,
@@ -106,6 +106,7 @@ interface Args {
   browserFamily?: CodexBrowserFamily;
   browserAutoApproveOrigins?: boolean;
   browserPluginRoot?: string;
+  browserExtensions?: BrowserExtensionConfig[];
 }
 
 interface ActiveTurn {
@@ -364,6 +365,7 @@ function parseArgs(argv: string[]): Args {
       i++;
     }
     else if (key === '--browser-family' && (val === 'chrome' || val === 'edge')) { out.browserFamily = val; i++; }
+    else if (key === '--browser-extensions' && val !== undefined) { out.browserExtensions = parseBrowserExtensions(JSON.parse(val)); i++; }
     else if (key === '--browser-plugin-root' && val !== undefined) { out.browserPluginRoot = val; i++; }
     else if (key === '--browser-auto-approve-origins') { out.browserAutoApproveOrigins = true; }
   }
@@ -913,6 +915,7 @@ const browserBroker = args.browserFamily
   ? new CodexBrowserBroker({
       sessionId: args.sessionId,
       family: args.browserFamily,
+      extensions: args.browserExtensions,
       autoApproveOrigins: args.browserAutoApproveOrigins === true,
       codexBin: args.codexBin,
       ...(args.browserPluginRoot ? { pluginRoot: args.browserPluginRoot } : {}),
@@ -2429,9 +2432,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       baseInstructions: 'You are a read-only AI assistant. Answer only from the supplied conversation.',
       developerInstructions: 'Return the final reply as text in the language of the question. Botmux handles delivery and signature. Do not attempt actions or claim to have checked external data.',
     }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
-    if (started?.isolatedDynamicTools !== true || started.thread?.ephemeral !== true
-        || typeof started.thread.id !== 'string' || !started.thread.id.trim()
-        || started.sandbox?.type !== 'readOnly' || started.sandbox.networkAccess !== false) {
+    if (!isolatedAppConfirmed(started)) {
       throw new Error('Codex App did not confirm isolated substitute mode');
     }
     const id: string = started.thread.id;
@@ -2465,7 +2466,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
         // external runner so the desktop UI can render follow-up messages.
         ...(!forkPending ? { persistExtendedHistory: true } : {}),
         ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
-        ...(!forkPending && browserBroker ? { dynamicTools: [CODEX_BROWSER_DYNAMIC_TOOL] } : {}),
+        ...(!forkPending && browserBroker ? { dynamicTools: [browserBroker.dynamicTool] } : {}),
       }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, method) });
       const resumedThreadId = resumed.thread?.id;
       if (typeof resumedThreadId !== 'string' || !resumedThreadId.trim()) throw new Error('Missing thread identity');
@@ -2575,7 +2576,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
     // Keep Codex App's rich history in sync with turns created by this
     // external runner so the desktop UI can render follow-up messages.
     persistExtendedHistory: true,
-    ...(browserBroker ? { dynamicTools: [CODEX_BROWSER_DYNAMIC_TOOL] } : {}),
+    ...(browserBroker ? { dynamicTools: [browserBroker.dynamicTool] } : {}),
   }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
   const startedThreadId = String(started.thread.id);
   threadId = startedThreadId;
@@ -3878,7 +3879,9 @@ async function shutdown(code: number): Promise<void> {
   cancelRunnerIdleSettle();
   if (controlReconnectTimer) clearTimeout(controlReconnectTimer);
   controlSocket?.destroy();
-  await browserBroker?.close().catch(() => {});
+  await browserBroker?.close().catch(error => {
+    console.error(`[codex-app] browser cleanup was not confirmed during shutdown: ${asError(error).message}`);
+  });
   client?.close();
   process.exit(code);
 }

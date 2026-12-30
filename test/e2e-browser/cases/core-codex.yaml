@@ -8,27 +8,27 @@ cases:
       - feishu.openAndSend:
           scenario: bot-codex-basic
           $:
-            timeout: 1_800_000
+            timeout: 1800000
       - feishu.waitForBotResponse:
           scenario: bot-codex-basic
           $:
-            timeout: 300_000
+            timeout: 300000
       - feishu.close:
           scenario: bot-codex-basic
           $:
-            timeout: 60_000
+            timeout: 60000
   - name: Codex prompt submission
     tags: [bot, codex, core]
     steps:
       - feishu.openAndSend:
           scenario: bot-codex-prompt
           $:
-            timeout: 1_800_000
+            timeout: 1800000
       - feishu.waitForBotResponse:
           scenario: bot-codex-prompt
           $:
-            timeout: 300_000
+            timeout: 300000
       - feishu.close:
           scenario: bot-codex-prompt
           $:
-            timeout: 60_000
+            timeout: 60000

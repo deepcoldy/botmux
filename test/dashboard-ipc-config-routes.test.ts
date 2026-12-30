@@ -4,7 +4,7 @@
  * 校验失败、成功写盘与响应形状。期望值来自重构前基线的逐字对比（重构前后 4085 次请求的
  * 响应与 bots.json 落盘内容完全一致）。
  */
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { promises as fsp, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -58,6 +58,7 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-skills', LEGACY],
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-sandbox', LEGACY],
+  ['/api/bot-guest-tool-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
   ['/api/bot-doc-comment-edit-policy', LEGACY],
@@ -167,6 +168,12 @@ const CASES: readonly Case[] = [
   ['/api/bot-sandbox', JSON.stringify({ mode: 'readonly', readOnlyTools: { webRead: 'yes' } }), 400, {
     ok: false, error: 'bad_read_only_tools',
   }],
+  ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }), 200, {
+    ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: { mode: 'readonly', source: 'configured' }, readOnlyTools: ALL_READ_ONLY_TOOLS_OFF,
+  }, { sandbox: 'readonly', guestToolPolicy: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }],
+  ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'everything' }), 400, {
+    ok: false, error: 'bad_guest_tool_policy',
+  }],
   ['/api/bot-sandbox-network-policy', '{"policy":null}', 200, { ok: true, sandboxNetworkPolicy: null, warnings: [] }],
   ['/api/bot-sandbox-network-policy', '{"policy":1,"x":2}', 400, { ok: false, error: 'policy_required' }],
   // 校验通过后由 applyConfigField 拒绝：reason 原样作为 400 的 error。
@@ -256,6 +263,28 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
   let previousGlobalConfig: string | undefined;
 
   const persistedBot = () => JSON.parse(readFileSync(configPath, 'utf8'))[0] as Record<string, unknown>;
+  it('round-trips the opt-in Codex adopt history directory without changing the launch home', async () => {
+    const home = join(dir, 'desktop');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(join(home, 'sessions'), { recursive: true });
+    const save = (fields: Record<string, unknown>) =>
+      put('/api/bot-agent', JSON.stringify({ cliId: 'codex', ...fields }));
+    const written = await save({ codexAdoptHistoryDir: home + '/' });
+    expect(await written.json()).toMatchObject({ ok: true, codexAdoptHistoryDir: home });
+    expect(getBot(APP_ID).config.codexAdoptHistoryDir).toBe(home);
+    expect(loadBotConfigs()[0].codexAdoptHistoryDir).toBe(home);
+    expect(persistedBot().cliConfigDir).toBeUndefined();
+    expect((await save({})).status).toBe(200); // Older clients preserve the field.
+    expect(persistedBot().codexAdoptHistoryDir).toBe(home);
+    for (const invalid of ['relative', join(home, 'sessions'), join(dir, 'missing')]) {
+      expect((await save({ codexAdoptHistoryDir: invalid })).status).toBe(400);
+      expect(persistedBot().codexAdoptHistoryDir).toBe(home);
+    }
+    expect(persistedBot().cliConfigDir).toBeUndefined();
+    expect(await (await save({ codexAdoptHistoryDir: null })).json()).toMatchObject({ ok: true, codexAdoptHistoryDir: null });
+    expect(persistedBot()).not.toHaveProperty('codexAdoptHistoryDir');
+    expect(getBot(APP_ID).config.codexAdoptHistoryDir).toBeUndefined();
+  });
   const put = (path: string, body?: string) => fetch(`http://127.0.0.1:${handle!.port}${path}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
@@ -825,6 +854,62 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     }
   });
 
+  it('enforces guest-policy expansion consent at the real IPC boundary', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code',
+      sandbox: 'readonly', guestToolPolicy: 'readonly',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    const before = readFileSync(configPath, 'utf8');
+    const refused = await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'off' }));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ ok: false, error: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    const confirmed = await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'off', confirmAccessExpansion: true }));
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.json()).toMatchObject({ ok: true, guestToolPolicy: { mode: 'off', source: 'configured' } });
+    expect(persistedBot()).toMatchObject({ guestToolPolicy: 'off' });
+    expect(persistedBot()).not.toHaveProperty('sandbox');
+  });
+
+  it('rejects a new tiered write while reading its persisted legacy value as readonly', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', guestToolPolicy: 'tiered',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    expect(persistedBot()).toMatchObject({ guestToolPolicy: 'tiered' });
+    const before = readFileSync(configPath, 'utf8');
+
+    const res = await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'tiered' }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ ok: false, error: 'guest_tool_policy_tiered_removed' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+  });
+
+  it('enforces consent when the legacy sandbox route removes a read-only floor', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', sandbox: 'readonly',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    const before = readFileSync(configPath, 'utf8');
+    const refused = await put('/api/bot-sandbox', JSON.stringify({ mode: 'off' }));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ ok: false, error: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    const confirmed = await put('/api/bot-sandbox', JSON.stringify({ mode: 'oncall', confirmAccessExpansion: true }));
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.json()).toMatchObject({
+      ok: true, mode: 'oncall',
+      guestToolPolicy: { mode: 'off', source: 'default' },
+    });
+    expect(persistedBot()).toMatchObject({ sandbox: 'oncall' });
+  });
+
   describe('saving a zero-injection CLI or backend', () => {
     const setBot = (cliId: string, backendType: string, promptInjection = 'none') => {
       writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId, backendType, promptInjection }]));
@@ -1156,6 +1241,43 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot().replyCardMermaid).toBeUndefined();
   });
 
+  it('publishes the committed cost settings to the active bot even if the registry reloaded during rename', async () => {
+    const rename = fsp.rename;
+    const spy = vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === configPath) loadBotConfigs().forEach(c => registerBot(c));
+      return rename(from, to);
+    });
+    try {
+      const price = { input: 2, output: 4 };
+      expect((await put('/api/bot-card-prefs', JSON.stringify({ replyFooterCost: { enabled: true } }))).status).toBe(200);
+      expect(getBot(APP_ID).config.replyFooterCost?.enabled).toBe(true);
+      expect((await put('/api/bot-model-price', JSON.stringify({ model: 'demo', price }))).status).toBe(200);
+      expect(getBot(APP_ID).config.pricing?.models?.demo).toEqual(price);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('persists reply settings and edits exactly one price without disclosing rates', async () => {
+    const prefs = (replyFooterCost: unknown) => put('/api/bot-card-prefs', JSON.stringify({ replyFooterCost }));
+    expect((await prefs({ enabled: true, mode: 'invalid' })).status).toBe(400);
+    const settings = { enabled: true, mode: 'compact', showSessionTotal: false, currency: 'usd' };
+    expect(await (await prefs({ enabled: true })).json()).toMatchObject({ replyFooterCost: settings });
+    const price = { input: 2, output: 4, cacheRead: 0 };
+    const save = (model: string, value: unknown) => put('/api/bot-model-price', JSON.stringify({ model, price: value }));
+    expect((await save('constructor', price)).status).toBe(400);
+    expect((await save('demo-a', { ...price, cacheRead: -1 })).status).toBe(400);
+    expect(await (await save('demo-a', price)).json()).toEqual({ ok: true });
+    expect((await save('demo-b', price)).status).toBe(200);
+    expect((await save('demo-a', null)).status).toBe(200);
+    expect(persistedBot().pricing).toEqual({ models: { 'demo-b': price } });
+    expect(getBot(APP_ID).config.pricing?.models).toEqual({ 'demo-b': price });
+    const shown = await (await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`)).json();
+    expect(shown.replyFooterCost).toEqual(settings);
+    expect(shown).not.toHaveProperty('pricing');
+    expect((await save('demo-b', null)).status).toBe(200);
+    expect(persistedBot()).not.toHaveProperty('pricing');
+    expect(getBot(APP_ID).config.pricing).toBeUndefined();
+  });
+
   it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
     // 复审 R2 阻断：写路径与 store 投影都有该字段，但在线 GET /api/bot-default-oncall
     // 的响应对象漏投影，Dashboard 刷新后开关显示回关闭。这里钉住真实 PUT → 落盘 → GET 读回。
@@ -1179,6 +1301,30 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('suppressResumeSuccessNotice');
     expect(getBot(APP_ID).config.suppressResumeSuccessNotice).toBeUndefined();
     expect(await shown()).toBe(false);
+  });
+
+  it('/api/bot-card-prefs silentTurnReceipt round-trips through PUT, disk and the defaults GET', async () => {
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).silentTurnReceipt;
+    };
+    // Default on: an unset field projects as true.
+    expect(await shown()).toBe(true);
+
+    const off = await put('/api/bot-card-prefs', '{"silentTurnReceipt":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, silentTurnReceipt: false });
+    expect(persistedBot().silentTurnReceipt).toBe(false);
+    expect(getBot(APP_ID).config.silentTurnReceipt).toBe(false);
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"silentTurnReceipt":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, silentTurnReceipt: true });
+    expect(persistedBot()).not.toHaveProperty('silentTurnReceipt');
+    expect(getBot(APP_ID).config.silentTurnReceipt).toBeUndefined();
+    expect(await shown()).toBe(true);
   });
 
   it('/api/bot-card-prefs botToBotSerialInput tri-state round-trips through PUT, disk and the defaults GET', async () => {

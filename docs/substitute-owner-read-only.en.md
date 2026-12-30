@@ -1,12 +1,14 @@
-# Substitute mode: owner-identity replies and read-only tools
+# Legacy owner-identity replies and read-only compatibility
 
 Both features are opt-in. With no configuration change, triggering, tools and reply identity remain unchanged.
 
-> For new setups, use Dashboard **Global Settings → Personal substitute**. Its machine-wide single-Bot authority provides cross-Bot exclusion, trigger/duty/presence rules and custom prompts. See [Personal substitute](./personal-substitute.en.md). The per-Bot `replyAsOwner` shape below remains for legacy configurations that have not migrated.
+> For new setups, use Dashboard **Global Settings → AI Twin**. Its machine-wide single-Bot authority provides cross-Bot exclusion, trigger/duty/presence rules and custom prompts. See [Personal substitute](./personal-substitute.en.md). The per-Bot `replyAsOwner` shape below remains for legacy configurations that have not migrated. For a shared team Bot or a platform without `send_as_user`, use the Bot's **Bot settings → Group auto-reply (as Bot)** instead; it needs no owner-identity send permission.
+
+For strict read-only access, select **Read-only tools** under the target Bot's **Bot settings → Permissions & security → Visitor tool permissions**. Visitor tool permissions have exactly two modes: **Off (unrestricted)** and **Read-only tools**. Legacy global `readOnlyTools` / `tieredAccessEnabled` apply only while the Bot's `guestToolPolicy` is absent. A legacy `tieredAccessEnabled: true` value fails closed to read-only, and the retired key is removed on the next global-config save. An explicit Bot policy takes precedence over legacy fields. The hard restrictions below apply to read-only mode.
 
 ## Configuration
 
-The legacy per-Bot shape remains readable under Dashboard → Bot configuration → Substitute mode; migrate owner-identity replies to the global single-Bot entry when possible. `bots.json` example:
+Dashboard **Bot settings → Group auto-reply (as Bot)** shows legacy `replyAsOwner: true` only as a read-only migration notice. It no longer provides an owner-reply switch, legacy bridge probe, owner-signature editor, or legacy `readOnlyTools` editor. Follow the migration link to clean up through the global single-Bot entry. Normal group auto-reply saves preserve these legacy fields rather than silently migrating them. The HTTP save route ignores stale legacy values from an old browser, while the store retains the latest on-disk values inside its file lock, so an old page cannot restore a field removed by migration. The legacy `bots.json` shape remains:
 
 ```json
 {
@@ -23,7 +25,7 @@ The legacy per-Bot shape remains readable under Dashboard → Bot configuration 
 
 - `replyAsOwner` sends the final answer as the authenticated owner through any enabled, ready and authenticated `im-user-bridge` plugin. Discovery is capability-based; no plugin ID is hard-coded. `replyMode: thread | quote` and `disclosure` retain their meanings.
 - `ownerSendSignature` is optional and limited to 500 characters. Empty inherits `steward.ownerSendSignature`; a non-empty value is the substitute-specific signature. A matching trailing signature is never duplicated.
-- `readOnlyTools` is one hard-enforced policy, not prompt-only guidance. Dashboard recommends it when owner-identity replies are enabled.
+- `readOnlyTools` is one hard-enforced policy, not prompt-only guidance. For new configuration, use the target Bot's **Permissions & security → Visitor tool permissions**; group auto-reply provides only a link to that section.
 
 A missing/unauthenticated bridge or send failure never falls back to a Bot message pretending to be the owner. Botmux logs the failure, uses the existing retry/undelivered-reply retention flow, and posts an explicit auxiliary Bot notice. Oversized MiniMax/AtomCode/Qoder answers reuse the sanitized `reply.md` bytes as an owner-bridge attachment instead of dropping the file fallback.
 

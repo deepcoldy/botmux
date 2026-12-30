@@ -20,6 +20,8 @@ BotMux 有**两种 OS 文件沙盒和一种工具权限模式**，统一为四�
 - 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。`readonly` 目前只能通过 Dashboard / `bots.json` 按 Bot 配置，`BOTMUX_SANDBOX=readonly` 也属于非法值并拒绝启动。
 - 优先级：`BOTMUX_SANDBOX` 为 `1`/`oncall`/`scratch` > 旧字段 `readIsolation: true`（= oncall）> bot 自己的 `sandbox`。未设、空、`0`、`false` 都是「不强制」，按 bot 配置走，**不会关掉 bot 自己开的沙盒**——这个变量只能全局强制开，不能全局关。
 
+在 Dashboard 的白名单隔离设置里，切到文本模式可一次编辑多条路径。每行写一条规则，用空格或制表符分隔权限和路径，例如 `rw ~/work`、`ro ~/docs` 或 `deny ~/work/secrets`。空行和以 `#` 开头的注释会跳过。无法识别的规则会标明行号，修正后才能预览、切回目录树或保存整份策略。
+
 scratch 专属字段（均可选）：
 
 ```json

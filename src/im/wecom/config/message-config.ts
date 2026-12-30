@@ -106,6 +106,10 @@ export function validateWecomMessageConfig(raw: unknown): WecomMessageConfig {
         throw new Error('unsupported_wecom_feedback_button_align');
       }
       delete feedback.buttonAlign;
+      if (feedback.buttonPlacement !== undefined && feedback.buttonPlacement !== 'native') {
+        throw new Error('unsupported_wecom_feedback_button_placement');
+      }
+      delete feedback.buttonPlacement;
       const reviewers = feedback.reviewers ?? [];
       if (!Array.isArray(reviewers)
         || reviewers.some(user => typeof user !== 'string' || !user.trim() || user.length > 256 || user === '*' || /[\s\0]/.test(user))) {

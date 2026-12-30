@@ -91,7 +91,7 @@ What the requester sees if they message the bot again while waiting:
 Special cases:
 
 - **Turn off automatic cards**: Dashboard **Bot Config → Authorization & Quota → Auto grant card for blocked @mentions** (`autoGrantRequestCards`, on by default). When off, messages are still blocked, just silently.
-- **A blocked DM is silent by default**: there's no owner in that DM, and replying with a card would go to the stranger (useless to them, and it would reveal the owner), so no card is sent.
+- **A blocked DM is silent by default**: there's no owner in that DM, and replying with a card would go to the stranger (useless to them, and it would reveal the owner), so no card is sent. To tell people where to reach the bot, set `p2pDeniedReply` (Dashboard **Bot Config → Authorization & Quota → Reply to blocked direct messages**, or `/botconfig set p2pDeniedReply <text>`). It only sends that text: no access is granted and no session starts. Each person gets it at most once every 24 hours (the count resets when the daemon restarts); if sending fails, their next message retries. Linux counts time spent in system suspend. Other platforms use the runtime’s monotonic clock, which can pause during suspend. When request forwarding (below) is on and automatic grant cards are not turned off, the request flow applies instead; if automatic grant cards are off (`autoGrantRequestCards=false`), this reply is still sent. Not sent in multi-replica mode (`BOTMUX_COORDINATION_MODE=primary`).
 - **Blocked users** never trigger request cards.
 
 ### Forward request cards to the owner's DM
@@ -211,6 +211,29 @@ Key points:
 - It doesn't change `allowedUsers`, `allowedChatGroups`, or team trust, and doesn't grant admin commands such as `/repo`, `/cd`, `/restart`.
 - Run it on the machine where the daemon runs; the command reads the local `.dashboard-secret` to call the receiver daemon.
 - On success it prints one line of JSON to stdout; on failure it prints the error to stderr and exits non-zero.
+
+## Group free talk & unattended bot-to-bot rounds (two dimensions)
+
+To allow free plain-conversation access in regular Feishu groups and topic groups (no repeated grant cards, no per-person message quota or expiry) for **humans** and/or **other bots**, and to govern **unattended automatic bot-to-bot exchanges**, configure at two levels:
+
+- **Bot default (`groupChatPolicy`)**: Dashboard → **Bot Config → Security → Group Free Talk & Bot Rounds (Bot Default)**. Applies to this single receiving bot only (not deployment-wide) across regular groups and topic groups; never opens DMs (`p2p`) or session groups (`p2pMode: "group"`).
+- **Per-group override (`chatGroupChatPolicies[chatId]`)**: Dashboard → **Groups → Manage → Bot settings → Group talk access & bot-to-bot rounds**. Takes precedence over the bot default. Each field can independently inherit, override (including reverting an `open` bot default back to `restricted` original authorization rules), or be cleared to restore inheritance.
+
+Three independent fields:
+
+1. **Human talk access (`humans`)**: `restricted` (original authorization rules, default) or `open` (talk-only free talk, exempt from grant cards and personal quota/duration).
+2. **Other-bot talk access (`bots`)**: `restricted` (original authorization rules, default) or `open` (talk-only free talk, exempt from grant cards and personal quota/duration).
+3. **Unattended bot-to-bot rounds (`botRounds`)**:
+   - `unlimited` (default): no soft round confirmation card. **Note**: this only disables soft prompts; the independent anti-runaway hard circuit breaker (`botLoopBreaker`, default 100 msgs / 30 min per sender) stays active.
+   - `confirm` (default `maxRounds: 10`, valid range `1–1000`): counts completed effective rounds (`peer asks + this bot delivers an effective final reply = 1 round`), isolated by `(receiver bot × chat × topic × sender bot)`, excluding progress updates, duplicate deliveries, unanswered turns, and replays. Rounds `1..N` complete uninterrupted; before round `N+1` starts, the trigger message is held and one interactive confirmation card is posted for an authorized human to choose **Continue +N rounds** (single replay), **No more prompts in this topic**, or **Stop auto-chat**.
+   - `pause` (default `maxRounds: 10`, valid range `1–1000`): pauses further unattended replies after `N` completed rounds with a single notice until a trusted human speaks in the topic.
+
+Safety boundaries:
+
+- **Talk-only**: free talk never expands admin/command/tool privileges (`canOperate` stays restricted to `allowedUsers`), always honors `blockedUsers` veto, and preserves existing `@`-mention addressing (never turns into passive listening to un-`@`ed messages).
+- **Non-destructive & unconfigured parity**: leaving both unset preserves existing behavior identically and never rewrites legacy `allowedChatGroups` / `chatGrants` / `globalGrants`. Reverting a chat to `restricted` returns to original authorization rules (distinct from blocking, and does not delete legacy `allowedChatGroups` / `oncallChats`).
+- **Human reset & no grant revocation**: human conversations are never counted against round limits; any normal message from a trusted human in that topic resets the auto counter and clears pending holds/pauses. Hitting a round limit or clicking Stop never revokes talk authorization.
+- **Independent-deployment scope**: settings govern this receiving bot (plus co-hosted same-machine card deduplication); externally or independently deployed peer bots remain governed by their own configurations.
 
 ## Common questions
 

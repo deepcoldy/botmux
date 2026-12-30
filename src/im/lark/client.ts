@@ -49,8 +49,11 @@ import {
   LARK_CODE_MESSAGE_RECALL_EXPIRED,
   LARK_CODE_MESSAGE_UPDATE_EXPIRED,
   LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_REACTION_TYPE_INVALID,
   LARK_CODE_USER_SCOPE_MISSING,
+  LarkInvalidReactionError,
   ResourceDownloadRefusedError,
+  ResourceAppTokenPermissionError,
   classifyLarkResourceRefusalCode,
   larkApiError,
   structuredLarkCode,
@@ -169,6 +172,9 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
 export function __testOnly_resetAllBotClients(): void {
   allBotClients = null;
   allBotClientsFingerprint = null;
+  listBotsApiFailures.clear();
+  chatBotMemberDisplayCache.clear();
+  chatBotMemberDisplayFlights.clear();
 }
 
 /**
@@ -273,7 +279,7 @@ export function getLarkErrorCode(err: any): number | undefined {
 }
 
 // 具名业务码的单一来源是 lark-errors.ts；此处再导出保持 client.ts 的老出口。
-export { LARK_CODE_EPHEMERAL_NOT_GROUP };
+export { LARK_CODE_EPHEMERAL_NOT_GROUP, LARK_CODE_REACTION_TYPE_INVALID, LarkInvalidReactionError };
 // Capability cache for the undocumented `/members/bots` endpoint. It prevents
 // repeated hits while the tenant/gateway cannot serve the API, but per-request
 // business errors (bad chat id, permission denial) must not poison other chats.
@@ -712,21 +718,26 @@ export async function sendMessage(
   msgType: string = 'text',
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void },
+  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void; requireExactText?: boolean },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
+  const approvedText = content;
   content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
+  if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
-  return executeWithLarkGate(larkAppId, 'sendMessage', async () => {
+  return executeWithLarkGate(larkAppId, 'sendMessage', async (gateCtx) => {
     // A retry gets a new cache after the gate wait, never a previous attempt's
     // available result. Destination and source checks may share this lookup.
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
     const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) return completed;
+    if (completed) {
+      gateCtx.skipQuotaRecovery();
+      return completed;
+    }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -851,14 +862,17 @@ export async function replyMessage(
       throw new Error('reply rejection callback failed', { cause: error });
     }
   };
-  return executeWithLarkGate(larkAppId, 'replyMessage', async () => {
+  return executeWithLarkGate(larkAppId, 'replyMessage', async (gateCtx) => {
     options?.onAttemptStart?.();
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
     // The source/authority fence follows the awaited destination lookup.
     if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
     const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) return completed;
+    if (completed) {
+      gateCtx.skipQuotaRecovery();
+      return completed;
+    }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -1167,11 +1181,29 @@ export async function addReaction(larkAppId: string, messageId: string, emojiTyp
   return executeWithLarkGate(larkAppId, 'addReaction', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
-    const res = await (c as any).im.v1.messageReaction.create({
-      path: { message_id: messageId },
-      data: { reaction_type: { emoji_type: emojiType } },
-    });
+    let res: any;
+    try {
+      res = await (c as any).im.v1.messageReaction.create({
+        path: { message_id: messageId },
+        data: { reaction_type: { emoji_type: emojiType } },
+      });
+    } catch (err: any) {
+      if (getLarkErrorCode(err) === LARK_CODE_REACTION_TYPE_INVALID) {
+        const httpStatus = err?.response?.status ?? err?.status;
+        const larkMsg = err?.response?.data?.msg ?? err?.msg;
+        throw new LarkInvalidReactionError(emojiType, {
+          larkMsg: typeof larkMsg === 'string' ? larkMsg : undefined,
+          httpStatus: typeof httpStatus === 'number' ? httpStatus : undefined,
+        });
+      }
+      throw err;
+    }
     if (res.code !== 0) {
+      if (res.code === LARK_CODE_REACTION_TYPE_INVALID) {
+        throw new LarkInvalidReactionError(emojiType, {
+          larkMsg: typeof res.msg === 'string' ? res.msg : undefined,
+        });
+      }
       throw larkApiError('add reaction', res);
     }
     const reactionId = res.data?.reaction_id;
@@ -2107,7 +2139,7 @@ function isTransientChatModeTransportError(error: unknown): boolean {
 /** `strict` records provenance: true only when the mode came from a successful
  *  chat.get classification (getChatModeStrict / getChatContext). Lenient
  *  getChatMode fallbacks are not cached, so callers that need proof (e.g. the
- *  substitute-card topicGroups gate) never treat a failed lookup as a confirmed
+ *  substitute-card write gate) never treat a failed lookup as a confirmed
  *  flat group. */
 const chatModeCache = new BoundedMap<string, { mode: ChatMode; cachedAt: number; strict: boolean }>(1000);
 const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a group is converted to topic mode
@@ -2364,12 +2396,13 @@ export async function deleteMessage(
     deleteCardSnapshot(messageId);
     observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
   };
-  const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async () => {
+  const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async (gateCtx) => {
     const c = getBotClient(larkAppId);
     try {
       if (options?.beforeWrite) await options.beforeWrite();
       const res: any = await c.im.v1.message.delete({ path: { message_id: messageId } });
       if (res && typeof res.code === 'number' && res.code !== 0) {
+        gateCtx.observeQuotaError(larkApiError('delete message', res), { op: 'deleteMessage' });
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         if (withdrawalConfirmed(res.code)) emitRecallTombstone();
         return outcomeFor(res.code);
@@ -2377,6 +2410,7 @@ export async function deleteMessage(
       emitRecallTombstone();
       return true;
     } catch (err) {
+      gateCtx.observeQuotaError(err, { op: 'deleteMessage' });
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
       const code = getLarkErrorCode(err);
       if (withdrawalConfirmed(code)) emitRecallTombstone();
@@ -2555,7 +2589,7 @@ export async function sendEphemeralCard(
  */
 export async function deleteEphemeralCard(larkAppId: string, messageId: string, options?: { acceptWithdrawn?: boolean }): Promise<boolean> {
   assertLarkTransport(larkAppId, 'deleteEphemeralCard');
-  return executeWithLarkGate(larkAppId, 'deleteEphemeralCard', async () => {
+  return executeWithLarkGate(larkAppId, 'deleteEphemeralCard', async (gateCtx) => {
     const c = getBotClient(larkAppId);
     try {
       const res: any = await (c as any).request({
@@ -2564,12 +2598,14 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
         data: { message_id: messageId },
       });
       if (res && typeof res.code === 'number' && res.code !== 0) {
+        gateCtx.observeQuotaError(larkApiError('delete ephemeral card', res), { op: 'deleteEphemeralCard' });
         if (options?.acceptWithdrawn && res.code === LARK_CODE_EPHEMERAL_DELETED) return true;
         logger.debug(`Delete ephemeral card ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         return false;
       }
       return true;
     } catch (err) {
+      gateCtx.observeQuotaError(err, { op: 'deleteEphemeralCard' });
       if (options?.acceptWithdrawn && getLarkErrorCode(err) === LARK_CODE_EPHEMERAL_DELETED) return true;
       logger.debug(`Failed to delete ephemeral card ${messageId}: ${err}`);
       return false;
@@ -2625,18 +2661,25 @@ export async function updateMessage(
   }, maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : undefined);
 }
 
+/** What every card going out as a click's result passes through, whichever way it travels. */
+export function prepareClickedCard(larkAppId: string, card: Record<string, unknown>): Record<string, unknown> {
+  let cardJson = JSON.stringify(card);
+  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
+  return JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
+}
+
 export async function updateInteractiveCardByToken(
   larkAppId: string,
   token: string,
   card: Record<string, unknown>,
+  options?: { singleAttempt?: boolean },
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateInteractiveCardByToken');
-  let cardJson = JSON.stringify(card);
-  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
-  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
-  const stampedCard = JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
-  // A callback token permits at most two delayed updates: one initial request
-  // plus one retry. The generic gate default (three retries) can exhaust it.
+  const stampedCard = prepareClickedCard(larkAppId, card);
+  // A callback token permits at most two delayed updates. The generic gate
+  // default (three retries) can exhaust it; the post-lock caller marks its last
+  // permitted request singleAttempt so nested retries cannot add a third use.
   return executeWithLarkGate(larkAppId, 'updateInteractiveCardByToken', async () => {
     const c = getBotClient(larkAppId);
     const res: any = await c.request({
@@ -2645,7 +2688,7 @@ export async function updateInteractiveCardByToken(
       data: { token, card: stampedCard },
     });
     if (res.code !== 0) throw larkApiError('update interactive card by token', res);
-  }, { retryMaxAttempts: 1 });
+  }, { retryMaxAttempts: options?.singleAttempt ? 0 : 1 });
 }
 
 export interface CardStreamingSettings {
@@ -3049,7 +3092,7 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean; classifyPermissionDenied?: boolean }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
@@ -3159,9 +3202,26 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
         if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
-      // Passive history is only entitled to the observing app's visibility.
-      // It must never borrow a historical sender's OAuth credentials.
-      if (options?.allowUserTokenFallback === false) throw appErr;
+      // Passive history and non-human senders are only entitled to the
+      // observing app's visibility: never borrow a historical sender's OAuth
+      // credentials. For a definitive provider permission denial (the same
+      // 400/403 class that would otherwise trigger User Token fallback) throw a
+      // classified error so callers can skip just this resource while keeping
+      // siblings; transient/ownership failures (503, 234003, local write
+      // errors) stay hard failures.
+      if (options?.allowUserTokenFallback === false) {
+        // Opt-in classification for callers that need to distinguish a
+        // definitive provider permission denial from hard failures while
+        // keeping the original error-object propagation contract for all
+        // other app-only callers (passive history, internal tasks, etc.).
+        if (options?.classifyPermissionDenied) {
+          const deniedStatus = resourceHttpStatus(appErr);
+          if (deniedStatus === 400 || deniedStatus === 403) {
+            throw new ResourceAppTokenPermissionError(deniedStatus, errorCode, { cause: appErr });
+          }
+        }
+        throw appErr;
+      }
       // A missing status (e.g. timeout or local write failure) is not a refusal.
       const status = resourceHttpStatus(appErr);
       if (status !== 400 && status !== 403) throw appErr;
@@ -5129,6 +5189,29 @@ function buildChatBotsFromMembersBotsApi(
   return out;
 }
 
+export interface ChatBotMemberListOptions {
+  /** Live-only authorization lookup: bypasses every display cache and flight. */
+  strict?: boolean;
+  /**
+   * Opt in to the short-lived presentation cache and singleflight. Deliberately
+   * off by default because invite/kickoff flows may need a fresh roster after a
+   * membership mutation. Never used when `strict` is true.
+   */
+  cache?: boolean;
+}
+
+type ChatBotMemberListResult = { members: ChatBotMember[]; reliable: boolean };
+
+const NON_STRICT_BOT_DISCOVERY_BUDGET_MS = 2_500;
+const NON_STRICT_LEGACY_FALLBACK_MIN_MS = 500;
+const BOT_MEMBER_DISPLAY_CACHE_TTL_MS = 15_000;
+const BOT_MEMBER_DISPLAY_CACHE_MAX = 128;
+const chatBotMemberDisplayCache = new BoundedMap<string, {
+  value: ChatBotMemberListResult;
+  expiresAt: number;
+}>(BOT_MEMBER_DISPLAY_CACHE_MAX);
+const chatBotMemberDisplayFlights = new Map<string, Promise<ChatBotMemberListResult>>();
+
 /**
  * Bot members of a chat with a reliability flag. `reliable` is true only when the
  * dedicated `/members/bots` discovery succeeded AND every raw row carried a valid
@@ -5146,11 +5229,11 @@ function buildChatBotsFromMembersBotsApi(
  * failures or observed history. The reliability flag still reflects malformed
  * raw rows.
  */
-export async function listChatBotMembersWithStatus(
+async function loadChatBotMembersWithStatus(
   larkAppId: string,
   chatId: string,
-  options: { strict?: boolean } = {},
-): Promise<{ members: ChatBotMember[]; reliable: boolean }> {
+  options: ChatBotMemberListOptions = {},
+): Promise<ChatBotMemberListResult> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
   // trailing whitespace but stays case-sensitive, so two genuinely distinct bots
@@ -5189,48 +5272,62 @@ export async function listChatBotMembersWithStatus(
   } catch { /* ignore corrupt file */ }
 
   const clients = getAllBotClients();
-  const configuredResults = await Promise.all(
-    clients.map(async ({ appId, cliId, client }): Promise<ChatBotMember | null> => {
-      try {
-        const res = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
-        if (res.code === 0 && res.data?.is_in_chat) {
-          const info = appIdToInfo.get(appId);
-          // Prefer cross-reference (correct per-app open_id), fall back to self-seen
-          const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
-          const openId = crossHit ?? info?.botOpenId ?? appId;
-          const isSelf = appId === larkAppId;
-          // Reliable @-mention only when the per-app open_id was learned via
-          // cross-ref; self-view open_id (info.botOpenId) is wrong for OTHER
-          // apps, and the appId fallback is no handle at all. Self is always fine.
-          const mentionSource: ChatBotMember['mentionSource'] = crossHit
-            ? 'cross-ref'
-            : (info?.botOpenId ? 'self' : 'fallback');
-          const mentionable = isSelf || mentionSource === 'cross-ref';
-          return {
-            larkAppId: appId,
-            openId,
-            name: cliId,
-            displayName: info?.botName ?? cliId,
-            source: 'configured',
-            capability: getBotCapability(config.session.dataDir, appId) ?? undefined,
-            hasTeamRole: resolveTeamRoleFile(appId) !== null,
-            mentionable,
-            mentionSource,
-          };
+  let nonStrictDeadline = options.strict ? undefined : Date.now() + NON_STRICT_BOT_DISCOVERY_BUDGET_MS;
+  const remainingMs = () => nonStrictDeadline === undefined
+    ? Number.POSITIVE_INFINITY
+    : nonStrictDeadline - Date.now();
+  const loadConfigured = async (onlyAppIds?: ReadonlySet<string>): Promise<ChatBotMember[]> => {
+    const selected = onlyAppIds ? clients.filter(({ appId }) => onlyAppIds.has(appId)) : clients;
+    if (selected.length === 0 || remainingMs() <= 0) return [];
+    const configuredResults = await Promise.all(
+      selected.map(async ({ appId, cliId, client }): Promise<ChatBotMember | null> => {
+        try {
+          const probeBudgetMs = remainingMs();
+          if (probeBudgetMs <= 0) return null;
+          const probe = larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
+          const res = options.strict
+            ? await probe
+            : await withLarkCallTimeout(probe, probeBudgetMs, `is_in_chat for ${appId}`);
+          if (res.code === 0 && res.data?.is_in_chat) {
+            const info = appIdToInfo.get(appId);
+            // Prefer cross-reference (correct per-app open_id), fall back to self-seen
+            const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
+            const openId = crossHit ?? info?.botOpenId ?? appId;
+            const isSelf = appId === larkAppId;
+            // Reliable @-mention only when the per-app open_id was learned via
+            // cross-ref; self-view open_id (info.botOpenId) is wrong for OTHER
+            // apps, and the appId fallback is no handle at all. Self is always fine.
+            const mentionSource: ChatBotMember['mentionSource'] = crossHit
+              ? 'cross-ref'
+              : (info?.botOpenId ? 'self' : 'fallback');
+            const mentionable = isSelf || mentionSource === 'cross-ref';
+            return {
+              larkAppId: appId,
+              openId,
+              name: cliId,
+              displayName: info?.botName ?? cliId,
+              source: 'configured',
+              capability: getBotCapability(config.session.dataDir, appId) ?? undefined,
+              hasTeamRole: resolveTeamRoleFile(appId) !== null,
+              mentionable,
+              mentionSource,
+            };
+          }
+        } catch (err) {
+          logger.debug(`isInChat check failed for ${appId}: ${formatLarkError(err) ?? err}`);
         }
-      } catch (err) {
-        logger.debug(`isInChat check failed for ${appId}: ${formatLarkError(err) ?? err}`);
-      }
-      return null;
-    }),
-  );
-  const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
+        return null;
+      }),
+    );
+    return configuredResults.filter((r): r is ChatBotMember => r !== null);
+  };
 
-  const discovery = config.chatBotDiscovery;
   if (options.strict) {
     // Explicit cross-chat identity lookups are live-only: every returned openId
     // must come from this app's /members/bots response for this exact chat. Never
     // fall back to shared self-scoped registry identities or observed history.
+    const configured = await loadConfigured();
+    const discovery = config.chatBotDiscovery;
     const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery?.listBotsApiTimeoutMs ?? 3_000);
     if (!apiResult.ok) throw new Error(`live members/bots lookup failed for ${larkAppId} in ${chatId}: ${apiResult.reason}`);
     return {
@@ -5238,6 +5335,8 @@ export async function listChatBotMembersWithStatus(
       reliable: apiResult.malformed === 0,
     };
   }
+
+  const discovery = config.chatBotDiscovery;
   if (discovery?.listBotsApiEnabled) {
     const failureKey = larkAppId;
     const cachedFailure = listBotsApiFailures.get(failureKey);
@@ -5246,21 +5345,44 @@ export async function listChatBotMembersWithStatus(
       logger.debug(`members/bots disabled by recent failure for ${larkAppId}: ${cachedFailure.reason}`);
     } else {
       if (cachedFailure) listBotsApiFailures.delete(failureKey);
-      const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery.listBotsApiTimeoutMs);
+      // One observer-scoped live call is the primary discovery path. Configured
+      // probes afterwards are limited to rows that can actually bind metadata;
+      // unrelated bots are never blindly fanned out before this API.
+      const apiTimeoutMs = Math.max(1, Math.min(discovery.listBotsApiTimeoutMs, remainingMs()));
+      const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, apiTimeoutMs);
       if (apiResult.ok) {
         listBotsApiFailures.delete(failureKey);
+        const liveNames = new Set(apiResult.items.map(item => norm(item.botName)));
+        const liveOpenIds = new Set(apiResult.items.map(item => item.botId));
+        const candidateAppIds = new Set(clients.filter(({ appId, cliId }) => {
+          const info = appIdToInfo.get(appId);
+          const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
+          return Boolean(
+            liveNames.has(norm(info?.botName ?? cliId))
+            || (info?.botOpenId && liveOpenIds.has(info.botOpenId))
+            || (crossHit && liveOpenIds.has(crossHit)),
+          );
+        }).map(({ appId }) => appId));
+        const configured = await loadConfigured(candidateAppIds);
         return {
           members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
           // Malformed raw rows were dropped: the list is not a complete snapshot.
           reliable: apiResult.malformed === 0,
         };
       }
+      // A hung primary used to leave zero time for healthy legacy probes. Keep
+      // the overall non-strict path bounded (at most 3s with the default slice)
+      // while reserving a short fallback window after a primary failure.
+      const failedAt = Date.now();
+      nonStrictDeadline = Math.max(nonStrictDeadline ?? failedAt, failedAt + NON_STRICT_LEGACY_FALLBACK_MIN_MS);
       if (apiResult.cacheable) {
         listBotsApiFailures.set(failureKey, { reason: apiResult.reason, expiresAt: now + LIST_BOTS_API_FAILURE_TTL_MS });
       }
       logger.warn(`members/bots failed for ${larkAppId} in ${chatId}; falling back to legacy bot discovery: ${apiResult.reason}`);
     }
   }
+
+  const configured = await loadConfigured();
 
   // Merge observed entries (from /introduce), scoped to the caller's observer
   // app so open_ids match how THIS daemon should @-mention them (open_id is
@@ -5323,13 +5445,51 @@ export async function listChatBotMembersWithStatus(
   return { members: configured, reliable: false };
 }
 
+/**
+ * Non-strict display reads may explicitly share a short-lived result and one
+ * in-flight request per observer/chat. Strict lookups always take the uncached
+ * live-only path above, even when a display entry for the same key exists.
+ */
+export async function listChatBotMembersWithStatus(
+  larkAppId: string,
+  chatId: string,
+  options: ChatBotMemberListOptions = {},
+): Promise<ChatBotMemberListResult> {
+  if (options.strict || options.cache !== true) {
+    return loadChatBotMembersWithStatus(larkAppId, chatId, options);
+  }
+
+  const key = `${larkAppId}:${chatId}`;
+  const cached = chatBotMemberDisplayCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached) chatBotMemberDisplayCache.delete(key);
+
+  const existing = chatBotMemberDisplayFlights.get(key);
+  if (existing) return existing;
+
+  const pending = loadChatBotMembersWithStatus(larkAppId, chatId, options);
+  const tracked = pending.then(value => {
+    chatBotMemberDisplayCache.set(key, {
+      value,
+      expiresAt: Date.now() + BOT_MEMBER_DISPLAY_CACHE_TTL_MS,
+    });
+    return value;
+  }).finally(() => {
+    if (chatBotMemberDisplayFlights.get(key) === tracked) {
+      chatBotMemberDisplayFlights.delete(key);
+    }
+  });
+  chatBotMemberDisplayFlights.set(key, tracked);
+  return tracked;
+}
+
 /** Bot members of a chat (legacy entries-only shape). Use
  *  {@link listChatBotMembersWithStatus} when absence is used as evidence.
  *  Forwards `options.strict` (live-only lookup) to the status-aware implementation. */
 export async function listChatBotMembers(
   larkAppId: string,
   chatId: string,
-  options: { strict?: boolean } = {},
+  options: ChatBotMemberListOptions = {},
 ): Promise<ChatBotMember[]> {
   return (await listChatBotMembersWithStatus(larkAppId, chatId, options)).members;
 }

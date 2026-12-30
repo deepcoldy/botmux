@@ -74,6 +74,7 @@
 | 限制 agent 能读写的文件 | `sandbox`（见[文件沙盒](/sandbox)） |
 | 嫌实时卡片吵 | `disableStreamingCard`、`hiddenStreamingCardButtons` |
 | bot 给别人用，回复里不带开发机路径和本机地址 | `hideLocalAddresses`（见[隐藏开发机地址](#hide-local-addresses)） |
+| 让模型选择普通气泡、富文本或卡片 | `adaptiveReplies: true` |
 | 一轮只用一张卡显示进度和答复 | `replyCardMode: "unified"` |
 | 不 @ 也自动开工 | `autoStartOnNewTopic`、`autoStartOnGroupJoin` |
 | 机器人首次上线后私聊主人一句欢迎语 | `welcomeMessage`（见[上线欢迎语](#welcome-message)） |
@@ -472,6 +473,9 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `ownerOpenId` | 显式指定主管理员 `ou_xxx`。只有它仍在 `allowedUsers` 里时才算数；不填时取 `allowedUsers` 里第一个人 |
 | `ownerUnionId` | 用 `on_xxx` 显式指定主管理员，可在同一人的多个 bot 间复制。这个 `on_xxx` 必须同时写在 `allowedUsers` 里并解析成功才算数；与 `ownerOpenId` 同时填写时两者必须是同一个人，否则视为未指定主管理员 |
 | `allowedChatGroups` | 可对话的群（`oc_xxx`）。群里任何人都能和 bot 对话，管理操作仍只认 `allowedUsers` |
+| `groupChatPolicy` | 单个接收 Bot 的普通群/话题群默认策略：`{ "humans"?: "open" \| "restricted", "bots"?: "open" \| "restricted", "botRounds"?: { "mode": "unlimited" \| "confirm" \| "pause", "maxRounds"?: 1..1000 } }`。仅开放普通对话，不影响私聊和会话群，不扩张管理权限，防失控 `botLoopBreaker` 仍独立生效。配了自由对话时至少要有一个管理员。点过「继续 (+N)」后仅当 `maxRounds` 不变时延续该窗口；调高 `maxRounds` 立即按新上限放宽，调低 `maxRounds` 或切到 `pause` 立即按新上限收紧（不抹已完成轮数、不自动批准待确认消息） |
+| `chatGroupChatPolicies` | 按群覆盖的策略映射：`{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`。优先于 `groupChatPolicy`，支持按项继承或反向覆盖（如从 `open` 改回 `restricted`），清除对应键即恢复继承 |
+| `nativeOwnerSendEnabled` | 单 Bot 原生以本人身份发送（`im:message.send_as_user`）三态开关。缺省不启用新增的会话历史原生代发（即使已授权也不自动开启），但兼容保留已显式配置的管家 / AI 分身原生通道；设为 `true` 允许该 Bot 在本人预览确认后执行原生代发；显式设为 `false` 在服务端强制阻止该 Bot 作用域内所有原生 `send_as_user` 入口（会话历史、私有 Bot 直连、平台通道、管家与 AI 分身原生代发），不影响普通 Bot 回复、`imUserBridge` 插件或其它 Bot |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |
@@ -482,6 +486,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `restrictGrantCommands` | `true` 时，只靠单人授权放进来的人不能用任何斜杠命令，只能普通对话 |
 | `canTalkDaemonCommands` | 把列出的 botmux 命令（如 `/status`）放开给「能对话」的人用，默认这些命令只有管理员能用。见[斜杠命令](/slash-commands) |
 | `autoGrantRequestCards` | 默认开启：没权限的人 @ bot 时，自动给管理员发授权申请卡。设 `false` 改为静默忽略 |
+| `p2pDeniedReply` | 默认不回。没有对话权限的人私聊 bot 时回的一句话（最多 500 字符），比如告诉对方去哪个群 @ 它。只回话不放行，同一个人 24 小时最多一次；见[权限与授权](/permissions) |
 | `grantRequestToOwnerDm` | 默认关闭。设 `true` 后，会话里没有能点申请卡的管理员时（比如管理员不在群里，或私聊被挡），申请卡改发到主管理员私聊 |
 | `trustSameOwnerBots` | 默认开启：本机上管理员相同的其它 bot 可以执行管理命令，它 @ 本 bot 时点名的人自动获得本群对话授权。设 `false` 后同机 bot 只能对话 |
 | `grantDelegateBots` | 额外信任的外部 bot 名单（`ou_` 或 `cli_`）。名单里的 bot @ 本 bot 时，同一条消息里被点名的人自动获得本群对话授权（只能对话）。默认为空 |
@@ -609,6 +614,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `replyCardMermaidTimeoutSeconds` | 渲染及上传的总等待时间，1–60 秒，默认 10 秒。 |
 | `replyCardMermaidCacheHours` | 图片键缓存有效期，0–720 小时，默认 168 小时，0 关闭缓存。 |
 | `replyCardMermaidMaxWidth` | 默认 360 px。278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。点击图片可预览，调整宽度不影响缓存。持久化主队列（durable primary）只保存一种版式，入队时始终使用全宽图片 |
+| `adaptiveReplies` | 默认关闭。设为 `true` 后，飞书默认模式下的普通答复优先用聊天气泡，模型可按需选择富文本或卡片。动态单卡模式不生效。 |
 | `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi / Kimi 普通会话，从下一轮生效 |
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
 | `replyCardFinalAsNewMessageAfterMs` | 仅 `unified`，默认关闭：从提问到答完超过这个时长，最终答复就另发一条新消息，不再更新进已经发出的卡，因为飞书更新卡片不会提醒任何人。单位毫秒，范围 0 到 7 天，如 `300000`（5 分钟）；`0` 表示总是另发。没超过的，答复仍写进原卡。时间从每条提问各自算起，排队的追问也一样，守护进程重启不重新计时。另发后原卡收成一行状态加折叠的执行过程，不撤回（`settledReplyCardProcess` 设为 `strip` 时，原卡到点仍会去掉执行过程；设为 `recall` 时仍会撤回）；答复写进原卡时如果被飞书永久拒绝（如卡片已过可编辑时限），没到时长也会另发。失败提示仍更新在原卡里。模型调用 `botmux send --response-kind final` 和 botmux 自动转发的答复都适用。也可用 `/botconfig set replyCardFinalAsNewMessageAfterMs 300000` |
@@ -616,6 +622,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `settledReplyCardProcessDelayMs` | 上一项生效前等多久（要整张撤回的卡改用下面的 `settledReplyCardRecallDelayMs`），从轮次结束算起，单位毫秒，默认 `600000`（10 分钟），范围 0 到 7 天。延迟设得很短（几秒以内）时，晚到的下一步提示或答复可能赶上已撤回的卡，建议保持分钟级。守护进程重启后，还没到期的卡按剩余时间补上，已到期不超过 24 小时的立刻处理；到期更久的卡保持原样 |
 | `settledReplyCardRecallDelayMs` | `recall` 要整张撤回的卡（AI 判断无需回复、或答复已作为独立消息发出）单独的延迟，单位毫秒，默认 `10000`（10 秒），范围同上。这类卡留在话题里最容易让人困惑，所以默认比上一项短得多；到点时如果卡里已经有了答复（答复晚到），不会提前收起，改按上一项的延迟处理。撤回走飞书公开的撤回消息接口，会话里会留一行「撤回了一条消息」 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
+| `silentTurnReceipt` | 默认开启：显式 @ 本 bot 的轮次以 `BOTMUX_NOTHING_TO_SEND` 静默收尾时，聊天里会收到一条「已处理完毕」自动回执，帮发送者区分「判定静默」和「bot 无响应」。设 `false` 后不再发该回执（同轮重放也不发）；必答缺失的警告回执不受影响、照常发出。适用于 bot 互 @ 且判静默频繁的车队，这类回执会堆积成噪音。可在 Dashboard「Bot 配置 → 任务卡片」关闭，或用 `/botconfig set silentTurnReceipt off` |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
 | `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |
@@ -623,7 +630,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `claudeAdvisorButtonModel` | 下拉框里「开」用的 Advisor 模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
 | `streamingCardAutoTitle` | 实时卡片标题优先显示手动重命名标题或 CLI 原生自动总结标题（Antigravity、Claude Code / Aiden / Seed / Relay〔暂不含 Genius〕与 Codex），并随 CLI 最新总结动态更新；默认关闭。标题生成前回退为本轮用户输入，只读本地元数据、不产生额外模型调用。Codex adopt / 外部历史会话没有可重放的原生标题事件时继续显示回退标题，不补采既有标题。可在 Dashboard 卡片行为区、`/botconfig set streamingCardAutoTitle on` 或 `botmux setup add/edit --streaming-card-auto-title true` 配置 |
-| `cotEnabled` | 默认开启：用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |
+| `cotEnabled` | 让模型选择回复格式时默认关闭，其他情况默认开启。显式设置优先。用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |
 | `usageDisplay` | Context / Token 用量显示在哪：`streaming`（默认，实时卡正文）、`footer`（答复卡页脚）、`off`（不显示）。只影响显示，不影响用量统计。旧字段 `showUsageInCardFooter: false` 等同 `off` |
 | `showUsageQuota` | 是否在卡片用量行中显示 `5h` / `7d` 账号周期额度，默认开启；设 `false` 仅隐藏 `5h` / `7d`，仍保留上下文占用、token 统计、自定义扩展段与模型名。只影响显示，不影响后台额度检测 |
 | `cardFooterExtension` | 在用量后面追加几段自定义文字，内容来自你配置的命令：`{"command": "<命令>", "refreshSeconds": 60}`。命令交给 `/bin/sh -c` 执行，每个 bot 跑一份；`refreshSeconds` 默认 60，范围 10–3600。输出按行（或 `{"segments": [...]}`）取最多 4 段，每段最多 40 字。命令超过 3 秒算失败，失败时沿用上次结果，连续 10 分钟没成功就不显示。见[实时流式卡片](/cards) |
@@ -636,6 +643,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `silentTurnReactions` | `true` 时，关了实时卡的会话不再给消息贴「冲!」/ ✅ 表情 |
 | `suppressResumeSuccessNotice` | 设为 `true` 后，飞书不再发送普通的「会话已恢复」成功回执。状态卡仍可更新，远端恢复进度、错误和历史缺失提醒仍会发送。默认 `false`。 |
 | `receivedReactionEmoji` / `doneReactionEmoji` | 换掉「已收到」/「已完成」表情（飞书 emoji_type），默认 `GoGoGo` / `DONE`。把两者设成一样，可以避免 CLI 提前判定空闲时过早出现 ✅ |
+| `reactionEventTrigger` | 消费飞书消息表情回复事件（`im.message.reaction.created_v1`），默认关闭。可设为 `true`（接收所有表情）或 `{"enabled": true, "emojis": ["OK"]}`（仅接收指定大小写敏感的飞书 `emoji_type`）。只对**有权限的真人**给**本 bot 发出的消息**贴表情生效，且仅路由到同一会话所在聊天（群聊或私聊）所属的活跃会话（不新建会话、不复活已关闭会话） |
 | `feedback` | 在最终答复卡上收集「结论可用 / 有效推进 / 结论有误」反馈，默认关闭。见下方[最终答复反馈](#feedback) |
 
 Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直接勾选要显示的按钮：

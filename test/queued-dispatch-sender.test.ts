@@ -1,18 +1,13 @@
-import { readFileSync } from 'node:fs';
-import ts from 'typescript';
+import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
+import { trustedCallerFromInbound } from '../src/core/inbound-trusted-caller.js';
+import { withConfiguredBotOwner } from '../src/core/bot-owner-attribution.js';
 import { describe, expect, it, vi } from 'vitest';
-import { beginReplyTargetTurn, pickTurnReplyRequester, pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { beginReplyTargetTurn, pickTurnReplyRequester, pickTurnReplyTarget, resolveInboundReplySenderIdentity, resolveInboundReplyTarget } from '../src/core/reply-target.js';
 import { authorityForDispatch, dispatchCallerFromReply, resolveDispatchSenderUnionId } from '../src/core/dispatch-user-delegation.js';
 
 // Execute the production queue handler without starting its daemon. The real
 // reply registry and identity resolver remain; platform I/O and worker admission
 // are the test's controlled seams.
-const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
-const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'submitQueuedMessage');
-if (!declaration) throw new Error('missing queue handler');
-const code = ts.transpileModule(declaration.getText(source), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText;
 function fixture(options: { sender?: 'user' | 'bot' | 'unknown'; accept?: boolean; replace?: boolean } = {}) {
   const ds: any = { larkAppId: 'cli_source', chatId: 'oc_chat', scope: 'thread', worker: { killed: false },
     session: { sessionId: 'queue-session', rootMessageId: 'om_topic', chatId: 'oc_chat',
@@ -29,6 +24,7 @@ function fixture(options: { sender?: 'user' | 'bot' | 'unknown'; accept?: boolea
     getBot: () => ({ botName: 'source', botOpenId: 'ou_bot' }),
     buildFollowUpCliInput: () => 'queued input', sessionPromptInjection: () => undefined,
     beginReplyTargetTurn,
+    resolveInboundReplySenderIdentity,
     noteTurnReceived: async () => { if (options.replace) ds.session.workerGeneration = 2; },
     trustedCallerForInboundTurn: async () => ({ senderType: message.senderType,
       requestLarkAppId: 'cli_source', requestUserOpenId: 'ou_alice' }),
@@ -36,8 +32,8 @@ function fixture(options: { sender?: 'user' | 'bot' | 'unknown'; accept?: boolea
     beginNewTurn: () => {}, rememberLastCliInput: () => {}, markSessionActivity: () => {},
     sessionStore: { updateSession: vi.fn() },
   };
-  const submit = new Function('scope', `with(scope) { ${code}; return submitQueuedMessage; }`)(scope);
-  return { ds, message, send: scope.sendWorkerInput,
+  const submit = loadDaemonFunction('submitQueuedMessage', scope);
+  return { ds, message, scope, submitQueuedMessage: submit, send: scope.sendWorkerInput,
     submit: () => submit(ds, message, 'queued task', { mode: 'thread', rootMessageId: 'om_topic' }) };
 }
 describe('/queue preserves the exact dispatch sender', () => {
@@ -48,6 +44,41 @@ describe('/queue preserves the exact dispatch sender', () => {
     const opts = f.send.mock.calls[0][3];
     expect(opts.codexAppSteerable).toBeUndefined();
     expect(opts.deliveryPreview).toBe(chatType === 'p2p' ? 'queued task' : undefined);
+  });
+  it.each([
+    { context: 'new-topic', native: true, sameMessage: true },
+    { context: 'thread', native: true, sameMessage: true },
+    { context: 'thread', native: false, sameMessage: true },
+    { context: 'thread', native: true, sameMessage: false },
+  ])('skips message repair only for the exact native P2P command ($context, native=$native, same=$sameMessage)', async ({
+    context, native, sameMessage,
+  }) => {
+    const f = fixture();
+    f.ds.chatType = 'p2p';
+    const resolveMessageSenderUnionId = vi.fn(async () => 'on_from_message');
+    f.scope.trustedCallerForInboundTurn = loadDaemonFunction('trustedCallerForInboundTurn', {
+      trustedCallerFromInbound, withConfiguredBotOwner, resolveMessageSenderUnionId,
+      resolveVerifiedUserIdentity: async () => undefined,
+    });
+    const invocation = loadDaemonFunction('commandDepsForInvocation', {
+      resolveInboundReplyTarget, submitQueuedMessage: f.submitQueuedMessage,
+      commandDeps: { submitQueuedMessage: f.submitQueuedMessage },
+    });
+    const deps = invocation({
+      context, scope: 'thread', anchor: 'om_topic', chatId: f.ds.chatId, senderIsBot: false,
+      messageId: sameMessage ? f.message.messageId : 'om_other',
+      ...(native ? { nativeP2pSubstituteInbound: true } : {}),
+    });
+    expect(await deps.submitQueuedMessage(f.ds, f.message, 'queued task', deps.invocationReplyTarget)).toBe(true);
+    const caller = f.send.mock.calls[0][3].trustedCaller;
+    expect(caller).toMatchObject({ requestLarkAppId: 'cli_source', requestUserOpenId: 'ou_alice', senderType: 'user' });
+    if (native && sameMessage) {
+      expect(resolveMessageSenderUnionId).not.toHaveBeenCalled();
+      expect(caller).not.toHaveProperty('requestUserUnionId');
+    } else {
+      expect(resolveMessageSenderUnionId).toHaveBeenCalledExactlyOnceWith('cli_source', 'om_queued');
+      expect(caller.requestUserUnionId).toBe('on_from_message');
+    }
   });
   it('recovers the queued human after the active caller is gone and Contact is unavailable', async () => {
     const f = fixture();
@@ -135,6 +166,7 @@ describe('/queue final authorization and uncertain-send outcome', () => {
       buildFollowUpCliInput: () => 'queued input',
       sessionPromptInjection: () => undefined,
       beginReplyTargetTurn,
+      resolveInboundReplySenderIdentity,
       noteTurnReceived: async () => {
         if (options.revokeDuring === 'note') talkAllowed = false;
       },
@@ -146,7 +178,7 @@ describe('/queue final authorization and uncertain-send outcome', () => {
       beginNewTurn: () => {}, rememberLastCliInput: () => {}, markSessionActivity: () => {},
       sessionStore: { updateSession: vi.fn() },
     };
-    const submit = new Function('scope', `with(scope) { ${code}; return submitQueuedMessage; }`)(scope);
+    const submit = loadDaemonFunction('submitQueuedMessage', scope);
     return {
       ds, message, canTalk, sendWorkerInput,
       submit: () => submit(ds, message, 'queued task', undefined),

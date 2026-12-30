@@ -794,18 +794,20 @@ export async function addUsersToChatByUnionId(
   return addUsersToChatById(proxyLarkAppId, chatId, unionIds, 'union_id');
 }
 
-export async function addUsersToChatByOpenId(proxyLarkAppId: string, chatId: string, ids: string[]): Promise<{ invalidUserIds: string[] }> {
+export async function addUsersToChatByOpenId(
+  proxyLarkAppId: string,
+  chatId: string,
+  ids: string[],
+): Promise<{ invalidUserIds: string[]; unknownUserIds: string[] }> {
   return addUsersToChatById(proxyLarkAppId, chatId, ids, 'open_id');
 }
 
-async function addUsersToChatById(proxyLarkAppId: string, chatId: string, userIds: string[], memberIdType: 'open_id' | 'union_id'): Promise<{ invalidUserIds: string[] }> {
+async function addUsersToChatById(proxyLarkAppId: string, chatId: string, userIds: string[], memberIdType: 'open_id' | 'union_id'): Promise<{ invalidUserIds: string[]; unknownUserIds: string[] }> {
   const ids = Array.from(new Set(userIds.filter(Boolean)));
-  if (ids.length === 0) return { invalidUserIds: [] };
+  if (ids.length === 0) return { invalidUserIds: [], unknownUserIds: [] };
   const client = getBotClient(proxyLarkAppId);
-  // Add ONE id per call: Lark fails the WHOLE batch (HTTP 400, code 232024) if any
-  // single union_id is outside the bot's app visibility scope — that would drop
-  // valid owners too. Per-id calls isolate the out-of-scope ones so the rest land.
   const invalidUserIds: string[] = [];
+  const unknownUserIds: string[] = [];
   for (const id of ids) {
     try {
       const res: any = await (client as any).im.v1.chatMembers.create({
@@ -820,13 +822,20 @@ async function addUsersToChatById(proxyLarkAppId: string, chatId: string, userId
         invalidUserIds.push(id);
       }
     } catch (e: any) {
-      // code 232024 = user not in app's visibility scope / no collaboration perm.
       const code = e?.response?.data?.code ?? e?.code;
-      logger.warn(`[groups] addUsersByUnionId threw: code=${code} ${e?.message ?? e} (proxy=${proxyLarkAppId})`);
-      invalidUserIds.push(id);
+      const outcome = classifyThrownAddOutcome(e);
+      logger.warn(`[groups] addUsersByUnionId threw: code=${code} outcome=${outcome} ${e?.message ?? e} (proxy=${proxyLarkAppId})`);
+      if (outcome === 'rejected') {
+        invalidUserIds.push(id);
+      } else {
+        // Preserve the legacy contract that every failed/unknown id appears in
+        // invalidUserIds; unknownUserIds is the finer-grained subset.
+        invalidUserIds.push(id);
+        unknownUserIds.push(id);
+      }
     }
   }
-  return { invalidUserIds };
+  return { invalidUserIds, unknownUserIds };
 }
 
 /**

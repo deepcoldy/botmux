@@ -183,6 +183,14 @@ const CASES: Record<Exclude<TalkReason, 'none'>, ParityCase> = {
     },
     human: true, bot: true,
   },
+  groupFreeTalk: {
+    arrange: () => {
+      restricted();
+      getBot(APP).config.groupChatPolicy = { humans: 'open', bots: 'open' };
+    },
+    chatType: 'group',
+    human: true, bot: true,
+  },
   open: {
     // 开放模式：完全不配 allowlist（不调 restricted()）。
     arrange: () => {},
@@ -233,6 +241,8 @@ describe('bot talk parity — bot 闸门与人侧 evaluateTalk 同源', () => {
     bot.config.allowedUsers = [];
     bot.config.oncallChats = undefined;
     bot.config.allowedChatGroups = undefined;
+    bot.config.groupChatPolicy = undefined;
+    bot.config.chatGroupChatPolicies = undefined;
     bot.config.chatGrants = undefined;
     bot.config.globalGrants = undefined;
     bot.config.p2pOpen = undefined;

@@ -68,8 +68,13 @@ import { localeForBot, t } from '../../i18n/index.js';
 import type { TurnReplyCardMode } from '../../services/turn-reply-card.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-address-policy.js';
 import { localAddressContextForBot } from './local-address-context.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { LARK_CODE_MESSAGE_DELETED, LARK_CODE_MESSAGE_WITHDRAWN } from './lark-errors.js';
+import { normalizeBrand, type Brand } from './lark-hosts.js';
+import { extractLarkBusinessCode } from './lark-errors.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type { CotEntry, WorkerToDaemon } from '../../types.js';
-import type { DaemonSession } from '../../core/types.js';
+import { larkTransportEnabled, type DaemonSession } from '../../core/types.js';
 
 /** Bounds every CoT HTTP call so a hung endpoint can't pin the pump. */
 const COT_REQUEST_TIMEOUT_MS = 15_000;
@@ -252,22 +257,26 @@ function rememberRecentState(ds: DaemonSession, state: CotState): void {
  * done 只表示旧时间线的展示结束，不证明旧任务执行成功；steer 会把工作合入新回合。
  * 若上一轮曾经推送失败（disabled），走显式 complete 让它停止转圈。
  */
-function settleSupersededState(ds: DaemonSession, state: CotState): void {
+function settleSupersededState(
+  ds: DaemonSession,
+  state: CotState,
+  finishStatus: 'done' | 'interrupted' = 'done',
+): void {
   if (state.settled) return;
   if (state.disabled) {
     if (state.cotId) {
-      state.finishStatus = state.recovery ? 'done' : 'interrupted';
+      state.finishStatus = finishStatus === 'interrupted' ? 'interrupted' : (state.recovery ? 'done' : 'interrupted');
       recordCotOrphanMarker(ds, state);
       state.settled = true;
-      void completeAndClear(ds, state, state.recovery ? 'done' : 'error');
+      void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
     }
     return;
   }
   if (!state.finishStatus) {
-    state.finishStatus = 'done';
+    state.finishStatus = finishStatus;
     state.pausedForRestore = false;
     recordCotOrphanMarker(ds, state);
-    logger.info(`[cot] superseded by a newer turn, finishing cot=${state.cotId ?? '(creating)'} turn=${state.turnId.substring(0, 24)} as done`);
+    logger.info(`[cot] superseded by a newer turn, finishing cot=${state.cotId ?? '(creating)'} turn=${state.turnId.substring(0, 24)} as ${finishStatus}`);
     void pump(ds, state);
   }
 }
@@ -743,7 +752,9 @@ export async function sweepOrphanCotMessages(
         } as any);
         if (!cotAlreadyTerminal(completeResponse)) {
           assertCotResponse(rec.larkAppId, completeResponse);
-          if (rec.version === 2 && completeResponse?.code != null && completeResponse.code !== 0) {
+          const legacyInterruption = rec.finishStatus !== 'done'
+            && !rec.resumable && !rec.nativeSessionId && !rec.targetKey;
+          if (rec.version === 2 && cotCompletionRejected(completeResponse?.code, legacyInterruption)) {
             throw new Error(`CoT completion rejected: ${completeResponse.code}`);
           }
         }
@@ -821,7 +832,7 @@ function cotAllowed(ds: DaemonSession, mode: TurnReplyCardMode, manual: boolean)
   if (isSilentMessageListenerSession(ds.session)) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
-    if (cfg.apiOnly === true) return false;
+    if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: cfg.apiOnly })) return false;
     if (privateReplyEnabled(ds.session)) return false;
     if (ds.cotForced) return true;
     return (mode === 'legacy' ? manual || cfg.cotEnabled !== false : cfg.replyCardNativeCot === true)
@@ -1106,6 +1117,50 @@ function cotAlreadyTerminal(response: any): boolean {
     && /^COT already in terminal state\.?$/i.test(response.msg.trim());
 }
 
+const DEFAULT_COT_APPEND_RETRY_DELAYS_MS: readonly number[] = [500, 1_500];
+let cotAppendRetryDelaysMs: readonly number[] = DEFAULT_COT_APPEND_RETRY_DELAYS_MS;
+
+/** Test seam for deterministic zero-delay retry assertions. */
+export function setCotAppendRetryDelaysForTest(delays?: readonly number[]): void {
+  cotAppendRetryDelaysMs = delays ?? DEFAULT_COT_APPEND_RETRY_DELAYS_MS;
+}
+
+const RETRYABLE_COT_TRANSPORT_CODES = new Set([
+  'ECONNABORTED', 'ERR_SOCKET_CLOSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET',
+]);
+const RETRYABLE_COT_BUSINESS_CODES = new Set([10011, 99991400]);
+
+function isRetryableCotAppendError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (err instanceof TopicSendError) return false;
+  const anyErr = err as { code?: unknown; status?: unknown; response?: { status?: unknown }; message?: unknown };
+  if (typeof anyErr.code === 'string' && RETRYABLE_COT_TRANSPORT_CODES.has(anyErr.code)) return true;
+  const httpStatus = typeof anyErr.status === 'number'
+    ? anyErr.status
+    : (typeof anyErr.response?.status === 'number' ? anyErr.response.status : undefined);
+  if (httpStatus === 429 || (httpStatus !== undefined && httpStatus >= 502 && httpStatus <= 504)) return true;
+  // Covers the legacy-gateway shape HTTP 400 + response.data.code (e.g. 99991400)
+  // and a numeric top-level `code`; extractLarkBusinessCode also covers the
+  // historical `(code: N)` message shape.
+  const structuredCode = extractLarkBusinessCode(err);
+  if (structuredCode !== undefined && RETRYABLE_COT_BUSINESS_CODES.has(structuredCode)) return true;
+  const msg = typeof anyErr.message === 'string' ? anyErr.message : '';
+  if (/timeout of \d+ms exceeded|socket is closed|ECONNABORTED|ERR_SOCKET_CLOSED|ECONNRESET|ETIMEDOUT/i.test(msg)) {
+    return true;
+  }
+  const bizMatch = /^CoT request rejected:\s*(\d+)$/.exec(msg.trim());
+  if (bizMatch && RETRYABLE_COT_BUSINESS_CODES.has(Number(bizMatch[1]))) return true;
+  return false;
+}
+
+async function sleepRetryDelay(ms: number): Promise<void> {
+  if (ms <= 0) {
+    await Promise.resolve();
+    return;
+  }
+  await new Promise<void>(resolve => setTimeout(resolve, ms));
+}
+
 async function apiCreate(ds: DaemonSession, state: CotState): Promise<void> {
   const placement = cotPlacement(ds, state);
   if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
@@ -1126,7 +1181,17 @@ async function apiCreate(ds: DaemonSession, state: CotState): Promise<void> {
     },
     timeout: COT_REQUEST_TIMEOUT_MS,
   } as any);
-  assertCotResponse(ds.larkAppId, res, state);
+  try {
+    assertCotResponse(ds.larkAppId, res, state);
+  } catch (err) {
+    // Feishu returned an explicit non-zero business code (e.g. 10001/10011):
+    // unlike a dropped/timed-out request, we know no remote CoT was created,
+    // so release the create-pending marker unless a stop-policy retained it.
+    if (!state.retainOrphanMarker && typeof res?.code === 'number' && res.code !== 0) {
+      clearCreateIntent(ds, state);
+    }
+    throw err;
+  }
   const cotId = res?.data?.cot_id;
   const messageId = res?.data?.message_id;
   if (typeof cotId !== 'string' || typeof messageId !== 'string' || !cotId || !messageId) {
@@ -1147,18 +1212,53 @@ async function apiAppend(
   const c = getBotClient(ds.larkAppId);
   // PUT body caps events at 50 per call.
   for (let i = 0; i < events.length; i += 50) {
-    if (state.owns?.() === false || (!allowSettled && state.settled)) return;
-    if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
-      await assertCotWriteAllowed(ds, state, state.messageId);
+    const chunk = events.slice(i, i + 50);
+    for (let attempt = 0; ; attempt++) {
+      if (state.owns?.() === false || (!allowSettled && state.settled)) return;
+      if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+        await assertCotWriteAllowed(ds, state, state.messageId);
+      }
+      if (state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) return;
+      try {
+        const response = await c.request({
+          method: 'PUT',
+          url: '/open-apis/im/v1/message_cot',
+          data: { cot_id: state.cotId, message_id: state.messageId, events: chunk },
+          timeout: COT_REQUEST_TIMEOUT_MS,
+        } as any);
+        assertCotResponse(ds.larkAppId, response, state);
+        // assertCotResponse only throws for recovery-bound turns or the stop
+        // policy; legacy sessions deliberately tolerate a non-zero body code.
+        // A known transient code still gets the bounded retry below; once the
+        // budget is spent, keep the legacy best-effort tolerance and continue.
+        const responseBizCode = extractLarkBusinessCode(response);
+        if (responseBizCode !== undefined && RETRYABLE_COT_BUSINESS_CODES.has(responseBizCode)) {
+          const delayMs = cotAppendRetryDelaysMs[attempt];
+          if (delayMs !== undefined
+            && !state.pausedForRestore
+            && state.owns?.() !== false
+            && (allowSettled || !state.settled)) {
+            logger.warn(
+              `[cot] transient append rejection for turn ${state.turnId.substring(0, 12)} `
+              + `(retry ${attempt + 1}/${cotAppendRetryDelaysMs.length}, code=${responseBizCode})`,
+            );
+            await sleepRetryDelay(delayMs);
+            continue;
+          }
+        }
+        break;
+      } catch (err) {
+        const delayMs = cotAppendRetryDelaysMs[attempt];
+        if (delayMs === undefined || !isRetryableCotAppendError(err)
+          || state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) {
+          throw err;
+        }
+        logger.warn(
+          `[cot] transient append failure for turn ${state.turnId.substring(0, 12)} (retry ${attempt + 1}/${cotAppendRetryDelaysMs.length}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        await sleepRetryDelay(delayMs);
+      }
     }
-    if (state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) return;
-    const response = await c.request({
-      method: 'PUT',
-      url: '/open-apis/im/v1/message_cot',
-      data: { cot_id: state.cotId, message_id: state.messageId, events: events.slice(i, i + 50) },
-      timeout: COT_REQUEST_TIMEOUT_MS,
-    } as any);
-    assertCotResponse(ds.larkAppId, response, state);
   }
 }
 
@@ -1195,8 +1295,16 @@ async function deliverNoticeEvents(
   return response?.code === 0;
 }
 
-/** Explicit completion when the normal event stream cannot close the bubble. */
-async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<void> {
+/** Apply after the topic-policy check. A vanished bubble needs no further
+ * interruption cleanup, but recovery-bound and successful closes stay strict. */
+function cotCompletionRejected(code: unknown, legacyInterruption: boolean): boolean {
+  if (code == null || code === 0) return false;
+  return !legacyInterruption || (code !== LARK_CODE_MESSAGE_WITHDRAWN && code !== LARK_CODE_MESSAGE_DELETED);
+}
+
+/** Return false on a legacy business rejection: keep the orphan for the
+ * next sweep without triggering the pump's immediate transport fallback. */
+async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 'error'): Promise<boolean> {
   if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
     await assertCotWriteAllowed(ds, state, state.messageId);
   }
@@ -1207,12 +1315,13 @@ async function apiComplete(ds: DaemonSession, state: CotState, reason: 'done' | 
     params: { message_id: state.messageId!, reason },
     timeout: COT_REQUEST_TIMEOUT_MS,
   } as any);
-  if (cotAlreadyTerminal(response)) return;
+  if (cotAlreadyTerminal(response)) return true;
   assertCotResponse(ds.larkAppId, response, state);
-  // Keep a successful terminal pending until Feishu accepts it, including in legacy mode.
-  if (reason === 'done' && response?.code != null && response.code !== 0) {
-    throw new Error(`CoT completion rejected: ${response.code}`);
+  if (cotCompletionRejected(response?.code, reason === 'error' && !state.recovery)) {
+    logger.warn(`[cot] completion rejected (code=${response.code}); retained for retry`);
+    return false;
   }
+  return true;
 }
 
 /** Remove a recovery marker only after a confirmed completion response. */
@@ -1222,8 +1331,7 @@ async function completeAndClear(ds: DaemonSession, state: CotState, reason: 'don
     return;
   }
   try {
-    await apiComplete(ds, state, reason);
-    clearCotOrphanMarker(state);
+    if (await apiComplete(ds, state, reason)) clearCotOrphanMarker(state);
   } catch (error) {
     logger.warn(`[cot] completion retained for retry: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1580,6 +1688,14 @@ function thinkingPlaceholderEvents(ds: DaemonSession, state: CotState): CotEvent
  *    node (`parentMessageId`), preceded by the placeholder reasoning node only
  *    when thinking is enabled and no parent node exists yet;
  *  - `tool_result` → RESULT in code style (or compact completion marker). */
+function rewriteCotSidebarLinks(text: string, larkAppId: string): string {
+  const domains = readGlobalConfigBestEffort().dashboard?.sidebarLinkDomains;
+  if (!domains?.length) return text;
+  let brand: Brand = 'feishu';
+  try { brand = normalizeBrand(getBot(larkAppId)?.config?.brand); } catch { /* unregistered in tests */ }
+  return protectCardMarkdownUrls(text, { domains, brand, onlySidebar: true });
+}
+
 function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index: number): CotEvent[] {
   if (entry.kind === 'thinking') {
     if (!cotThinkingEnabled(ds)) return [];
@@ -1594,9 +1710,12 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     // Sanitize local addresses on the whole string BEFORE chunking so patterns
     // straddling the 3600-byte split point are still redacted and any label
     // expansion stays inside the 4096-byte single-event ceiling.
-    const safeText = sanitizeLocalAddressText(
-      entry.text,
-      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    const safeText = rewriteCotSidebarLinks(
+      sanitizeLocalAddressText(
+        entry.text,
+        localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+      ),
+      ds.larkAppId,
     );
     events.push(
       ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }, state),
@@ -1615,9 +1734,12 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       state.reasoningOpenId = undefined;
     }
     state.lastParentId = mid;
-    const safeText = sanitizeLocalAddressText(
-      text,
-      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    const safeText = rewriteCotSidebarLinks(
+      sanitizeLocalAddressText(
+        text,
+        localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+      ),
+      ds.larkAppId,
     );
     events.push(
       ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),
@@ -1845,8 +1967,9 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (!state.workerDisconnected && state.reasoningOpenId) state.reasoningOpenId = undefined;
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
-        if (state.finishStatus === 'interrupted') await apiComplete(ds, state, 'error');
+        const closed = state.finishStatus !== 'interrupted' || await apiComplete(ds, state, 'error');
         state.settled = true;
+        if (!closed) break;
         clearCotOrphanMarker(state);
         logger.info(`[cot] finished cot=${state.cotId} turn=${state.turnId.substring(0, 24)} status=${state.finishStatus}`);
       }
@@ -2167,8 +2290,10 @@ export function hasCotMessageForTurn(ds: DaemonSession, binding: { turnId: strin
 export function handleCotThinkingSuperseded(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'thinking_superseded' }>,
+  opts?: { finishStatus?: 'done' | 'interrupted' },
 ): boolean {
   if (msg.sessionId !== ds.session.sessionId) return false;
+  const finishStatus = opts?.finishStatus ?? 'done';
   const key = turnKeyOf(msg);
   retireKey(ds, key);
   const details = appDetails.get(ds);
@@ -2179,9 +2304,9 @@ export function handleCotThinkingSuperseded(
   let state = states.get(ds);
   if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
   if (!state || state.turnKey !== key) return false;
-  state.mergedIntoNewerTurn = true;
+  if (finishStatus === 'done') state.mergedIntoNewerTurn = true;
   // Still close a created bubble if /cot was turned off after its last update.
-  settleSupersededState(ds, state);
+  settleSupersededState(ds, state, finishStatus);
   return true;
 }
 

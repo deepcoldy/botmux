@@ -245,6 +245,20 @@ describe('SessionEventGateway & sessionEventMetadata transport admission for que
     const gateway = new SessionEventGateway(controller.store, controller.ref);
     const preSpawnAdmission = gateway.admit('queued_activation_submitted', framed.sessionContract, w1.worker);
     expect(preSpawnAdmission.kind).toBe('worker');
+    const rejectionFramed = scope.run(binding, () => sessionEventMetadata({
+      type: 'queued_activation_local_rejection',
+      sessionId: session.sessionId,
+      activationToken: 'tok-gw-1',
+      command: '/worktree',
+      rejectionKey: '1:proof',
+    }), exec, 'op-1');
+    expect(rejectionFramed.sessionContract.scope.runtime).toBeUndefined();
+    expect(rejectionFramed.sessionContract.scope.execution).toBeUndefined();
+    expect(rejectionFramed.sessionContract.scope.operationId).toBeUndefined();
+    expect(rejectionFramed.sessionContract.bindingId).toBeUndefined();
+    expect(gateway.admit(
+      'queued_activation_local_rejection', rejectionFramed.sessionContract, w1.worker,
+    ).kind).toBe('worker');
 
     // 3. Even if a rolling-upgrade worker attaches an unbound bindingId,
     // SessionController.ingest admits without deferring.
@@ -261,6 +275,12 @@ describe('SessionEventGateway & sessionEventMetadata transport admission for que
     };
     const ingestAdmission = controller.ingest(withBinding as any, w1.worker);
     expect(ingestAdmission.kind).toBe('worker');
+    expect(controller.ingest({
+      ...withBinding,
+      type: 'queued_activation_local_rejection',
+      command: '/worktree',
+      rejectionKey: '1:proof',
+    } as any, w1.worker).kind).toBe('worker');
 
     // 4. After an in-process runtime rebind, queued_activation_submitted still admits.
     controller.bindRuntime('bind-pending-1', w1.worker, {
@@ -287,6 +307,16 @@ describe('SessionEventGateway & sessionEventMetadata transport admission for que
     });
     const staleAdmission = gateway.admit('queued_activation_submitted', staleFramed.sessionContract, w1.worker);
     expect(staleAdmission.kind).toBe('reject');
+    const staleRejection = sessionEventMetadata({
+      type: 'queued_activation_local_rejection',
+      sessionId: session.sessionId,
+      activationToken: 'tok-gw-1',
+      command: '/worktree',
+      rejectionKey: '1:proof',
+    });
+    expect(gateway.admit(
+      'queued_activation_local_rejection', staleRejection.sessionContract, w1.worker,
+    ).kind).toBe('reject');
     expect(dataDir).toBeTruthy();
   });
 });
@@ -418,6 +448,76 @@ describe('Read-only contract inspection & init reconciliation planning (Cases A/
       hasContract: true,
       contractPhase: 'reconciling',
     })).toEqual({ action: 'codex_app_ledger' });
+  });
+  it('treats only the current token\'s persisted local rejection as terminal recovery proof', () => {
+    const base = {
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-local-rejection',
+      isCodexApp: false,
+      hasTextPrompt: true,
+      hasRawInput: false,
+      turnId: 'om_local_rejection',
+      hasContract: true,
+      contractPhase: 'reconciling' as const,
+    };
+    const probe = {
+      action: 'probe_submission',
+      hint: { turnId: 'om_local_rejection', phase: 'reconciling', evidenceRequired: true },
+    };
+    expect(classifyQueuedActivationInitPlan(base)).toEqual(probe);
+    expect(classifyQueuedActivationInitPlan({
+      ...base,
+      hasLocalRejectionProof: true,
+      localRejectionActivationToken: 'tok-local-rejection',
+    })).toEqual({
+      action: 'reconcile_already_submitted',
+      hint: { turnId: 'om_local_rejection', phase: 'failed' },
+    });
+    expect(classifyQueuedActivationInitPlan({
+      ...base,
+      hasLocalRejectionProof: true,
+    })).toEqual(probe);
+    // A cancelled head can leave its proof next to a promoted successor. The
+    // successor has a fresh token and must retain its ordinary probe/replay path.
+    expect(classifyQueuedActivationInitPlan({
+      ...base,
+      hasLocalRejectionProof: true,
+      localRejectionActivationToken: 'tok-cancelled-predecessor',
+    })).toEqual(probe);
+    const offlineBase = {
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-local-rejection',
+      isCodexApp: false,
+      isRemoteBackend: false,
+      hasContract: true,
+      turnId: 'om_local_rejection',
+      contractPhase: 'reconciling' as const,
+    };
+    expect(classifyOfflineColdRestoreSettlement({
+      ...offlineBase,
+      backingMode: 'cold_restore',
+      hasLocalRejectionProof: true,
+      localRejectionActivationToken: 'tok-local-rejection',
+    })).toBe('settle_offline');
+    expect(classifyOfflineColdRestoreSettlement({
+      ...offlineBase,
+      backingMode: 'cold_restore',
+      hasLocalRejectionProof: true,
+    })).toBe('defer_to_fork');
+    expect(classifyOfflineColdRestoreSettlement({
+      ...offlineBase,
+      backingMode: 'cold_restore',
+      hasLocalRejectionProof: true,
+      localRejectionActivationToken: 'tok-cancelled-predecessor',
+    })).toBe('defer_to_fork');
+    // The proof is valid only for the exact persisted local-cold restore shape;
+    // a probe with unknown backing must not settle without seeing the CLI.
+    expect(classifyOfflineColdRestoreSettlement({
+      ...offlineBase,
+      backingMode: 'unknown_probe',
+      hasLocalRejectionProof: true,
+      localRejectionActivationToken: 'tok-local-rejection',
+    })).toBe('defer_to_fork');
   });
 });
 
@@ -2540,6 +2640,188 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
     expect(isDurableArgvCliId('opencode')).toBe(true);
     expect(isDurableArgvCliId('mimocode')).toBe(true);
     expect(isDurableArgvCliId('claude-code')).toBe(false);
+  });
+
+  it('real forkWorker reconciles a persisted local rejection without replaying the rejected slash command', () => {
+    const dataDir = createIsolatedDataDir();
+    const session = makeSession({
+      backendType: 'tmux',
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-fw-local-rejection',
+      queuedActivationInput: { content: '/worktree /some/path' },
+      queuedActivationTurnId: 'om_fw_local_rejection',
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-fw-local-rejection',
+        command: '/worktree',
+        rejectionKey: '1:unknown-command-proof',
+      },
+    });
+    const ds = makeDaemonSession(session, { hasHistory: true });
+    persistExecutionPhase(dataDir, ds, 'om_fw_local_rejection', 'reconciling');
+    const worker = makeFakeWorker();
+    workerPool.__testOnly_setWorkerSpawner(() => worker);
+
+    workerPool.forkWorker(ds, ds.session.queuedActivationInput!, {
+      resume: true,
+      turnId: 'om_fw_local_rejection',
+    }, { reattachLiveBackend: true });
+    worker.emit('message', { type: 'worker_ipc_ready' });
+
+    const init = worker.sent.find((message: any) => message.type === 'init');
+    expect(init.prompt).toBe('');
+    expect(init.turnId).toBeUndefined();
+    expect(init.queuedActivationToken).toBe('tok-fw-local-rejection');
+    expect(init.reconcileQueuedActivation).toEqual({
+      turnId: 'om_fw_local_rejection',
+      phase: 'failed',
+    });
+    // No evidenceRequired observer and no retained prompt: init can only ACK the
+    // exact token; it has no input available for a second physical submission.
+    expect(init.reconcileQueuedActivation.evidenceRequired).toBeUndefined();
+    expect(init.reconcileQueuedActivation.submittedText).toBeUndefined();
+  });
+
+  it('real forkWorker never consumes a successor using its predecessor\'s local rejection proof', () => {
+    createIsolatedDataDir();
+    const session = makeSession({
+      backendType: 'tmux',
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-human-successor',
+      queuedActivationInput: { content: 'real user message M2' },
+      queuedActivationTurnId: 'om_human_successor',
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-rejected-predecessor',
+        command: '/worktree',
+        rejectionKey: '1:old-rejection',
+      },
+    });
+    const ds = makeDaemonSession(session, { hasHistory: true });
+    const worker = makeFakeWorker();
+    workerPool.__testOnly_setWorkerSpawner(() => worker);
+
+    workerPool.forkWorker(ds, ds.session.queuedActivationInput!, {
+      resume: true,
+      turnId: 'om_human_successor',
+    }, { reattachLiveBackend: true });
+    worker.emit('message', { type: 'worker_ipc_ready' });
+
+    const init = worker.sent.find((message: any) => message.type === 'init');
+    expect(init.queuedActivationToken).toBe('tok-human-successor');
+    expect(init.prompt).toBe('real user message M2');
+    expect(init.turnId).toBe('om_human_successor');
+    expect(init.reconcileQueuedActivation).toBeUndefined();
+  });
+
+  it('real offline cold-restore settlement accepts only the current token\'s proof', () => {
+    createIsolatedDataDir();
+    const rejected = makeSession({
+      backendType: undefined,
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-offline-rejected',
+      queuedActivationInput: { content: '/worktree /some/path' },
+      queuedActivationTurnId: 'om_offline_rejected',
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-offline-rejected', command: '/worktree', rejectionKey: '1:offline-current',
+      },
+    });
+    const rejectedDs = makeDaemonSession(rejected, { hasHistory: false });
+    expect(workerPool.settleOfflineReconciledQueuedActivation(rejectedDs, {
+      isCodexApp: false, isRemoteBackend: false, backingMode: 'cold_restore',
+    })).toBe('settled_empty');
+    expect(sessionStore.getSessionFresh(rejected.sessionId)?.queuedActivationPending).toBeUndefined();
+    expect(sessionStore.getSessionFresh(rejected.sessionId)?.queuedActivationLocalRejection).toBeUndefined();
+
+    const successor = makeSession({
+      backendType: undefined,
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-offline-successor',
+      queuedActivationInput: { content: 'real user message M2' },
+      queuedActivationTurnId: 'om_offline_successor',
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-offline-rejected', command: '/worktree', rejectionKey: '1:offline-old',
+      },
+    });
+    const successorDs = makeDaemonSession(successor, { hasHistory: true });
+    expect(workerPool.settleOfflineReconciledQueuedActivation(successorDs, {
+      isCodexApp: false, isRemoteBackend: false, backingMode: 'cold_restore',
+    })).toBe('not_applicable');
+    const retained = sessionStore.getSessionFresh(successor.sessionId)!;
+    expect(retained.queuedActivationPending).toBe(true);
+    expect(retained.queuedActivationToken).toBe('tok-offline-successor');
+    expect(retained.queuedActivationInput).toEqual({ content: 'real user message M2' });
+  });
+
+  it('clears the rejected-head proof when a queued fork rolls back to retryable input', () => {
+    createIsolatedDataDir();
+    const session = makeSession({
+      queued: true,
+      queuedPrompt: '/worktree /some/path',
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-rollback-rejection',
+      queuedActivationInput: { content: '/worktree /some/path' },
+      queuedActivationTurnId: 'om_rollback_rejection',
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-rollback-rejection',
+        command: '/worktree',
+        rejectionKey: '1:rollback-rejection',
+      },
+    });
+    const ds = makeDaemonSession(session, { hasHistory: false });
+    workerPool.__testOnly_setWorkerSpawner(() => { throw new Error('SPAWN_BEFORE_INIT_TEST'); });
+
+    expect(() => workerPool.forkWorker(ds, ds.session.queuedActivationInput!, {
+      resume: false,
+      turnId: 'om_rollback_rejection',
+    })).toThrow('SPAWN_BEFORE_INIT_TEST');
+
+    expect(ds.session.queued).toBe(true);
+    expect(ds.session.queuedActivationInput).toEqual({ content: '/worktree /some/path' });
+    expect(ds.session.queuedActivationPending).toBeUndefined();
+    expect(ds.session.queuedActivationToken).toBeUndefined();
+    expect(ds.session.queuedActivationLocalRejection).toBeUndefined();
+    expect(sessionStore.getSessionFresh(session.sessionId)?.queuedActivationLocalRejection).toBeUndefined();
+  });
+
+  it('restart tombstone recovery promotes the real successor without inheriting the rejected head\'s proof', async () => {
+    createIsolatedDataDir('botmux-restore-stale-rejection-');
+    const session = makeSession({
+      backendType: undefined,
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-rejected-cancelled-head',
+      queuedActivationInput: { content: '/worktree /some/path' },
+      queuedActivationTurnId: 'schedule:rejected-cancelled-head',
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-rejected-cancelled-head',
+        command: '/worktree',
+        rejectionKey: '1:restart-rejection',
+      },
+      cancelledActivationTurnIds: ['schedule:rejected-cancelled-head'],
+      queuedActivationTailNextOrder: 2,
+      queuedActivationTail: [{
+        id: 'tail-human-after-restart',
+        order: 1,
+        userPrompt: 'real user message M2',
+        cliInput: { content: 'real user message M2' },
+        turnId: 'om_human_after_restart',
+      }],
+    });
+    const worker = makeFakeWorker();
+    const spawn = vi.fn(() => worker);
+    workerPool.__testOnly_setWorkerSpawner(spawn);
+
+    await restoreActiveSessions(new Map());
+
+    const restored = sessionStore.getSessionFresh(session.sessionId)!;
+    expect(restored.queuedActivationLocalRejection).toBeUndefined();
+    expect(restored.queuedActivationPending).toBe(true);
+    expect(restored.queuedActivationToken).not.toBe('tok-rejected-cancelled-head');
+    expect(restored.queuedActivationTurnId).toBe('om_human_after_restart');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    const init = worker.sent.find((message: any) => message.type === 'init');
+    expect(init.prompt).toBe('real user message M2');
+    expect(init.turnId).toBe('om_human_after_restart');
+    expect(init.reconcileQueuedActivation).toBeUndefined();
   });
 
   it('P0-3 + P1-2 + P1-7 + P2-1 + W3/W4/W5: real setupWorkerHandlers atomically settles Codex App cancel (no split on SQLite error, blocks suspending, excludes durable-replay cancel), reconciles prompt_ready raw input ahead of tail, and clears ordinary IM delivery on execution_reconciliation_required', async () => {

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { PersonalSubstituteReactions } from '../src/core/personal-substitute-reactions.js';
 import type { InstalledPluginRecord, PluginRegistryFile } from '../src/core/plugins/types.js';
 import {
   createImUserBridgeGateway,
@@ -316,6 +317,74 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
       bridgePluginId: 'bridge-a',
     });
     expect(timedOut).toMatchObject({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout' });
+  });
+
+  it.each([true, false])('cancels a pending status probe without opening or removing a reaction (delivered=%s)', async delivered => {
+    const bodies: unknown[] = [];
+    let resolveFirst!: (response: Response) => void;
+    const first = new Promise<Response>(resolve => { resolveFirst = resolve; });
+    let probes = 0;
+    const ready = () => jsonResponse({ ok: true, ready: true, authenticated: true, features: { react: true } });
+    const gateway = gatewayWithRequest(async (url, init) => {
+      if (url.endsWith('/react')) {
+        bodies.push(JSON.parse(String(init.body)));
+        return jsonResponse({ ok: true });
+      }
+      return ++probes === 1 ? first : ready();
+    });
+    const source = { internal: true, chatType: 'group', messageId: 'om_test', reactionPluginId: 'bridge-a' } as const;
+    const policy = { personal: true, transport: 'platform', personalBridge: { providerChatId: 'oc_test', source } } as const;
+    const reactions = new PersonalSubstituteReactions(gateway.react, () => ['bridge-a']);
+    reactions.begin('cli_test', 'oc_test', source.messageId, policy);
+    await vi.waitFor(() => expect(probes).toBe(1));
+    if (delivered) reactions.delivered('cli_test', 'oc_test', policy);
+    else reactions.end('cli_test', 'oc_test', source.messageId);
+    resolveFirst(ready());
+    await new Promise(resolve => setImmediate(resolve));
+    expect(bodies).toEqual(delivered ? [expect.objectContaining({ emojiType: 'DONE', action: 'add' })] : []);
+  });
+
+  it.each(['disabled', 'unready', 'unauthenticated', 'no-react', 'offline'])('never issues a write to an unavailable selected plugin (%s)', async reason => {
+    const posts = vi.fn();
+    const gateway = gatewayWithRequest(async (url) => {
+      if (url.endsWith('/react')) posts();
+      if (reason === 'offline') throw new Error('offline');
+      return jsonResponse({ ok: true, ready: reason !== 'unready', authenticated: reason !== 'unauthenticated',
+        capabilities: reason === 'no-react' ? ['status', 'send'] : ['status', 'send', 'react'], features: { react: true } });
+    });
+    const result = await gateway.react('lark', {
+      platform: 'lark', chatId: 'oc_example', messageId: 'om_source', emojiType: 'OnIt', action: 'add', turnKey: 'turn-a',
+    }, { enabledPluginIds: ['bridge-a'], bridgePluginId: reason === 'disabled' ? 'bridge-b' : 'bridge-a' });
+    expect(result.ok).toBe(false);
+    expect(posts).not.toHaveBeenCalled();
+  });
+
+  it('requires explicit support for turn-bound adds and preserves safe reaction handles end to end', async () => {
+    let feature: boolean | undefined;
+    let reactionId: unknown = 'rx_plugin';
+    const bodies: unknown[] = [];
+    const gateway = gatewayWithRequest(async (url, init) => {
+      if (url.endsWith('/react')) {
+        bodies.push(JSON.parse(String(init.body)));
+        return jsonResponse({ ok: true, reactionId });
+      }
+      return jsonResponse({ ok: true, ready: true, authenticated: true, features: { react: feature } });
+    });
+    const opts = { enabledPluginIds: ['bridge-a'], bridgePluginId: 'bridge-a' };
+    const add = { platform: 'lark', chatId: 'oc_example', messageId: 'om_source', emojiType: 'OnIt', turnKey: 'turn-a' };
+    expect((await gateway.react('lark', add, opts)).ok).toBe(false);
+    feature = false;
+    expect((await gateway.react('lark', add, opts)).ok).toBe(false);
+    expect(bodies).toEqual([]);
+    feature = true;
+    const result = await gateway.react('lark', add, opts);
+    expect(result).toMatchObject({ ok: true, reactionId });
+    const remove = { ...add, action: 'remove' as const, reactionId: 'rx_plugin' };
+    await gateway.react('lark', remove, opts);
+    expect(bodies).toEqual([{ ...add, action: 'add' }, remove]);
+    for (reactionId of ['../unsafe', '', 'test-only-bridge-token', 12]) {
+      expect((await gateway.react('lark', add, opts)).ok).toBe(false);
+    }
   });
 
   it('fails closed for react remove unless the plugin advertises features.react', async () => {

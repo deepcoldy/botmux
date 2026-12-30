@@ -231,16 +231,21 @@ describe('triggerSessionTurn rootMessageId target', () => {
       });
       return true;
     });
-    mockCreateSession.mockImplementation((chatId: string, rootMessageId: string, title: string, chatType: 'group' | 'p2p', _id: unknown, intent: any) => ({
-      sessionId: 'sess_new',
-      cliLaunchSnapshot: intent?.cliLaunchSnapshot,
-      chatId,
-      rootMessageId,
-      title,
-      chatType,
-      status: 'active',
-      createdAt: '2026-06-01T00:00:00.000Z',
-    }));
+    mockCreateSession.mockImplementation((chatId: string, rootMessageId: string, title: string, chatType: 'group' | 'p2p', _id: unknown, intent: any) => {
+      const groupDefaultModels = chatType === 'p2p'
+        ? undefined : mockGetBot()?.config?.groupDefaultModels?.[chatId];
+      return {
+        sessionId: 'sess_new',
+        cliLaunchSnapshot: intent?.cliLaunchSnapshot,
+        chatId,
+        rootMessageId,
+        title,
+        chatType,
+        status: 'active',
+        createdAt: '2026-06-01T00:00:00.000Z',
+        ...(groupDefaultModels ? { groupDefaultModels: structuredClone(groupDefaultModels) } : {}),
+      };
+    });
   });
 
   it('uses the connector default pool for a private chat even if its ID is listed in group overrides', async () => {
@@ -820,7 +825,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const ds = activeSessions.get(sessionKey(ROOT, APP));
     expect(ds?.scope).toBe('thread');
     expect(ds?.session.rootMessageId).toBe(ROOT);
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3], expect.objectContaining({ onAdmission: expect.any(Function) }));
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 
@@ -1278,6 +1283,107 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(ds?.session.reasoningEffort).toBe('xhigh');
   });
 
+  it('validates an Antigravity effort-only trigger against the thread group default', async () => {
+    mockGetBot.mockReturnValue({
+      config: {
+        larkAppId: APP, cliId: 'antigravity', workingDir: '/tmp', model: 'gemini-3-pro',
+        groupDefaultModels: { [CHAT]: { antigravity: 'gemini-helium-low' } },
+      },
+      botName: 'Antigravity', botOpenId: 'ou_bot',
+    });
+    const req = request();
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
+  });
+
+  it('inherits model and effort from the same group snapshot when options are absent', async () => {
+    const botConfig = {
+      larkAppId: APP, cliId: 'codex' as const, workingDir: '/tmp',
+      model: 'gpt-6.2-sol', reasoningEffort: 'ultra' as const,
+      groupDefaultModels: {
+        [CHAT]: { codex: { model: 'gpt-5.6-luna', reasoningEffort: 'high' as const } },
+      },
+    };
+    mockGetBot.mockReturnValue({ config: botConfig, botName: 'Bot', botOpenId: 'ou_bot' });
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: true, action: 'queued' });
+    const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+    expect(__testOnly_sessionAgentConfig(ds, botConfig)).toMatchObject({
+      model: 'gpt-5.6-luna', reasoningEffort: 'high',
+    });
+  });
+
+  it('revalidates after the topic-seed wait instead of reusing stale opening validation', async () => {
+    const botConfig = {
+      larkAppId: APP, cliId: 'antigravity' as const, workingDir: '/tmp', model: 'gemini-3-pro',
+      groupDefaultModels: { [CHAT]: { antigravity: 'gemini-3-pro' } },
+    };
+    mockGetBot.mockReturnValue({ config: botConfig, botName: 'Antigravity', botOpenId: 'ou_bot' });
+    mockSendMessage.mockImplementationOnce(async () => {
+      botConfig.groupDefaultModels[CHAT] = { antigravity: 'gemini-helium-low' };
+      return 'om_new_topic';
+    });
+    const req = request({ rootMessageId: undefined });
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
+  });
+
+  it('does not apply a thread group default to an ordinary chat-scope trigger', async () => {
+    mockGetChatMode.mockResolvedValue('group');
+    mockGetBot.mockReturnValue({
+      config: {
+        larkAppId: APP, cliId: 'antigravity', workingDir: '/tmp', model: 'gemini-3-pro',
+        regularGroupReplyMode: 'chat',
+        groupDefaultModels: { [CHAT]: { antigravity: 'gemini-helium-low' } },
+      },
+      botName: 'Antigravity', botOpenId: 'ou_bot',
+    });
+    const req = request({ rootMessageId: undefined });
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: true, action: 'queued' });
+    expect(activeSessions.get(sessionKey(CHAT, APP))?.session.reasoningEffort).toBe('high');
+  });
+
+  it('keeps an entry Agent default ahead of the group default for trigger validation', async () => {
+    mockGetBot.mockReturnValue({
+      config: {
+        larkAppId: APP, cliId: 'codex', backendType: 'tmux', workingDir: '/tmp', codexRpcInput: true,
+        groupDefaultModels: { [CHAT]: { antigravity: 'gemini-helium-low' } },
+      },
+      botName: 'Bot', botOpenId: 'ou_bot',
+    });
+    const req = request();
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions,
+      connectorAgent: { kind: 'cli', selectionKey: 'antigravity' } as const,
+    });
+
+    expect(res).toMatchObject({ ok: true, action: 'queued' });
+    expect(activeSessions.get(sessionKey(ROOT, APP))?.session.reasoningEffort).toBe('high');
+  });
+
   it('stamps per-turn reasoningEffort onto a claude-code session', async () => {
     mockGetBot.mockReturnValue({
       config: { larkAppId: APP, cliId: 'claude-code', workingDir: '/tmp' },
@@ -1634,7 +1740,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
           }),
         }),
       }));
-      expect(mockForkWorker).toHaveBeenCalledWith(ds, expect.objectContaining({ content: expect.stringContaining('new:') }), result.triggerId);
+      expect(mockForkWorker).toHaveBeenCalledWith(ds, expect.objectContaining({ content: expect.stringContaining('new:') }), result.triggerId, expect.objectContaining({ onAdmission: expect.any(Function) }));
       recordSessionTurnInput({
         dataDir: config.session.dataDir,
         sessionId: ds.session.sessionId,
@@ -2193,7 +2299,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const ds = activeSessions.get(sessionKey(CHAT, APP));
     expect(ds?.scope).toBe('chat');
     expect(ds?.session.externalTriggerTopicless).toBe(true);
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3], expect.objectContaining({ onAdmission: expect.any(Function) }));
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 
@@ -2842,6 +2948,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
       activeSessions.get(sessionKey(ROOT, APP)),
       expect.objectContaining({ codexAppInput: { text: '外部事件触发' } }),
       mockRememberLastCliInput.mock.calls.at(-1)?.[3],
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -3134,6 +3241,7 @@ describe('triggerSessionTurn suppressFinalOutput (loud connector opt-in)', () =>
       ds,
       expect.objectContaining({ content: expect.stringContaining('new:') }),
       turnId,
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
     );
   });
 
@@ -3145,7 +3253,7 @@ describe('triggerSessionTurn suppressFinalOutput (loud connector opt-in)', () =>
     const ds = activeSessions.get(sessionKey(ROOT, APP))!;
     expect(ds.suppressedTriggerFinalTurns).toBeUndefined();
     // Loud delivery carries the same input owner without enabling suppression.
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3], expect.objectContaining({ onAdmission: expect.any(Function) }));
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 

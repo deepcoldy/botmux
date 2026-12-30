@@ -1,12 +1,14 @@
-# 替身模式：本人身份代答与只读工具
+# 旧版本人身份代答与只读工具兼容
 
 这两个能力都默认关闭；未修改配置时，Bot 的触发、工具和回复身份保持原行为。
 
-> 新配置请优先使用 Dashboard「全局设置 → 个人替身」的机器级唯一 Bot 入口，它提供跨 Bot 互斥、触发/值守/静默与自定义提示词。详见[个人替身配置](./personal-substitute.md)。下列 per-bot `replyAsOwner` 继续用于兼容尚未迁移的旧配置。
+> 新配置请优先使用 Dashboard「全局设置 → AI 分身」的机器级唯一 Bot 入口，它提供跨 Bot 互斥、触发/值守/静默与自定义提示词。详见[个人替身配置](./personal-substitute.md)。下列 per-bot `replyAsOwner` 继续用于兼容尚未迁移的旧配置。若只需团队公共 Bot 或平台不支持 `send_as_user`，请使用单 Bot「Bot 配置 → 群内代答（以 Bot 身份）」，它不需要本人身份发送权限。
+
+需要严格禁止写入时，请在目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」选择「只读工具」。访客工具权限只有「关闭（不限制）」与「只读工具」两档。旧全局 `readOnlyTools` / `tieredAccessEnabled` 仅在 Bot 的 `guestToolPolicy` 缺失时兼容生效；旧 `tieredAccessEnabled: true` 会 fail-closed 归一化为只读，旧键在下次保存全局配置时移除。显式 Bot 策略优先于旧字段。下文的硬只读边界仅适用于只读模式。
 
 ## 配置
 
-以下为兼容旧配置的 per-bot 写法。Dashboard「Bot 配置 → 替身模式」仍可读取；本人身份代答建议迁移到全局唯一入口。也可在 `bots.json` 中写：
+以下为兼容旧配置的 per-bot 写法。Dashboard「Bot 配置 → 群内代答（以 Bot 身份）」对遗留 `replyAsOwner: true` 只显示只读迁移提示，不再提供本人代答开关、旧桥接探测、代答签名或旧 `readOnlyTools` 编辑控件。点击迁移链接可前往全局唯一入口清理；正常保存群内代答配置会保留这些遗留字段，不会暗中完成迁移。HTTP 保存入口不采纳旧浏览器携带的陈旧旧字段，存储层在文件锁内保留最新磁盘值，避免迁移完成后被旧页面写回。也可在 `bots.json` 中写：
 
 ```json
 {
@@ -23,7 +25,7 @@
 
 - `replyAsOwner`：最终答复经当前 Bot 已启用、已就绪且已登录的任一 `im-user-bridge` 插件，以桥接中认证的 owner 身份发送。Botmux 按能力发现插件，不绑定固定插件 ID。`replyMode: thread | quote` 与 `disclosure` 语义保持不变。
 - `ownerSendSignature`：可选，最多 500 字。留空沿用 `steward.ownerSendSignature`；填写后作为代答专用签名。正文已有相同末尾签名时不重复追加。
-- `readOnlyTools`：单一档硬只读，没有“宽松只读”或提示词-only 降级。开启本人代答时 Dashboard 默认推荐同时开启。
+- `readOnlyTools`：单一档硬只读，没有“宽松只读”或提示词-only 降级。新配置请使用目标 Bot 的「权限与安全 → 访客工具权限」，群内代答区块只提供跳转入口。
 
 桥接不可用、未登录或发送失败时，不会把 Bot 回复伪装成 owner。系统记录错误并经过既有重试与未投递保留流程，最后在目标会话发出明确的 Bot 辅助提示。MiniMax / AtomCode / Qoder 的超长回复复用 `reply.md` 脱敏内容，作为 owner 桥接附件发送，不再丢弃文件兜底。
 

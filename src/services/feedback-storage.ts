@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { SkillFeedbackStore } from './skill-feedback-store.js';
 import { FeedbackAnalyticsService } from './feedback-analytics.js';
 import { readFeedbackStorageConfig, readFeedbackStorageSecret, readPostgresCredential } from './feedback-storage-config.js';
+import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from './feedback-storage-types.js';
 import type { FeedbackAnalytics, FeedbackStore, FeedbackStorageConfig } from './feedback-storage-types.js';
 // The PostgreSQL-backed modules value-import `pg`. They are loaded lazily
 // inside openStorage's postgresql branch so this selector — used by every
@@ -14,6 +15,8 @@ export interface FeedbackStorage {
   store: FeedbackStore;
   analytics: FeedbackAnalytics;
   generation: number;
+  /** Optional at the boundary for test doubles; production backends always supply it. */
+  capabilities?: readonly string[];
 }
 
 const entries = new Map<string, { identity: string; value: Promise<FeedbackStorage> }>();
@@ -47,7 +50,7 @@ async function openStorage(dataDir: string, config: FeedbackStorageConfig): Prom
       const analytics = await openPostgresFeedbackAnalytics(target, password, ca);
       const close = store.close.bind(store);
       store.close = async () => { await analytics.close(); await close(); };
-      return { store, analytics, generation: config.generation };
+      return { store, analytics, generation: config.generation, capabilities: [FEEDBACK_FOOTER_PLACEMENT_CAPABILITY] };
     } catch (error) { await store.close(); throw error; }
   }
   const sqlite = await SkillFeedbackStore.open(dataDir);
@@ -84,7 +87,7 @@ async function openStorage(dataDir: string, config: FeedbackStorageConfig): Prom
       return (...args: unknown[]) => invoke(() => Reflect.apply(method, object, args));
     },
   }) as unknown as Result;
-  return { store: wrap<SkillFeedbackStore, FeedbackStore>(sqlite), analytics: wrap<FeedbackAnalyticsService, FeedbackAnalytics>(analytics), generation: config.generation };
+  return { store: wrap<SkillFeedbackStore, FeedbackStore>(sqlite), analytics: wrap<FeedbackAnalyticsService, FeedbackAnalytics>(analytics), generation: config.generation, capabilities: [FEEDBACK_FOOTER_PLACEMENT_CAPABILITY] };
 }
 
 export async function getFeedbackStorage(dataDir: string): Promise<FeedbackStorage> {

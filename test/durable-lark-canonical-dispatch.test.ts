@@ -7,6 +7,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Session } from '../src/types.js';
+import type { DaemonSession } from '../src/core/types.js';
+import {
+  appendDurablePrimaryInputCommit, providerOwnerCandidates, rememberRemoteActiveTurnOwner,
+  restoreRemoteActiveTurnOwner, settleRemoteActiveTurnOwner,
+} from '../src/services/durable-primary-turn-admission.js';
 import type {
   DurableInboxStore,
   DurableOutboxStore,
@@ -22,8 +27,11 @@ import { createDurableSessionFacade, type DurableSessionFacadeStore } from '../s
 import type { DurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
 import { startDurableInboxPrimaryConsumer } from '../src/services/durable-inbox-primary-consumer.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { init as initSessionStore, updateSession as updateSessionStore } from '../src/services/session-store.js';
 import {
   admitDurableLarkSession,
+  checkpointDurableLarkSession,
+  commitDurableLarkRemoteSnapshot,
   parseDurablePrimarySessionRecord,
 } from '../src/services/durable-session-primary.js';
 
@@ -110,6 +118,154 @@ function fakeStore() {
 }
 
 describe('durable Lark canonical dispatch', () => {
+  it.each(['admission', 'checkpoint', 'overlap', 'no-proof'] as const)(
+    'carries only the newly committed owner across stale remote lineage (%s)', async path => {
+      mkdirSync(join(homedir(), 'temp'), { recursive: true });
+      const root = mkdtempSync(join(homedir(), 'temp', 'canonical-turn-owner-'));
+      const store = new SqliteDurableCoordinationStore(join(root, 'coordination.db'));
+      const facade = createDurableSessionFacade({ store, ownerId: 'canonical-turn-owner' });
+      const read = async () => parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!).session;
+      const caller = { requestUserOpenId: 'ou_user', requestLarkAppId: 'cli_test', senderType: 'user' as const };
+      const remote = { version: 1, provider: 'demo', generation: 5, remoteSessionId: 'rs-5' } as const;
+      const previous = { turnId: 'om_previous', caller, recordedAtMs: 10 };
+      const proof = (turnId: string) => ({
+        version: 1 as const, turnId, workerGeneration: 7, committedAt: '2026-10-05T00:01:00.000Z',
+      });
+      const active = { turnId: message().messageId, caller, userPrompt: 'new task' };
+      try {
+        await admitDurableLarkSession({
+          facade,
+          message: { ...message(), eventId: 'im.message.receive_v1:cli_test:om_previous', messageId: 'om_previous' },
+          session: session({ backendType: 'remote-runner', remoteBackendState: remote, activeTurnOwners: [previous] }),
+        });
+        const local = session({
+          backendType: 'remote-runner', remoteBackendState: { ...remote, generation: 2, remoteSessionId: 'rs-2' },
+          activeTurnOwners: [{ ...previous, turnId: 'om_stale' }],
+          durablePrimaryInputCommits: [proof('om_stale')],
+        });
+        const dispatch = createDurableLarkCanonicalDispatch({
+          facade, store,
+          handle: async (msg, context) => {
+            const ds = { session: local, larkAppId: msg.larkAppId, activeInteractiveTurn: active } as DaemonSession;
+            if (path !== 'no-proof') {
+              local.durablePrimaryInputCommits = appendDurablePrimaryInputCommit(
+                local.durablePrimaryInputCommits!, proof(msg.messageId), 64,
+              ).history;
+            }
+            expect(rememberRemoteActiveTurnOwner(ds, msg.messageId, 20)).toBe(true);
+            if (path === 'checkpoint') await context.checkpointPreAdmissionSession(local);
+            if (path === 'overlap') {
+              // A checkpoint for an earlier input can see this provider receipt first.
+              await checkpointDurableLarkSession({
+                facade, session: local,
+                message: { ...msg, eventId: 'im.message.receive_v1:cli_test:om_previous', messageId: 'om_previous' },
+              });
+            }
+            return { kind: 'admitted', session: local };
+          },
+        });
+        const submit = () => dispatch(message(), { claim: claim(), signal: new AbortController().signal });
+        expect((await submit()).kind).toBe('committed');
+        const saved = await read();
+        expect(saved.remoteBackendState).toEqual(remote);
+        if (path === 'no-proof') {
+          expect(saved.activeTurnOwners).toEqual([previous]);
+          return;
+        }
+        expect(saved.durablePrimaryInputCommits).toContainEqual(proof(active.turnId));
+        expect(saved.activeTurnOwners).toEqual([previous, { ...active, recordedAtMs: 20 }]);
+        const restored = { session: saved, larkAppId: 'cli_test' } as DaemonSession;
+        expect(restoreRemoteActiveTurnOwner(restored, active.turnId)).toBe(true);
+        expect(restored.activeInteractiveTurn).toEqual(active);
+
+        // The worker settles while an old owner still has the first admission snapshot.
+        expect(settleRemoteActiveTurnOwner(restored, { turnId: active.turnId, status: 'completed' })).toBe(true);
+        expect((await commitDurableLarkRemoteSnapshot({ facade, session: saved })).kind).toBe('committed');
+        expect((await submit()).kind).toBe('committed');
+        expect((await read()).activeTurnOwners).toEqual([previous]);
+      } finally {
+        await facade.stop();
+        await store.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('preserves live owner provenance through a real session-store overlap and later admission', async () => {
+    mkdirSync(join(homedir(), 'temp'), { recursive: true });
+    const root = mkdtempSync(join(homedir(), 'temp', 'canonical-owner-session-store-'));
+    const store = new SqliteDurableCoordinationStore(join(root, 'coordination.db'));
+    const facade = createDurableSessionFacade({ store, ownerId: 'canonical-owner-session-store' });
+    const caller = { requestUserOpenId: 'ou_user', requestLarkAppId: 'cli_test', senderType: 'user' as const };
+    const remote = { version: 1, provider: 'demo', generation: 5, remoteSessionId: 'rs-5' } as const;
+    const previous = { turnId: 'om_previous', caller, recordedAtMs: 10 };
+    const earlier = {
+      ...message(), eventId: 'im.message.receive_v1:cli_test:om_previous', messageId: 'om_previous',
+    };
+    const active = { turnId: message().messageId, caller, userPrompt: 'new task' };
+    const read = async () => parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!).session;
+    try {
+      initSessionStore('cli_test');
+      await admitDurableLarkSession({
+        facade, message: earlier,
+        session: session({ backendType: 'remote-runner', remoteBackendState: remote, activeTurnOwners: [previous] }),
+      });
+      const local = session({
+        backendType: 'remote-runner', remoteBackendState: { ...remote, generation: 2, remoteSessionId: 'rs-2' },
+        activeTurnOwners: [{ ...previous }], durablePrimaryInputCommits: [],
+      });
+      const ds = { session: local, larkAppId: 'cli_test', activeInteractiveTurn: active } as DaemonSession;
+      local.durablePrimaryInputCommits = appendDurablePrimaryInputCommit([], {
+        turnId: active.turnId, workerGeneration: 7, committedAt: '2026-10-05T00:01:00.000Z',
+      }, 64).history;
+      expect(rememberRemoteActiveTurnOwner(ds, active.turnId, 20)).toBe(true);
+      expect([...providerOwnerCandidates(local, earlier.messageId)].sort())
+        .toEqual([active.turnId, earlier.messageId].sort());
+
+      // This is the exact synchronous persistence round-trip used by
+      // recordDurablePrimaryInputCommit before another message can checkpoint.
+      updateSessionStore(local);
+      expect([...providerOwnerCandidates(local, earlier.messageId)].sort())
+        .toEqual([active.turnId, earlier.messageId].sort());
+
+      const retryDispatch = createDurableLarkCanonicalDispatch({
+        facade, store,
+        handle: async (_msg, context) => {
+          await context.checkpointPreAdmissionSession(local);
+          return { kind: 'retry', reason: 'overlapping input still pending' };
+        },
+      });
+      expect((await retryDispatch(earlier, {
+        claim: {
+          event: {
+            eventId: earlier.eventId, partitionKey: earlier.partitionKey,
+            payload: {}, visibleAt: 1, createdAt: 1,
+          },
+          workerId: 'primary-worker', claimEpoch: 1, claimUntil: 60_000, attempts: 1,
+        },
+        signal: new AbortController().signal,
+      })).kind).toBe('retry');
+      expect((await read()).activeTurnOwners).toEqual([previous, { ...active, recordedAtMs: 20 }]);
+
+      const admissionDispatch = createDurableLarkCanonicalDispatch({
+        facade, store,
+        handle: async () => ({ kind: 'admitted', session: local }),
+      });
+      expect((await admissionDispatch(message(), { claim: claim(), signal: new AbortController().signal })).kind)
+        .toBe('committed');
+      const saved = await read();
+      expect(saved.durablePrimaryInputCommits?.some(proof => proof.turnId === active.turnId)).toBe(true);
+      expect(saved.activeTurnOwners).toEqual([previous, { ...active, recordedAtMs: 20 }]);
+      const restored = { session: saved, larkAppId: 'cli_test' } as DaemonSession;
+      expect(restoreRemoteActiveTurnOwner(restored, active.turnId)).toBe(true);
+      expect(restored.activeInteractiveTurn).toEqual(active);
+    } finally {
+      await facade.stop();
+      await store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('retains a pre-admission checkpoint when the task still needs an Inbox retry', async () => {
     const { store, records } = fakeStore();
     const facade = createDurableSessionFacade({ store, ownerId: 'canonical-checkpoint' });

@@ -27,6 +27,54 @@ const prepareRequest: DispatchLaunchPrepareRequestV1 = {
 };
 
 describe('dispatch launch source coordinator', () => {
+  it('requires the direct capability before creating an operation', async () => {
+    const store = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const request = vi.fn();
+    const coordinator = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store, targetDaemon: { larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43), dispatchLaunchIpcProtocol: 'v1' },
+      now: () => new Date('2026-09-03T10:00:00.000Z'), request,
+    });
+    await expect(coordinator.prepare({ ...prepareRequest, directProtocol: 'v1' })).rejects.toThrow('upgrade');
+    expect(store.get(dispatchId)).toBeUndefined();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('retries lost prepare, reserve and start replies without losing the reserved root', async () => {
+    const store = createDispatchLaunchOperationStore({
+      dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',
+    });
+    const lost = new Set(['prepare', 'reserve-root', 'start']);
+    const req = { ...prepareRequest, directProtocol: 'v1' as const };
+    const coordinator = createDispatchLaunchSourceCoordinator({
+      sourceLarkAppId: 'cli_source', store,
+      targetDaemon: { larkAppId: 'cli_target', ipcPort: 9000, bootInstanceId: 'A'.repeat(43), dispatchDirectOrchestrationProtocol: 'v1' },
+      sourceCredential: { larkAppId: 'cli_source', secret: 'test-source-secret' },
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      request: async ({ action }) => {
+        if (action && lost.delete(action)) throw new Error('lost response');
+        const base = { ...store.get(dispatchId), owner: 'target', effectiveOverride: req.requestedOverride, launchIdentity: identity };
+        if (!action) return { ok: true, status: 200, bodyRaw: JSON.stringify({ ok: true,
+          operation: { ...base, state: 'cancelled', errorCode: 'CANCELLED' } }) };
+        const operation = action === 'prepare' ? { ...base, state: 'prepared' }
+          : action === 'reserve-root' ? { ...base, state: 'root_reserved', rootMessageId: 'om_child' }
+            : { ...base, state: 'awaiting_proof', targetSessionId: 'child-session', kickoffTurnId: 'om_child', workerGeneration: 1 };
+        return { ok: true, status: 200, bodyRaw: JSON.stringify({ ok: true, operation }) };
+      },
+    });
+    await expect(coordinator.prepare(req)).rejects.toThrow('lost response');
+    expect(await coordinator.prepare(req)).toMatchObject({ operation: { state: 'prepared' } });
+    expect(await coordinator.start(dispatchId)).toMatchObject({ ok: false, errorCode: 'OPERATION_CONFLICT' });
+    await expect(coordinator.reserveRoot(dispatchId)).rejects.toThrow('lost response');
+    expect(await coordinator.reserveRoot(dispatchId)).toMatchObject({ operation: { state: 'root_reserved', rootMessageId: 'om_child' } });
+    await expect(coordinator.start(dispatchId)).rejects.toThrow('lost response');
+    expect(await coordinator.start(dispatchId)).toMatchObject({ operation: { state: 'awaiting_proof', rootMessageId: 'om_child' } });
+    // The target can close an already launched session before the source retries its receipt.
+    expect(await coordinator.prepare(req)).toMatchObject({ operation: { owner: 'source', state: 'cancelled' } });
+    expect(store.get(dispatchId)).toMatchObject({ state: 'cancelled', rootMessageId: 'om_child' });
+  });
+
   it('persists source-owned prepare/start observations and recovers through query-safe calls', async () => {
     const store = createDispatchLaunchOperationStore({
       dataDir: mkdtempSync(join(tmpdir(), 'dispatch-source-')), ownerLarkAppId: 'cli_source',

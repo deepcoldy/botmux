@@ -1,11 +1,101 @@
 import { describe, expect, it } from 'vitest';
+import { inboundPolicy } from '../src/core/personal-substitute-inbound-source.js';
 import {
   normalizePersonalSubstituteConfig,
+  personalSubstituteInboundTransport,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwnerTransport,
   parsePersonalSubstitutePrefixText,
+  personalSubstituteScopeRejection,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
 } from '../src/core/personal-substitute-config.js';
 
 describe('personalSubstitute config', () => {
+  it('silently ignores every removed experimental key even when its residual value is malformed', () => {
+    const raw = {
+      enabled: false,
+      chatScope: 'all',
+      chats: ['oc_allowed'],
+      dmScope: { invalid: true },
+      ownerCommandChats: 'not-a-list',
+      ownerCommandEnabled: 'yes',
+      ownerCommandPrefixes: [null, 'not-a-bang'],
+      topicGroups: 'always',
+      topicActiveSessionTrigger: 1,
+    };
+    for (const options of [{}, { strict: true }]) {
+      expect(normalizePersonalSubstituteConfig(raw, options)).toEqual({
+        enabled: false, chatScope: 'all', chats: ['oc_allowed'],
+      });
+    }
+  });
+
+  it('applies one allowlist and blocklist to both groups and human DMs', () => {
+    const config = normalizePersonalSubstituteConfig({
+      enabled: false, chatScope: 'whitelist', chats: ['oc_allowed'], excludedChats: ['oc_blocked'],
+    }, { strict: true })!;
+    for (const scene of ['group', 'p2p'] as const) {
+      expect(personalSubstituteScopeRejection(config, scene, 'oc_allowed', [])).toBeUndefined();
+      expect(personalSubstituteScopeRejection(config, scene, 'oc_other', [])).toBe('chat_not_allowed');
+      expect(personalSubstituteScopeRejection(config, scene, 'oc_blocked', [])).toBe('chat_blocked');
+    }
+  });
+
+  it('matches authenticated aliases for the unified chat allowlist', () => {
+    const config = normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_target', chatScope: 'allowlist', chats: ['oc_provider'],
+    }, { strict: true })!;
+    for (const scene of ['group', 'p2p'] as const) {
+      expect(personalSubstituteScopeRejection(config, scene, 'oc_open', ['oc_open', 'oc_provider'])).toBeUndefined();
+      expect(personalSubstituteScopeRejection(config, scene, 'oc_open', ['oc_open', 'oc_other'])).toBe('chat_not_allowed');
+    }
+  });
+
+  it('projects enabled DMs as all-internal-human without letting a group allowlist filter them early', () => {
+    const base = {
+      chatScope: 'allowlist' as const,
+      chats: ['oc_allowed'],
+      excludedChats: ['oc_blocked'],
+      triggerPrefixes: [],
+    };
+    expect(inboundPolicy({ ...base, enableDm: true })).toEqual({
+      version: 1,
+      groupScope: 'allowlist',
+      dmScope: 'all_internal_human',
+      excludeChatIds: ['oc_blocked'],
+      triggerPrefixes: [],
+      groupRequirePrefix: false,
+      dmRequirePrefix: false,
+      allowChatIds: [],
+    });
+    expect(inboundPolicy({ ...base, enableDm: false })).toEqual({
+      version: 1,
+      groupScope: 'allowlist',
+      dmScope: 'disabled',
+      excludeChatIds: ['oc_blocked'],
+      triggerPrefixes: [],
+      groupRequirePrefix: false,
+      dmRequirePrefix: false,
+      allowChatIds: ['oc_allowed'],
+    });
+  });
+
+  it('keeps the inbound override absent for legacy transports and rejects unknown values', () => {
+    for (const transport of [undefined, 'plugin', 'platform'] as const) {
+      const raw = { enabled: false, ...(transport ? { transport } : {}) };
+      expect(normalizePersonalSubstituteConfig(raw)).toEqual(raw);
+      expect(personalSubstituteInboundTransport(raw)).toBe(transport ?? 'plugin');
+      for (const inboundTransport of ['auto', 'platform', 'plugin']) {
+        const config = normalizePersonalSubstituteConfig({ ...raw, inboundTransport }, { strict: true });
+        expect(personalSubstituteInboundTransport(config)).toBe(inboundTransport);
+      }
+    }
+    for (const inboundTransport of [null, true, 'AUTO', '', 'unknown']) {
+      expect(() => normalizePersonalSubstituteConfig({ enabled: false, inboundTransport }, { strict: true }))
+        .toThrow('invalid_personalSubstitute_inboundTransport');
+    }
+  });
+
   it('defaults a missing block to disabled and preserves explicit safe values', () => {
     expect(normalizePersonalSubstituteConfig(undefined)).toBeUndefined();
     expect(normalizePersonalSubstituteConfig({ enabled: false })).toEqual({ enabled: false });
@@ -133,6 +223,61 @@ describe('personalSubstitute config', () => {
     for (const transport of [null, '', 'auto', 'both', 1]) {
       expect(() => normalizePersonalSubstituteConfig({ enabled: false, transport }))
         .toThrow('invalid_personalSubstitute_transport');
+    }
+  });
+
+  it('activates native platform DMs from enableDm while preserving the plugin opt-in', () => {
+    for (const nativeP2pEnabled of [undefined, false, true]) {
+      expect(personalSubstituteNativeP2pActive({
+        enabled: true, transport: 'platform', enableDm: true, nativeP2pEnabled,
+      })).toBe(true);
+      expect(personalSubstituteNativeP2pActive({
+        enabled: true, transport: 'platform', enableDm: false, nativeP2pEnabled,
+      })).toBe(false);
+    }
+    expect(personalSubstituteNativeP2pActive({ enabled: true, transport: 'plugin', enableDm: true })).toBe(false);
+    expect(personalSubstituteNativeP2pActive({
+      enabled: true, transport: 'plugin', enableDm: true, nativeP2pEnabled: false,
+    })).toBe(false);
+    expect(personalSubstituteNativeP2pActive({
+      enabled: true, transport: 'plugin', enableDm: true, nativeP2pEnabled: true,
+    })).toBe(true);
+    expect(personalSubstituteNativeP2pActive({
+      enabled: false, transport: 'platform', enableDm: true,
+    })).toBe(false);
+    expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'platform' })).toBe('platform');
+    expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'plugin' })).toBe('private-bot');
+    expect(personalSubstituteNativeP2pOwnerTransport(undefined)).toBe('private-bot');
+  });
+
+  it('normalizes independent native P2P rules without enabling them by default', () => {
+    expect(normalizePersonalSubstituteConfig({ enabled: false }, { strict: true }))
+      .not.toHaveProperty('nativeP2pEnabled');
+    expect(normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      groupTriggerPrefixes: ['/Assist-Group', '/assist-group'],
+      dmTriggerPrefixes: [],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'THUMBSUP',
+    }, { strict: true })).toMatchObject({
+      groupTriggerPrefixes: ['/assist-group'],
+      dmTriggerPrefixes: [],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'THUMBSUP',
+    });
+    for (const patch of [
+      { nativeP2pEnabled: 'yes' },
+      { nativeP2pReactionReceipts: 1 },
+      { nativeP2pReactionEmoji: 'bad emoji' },
+      { groupTriggerPrefixes: ['/stop'] },
+      { dmTriggerPrefixes: ['/resume'] },
+    ]) {
+      expect(() => normalizePersonalSubstituteConfig({
+        enabled: false, targetBotAppId: 'cli_target', ...patch,
+      }, { strict: true })).toThrow();
     }
   });
 

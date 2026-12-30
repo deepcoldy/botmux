@@ -32,6 +32,20 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function isOpenId(value: unknown): value is string {
+  return typeof value === 'string' && /^ou_[A-Za-z0-9_-]+$/.test(value.trim());
+}
+
+function actorOpenId(value: unknown): string | undefined {
+  if (typeof value === 'string') return isOpenId(value) ? value.trim() : undefined;
+  if (!isRecord(value)) return undefined;
+  for (const path of ['open_id', 'openId', 'id.open_id', 'id.openId']) {
+    const candidate = getPath(value, path);
+    if (isOpenId(candidate)) return candidate.trim();
+  }
+  return undefined;
+}
+
 function parseTimeMs(...values: unknown[]): number | undefined {
   for (const v of values) {
     if (typeof v === 'number' && Number.isFinite(v)) {
@@ -84,6 +98,21 @@ function meetingRefFromPush(data: unknown): VcMeetingRef {
     getPath(data, 'event.meeting_id'),
     getPath(data, 'data.event.meeting_id'),
   );
+  const hostOpenId = actorOpenId(getPath(meeting, 'host_user'))
+    ?? actorOpenId(getPath(meeting, 'hostUser'))
+    ?? actorOpenId(getPath(meeting, 'host'))
+    ?? actorOpenId(getPath(meeting, 'host_open_id'))
+    ?? actorOpenId(getPath(meeting, 'hostOpenId'))
+    ?? actorOpenId(getPath(meeting, 'host_user_id'))
+    ?? actorOpenId(getPath(meeting, 'hostUserId'));
+  const hostName = firstString(
+    getPath(meeting, 'host_user.user_name'),
+    getPath(meeting, 'host_user.userName'),
+    getPath(meeting, 'host_user.name'),
+    getPath(meeting, 'hostUser.userName'),
+    getPath(meeting, 'hostUser.name'),
+    getPath(meeting, 'host.name'),
+  );
   return {
     id: id ?? '',
     ...(firstString(getPath(meeting, 'meeting_no'), getPath(meeting, 'meetingNo'), getPath(body, 'meeting_no')) ? {
@@ -95,12 +124,8 @@ function meetingRefFromPush(data: unknown): VcMeetingRef {
     ...(parseTimeMs(getPath(meeting, 'start_time'), getPath(meeting, 'startTime'), getPath(meeting, 'start_time_ms')) !== undefined ? {
       startTimeMs: parseTimeMs(getPath(meeting, 'start_time'), getPath(meeting, 'startTime'), getPath(meeting, 'start_time_ms')),
     } : {}),
-    ...(firstString(getPath(meeting, 'host_user.open_id'), getPath(meeting, 'host.open_id')) ? {
-      hostOpenId: firstString(getPath(meeting, 'host_user.open_id'), getPath(meeting, 'host.open_id')),
-    } : {}),
-    ...(firstString(getPath(meeting, 'host_user.user_name'), getPath(meeting, 'host_user.name'), getPath(meeting, 'host.name')) ? {
-      hostName: firstString(getPath(meeting, 'host_user.user_name'), getPath(meeting, 'host_user.name'), getPath(meeting, 'host.name')),
-    } : {}),
+    ...(hostOpenId ? { hostOpenId } : {}),
+    ...(hostName ? { hostName } : {}),
   };
 }
 
@@ -145,7 +170,7 @@ export function parseVcMeetingPushEvent(input: {
     inviterStatus: !isRecord(getPath(body, 'inviter')) ? 'missing_inviter'
       : getPath(body, 'inviter.user_type') !== 1 ? 'invalid_user_type'
       : inviterOpenId === undefined || inviterOpenId === null || inviterOpenId === '' ? 'missing_open_id'
-      : typeof inviterOpenId !== 'string' || !/^ou_[A-Za-z0-9]+$/.test(inviterOpenId) ? 'invalid_open_id'
+      : typeof inviterOpenId !== 'string' || !/^ou_[A-Za-z0-9_-]+$/.test(inviterOpenId) ? 'invalid_open_id'
       : 'resolved',
     inviterIdShape: inviterId === undefined || inviterId === null ? 'missing'
       : typeof inviterId === 'string' ? 'string' : isRecord(inviterId) ? 'object' : 'other',

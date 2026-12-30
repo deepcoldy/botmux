@@ -39,7 +39,7 @@ afterEach(async () => {
   await releaseWecomCorePorts();
 });
 
-async function startDashboard(sessionDaemonPort?: number) {
+async function startDashboard(sessionDaemonPort?: number, legacyOwnerReplies = false) {
   const root = mkdtempSync(join(tmpdir(), 'customization-scope-auth-'));
   roots.push(root);
   const home = join(root, 'home');
@@ -48,7 +48,12 @@ async function startDashboard(sessionDaemonPort?: number) {
   mkdirSync(data, { recursive: true });
   const bots = join(configDir, 'bots.json');
   const appId = 'cli-test-guidance';
-  writeFileSync(bots, JSON.stringify(sessionDaemonPort ? [{ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex-app' }] : []));
+  writeFileSync(bots, JSON.stringify(sessionDaemonPort || legacyOwnerReplies ? [{
+    larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex-app',
+    ...(legacyOwnerReplies ? { substituteMode: {
+      enabled: true, replyAsOwner: true, targets: [{ openId: 'ou_legacy_fixture' }], chats: ['oc_legacy_fixture'],
+    } } : {}),
+  }] : []));
   if (sessionDaemonPort) {
     const dir = join(data, 'dashboard-daemons');
     mkdirSync(dir, { recursive: true });
@@ -424,4 +429,61 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
     daemon.closeAllConnections();
     await new Promise<void>(done => daemon.close(() => done()));
   }
+}, 40_000);
+
+it('ignores retired DM keys when only legacy per-Bot owner replies exist', async () => {
+  const { base, cookie } = await startDashboard(undefined, true);
+  const response = await send(base, 'GET', '/api/settings', { cookie });
+  expect(response.status).toBe(200);
+  expect(response.body.settings.personalSubstitute.legacyOwnerBotAppIds).toEqual(['cli-test-guidance']);
+  for (const key of ['dmScope', 'ownerCommandEnabled', 'topicGroups', 'topicActiveSessionTrigger']) {
+    expect(response.body.settings.personalSubstitute).not.toHaveProperty(key);
+  }
+}, 40_000);
+
+it('round trips independent group and DM settings through the editor and real Dashboard routes', async () => {
+  const { parseSettings } = await import('../src/dashboard/web/settings-page.js');
+  const { personalSubstituteConfigForSave } = await import('../src/dashboard/web/personal-substitute-settings.js');
+  const { base, cookie, configDir } = await startDashboard();
+  const headers = { cookie, origin: base, 'x-botmux-csrf': await csrfFor(base, { cookie }) };
+  const read = async () => {
+    const response = await send(base, 'GET', '/api/settings', headers);
+    expect(response.status).toBe(200);
+    return parseSettings(response.body.settings).personalSubstitute;
+  };
+  const save = async (patch: Record<string, unknown>) => {
+    const current = await read();
+    const config = personalSubstituteConfigForSave({ ...current, ...patch });
+    return send(base, 'PUT', '/api/settings', headers, { personalSubstitute: { ...config, revision: current.revision } });
+  };
+  expect((await read()).dmScope).toBeUndefined();
+  const initial = await save({ enableDm: true, chatScope: 'all', targets: [{ openId: 'ou_fixture' }], triggerPrefixes: ['ask'] });
+  expect(initial.status, initial.body.error).toBe(200);
+  expect((await read()).dmScope).toBeUndefined();
+  expect((await read()).dmReplyMode).toBeUndefined();
+  const options = { chatScope: 'all', replyMode: 'thread', dmReplyMode: 'thread', enableDm: true };
+  for (const patch of [{ chats: ['oc_fixture'] }, { chats: [] }]) {
+    const saved = await save({ ...options, ...patch });
+    expect(saved.status, saved.body.error).toBe(200);
+    expect(saved.body.settings.personalSubstitute).toMatchObject({ ...options, ...patch });
+    expect(await read()).toMatchObject({ ...options, ...patch });
+  }
+  expect((await save({ enableDm: false, chats: [] })).status).toBe(200);
+  const current = await read();
+  const residual = await send(base, 'PUT', '/api/settings', headers, { personalSubstitute: {
+    enabled: false, revision: current.revision, dmScope: 'inherit', ownerCommandEnabled: false,
+    ownerCommandChats: ['oc_retired'], ownerCommandPrefixes: ['!'], topicGroups: true,
+    topicActiveSessionTrigger: true,
+  } });
+  expect(residual.status, residual.body.error).toBe(200);
+  const persisted = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'));
+  for (const key of [
+    'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
+    'topicGroups', 'topicActiveSessionTrigger',
+  ]) {
+    expect(residual.body.settings.personalSubstitute).not.toHaveProperty(key);
+    expect(persisted.personalSubstitute).not.toHaveProperty(key);
+  }
+  expect((await send(base, 'PUT', '/api/settings', headers,
+    { personalSubstitute: { dmReplyMode: 'bad' } })).status).toBe(400);
 }, 40_000);

@@ -1,12 +1,21 @@
-import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
+import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { readGlobalConfig } from '../global-config.js';
+import type { PersonalSubstituteTurnEvidence } from '../types.js';
 import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
 import { matchesPersonalSignature } from './personal-substitute-signature.js';
+import { personalSubstituteInboundRoute, usesAllInternalGroups } from './personal-substitute-inbound-source.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
-  DEFAULT_OWNER_COMMAND_PREFIXES,
+  boundOwner,
+  effectivePersonalSubstituteSceneTriggerPrefixes,
   effectivePersonalSubstituteTriggerPrefixes,
+  hasFixedSelfChatSignature,
+  requiresPersonalSubstitutePrefix,
+  ownerBangChatAllowed,
+  personalSubstituteScopeRejection,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 
@@ -31,8 +40,15 @@ export function composeEffectiveSubstituteMode(
   larkAppId: string,
   legacy: SubstituteModeConfig | undefined,
   personal: PersonalSubstituteGlobalConfig | undefined,
+  bot?: Pick<BotConfig, 'larkAppId' | 'guestToolPolicy' | 'legacyUniqueOwnerRequired'>,
 ): EffectiveSubstituteMode | undefined {
-  if (!isActivePersonalSubstitute(personal)) return legacy;
+  personal = applyGuestToolPolicyToPersonalSubstitute(personal, bot ?? { larkAppId });
+  if (!isActivePersonalSubstitute(personal)) {
+    if (legacy && bot?.guestToolPolicy !== undefined) {
+      return { ...legacy, readOnlyTools: bot.guestToolPolicy !== 'off' };
+    }
+    return legacy;
+  }
   if (personal!.targetBotAppId !== larkAppId) {
     if (legacy?.replyAsOwner === true) {
       if (!warnedLegacyOwnerBots.has(larkAppId)) {
@@ -52,15 +68,17 @@ export function composeEffectiveSubstituteMode(
   return {
     enabled: true,
     targets,
-    disclosure: legacy?.disclosure ?? 'prefix',
+    // The machine-wide personal twin has no per-bot disclosure switch:
+    // attribution is carried by the native send_as_user identity and the
+    // owner signature. Never inherit a stale legacy substituteMode.disclosure
+    // (e.g. "prefix" left on the target Bot's bots.json) into this path.
+    disclosure: 'none',
     // The global block is authoritative for every exposed trigger/delivery
     // field. Only the target list inherits implicitly; migration copies the
     // remaining legacy fields explicitly so hidden per-bot rules cannot survive.
     replyAsOwner: true,
     readOnlyTools: personal!.readOnlyTools !== false,
     replyMode: personal!.replyMode ?? 'quote',
-    topicGroups: personal!.topicGroups !== false,
-    topicActiveSessionTrigger: personal!.topicActiveSessionTrigger !== false,
     ...(personal!.disableControlCard !== undefined ? { disableControlCard: personal!.disableControlCard } : {}),
     ...(personal!.chatScope === 'allowlist' && personal!.chats?.length ? { chats: personal!.chats } : {}),
     ...(personal!.excludedChats?.length ? { excludedChats: personal!.excludedChats } : {}),
@@ -76,10 +94,10 @@ export function composeEffectiveSubstituteMode(
 /** Live machine-wide composition. global-config's snapshot/TTL and BotRegistry's
  * existing hot reload remain the only storage authorities. */
 export function resolveEffectiveSubstituteMode(larkAppId: string): EffectiveSubstituteMode | undefined {
-  let legacy: SubstituteModeConfig | undefined;
+  let bot: BotConfig;
   // Callers already run inside the BotRegistry runtime; reuse its live entry.
-  try { legacy = getBot(larkAppId).config.substituteMode; } catch { return undefined; }
-  return composeEffectiveSubstituteMode(larkAppId, legacy, readGlobalConfig().personalSubstitute);
+  try { bot = getBot(larkAppId).config; } catch { return undefined; }
+  return composeEffectiveSubstituteMode(larkAppId, bot.substituteMode, readGlobalConfig().personalSubstitute, bot);
 }
 
 export interface PersonalSubstituteSenderIdentity {
@@ -116,8 +134,95 @@ export function isPersonalSubstituteOwnerSender(
   mode: EffectiveSubstituteMode | undefined,
   sender: PersonalSubstituteSenderIdentity,
 ): boolean {
-  return !!mode?.personalSubstitute
+  if (!mode?.personalSubstitute) return false;
+  const config = mode.personalSubstitute;
+  if (config.legacyUniqueOwnerRequired === true || (config.transport === 'platform'
+      && personalSubstituteInboundRoute(config, 'group') === 'plugin')) {
+    return sender.senderType === 'user' && !!sender.openId && sender.openId === boundOwner(mode.targets);
+  }
+  return sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender));
+}
+
+/** Native REST evidence is authenticated against every configured owner ID.
+ * Unlike the plugin/platform owner lane, it does not require an open_id when a
+ * union_id/user_id match or the poller's contradiction-sanitized isSelf exists. */
+export function isPersonalSubstituteNativeOwnerSender(
+  mode: EffectiveSubstituteMode | undefined,
+  sender: PersonalSubstituteSenderIdentity,
+): boolean {
+  return !!mode?.personalSubstitute && sender.senderType === 'user'
     && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
+}
+
+export function personalSubstituteOwnerTargetMatch(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): SubstituteTarget | undefined {
+  const openId = identity.openId?.trim();
+  const userId = identity.userId?.trim();
+  const unionId = identity.unionId?.trim();
+  if (!openId && !userId && !unionId) return undefined;
+  return targets.find(target => {
+    if (target.appId) return false;
+    let compared = 0;
+    let matched = 0;
+    const compare = (value: string | undefined, targetValue: string | undefined): void => {
+      if (!value || !targetValue) return;
+      compared += 1;
+      if (value === targetValue) matched += 1;
+    };
+    compare(openId, target.openId?.trim());
+    compare(userId, target.userId?.trim());
+    compare(unionId, target.unionId?.trim());
+    return compared > 0 && matched === compared;
+  });
+}
+
+/**
+ * True when the identity is fully consistent with at least one configured
+ * human target. Unlike `personalSubstituteOwnerIdentityConflict`, an unrelated
+ * guest identity returns false rather than being treated as a conflict.
+ */
+export function personalSubstituteOwnerIdentityMatchesAnyTarget(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): boolean {
+  return !!personalSubstituteOwnerTargetMatch(targets, identity);
+}
+
+/**
+ * True when a sender supplies one owner ID that matches a configured target and
+ * another comparable owner ID that conflicts. An unrelated colleague whose IDs
+ * match no target is not an identity conflict and must remain evaluable as a
+ * normal guest.
+ */
+export function personalSubstituteOwnerIdentityConflict(
+  targets: readonly SubstituteTarget[],
+  identity: PersonalSubstituteSenderIdentity,
+): boolean {
+  const openId = identity.openId?.trim();
+  const userId = identity.userId?.trim();
+  const unionId = identity.unionId?.trim();
+  if (!openId && !userId && !unionId) return false;
+
+  let partialMatch = false;
+  for (const target of targets.filter(item => !item.appId)) {
+    let compared = 0;
+    let mismatched = 0;
+    let matched = 0;
+    const compare = (value: string | undefined, targetValue: string | undefined): void => {
+      if (!value || !targetValue) return;
+      compared += 1;
+      if (value === targetValue) matched += 1;
+      else mismatched += 1;
+    };
+    compare(openId, target.openId?.trim());
+    compare(userId, target.userId?.trim());
+    compare(unionId, target.unionId?.trim());
+    if (compared > 0 && mismatched === 0 && matched > 0) return false;
+    if (compared > 0 && matched > 0 && mismatched > 0) partialMatch = true;
+  }
+  return partialMatch;
 }
 
 function escapeSignatureRegExp(value: string): string {
@@ -148,7 +253,8 @@ export function isSignedPersonalSubstituteMessage(
   text: string,
   _stewardSignature?: string,
 ): boolean {
-  if (!isPersonalSubstituteOwnerSender(mode, sender)) return false;
+  if (!isPersonalSubstituteOwnerSender(mode, sender)
+      && !personalSubstituteOwnerIdentityMatchesAnyTarget(mode?.targets ?? [], sender)) return false;
   const signature = normalizeOwnerSendSignature(
     mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
@@ -178,6 +284,32 @@ export function matchPersonalSubstitutePrefix(
   return undefined;
 }
 
+export function matchOwnerBang(
+  mode: EffectiveSubstituteMode | undefined, chatId: string, sender: PersonalSubstituteSenderIdentity, text: string,
+): PersonalSubstitutePrefixMatch | undefined {
+  if (!mode?.personalSubstitute || !ownerBangChatAllowed(mode.personalSubstitute, chatId)
+      || sender.senderType !== 'user' || !sender.openId || sender.openId !== boundOwner(mode.targets)) return;
+  const trimmed = text.trimStart();
+  const prefix = trimmed.match(/^[!！](?:\s*[!！])?(?!\s*[!！])/u)?.[0];
+  if (!prefix) return;
+  return { prefix, text: trimmed.slice(prefix.length).trimStart() };
+}
+
+/** Reserve the same owner request on WS and the bridge. Only the bridge can
+ * subsequently prove that this is an internal, directly authored message. */
+export function matchUnifiedOwnerGroupQuestion(
+  mode: EffectiveSubstituteMode | undefined, chatId: string, sender: PersonalSubstituteSenderIdentity, text: string,
+): PersonalSubstitutePrefixMatch | undefined {
+  const config = mode?.personalSubstitute;
+  if (!mode || !config?.enabled || config.transport !== 'platform'
+      || personalSubstituteInboundRoute(config, 'group') !== 'plugin'
+      || config.enableGroup === false || (config.chatScope !== 'allowlist' && !usesAllInternalGroups(config))
+      || personalSubstituteScopeRejection(config, 'group', chatId, [])
+      || sender.senderType !== 'user' || !sender.openId || sender.openId !== boundOwner(mode.targets)) return;
+  const match = matchPersonalSubstitutePrefix(text.trimEnd(), effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group'));
+  return match?.text ? match : undefined;
+}
+
 /** Group policy with the @mention requirement explicitly disabled and an
  * explicitly empty prefix list: every supported message is a mentionless
  * personal-substitute candidate. A missing triggerPrefixes field keeps the
@@ -186,12 +318,12 @@ export function matchPersonalSubstitutePrefix(
  * a rejected candidate instead of letting it fall through to ordinary Bot
  * routing (parity with an explicit prefix candidate). */
 export function isUnprefixedMentionlessCandidate(
-  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes'>,
+  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes' | 'groupTriggerPrefixes'>,
 ): boolean {
   return config.requireMention === false
     && config.enableGroup !== false
-    && Array.isArray(config.triggerPrefixes)
-    && config.triggerPrefixes.length === 0;
+    && effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group').length === 0
+    && (config.groupTriggerPrefixes !== undefined || Array.isArray(config.triggerPrefixes));
 }
 
 export function isPersonalSubstituteDutyActive(
@@ -208,9 +340,9 @@ export function isPersonalSubstituteDutyActive(
 export function personalSubstituteTrustAdmission(
   config: PersonalSubstituteGlobalConfig,
   trust: { external: boolean },
-  options: { ownerSender: boolean },
+  options: { ownerSender: boolean; scene?: 'p2p' | 'group' },
 ): { allow: false } | { allow: true; readOnly: boolean } {
-  if (config.allowExternal !== true && trust.external) return { allow: false };
+  if (config.allowExternal !== true && trust.external !== false) return { allow: false };
   return {
     allow: true,
     readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
@@ -239,6 +371,7 @@ export interface PersonalSubstituteGateInput {
   chatId: string;
   /** Authenticated open/provider/preferred aliases for the same bridge chat. */
   chatIds?: readonly string[];
+  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'selfMentionAfterPrefix' | 'ownerSelfChat' | 'p2pPeer' | 'nativeP2p' | 'nativeGroup' | 'unprefixedRequest' | 'selfPresence'>;
   sender: PersonalSubstituteSenderIdentity;
   /** Routing text after leading Lark mentions have been removed. */
   text: string;
@@ -260,6 +393,7 @@ export interface PersonalSubstituteGateInput {
 }
 
 export interface PersonalSubstituteGateResult {
+  ownerBang?: true;
   ok: boolean;
   reason: PersonalSubstituteGateReason;
   /** Prefix-free model input, present only for an admitted personal turn. */
@@ -277,32 +411,6 @@ function denied(
   return { ok: false, reason, explicitPrefix, dutyActive };
 }
 
-// Accept one or two full/half-width bangs. Reject longer runs even when spaced.
-const OWNER_COMMAND_PREFIX = /^[!！](?:\s*[!！])?(?!\s*[!！])/u;
-
-function acceptsOwnerPrefix(text: string, prefixes?: string[]): boolean {
-  const bang = text.trimStart().match(OWNER_COMMAND_PREFIX)?.[0].replace(/\s/g, '');
-  if (!bang) return false;
-  const allowed: readonly string[] = prefixes ?? DEFAULT_OWNER_COMMAND_PREFIXES;
-  // Mixed-width double bangs remain aliases when both variants are enabled.
-  return allowed.includes(bang) || (bang.length === 2 && allowed.includes('!!') && allowed.includes('！！'));
-}
-
-/** Only the sole platform owner can address their own read-only substitute
- * with a leading bang. Recheck the app-scoped sender and chat at admission. */
-export function matchesOwnerCommand(
-  mode: EffectiveSubstituteMode | undefined, chatId: string, senderType: string | undefined,
-  openId: string | undefined, text: string,
-): boolean {
-  const config = mode?.personalSubstitute;
-  return !!mode && config?.transport === 'platform' && config.readOnlyTools !== false
-    && config.ownerCommandEnabled !== false
-    && config.ownerCommandChats?.includes(chatId) === true
-    && senderType === 'user' && !!openId && mode.targets.length === 1
-    && mode.targets[0].openId === openId && !mode.targets[0].appId
-    && acceptsOwnerPrefix(text, config.ownerCommandPrefixes);
-}
-
 /** Single runtime rule table shared by initial admission and the post-async
  * revalidation. Manual pause and the blocklist precede every relaxation. */
 export function evaluatePersonalSubstituteGate(
@@ -311,10 +419,19 @@ export function evaluatePersonalSubstituteGate(
   const { mode, sender } = input;
   const config = mode.personalSubstitute;
   if (!config.enabled || mode.replyAsOwner !== true || mode.targets.length === 0) return denied('disabled');
+  const bang = input.chatType === 'group' && !input.bridge && !input.targetMentioned
+    ? matchOwnerBang(mode, input.chatId, sender, input.text) : undefined;
+  const ownerPrefix = input.chatType === 'group' && input.bridge
+    ? matchUnifiedOwnerGroupQuestion(mode, input.chatId, sender, input.text) : undefined;
+  const selfChat = input.bridge?.ownerSelfChat;
+  const humanDm = input.chatType === 'p2p' && config.enableDm !== false;
+  const signature = (ownerPrefix || selfChat || humanDm) && normalizeOwnerSendSignature(
+    config.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  );
   // Echo suppression precedes every scene/scope/sender early return. A known or
   // signed AI answer must never become owner-presence evidence merely because
   // the operator disabled the scene or changed a filter before it arrived.
-  if (input.knownOwnerEcho
+  if (input.knownOwnerEcho || (signature && input.text.includes(signature))
       || isSignedPersonalSubstituteMessage(mode, sender, input.signatureText ?? input.text, input.stewardSignature)) {
     return denied('signed_owner_message');
   }
@@ -324,22 +441,65 @@ export function evaluatePersonalSubstituteGate(
   const chatIds = [...new Set([input.chatId, ...(input.chatIds ?? [])])];
   const matchesChat = (configured: readonly string[] | undefined) =>
     configured?.some(chatId => chatIds.includes(chatId)) === true;
-  if (matchesChat(config.excludedChats)) return denied('chat_blocked');
-  if (config.chatScope === 'allowlist' && !matchesChat(config.chats)) return denied('chat_not_allowed');
-  if (input.chatType === 'group' && config.chatScope === 'blocklist'
-      && matchesChat(config.excludedChats)) return denied('chat_blocked');
+  const scope = personalSubstituteScopeRejection(config, input.chatType, input.chatId, chatIds);
+  if (scope) return denied(scope);
 
   const senderOpenId = sender.openId;
   if (sender.senderType !== undefined && sender.senderType !== 'user') return denied('sender_ignored');
-  if (senderOpenId && config.ignoredSenderOpenIds?.includes(senderOpenId)) return denied('sender_ignored');
-  const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
+  const matchedOwnerTarget = personalSubstituteOwnerTargetMatch(mode.targets, sender);
+  const ignoredIdentityValues = [
+    senderOpenId,
+    sender.userId,
+    sender.unionId,
+    matchedOwnerTarget?.openId,
+    matchedOwnerTarget?.userId,
+    matchedOwnerTarget?.unionId,
+  ].filter((value): value is string => !!value);
+  if (ignoredIdentityValues.some(id => config.ignoredSenderOpenIds?.includes(id))) {
+    return denied('sender_ignored');
+  }
+  const nativeGroupOwnerSender = input.bridge?.nativeGroup === true
+    && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sender);
+  const ownerSender = isPersonalSubstituteOwnerSender(mode, sender)
+    || nativeGroupOwnerSender;
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
-  const ownerCommand = input.chatType === 'group' && !input.targetMentioned
-    && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
+  // An owner-authored DM may be addressed to a colleague or Bot. Require
+  // independent peer evidence, even for a trusted sender or an active duty.
+  // Authenticated native direct-P2P has its own REST sender evidence instead of
+  // plugin peer metadata; scope, sender, prefix, pause and trust checks still run.
+  const nativeDirectP2p = input.chatType === 'p2p'
+    && input.bridge?.nativeP2p === true && input.bridge.chatMode === 'direct';
+  const nativeOwnerDm = nativeDirectP2p && isPersonalSubstituteNativeOwnerSender(mode, sender);
+  const ownerDm = input.chatType === 'p2p' && !nativeDirectP2p
+    && config.transport === 'platform' && (ownerSender || sender.isSelf);
+  const peer = input.bridge?.p2pPeer;
+  if ((humanDm || peer) && !nativeDirectP2p) {
+    const owner = boundOwner(mode.targets);
+    const external = input.bridge?.external;
+    if (input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct'
+        || (external !== false && external !== true)
+        || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
+        || sender.senderType !== 'user' || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
+        || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
+        || ((!selfChat || peer) && !matchesPersonalPeer(peer, input.chatId, senderOpenId, owner, !!selfChat, {
+          external: external === true, allowExternal: config.allowExternal === true,
+        }))) {
+      return denied('chat_not_allowed');
+    }
+  }
+  if (ownerDm || selfChat) {
+    if (!selfChat || input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct'
+        || input.bridge.external !== false || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
+        || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
+        || selfChat.chatId !== input.chatId || chatIds.some(id => id !== input.chatId)) return denied('chat_not_allowed');
+    if (sender.senderType !== 'user' || !sender.isSelf || !senderOpenId
+        || senderOpenId !== boundOwner(mode.targets) || selfChat.peerOpenId !== senderOpenId) return denied('sender_ignored');
+  }
+
   const hours = config.activeHours;
   const alwaysOnGroup = input.chatType === 'group' && matchesChat(config.alwaysOnChats);
-  if (hours?.enabled && !ownerCommand && !alwaysOnGroup) {
+  if (hours?.enabled && !alwaysOnGroup && !bang) {
     // Use the gate clock for both initial admission and queued work, independent of host TZ.
     const beijing = new Date(input.now + 8 * 60 * 60 * 1000);
     const weekend = hours.weekendAllDay && [0, 6].includes(beijing.getUTCDay());
@@ -351,53 +511,116 @@ export function evaluatePersonalSubstituteGate(
   // An explicit empty list disables prefix matching; a missing field keeps the
   // legacy defaults. group/dmRequirePrefix are preferences that only apply
   // while at least one trigger prefix is configured.
-  const effectivePrefixes = effectivePersonalSubstituteTriggerPrefixes(config);
-  const configuredPrefix = matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
-  const prefix = ownerCommand
-    ? configuredPrefix ?? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }
-    : configuredPrefix;
+  const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
+  const ordinary = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
+  const configuredPrefix = bang && (!ordinary || bang.prefix.length > ordinary.prefix.length) ? bang : ordinary;
+  const prefixRequired = requiresPersonalSubstitutePrefix(config, input.chatType);
+  const platformPlugin = input.bridge && !input.bridge.nativeP2p && !input.bridge.nativeGroup
+    && config.transport === 'platform'
+    && personalSubstituteInboundRoute(config, input.chatType) === 'plugin';
+  const bare = platformPlugin && !configuredPrefix;
+  if (input.bridge?.unprefixedRequest && !bare) return denied('prefix_required');
+  if (bare) {
+    // A sender exemption, duty window or legacy reader without a synchronized
+    // policy cannot grant this path. Recheck the live rule on queued turns.
+    if (!input.bridge?.unprefixedRequest || prefixRequired || config.allowExternal) return denied('prefix_required');
+    if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments) return denied('chat_not_allowed');
+    if (sender.senderType !== 'user' || !/^ou_[\w-]{1,125}$/.test(senderOpenId ?? '')
+        || !boundOwner(mode.targets) || ownerSender !== !!selfChat) return denied('sender_ignored');
+    if (input.chatType === 'p2p') {
+      if ((!peer && !selfChat) || input.text.trimStart().startsWith('@')) return denied('chat_not_allowed');
+      if (!selfChat && config.readOnlyTools === false) return denied('disabled');
+      if (selfChat && (!hasFixedSelfChatSignature(config) || input.text.trimStart().startsWith('/')
+          || [config.pauseCommand, config.resumeCommand].includes(input.text.trim().toLowerCase()))) {
+        return denied('sender_ignored');
+      }
+    } else if (!input.targetMentioned || !input.bridge.leadingMention) return denied('mention_required');
+  }
+  // Native group polling never has a synchronized plugin route, so the
+  // all-internal-group evidence block below does not run for it. A forwarded
+  // or merged message must not be executed as an authored request on this leg
+  // either; the poller maps upper_message_id to bridge.forwarded.
+  if (input.chatType === 'group' && input.bridge?.nativeGroup && input.bridge.forwarded) {
+    return denied('chat_not_allowed');
+  }
+  // Native P2P observes ordinary owner/colleague conversations. Only an
+  // authenticated plugin question can be exempt from the explicit prefix.
+  if ((selfChat || humanDm || nativeOwnerDm) && !bare && !configuredPrefix?.text) return denied('prefix_required');
+  if (input.chatType === 'group' && input.bridge && (usesAllInternalGroups(config) || bare)) {
+    // Unlisted groups require positive internal evidence and an authored
+    // question even during duty hours or for otherwise trusted senders.
+    if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments
+        || (input.bridge.chatMode !== 'group' && input.bridge.chatMode !== 'topic')) return denied('chat_not_allowed');
+    const nativeGroupOwner = input.bridge?.nativeGroup === true && nativeGroupOwnerSender;
+    if (sender.senderType !== 'user'
+        || (!senderOpenId && !nativeGroupOwner)
+        || (!boundOwner(mode.targets) && !nativeGroupOwner)) {
+      return denied('sender_ignored');
+    }
+    if (!ownerSender && config.readOnlyTools === false) return denied('disabled');
+    if (!bare && !configuredPrefix?.text) return denied('prefix_required');
+    if (!input.targetMentioned && (!ownerPrefix || input.bridge.leadingMention)) return denied('mention_required');
+  }
+  const prefix = configuredPrefix;
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
-  if (ownerSender && effectivePrefixes.length === 0 && !ownerCommand) {
+  const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
+    && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
+    && !input.bridge.forwarded && !input.bridge.leadingMention
+    // Native REST group intake has no synchronized plugin owner-prefix proof;
+    // its explicit prefix path still requires a verified target mention.
+    && input.bridge.nativeGroup !== true;
+  if (ownerSender && effectivePrefixes.length === 0 && !bare && !bang) {
     return denied('sender_ignored', false, dutyActive);
   }
-  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned && !ownerCommand) {
+  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned
+      && !directOwnerQuestion && !bang) {
     return denied('mention_required', explicitPrefix, dutyActive);
   }
   const trusted = !!senderOpenId && config.trustedSenderOpenIds?.includes(senderOpenId);
   const dutyPrefixBypass = input.chatType === 'group'
     ? dutyActive && config.dutyMode?.allowMentionWithoutPrefix === true && input.targetMentioned
     : dutyActive && config.dutyMode?.allowDmWithoutPrefix === true;
-  const prefixRequired = effectivePrefixes.length > 0 && (input.chatType === 'group'
-    ? config.groupRequirePrefix !== false
-    : config.dmRequirePrefix !== false);
   if (prefixRequired && !prefix && !trusted && !dutyPrefixBypass) {
     return denied('prefix_required', false, dutyActive);
   }
   if (input.manualPaused) return denied('manual_pause', explicitPrefix, dutyActive);
 
   const pauseMinutes = config.ownerPresencePauseMinutes ?? 0;
-  const presencePaused = pauseMinutes > 0 && input.ownerSpokeAt !== undefined
-    && input.now >= input.ownerSpokeAt
-    && input.now - input.ownerSpokeAt < pauseMinutes * 60_000;
+  // Only discount a matching native observation of this self question.
+  // Earlier speech and any newer presence still pause both admission passes.
+  const observation = (bare && selfChat) || input.bridge?.nativeGroup === true
+    ? input.bridge?.selfPresence
+    : undefined;
+  const spokeAt = observation && observation.at === input.ownerSpokeAt ? observation.previous : input.ownerSpokeAt;
+  const presencePaused = pauseMinutes > 0 && spokeAt !== undefined
+    && input.now >= spokeAt && input.now - spokeAt < pauseMinutes * 60_000;
   const explicitPresenceBypass = config.explicitPrefixBypassesPresencePause !== false
-    && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned);
-  if (presencePaused && !ownerCommand && !explicitPresenceBypass) {
+    && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned || directOwnerQuestion || bang);
+  if (presencePaused && !explicitPresenceBypass) {
     return denied('owner_presence_pause', explicitPrefix, dutyActive);
   }
 
   const keywords = config.keywords ?? [];
-  const keywordText = input.keywordText ?? input.text;
+  const keywordText = platformPlugin && configuredPrefix ? configuredPrefix.text : input.keywordText ?? input.text;
   const keywordMatched = input.keywordMatched
     ?? keywords.some(keyword => keywordText.toLowerCase().includes(keyword.toLowerCase()));
   if (keywords.length > 0 && !keywordMatched) {
     return denied('keyword_miss', explicitPrefix, dutyActive);
   }
-  const promptText = prefix?.text ?? input.text.trim();
+  let promptText = prefix?.text ?? input.text.trim();
+  // All peer, sender, scope and keyword gates above inspect the original.
+  // Only project out an authenticated self mention from the model view.
+  const selfMention = selfChat && input.bridge?.selfMentionAfterPrefix;
+  if (selfMention && configuredPrefix
+      && promptText.startsWith(selfMention) && /^(?:\s|$)/u.test(promptText.slice(selfMention.length))) {
+    promptText = promptText.slice(selfMention.length).trimStart();
+  }
   if (!promptText && !input.hasAttachments) return denied('empty_prompt', explicitPrefix, dutyActive);
   return {
     ok: true,
     reason: 'ok',
+    ...(bang ? { ownerBang: true as const } : {}),
     promptText,
     ...(config.customPrompt ? { customPrompt: config.customPrompt } : {}),
     explicitPrefix,

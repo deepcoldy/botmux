@@ -1,8 +1,10 @@
 import { type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach } from 'vitest';
 import type { DaemonToWorker, WorkerToDaemon } from '../../src/types.js';
 import { TmuxBackend } from '../../src/adapters/backend/tmux-backend.js';
@@ -20,6 +22,7 @@ export const WHEEL_UP_HEX = Buffer.from(WHEEL_UP).toString('hex');
 export const FORGED_INPUT = 'FORGED_INPUT\n';
 export const FORGED_INPUT_HEX = Buffer.from(FORGED_INPUT).toString('hex');
 
+type ViewSocket = InstanceType<typeof WebSocket>;
 type ReadyMessage = Extract<WorkerToDaemon, { type: 'ready' }>;
 type ErrorMessage = Extract<WorkerToDaemon, { type: 'error' }>;
 type TestCliId = 'opencode' | 'opencode2' | 'pi' | 'codem';
@@ -28,6 +31,7 @@ type WorkerHarness = {
   readonly child: ChildProcess;
   readonly inputLog: string;
   readonly ready: ReadyMessage;
+  readonly advanceScrollWindow: () => void;
 };
 
 type StableCountOptions = {
@@ -99,6 +103,7 @@ function waitForReady(child: ChildProcess, logs: readonly string[]): Promise<Rea
 export async function startReadOnlyScrollWorker(
   cliId: TestCliId = 'opencode',
   sessionId = `${randomUUID()}-readonly-${cliId}`,
+  options: { fixedScrollWindow?: boolean } = {},
 ): Promise<WorkerHarness> {
   const root = mkdtempSync(join(tmpdir(), 'botmux-readonly-scroll-'));
   tempDirs.add(root);
@@ -122,10 +127,14 @@ setInterval(() => {}, 1_000);
 
   const logs: string[] = [];
   tmuxSessions.add(TmuxBackend.sessionName(sessionId));
+  const clock = pathToFileURL(resolve('test/fixtures/readonly-scroll-clock.mjs'));
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: {
       ...process.env,
+      ...(options.fixedScrollWindow && {
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${clock.href}`].filter(Boolean).join(' '),
+      }),
       HOME: root,
       SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: sessionId,
@@ -154,7 +163,17 @@ setInterval(() => {}, 1_000);
   } satisfies DaemonToWorker);
 
   const ready = await waitForReady(child, logs);
-  return { child, inputLog, ready };
+  const clockFile = join(dataDir, 'scroll-clock');
+  let seconds = Math.ceil(Date.now() / 1_000);
+  if (options.fixedScrollWindow) {
+    writeFileSync(clockFile, '');
+    utimesSync(clockFile, seconds, seconds);
+  }
+  function advanceScrollWindow() {
+    seconds += 1;
+    utimesSync(clockFile, seconds, seconds);
+  }
+  return { child, inputLog, ready, advanceScrollWindow };
 }
 
 function viewWebSocketUrl(harness: WorkerHarness): string {
@@ -162,7 +181,7 @@ function viewWebSocketUrl(harness: WorkerHarness): string {
   return `ws://127.0.0.1:${harness.ready.port}/?viewToken=${encodeURIComponent(harness.ready.viewToken)}`;
 }
 
-function openWebSocket(url: string): Promise<WebSocket> {
+function openWebSocket(url: string): Promise<ViewSocket> {
   const ws = new WebSocket(url);
   return new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
@@ -180,7 +199,7 @@ function openWebSocket(url: string): Promise<WebSocket> {
   });
 }
 
-export async function openViewSocket(harness: WorkerHarness): Promise<WebSocket> {
+export async function openViewSocket(harness: WorkerHarness): Promise<ViewSocket> {
   return openWebSocket(viewWebSocketUrl(harness));
 }
 
@@ -190,7 +209,7 @@ export function closeWorker(child: ChildProcess): void {
   }
 }
 
-export function closeSocket(ws: WebSocket): void {
+export function closeSocket(ws: ViewSocket): void {
   if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
 }
 
@@ -235,6 +254,16 @@ export async function waitForStableOccurrenceCount(
   return Math.max(lastCount, 0);
 }
 
-export function sendScroll(ws: WebSocket): void {
+// A pong follows all earlier messages on the same socket. Wait for every
+// sender before sampling the PTY so a delayed second client cannot look idle.
+export async function flushScrollFrames(...sockets: ViewSocket[]): Promise<void> {
+  await Promise.all(sockets.map(async ws => {
+    const pong = once(ws, 'pong', { signal: AbortSignal.timeout(DEFAULT_STABLE_COUNT_OPTIONS.timeoutMs) });
+    ws.ping();
+    await pong;
+  }));
+}
+
+export function sendScroll(ws: ViewSocket): void {
   ws.send(JSON.stringify({ type: 'scroll', data: WHEEL_UP }));
 }

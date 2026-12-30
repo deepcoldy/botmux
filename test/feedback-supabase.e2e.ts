@@ -10,6 +10,11 @@ import { feedbackSupabaseSchemaSql } from '../src/services/feedback-supabase-sch
 import { ensurePostgresFeedbackSchema } from '../src/services/feedback-postgres-schema.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { FEEDBACK_TABLES } from '../src/services/feedback-tables.js';
+import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from '../src/services/feedback-storage-types.js';
+import { openSupabaseFeedbackStorage } from '../src/services/feedback-supabase-store.js';
+import { gateFeedbackFooterPlacement } from '../src/services/feedback-footer-placement.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { containsFeedbackElement } from '../src/im/lark/skill-feedback-card.js';
 
 const binaries = process.env.BOTMUX_TEST_POSTGRES_BIN ?? '/usr/lib/postgresql/15/bin';
 const connectionString = process.env.BOTMUX_TEST_POSTGRES_URL;
@@ -423,6 +428,107 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
     } finally {
       await first.query('ROLLBACK'); await second.query('ROLLBACK');
       first.release(); second.release();
+    }
+  });
+
+  it('upgrades a legacy-shaped RPC and restores inline footer delivery after reopening', async () => {
+    const { schema, instanceId, call } = await fixture();
+    // Freeze the pre-capability wire behavior without duplicating the whole old
+    // SQL bootstrap. Storage internals remain real PostgreSQL; this wrapper only
+    // removes the advertised capability, policy key and nested-card tail exactly
+    // where the legacy RPC did not understand them.
+    await pool.query(`
+      ALTER FUNCTION "${schema}".botmux_feedback(text,text,jsonb) RENAME TO botmux_feedback_with_footer;
+      CREATE FUNCTION "${schema}".botmux_feedback(p_instance_id text,p_operation text,p_args jsonb) RETURNS jsonb
+      LANGUAGE plpgsql SECURITY INVOKER SET search_path TO "${schema}",pg_catalog AS $legacy$
+      DECLARE args jsonb:=p_args; input jsonb; result jsonb;
+      BEGIN
+        IF p_operation='migration_status' THEN
+          SELECT "${schema}".botmux_feedback_with_footer(p_instance_id,p_operation,p_args) INTO result;
+          RETURN jsonb_set(result,'{result}',(result->'result') - 'capabilities',true);
+        END IF;
+        IF p_operation IN ('createDelivery','recordTurnDelivery') THEN
+          input:=args->0;
+          IF input ? 'policy' THEN input:=jsonb_set(input,'{policy}',(input->'policy') - 'buttonPlacement',true); END IF;
+          IF jsonb_typeof(input#>'{baseCard,body,elements}')='array' AND NOT EXISTS(
+            SELECT 1 FROM jsonb_array_elements(input#>'{baseCard,body,elements}') WHERE value->>'element_id'='botmux_feedback'
+          ) THEN input:=jsonb_set(input,'{baseCard}','null'::jsonb,true); END IF;
+          args:=jsonb_set(args,'{0}',input,true);
+        END IF;
+        RETURN "${schema}".botmux_feedback_with_footer(p_instance_id,p_operation,args);
+      END
+      $legacy$;
+    `);
+
+    const dataDir = await mkdtemp(join(tmpdir(), 'supabase-footer-upgrade-'));
+    const previousKey = process.env.BOTMUX_TEST_SUPABASE_KEY;
+    process.env.BOTMUX_TEST_SUPABASE_KEY = 'sb_secret_private_test_key';
+    const target = { url: 'https://example.supabase.co', keyRef: 'env:BOTMUX_TEST_SUPABASE_KEY', schema, requestTimeoutMs: 5000 };
+    const transport: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      try {
+        const envelope = (await pool.query(`SELECT "${schema}".botmux_feedback($1,$2,$3::jsonb) envelope`, [
+          body.p_instance_id, body.p_operation, JSON.stringify(body.p_args),
+        ])).rows[0].envelope;
+        return new Response(JSON.stringify(envelope), { headers: { 'content-type': 'application/json' } });
+      } catch (error) {
+        const failure = error as { code?: string; message?: string };
+        return new Response(JSON.stringify({ code: failure.code ?? 'P0001', message: failure.message ?? 'query_failed', details: null, hint: null }), {
+          status: 400, headers: { 'content-type': 'application/json' },
+        });
+      }
+    };
+    const open = () => openSupabaseFeedbackStorage(dataDir, target, instanceId, transport);
+    let legacy: Awaited<ReturnType<typeof open>> | undefined;
+    let upgradedStore: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      legacy = await open();
+      expect(legacy.capabilities).toEqual([]);
+      const footer = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+      const cardFor = (policy: typeof footer) => JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy }, brand: 'botmux' }));
+
+      const brokenResponse = await legacy.store.createResponse({ interactionId: 'legacy-nested', content: 'answer' });
+      const broken = await legacy.store.createDelivery({
+        responseId: brokenResponse.responseId, platform: 'lark', platformAppId: 'app', platformMessageId: 'om_legacy_nested', policy: footer, baseCard: cardFor(footer),
+      });
+      expect(broken.baseCard).toBeUndefined();
+      expect(broken.policy?.buttonPlacement).toBeUndefined();
+
+      const gated = await gateFeedbackFooterPlacement({
+        dataDir: 'unused', policy: footer, hasFooterPlacement: async () => legacy!.capabilities.includes(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY),
+      });
+      expect(gated).toMatchObject({ downgraded: true, reason: 'capability_missing' });
+      const standaloneResponse = await legacy.store.createResponse({ interactionId: 'legacy-standalone', content: 'answer' });
+      const standalone = await legacy.store.createDelivery({
+        responseId: standaloneResponse.responseId, platform: 'lark', platformAppId: 'app', platformMessageId: 'om_legacy_standalone', policy: gated.policy, baseCard: cardFor(gated.policy!),
+      });
+      expect(standalone.policy?.buttonPlacement).toBeUndefined();
+      expect(standalone.baseCard?.body.elements.some((element: any) => element.element_id === 'botmux_feedback')).toBe(true);
+
+      await legacy.store.close();
+      legacy = undefined;
+      await pool.query(feedbackSupabaseSchemaSql(schema, instanceId));
+      upgradedStore = await open();
+      expect(upgradedStore.capabilities).toContain(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY);
+      expect((await call('migration_status')).capabilities).toContain(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY);
+      const currentGate = await gateFeedbackFooterPlacement({
+        dataDir: 'unused', policy: footer, hasFooterPlacement: async () => upgradedStore!.capabilities.includes(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY),
+      });
+      expect(currentGate).toEqual({ policy: footer, downgraded: false });
+      const upgradedResponse = await upgradedStore.store.createResponse({ interactionId: 'upgraded-nested', content: 'answer' });
+      const upgraded = await upgradedStore.store.createDelivery({
+        responseId: upgradedResponse.responseId, platform: 'lark', platformAppId: 'app', platformMessageId: 'om_upgraded_nested', policy: currentGate.policy, baseCard: cardFor(currentGate.policy!),
+      });
+      expect(upgraded.policy?.buttonPlacement).toBe('footer');
+      const chrome = upgraded.baseCard?.body.elements.find((element: any) => element.element_id === 'botmux_reply_actions');
+      expect(containsFeedbackElement(chrome)).toBe(true);
+      expect(JSON.stringify(upgraded.baseCard)).not.toContain('answer');
+    } finally {
+      await legacy?.store.close();
+      await upgradedStore?.store.close();
+      await rm(dataDir, { recursive: true, force: true });
+      if (previousKey === undefined) delete process.env.BOTMUX_TEST_SUPABASE_KEY;
+      else process.env.BOTMUX_TEST_SUPABASE_KEY = previousKey;
     }
   });
 

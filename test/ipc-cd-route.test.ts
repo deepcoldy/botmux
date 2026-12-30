@@ -19,6 +19,7 @@ import { setIpcAuthSecret, startIpcServer, type IpcServerHandle } from '../src/c
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as sessionCwd from '../src/core/session-cwd.js';
+import { StartingWorkerControls } from '../src/core/starting-worker-controls.js';
 
 /** 会话当前轮换 capability（daemon 侧 ds.managedTurnOrigin 与请求 body 双方持有）。 */
 const CAP = 'deadbeef'.repeat(8);
@@ -274,6 +275,69 @@ describe('POST /api/sessions/:sessionId/cd', () => {
     // daemon 侧 ds.initConfig 同步更新，与 worker 侧收敛到同一新目录，避免下次
     // forkWorker 用陈旧 initConfig 重建 init 消息。
     expect(ds.initConfig.workingDir).toBe(roleDirReal);
+  });
+
+  it('启动窗口的 /cd：restart 先 hold，ready 后只发一次且带上新目录', async () => {
+    const send = vi.fn();
+    const worker = { send, killed: false };
+    const ds = {
+      session: { sessionId: 's-cd-starting', cliId: 'claude-code' },
+      managedTurnOrigin: { capability: CAP },
+      worker,
+      adoptedFrom: undefined,
+      initConfig: { workingDir: '/old/stale/dir' },
+      workerReady: false,
+    } as any;
+    const controls = new StartingWorkerControls(worker as any);
+    ds.startingWorker = controls;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const repinSpy = vi.spyOn(sessionCwd, 'repinSessionWorkingDir').mockImplementation(() => {});
+
+    const res = await postCd('s-cd-starting', roleDir);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, mode: 'respawn-resume' });
+    // ready 之前不能把 restart IPC 发给还没登记的 worker。
+    expect(send).not.toHaveBeenCalled();
+    expect(repinSpy).toHaveBeenCalledWith(ds, roleDirReal);
+
+    // 复刻 ready 处理：先摘 hold，再 settle，held restart 才真正下发。
+    ds.startingWorker = undefined;
+    controls.settle('ready');
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'restart', updateWorkingDir: roleDirReal,
+    }));
+  });
+
+  it('已有 held restart 时再 /cd：repin 前 409，避免 join 不带新目录的重启', async () => {
+    const send = vi.fn();
+    const worker = { send, killed: false };
+    const ds = {
+      session: { sessionId: 's-cd-held', cliId: 'claude-code' },
+      managedTurnOrigin: { capability: CAP },
+      worker,
+      adoptedFrom: undefined,
+      initConfig: { workingDir: '/old/stale/dir' },
+      workerReady: false,
+    } as any;
+    const controls = new StartingWorkerControls(worker as any);
+    ds.startingWorker = controls;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const repinSpy = vi.spyOn(sessionCwd, 'repinSessionWorkingDir').mockImplementation(() => {});
+
+    const first = await postCd('s-cd-held', roleDir);
+    expect(first.status).toBe(200);
+
+    const second = await postCd('s-cd-held', roleDir);
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ ok: false, error: 'restart_in_progress' });
+
+    // 第二次请求必须在落盘 repin 之前被拒；restart 仍未下发。
+    expect(repinSpy).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    controls.settle('lost');
   });
 
   it('200 mode:cold-restart — worker.send() throws: record already repinned, kill it so next message cold-starts in the new dir', async () => {

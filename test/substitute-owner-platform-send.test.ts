@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import {
   sendSubstituteOwnerPlatform,
   substituteOwnerPlatformUuid,
   type SubstituteOwnerPlatformSendInput,
 } from '../src/core/substitute-owner-platform-send.js';
+import { sendOwnerTextViaPlatform } from '../src/core/owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
+import { buildOwnerSignedPayload } from '../src/core/owner-send-payload.js';
+import { logger } from '../src/utils/logger.js';
 
 vi.mock('../src/bot-registry.js', () => ({
   getAllBots: () => [{ config: { larkAppId: 'cli_target' }, botName: 'Demo', botOpenId: 'ou_self' }],
@@ -77,6 +81,76 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(options.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it.each(['post', 'card'] as const)('uses mixed Markdown post for personal %s with an explicit mention', async replyFormat => {
+    const post = successPost();
+    await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { openId: 'ou_owner', unionId: 'on_owner' }, sessionId: 'session-platform',
+      target: { chatId: 'oc_group' }, text: '# 结论\n\n**正文**',
+      personalPost: { replyFormat, chatIds: ['oc_group'], journaled: true },
+      mentions: [{ unionId: 'on_target', name: 'Target' }],
+      clientRequestId: `personal-${replyFormat}-mention`,
+    }, { requestGrant: vi.fn(async () => grantResult()), post });
+    const body = post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('post');
+    expect(JSON.parse(body.content).zh_cn.content).toEqual([
+      [
+        { tag: 'at', user_id: 'on_target' },
+        { tag: 'text', text: ' ', un_escape: true },
+        { tag: 'text', text: '结论', style: ['bold'], un_escape: true },
+      ],
+      [{ tag: 'md', text: '**正文**' }],
+    ]);
+  });
+
+  it.each(['post', 'card'] as const)('retains the trusted signature bot mention for mixed %s and fingerprints the exact body', async replyFormat => {
+    const post = successPost();
+    const get = vi.fn();
+    const beforeSend = vi.fn();
+    const grant = grantResult();
+    grant.value.variables.LARKSUITE_CLI_APP_ID = 'cli_target';
+    await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { openId: 'ou_owner', unionId: 'on_owner' }, sessionId: 'session-platform',
+      target: { chatId: 'oc_group' }, text: '**正文**',
+      ownerSendSignature: '🤖 @{{bot}} 回复',
+      personalPost: { replyFormat, chatIds: ['oc_group'], journaled: true },
+      mentions: [{ unionId: 'on_target', name: 'Target' }],
+      clientRequestId: `personal-${replyFormat}-signed-mention`, beforeSend,
+    }, { requestGrant: vi.fn(async () => grant), post, get });
+    expect(get).not.toHaveBeenCalled();
+    const [url, body] = post.mock.calls[0]!;
+    expect(JSON.parse((body as any).content).zh_cn.content).toEqual([
+      [
+        { tag: 'at', user_id: 'on_target' },
+        { tag: 'text', text: ' ', un_escape: true },
+        { tag: 'text', text: '正文', style: ['bold'], un_escape: true },
+      ],
+      [{ tag: 'md', text: '> 🤖 <at user_id="ou_self">Demo</at> 回复' }],
+    ]);
+    expect(beforeSend).toHaveBeenCalledOnce();
+    expect(beforeSend.mock.calls[0]![0].requestFingerprint).toBe(
+      createHash('sha256').update(JSON.stringify([url, body])).digest('hex'),
+    );
+  });
+
+  it('keeps explicit legacy as literal text with a resolved mention', async () => {
+    const post = successPost();
+    await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { openId: 'ou_owner', unionId: 'on_owner' }, sessionId: 'session-platform',
+      target: { chatId: 'oc_group' }, text: '# 结论\n\n**正文**',
+      personalPost: { replyFormat: 'legacy', chatIds: ['oc_group'], journaled: true },
+      mentions: [{ unionId: 'on_target', name: 'Target' }],
+      clientRequestId: 'personal-explicit-legacy',
+    }, { requestGrant: vi.fn(async () => grantResult()), post });
+    const body = post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('text');
+    expect(JSON.parse(body.content)).toEqual({
+      text: '<at user_id="on_target">Target</at> 结论\n\n**正文**',
+    });
+  });
+
   it('sends signed platform replies as a rich post with a separate multiline quote block', async () => {
     const post = successPost();
     const result = await sendSubstituteOwnerPlatform(input({
@@ -130,7 +204,7 @@ describe('substitute owner platform OpenAPI transport', () => {
       ownerSendSignature: '-- signed',
     }), { requestGrant: vi.fn(async () => grantResult()), resolveUnionId, post });
     expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
-      [{ tag: 'text', text: 'before <\u200bat user_id="ou_target">Target<\u200b/at> after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;', un_escape: true }],
+      [{ tag: 'text', text: 'before Target after\nliteral', un_escape: true }],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
     expect(resolveUnionId).not.toHaveBeenCalled();
@@ -151,7 +225,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(get).toHaveBeenCalledTimes(appId === 'cli_target' ? 0 : 1);
     const rows = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
     expect(rows[0]).toEqual([{ tag: 'text',
-      text: 'Example @{{bot}} <\u200bat user_id="all">all<\u200b/at>', un_escape: true }]);
+      text: 'Example @{{bot}} all', un_escape: true }]);
     const expectedId = appId === 'cli_target' ? 'ou_self' : 'ou_platform';
     expect(rows.at(-1)).toEqual([{ tag: 'md',
       text: `> 🤖 <at user_id="${expectedId}">Demo</at> 回复 · by Model` }]);
@@ -176,7 +250,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     });
     expect(post.mock.calls[0][1].msg_type).toBe('text');
     expect(JSON.parse(post.mock.calls[0][1].content)).toEqual({
-      text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after',
+      text: 'before Target after',
     });
   });
 
@@ -190,7 +264,29 @@ describe('substitute owner platform OpenAPI transport', () => {
     const body = post.mock.calls[0]![1] as any;
     expect(body.msg_type).toBe('text');
     expect(JSON.parse(body.content).text.endsWith('\n\n-- signed')).toBe(true);
-    expect(JSON.parse(body.content).text).toContain('<\u200bat user_id="on_target">Target<\u200b/at>');
+    expect(JSON.parse(body.content).text).toBe('x'.repeat(31 * 1024) + 'Target\n\n-- signed');
+  });
+
+  it.each(['post', 'card'] as const)('uses the escaped outer JSON budget for personal %s without mentions', async replyFormat => {
+    const text = '"'.repeat(10_000);
+    const rich = buildOwnerSignedPayload({ body: text, signature: '' });
+    expect(Buffer.byteLength(rich.content, 'utf8')).toBeLessThan(30_000);
+    const clientRequestId = `personal-${replyFormat}-escaped-outer`;
+    const richRequest = {
+      receive_id: 'oc_group', ...rich, uuid: substituteOwnerPlatformUuid(clientRequestId),
+    };
+    expect(Buffer.byteLength(JSON.stringify(richRequest), 'utf8')).toBeGreaterThan(30_000);
+
+    const post = successPost();
+    await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { openId: 'ou_owner', unionId: 'on_owner' }, sessionId: 'session-platform',
+      target: { chatId: 'oc_group' }, text,
+      personalPost: { replyFormat, chatIds: ['oc_group'], journaled: true }, clientRequestId,
+    }, { requestGrant: vi.fn(async () => grantResult()), post });
+    const body = post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('text');
+    expect(JSON.parse(body.content)).toEqual({ text });
   });
 
   it.each(['-- signed', '🤖 @{{bot}}'])('rejects a text request above 150 KB before grant or provider effects (signature=%s)', async ownerSendSignature => {
@@ -286,6 +382,50 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(beforeSend).toHaveBeenCalledOnce();
   });
 
+  it('does not start the provider after synchronous pre-send work crosses the real total deadline', async () => {
+    const post = successPost();
+    const beforeSend = vi.fn(() => {
+      const until = Date.now() + 35;
+      while (Date.now() < until) { /* synchronous journal/storage stall */ }
+    });
+    const result = await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { unionId: 'on_owner' }, sessionId: 'session-deadline',
+      target: { chatId: 'oc_group' }, text: 'still working', clientRequestId: 'deadline-real-clock',
+      totalTimeoutMs: 20, beforeGrant: vi.fn(), beforeSend,
+    }, { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result).toEqual({ ok: false, code: 'steward_send_timeout', providerAttempted: false });
+    expect(beforeSend).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('logs sanitized network diagnostics without serializing the request or exception message', async () => {
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const error = Object.assign(new Error('fetch https://example.invalid/private?access_token=user-token-must-not-leak failed'), {
+      name: 'TypeError',
+      code: 'ECONNRESET',
+      cause: { code: 'EAI_AGAIN' },
+      headers: { authorization: 'Bearer user-token-must-not-leak' },
+      body: 'private-body-must-not-leak',
+    });
+    try {
+      const result = await sendSubstituteOwnerPlatform(input(), {
+        requestGrant: vi.fn(async () => grantResult()), post: vi.fn(async () => { throw error; }),
+      });
+      expect(result).toEqual({ ok: false, code: 'lark_send_network', providerAttempted: true });
+      const line = warning.mock.calls.map(call => String(call[0]))
+        .find(message => message.includes('[platform-owner-send]'));
+      expect(line).toContain('name=TypeError');
+      expect(line).toContain('code=ECONNRESET');
+      expect(line).toContain('causeCode=EAI_AGAIN');
+      expect(line).toMatch(/elapsedMs=\d+/);
+      expect(line).not.toContain('user-token-must-not-leak');
+      expect(line).not.toContain('example.invalid');
+      expect(line).not.toContain('private-body-must-not-leak');
+      expect(line).not.toContain('authorization');
+    } finally { warning.mockRestore(); }
+  });
+
   it.each([
     { status: 503, json: { code: 503, msg: 'user-token-must-not-leak' } },
     { status: 200, json: { code: 999, msg: 'user-token-must-not-leak' } },
@@ -297,6 +437,37 @@ describe('substitute owner platform OpenAPI transport', () => {
     });
     expect(result).toMatchObject({ ok: false, providerAttempted: true });
     expect(JSON.stringify(result)).not.toContain('user-token-must-not-leak');
+  });
+
+  it.each([
+    { status: 400, code: 230049 },
+    { status: 400, code: 230020 },
+    { status: 400, code: 99991400 },
+    { status: 200, code: 230049 },
+    { status: 200, code: 230020 },
+    { status: 200, code: 99991400 },
+  ])('classifies transient Lark code %s before HTTP status or generic rejection', async response => {
+    const result = await sendSubstituteOwnerPlatform(input(), {
+      requestGrant: vi.fn(async () => grantResult()),
+      post: vi.fn(async () => ({ status: response.status, json: { code: response.code, msg: 'private-message' } })),
+    });
+    expect(result).toEqual({
+      ok: false,
+      code: `lark_send_transient_${response.code}`,
+      providerAttempted: true,
+    });
+    expect(JSON.stringify(result)).not.toContain('private-message');
+  });
+
+  it.each([
+    { status: 400, code: 230002, expected: 'lark_send_http_400' },
+    { status: 200, code: 230002, expected: 'lark_send_rejected' },
+  ])('keeps non-transient business code %s terminal under its carrier status', async response => {
+    const result = await sendSubstituteOwnerPlatform(input(), {
+      requestGrant: vi.fn(async () => grantResult()),
+      post: vi.fn(async () => ({ status: response.status, json: { code: response.code } })),
+    });
+    expect(result).toEqual({ ok: false, code: response.expected, providerAttempted: true });
   });
 
   it('rejects a missing reply root before the provider effect starts', async () => {
@@ -314,5 +485,46 @@ describe('substitute owner platform OpenAPI transport', () => {
     }), { requestGrant: vi.fn(async () => grantResult()), post }))
       .toEqual({ ok: false, code: 'reply_target_missing', providerAttempted: false });
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it('quotes a native ordinary-group question as a Markdown post', async () => {
+    const post = successPost();
+    const source = {
+      chatType: 'group' as const, chatMode: 'group' as const, chatId: 'oc_group',
+      messageId: 'om_question', nativeGroup: true as const, internal: true as const,
+      senderOpenId: 'ou_guest', replyTarget: { mode: 'quote' as const, rootMessageId: 'om_question' },
+    };
+    const result = await sendSubstituteOwnerPlatform(input({
+      ownerPolicy: {
+        personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
+        personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source },
+      },
+      target: { mode: 'quote', rootMessageId: 'om_question' },
+    }), { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result).toEqual({ ok: true, messageId: 'om_platform' });
+    const [url, body] = post.mock.calls[0]!;
+    expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages/om_question/reply');
+    expect(body).toMatchObject({ msg_type: 'post', reply_in_thread: false });
+  });
+
+  it('keeps a native topic answer on its original root with reply_in_thread', async () => {
+    const post = successPost();
+    const source = {
+      chatType: 'group' as const, chatMode: 'topic' as const, chatId: 'oc_group',
+      messageId: 'om_topic_reply', rootMessageId: 'om_topic_root', parentMessageId: 'om_topic_parent',
+      threadId: 'omt_topic', nativeGroup: true as const, internal: true as const,
+      senderOpenId: 'ou_guest', replyTarget: { mode: 'thread' as const, rootMessageId: 'om_topic_root' },
+    };
+    const result = await sendSubstituteOwnerPlatform(input({
+      ownerPolicy: {
+        personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
+        personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source },
+      },
+      target: { mode: 'thread', rootMessageId: 'om_topic_root' },
+    }), { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result).toEqual({ ok: true, messageId: 'om_platform' });
+    const [url, body] = post.mock.calls[0]!;
+    expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages/om_topic_root/reply');
+    expect(body).toMatchObject({ msg_type: 'post', reply_in_thread: true });
   });
 });

@@ -86,7 +86,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: '/close', sessionPolicy: 'default', help: ['help.close'] },
   {
     name: '/dismiss', sessionPolicy: 'sessionless', help: ['help.dismiss'],
-    notes: '可选恰好一个 `--confirm=<sha256>`；主干会话群解散。无会话也可跑（操作已关闭的登记行）。rebase 2026-09-30 从主干同步',
+    notes: '可选 `--keep-chat` 与恰好一个 `--confirm=<sha256>`（顺序不限）；默认解散，保留群聊使用独立确认态。无会话也可跑。',
   },
   { name: '/restart', sessionPolicy: 'default', help: ['help.restart'] },
   { name: '/status', sessionPolicy: 'default', help: ['help.status'] },

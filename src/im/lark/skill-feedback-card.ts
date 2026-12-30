@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { normalizeCardActionData } from './card-action-data.js';
-import { resolveCardOperatorUnionId } from './card-handler.js';
+import { resolveCardOperatorUnionId } from './card-operator-identity.js';
 import type { FeedbackPolicy } from '../../services/feedback-policy.js';
 import type { CompatibleFeedbackStore } from '../../services/feedback-storage-types.js';
 import { buildOncallGroupColumn } from './oncall-group.js';
+import { REPLY_CARD_ACTIONS_ELEMENT_ID } from './reply-card-actions.js';
+import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
 import { logger } from '../../utils/logger.js';
 
 export interface FeedbackCardState { feedbackId?: string; result?: string; reasonKey?: string; comment?: string }
@@ -12,8 +14,15 @@ function versionedValue(state: FeedbackCardState, value: Record<string, unknown>
   return state.feedbackId ? { ...value, expected_feedback_id: state.feedbackId } : value;
 }
 
-function button(text: string, style: string, value: Record<string, unknown>, disabled = false): Record<string, unknown> {
-  return { tag: 'button', text: { tag: 'plain_text', content: text }, type: style, disabled, behaviors: [{ type: 'callback', value }] };
+function button(text: string, style: string, value: Record<string, unknown>, disabled = false, size?: 'small'): Record<string, unknown> {
+  return {
+    tag: 'button',
+    text: { tag: 'plain_text', content: text },
+    type: style,
+    ...(size ? { size } : {}),
+    disabled,
+    behaviors: [{ type: 'callback', value }],
+  };
 }
 
 /** `buttonAlign` is only set on the policy when non-left, so the unset case adds no keys at all. */
@@ -23,14 +32,73 @@ function alignProps(policy: FeedbackPolicy, key: 'horizontal_align' | 'text_alig
 
 export function buildFeedbackElement(policy: FeedbackPolicy, state: FeedbackCardState = {}): Record<string, unknown> {
   const locked = !!state.result && !policy.allowReselect;
+  const inlineInFooter = policy.buttonPlacement === 'footer';
   return {
     tag: 'column_set', element_id: 'botmux_feedback', flex_mode: 'flow', horizontal_spacing: 'small', ...alignProps(policy, 'horizontal_align'),
     columns: policy.buttons.map(option => ({
-      tag: 'column', width: 'auto', elements: [
-        button(option.label, option.style, versionedValue(state, { action: 'feedback_submit', result: option.key }), locked),
+      tag: 'column', width: 'auto', ...(inlineInFooter ? { vertical_align: 'center' } : {}), elements: [
+        button(option.label, option.style, versionedValue(state, { action: 'feedback_submit', result: option.key }), locked, inlineInFooter ? 'small' : undefined),
       ],
     })),
   };
+}
+
+/** Whether a top-level card element is `botmux_feedback` or wraps it in a chrome row column. */
+export function containsFeedbackElement(element: unknown): boolean {
+  if (!element || typeof element !== 'object') return false;
+  const record = element as { element_id?: unknown; columns?: unknown };
+  if (record.element_id === 'botmux_feedback') return true;
+  if (!Array.isArray(record.columns)) return false;
+  return record.columns.some(column => {
+    const elements = (column as { elements?: unknown } | null)?.elements;
+    return Array.isArray(elements) && elements.some(item => (item as { element_id?: unknown } | null)?.element_id === 'botmux_feedback');
+  });
+}
+
+/**
+ * Remove feedback elements whether placed standalone or inline inside
+ * `botmux_reply_actions`. Unwraps a chrome row back to its bare footer
+ * markdown element when no other controls remain.
+ */
+export function stripFeedbackElements<T extends Record<string, unknown>>(
+  elements: T[],
+  opts: { includeFollowup?: boolean } = {},
+): T[] {
+  const isRemovedId = (id: unknown): boolean => typeof id === 'string'
+    && (opts.includeFollowup ? id.startsWith('botmux_feedback') : id === 'botmux_feedback');
+  const result: T[] = [];
+  for (const element of elements) {
+    if (isRemovedId(element?.element_id)) continue;
+    if (element?.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID && Array.isArray(element.columns)) {
+      let modified = false;
+      const remainingColumns: unknown[] = [];
+      for (const column of element.columns) {
+        const colElements = (column as { elements?: unknown } | null)?.elements;
+        if (Array.isArray(colElements) && colElements.some(item => isRemovedId((item as { element_id?: unknown } | null)?.element_id))) {
+          modified = true;
+          const kept = colElements.filter(item => !isRemovedId((item as { element_id?: unknown } | null)?.element_id));
+          if (kept.length > 0) remainingColumns.push({ ...(column as Record<string, unknown>), elements: kept });
+        } else {
+          remainingColumns.push(column);
+        }
+      }
+      if (!modified) {
+        result.push(element);
+      } else if (remainingColumns.length === 1) {
+        const sole = (remainingColumns[0] as { elements?: unknown[] })?.elements;
+        if (Array.isArray(sole) && sole.length === 1 && (sole[0] as { element_id?: unknown } | null)?.element_id === REPLY_CARD_FOOTER_ELEMENT_ID) {
+          result.push(sole[0] as T);
+        } else {
+          result.push({ ...element, columns: remainingColumns });
+        }
+      } else if (remainingColumns.length > 0) {
+        result.push({ ...element, columns: remainingColumns });
+      }
+      continue;
+    }
+    result.push(element);
+  }
+  return result;
 }
 
 function feedbackStateElements(policy: FeedbackPolicy, state: FeedbackCardState): Record<string, unknown>[] {
@@ -263,29 +331,7 @@ function normalizeReadbackTables(value: unknown): void {
   }
 }
 
-export function renderFeedbackCard(baseCard: Record<string, any>, policy: FeedbackPolicy, state: FeedbackCardState = {}): Record<string, unknown> {
-  const card = structuredClone(baseCard);
-  normalizeReadbackTables(card);
-  const elements: Record<string, unknown>[] = card.body?.elements ?? [];
-  const feedbackIndex = elements.findIndex((element: any) => element.element_id === 'botmux_feedback');
-  if (feedbackIndex < 0) return card;
-  let end = feedbackIndex + 1;
-  while (end < elements.length && FEEDBACK_ELEMENT_IDS.has(String((elements[end] as any)?.element_id ?? ''))) end++;
-  const updated = feedbackStateElements(policy, state);
-  const originalColumns = (elements[feedbackIndex] as { columns?: Array<{ width?: string; elements?: unknown[] }> }).columns;
-  if (originalColumns?.length === 1 && originalColumns[0].width === 'weighted') {
-    const columns = updated[0].columns as Array<{ elements: unknown[] }>;
-    updated[0].columns = [{ tag: 'column', width: 'weighted', weight: 1, ...alignProps(policy, 'horizontal_align'), elements: columns.flatMap(column => column.elements) }];
-    updated[0].flex_mode = 'none';
-  }
-  const oncall = (elements[feedbackIndex] as any).columns?.find((column: any) => column.element_id === 'botmux_oncall_group_column');
-  // Lark's message read API omits behaviors, so restore the callback definition.
-  if (oncall) {
-    const restored = structuredClone(oncall);
-    if (restored.elements?.[0]?.text?.content === buildOncallGroupColumn().elements[0].text.content
-      && !restored.elements[0].behaviors?.length) restored.elements[0].behaviors = buildOncallGroupColumn().elements[0].behaviors;
-    (updated[0] as any).columns.push(restored); updated[0].flex_mode = 'flow';
-  }
+function restoreStandaloneOncallColumn(elements: Record<string, unknown>[]): void {
   const standalone = elements.find((element: any) => element.element_id !== 'botmux_feedback'
     && element.columns?.some((column: any) => column.element_id === 'botmux_oncall_group_column')) as any;
   const standaloneColumn = standalone?.columns?.find((column: any) => column.element_id === 'botmux_oncall_group_column');
@@ -293,7 +339,60 @@ export function renderFeedbackCard(baseCard: Record<string, any>, policy: Feedba
     && standaloneColumn.elements?.[0]?.text?.content === buildOncallGroupColumn().elements[0].text.content) {
     standaloneColumn.elements[0].behaviors = buildOncallGroupColumn().elements[0].behaviors;
   }
-  elements.splice(feedbackIndex, end - feedbackIndex, ...updated);
+}
+
+export function renderFeedbackCard(baseCard: Record<string, any>, policy: FeedbackPolicy, state: FeedbackCardState = {}): Record<string, unknown> {
+  const card = structuredClone(baseCard);
+  normalizeReadbackTables(card);
+  const elements: Record<string, unknown>[] = card.body?.elements ?? [];
+  const feedbackIndex = elements.findIndex((element: any) => element.element_id === 'botmux_feedback');
+  if (feedbackIndex >= 0) {
+    let end = feedbackIndex + 1;
+    while (end < elements.length && FEEDBACK_ELEMENT_IDS.has(String((elements[end] as any)?.element_id ?? ''))) end++;
+    const updated = feedbackStateElements(policy, state);
+    const originalColumns = (elements[feedbackIndex] as { columns?: Array<{ width?: string; elements?: unknown[] }> }).columns;
+    if (originalColumns?.length === 1 && originalColumns[0].width === 'weighted') {
+      const columns = updated[0].columns as Array<{ elements: unknown[] }>;
+      updated[0].columns = [{ tag: 'column', width: 'weighted', weight: 1, ...alignProps(policy, 'horizontal_align'), elements: columns.flatMap(column => column.elements) }];
+      updated[0].flex_mode = 'none';
+    }
+    const oncall = (elements[feedbackIndex] as any).columns?.find((column: any) => column.element_id === 'botmux_oncall_group_column');
+    // Lark's message read API omits behaviors, so restore the callback definition.
+    if (oncall) {
+      const restored = structuredClone(oncall);
+      if (restored.elements?.[0]?.text?.content === buildOncallGroupColumn().elements[0].text.content
+        && !restored.elements[0].behaviors?.length) restored.elements[0].behaviors = buildOncallGroupColumn().elements[0].behaviors;
+      (updated[0] as any).columns.push(restored); updated[0].flex_mode = 'flow';
+    }
+    restoreStandaloneOncallColumn(elements);
+    elements.splice(feedbackIndex, end - feedbackIndex, ...updated);
+    card.body.elements = elements;
+    return card;
+  }
+
+  // Inline footer placement: feedback buttons live inside a column of the footer chrome row,
+  // while post-click status/reason/comment elements render directly below that row.
+  let nested: { rowIndex: number; colIndex: number; innerIndex: number } | undefined;
+  for (let rowIndex = 0; rowIndex < elements.length && !nested; rowIndex++) {
+    const row = elements[rowIndex] as { columns?: Array<{ elements?: Array<{ element_id?: string }> }> };
+    if (!Array.isArray(row?.columns)) continue;
+    for (let colIndex = 0; colIndex < row.columns.length && !nested; colIndex++) {
+      const inner = row.columns[colIndex]?.elements;
+      if (!Array.isArray(inner)) continue;
+      const innerIndex = inner.findIndex(item => item?.element_id === 'botmux_feedback');
+      if (innerIndex >= 0) nested = { rowIndex, colIndex, innerIndex };
+    }
+  }
+  if (!nested) return card;
+
+  const updated = feedbackStateElements(policy, state);
+  const row = elements[nested.rowIndex] as { columns: Array<{ elements: Record<string, unknown>[] }> };
+  row.columns[nested.colIndex].elements[nested.innerIndex] = updated[0];
+  restoreStandaloneOncallColumn(elements);
+
+  let end = nested.rowIndex + 1;
+  while (end < elements.length && FEEDBACK_ELEMENT_IDS.has(String((elements[end] as any)?.element_id ?? ''))) end++;
+  elements.splice(nested.rowIndex + 1, end - (nested.rowIndex + 1), ...updated.slice(1));
   card.body.elements = elements;
   return card;
 }

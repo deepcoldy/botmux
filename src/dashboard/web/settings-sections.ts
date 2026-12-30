@@ -21,7 +21,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { id: 'settings-access', module: 'settings.moduleGeneral', section: 'settings.sectionAccess', fields: ['settings.publicReadOnly', 'settings.trustLocalPeer', 'settings.remoteAccess', 'settings.oauthRedirectBase'] },
   { id: 'settings-lark-openapi', module: 'settings.moduleGeneral', section: 'settings.sectionLarkOpenApi', fields: ['settings.feishuOpenApiBaseUrl', 'settings.larkOpenApiBaseUrl'] },
   { id: 'settings-sessions', module: 'settings.moduleGeneral', section: 'settings.sectionSessions', fields: ['settings.sessionTitleMode'] },
-  { id: 'settings-cards', module: 'settings.moduleGeneral', section: 'settings.sectionCards', fields: ['settings.modelQueueNotify', 'settings.cardBrandLabel', 'settings.openTerminalInFeishu', 'settings.taskProgressInCard', 'settings.taskProgressMinSteps', 'settings.stuckCardInitiatorKeys', 'settings.enableLocalCliOpen', 'settings.localCliOpenMode'] },
+  { id: 'settings-cards', module: 'settings.moduleGeneral', section: 'settings.sectionCards', fields: ['settings.modelQueueNotify', 'settings.cardBrandLabel', 'settings.openTerminalInFeishu', 'settings.sidebarLinkDomains', 'settings.taskProgressInCard', 'settings.taskProgressMinSteps', 'settings.stuckCardInitiatorKeys', 'settings.enableLocalCliOpen', 'settings.localCliOpenMode'] },
   { id: 'settings-group-creation', module: 'settings.moduleGeneral', section: 'settings.sectionGroupCreation', fields: ['settings.groupNamePrefix', 'settings.groupOwnerNotice'] },
   { id: 'settings-bot-to-bot', module: 'settings.moduleGeneral', section: 'settings.sectionBotToBot', fields: ['settings.botToBotSerialInput', 'settings.botLoopBreaker', 'settings.botLoopBreakerLimit'] },
   {
@@ -84,12 +84,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     'settings.personalSubstituteEnabled',
     'settings.personalSubstituteTarget',
     'settings.personalSubstituteTransportGroup',
+    'settings.personalSubstituteInbound',
     'settings.personalSubstituteChatScope',
     'settings.personalSubstituteTriggerPrefixes',
     'settings.personalSubstituteDutyEnabled',
     'settings.personalSubstitutePresence',
     'settings.personalSubstituteCustomPrompt',
-    'settings.personalSubstituteReadOnlyTools',
+    'settings.personalSubstituteGuestPolicyCurrent',
   ] },
   // 表格型区块在「通用设置」的瀑布流之后单独占满一行，所以排在通用设置最后。
   { id: 'settings-session-env', module: 'settings.moduleGeneral', section: 'sessionEnv.sectionTitle', fields: ['sessionEnv.tmuxTitle'] },

@@ -12,6 +12,7 @@
  */
 import { execFile } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { readdir, readFile, readlink } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { PROCESS_TABLE_MAX_BUFFER } from './exec-limits.js';
 
@@ -218,6 +219,112 @@ function defaultRunPs(): Promise<string> {
   });
 }
 
+const PROC_PROBE_YIELD_EVERY_PIDS = 16;
+const PROC_FD_CHUNK_SIZE = 16;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolvePromise => setImmediate(resolvePromise));
+}
+
+/**
+ * Indexed needle matcher for {@link findLiveProcessReferences}.
+ *
+ * A host with thousands of scratch candidates and thousands of live processes
+ * turns naive `for (pid) for (needle) blob.includes(needle) || openPaths.some(...)`
+ * into O(pids × needles × fds) synchronous main-thread work. Grouping needles by
+ * parent-directory prefix makes `blob` matching O(prefix-hits) and ancestor-set
+ * lookup makes `cwd`/`fd` path matching O(path-depth), with exact substring and
+ * prefix semantics preserved.
+ */
+interface NeedleMatcher {
+  readonly total: number;
+  matchBlob(blob: string, found: Set<string>): void;
+  matchPath(rawPath: string, pathSep: string, stripDeleted: boolean, found: Set<string>): void;
+}
+
+function buildNeedleMatcher(needles: readonly string[]): NeedleMatcher {
+  const unique = [...new Set(needles)];
+  const prefixGroups = new Map<string, Map<number, Map<string, string>>>();
+  const plainNeedles: string[] = [];
+  const exactBySep = new Map<string, { exact: Set<string>; fallback: string[] }>();
+
+  for (const needle of unique) {
+    const lastSlash = needle.lastIndexOf('/');
+    if (lastSlash > 0 && lastSlash < needle.length - 1) {
+      const prefix = needle.slice(0, lastSlash + 1);
+      const tail = needle.slice(lastSlash + 1);
+      let byLen = prefixGroups.get(prefix);
+      if (!byLen) {
+        byLen = new Map();
+        prefixGroups.set(prefix, byLen);
+      }
+      let tailMap = byLen.get(tail.length);
+      if (!tailMap) {
+        tailMap = new Map();
+        byLen.set(tail.length, tailMap);
+      }
+      tailMap.set(tail, needle);
+    } else {
+      plainNeedles.push(needle);
+    }
+  }
+
+  const getPathIndex = (pathSep: string) => {
+    let index = exactBySep.get(pathSep);
+    if (index) return index;
+    const exact = new Set<string>();
+    const fallback: string[] = [];
+    for (const needle of unique) {
+      if (needle.length === 0 || needle.endsWith(pathSep)) fallback.push(needle);
+      else exact.add(needle);
+    }
+    index = { exact, fallback };
+    exactBySep.set(pathSep, index);
+    return index;
+  };
+
+  return {
+    total: unique.length,
+    matchBlob(blob: string, found: Set<string>): void {
+      if (blob) {
+        for (const [prefix, byLen] of prefixGroups) {
+          let pos = blob.indexOf(prefix);
+          while (pos !== -1) {
+            const tailStart = pos + prefix.length;
+            for (const [len, tailMap] of byLen) {
+              if (tailStart + len > blob.length) continue;
+              const hit = tailMap.get(blob.slice(tailStart, tailStart + len));
+              if (hit !== undefined) found.add(hit);
+            }
+            pos = blob.indexOf(prefix, pos + 1);
+          }
+        }
+      }
+      for (const needle of plainNeedles) {
+        if (!found.has(needle) && blob.includes(needle)) found.add(needle);
+      }
+    },
+    matchPath(rawPath: string, pathSep: string, stripDeleted: boolean, found: Set<string>): void {
+      if (!rawPath) return;
+      const target = stripDeleted && rawPath.endsWith(' (deleted)')
+        ? rawPath.slice(0, -' (deleted)'.length)
+        : rawPath;
+      const { exact, fallback } = getPathIndex(pathSep);
+      if (exact.has(target)) found.add(target);
+      for (let idx = target.indexOf(pathSep); idx !== -1; idx = target.indexOf(pathSep, idx + 1)) {
+        if (idx === 0) continue;
+        const ancestor = target.slice(0, idx);
+        if (exact.has(ancestor)) found.add(ancestor);
+      }
+      for (const needle of fallback) {
+        if (!found.has(needle) && (target === needle || target.startsWith(needle + pathSep))) {
+          found.add(needle);
+        }
+      }
+    },
+  };
+}
+
 /**
  * Which of `needles` some live process still references: as a substring of
  * its argv or of the environment it was started with (TMPDIR=…, a bwrap bind
@@ -242,13 +349,18 @@ export async function findLiveProcessReferences(
     let openFiles: string;
     try { openFiles = await (opts.runLsof ?? (() => defaultRunLsof(true)))(); }
     catch { return null; }
-    return new Set(needles.filter(needle => listing.includes(needle) || openFiles.includes(needle)));
+    const found = new Set<string>();
+    const matcher = buildNeedleMatcher(needles);
+    matcher.matchBlob(listing, found);
+    if (found.size < matcher.total) matcher.matchBlob(openFiles, found);
+    return found;
   }
   const procRoot = opts.procRoot ?? '/proc';
   let pids: string[];
-  try { pids = listProcPids(procRoot); } catch { return null; }
+  try { pids = (await readdir(procRoot)).filter(entry => /^\d+$/.test(entry)); } catch { return null; }
   const found = new Set<string>();
-  if (needles.length === 0) return found;
+  const matcher = buildNeedleMatcher(needles);
+  if (matcher.total === 0) return found;
   let observedAnyProcess = false;
   // A denied read from a process OWNED BY THIS USER means the evidence is
   // incomplete (e.g. PR_SET_DUMPABLE=0 / missing CAP_SYS_PTRACE): that process
@@ -265,34 +377,49 @@ export async function findLiveProcessReferences(
     const ownership = procEntryOwnership(procRoot, pid);
     if (deniedReadRequiresIncompleteProof(error, ownership, myUid)) incompleteSameUser = true;
   };
-  for (const pid of pids) {
+  for (let i = 0; i < pids.length; i++) {
+    if (i > 0 && i % PROC_PROBE_YIELD_EVERY_PIDS === 0) await yieldToEventLoop();
+    const pid = pids[i]!;
     let blob = '';
     // Each read is independent: a process may exit, or deny one file, midway.
-    try { blob += readFileSync(`${procRoot}/${pid}/cmdline`, 'utf8'); observedAnyProcess = true; }
+    try { blob += await readFile(`${procRoot}/${pid}/cmdline`, 'utf8'); observedAnyProcess = true; }
     catch (error) { noteReadError(error, pid); }
-    try { blob += `\0${readFileSync(`${procRoot}/${pid}/environ`, 'utf8')}`; observedAnyProcess = true; }
+    if (incompleteSameUser) return null;
+    try { blob += `\0${await readFile(`${procRoot}/${pid}/environ`, 'utf8')}`; observedAnyProcess = true; }
     catch (error) { noteReadError(error, pid); }
+    if (incompleteSameUser) return null;
     let cwd = '';
-    try { cwd = readlinkSync(`${procRoot}/${pid}/cwd`); observedAnyProcess = true; }
+    try { cwd = await readlink(`${procRoot}/${pid}/cwd`); observedAnyProcess = true; }
     catch (error) { noteReadError(error, pid); }
-    const openPaths: string[] = [];
+    if (incompleteSameUser) return null;
+    matcher.matchBlob(blob, found);
+    if (cwd) matcher.matchPath(cwd, '/', false, found);
+    if (found.size === matcher.total) break;
     try {
-      const fds = readdirSync(`${procRoot}/${pid}/fd`);
+      const fds = await readdir(`${procRoot}/${pid}/fd`);
       observedAnyProcess = true;
-      for (const fd of fds) {
-        try { openPaths.push(readlinkSync(`${procRoot}/${pid}/fd/${fd}`)); }
-        catch (error) {
-          // A vanished fd is a race; a denied read on a live same-user fd is not.
-          if (isDeniedRead(error)) noteReadError(error, pid);
+      for (let offset = 0; offset < fds.length; offset += PROC_FD_CHUNK_SIZE) {
+        const chunk = fds.slice(offset, offset + PROC_FD_CHUNK_SIZE);
+        const settled = await Promise.allSettled(chunk.map(fd => readlink(`${procRoot}/${pid}/fd/${fd}`)));
+        for (const result of settled) {
+          if (result.status === 'fulfilled') {
+            matcher.matchPath(result.value, sep, true, found);
+          } else if (isDeniedRead(result.reason)) {
+            // A vanished fd is a race; a denied read on a live same-user fd is not.
+            noteReadError(result.reason, pid);
+            if (incompleteSameUser) return null;
+          }
+        }
+        if (found.size === matcher.total) break;
+        if (offset + PROC_FD_CHUNK_SIZE < fds.length && ((offset / PROC_FD_CHUNK_SIZE) + 1) % 4 === 0) {
+          await yieldToEventLoop();
         }
       }
-    } catch (error) { noteReadError(error, pid); /* fd table unavailable */ }
-    for (const needle of needles) {
-      if (found.has(needle)) continue;
-      if (blob.includes(needle) || cwd === needle || cwd.startsWith(`${needle}/`)
-        || openPaths.some(path => insideAny(path, [needle]))) found.add(needle);
+    } catch (error) {
+      noteReadError(error, pid); /* fd table unavailable */
+      if (incompleteSameUser) return null;
     }
-    if (found.size === needles.length) break;
+    if (found.size === matcher.total) break;
   }
   if (incompleteSameUser) return null;
   return observedAnyProcess ? found : null;

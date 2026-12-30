@@ -43,6 +43,7 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 });
 
 import { freezeSessionSandboxDecision } from '../src/core/worker-pool.js';
+import { frozenReadOnlyWorkerInitFields } from '../src/core/bot-read-only-admission.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { BotConfig } from '../src/bot-registry.js';
 
@@ -68,6 +69,19 @@ beforeEach(() => {
 });
 
 describe('freezeSessionSandboxDecision', () => {
+  it('keeps configured all-off grants for readonly substitute sessions instead of defaulting them', () => {
+    const ds = makeSession();
+    ds.session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+    const allOff = {
+      workspaceCode: false, chatHistory: false, larkRead: false,
+      ghRead: false, extensionsRead: false, webRead: false,
+    };
+    freezeSessionSandboxDecision(ds, botCfg({
+      sandbox: false, guestToolPolicy: 'readonly', readOnlyTools: allOff,
+    }));
+    expect(frozenReadOnlyWorkerInitFields(ds.session)?.readOnlyTools).toEqual(allOff);
+  });
+
   it.each(['claude-code', 'codex'])('deeply freezes protected tool maps and does not replace them on restore (%s)', cliId => {
     const ds = makeSession(); ds.session.cliId = cliId;
     const cfg = botCfg({ sandbox: true, protectedResults: true,
@@ -198,6 +212,23 @@ describe('freezeSessionSandboxDecision', () => {
     cfg.sandbox = false;      // dashboard flips OFF during the build
     freezeSessionSandboxDecision(ds, cfg);
     expect(ds.session.sandbox).toBe(true);
+  });
+
+  it.each([
+    { sandbox: true },
+    { sandbox: false, readIsolation: true },
+  ] as const)('freezes exact readonly grants with oncall/readIsolation rather than reviving defaults (%j)', config => {
+    const ds = makeSession();
+    const allOff = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } as const;
+    const extensions = [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }];
+    const cfg = botCfg({ ...config, guestToolPolicy: 'readonly', readOnlyTools: allOff, readOnlyExtensions: extensions });
+    freezeSessionSandboxDecision(ds, cfg);
+    expect(ds.session.sandbox).toBe(true);
+    expect(ds.session.guestToolPolicy).toBe('readonly');
+    expect(ds.session.readOnlyTools).toEqual(allOff);
+    expect(ds.session.readOnlyExtensions).toEqual(extensions);
+    expect(ds.session.readOnlyTools).not.toBe(cfg.readOnlyTools);
+    expect(ds.session.readOnlyExtensions).not.toBe(cfg.readOnlyExtensions);
   });
 
   it('resume session pre-dating the field stays NOT sandboxed', () => {

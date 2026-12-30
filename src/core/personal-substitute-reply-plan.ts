@@ -1,0 +1,123 @@
+import { larkThreadReply } from '../im/lark/thread-placement.js';
+import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+
+export interface PersonalReplyPosition {
+  chatId: string;
+  messageId: string;
+  chatType: 'group' | 'p2p';
+  chatMode: 'group' | 'topic' | 'direct';
+  rootMessageId?: string;
+  parentMessageId?: string;
+  threadId?: string;
+  ownerSelfChat?: boolean;
+}
+
+export interface PersonalReplyPlan {
+  scope: 'chat' | 'thread';
+  anchor: string;
+  target: FrozenSessionReplyTarget;
+}
+
+type PersonalPeer = {
+  chatId: string;
+  peerOpenId: string;
+  isOwnerSelfChat: boolean;
+  isExternal: boolean;
+};
+type PersonalBridgeSource = Omit<NonNullable<NonNullable<SubstituteOwnerTurnPolicy['personalBridge']>['source']>, 'p2pPeer'> & {
+  p2pPeer?: PersonalPeer;
+};
+
+/** Distinguish authenticated external evidence from absence or contradiction.
+ * External applies to peer-attested DMs and allowlisted native groups. */
+export function personalBridgeAudience(
+  source: NonNullable<PersonalBridgeSource>, allowExternal = false,
+): 'internal' | 'external' | undefined {
+  if (source.internal === true) return source.p2pPeer?.isExternal === true ? undefined : 'internal';
+  if (allowExternal !== true) return undefined;
+  if (source.chatType === 'p2p' && source.p2pPeer?.isExternal === true) return 'external';
+  if (source.nativeGroup === true && source.external === true) return 'external';
+  return undefined;
+}
+
+/** A format preference alone never upgrades a legacy turn or a Bot answer.
+ * Missing replyFormat on an eligible turn defaults to the shared Markdown post. */
+export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' | 'post' | undefined {
+  const source = policy?.personalBridge?.source;
+  if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId || !source
+      || !personalBridgeAudience(source, true) || !source.replyTarget
+      || (source.nativeP2p !== true && source.nativeGroup !== true && !source.prefixedRequest
+        && !(source.unprefixedRequest && source.internal))) return;
+  if (policy.replyFormat === 'legacy') return undefined;
+  return policy.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT;
+}
+
+/** Keep the CLI isolation key independent of the Lark reply operation. Only a
+ * native topic group supplies topic evidence without a thread identifier. */
+export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
+  const { chatId, messageId, chatType, chatMode, rootMessageId, parentMessageId, threadId } = source;
+  const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
+  const topicOpening = chatMode === 'topic' && typeof threadId === 'string' && !!threadId.trim()
+    && rootMessageId === undefined && parentMessageId === undefined && /^om_[\w-]+$/.test(messageId);
+  if (threadId !== undefined && !topicOpening && (!native || !threadId.trim() || native.rootMessageId === messageId
+      || parentMessageId === messageId || (config.transport === 'platform' && !/^om_[\w-]+$/.test(native.rootMessageId)))) return;
+  // Older topic-group readers may only supply a parent. Keep that anchor
+  // local to topic groups so a timeline quote never becomes a thread.
+  const root = native?.rootMessageId ?? (chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
+  const dm = chatType === 'p2p';
+  // Legacy self DMs were plain. Other DMs quoted unless the group preference
+  // was thread; an explicit dmReplyMode still takes precedence below.
+  const legacyDm = source.ownerSelfChat || config.replyMode === 'thread' ? 'plain' : 'quote';
+  const mode = root ? 'thread' : dm ? config.dmReplyMode ?? legacyDm : config.replyMode ?? 'quote';
+  const target: FrozenSessionReplyTarget = mode === 'plain'
+    ? { mode, chatId } : { mode, rootMessageId: root ?? messageId };
+  const isolated = !!root || (dm && mode === 'thread');
+  // A plain guest DM can refer back to a previous question without
+  // converting a timeline quote into a Lark thread. Self chat stays chat-wide.
+  const previous = dm && mode === 'plain' && isolated ? rootMessageId ?? parentMessageId : undefined;
+  return { scope: isolated ? 'thread' : 'chat', anchor: root ?? previous ?? (isolated ? messageId : chatId), target };
+}
+
+/** Reused at admission, in a persisted approval, at reaction selection and at
+ * the grant/POST boundary. An owner-authored message to a colleague is never inbound. */
+export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: string,
+  sender: string | undefined, owner: string | undefined, self: boolean,
+  audience: { external: boolean; allowExternal?: boolean } = { external: false },
+): boolean {
+  return !!peer && peer.chatId === chatId && peer.isExternal === audience.external
+    && (!audience.external || audience.allowExternal === true) && !!owner
+    && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId === sender
+    && peer.isOwnerSelfChat === self && self === (owner === sender);
+}
+
+/** Single planner for initial admission and daemon revalidation. Generic bridge
+ * traffic uses the new DM plan above. Native direct-P2P deliberately keeps the
+ * original native contract: legacy replyMode=thread is plain, while the newer
+ * dmReplyMode preference belongs only to generic bridge traffic. */
+export function planPersonalReplyForAdmission(
+  config: PersonalSubstituteGlobalConfig,
+  source: PersonalReplyPosition,
+  options: { nativeP2p?: true } = {},
+): PersonalReplyPlan | undefined {
+  if (options.nativeP2p !== true) return planPersonalReply(config, source);
+  const { chatId, messageId, chatMode, rootMessageId, parentMessageId } = source;
+  // Tiering changes tool authority, not native direct-P2P session identity.
+  // Only an actual topic is message-scoped; direct follow-ups stay chat-wide.
+  const topic = chatMode === 'topic';
+  const target: FrozenSessionReplyTarget = chatMode === 'topic'
+    ? { mode: 'thread', rootMessageId: rootMessageId ?? parentMessageId ?? messageId }
+    : config.replyMode === 'thread'
+      ? { mode: 'plain', chatId }
+      : { mode: 'quote', rootMessageId: messageId };
+  return {
+    scope: topic ? 'thread' : 'chat',
+    anchor: topic ? rootMessageId ?? parentMessageId ?? messageId : chatId,
+    target,
+  };
+}
+
+export function samePersonalTarget(a: FrozenSessionReplyTarget, b: FrozenSessionReplyTarget): boolean {
+  return a.mode === 'plain' ? b.mode === 'plain' && b.chatId === a.chatId
+    : b.mode === a.mode && b.rootMessageId === a.rootMessageId;
+}

@@ -154,6 +154,8 @@ const larkCards = async (): Promise<ReactTestInstance[]> => [
   await renderCard(larkCard({
     cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall',
     defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true, costDisplaySupported: true,
+    replyFooterCostSupported: true,
+    replyFooterCost: { enabled: true, mode: 'detailed', currency: 'cny', showSessionTotal: true },
     feedback: { enabled: true, audience: 'reviewers', reviewers: ['ou_fixture'] },
     ownerGroupFollow: { enabled: true, includeRules: [{ field: 'name', op: 'contains', pattern: 'Incident' }] },
     oncallSelfImprovement: { enabled: true, time: '18:00', timezone: 'Asia/Shanghai', teamRole: true,

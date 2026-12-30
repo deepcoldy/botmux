@@ -9,9 +9,9 @@
  * runs inside the daemon's event loop.
  */
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -48,6 +48,10 @@ export interface CreateRepoWorktreeOptions {
   /** Keep an explicit deterministic branch local even if a same-named remote
    * ref exists. Used for host-owned isolation identities, not user branches. */
   ignoreRemoteBranch?: boolean;
+  /** Explicit commit-ish used as the base for a NEW branch (for example
+   * `origin/release` or a commit SHA). Existing branches still check out as-is.
+   * When omitted, the remote default branch / HEAD fallback is used. */
+  baseRef?: string;
   /** Surface a failed `git fetch` instead of the historical degrade-to-local-ref
    * behavior. Only the per-bot fail-closed policy sets this. */
   strictFetch?: boolean;
@@ -315,7 +319,9 @@ function recordedWorktreeRootError(target: string): Error | undefined {
  *  `git worktree list`), so placement and `<repo>-…` naming follow the main
  *  repo no matter which checkout the caller picked. */
 async function resolveMainWorktree(dir: string): Promise<string> {
-  const out = await tryGit(['worktree', 'list', '--porcelain'], dir);
+  // Retry before falling back: a linked checkout must not become the naming
+  // root just because a sibling finished registering during this first scan.
+  const out = await readWorktreeList(dir).catch(() => null);
   const first = out?.split('\n').find(l => l.startsWith('worktree '));
   return first ? first.slice('worktree '.length) : dir;
 }
@@ -365,7 +371,7 @@ async function reuseWorktreeForBranch(
 ): Promise<WorktreeCreation | null> {
   const atTarget = await reuseCompatibleWorktree(repo, worktreePath, branch);
   if (atTarget) return atTarget;
-  const listing = await tryGit(['worktree', 'list', '--porcelain'], repo);
+  const listing = await readWorktreeList(repo).catch(() => null);
   const registered = listing ? parseWorktreeList(listing).find(wt => wt.branch === branch) : undefined;
   if (!registered || resolve(registered.path) === resolve(repo)) return null;
   return reuseCompatibleWorktree(repo, registered.path, branch);
@@ -387,8 +393,11 @@ const TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS = 8;
  *  `worktree list` scan can observe an empty or half-written metadata file and
  *  abort (`fatal: failed to read .git/worktrees/<name>/commondir: Success`). */
 function isTransientWorktreeMetadataReadError(error: unknown): boolean {
-  return error instanceof GitWorktreeCommandError
-    && /^fatal: failed to read [^\r\n]*worktrees[\\/][^\r\n\\/]+[\\/](?:commondir|gitdir|HEAD):/m.test(error.stderr);
+  if (!(error instanceof GitWorktreeCommandError)) return false;
+  // A sibling can finish registration and remove its temporary 'locked' file
+  // between Git's existence check and read. Other lock errors must still fail.
+  const failure = /^fatal: failed to read [^\r\n]*worktrees[\\/][^\r\n\\/]+[\\/](commondir|gitdir|HEAD|locked)'?:([^\r\n]*)/m.exec(error.stderr);
+  return failure !== null && (failure[1] !== 'locked' || failure[2].trim() === 'No such file or directory');
 }
 
 interface RepoCreationLock {
@@ -553,6 +562,11 @@ async function registeredWorktrees(
 ): Promise<Array<{ path: string; branch?: string }>> {
   // This listing also authorizes destructive cleanup. Never turn a transient
   // read failure into an apparently empty registry and then delete unknown work.
+  const listing = await readWorktreeList(repo, options);
+  return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
+}
+
+async function readWorktreeList(repo: string, options: RegisteredWorktreesOptions = {}): Promise<string> {
   for (let attempt = 1; ; attempt++) {
     const remaining = options.deadline === undefined ? undefined : options.deadline - Date.now();
     if (remaining !== undefined && remaining <= 0) {
@@ -560,8 +574,7 @@ async function registeredWorktrees(
     }
     try {
       const listTimeoutMs = remaining === undefined ? 10_000 : Math.max(1, Math.min(10_000, remaining));
-      const listing = await git(['worktree', 'list', '--porcelain'], repo, listTimeoutMs, cMessagesEnv());
-      return parseWorktreeList(listing).map(wt => ({ ...wt, path: canonicalPath(wt.path) }));
+      return await git(['worktree', 'list', '--porcelain'], repo, listTimeoutMs, cMessagesEnv());
     } catch (error) {
       if (attempt >= TRANSIENT_WORKTREE_ADD_MAX_ATTEMPTS || !isTransientWorktreeMetadataReadError(error)) {
         throw error;
@@ -686,7 +699,7 @@ async function planWorktreeUnderLock(
   lock: RepoCreationLock,
   lockedTarget?: string,
 ): Promise<WorktreeCreation | PlannedWorktreeAdd> {
-  const baseRef = await resolveBaseRef(repo);
+  const baseRef = opts.baseRef?.trim() || await resolveBaseRef(repo);
   if (baseRef.startsWith('origin/')) {
     const remoteBranch = baseRef.slice('origin/'.length);
     try {
@@ -810,7 +823,7 @@ async function createBranch(repo: string, branch: string, startRef: string, trac
   try {
     // Resolve BEFORE creating the ref. Reading the new ref afterwards could
     // capture somebody else's intervening update and authorize its deletion.
-    startOid = await git(['rev-parse', '--verify', startRef], repo);
+    startOid = await git(['rev-parse', '--verify', '--end-of-options', `${startRef}^{commit}`], repo);
   } catch (error) {
     // This read is part of branch creation; keep the existing user-facing
     // failure stage instead of reclassifying it as a generic precheck.
@@ -1448,6 +1461,339 @@ export async function removeRepoWorktree(repo: string, worktreePath: string): Pr
 export async function removeCleanWorktree(repo: string, worktreePath: string): Promise<void> {
   await git(['worktree', 'remove', worktreePath], repo, 30_000);
   logger.info(`[git-worktree] removed clean worktree ${worktreePath}`);
+}
+
+export interface AtomicCleanWorktreeRemovalExpectation {
+  identity: { dev: number; ino: number; ctimeMs: number };
+  branch: string;
+}
+
+export interface AtomicCleanWorktreeRollbackState extends AtomicCleanWorktreeRemovalExpectation {
+  claim: string;
+  repo: string;
+  phase: 'prepared' | 'claimed' | 'deleting' | 'entries-removed' | 'admin-removed' | 'removed';
+  updatedAt: number;
+}
+
+/** Durable journal adapter backed by the ownership store in production. */
+export interface AtomicCleanWorktreeRollbackJournal {
+  load(): AtomicCleanWorktreeRollbackState | undefined;
+  save(state: AtomicCleanWorktreeRollbackState): void;
+  clear(): void;
+}
+
+interface DirectoryStat {
+  dev: number;
+  ino: number;
+  ctimeMs: number;
+  isDirectory(): boolean;
+}
+
+function directoryIdentity(stat: DirectoryStat, path: string) {
+  if (!stat.isDirectory()) throw new WorktreePathError(`not a directory: ${path}`, path);
+  return { dev: stat.dev, ino: stat.ino, ctimeMs: stat.ctimeMs };
+}
+
+function sameInode(a: { dev: number; ino: number }, b: { dev: number; ino: number }): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function saveRollbackPhase(
+  journal: AtomicCleanWorktreeRollbackJournal | undefined,
+  state: AtomicCleanWorktreeRollbackState,
+  phase: AtomicCleanWorktreeRollbackState['phase'],
+): void {
+  state.phase = phase;
+  state.updatedAt = Date.now();
+  journal?.save({ ...state, identity: { ...state.identity } });
+}
+
+/** Locate exactly the admin entry whose gitdir names this checkout. Metadata
+ * deletion never traverses/removes the checkout path itself. */
+async function worktreeAdminDir(repo: string, worktreePath: string): Promise<string | null> {
+  const commonOut = await git(['rev-parse', '--git-common-dir'], repo);
+  const common = resolve(repo, commonOut);
+  const root = join(common, 'worktrees');
+  if (!existsSync(root)) return null;
+  const expectedGitdir = resolve(worktreePath, '.git');
+  const matches: string[] = [];
+  for (const id of readdirSync(root)) {
+    const admin = join(root, id);
+    const stat = lstatSync(admin);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+    try {
+      const raw = readFileSync(join(admin, 'gitdir'), 'utf8').trim();
+      if (raw && resolve(raw) === expectedGitdir) matches.push(admin);
+    } catch { /* incomplete/foreign admin entries are not ownership proof */ }
+  }
+  if (matches.length > 1) throw new WorktreePathError(`multiple Git registrations name ${worktreePath}`, worktreePath);
+  return matches[0] ?? null;
+}
+
+function removeWorktreeAdmin(admin: string): void {
+  const stat = lstatSync(admin);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`unsafe worktree admin path: ${admin}`);
+  rmSync(admin, { recursive: true, force: false });
+}
+
+function directoryFdRoot(fd: number): string {
+  if (process.platform === 'linux') return `/proc/self/fd/${fd}`;
+  if (process.platform === 'darwin') return `/dev/fd/${fd}`;
+  throw new Error(`FD-bound worktree deletion is unsupported on ${process.platform}`);
+}
+
+interface WorktreeSnapshotEntry {
+  segments: string[];
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mode: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  directory: boolean;
+  symlink: boolean;
+}
+
+type WorktreeSnapshot = { root: WorktreeSnapshotEntry; entries: WorktreeSnapshotEntry[] };
+
+function snapshotEntry(path: string, segments: string[]): WorktreeSnapshotEntry {
+  const stat = lstatSync(path, { bigint: true });
+  return {
+    segments, dev: stat.dev, ino: stat.ino, size: stat.size, mode: stat.mode,
+    mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs,
+    directory: stat.isDirectory(), symlink: stat.isSymbolicLink(),
+  };
+}
+
+function sameSnapshotEntry(a: WorktreeSnapshotEntry, b: WorktreeSnapshotEntry): boolean {
+  return a.segments.join('/') === b.segments.join('/') && a.dev === b.dev && a.ino === b.ino
+    && a.size === b.size && a.mode === b.mode && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+    && a.directory === b.directory && a.symlink === b.symlink;
+}
+
+function readWorktreeSnapshot(rootPath: string): WorktreeSnapshot {
+  const root = snapshotEntry(rootPath, []);
+  const entries: WorktreeSnapshotEntry[] = [];
+  const walk = (path: string, segments: string[]): void => {
+    for (const raw of readdirSync(path, { withFileTypes: true })) {
+      const childSegments = [...segments, raw.name];
+      const childPath = join(path, raw.name);
+      const entry = snapshotEntry(childPath, childSegments);
+      if (entry.dev !== root.dev) throw new Error(`refusing to cross mount point in claimed worktree: ${childPath}`);
+      entries.push(entry);
+      if (entry.directory && !entry.symlink) walk(childPath, childSegments);
+    }
+  };
+  walk(rootPath, []);
+  entries.sort((a, b) => a.segments.join('/').localeCompare(b.segments.join('/')));
+  return { root, entries };
+}
+
+function assertSnapshotUnchanged(before: WorktreeSnapshot, after: WorktreeSnapshot): void {
+  if (!sameSnapshotEntry(before.root, after.root) || before.entries.length !== after.entries.length
+    || before.entries.some((entry, index) => !sameSnapshotEntry(entry, after.entries[index]!))) {
+    throw new Error('claimed worktree content changed after the clean check');
+  }
+}
+
+/** Delete only the authorized snapshot, deepest entries first. Any file created
+ * after that snapshot is left alone and makes a parent/root rmdir fail. */
+function deleteWorktreeSnapshotViaFd(
+  fdRoot: string,
+  snapshot: WorktreeSnapshot,
+  assertClaimPinned: () => void,
+): void {
+  const ordered = [...snapshot.entries].sort((a, b) => b.segments.length - a.segments.length);
+  for (const entry of ordered) {
+    assertClaimPinned();
+    const path = join(fdRoot, ...entry.segments);
+    if (!sameSnapshotEntry(entry, snapshotEntry(path, entry.segments))) {
+      throw new Error(`claimed worktree entry changed during delete: ${entry.segments.join('/')}`);
+    }
+    if (entry.directory && !entry.symlink) rmdirSync(path);
+    else unlinkSync(path);
+  }
+  assertClaimPinned();
+}
+
+async function resumeAtomicWorktreeClaim(
+  target: string,
+  state: AtomicCleanWorktreeRollbackState,
+  journal: AtomicCleanWorktreeRollbackJournal | undefined,
+): Promise<void> {
+  const { claim, repo } = state;
+  if (existsSync(target)) throw new WorktreePathError(`both original and claimed paths exist: ${target} / ${claim}`, [target, claim]);
+  if (!existsSync(claim)) {
+    if (state.phase === 'deleting') {
+      // A missing root after rmdir and a plain filesystem `mv` have identical
+      // durable evidence. Keep both admin and ownership journal for a human;
+      // never guess that deletion committed and break a moved checkout's .git.
+      const admin = await worktreeAdminDir(repo, claim);
+      throw new WorktreePathError(
+        `rollback outcome uncertain: claim is absent in deleting: ${claim}；未清理账本或 registration；请人工确认是 root 已删除还是目录被移动（repo: ${repo}${admin ? `；stale admin: ${admin}` : ''}）`,
+        [target, claim],
+      );
+    }
+    if (state.phase === 'entries-removed') {
+      const admin = await worktreeAdminDir(repo, claim);
+      if (admin) removeWorktreeAdmin(admin);
+      saveRollbackPhase(journal, state, 'admin-removed');
+    } else if (state.phase !== 'admin-removed' && state.phase !== 'removed') {
+      // A missing path is not proof of deletion: a human may have moved the
+      // still-complete checkout elsewhere before this recovery.
+      throw new WorktreePathError(`rollback outcome uncertain: claim is absent in ${state.phase}: ${claim}`, [target, claim]);
+    }
+    saveRollbackPhase(journal, state, 'removed');
+    return;
+  }
+  if (state.phase === 'entries-removed' || state.phase === 'admin-removed' || state.phase === 'removed') {
+    throw new WorktreePathError(`claim reappeared after ${state.phase}: ${claim}`, [target, claim]);
+  }
+
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = openSync(claim, flags);
+  let deleteStarted = state.phase === 'deleting';
+  try {
+    const pinned = directoryIdentity(fstatSync(fd), claim);
+    if (!sameInode(pinned, state.identity)) {
+      throw new WorktreePathError(`claimed worktree identity differs from journal: ${claim}`, [target, claim]);
+    }
+    if (!sameInode(directoryIdentity(lstatSync(claim), claim), pinned)) {
+      throw new WorktreePathError(`claimed path no longer names the pinned directory: ${claim}`, [target, claim]);
+    }
+    const admin = await worktreeAdminDir(repo, claim);
+    if (admin && existsSync(join(admin, 'locked'))) {
+      throw new WorktreePathError(`claimed worktree is locked: ${claim}`, [target, claim]);
+    }
+    if (deleteStarted) {
+      // The immutable pre-delete snapshot lived only in the crashed process.
+      // Resume only an already-empty root; never invent authorization for a
+      // non-empty tree whose contents may include later human writes.
+      if (readdirSync(claim).length > 0) {
+        throw new WorktreePathError(`interrupted deleting phase requires manual review: ${claim}`, [target, claim]);
+      }
+      rmdirSync(claim);
+      saveRollbackPhase(journal, state, 'entries-removed');
+    } else {
+      const branch = await readWorktreeCurrentBranch(claim);
+      if (branch !== state.branch) {
+        throw new WorktreePathError(`worktree branch changed before rollback (expected ${state.branch}): ${target}`, [target, claim]);
+      }
+      // Snapshot before both Git waits, then prove the entire tree is unchanged
+      // afterwards. Only this exact immutable snapshot is eligible for delete.
+      const snapshot = readWorktreeSnapshot(claim);
+      const dirty = await git(['status', '--porcelain', '--untracked-files=all'], claim, 30_000);
+      if (dirty) throw new WorktreePathError(`claimed worktree is dirty or has untracked files: ${claim}`, [target, claim]);
+      const submodules = await git(['submodule', 'status'], claim, 30_000);
+      if (submodules) throw new WorktreePathError(`claimed worktree contains submodules: ${claim}`, [target, claim]);
+      const afterWaits = readWorktreeSnapshot(claim);
+      assertSnapshotUnchanged(snapshot, afterWaits);
+      if (afterWaits.root.dev !== BigInt(pinned.dev) || afterWaits.root.ino !== BigInt(pinned.ino)) {
+        throw new WorktreePathError(`claimed path was replaced before FD delete: ${claim}`, [target, claim]);
+      }
+      const fdRoot = directoryFdRoot(fd);
+      if (!existsSync(fdRoot)) throw new Error(`directory FD path is unavailable: ${fdRoot}`);
+      const assertClaimPinned = (): void => {
+        if (!sameInode(directoryIdentity(lstatSync(claim), claim), pinned)) {
+          throw new WorktreePathError(`claimed path changed during FD delete; replacement retained: ${claim}`, [target, claim]);
+        }
+      };
+      assertClaimPinned();
+      saveRollbackPhase(journal, state, 'deleting');
+      deleteStarted = true;
+      deleteWorktreeSnapshotViaFd(fdRoot, snapshot, assertClaimPinned);
+      rmdirSync(claim);
+      saveRollbackPhase(journal, state, 'entries-removed');
+    }
+    const remainingAdmin = await worktreeAdminDir(repo, claim);
+    if (remainingAdmin) removeWorktreeAdmin(remainingAdmin);
+    saveRollbackPhase(journal, state, 'admin-removed');
+    saveRollbackPhase(journal, state, 'removed');
+  } catch (error) {
+    if (!deleteStarted && existsSync(claim) && !existsSync(target)) {
+      try {
+        const pinned = fstatSync(fd);
+        if (sameInode(pinned, directoryIdentity(lstatSync(claim), claim))) {
+          await git(['worktree', 'move', '--force', claim, target], repo, 30_000);
+          journal?.clear();
+        }
+      } catch (restoreError) {
+        throw new WorktreePathError(
+          `${error instanceof Error ? error.message : String(error)}；保留 target/claim 供恢复: ${target} / ${claim}；${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+          [target, claim],
+        );
+      }
+    }
+    throw error;
+  } finally {
+    try { closeSync(fd); } catch { /* close does not change the persisted verdict */ }
+  }
+}
+
+/** Resume a persisted claim. False means no active claim (or a fully restored
+ * prepared row) and the caller may start a fresh rollback. */
+export async function recoverCleanWorktreeRollback(
+  repo: string,
+  worktreePath: string,
+  expected: AtomicCleanWorktreeRemovalExpectation,
+  journal: AtomicCleanWorktreeRollbackJournal,
+): Promise<boolean> {
+  const target = resolve(worktreePath);
+  const state = journal.load();
+  if (!state) return false;
+  if (state.branch !== expected.branch || !sameInode(state.identity, expected.identity)
+    || state.identity.ctimeMs !== expected.identity.ctimeMs
+    || dirname(resolve(state.claim)) !== dirname(target)
+    || !basename(state.claim).includes('.botmux-rollback-')) {
+    throw new WorktreePathError(`rollback journal does not match ${target}`, [target, state.claim]);
+  }
+  if (existsSync(target) && !existsSync(state.claim) && (state.phase === 'prepared' || state.phase === 'claimed')) {
+    journal.clear();
+    return false;
+  }
+  await resumeAtomicWorktreeClaim(target, { ...state, repo: state.repo || repo }, journal);
+  return true;
+}
+
+/** Persist then execute an atomic, crash-resumable clean-worktree rollback. */
+export async function removeCleanWorktreeAtomically(
+  repo: string,
+  worktreePath: string,
+  expected: AtomicCleanWorktreeRemovalExpectation,
+  options: { journal?: AtomicCleanWorktreeRollbackJournal } = {},
+): Promise<void> {
+  const target = resolve(worktreePath);
+  const journal = options.journal;
+  if (journal && await recoverCleanWorktreeRollback(repo, target, expected, journal)) return;
+  const claim = join(dirname(target), `.${basename(target)}.botmux-rollback-${randomUUID()}`);
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = openSync(target, flags);
+  const state: AtomicCleanWorktreeRollbackState = {
+    claim, repo, branch: expected.branch, identity: { ...expected.identity }, phase: 'prepared', updatedAt: Date.now(),
+  };
+  try {
+    const pinned = directoryIdentity(fstatSync(fd), target);
+    if (!sameInode(pinned, expected.identity) || pinned.ctimeMs !== expected.identity.ctimeMs) {
+      throw new WorktreePathError(`worktree identity changed before atomic claim: ${target}`, target);
+    }
+    saveRollbackPhase(journal, state, 'prepared');
+    try {
+      await git(['worktree', 'move', target, claim], repo, 30_000);
+    } catch (error) {
+      if (existsSync(claim) && !existsSync(target)) {
+        saveRollbackPhase(journal, state, 'claimed');
+        await resumeAtomicWorktreeClaim(target, state, journal);
+        return;
+      }
+      if (!existsSync(claim)) journal?.clear();
+      throw error;
+    }
+    saveRollbackPhase(journal, state, 'claimed');
+    await resumeAtomicWorktreeClaim(target, state, journal);
+    logger.info(`[git-worktree] atomically claimed and removed clean worktree ${target}`);
+  } finally {
+    try { closeSync(fd); } catch { /* close does not change the persisted verdict */ }
+  }
 }
 
 /**

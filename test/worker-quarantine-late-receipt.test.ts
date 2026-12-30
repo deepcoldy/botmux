@@ -58,6 +58,20 @@ async function warnAndDrop(h: ReturnType<typeof harness>) {
 }
 
 describe('quarantine receipt outlives bounded warning and bridge attribution', () => {
+  it('propagates the paste-unconfirmed marker from flushPending', async () => {
+    const h = harness();
+    h.scope.cliAdapter.writeInput = vi.fn(async () => ({
+      submitted: false,
+      pasteUnconfirmed: true,
+      recheck: h.recheck,
+    }));
+
+    await h.flush();
+
+    expect(h.scope.inputDeliveryQuarantine).toMatchObject({ pasteUnconfirmed: true });
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['backend', 'generation', 'restart', 'replacement', 'native-session'] as const)(
     'does not release on empty screens when %s changes during an awaited missing receipt', async change => {
       const h = harness();

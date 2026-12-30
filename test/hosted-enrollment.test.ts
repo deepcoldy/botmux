@@ -5,11 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   exchangeHostedEnrollmentCode,
+  hostedEnrollmentOpenApiBaseUrlDecision,
   HostedEnrollmentError,
   HostedEnrollmentService,
   requestHostedMachineClaim,
   type HostedBotEnrollmentRequest,
 } from '../src/im/lark/hosted/hosted-enrollment.js';
+import {
+  DEFAULT_OPEN_API_BASE_URLS,
+} from '../src/im/lark/open-api-base-url.js';
+import { larkHosts } from '../src/im/lark/lark-runtime-hosts.js';
+import {
+  invalidateGlobalConfigCache,
+  writeGlobalLarkOpenApiBaseUrls,
+} from '../src/global-config.js';
+import { clearPlatformBinding } from '../src/platform/binding.js';
+import { invalidatePlatformClientDefaultsCache } from '../src/platform/client-defaults.js';
 import type { PlatformBinding } from '../src/platform/binding.js';
 
 const PLATFORM_URL = 'https://platform.example.com';
@@ -161,6 +172,132 @@ describe('hosted enrollment service', () => {
     });
     expect(stopBot).toHaveBeenCalledWith(APP_ID);
     expect(startBot).toHaveBeenCalledWith(APP_ID);
+  });
+
+  describe('OpenAPI base URL persistence', () => {
+    const GLOBAL_GATEWAY = 'https://global-gateway.example.test';
+    const CUSTOM_GATEWAY = 'https://enrollment-gateway.example.test';
+
+    beforeEach(() => {
+      vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(root, 'global-config.json'));
+      vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', '');
+      vi.stubEnv('BOTMUX_LARK_OPEN_API_BASE_URL', '');
+      clearPlatformBinding();
+      invalidatePlatformClientDefaultsCache();
+      invalidateGlobalConfigCache();
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      clearPlatformBinding();
+      invalidatePlatformClientDefaultsCache();
+      invalidateGlobalConfigCache();
+    });
+
+    function writeExistingRow(row: Record<string, unknown> = {}) {
+      writeFileSync(botsJsonPath, `${JSON.stringify([{
+        larkAppId: APP_ID,
+        cliId: 'claude-code',
+        workingDir: '~',
+        allowedUsers: ['owner@example.com'],
+        ...row,
+      }])}\n`, { mode: 0o600 });
+    }
+
+    function committedRow(): Record<string, unknown> {
+      return JSON.parse(readFileSync(botsJsonPath, 'utf8'))[0] as Record<string, unknown>;
+    }
+
+    it.each([
+      ['official residual', DEFAULT_OPEN_API_BASE_URLS.feishu],
+      ['previous custom gateway', 'https://old-gateway.example.test'],
+    ])('does not pin the official origin and clears the %s when enrollment reports it', async (_label, existingBase) => {
+      writeGlobalLarkOpenApiBaseUrls({ feishu: GLOBAL_GATEWAY });
+      writeExistingRow({ openApiBaseUrl: existingBase });
+      const { instance } = service();
+
+      await instance.apply(request({ openApiBaseUrl: DEFAULT_OPEN_API_BASE_URLS.feishu }));
+
+      const row = committedRow();
+      expect(row).not.toHaveProperty('openApiBaseUrl');
+      // The row must follow the normal inheritance chain (user config here),
+      // not the official fallback pinned by enrollment.
+      expect(larkHosts('feishu', row.openApiBaseUrl as string | undefined).openApi)
+        .toBe(GLOBAL_GATEWAY);
+    });
+
+    it('inherits the user global gateway for a brand whose official URL was removed', async () => {
+      writeGlobalLarkOpenApiBaseUrls({ lark: GLOBAL_GATEWAY });
+      writeExistingRow({ brand: 'lark' });
+      const { instance } = service();
+
+      await instance.apply(request({
+        brand: 'lark',
+        openApiBaseUrl: DEFAULT_OPEN_API_BASE_URLS.lark,
+      }));
+
+      const row = committedRow();
+      expect(row.brand).toBe('lark');
+      expect(row).not.toHaveProperty('openApiBaseUrl');
+      expect(larkHosts('lark', row.openApiBaseUrl as string | undefined).openApi)
+        .toBe(GLOBAL_GATEWAY);
+    });
+
+    it('persists a non-official gateway as the explicit Bot override and it wins over global config', async () => {
+      writeGlobalLarkOpenApiBaseUrls({ feishu: GLOBAL_GATEWAY });
+      writeExistingRow();
+      const { instance } = service();
+
+      await instance.apply(request({ openApiBaseUrl: CUSTOM_GATEWAY }));
+
+      const row = committedRow();
+      expect(row.openApiBaseUrl).toBe(CUSTOM_GATEWAY);
+      expect(larkHosts('feishu', row.openApiBaseUrl as string).openApi).toBe(CUSTOM_GATEWAY);
+    });
+
+    it('leaves an existing Bot override untouched when enrollment omits the field (older platforms)', async () => {
+      writeExistingRow({ openApiBaseUrl: CUSTOM_GATEWAY });
+      const { instance } = service();
+
+      await instance.apply(request());
+
+      expect(committedRow().openApiBaseUrl).toBe(CUSTOM_GATEWAY);
+    });
+
+    it('resolves to the official endpoint when no lower layer is configured after clearing', async () => {
+      writeExistingRow({ openApiBaseUrl: DEFAULT_OPEN_API_BASE_URLS.feishu });
+      const { instance } = service();
+
+      await instance.apply(request({ openApiBaseUrl: DEFAULT_OPEN_API_BASE_URLS.feishu }));
+
+      const row = committedRow();
+      expect(row).not.toHaveProperty('openApiBaseUrl');
+      expect(larkHosts('feishu', row.openApiBaseUrl as string | undefined).openApi)
+        .toBe(DEFAULT_OPEN_API_BASE_URLS.feishu);
+    });
+  });
+
+  describe('hostedEnrollmentOpenApiBaseUrlDecision', () => {
+    it('treats the same-brand official origin as a clear, not a set', () => {
+      expect(hostedEnrollmentOpenApiBaseUrlDecision('feishu', DEFAULT_OPEN_API_BASE_URLS.feishu))
+        .toEqual({ action: 'clear' });
+      expect(hostedEnrollmentOpenApiBaseUrlDecision('lark', DEFAULT_OPEN_API_BASE_URLS.lark))
+        .toEqual({ action: 'clear' });
+    });
+
+    it('persists non-official origins and preserves an omitted field', () => {
+      expect(hostedEnrollmentOpenApiBaseUrlDecision('feishu', 'https://gateway.example.test'))
+        .toEqual({ action: 'set', value: 'https://gateway.example.test' });
+      expect(hostedEnrollmentOpenApiBaseUrlDecision('feishu', undefined))
+        .toEqual({ action: 'preserve' });
+    });
+
+    it('does not treat the other brand official domain as this brand default', () => {
+      expect(hostedEnrollmentOpenApiBaseUrlDecision('feishu', DEFAULT_OPEN_API_BASE_URLS.lark))
+        .toEqual({ action: 'set', value: DEFAULT_OPEN_API_BASE_URLS.lark });
+      expect(hostedEnrollmentOpenApiBaseUrlDecision('lark', DEFAULT_OPEN_API_BASE_URLS.feishu))
+        .toEqual({ action: 'set', value: DEFAULT_OPEN_API_BASE_URLS.feishu });
+    });
   });
 
   it('creates a new bot only with a confirmed owner and honors activationPending', async () => {

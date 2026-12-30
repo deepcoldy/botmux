@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
-import type { BotConfig } from '../bot-registry.js';
+import { effectiveDefaultWorkingDir, type BotConfig } from '../bot-registry.js';
+import { parseWorkingDirList } from '../utils/working-dir.js';
 import { config } from '../config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
@@ -30,6 +31,15 @@ function digest(value: unknown): string {
   return `sha256:${createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex')}`;
 }
 
+// Use configured strings, never the resolving daemon's HOME or cwd. The
+// default is ordered, but the remaining selectable roots form a set.
+function workingDirIdentity(bot: BotConfig) {
+  const workingDir = effectiveDefaultWorkingDir(bot) ?? bot.workingDir ?? null;
+  const roots = new Set(parseWorkingDirList([bot.workingDir, bot.workingDirs]));
+  if (workingDir) roots.delete(workingDir);
+  return { workingDir, ...(roots.size ? { workingDirs: [...roots].sort() } : {}) };
+}
+
 /** Freeze exactly the target-controlled launch inputs supported by dispatch launch v1. */
 export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = false): DispatchLaunchIdentityV1 {
   const policy = bot.dispatchLaunchPolicy;
@@ -37,8 +47,8 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
   // Dispatch sessions are bot-triggered and have no per-turn owner evidence or
   // restricted-lane birth transaction. Refuse the combination at prepare,
   // start and the final pre-fork identity fence instead of launching unrestricted.
-  if (botConfigSandboxMode(bot) === 'readonly') {
-    throw new Error('dispatch launch does not support readonly sandbox sessions');
+  if (botConfigSandboxMode(bot) === 'readonly' || bot.guestToolPolicy === 'readonly') {
+    throw new Error('dispatch launch does not support readonly guest tool policy sessions');
   }
   const codexRpcInput = resolveBotCodexRpcInput(bot, config.codexRpcInputDefault);
   if (bot.existingAppServer !== undefined) {
@@ -94,7 +104,7 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
       dshRuntime: bot.cliId === 'dsh' ? bot.dshRuntime ?? 'official' : null,
       modelBackendVariant: bot.modelBackendVariant ?? null,
       backendType, model: bot.model ?? null, reasoningEffort: bot.reasoningEffort ?? null,
-      workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
+      ...workingDirIdentity(bot),
       // Qoder's startup permission mode changes the emitted --permission-mode
       // argv, so the final identity fence must cover its effective value
       // (including the disableCliBypass ceiling); otherwise a default->yolo
@@ -156,7 +166,7 @@ export function dispatchLaunchBindingConfigDigest(bot: BotConfig): string {
     codexRpcInput: bot.codexRpcInput ?? null,
     model: bot.model ?? null,
     reasoningEffort: bot.reasoningEffort ?? null,
-    workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
+    ...workingDirIdentity(bot),
     ...(bot.cliId === 'qodercli'
       ? {
         qoderPermissionMode: bot.qoderPermissionMode ?? null,
@@ -208,7 +218,7 @@ export function validateDispatchLaunchBindingTarget(input: {
   expectedBindingConfigDigest?: string;
 }): { ok: true; policyDigest?: string; bindingConfigDigest?: string } | (DispatchLaunchFailure & { reason: string }) {
   const { targetBot } = input;
-  if (botConfigSandboxMode(targetBot) === 'readonly') {
+  if (botConfigSandboxMode(targetBot) === 'readonly' || targetBot.guestToolPolicy === 'readonly') {
     return {
       ok: false,
       errorCode: 'UNSUPPORTED_HARNESS',

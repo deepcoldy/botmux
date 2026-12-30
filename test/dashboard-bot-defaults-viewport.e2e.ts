@@ -35,7 +35,7 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false, sandboxScene?: 'readonly' | 'advice') {
+async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false, sandboxScene?: 'off' | 'readonly' | 'advice') {
   const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
   const errors: string[] = [];
   const writes: string[] = [];
@@ -69,11 +69,14 @@ async function openPage(width = 1280, height = 720, provider = 'lark', startOnOv
     if (sandboxScene && path === '/api/bots') {
       const snapshot = body as { bots: Array<Record<string, unknown>> };
       const readonly = sandboxScene === 'readonly';
+      const guestMode = readonly ? 'readonly' : 'off';
       body = { ...snapshot, bots: snapshot.bots.map(bot => bot.larkAppId === 'cli_project' ? {
         ...bot,
+        model: 'fixture-model',
         sandbox: readonly,
         sandboxMode: readonly ? 'readonly' : 'off',
         effectiveSandboxMode: readonly ? 'readonly' : 'off',
+        guestToolPolicy: { mode: guestMode, source: sandboxScene === 'advice' ? 'default' : 'configured' },
         readOnlyTools: {
           workspaceCode: true, chatHistory: true, larkRead: true,
           ghRead: true, extensionsRead: true, webRead: true,
@@ -116,22 +119,47 @@ async function capture(page: Page, name: string, selector?: string, outputDir: s
 }
 
 describe('Bot configuration viewport', () => {
+  it('places the opt-in Codex adopt history between the launch directory and profile', async () => {
+    const {page, writes} = await openPage(1440, 920);
+    try {
+      const section = page.locator('#bd-section-agent');
+      const advanced = section.locator('details[data-bd-advanced-disclosure]');
+      await advanced.locator('summary').click();
+      const history = advanced.locator('input[data-input="codexAdoptHistoryDir"]');
+      await history.waitFor({state: 'visible'});
+      expect(await history.inputValue()).toBe('');
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({width, height: 920});
+        const launch = await advanced.locator('[data-input="agentCliConfigDir"]').boundingBox();
+        const field = await history.boundingBox();
+        const profile = await advanced.locator('[data-section="codex-profile"]').boundingBox();
+        expect(field!.y).toBeGreaterThan(launch!.y + launch!.height);
+        expect(profile!.y).toBeGreaterThan(field!.y + field!.height);
+        expect(field!.x + field!.width).toBeLessThanOrEqual(width);
+        if (width === 1440) await capture(page, 'codex-adopt-dashboard', '#bd-section-agent details[data-bd-advanced-disclosure]');
+      }
+      await history.fill('/tmp/example-codex-home');
+      expect(await advanced.locator('[data-input="agentCliConfigDir"]').inputValue()).toBe('');
+      expect(writes).toHaveLength(0);
+    } finally { await page.close(); }
+  });
   it('renders readonly tools in both themes, keeps 390px overflow-free, and recommends readonly for shared off bots', async () => {
     for (const width of [1440, 390]) {
       const {page, errors} = await openPage(width, width === 390 ? 844 : 1000, 'lark', true, false, false, 'readonly');
       try {
         await page.locator('#bd-tab-security').click();
-        const section = page.locator('.bd-section[data-sandbox-mode="readonly"]');
+        const section = page.locator('.bd-section[data-guest-tool-policy="readonly"]');
         await section.waitFor({state: 'visible'});
-        await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(4);
+        await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(2);
         await expect.poll(() => section.locator('input[data-readonly-tool]').count()).toBe(6);
+        await expect.poll(() => page.locator('.bd-section[data-sandbox-mode="off"] .bd-seg-btn').count()).toBe(3);
         expect(await section.locator('input[data-readonly-tool]').evaluateAll(inputs =>
           inputs.every(input => (input as HTMLInputElement).checked))).toBe(true);
         expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
         if (width === 1440) {
           for (const theme of ['light', 'dark'] as const) {
             await setTheme(page, theme);
-            await capture(page, `bot-readonly-tools-${theme}`, '.bd-section[data-sandbox-mode="readonly"]', readonlyScreenshotDir);
+            await capture(page, `bot-guest-policy-readonly-${theme}`, '.bd-section[data-guest-tool-policy="readonly"]', readonlyScreenshotDir);
           }
         }
         expect(errors).toEqual([]);
@@ -146,6 +174,38 @@ describe('Bot configuration viewport', () => {
       expect(await section.locator('[data-shared-sandbox-advice]').textContent()).toContain('只读工具');
       await setTheme(page, 'light');
       await capture(page, 'bot-readonly-tools-advice', '.bd-section[data-sandbox-mode="off"]', readonlyScreenshotDir);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('renders the off visitor policy in light and dark without overflow', async () => {
+    const {page, errors} = await openPage(1440, 1000, 'lark', true, false, false, 'off');
+    try {
+      await page.locator('#bd-tab-security').click();
+      const section = page.locator('.bd-section[data-guest-tool-policy="off"]');
+      await section.waitFor({state: 'visible'});
+      await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(2);
+      await expect.poll(() => section.locator('[data-action="guest-tool-policy-off"]').getAttribute('aria-pressed')).toBe('true');
+      await section.locator('[data-guest-policy-risk="off"]').waitFor({state: 'visible'});
+      for (const theme of ['light', 'dark'] as const) {
+        await setTheme(page, theme);
+        const audit = await section.evaluate(element => {
+          const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+          const luminance = (rgb: number[]) => rgb.map(value => {
+            const c = value / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+          }).reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index]!, 0);
+          const a = luminance(channels(getComputedStyle(element).color));
+          const b = luminance(channels(getComputedStyle(document.body).backgroundColor));
+          return {
+            contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05),
+            overflow: element.scrollWidth > element.clientWidth + 1,
+          };
+        });
+        expect(audit.overflow).toBe(false);
+        expect(audit.contrast).toBeGreaterThanOrEqual(4.5);
+        await capture(page, `bot-guest-policy-off-${theme}`, '.bd-section[data-guest-tool-policy="off"]', readonlyScreenshotDir);
+      }
       expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
@@ -335,30 +395,33 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
-  it('allows legacy owner-reply opt-out and links to global migration', async () => {
+  it('shows read-only legacy migration guidance inside group auto-reply', async () => {
     const {page, errors} = await openPage(1280, 900, 'lark', false, true);
     try {
       await page.locator('#bd-tab-sessions').click();
       const section = page.locator(`#${botDefaultsSectionDomId('substitute')}`);
       await section.scrollIntoViewIfNeeded();
-      const owner = page.locator('[data-action="toggle-substitute-reply-as-owner"]');
-      await owner.scrollIntoViewIfNeeded();
+      expect(await page.locator('[data-action="toggle-substitute-reply-as-owner"]').count()).toBe(0);
+      expect(await page.locator('[data-action="toggle-substitute-read-only-tools"]').count()).toBe(0);
+      expect(await page.locator('[data-input="substituteOwnerSendSignature"]').count()).toBe(0);
+      expect(await page.locator('[data-substitute-bridge-status]').count()).toBe(0);
+      const globalLink = page.locator('[data-action="open-personal-substitute-settings"]').first();
+      await globalLink.waitFor({state: 'visible'});
+      expect(await globalLink.getAttribute('href')).toBe('#/settings?section=settings-personal-substitute');
+      expect(await section.locator('[data-testid="substitute-guest-tool-policy"] a').getAttribute('href'))
+        .toContain('tab=security&section=guest-tool-policy');
       for (const theme of ['light', 'dark'] as const) {
-        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-        expect(await owner.isDisabled()).toBe(false);
-        expect(await owner.isChecked()).toBe(true);
-        const globalLink = page.locator('[data-action="open-personal-substitute-settings"]').first();
-        await globalLink.waitFor({state: 'visible'});
-        expect(await globalLink.getAttribute('href')).toBe('#/settings?section=settings-personal-substitute');
+        await setTheme(page, theme);
         await expect.poll(() => page.locator('[data-testid="legacy-reply-as-owner-warning"]').isVisible()).toBe(true);
         await section.scrollIntoViewIfNeeded();
         const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
         if (output) {
           mkdirSync(output, {recursive: true});
           await page.locator('[data-testid="legacy-reply-as-owner-warning"]').screenshot({path: join(output, `personal-substitute-legacy-${theme}.png`)});
+          await page.screenshot({path: join(output, `bot-group-auto-reply-${theme}.png`), animations: 'disabled'});
         }
         if (process.env.BOTMUX_SUBSTITUTE_SCREENSHOT && theme === 'dark') {
-          await page.locator('[data-testid="legacy-reply-as-owner-warning"]').screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT});
+          await page.screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT, animations: 'disabled'});
         }
       }
       expect(errors).toEqual([]);

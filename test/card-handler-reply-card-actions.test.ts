@@ -10,6 +10,8 @@
  *
  * Mock surface follows card-handler-stop-compact.test.ts.
  */
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('../src/im/lark/client.js', () => ({
@@ -375,6 +377,17 @@ beforeEach(() => {
 
 // ─── toggle gate ──────────────────────────────────────────────────────────
 
+it('routes a Secretary review callback with its original operator and DM envelope', async () => {
+  const value = { action: 'secretary_review', choice: 'send', requestId: 'a'.repeat(24), proof: 'b'.repeat(16) };
+  const context = { open_message_id: 'om_review', open_chat_id: 'oc_dm' };
+  const operator = { open_id: 'ou_owner', union_id: 'on_owner' };
+  const secretaryReviewAction = vi.fn(async () => ({ toast: { type: 'info' } }));
+  await handleCardAction({ context, operator, action: { value } }, { ...depsWith(undefined), secretaryReviewAction }, LARK_APP_ID);
+  expect(secretaryReviewAction).toHaveBeenCalledWith(expect.objectContaining({
+    context: expect.objectContaining(context), operator: expect.objectContaining(operator), action: expect.objectContaining({ value }),
+  }), LARK_APP_ID);
+});
+
 describe('reply_card_menu toggle gate', () => {
   it.each(['terminal', 'model', 'close'])('refuses option %s with a toast when the toggle is off', async (option) => {
     const ds = makeDs();
@@ -534,6 +547,154 @@ describe('reply_card_menu model option', () => {
     await result.afterAck();
     const sent = deliverEphemeralOrReplyMock.mock.calls[0][2];
     expect(sent).toContain('没有可用的模型枚举');
+  });
+});
+
+describe('shared Codex model picker', () => {
+  async function setup() {
+    enableMenu('codex');
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await once(server, 'listening');
+    const endpoint = 'ws://127.0.0.1:' + (server.address() as { port: number }).port;
+    const ds = makeDs({ activeModel: 'outdated', sessionOverrides: {
+      cliId: 'codex', cliSessionId: 'thread-a', existingAppServerEndpoint: endpoint,
+    } });
+    const state = {
+      status: 'idle', provider: 'example', model: 'example-a' as string | null,
+      fail: '', cursor: 'next', onList: () => {}, invalidResult: false,
+      userAgent: 'botmux-shared-thread/0.180.0 (test)' as string | undefined,
+      ignoreModelProvider: false,
+    };
+    const writes: unknown[] = [];
+    server.on('connection', socket => socket.on('message', data => {
+      const { method, id, params } = JSON.parse(String(data));
+      if (method === 'initialized') return;
+      if (method === 'thread/settings/update') writes.push(params);
+      if (method === state.fail) { socket.close(); return; }
+      let result: unknown = method === 'thread/settings/update' && state.invalidResult ? null : {};
+      if (method === 'initialize') {
+        result = state.userAgent === undefined ? {} : { userAgent: state.userAgent };
+      } else if (method === 'thread/read') {
+        result = { thread: { id: 'thread-a', modelProvider: state.provider, model: state.model, status: { type: state.status } } };
+      } else if (method === 'model/list') {
+        state.onList();
+        if (state.fail === 'missing cursor') result = { data: [{ model: 'example-a' }] };
+        else if (state.ignoreModelProvider) result = { data: [{ model: 'openai-a' }], nextCursor: null };
+        else result = params.modelProvider !== 'example' || params.includeHidden ? { data: [] }
+          : params.cursor ? { nextCursor: state.cursor === 'loop' ? 'loop' : null, data: [{ model: 'example-b' }, { model: 'example-a' }] }
+          : { data: [{ model: 'example-a' }, { model: 'hidden', hidden: true }, { model: 'bad slug' }], nextCursor: state.cursor };
+      }
+      socket.send(JSON.stringify({ id, result }));
+    }));
+    const deps = depsWith(ds, vi.fn());
+    const open = async (origin = 'reply_model_pick') => {
+      if (origin === 'session_model_pick') {
+        await showSessionModelPicker(ds, ROOT, OWNER, undefined, vi.fn(), 'zh');
+      } else {
+        const result = await handleCardAction(menuData('model'), deps, LARK_APP_ID);
+        await result.afterAck();
+      }
+      return JSON.parse(deliverEphemeralOrReplyMock.mock.calls.at(-1)![2]);
+    };
+    const pick = async (card: any, slug = 'example-b') => {
+      const select = card.elements.flatMap((e: any) => e.actions ?? [])[0];
+      const event = pickData(slug);
+      event.action.value = select.value;
+      return handleCardAction(event, deps, LARK_APP_ID);
+    };
+    const close = () => new Promise<void>(resolve => server.close(() => resolve()));
+    return { ds, state, writes, open, pick, close, endpoint };
+  }
+
+  it.each(['reply_model_pick', 'session_model_pick'] as const)(
+    '%s lists only the thread provider and changes the shared thread without pinning or restarting', async origin => {
+      const { open, pick, writes, close, endpoint } = await setup();
+      try {
+        const card = await open(origin);
+        const select = card.elements.flatMap((e: any) => e.actions ?? [])[0];
+        expect(select.value.action).toBe(origin);
+        expect(select.options.map((o: any) => o.value)).toEqual(['example-a', 'example-b']);
+        expect(select.initial_option).toBe('example-a');
+        expect(JSON.stringify(card)).not.toContain(endpoint);
+        expect(writes).toEqual([]);
+        expect((await pick(card)).toast.type).toBe('success');
+        expect(writes).toEqual([{ threadId: 'thread-a', model: 'example-b' }]);
+        expect(requestSessionRestartMock).not.toHaveBeenCalled();
+        expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+      } finally { await close(); }
+    });
+
+  it.each(['model/list', 'loop', 'missing model', 'missing cursor', 'missing UA', 'invalid UA'])(
+    'never substitutes built-ins on catalogue failure (%s)', async failure => {
+      const { state, open, close } = await setup();
+      try {
+        if (failure === 'loop') state.cursor = 'loop';
+        else if (failure === 'missing model') state.model = null;
+        else if (failure === 'missing UA') state.userAgent = undefined;
+        else if (failure === 'invalid UA') state.userAgent = 'botmux-shared-thread/not-a-version';
+        else state.fail = failure;
+        const card = await open();
+        expect(card.elements.flatMap((e: any) => e.actions ?? [])).toEqual([]);
+      } finally { await close(); }
+    },
+  );
+
+  it('accepts a provider-filtered catalogue at the minimum supported version', async () => {
+    const { state, open, close } = await setup();
+    try {
+      state.userAgent = 'botmux-shared-thread/0.169.0 (minimum)';
+      const card = await open();
+      const select = card.elements.flatMap((e: any) => e.actions ?? [])[0];
+      expect(select.options.map((o: any) => o.value)).toEqual(['example-a', 'example-b']);
+    } finally { await close(); }
+  });
+
+  it('withholds the default-provider catalogue from a pre-0.169 server', async () => {
+    const { state, open, writes, close } = await setup();
+    try {
+      state.userAgent = 'botmux-shared-thread/0.168.0 (legacy)';
+      state.ignoreModelProvider = true;
+      const card = await open();
+      expect(card.elements.flatMap((e: any) => e.actions ?? [])).toEqual([]);
+      expect(writes).toEqual([]);
+    } finally { await close(); }
+  });
+
+  it('does not write through a modern card after the shared server downgrades', async () => {
+    const { state, open, pick, writes, close } = await setup();
+    try {
+      const modernCard = await open();
+      state.userAgent = 'botmux-shared-thread/0.168.0 (legacy)';
+      state.ignoreModelProvider = true;
+      const result = await pick(modernCard, 'openai-a');
+      expect(result.toast.type).not.toBe('success');
+      expect(writes).toEqual([]);
+    } finally { await close(); }
+  });
+
+  it.each([
+    'foreign', 'busy', 'rebound', 'revoked', 'disconnect', 'invalid result',
+    'desktop turn', 'desktop model', 'desktop provider', 'isolation', 'stale card',
+  ])('fails closed on %s', async reason => {
+    const { ds, state, open, pick, writes, close } = await setup();
+    try {
+      const card = await open();
+      if (reason === 'isolation') getBot(LARK_APP_ID).config.readIsolation = true;
+      if (reason === 'stale card') state.model = 'example-c';
+      if (reason === 'desktop turn') state.onList = () => { state.status = 'active'; };
+      if (reason === 'desktop model') state.onList = () => { state.model = 'example-c'; };
+      if (reason === 'desktop provider') state.onList = () => { state.provider = 'other'; };
+      if (reason === 'invalid result') state.invalidResult = true;
+      if (reason === 'busy') state.status = 'active';
+      if (reason === 'rebound') ds.session.cliSessionId = 'thread-b';
+      if (reason === 'revoked') state.onList = () => { getBot(LARK_APP_ID).config.replyCardActions = false; };
+      if (reason === 'disconnect') state.fail = 'thread/settings/update';
+      const result = await pick(card, reason === 'foreign' ? 'hidden' : 'example-b');
+      expect(result.toast.type).not.toBe('success');
+      expect(writes).toHaveLength(reason === 'disconnect' || reason === 'invalid result' ? 1 : 0);
+      expect(requestSessionRestartMock).not.toHaveBeenCalled();
+      expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    } finally { await close(); }
   });
 });
 
@@ -2338,4 +2499,33 @@ describe('model pin explicit entry semantics', () => {
     expect(requestSessionRestartMock).toHaveBeenCalledWith(ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true });
   });
 
+});
+
+it.each([true, false])('allows operator selection of an extra Codex model (dormant=%s)', async dormant => {
+  enableMenu('codex');
+  const bot = getBot(LARK_APP_ID);
+  const model = 'extra/model';
+  Object.assign(bot.config, {
+    larkAppId: LARK_APP_ID, codexRpcInput: false, customModelsOnly: true, customModels: ['base/example'],
+    codexModelRoute: { model, provider: 'primary', port: 9123, defaultChats: [], defaultTasks: [], excludeChats: [], excludeKeywords: [] },
+  });
+  bot.resolvedAllowedUsers = [OWNER];
+  const ds = makeDs({
+    chatType: 'group', ...(dormant ? { worker: null } : {}),
+    sessionOverrides: { suspendedColdResume: dormant, cliId: 'codex', chatType: 'group', creationSource: 'ordinary-feishu' },
+  });
+  const deps = depsWith(ds);
+  const action = pickData(model, undefined, 'session_model_pick');
+  const result = await handleCardAction(action, deps, LARK_APP_ID);
+  expect(result.toast.type).toBe('success');
+  expect(ds.session.modelPin).toMatchObject({ model, setBy: OWNER, source: 'card' });
+  expect(requestSessionRestartMock).toHaveBeenCalledTimes(dormant ? 0 : 1);
+  writeSessionModelPinMock.mockClear();
+  ds.session.title = 'restricted';
+  bot.config.codexModelRoute!.excludeKeywords = ['restricted'];
+  await handleCardAction(action, deps, LARK_APP_ID);
+  expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+  vi.mocked(canOperate).mockReturnValue(false);
+  await handleCardAction(pickData('base/example'), deps, LARK_APP_ID);
+  expect(writeSessionModelPinMock).not.toHaveBeenCalled();
 });

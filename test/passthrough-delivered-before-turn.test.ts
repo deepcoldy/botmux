@@ -113,6 +113,24 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     expect(complete('om_next')).toBe(true);
   });
 
+  it.each(['thread', 'chat'] as const)('keeps a %s listener open while background work is still running', scope => {
+    // A turn that ended while a background task keeps running is idle (the
+    // model processes nothing), but the background work dies with the CLI —
+    // the session must not be closed out from under it.
+    const ds = liveSession();
+    ds.scope = ds.session.scope = scope;
+    ds.session.messageListenerAutoClose = true;
+    rememberLastCliInput(ds, 'first task', 'first task', 'om_business');
+    expect(recordMessageListenerTurnTerminal(ds, { turnId: 'om_business', status: 'completed' }, ds.workerGeneration)).toBe(true);
+    expect(canAutoCloseMessageListenerSession(ds, 'om_business')).toBe(true);
+
+    ds.backgroundTaskCount = 1;
+    expect(canAutoCloseMessageListenerSession(ds, 'om_business')).toBe(false);
+
+    ds.backgroundTaskCount = 0;
+    expect(canAutoCloseMessageListenerSession(ds, 'om_business')).toBe(true);
+  });
+
   it.each(['thread', 'chat'] as const)('rejects a historical raw completion when a %s listener reuses its turn ID on a new worker', scope => {
     const ds = liveSession();
     ds.scope = ds.session.scope = scope;
@@ -384,7 +402,7 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     }
   });
 
-  it('marks local CLI commands noAnswerRequired while keeping model-invoking passthroughs answer-eligible', () => {
+  it('marks local CLI commands and /compact noAnswerRequired while keeping model-answering passthroughs answer-eligible', () => {
     const ds = liveSession();
     const recorded: Array<{ turnId: string; noAnswerRequired?: true }> = [];
     setFinalOutputOriginRecorder((_ds, turnId, _ctx, opts) => {
@@ -394,15 +412,28 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
       expect(deliverPassthrough(ds, '/clear', '/clear', 'om_root', ds.larkAppId, {
         messageId: 'om_clear_1', senderOpenId: 'ou_user', senderIsBot: false, substitute: false,
       })).toBe(true);
+      // A `/compact` round rewrites the CLI transcript and produces NO assistant
+      // reply: Claude writes a `compact_boundary` + `isCompactSummary` pair, and
+      // the transcript bridge deliberately treats that pair as a NON-turn (see
+      // `manualCompactPending` in services/bridge-turn-queue.ts). Marking it
+      // answer-eligible would make the daemon downgrade its completed terminal
+      // to "failed" (core/turn-reply-card.ts `cardTerminalForRequiredReply`),
+      // so the round card would report a failed task for a compaction that
+      // actually succeeded.
       expect(deliverPassthrough(ds, '/compact', '/compact', 'om_root', ds.larkAppId, {
         messageId: 'om_compact_1', senderOpenId: 'ou_user', senderIsBot: false, substitute: false,
+      })).toBe(true);
+      // A passthrough that DOES answer with content stays answer-eligible.
+      expect(deliverPassthrough(ds, '/review', '/review', 'om_root', ds.larkAppId, {
+        messageId: 'om_review_1', senderOpenId: 'ou_user', senderIsBot: false, substitute: false,
       })).toBe(true);
     } finally {
       setFinalOutputOriginRecorder(undefined);
     }
     expect(recorded).toEqual([
       { turnId: 'om_clear_1', noAnswerRequired: true },
-      { turnId: 'om_compact_1', noAnswerRequired: undefined },
+      { turnId: 'om_compact_1', noAnswerRequired: true },
+      { turnId: 'om_review_1', noAnswerRequired: undefined },
     ]);
   });
 });

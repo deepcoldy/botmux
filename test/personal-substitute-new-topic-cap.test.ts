@@ -8,18 +8,24 @@ import {
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { parseEventMessage } from '../src/im/lark/message-parser.js';
+import { resolveInboundReplySenderIdentity } from '../src/core/reply-target.js';
 import { isTopicHeader, isTopicHeaderError, parseTopicHeader } from '../src/core/topic-header.js';
 import { isLegacyTemplateCommand, parseWorkflowGrillTrigger } from '../src/im/lark/workflow-slash-command.js';
 import { PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH as CAP } from '../src/core/plugins/im-user-bridge/protocol.js';
 import { buildNewTopicCliInput } from '../src/core/session-manager.js';
-import { buildInboundTopicContext, isBareSelfMention } from '../src/im/lark/topic-root-context.js';
+import {
+  buildInboundTopicContext,
+  isBareSelfMention,
+  resolveBareSelfMentionPromptBody,
+} from '../src/im/lark/topic-root-context.js';
 
 const NOW = Date.parse('2026-12-23T00:00:00Z');
 const mode = composeEffectiveSubstituteMode('cli_target', {
   enabled: true, targets: [{ userId: 'owner-user', openId: 'ou_owner', name: 'owner' }],
   replyAsOwner: true, readOnlyTools: true,
 }, {
-  enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: ['/botmux'], dmRequirePrefix: false,
+  enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: ['/botmux', '/t', '/tw', '/workflow'], dmRequirePrefix: false,
+  transport: 'platform', inboundTransport: 'auto', enableDm: true,
 } as any) as any;
 
 async function admittedEvent(text: string, eventId: string) {
@@ -38,9 +44,10 @@ async function admittedEvent(text: string, eventId: string) {
     eventId, providerMessageId: '80001', openMessageId: `om_${eventId}`,
     chatId: 'oc_direct', providerChatId: 'oc_direct', openChatId: 'oc_direct',
     chatType: 'p2p', chatMode: 'direct', isExternal: false,
+    ownerSelfChat: { chatId: 'oc_direct', peerOpenId: 'ou_owner' },
     sender: { userId: 'owner-user', openId: 'ou_owner', senderType: 'user', isSelf: true },
     mentions: [], text, hasAttachments: false, createdAtMs: NOW,
-  } as any, { pluginId: 'bridge', self: { userId: 'owner-user' } });
+  } as any, { pluginId: 'bridge', nativeP2p: true, self: { userId: 'owner-user', openId: 'ou_owner' } });
   if (!captured) throw new Error(`not admitted: ${eventId}`);
   return captured;
 }
@@ -72,6 +79,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   groupAutoTitleEligible: () => false,
   isSessionGroup: () => false,
   isKnownPeerBot: () => false,
+  resolveInboundReplySenderIdentity,
   parseBotSteerDirective: () => ({ requested: false }),
   steerDirectiveMentionNames: () => [],
   feishuTemplateRequest: () => undefined,
@@ -101,6 +109,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   isLegacyTemplateCommand,
   mentionOpeningBotConfig: (config: any) => config,
   prepareSubstituteModeAdmission: async () => undefined,
+  validateBarePersonalSubstituteAdmission: async () => undefined,
   validateBotReadOnlyAdmission: () => undefined,
   isTMatesSelection: () => false,
   executeNewTopicSlash: async () => false,
@@ -127,6 +136,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   secretaryV2ApplicationContext: async () => '',
   isBareSelfMention,
   buildInboundTopicContext,
+  resolveBareSelfMentionPromptBody,
   groupContextReadPolicy: () => 'strict',
   zeroPromptTaskContent: (text: string) => text,
   tr: (key: string) => key,
@@ -147,7 +157,7 @@ async function runCase(text: string, eventId: string, bridge = true) {
 
 describe('personal bridge new-topic final model payload cap', () => {
   it('keeps ordinary prompt content capped', async () => {
-    const { result } = await runCase('P'.repeat(CAP + 500), 'ordinary');
+    const { result } = await runCase(`/botmux ${'P'.repeat(CAP + 500)}`, 'ordinary');
     expect(Array.from(result.promptContent)).toHaveLength(CAP);
   });
 

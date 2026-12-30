@@ -320,6 +320,16 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+function pendingWorktreeFailure() {
+  const started = deferred<void>();
+  const worktree = deferred<never>();
+  vi.mocked(maybeCreateDefaultWorktree).mockImplementationOnce(() => {
+    started.resolve();
+    return worktree.promise;
+  });
+  return { started: started.promise, reject: worktree.reject };
+}
+
 beforeEach(() => {
   __testOnly_resetBotTurnMutationGates();
   vi.clearAllMocks();
@@ -404,6 +414,38 @@ describe('topic startup form', () => {
       }, loc), undefined, APP_ID);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])('revokes the alternate startup pin after route removal (worktree=%s)', async worktree => {
+    const ds = pendingTopic();
+    Object.assign(ds.session, { cliId: 'codex', larkAppId: APP_ID, chatType: 'group', creationSource: 'ordinary-feishu' });
+    const bot = getBot(APP_ID);
+    const model = 'extra/model';
+    bot.config = {
+      ...bot.config, cliId: 'codex', model: 'base/a', codexRpcInput: false, customModelsOnly: true, customModels: ['base/a'],
+      codexModelRoute: { model, provider: 'primary', port: 9123, defaultChats: [], defaultTasks: [], excludeChats: [], excludeKeywords: [] },
+    };
+    bot.resolvedAllowedUsers = [OWNER];
+    vi.mocked(getBot).mockReturnValue(bot);
+    const root = mkdtempSync(join(tmpdir(), 'botmux-start-route-'));
+    try {
+      const source = join(root, 'source');
+      const path = join(root, 'worktree');
+      mkdirSync(source);
+      mkdirSync(path);
+      const branch = 'feat/example';
+      if (worktree) ds.session.pendingRepoSetup!.preparedWorktree = {
+        sources: [source], requestedBranch: branch, creation: { path, branch, baseRef: 'main' },
+      };
+      const form = worktree ? { topic_start_worktree_repos: [source], topic_start_branch: branch } : { topic_start_path: source };
+      await handleCardAction(submit(ds, { ...form, topic_start_model: model }, worktree), makeDeps(ds).deps, APP_ID);
+      await vi.waitFor(() => expect(forkWorker).toHaveBeenCalledOnce());
+      expect(resolveSessionLaunchModel(ds, bot.config)).toBe(model);
+      delete bot.config.codexModelRoute;
+      expect(resolveSessionLaunchModel(ds, bot.config)).toBe('base/a');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2045,10 +2087,7 @@ describe('repo select card — worktree open', () => {
     const ds = makeDs({ pendingRepo: true, pendingPrompt: 'hi', worker: { killed: false } as any });
     const { deps } = makeDeps(ds);
     const notify = vi.fn();
-    const d = deferred<never>();
-    vi.mocked(maybeCreateDefaultWorktree).mockReturnValueOnce(
-      d.promise.then(() => { throw new AutoWorktreeFailClosedError('git fetch failed'); }) as any,
-    );
+    const worktree = pendingWorktreeFailure();
 
     const run = runAutoWorktreeCommit({
       ds,
@@ -2058,11 +2097,12 @@ describe('repo select card — worktree open', () => {
       activeSessions: deps.activeSessions,
       notify,
     });
-    await vi.waitFor(() => expect(ds.worktreeCreating).toBe(true));
+    await worktree.started;
+    expect(ds.worktreeCreating).toBe(true);
 
     // Simulate the takeover consuming pendingRepo and owning the session.
     ds.pendingRepo = false;
-    d.resolve(undefined as never);
+    worktree.reject(new AutoWorktreeFailClosedError('git fetch failed'));
     await run;
 
     // The adopted session is untouched: not closed, still in the map, no
@@ -3691,7 +3731,7 @@ describe('preparation-stage failure and ownership', () => {
     const store = new TurnReplyCardStore(dataDir);
     const key = { larkAppId: APP_ID, sessionId: ds.session.sessionId, turnId };
     await store.prepare(key, { mode: 'unified', chatId: CHAT_ID, rootId: ROOT_ID });
-    return { ds, deps, client, store, key, dataDir, unifiedBot };
+    return { ds, deps, client, store, key, dataDir, TurnReplyCardStore };
   }
 
   it('settles the visible preparation stage on a forced worktree failure', async () => {
@@ -3714,18 +3754,16 @@ describe('preparation-stage failure and ownership', () => {
   });
 
   it('does not fail the preparation card after ownership is lost during its lock wait', async () => {
-    const { ds, deps, client, store, key, dataDir, unifiedBot } = await fixture('om_takeover_preparation');
+    const { ds, deps, client, store, key, dataDir, TurnReplyCardStore } = await fixture('om_takeover_preparation');
     const notify = vi.fn();
     try {
-      const worktree = deferred<never>();
-      vi.mocked(maybeCreateDefaultWorktree).mockReturnValueOnce(
-        worktree.promise.then(() => { throw new AutoWorktreeFailClosedError('policy fetch failed'); }) as any,
-      );
+      const worktree = pendingWorktreeFailure();
       const run = runAutoWorktreeCommit({
         ds, anchor: ROOT_ID, larkAppId: APP_ID, baseDir: '/repos/alpha', activeSessions: deps.activeSessions,
         notify,
       });
-      await vi.waitFor(() => expect(client.replyMessage).toHaveBeenCalledTimes(1));
+      await worktree.started;
+      expect(client.replyMessage).toHaveBeenCalledTimes(1);
       expect(store.read(key)?.stage).toBe('worktree_preparing');
 
       const { withFileLock } = await import('../src/utils/file-lock.js');
@@ -3736,21 +3774,20 @@ describe('preparation-stage failure and ownership', () => {
         await unlock.promise;
       });
       await lockEntered.promise;
-      const settlementStarted = deferred<void>();
-      let signalled = false;
-      vi.mocked(getBot).mockImplementation(() => {
-        if (!signalled) { signalled = true; settlementStarted.resolve(); }
-        return unifiedBot();
-      });
-      worktree.resolve(undefined as never);
-      await settlementStarted.promise;
-      ds.pendingRepo = false;
-      unlock.resolve();
-      await holder;
-      await run;
+      const prepare = vi.spyOn(TurnReplyCardStore.prototype, 'prepare');
+      try {
+        worktree.reject(new AutoWorktreeFailClosedError('policy fetch failed'));
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledWith(key, expect.anything()));
+        ds.pendingRepo = false;
+      } finally {
+        prepare.mockRestore();
+        unlock.resolve();
+        await Promise.all([holder, run]);
+      }
 
       expect(closeSession).not.toHaveBeenCalled();
       expect(notify).not.toHaveBeenCalled();
+      expect(client.updateMessage).not.toHaveBeenCalled();
       expect(store.read(key)).toMatchObject({ phase: 'working', stage: 'worktree_preparing' });
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });

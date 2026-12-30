@@ -11,13 +11,31 @@ Botmux 在飞书里用卡片告诉你 CLI 正在干什么，也让你在手机�
 | **终端状态卡** | 每轮一张、实时刷新终端截图的主卡片，带会话控制按钮 | bot 级 `disableStreamingCard`，或本群 `/card off` |
 | **思考过程（CoT）** | CLI 工作时的思考文字和工具调用，用飞书原生 CoT 消息流式展示 | bot 级 `cotEnabled: false`，或本群 `/cot off` |
 | **消息状态标记** | 只在关掉状态卡的群出现：开工时在你的消息上贴「冲!」表情，结束时换成 ✅ | bot 级 `silentTurnReactions: true` |
-| **回复消息** | agent 用 `botmux send` 发的答复、图片、文件、卡片 | 按需发送，没有开关 |
+| **回复消息** | agent 用 `botmux send` 发的答复、图片、文件、卡片 | 按需发送，格式可由 `adaptiveReplies` 控制 |
 
 几点说明：
 
 - 状态标记和状态卡**二选一**：开着状态卡就不贴表情；关了状态卡，表情就是唯一的轻量进度信号。两个表情可以用 `receivedReactionEmoji` / `doneReactionEmoji` 换成别的（见 [bots.json](/bots-json)）。
 - 思考过程需要飞书客户端 PC ≥ 7.70、移动端 ≥ 7.74，只有能输出思考内容的 CLI（Claude Code、Codex、TraeX、Pi、Kimi 等）才有。
 - 想换成「一轮只一张卡」的展示方式，见下文「动态单卡」一节。
+
+## 让模型选择回复格式
+
+在控制面板选中一个飞书机器人，打开 **消息卡片**，将回答展示方式设为 **默认模式**，再开启 **让模型选择回复格式**。这个开关默认关闭，只影响当前机器人。动态单卡模式仍把答复写回同一张卡，终端状态卡由单独的开关控制。
+
+开启后，飞书原生的「思考与工具过程」默认关闭，以免每轮答复后再出现一条折叠的「任务已完成」。如果想看执行过程，可单独开启「CoT 思考与工具过程」。已有的显式设置优先，原消息上的完成表情不受影响。
+
+简短答复默认用普通聊天气泡，列表、强调和链接可以用富文本。表格、图表和需要操作按钮的消息仍用卡片。普通气泡没有卡片页脚和操作菜单。
+
+模型调用 `botmux send` 时，可以用 `--reply-format` 指定格式。自动转发或省略参数时，Botmux 根据正文排版选择格式。
+
+```sh
+botmux send --response-kind final --reply-format text '已完成。'
+botmux send --response-kind final --reply-format post '**结果** 已通过全部检查。'
+botmux send --response-kind final --reply-format card '请选择下一步操作。'
+```
+
+每条命令是独立示例。指定 `card` 只选择展示方式，交互按钮仍需通过原有卡片功能配置。
 
 ## 终端状态卡
 
@@ -177,7 +195,7 @@ Claude Code 有些操作要在终端里弹确认框，比如内置安全检查�
 | 显示层 | bot 级默认（Dashboard「Bot 配置 → 任务卡片」） | 本群覆盖（群里发命令） | 默认 |
 |--------|-----------------------------------------------|------------------------|------|
 | 独立状态卡 | `disableStreamingCard` | `/card off` / `/card on`；裸 `/card` 立即召唤一张 | 开 |
-| 思考过程 | `cotEnabled` | `/cot off` / `/cot on`；`/cot show` 临时看一次；`/cot` 查状态 | 开 |
+| 思考过程 | `cotEnabled` | `/cot off` / `/cot on`；`/cot show` 临时看一次；`/cot` 查状态 | 开启自动选择回复格式时关，其他情况开 |
 | 消息状态标记 | `silentTurnReactions` | 无 | 关卡的群自动有；设为 `true` 后不再贴 |
 | 卡片按钮 | `hiddenStreamingCardButtons` | 无 | 全部显示 |
 | 置顶状态卡 | `pinStreamingCard` | `/card pin off｜on｜status` | 关 |
@@ -339,7 +357,7 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 
 - 最多 4 段，每段最多 40 个字，按纯文本显示（Markdown 会被转义）。
 - 用 `/bin/sh -c` 执行，3 秒超时，stdin 关闭，非 0 退出算失败。环境变量里有 `BOTMUX_LARK_APP_ID`、`BOTMUX_CLI_ID`、`BOTMUX_BOT_NAME`（取 bot 配置的 CLI）。
-- 不会定时跑：有卡片渲染、且结果超过 `refreshSeconds`（默认 60，范围 10–3600）时才在后台刷新，渲染卡片从不等命令。同一个 bot 的所有会话共用一份结果。
+- 配置后由 daemon 启动时预热，并按 `refreshSeconds`（默认 60，范围 10–3600）在后台定时刷新；未配置时不挂定时器，渲染卡片从不等命令。同一个 bot 的所有会话共用一份结果。
 - 失败时沿用上次成功的结果；上次成功超过 10 分钟就不显示。
 - 所有 CLI 都生效，显示位置跟着 `usageDisplay` 走，`off` 时一起隐藏。
 

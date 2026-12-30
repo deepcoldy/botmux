@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PluginRegistryFile } from '../src/core/plugins/types.js';
+import { inboundPolicy } from '../src/core/personal-substitute-inbound-source.js';
 import { PersonalSubstituteInboundPoller } from '../src/core/personal-substitute-inbound.js';
 import {
   createImUserBridgeGateway,
@@ -11,6 +12,7 @@ import {
   parseImUserBridgeInboundMessage,
   parseImUserBridgeInboundPollRequest,
   parseImUserBridgeInboundPollResponse,
+  parseImUserBridgeStatusResponse,
   parsePluginImUserBridgeContribution,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
@@ -95,6 +97,60 @@ function inboundResponse(messages: unknown[]): Record<string, unknown> {
 }
 
 describe('generic imUserBridge inbound protocol', () => {
+  it('round-trips both v1 policies through the gateway and rejects malformed policies before dispatch', async () => {
+    const legacy = inboundPolicy({ triggerPrefixes: ['ask'] });
+    delete legacy.groupRequirePrefix;
+    delete legacy.dmRequirePrefix;
+    const split = { ...legacy, groupTriggerPrefixes: [], dmTriggerPrefixes: ['ask'],
+      groupRequirePrefix: true, dmRequirePrefix: false };
+    const sent: unknown[] = [];
+    const bridge = gateway(true, async (_url, init) => {
+      sent.push(JSON.parse(String(init.body)).effectivePolicy);
+      return Response.json(inboundResponse([]));
+    });
+    const poll = (effectivePolicy: unknown) => bridge.pollInbound('lark',
+      { ...requestBody, effectivePolicy } as ImUserBridgeInboundPollRequest, { enabledPluginIds: ['bridge'], bridgePluginId: 'bridge' });
+    for (const policy of [legacy, split, { ...legacy, triggerPrefixes: [] }]) {
+      expect((await poll(policy)).ok).toBe(true);
+      expect(sent.at(-1)).toEqual(policy);
+    }
+    for (const patch of [{ version: 2 }, { allowChatIds: undefined }, { excludeChatIds: ['bad'] },
+      { triggerPrefixes: undefined }, { groupTriggerPrefixes: null }, { dmTriggerPrefixes: 'ask' },
+      { dmTriggerPrefixes: [''] }, { groupTriggerPrefixes: ['a b'] }, { triggerPrefixes: ['\u200b'] },
+      { groupTriggerPrefixes: ['/OK'] }, { dmTriggerPrefixes: ['/reject'] }, { triggerPrefixes: ['/cancel'] },
+      { groupRequirePrefix: 0 }, { dmRequirePrefix: 'false' }, { dmRequirePrefix: null }]) {
+      expect((await poll({ ...split, ...patch })).ok).toBe(false);
+    }
+    expect(sent).toHaveLength(3);
+  });
+
+  it('accepts an inbound-only service but never selects it for explicit or automatic sends', async () => {
+    const contribution = parsePluginImUserBridgeContribution({
+      schemaVersion: 1, platforms: ['lark'], capabilities: ['status', 'inbound'],
+      endpoints: { status: '/status', inboundPoll: '/poll' },
+    });
+    expect(contribution.endpoints).not.toHaveProperty('send');
+    const status = { ok: true, ready: true, authenticated: true };
+    expect(parseImUserBridgeStatusResponse({
+      ...status, capabilities: ['status', 'inbound', 'send'],
+    }, 'lark', contribution.capabilities).capabilities).toEqual(['status', 'inbound']);
+    for (const capabilities of [['status'], ['inbound'], ['send', 'status']]) {
+      expect(() => parseImUserBridgeStatusResponse({ ...status, capabilities }, 'lark', contribution.capabilities)).toThrow();
+    }
+    expect(() => parsePluginImUserBridgeContribution({ ...contribution, capabilities: ['status', 'send'] })).toThrow();
+    const records = registry(true);
+    records.plugins.bridge.contributions!.imUserBridge = contribution;
+    const request = vi.fn();
+    const bridge = createImUserBridgeGateway({ readRegistry: () => records, request });
+    for (const bridgePluginId of [undefined, 'bridge']) {
+      const result = await bridge.send('lark', {
+        platform: 'lark', sessionId: 'session', chatId: 'oc_group', scope: 'chat', text: 'hello',
+      }, { enabledPluginIds: ['bridge'], bridgePluginId });
+      expect(result).toMatchObject({ ok: false, code: bridgePluginId ? 'bridge_plugin_not_found' : 'no_bridge_available' });
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it('keeps legacy status+send declarations valid and requires an endpoint only for inbound', () => {
     expect(parsePluginImUserBridgeContribution({
       schemaVersion: 1,
@@ -118,6 +174,51 @@ describe('generic imUserBridge inbound protocol', () => {
     }, 'lark')).toMatchObject({ cursor: 'cursor-2', self: { userId: 'owner-user' }, messages: [{ eventId: 'event-1' }] });
     expect(() => parseImUserBridgeInboundPollRequest({ ...requestBody, waitSec: 61 })).toThrow('invalid_plugin_im_user_bridge_inbound_request');
     expect(() => parseImUserBridgeInboundMessage({ ...inboundMessage, sender: { ...inboundMessage.sender, isSelf: 'yes' } })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
+  });
+
+  it('rejects self-chat evidence copied to a different peer, chat, or group', () => {
+    const ownerSelfChat = { chatId: 'oc_self', peerOpenId: 'ou_me' };
+    const dm = { ...inboundMessage, chatId: 'oc_self', openChatId: 'oc_self', providerChatId: 'oc_self',
+      chatType: 'p2p', chatMode: 'direct', ownerSelfChat, sender: { openId: 'ou_me', isSelf: true, senderType: 'user' } };
+    expect(parseImUserBridgeInboundMessage(dm).ownerSelfChat).toEqual(ownerSelfChat);
+    for (const patch of [
+      { ownerSelfChat: true }, { ownerSelfChat: { ...ownerSelfChat, chatId: 'oc_elsewhere' } },
+      { ownerSelfChat: { ...ownerSelfChat, peerOpenId: 'ou_elsewhere' } }, { chatType: 'group', chatMode: 'group' },
+    ]) expect(() => parseImUserBridgeInboundMessage({ ...dm, ...patch })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
+  });
+
+  it('accepts aligned internal and external peer evidence while rejecting contradictions', () => {
+    const internalPeer: ImUserBridgeInboundMessage = {
+      ...inboundMessage,
+      eventId: 'peer-internal', chatId: 'oc_dm', providerChatId: 'oc_dm', openChatId: 'oc_dm',
+      chatType: 'p2p', chatMode: 'direct', isExternal: false,
+      sender: { openId: 'ou_guest', senderType: 'user', isSelf: false }, mentions: [],
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_guest', isOwnerSelfChat: false, isExternal: false },
+    };
+    const externalPeer: ImUserBridgeInboundMessage = {
+      ...internalPeer, eventId: 'peer-external', isExternal: true,
+      p2pPeer: { ...internalPeer.p2pPeer!, isExternal: true },
+    };
+    expect(parseImUserBridgeInboundMessage(internalPeer)).toEqual(internalPeer);
+    expect(parseImUserBridgeInboundMessage(externalPeer)).toEqual(externalPeer);
+
+    for (const patch of [
+      { isExternal: false },
+      { p2pPeer: { ...externalPeer.p2pPeer!, isExternal: false } },
+      { p2pPeer: { ...externalPeer.p2pPeer!, isExternal: 'true' } },
+      { p2pPeer: { ...externalPeer.p2pPeer!, peerOpenId: 'ou_other' } },
+      { providerChatId: 'oc_other' },
+      { openChatId: 'oc_other' },
+      { chatType: 'group', chatMode: 'group' },
+      {
+        ownerSelfChat: { chatId: 'oc_dm', peerOpenId: 'ou_guest' },
+        sender: { ...externalPeer.sender, isSelf: true },
+        p2pPeer: { ...externalPeer.p2pPeer!, isOwnerSelfChat: true },
+      },
+    ]) {
+      expect(() => parseImUserBridgeInboundMessage({ ...externalPeer, ...patch }))
+        .toThrow('invalid_plugin_im_user_bridge_inbound_message');
+    }
   });
 
   it('isolates malformed entries while preserving valid messages and the batch cursor', () => {

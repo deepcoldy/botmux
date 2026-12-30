@@ -16,9 +16,11 @@ import { join } from 'node:path';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from './daemon-heartbeat.js';
 import { parseLarkConnectionHealth, type LarkConnectionHealth } from '../im/lark/transport/connection-health.js';
+import { parseLarkMonthlyQuotaHealth, type LarkMonthlyQuotaHealth } from '../im/lark/monthly-quota-health.js';
 
 export interface OnlineDaemonInfo {
   larkConnection?: LarkConnectionHealth | null;
+  larkMonthlyQuota?: LarkMonthlyQuotaHealth;
   larkAppId: string;
   ipcPort: number;
   /** Random per-process audience for authenticated Workflow v3 mutations. */
@@ -32,6 +34,7 @@ export interface OnlineDaemonInfo {
   dispatchLaunchTopicStartProtocol?: 'v1';
   sharedDispatchProtocol?: 'v1';
   dispatchTopicDefaultsProtocol?: 'v1';
+  dispatchDirectOrchestrationProtocol?: 'v1';
   /** Applies a workflow run's Gate-2 working dir to its node sessions
    *  (design 2026-11-03 §15.4). Absent = an older daemon that ignores it. */
   workflowNodeWorkingDir?: 'v1';
@@ -109,8 +112,10 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
       if (typeof d.ipcPort !== 'number' || typeof d.larkAppId !== 'string') continue;
       if (now - (d.lastHeartbeat ?? 0) > DAEMON_HEARTBEAT_STALE_MS) continue;
       const larkConnection = parseLarkConnectionHealth(d.larkConnection);
+      const larkMonthlyQuota = parseLarkMonthlyQuotaHealth(d.larkMonthlyQuota);
       out.push({
         ...(larkConnection !== undefined ? { larkConnection } : {}),
+        ...(larkMonthlyQuota !== undefined ? { larkMonthlyQuota } : {}),
         larkAppId: d.larkAppId,
         ipcPort: d.ipcPort,
         ...(typeof d.bootInstanceId === 'string' && d.bootInstanceId
@@ -124,6 +129,7 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
           ? { dispatchLaunchIpcProtocol: d.dispatchLaunchIpcProtocol }
           : {}),
         ...(d.sharedDispatchProtocol === 'v1' ? { sharedDispatchProtocol: 'v1' as const } : {}),
+        ...(d.dispatchDirectOrchestrationProtocol === 'v1' ? { dispatchDirectOrchestrationProtocol: 'v1' as const } : {}),
         ...(d.dispatchTopicDefaultsProtocol === 'v1' ? { dispatchTopicDefaultsProtocol: 'v1' as const } : {}),
         ...(d.dispatchLaunchTopicStartProtocol === 'v1'
           ? { dispatchLaunchTopicStartProtocol: d.dispatchLaunchTopicStartProtocol }

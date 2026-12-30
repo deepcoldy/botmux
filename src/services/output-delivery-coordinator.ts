@@ -1,4 +1,4 @@
-import type { OutputDeliveryJournal, OutputDeliveryRecord, OutputReceipt, OutputProviderEffectHooks } from './output-delivery-journal.js';
+import type { OutputDeliveryJournal, OutputDeliveryRecord, OutputReceipt, OutputProviderEffectHooks, OutputEffectOptions } from './output-delivery-journal.js';
 
 /** Structural, non-transient failure: the frozen destination can never accept
  *  this output (channel/private-reply policy changed, HTTP owner gone). The
@@ -27,7 +27,7 @@ export interface OutputDeliveryControl {
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
   readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;
   owns(): boolean;
-  effect<T>(key: string, dispatch: (hooks: OutputProviderEffectHooks) => Promise<T>): Promise<T>;
+  effect<T>(key: string, dispatch: (hooks: OutputProviderEffectHooks) => Promise<T>, options?: OutputEffectOptions): Promise<T>;
 }
 
 /** The journal owns retries; adapters own authorization and native terminal
@@ -78,11 +78,11 @@ export class OutputDeliveryCoordinator {
           if (!owns()) throw new Error('output_transport_authority_changed');
           return this.journal.readTransport(record.id, key);
         },
-        effect: (key, dispatch) => {
+        effect: (key, dispatch, options) => {
           if (!owns()) return Promise.reject(new Error('output_effect_authority_changed'));
           return this.journal.effect(record.id, owner, key, dispatch, () => {
             if (!owns()) throw new Error('output_effect_authority_changed');
-          });
+          }, options);
         } });
       if (!receipt) { this.journal.block(record.id, owner, 'output_delivery_unconfirmed'); return; }
       // Receipts returned by adapters include definite external effect evidence.

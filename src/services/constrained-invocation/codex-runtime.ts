@@ -1,16 +1,22 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, statSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { readSecureHostFileSync } from '../../platform/secure-host-file.js';
-import { provisionCodexAuth } from '../codex-auth-sync.js';
 import { assertConstrainedRuntime, CONSTRAINED_CODEX_CONFIG } from './codex-profile.js';
 import { isObject, matchesSchema, type InvocationRequest, type InvocationResult } from './contract.js';
 import { isolatedModelEnv, NativeInvocationError, type NativeInvocationOutput } from './runtime.js';
 export { NativeInvocationError, type NativeInvocationOutput } from './runtime.js';
 
+// A projection of native protocol events for opt-in verification. Never
+// persist private account metadata, transport diagnostics or model reasoning.
+export type CodexEvidence = (event: Record<string, string | boolean | number | null>) => void;
+
 export interface CodexInvocationRuntime {
+  onEvidence?: CodexEvidence;
+  requireOpenAI?: boolean;
   executable: string;
   authHome: string;
   catalogPath: string;
@@ -56,30 +62,38 @@ export async function runCodexInvocation(
   signal.throwIfAborted();
   const startedAt = Date.now();
   assertConstrainedRuntime('codex');
-  if (readSecureHostFileSync(join(runtime.authHome, 'auth.json')) === null) throw new Error('native_auth_missing');
+  const auth = readSecureHostFileSync(join(runtime.authHome, 'auth.json'));
+  if (auth === null) throw new Error('native_auth_missing');
   const catalog = isolatedCatalog(JSON.parse(readFileSync(runtime.catalogPath, 'utf8')), request.model);
   const root = mkdtempSync(join(tmpdir(), 'botmux-invocation-'));
   const home = join(root, 'home');
   const work = join(root, 'work');
-  mkdirSync(home, { mode: 0o700 });
-  mkdirSync(work, { mode: 0o700 });
+  const codexHome = join(root, 'codex');
   try {
-    // Existing Botmux native-auth provisioning, without parsing/exposing tokens.
-    const codexHome = provisionCodexAuth({ botHome: root, mode: 'shared', globalCodexHome: runtime.authHome, log: () => {} });
+    for (const dir of [home, work, codexHome]) mkdirSync(dir, { mode: 0o700 });
+    // Use the bytes from the verified open, without a second path lookup.
+    const authPath = join(codexHome, 'auth.json');
+    writeFileSync(authPath, auth, { mode: 0o600, flag: 'wx' });
+    if ((statSync(authPath).mode & 0o777) !== 0o600) throw new Error('native_auth_mode');
+    runtime.onEvidence?.({ event: 'profile/prepared', privateAuth: true });
     const catalogPath = join(root, 'models.json');
     writeFileSync(catalogPath, JSON.stringify(catalog), { mode: 0o600 });
     writeFileSync(join(codexHome, 'config.toml'), `model_catalog_json=${JSON.stringify(catalogPath)}\n${CONSTRAINED_CODEX_CONFIG}`, { mode: 0o600 });
     return await runIsolatedCodex(request, {
       executable: runtime.executable, cwd: work,
       env: isolatedInvocationEnv(home, codexHome, runtime.env ?? process.env, runtime.ownerOpenId),
-      startedAt,
+      startedAt, onEvidence: runtime.onEvidence, requireOpenAI: runtime.requireOpenAI,
     }, signal);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    runtime.onEvidence?.({ event: 'profile/removed', removed: !existsSync(root) });
+  }
 }
 
 /** Exported for the credential-free real-CLI fixture; callers must provision
  * an isolated config/home first. Never exposed as request-supplied options. */
 export async function runIsolatedCodex(request: InvocationRequest, runtime: {
+  onEvidence?: CodexEvidence; requireOpenAI?: boolean;
   executable: string; cwd: string; env: NodeJS.ProcessEnv; startedAt?: number; onSpawn?: (pid: number) => void;
 }, signal: AbortSignal): Promise<NativeInvocationOutput> {
   signal.throwIfAborted();
@@ -146,6 +160,15 @@ export async function runIsolatedCodex(request: InvocationRequest, runtime: {
       if (message.method === 'thread/tokenUsage/updated') {
         if (nativeTurnId && params.turnId !== nativeTurnId) return;
         usage = nativeUsage(params.tokenUsage?.total);
+        if (usage && runtime.onEvidence) {
+          try {
+            runtime.onEvidence({ event: 'thread/tokenUsage/updated', inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens, modelContextWindow: params.tokenUsage?.modelContextWindow ?? null });
+          } catch {
+            rejectAll(new Error('native_evidence_unavailable'));
+            kill('SIGTERM');
+          }
+        }
       }
       if (message.method === 'turn/completed') {
         terminal = params.turn;
@@ -194,20 +217,28 @@ export async function runIsolatedCodex(request: InvocationRequest, runtime: {
       developerInstructions: '',
       config: { model_reasoning_effort: request.reasoningEffort ?? 'high' },
     });
+    // Unlike a normal attached runner, this is a new process with a verified
+    // closed config, stripped catalog and no workspace or ambient instructions.
     threadId = started.thread?.id;
     if (!threadId || started.model !== request.model || started.thread.ephemeral !== true
       || !Array.isArray(started.instructionSources) || started.instructionSources.length !== 0
       || !Array.isArray(started.runtimeWorkspaceRoots) || started.runtimeWorkspaceRoots.length !== 0) throw new Error('native_thread_isolation_unproven');
     configuredModel = started.model;
     effort = started.reasoningEffort ?? null;
+    if (runtime.requireOpenAI && started.modelProvider !== 'openai') throw new Error('native_provider_changed');
+    runtime.onEvidence?.({ event: 'thread/start', model: configuredModel, effort, provider: started.modelProvider,
+      thread: createHash('sha256').update(threadId).digest('hex').slice(0, 16),
+      ephemeral: started.thread.ephemeral, sandbox: started.sandbox?.type, networkAccess: started.sandbox?.networkAccess });
     startupMs = Date.now() - startedAt;
     const turn = await rpc('turn/start', {
       threadId, input: [{ type: 'text', text: request.prompt }], outputSchema: request.outputSchema,
     });
     nativeTurnId = turn.turn?.id;
     if (!nativeTurnId) throw new Error('native_turn_identity_missing');
+    runtime.onEvidence?.({ event: 'turn/start', turn: createHash('sha256').update(nativeTurnId).digest('hex').slice(0, 16) });
     if (terminal?.id === nativeTurnId) finish(terminal);
     const final = await done;
+    runtime.onEvidence?.({ event: 'turn/completed', status: final.status });
     if (final.status !== 'completed') throw new Error(`native_turn_${final.status ?? 'unknown'}`);
     const messages = Array.isArray(final.items) ? final.items.filter((item: any) => item?.type === 'agentMessage') : undefined;
     if (!Array.isArray(messages) || messages.length !== 1) throw new Error('native_final_ambiguous');

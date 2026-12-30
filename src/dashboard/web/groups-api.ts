@@ -20,9 +20,10 @@ export interface GroupMemberBot extends GroupBot {
   agentModel?: string;
   agentReasoningEffort?: string;
   agentServiceTier?: string;
-  serialInput?: boolean;
+  serialInput?: import('../../core/group-serial-input.js').GroupSerialInput;
   idleClose?: import('../../core/group-idle-close.js').GroupIdleCloseSettings;
   replyMode?: import('./group-reply-mode.js').GroupReplyModeState;
+  groupChatPolicy?: import('../../services/group-chat-policy-store.js').ChatGroupChatPolicyState;
   defaultModels?: import('../../core/group-default-models.js').GroupDefaultModels;
   oncallChat?: { workingDir?: string } | null;
 }

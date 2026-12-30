@@ -10,6 +10,7 @@
  */
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { doubaoComposerState } from '../adapters/cli/doubao-screen.js';
+import { extractMessageContentForFingerprint, sanitizeClaudeInput } from '../adapters/cli/claude-code.js';
 import { classifyStuckPage } from '../utils/stuck-detector.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from './claude-transcript.js';
 import { parseTestMsEnv } from '../utils/timing.js';
@@ -19,6 +20,7 @@ export type SubmitFailureDiagnosisReason =
   | 'interactive_menu'  // 菜单/迁移/hooks review/确认框等键盘选择界面
   | 'session_locked'
   | 'draft_parked'      // 正文停在 composer，尚未提交
+  | 'unknown_command'    // Claude Code 本地拒绝了本轮斜杠命令
   | 'still_active'      // CLI 仍有持续活动证据（弱证据，只用于有限度静默，不用于下结论）
   | 'unknown';
 
@@ -28,6 +30,11 @@ export interface SubmitFailureDiagnosis {
   evidence: 'screen' | 'activity' | 'none';
   /** 命中的规则稳定 id（用于日志，禁止回传屏幕原文） */
   matched?: string;
+  /** unknown_command 命中的命令名，例如 `/help` */
+  command?: string;
+  /** Exact rejection block plus its occurrence, used to distinguish a stale
+   *  block from a later identical command rejection. */
+  rejectionKey?: string;
 }
 
 export interface SubmitFailureDiagnosisInput {
@@ -39,6 +46,19 @@ export interface SubmitFailureDiagnosisInput {
   cliId?: string;
   /** Exact input text submitted to the CLI, used to detect plain hook-mode drafts parked in Claude's composer. */
   submittedInput?: string;
+  /**
+   * Screen text captured immediately before this write. Only a rejection not
+   * already present in that baseline is attributable to this attempt.
+   * `null` means the baseline could not be established and the caller must fail
+   * closed (never classify an old same-name rejection as this submission).
+   * `undefined` leaves the check out for pure/classifier callers without a
+   * write baseline.
+   */
+  baselineScreen?: string | null;
+  /** Viewport geometry at baseline/current capture. Occurrence-only growth is
+   * trusted only when both are present and identical; missing sizes fail closed. */
+  baselineViewportSize?: { cols: number; rows: number } | null;
+  currentViewportSize?: { cols: number; rows: number } | null;
   nowMs?: number;                       // 测试注入
   activeWindowMs?: number;              // 默认 SUBMIT_FAILURE_ACTIVE_WINDOW_MS
 }
@@ -84,6 +104,222 @@ const DRAFT_PARKED_RULES: readonly ScreenRule[] = [
   // 真机反馈：3882 字停在 [Pasted Content N chars]
   { id: 'draft_parked:pasted_content', re: /\[\s*pasted content\s+\d+\s+chars?\s*\]/i },
 ];
+
+const CLAUDE_SUBMITTED_SLASH_COMMAND_RE = /^(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$)/;
+const CLAUDE_LEADING_MENTION_RE = /^(?:@[^\s@]+(?:\s+|$))+/;
+// Real rejection rows are either the column-0 bare `Unknown command:` line or
+// a TUI marker block (`∷`/`⎿`) which may itself be indented (real captures use
+// `  ⎿  Unknown command: /btw ...`), optionally followed by inline arguments.
+// A bare message with leading whitespace is assistant/prose indentation and
+// must not match; only marker rows may be indented.
+const CLAUDE_UNKNOWN_COMMAND_RE = /^(?:\s*(?:∷|⎿)\s*)?Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$).*$/i;
+// A composer top rule may carry the session title between horizontal runs.
+// Requiring both runs and at least three characters on the left keeps ordinary
+// prose from becoming a boundary; the bottom rule remains deliberately plain.
+const CLAUDE_SCREEN_RULE_RE = /^\s*(?:[─━═╌-]{3,}|[─━═╌-]{3,}[ \t]+\S[^\r\n]*?[ \t]+[─━═╌-]+)\s*$/;
+const CLAUDE_COMPOSER_CLOSING_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
+// Claude Code 2.1 right-aligns this static context hint above the composer.
+// Require indentation and an exact numeric token shape: a column-0 assistant
+// quotation, or prose that merely contains the hint, is not UI chrome.
+const CLAUDE_CONTEXT_CHROME_ROW_RE = /^[ \t]{2,}new task\? \/clear to save \d+(?:\.\d+)?[kKmM]? tokens[ \t]*$/;
+// Claude Code status/footer rows rendered below the composer's closing rule.
+// Anchored to the full row so a draft shaped like "bypass permissions on my
+// files" is not accepted as UI chrome.
+const CLAUDE_FOOTER_ROW_RE = /^\s*(?:[⏵⏵⏶⏷]+\s*)?(?:bypass permissions|auto mode|accept edits|plan mode|default|normal mode)\s+on(?:\s*\([^)]*\))?(?:\s*·\s*(?:← for agents|\d+\s+shells?))?\s*$|^\s*\?\s*for shortcuts\s*$|^\s*←\s*for agents\s*$|^\s*[⚠ⓘ◐◆✻✱✧].*$|^\s*(?:update|plugin|cache-keeper|mcp)\b.*$|^\s*git:[^\s]+(?:\s|$)/i;
+// The rejection is painted in the transcript region immediately above the
+// composer. Searching only the viewport tail prevents a command from an older
+// scrolled-up turn from being attributed to the current submission.
+const CLAUDE_UNKNOWN_COMMAND_TAIL_LINES = 24;
+
+function firstSubmittedClaudeSlashCommand(submittedInput: string): string | undefined {
+  // Use the same sanitized bytes the adapter writes (U+200B etc. are stripped
+  // from the edges), so invisible prefix characters cannot hide the command.
+  const content = sanitizeClaudeInput(
+    extractMessageContentForFingerprint(submittedInput, { unwrapPastedContent: false }),
+  );
+  for (const rawLine of content.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    // Foreign-bot handoffs can place an @mention on its own line or directly
+    // before the real slash command.
+    line = line.replace(CLAUDE_LEADING_MENTION_RE, '').trim();
+    if (!line) continue;
+    const match = CLAUDE_SUBMITTED_SLASH_COMMAND_RE.exec(line);
+    return match?.[1];
+  }
+  return undefined;
+}
+
+/** The latest rejection must still be the last transcript block above the
+ *  final, empty composer. The composer is the last `❯` prompt in the viewport:
+ *  transcript echoes of submitted commands appear earlier and carry text. A
+ *  missing composer, a non-empty prompt/draft continuation, or any later
+ *  transcript output fails closed instead of being mistaken for the tail. */
+function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number, viewportCols?: number): boolean {
+  let promptIndex = -1;
+  for (let i = rows.length - 1; i > matchIndex; i -= 1) {
+    if (/^❯/.test(rows[i].trim())) {
+      promptIndex = i;
+      break;
+    }
+  }
+  // The composer is not visible in the capture; it cannot be confirmed as the
+  // tail, so do not attribute the rejection to this attempt.
+  if (promptIndex < 0) return false;
+
+  let blockClosed = false;
+  for (let i = matchIndex + 1; i < promptIndex; i += 1) {
+    const row = rows[i].trim();
+    if (!row) continue;
+    if (CLAUDE_SCREEN_RULE_RE.test(row)) {
+      blockClosed = true;
+      continue;
+    }
+    // This static hint belongs to the composer chrome above its top rule. It
+    // is never accepted after the rejection block closes, where it could be a
+    // newer assistant response instead.
+    if (!blockClosed && CLAUDE_CONTEXT_CHROME_ROW_RE.test(rows[i])) continue;
+    // `∷`/`⎿` lines are the rejection block's own continuations only before its
+    // closing rule; after a separator they would be a newer output block.
+    // An unmarked indented row is a wrap candidate only when the previous visual
+    // row reaches the viewport width. Ordinary indented output is not a wrap.
+    if (!blockClosed && /^❯/.test(row)) return false;
+    const previousRow = rows[i - 1] ?? '';
+    const wrappedAtViewport = typeof viewportCols === 'number' && viewportCols > 0
+      && previousRow.length >= viewportCols;
+    if (!blockClosed && (row.startsWith('∷') || row.startsWith('⎿')
+      || row.startsWith('Args from unknown skill:')
+      || (/^[ \t]/.test(rows[i]) && wrappedAtViewport))) continue;
+    // Any other row is later transcript output or a non-empty ❯ echo.
+    return false;
+  }
+
+  // The composer prompt itself must be empty.
+  if (!/^❯\s*$/.test(rows[promptIndex].trim())) return false;
+
+  // Lines after the prompt are the multi-line composer body until its single
+  // closing rule, then the footer. Any non-empty body line is draft
+  // continuation; footer rows are accepted only after that rule and must match
+  // a known status shape. More than one rule after the prompt means a rule-shaped
+  // draft line is indistinguishable from the box boundary — fail closed.
+  let closingRules = 0;
+  for (let i = promptIndex + 1; i < rows.length; i += 1) {
+    const row = rows[i].trim();
+    if (!row) continue;
+    if (CLAUDE_COMPOSER_CLOSING_RULE_RE.test(row)) {
+      closingRules += 1;
+      continue;
+    }
+    if (closingRules === 0) return false;
+    if (CLAUDE_FOOTER_ROW_RE.test(row)) continue;
+    return false;
+  }
+  // The composer box must be closed by exactly one rule after the prompt;
+  // without it the capture cannot prove the following lines are footer rather
+  // than draft body.
+  return closingRules === 1;
+}
+
+/** Exact command names and occurrence counts rejected in a screen. */
+function rejectedCommandCounts(rows: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const match = CLAUDE_UNKNOWN_COMMAND_RE.exec(row);
+    if (match) counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function rejectedCommandCount(rows: readonly string[], command: string): number {
+  return rejectedCommandCounts(rows).get(command) ?? 0;
+}
+
+function latestRejectedCommandIndex(rows: readonly string[], command: string): number {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const match = CLAUDE_UNKNOWN_COMMAND_RE.exec(rows[i]);
+    if (match && match[1] === command) return i;
+  }
+  return -1;
+}
+
+/** Stable identity of one rejection block, including args/continuation text.
+ * The occurrence distinguishes a later identical block from the one already
+ * observed; the body distinguishes a new rejection with different arguments. */
+function rejectionBlockContentKey(rows: readonly string[], matchIndex: number): string {
+  const parts = [rows[matchIndex].trim()];
+  for (let i = matchIndex + 1; i < rows.length; i += 1) {
+    const row = rows[i].trim();
+    if (CLAUDE_SCREEN_RULE_RE.test(row)) break;
+    if (!row) continue;
+    if (/^❯/.test(row)) break;
+    // Token counts and the presence of this static hint change while the TUI
+    // repaints; they are not part of the rejection's logical identity.
+    if (CLAUDE_CONTEXT_CHROME_ROW_RE.test(rows[i])) continue;
+    parts.push(row);
+  }
+  // Compare the logical block, not viewport rows: a terminal resize may join or
+  // split the same text. Whitespace-only differences are deliberately not new
+  // evidence, while changed argument content still changes the key.
+  return parts.join('\n').replace(/\s+/g, '');
+}
+
+function rejectionBlockKey(rows: readonly string[], matchIndex: number, occurrence: number): string {
+  return `${occurrence}:${rejectionBlockContentKey(rows, matchIndex)}`;
+}
+
+/** Claude Code rejects an unknown slash command locally without adding the
+ *  normal user record. Match only the latest rejection in the visible tail,
+ *  require it to name the command actually submitted, and prove an additional
+ *  occurrence relative to the pre-write screen baseline. Without a baseline the
+ *  worker fails closed; pure callers may omit it. */
+function claudeUnknownCommandMatch(
+  screen: string,
+  submittedInput: string | undefined,
+  baselineScreen: string | null | undefined,
+  occurrenceEvidenceAllowed: boolean,
+  viewportCols?: number,
+): { command: string; rejectionKey: string } | undefined {
+  if (!submittedInput) return undefined;
+  const command = firstSubmittedClaudeSlashCommand(submittedInput);
+  if (!command) return undefined;
+  const rows = screen.split(/\r?\n/);
+  const tailStart = Math.max(0, rows.length - CLAUDE_UNKNOWN_COMMAND_TAIL_LINES);
+  let latestIndex = -1;
+  let latestCommand: string | undefined;
+  for (let i = tailStart; i < rows.length; i += 1) {
+    const match = CLAUDE_UNKNOWN_COMMAND_RE.exec(rows[i]);
+    if (match) {
+      latestIndex = i;
+      latestCommand = match[1];
+    }
+  }
+  if (latestCommand !== command || latestIndex < 0) return undefined;
+  // No usable pre-write baseline: a same-name rejection already on screen may
+  // belong to an earlier attempt whose identical retry was actually accepted.
+  if (baselineScreen === null) return undefined;
+  const now = rejectedCommandCount(rows, command);
+  const rejectionKey = rejectionBlockKey(rows, latestIndex, now);
+  const contentKey = rejectionBlockContentKey(rows, latestIndex);
+  if (typeof baselineScreen === 'string') {
+    const baselineRows = stripAnsiScreenText(baselineScreen).split(/\r?\n/);
+    const before = rejectedCommandCount(baselineRows, command);
+    if (now < before) return undefined;
+    const baselineIndex = latestRejectedCommandIndex(baselineRows, command);
+    const baselineContentKey = baselineIndex >= 0
+      ? rejectionBlockContentKey(baselineRows, baselineIndex)
+      : undefined;
+    const unchangedLogicalBlock = baselineContentKey === contentKey;
+    // Equal count and equal logical content is old history, even if its row moved.
+    // A row change alone can be scrolling, so it cannot manufacture new evidence.
+    if (now === before && unchangedLogicalBlock) return undefined;
+    // Occurrence-only growth is not proof after a viewport geometry change:
+    // older history may simply have become visible. Require a stable viewport
+    // before treating an otherwise unchanged block as a new occurrence.
+    if (now > before && unchangedLogicalBlock && !occurrenceEvidenceAllowed) return undefined;
+  }
+  if (!rejectionIsAtComposerTail(rows, latestIndex, viewportCols)) return undefined;
+  return { command, rejectionKey };
+}
 
 function matchScreenRule(rules: readonly ScreenRule[], screen: string): string | undefined {
   for (const rule of rules) {
@@ -177,6 +413,24 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
   if (input.cliId === 'doubao' && doubaoComposerState(screen) === 'draft') {
     return { reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:doubao_composer' };
   }
+  if (input.cliId === 'claude-code') {
+    const occurrenceEvidenceAllowed = !!input.baselineViewportSize && !!input.currentViewportSize
+      && input.baselineViewportSize.cols === input.currentViewportSize.cols
+      && input.baselineViewportSize.rows === input.currentViewportSize.rows;
+    const unknownCommand = claudeUnknownCommandMatch(
+      screen, input.submittedInput, input.baselineScreen, occurrenceEvidenceAllowed,
+      input.currentViewportSize?.cols,
+    );
+    if (unknownCommand) {
+      return {
+        reason: 'unknown_command',
+        evidence: 'screen',
+        matched: 'unknown_command:claude_code',
+        command: unknownCommand.command,
+        rejectionKey: unknownCommand.rejectionKey,
+      };
+    }
+  }
 
   const nowMs = input.nowMs ?? Date.now();
   const activeWindowMs = input.activeWindowMs ?? SUBMIT_FAILURE_ACTIVE_WINDOW_MS;
@@ -235,6 +489,10 @@ export interface BackendSubmitFailureInput {
   cliId?: string;
   /** Submitted CLI input text for plain hook-mode composer draft detection. */
   submittedInput?: string;
+  /** Pre-write screen baseline; see SubmitFailureDiagnosisInput. */
+  baselineScreen?: string | null;
+  baselineViewportSize?: { cols: number; rows: number } | null;
+  currentViewportSize?: { cols: number; rows: number } | null;
   lastActivityAtMs?: number;
   nowMs?: number;
   activeWindowMs?: number;
@@ -248,6 +506,9 @@ export function diagnoseBackendSubmitFailure(input: BackendSubmitFailureInput): 
     cliId: input.cliId,
     screenText: input.backendType === 'zmx' ? '' : input.capturedScreenText,
     submittedInput: input.submittedInput,
+    baselineScreen: input.baselineScreen,
+    baselineViewportSize: input.baselineViewportSize,
+    currentViewportSize: input.currentViewportSize,
     lastActivityAtMs: input.lastActivityAtMs,
     nowMs: input.nowMs,
     activeWindowMs: input.activeWindowMs,
@@ -348,6 +609,7 @@ export function shouldWaitThroughBusyTurn(state: {
   if (state.diagnosisReason === 'logged_out') return false;
   if (state.diagnosisReason === 'interactive_menu') return false;
   if (state.diagnosisReason === 'session_locked') return false;
+  if (state.diagnosisReason === 'unknown_command') return false;
   return state.waitsSoFar < (state.maxWaits ?? SUBMIT_BUSY_TURN_MAX_WAITS);
 }
 

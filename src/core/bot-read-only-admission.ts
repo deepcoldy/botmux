@@ -15,11 +15,16 @@ export interface BotReadOnlyTurnDecision {
  * system turns all stay on the restricted lane. */
 export function botReadOnlyTurnDecision(input: {
   sandbox: unknown;
+  guestToolPolicy?: unknown;
   strictOwnerOpenId?: string;
   senderOpenId?: string;
   senderType?: string;
 }): BotReadOnlyTurnDecision | undefined {
-  if (input.sandbox !== 'readonly') return undefined;
+  // Raw historical Session rows may still carry the retired value even though
+  // BotConfig itself is normalized at load. Never let that row bypass the floor.
+  if (input.sandbox !== 'readonly'
+      && input.guestToolPolicy !== 'readonly'
+      && input.guestToolPolicy !== 'tiered') return undefined;
   const ownerExempt = input.senderType === 'user'
     && !!input.senderOpenId
     && !!input.strictOwnerOpenId
@@ -55,11 +60,21 @@ export function freezeBotReadOnlySessionPolicy(
     substituteTranscriptDelivery?: boolean;
   },
   decision: BotReadOnlyTurnDecision | undefined,
+  turnTrust?: {
+    external: boolean;
+    trust: 'internal' | 'external' | 'unknown';
+    /** Authenticated bridge evidence is frozen on the marker so the worker
+     * never re-probes a human chat the Bot is not a member of. */
+    source?: 'im-user-bridge';
+  },
 ): void {
   if (!decision) return;
   session.readOnlySessionLane = decision.lane;
   if (decision.readOnly) {
-    session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+    session.substituteReadOnly = {
+      schemaVersion: 1,
+      ...(turnTrust ?? { external: false, trust: 'internal' as const }),
+    };
     session.substituteTranscriptDelivery = true;
   }
 }

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AutoStartControls,
+  BOT_PROFILE_SHARED_PARTS,
   BotDefaultsCard,
   BotDescriptionControl,
   OwnerGroupFollowControls,
@@ -112,6 +113,7 @@ import {
 } from '../src/dashboard/web/bot-defaults-payload.js';
 import { findBotDefaultsSection, type BotDefaultsRow, type CliOptionsState } from '../src/dashboard/web/bot-defaults.js';
 import { botProfileCapabilities } from '../src/dashboard/web/providers/profile.js';
+import { t } from '../src/dashboard/web/ui.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT } from '../src/services/oncall-improvement/review-prompt.js';
 import type { OncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 
@@ -138,6 +140,68 @@ afterEach(async () => {
   }
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe('Sandbox path text editor', () => {
+  it('rejects the first malformed rule instead of returning a partial policy', () => {
+    for (const rule of ['deny-/work/secret', 'deny  ', 'unknown /work/secret', 'rw:/work']) {
+      expect(textToTiers(`# example\r\n\r\nrw /work\r\n${rule}\r\nro /docs`)).toEqual({ invalidLine: 4 });
+    }
+    expect(textToTiers('\t# intentionally empty\n')).toEqual({ readWrite: [], readOnly: [], deny: [] });
+  });
+
+  it('keeps invalid text out of the preview, tree and PUT until the line is corrected', async () => {
+    const writes: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/fs/list') return Response.json({ ok: true, entries: [] });
+      const sandboxPaths = JSON.parse(String(init?.body));
+      writes.push({ url, method: init?.method, sandboxPaths });
+      return Response.json({ ok: true, sandboxPaths });
+    }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const patchBot = vi.fn();
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.SandboxPathsSection, {
+        bot: { larkAppId: 'cli_demo', sandboxPaths: { readWrite: [], readOnly: [], deny: ['/old'] } }, patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+    const { root } = renderer;
+    const toggle = (key: string) => root.findByProps({ children: t(key) });
+    const save = () => root.findByProps({ 'data-action': 'save-sandbox-paths' });
+    const input = () => root.findByProps({ 'data-field': 'sandbox-paths-text' });
+    const edit = async (value: string) => {
+      await act(async () => { input().props.onChange({ target: { value } }); });
+    };
+    await act(async () => { toggle('botDefaults.sbxPathsTextMode').props.onClick(); });
+    await act(async () => {
+      root.findByProps({ 'data-field': 'sandbox-path-test' }).props.onChange({ target: { value: '/work/secret' } });
+    });
+    await edit('rw /work');
+    expect(root.findAllByProps({ 'data-test-access': 'readWrite' })).toHaveLength(1);
+    const broken = 'rw /work\ndeny-/work/secret';
+    await edit(broken);
+    // Even a programmatic invocation of the disabled action must not send a partial PUT.
+    await act(async () => { save().props.onClick(); });
+    expect(writes).toEqual([]);
+    expect(patchBot).not.toHaveBeenCalled();
+    expect(input().props.value).toBe(broken);
+    expect(input().props['aria-invalid']).toBe(true);
+    expect(root.findByProps({ role: 'alert' }).props.id).toBe(input().props['aria-describedby']);
+    expect(save().props.disabled).toBe(true);
+    expect(toggle('botDefaults.sbxPathsTreeMode').props.disabled).toBe(true);
+    expect(root.findAllByProps({ 'data-test-access': 'readWrite' })).toHaveLength(0);
+
+    await edit('rw /work\nDENY:\t/work/secret\nreadOnly /shared docs');
+    expect(root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+    expect(root.findAllByProps({ 'data-test-access': 'deny' })).toHaveLength(1);
+    expect(save().props.disabled).toBe(false);
+    await act(async () => { toggle('botDefaults.sbxPathsTreeMode').props.onClick(); });
+    await act(async () => { save().props.onClick(); });
+    const sandboxPaths = { readWrite: ['/work'], readOnly: ['/shared docs'], deny: ['/work/secret'] };
+    expect(writes).toEqual([{ url: '/api/bots/cli_demo/sandbox-paths', method: 'PUT', sandboxPaths }]);
+    expect(patchBot).toHaveBeenCalledWith('cli_demo', { sandboxPaths });
+  });
 });
 
 describe('readOnlyToolSupportForCli', () => {
@@ -452,6 +516,52 @@ describe('BotDescriptionControl deferred GET /description & synthetic event safe
   });
 });
 
+describe('integer settings', () => {
+  it.each(['9007199254740992', '9007199254740993', '9'.repeat(400)])('rejects unsafe integer input %#', value => {
+    expect([positiveIntegerOrNull(value), nonNegativeInteger(value, 50)]).toEqual(['invalid', null]);
+  });
+
+  it('accepts the largest safe integer', () => {
+    expect(positiveIntegerOrNull('9007199254740991')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(nonNegativeInteger('9007199254740991', 50)).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it.each([
+    ['maxLiveWorkers', 'save-session-cap'],
+    ['idleSuspendMinutes', 'save-idle-ttl'],
+    ['summaryLimit', 'save-summary-trigger'],
+    ['summarySinceHours', 'save-summary-trigger'],
+  ])('does not reset %s when the browser reports badInput with an empty value', async (name, action) => {
+    const request = vi.fn(async (_url: string, _init: RequestInit) => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+    vi.stubGlobal('fetch', request);
+    const validity = { badInput: true };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotDefaultsCard, {
+        bot: { larkAppId: 'cli_test', cliId: 'codex', maxLiveWorkers: 7, idleSuspendMinutes: 15 },
+        bots: [], cliState: CLI_STATE, activeTab: 'sessions', patchBot: vi.fn(),
+        brandEnabled: false, onTabChange: vi.fn(), onLocate: vi.fn(),
+        filterQuery: '', onFilterQuery: vi.fn(), modifiedOnly: false, onModifiedOnly: vi.fn(), onClearFilter: vi.fn(),
+      }), {
+        createNodeMock: el => (el.props as { 'data-input'?: string })['data-input'] === name ? { validity } : null,
+      });
+    });
+    activeRenderers.push(renderer);
+    const field = renderer.root.findByProps({ 'data-input': name });
+    const button = renderer.root.findByProps({ 'data-action': action });
+    act(() => field.props.onChange({ currentTarget: { value: '' } }));
+    request.mockClear();
+    await act(async () => button.props.onClick());
+    expect(request).not.toHaveBeenCalled();
+    // Deleting the invalid text also produces ''. The next save is intentional.
+    validity.badInput = false;
+    await act(async () => button.props.onClick());
+    expect(request).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(request.mock.calls[0]![1].body));
+    expect(body).toEqual(action === 'save-summary-trigger' ? { limit: 50, sinceHours: 24 } : { [name]: null });
+  });
+});
+
 describe('bot-defaults-model pure helpers', () => {
   it('resolves CLI selection keys for reasoning effort & runtime draft normalization', () => {
     expect(selectedAgentCliId('codex')).toBe('codex');
@@ -561,6 +671,7 @@ describe('bot-defaults-model pure helpers', () => {
       '-   ~/work/docs/secret',
       'readWrite ~/work/docs/secret',
     ].join('\n'));
+    if ('invalidLine' in parsed) throw new Error(`unexpected invalid line ${parsed.invalidLine}`);
     expect(parsed).toEqual({
       readWrite: ['~/work', '~/work/docs/secret'],
       readOnly: ['~/work/docs'],
@@ -719,7 +830,8 @@ describe('bot-defaults-model pure helpers', () => {
 
 describe('bot-defaults-payload serialization, diffing & Oncall builders', () => {
   it('serializes overlapping and companion card-pref lanes while allowing disjoint lanes in parallel', async () => {
-    expect(cardPrefRequestFields({ replyCardMode: 'classic' })).toEqual(['disableStreamingCard', 'replyCardMode']);
+    expect(cardPrefRequestFields({ replyCardMode: 'classic' })).toEqual(['cotEnabled', 'disableStreamingCard', 'replyCardMode']);
+    expect(cardPrefRequestFields({ adaptiveReplies: true })).toEqual(['adaptiveReplies', 'cotEnabled']);
     expect(cardPrefRequestFields({ codexBrowser: true })).toEqual(['codexBrowser', 'codexBrowserAutoApproveOrigins']);
 
     const queues = new Map<string, Promise<void>>();

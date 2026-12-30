@@ -53,6 +53,7 @@ import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
+import { trackOpeningRoute } from './opening-route.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -82,7 +83,11 @@ import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
+import { resolveGroupAwareDefaultSettings } from './session-model.js';
+import type { GroupModelSettings } from './group-default-models.js';
 import { selectEntryAgent } from './entry-agent.js';
+import { rememberAskAnswerTurn } from './ask-answer-turn.js';
+import type { AskCardClick } from './ask-broker.js';
 import { resolveEntryAgent } from './resolve-entry-agent.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
@@ -149,6 +154,9 @@ export interface TriggerSessionInternalOptions {
    * checks and write-ahead hook. False denies access, a failed lookup defers. */
   recheckBeforeDispatch?: () => Promise<boolean>;
   stableTurnId?: string;
+  /** The verified card click this turn hands back (daemon ask continuation
+   *  only), kept per turn for schedule creation. */
+  cardClick?: AskCardClick;
   /** Trusted dashboard listener execution; never accepted from the public trigger API. */
   messageListenerRun?: import('./message-listener-silence.js').SilentMessageListenerRun;
   messageListenerExecution?: import('../services/message-listener-identity.js').MessageListenerExecution;
@@ -1382,6 +1390,7 @@ async function triggerSessionTurnAdmitted(
 function resolveTriggerOpeningAgent(
   rule: ConnectorAgent | undefined, chatId: string | undefined,
   bot: ReturnType<typeof getBot>['config'], options: TriggerRequest['options'],
+  scope: 'thread' | 'chat',
 ) {
   let cliLaunchSnapshot;
   try {
@@ -1399,8 +1408,19 @@ function resolveTriggerOpeningAgent(
   }
   const openingCliId = cliLaunchSnapshot?.cliId ?? bot.cliId;
   const acceptsTaskOverride = allowsTaskModelOverride(openingCliId);
-  const defaultModel = cliLaunchSnapshot ? cliLaunchSnapshot.model ?? undefined : bot.model;
-  const defaultEffort = cliLaunchSnapshot ? cliLaunchSnapshot.reasoningEffort ?? undefined : bot.reasoningEffort;
+  const snapshotDefaultModel = cliLaunchSnapshot ? cliLaunchSnapshot.model ?? undefined : bot.model;
+  // Entry-Agent defaults outrank group defaults at launch. Other fresh trigger
+  // sessions inherit BOTH parts of the group snapshot before bot defaults.
+  const groupDefaults: GroupModelSettings = cliLaunchSnapshot?.entryAgent ? {} : resolveGroupAwareDefaultSettings(bot, {
+    chatId,
+    scope,
+    chatType: chatId ? 'group' : 'p2p',
+  }, openingCliId);
+  const defaultModel = cliLaunchSnapshot?.entryAgent
+    ? snapshotDefaultModel : groupDefaults.model ?? snapshotDefaultModel;
+  const defaultEffort = cliLaunchSnapshot
+    ? cliLaunchSnapshot.reasoningEffort ?? (cliLaunchSnapshot.entryAgent ? undefined : groupDefaults.reasoningEffort)
+    : groupDefaults.reasoningEffort ?? bot.reasoningEffort;
   const effectiveModel = typeof options?.model === 'string' && options.model.trim()
     ? options.model.trim()
     : defaultModel;
@@ -1431,6 +1451,9 @@ async function dispatchSessionTurn(
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   const headlessOrigin = deps.headlessOrigin;
   rememberTriggerTurn(triggerId, req.source.type);
+  if (internal?.cardClick && req.target.sessionId) {
+    rememberAskAnswerTurn(triggerId, { larkAppId: deps.larkAppId, sessionId: req.target.sessionId, ...internal.cardClick });
+  }
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
   if (isHumanReplyCardTriggerRequest(req, triggerId, {
     verifiedUserWebhook: deps.verifiedUserWebhook,
@@ -2813,7 +2836,7 @@ async function dispatchSessionTurn(
   let seededOpening: ReturnType<typeof resolveTriggerOpeningAgent> | undefined;
   if (shouldOpenOwnTopic && topicMessage !== null) {
     if (deps.connectorAgent?.kind !== 'weighted') {
-      seededOpening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
+      seededOpening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options, 'thread');
       if (seededOpening.kind === 'invalid') return { ok: false, errorCode: 'bad_request', error: seededOpening.error };
     }
     anchor = await sendMessage(larkAppId, chatId, topicMessage);
@@ -2877,7 +2900,9 @@ async function dispatchSessionTurn(
     } : undefined, internal?.authenticatedCreator?.evidenceId ?? triggerId, 'listener_history');
     // source=http already freezes an unknown birth. Do not widen the legacy
     // constructor wire with redundant flags or undefined internal fields.
-    const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
+    // Revalidate after any seed-send wait: the pre-seed check is only a fast
+    // failure, while this final config is the one createSession snapshots.
+    const opening = resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options, scope);
     if (opening.kind === 'invalid') return opening;
     if (admissionExpired()) {
       return { kind: 'denied' as const, response: {
@@ -3273,13 +3298,14 @@ async function dispatchSessionTurn(
   }
   rememberInput(newDs, prompt, promptInput);
 
+  const openingRoute = trackOpeningRoute(newDs);
   const releaseInitialReservation = (): void => {
-    newDs.initialStartPending = false;
     newDs.pendingPrompt = undefined;
     newDs.pendingPromptEnqueuedAt = undefined;
     newDs.pendingCodexAppText = undefined;
     newDs.pendingCodexAppApplicationContext = undefined;
     newDs.pendingCodexAppMessageContext = undefined;
+    openingRoute.release();
   };
 
   // Idempotency claim (fresh async virtual only — validator guarantees this is
@@ -3367,9 +3393,9 @@ async function dispatchSessionTurn(
         try {
           const dispatchAttempt = prepareStableDispatch(newDs, true);
           armFinalOutputSuppression(newDs, dispatchAttempt);
-          forkWorker(newDs, promptInput, dispatchAttempt === undefined
+          openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
             ? triggerId
-            : { turnId: triggerId, dispatchAttempt });
+            : { turnId: triggerId, dispatchAttempt }, options));
           releaseInitialReservation();
         } catch (err) {
           waitDispatchThrew = true;
@@ -3504,7 +3530,8 @@ async function dispatchSessionTurn(
             if (value === 'rejected') admission.options.onDeferredLaunchFailed?.(triggerId);
           },
         } : admission.options;
-        const accepted = forkWorker(newDs, promptInput, forkArg, options);
+        const accepted = openingRoute.fork(
+          observed => forkWorker(newDs, promptInput, forkArg, observed), options);
         if (nativeSchedule && !accepted) admission.options.onDeferredLaunchFailed?.(triggerId);
       };
       // A slow reservation or lease write can outlive the request too. Use
@@ -3582,19 +3609,19 @@ async function dispatchSessionTurn(
     if (stableTurnId) {
       const dispatchAttempt = prepareStableDispatch(newDs, true);
       armFinalOutputSuppression(newDs, dispatchAttempt);
-      forkWorker(newDs, promptInput, dispatchAttempt === undefined
+      openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
         ? triggerId
-        : { turnId: triggerId, dispatchAttempt });
+        : { turnId: triggerId, dispatchAttempt }, options));
       releaseInitialReservation();
     }
     else if (loudTurnId) {
       prepareTriggerPresentation(newDs, true);
       armLoudFinalSuppression(newDs);
-      forkWorker(newDs, promptInput, loudTurnId);
+      openingRoute.fork(options => forkWorker(newDs, promptInput, loudTurnId, options));
       releaseInitialReservation();
     }
     else {
-      forkWorker(newDs, promptInput, triggerId);
+      openingRoute.fork(options => forkWorker(newDs, promptInput, triggerId, options));
       releaseInitialReservation();
     }
   } catch (err) {

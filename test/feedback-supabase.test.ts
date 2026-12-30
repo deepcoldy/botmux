@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from '../src/services/feedback-storage-types.js';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -40,6 +41,19 @@ describe('Supabase feedback storage', () => {
     const storage = await openSupabaseFeedbackStorage(fixtureData.dataDir, fixtureData.target, 'installation-id', fixtureData.fetcher);
     expect(await storage.store.getResponse('missing')).toBeUndefined();
     expect(fixtureData.requests.map(request => request.body.p_operation)).toEqual(['migration_status', 'getResponse']);
+    await storage.store.close();
+  });
+  it.each([
+    { label: 'a pre-capability RPC', advertised: undefined, expected: [] },
+    { label: 'a footer-capable RPC', advertised: [FEEDBACK_FOOTER_PLACEMENT_CAPABILITY], expected: [FEEDBACK_FOOTER_PLACEMENT_CAPABILITY] },
+    { label: 'a malformed capability response', advertised: { footer: true }, expected: [] },
+  ])('reads capabilities from $label without guessing support', async ({ advertised, expected }) => {
+    const fixtureData = await fixture(operation => new Response(JSON.stringify({ version: 1, result: operation === 'migration_status'
+      ? { version: 1, instance_id: 'installation-id', state: 'active', ...(advertised !== undefined ? { capabilities: advertised } : {}) }
+      : null }), { headers: { 'content-type': 'application/json' } }));
+    const { openSupabaseFeedbackStorage } = await import('../src/services/feedback-supabase-store.js');
+    const storage = await openSupabaseFeedbackStorage(fixtureData.dataDir, fixtureData.target, 'installation-id', fixtureData.fetcher);
+    expect(storage.capabilities).toEqual(expected);
     await storage.store.close();
   });
   it.each([

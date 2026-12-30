@@ -240,14 +240,16 @@ export function positiveIntegerOrNull(raw: string): number | null | 'invalid' {
   const value = raw.trim();
   if (!value) return null;
   if (!/^[1-9]\d*$/.test(value)) return 'invalid';
-  return Number(value);
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : 'invalid';
 }
 
 export function nonNegativeInteger(raw: string, fallback: number): number | null {
   const value = raw.trim();
   if (value === '') return fallback;
   if (!/^(0|[1-9]\d*)$/.test(value)) return null;
-  return Number(value);
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : null;
 }
 
 export function brandStateLabel(brand: string | null, tr: TranslatorFn): string {
@@ -571,6 +573,7 @@ export function agentAdvancedModifiedCount(bot: BotDefaultsRow): number {
     bot.cliRuntime || bot.cliPathOverride,
     bot.wrapperCli || bot.cliLaunchMode,
     bot.cliConfigDir,
+    bot.cliId === 'codex' && bot.codexAdoptHistoryDir,
     bot.modelBackendVariant != null,
     bot.dshRuntime === 'tui',
     bot.qoderPermissionMode != null,
@@ -797,19 +800,22 @@ export function tiersToText(t: SandboxTiers): string {
 }
 
 /** Parse the copy-paste text form back into tiers. Tolerates `rw`/`readWrite`,
- *  `ro`/`readOnly`, `deny`/`-`; blank lines and `#` comments are ignored. */
-export function textToTiers(text: string): SandboxTiers {
+ *  `ro`/`readOnly`, `deny`/`-`; blank lines and `#` comments are ignored.
+ *  Reject the entire draft on a malformed line: skipping a deny rule can
+ *  expose a subtree of a writable directory. */
+export function textToTiers(text: string): SandboxTiers | { invalidLine: number } {
   const t = emptyTiers();
-  for (const raw of text.split('\n')) {
+  for (const [index, raw] of text.split('\n').entries()) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const m = /^(\S+)\s+(.+)$/.exec(line);
-    if (!m) continue;
+    if (!m) return { invalidLine: index + 1 };
     const tag = m[1].toLowerCase();
     const path = m[2].trim();
     if (tag === 'rw' || tag === 'readwrite' || tag === 'rw:') t.readWrite.push(path);
     else if (tag === 'ro' || tag === 'readonly' || tag === 'ro:') t.readOnly.push(path);
     else if (tag === 'deny' || tag === '-' || tag === 'deny:') t.deny.push(path);
+    else return { invalidLine: index + 1 };
   }
   return t;
 }

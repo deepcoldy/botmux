@@ -3,8 +3,11 @@ import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteDutyActive,
+  isPersonalSubstituteOwnerIdentityMatchesAnyTarget,
+  isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
+  personalSubstituteOwnerIdentityConflict,
   personalSubstituteTrustAdmission,
   personalSubstituteTargetIsCurrent,
   type EffectivePersonalSubstituteMode,
@@ -47,13 +50,58 @@ function gate(patch: Partial<PersonalSubstituteGateInput> = {}) {
   });
 }
 
+function dmMode(patch: Partial<PersonalSubstituteGlobalConfig> = {}): EffectivePersonalSubstituteMode {
+  return mode({ transport: 'platform', inboundTransport: 'plugin', enableDm: true, ...patch });
+}
+
+function dmGate(patch: Partial<PersonalSubstituteGateInput> = {}) {
+  const chatId = patch.chatId ?? 'oc_dm';
+  const sender = { openId: 'ou_sender', senderType: 'user', isSelf: false, ...patch.sender };
+  return gate({
+    targetMentioned: false,
+    ...patch,
+    mode: patch.mode ?? dmMode(),
+    chatType: 'p2p',
+    chatId,
+    sender,
+    bridge: patch.bridge ?? {
+      external: false,
+      chatMode: 'direct',
+      p2pPeer: { chatId, peerOpenId: sender.openId, isExternal: false, isOwnerSelfChat: false },
+    },
+  });
+}
+
 describe('personal substitute target identity revalidation', () => {
+  const aliasTarget = [{ openId: 'ou_owner', userId: 'u_owner' }];
+
   it('requires a current stable identifier and never matches by display name', () => {
     const targets = [{ openId: 'ou_new', name: 'Owner' }, { unionId: 'on_union' }];
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_new', name: 'Old label' }, targets)).toBe(true);
     expect(personalSubstituteTargetIsCurrent({ openId: 'ou_old', name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ name: 'Owner' }, targets)).toBe(false);
     expect(personalSubstituteTargetIsCurrent({ unionId: 'on_union' }, targets)).toBe(true);
+  });
+  it('applies ignored sender IDs to an alias-only owner identity', () => {
+    const ignoredMode = mode({ targets: aliasTarget, ignoredSenderOpenIds: ['ou_owner'] });
+    expect(evaluatePersonalSubstituteGate({
+      mode: ignoredMode,
+      chatType: 'group',
+      chatId: 'oc_group',
+      sender: { senderType: 'user', userId: 'u_owner' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: { nativeGroup: true, external: false, chatMode: 'group' },
+    })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
+  it('recognizes owner send signatures for an alias-only identity', () => {
+    const signedMode = mode({ targets: aliasTarget, ownerSendSignature: 'AI signature' });
+    expect(isSignedPersonalSubstituteMessage(
+      signedMode,
+      { senderType: 'user', userId: 'u_owner' },
+      'answer\n\nAI signature',
+    )).toBe(true);
   });
 });
 
@@ -107,6 +155,33 @@ describe('personal substitute cross-Bot composition', () => {
     const result = composeEffectiveSubstituteMode('cli_target', { ...legacy, targets: [] }, personal({ targets: [] }));
     expect(result?.replyAsOwner).toBe(false);
     expect(result?.personalSubstitute).toBeUndefined();
+  });
+
+  it('pins disclosure to none for the global personal policy instead of inheriting legacy prefix', () => {
+    const legacyWithPrefix = { ...legacy, disclosure: 'prefix' as const };
+    const selected = composeEffectiveSubstituteMode(
+      'cli_target', legacyWithPrefix, personal({ ownerSendSignature: '' }),
+    ) as EffectivePersonalSubstituteMode;
+    expect(selected.disclosure).toBe('none');
+    expect(selected.ownerSendSignature).toBe('');
+
+    // A non-empty signature is passed through unchanged as well.
+    const signed = composeEffectiveSubstituteMode(
+      'cli_target', legacyWithPrefix, personal({ ownerSendSignature: '— AI' }),
+    ) as EffectivePersonalSubstituteMode;
+    expect(signed.disclosure).toBe('none');
+    expect(signed.ownerSendSignature).toBe('— AI');
+  });
+
+  it('leaves the legacy per-bot disclosure untouched while the global block is off', () => {
+    for (const disclosure of ['prefix', 'none'] as const) {
+      const legacyWithDisclosure = { ...legacy, disclosure };
+      expect(composeEffectiveSubstituteMode('cli_a', legacyWithDisclosure, undefined))
+        .toBe(legacyWithDisclosure);
+      expect(composeEffectiveSubstituteMode(
+        'cli_a', legacyWithDisclosure, { enabled: false, targetBotAppId: 'cli_target' },
+      )).toBe(legacyWithDisclosure);
+    }
   });
 });
 
@@ -168,6 +243,112 @@ describe('personal substitute trigger gate', () => {
       mode: mode({ ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false }),
       ...presence,
     }).reason).toBe('owner_presence_pause');
+  });
+
+  it('excludes the current native-group message from its own presence window on revalidation', () => {
+    const pausedMode = mode({
+      ownerPresencePauseMinutes: 30,
+      explicitPrefixBypassesPresencePause: false,
+    });
+    const bridge = {
+      nativeGroup: true as const,
+      external: false,
+      chatMode: 'group' as const,
+      selfPresence: { at: NOW, previous: undefined },
+    };
+    expect(gate({
+      mode: pausedMode,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      ownerSpokeAt: NOW,
+      bridge,
+    })).toMatchObject({ ok: true });
+
+    const olderPresence = { ...bridge, selfPresence: { at: NOW, previous: NOW - 60_000 } };
+    expect(gate({
+      mode: pausedMode,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      ownerSpokeAt: NOW,
+      bridge: olderPresence,
+    }).reason).toBe('owner_presence_pause');
+  });
+
+  it('requires a target mention for native group owner prefixes', () => {
+    const result = gate({
+      mode: mode({ requireMention: true, groupRequirePrefix: true, triggerPrefixes: ['/bot'] }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: false,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
+  });
+
+  it('accepts a native-group userId alias in all-internal group scope', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'u_owner' },
+        ],
+        transport: 'platform',
+        inboundTransport: 'auto',
+        chatScope: 'all',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'u_owner', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: true });
+  });
+
+  it('recognizes a consistent userId alias when mutual-target suppression is enabled', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'owner-user' },
+        ],
+        ignoreMentionsBetweenTargets: true,
+        transport: 'platform',
+        inboundTransport: 'auto',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'owner-user', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
+  it('does not make target conflict detection depend on target order', () => {
+    const identity = { openId: 'ou_owner', userId: 'wrong-user' };
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_owner', userId: 'owner-user' },
+      { openId: 'ou_other' },
+    ], identity)).toBe(true);
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_other' },
+      { openId: 'ou_owner', userId: 'owner-user' },
+    ], identity)).toBe(true);
+    expect(personalSubstituteOwnerIdentityConflict([
+      { openId: 'ou_owner', userId: 'owner-user' },
+      { openId: 'ou_owner' },
+    ], identity)).toBe(false);
   });
 
   it('does not retrigger from the signed owner-bridge answer', () => {
@@ -268,19 +449,32 @@ describe('personal substitute trigger gate', () => {
     expect(gate({ mode: mode({ keywords: ['urgent'] }), keywordText: 'URGENT: answer' }).reason).toBe('ok');
   });
 
-  it('enables DM with prefix by default and applies its independent opt-out/duty controls', () => {
-    expect(gate({ chatType: 'p2p', targetMentioned: false, text: 'hello' }).reason).toBe('prefix_required');
-    expect(gate({ chatType: 'p2p', targetMentioned: false })).toMatchObject({ ok: true, promptText: 'please answer' });
+  it('enables authenticated human DMs only with an explicit non-empty prefix and applies the opt-out', () => {
+    expect(dmGate({ text: 'hello' }).reason).toBe('prefix_required');
+    expect(dmGate()).toMatchObject({ ok: true, promptText: 'please answer' });
+    expect(dmGate({ mode: dmMode({ dmRequirePrefix: false }), text: 'hello' }).reason).toBe('prefix_required');
+    expect(dmGate({ mode: dmMode({ enableDm: false }) }).reason).toBe('scene_disabled');
+    expect(dmGate({
+      text: 'hello', mode: dmMode({ dutyMode: { enabled: true, allowDmWithoutPrefix: true } }),
+    }).reason).toBe('prefix_required');
+  });
+
+  it('admits every authenticated internal human DM while keeping peer evidence and unified lists mandatory', () => {
+    for (const openId of ['ou_sender', 'ou_colleague']) {
+      expect(dmGate({ sender: { openId, senderType: 'user', isSelf: false } }))
+        .toMatchObject({ ok: true, promptText: 'please answer' });
+    }
     expect(gate({
-      chatType: 'p2p', targetMentioned: false, mode: mode({ dmRequirePrefix: false }), text: 'hello',
-    })).toMatchObject({ ok: true, promptText: 'hello' });
-    expect(gate({
-      chatType: 'p2p', targetMentioned: false, mode: mode({ enableDm: false }),
-    }).reason).toBe('scene_disabled');
-    expect(gate({
-      chatType: 'p2p', targetMentioned: false, text: 'hello',
-      mode: mode({ dutyMode: { enabled: true, allowDmWithoutPrefix: true } }),
-    }).reason).toBe('ok');
+      mode: dmMode(), chatType: 'p2p', targetMentioned: false,
+      sender: { openId: 'ou_sender', senderType: 'user', isSelf: false },
+    }).reason).toBe('chat_not_allowed');
+
+    const allowlist = dmMode({ chatScope: 'allowlist', chats: ['oc_allowed'] });
+    expect(dmGate({ mode: allowlist, chatId: 'oc_allowed' }).reason).toBe('ok');
+    expect(dmGate({ mode: allowlist, chatId: 'oc_other' }).reason).toBe('chat_not_allowed');
+    expect(dmGate({
+      mode: dmMode({ chatScope: 'allowlist', chats: ['oc_dm'], excludedChats: ['oc_dm'] }),
+    }).reason).toBe('chat_blocked');
   });
 
   it('injects the bounded custom prompt only into admitted personal turns', () => {
@@ -290,37 +484,22 @@ describe('personal substitute trigger gate', () => {
   });
 });
 
-it('limits owner commands to the configured human and chat even during presence pause', () => {
+it('treats leading bangs as ordinary text without owner-command gate bypasses', () => {
   const current = mode({
-    transport: 'platform', ownerCommandChats: ['oc_group'], ownerPresencePauseMinutes: 5,
-    explicitPrefixBypassesPresencePause: false, groupRequirePrefix: false, requireMention: true,
+    transport: 'platform', enableDm: false, groupRequirePrefix: false, requireMention: false,
+    ownerPresencePauseMinutes: 5, explicitPrefixBypassesPresencePause: false,
   });
   const input = {
     mode: current, sender: { openId: 'ou_owner', senderType: 'user' },
     targetMentioned: false, text: '！介绍自己', ownerSpokeAt: NOW,
   };
-  for (const prefix of ['!', '！', '!!', '！！', '! !', '！ ！', '!！', '！ !']) {
-    const text = '  ' + prefix + '总结讨论！\n保留第二行!';
-    expect(gate({ ...input, text })).toMatchObject({ ok: true, promptText: '总结讨论！\n保留第二行!' });
-    expect(gate({ ...input, text, sender: { openId: 'ou_other', senderType: 'user' } }).ok).toBe(false);
-  }
-  expect(gate({ ...input, text: '! hello' })).toMatchObject({ ok: true, promptText: 'hello' });
-  for (const policy of [{ ownerCommandEnabled: false }, { ownerCommandPrefixes: ['!!'] }]) {
-    const restricted = mode({ transport: 'platform', ownerCommandChats: ['oc_group'], ...policy });
-    expect(gate({ ...input, mode: restricted }).ok).toBe(false);
-  }
-  const relaxed = mode({
-    transport: 'platform', ownerCommandChats: ['oc_group'], readOnlyTools: true,
-    groupRequirePrefix: false, requireMention: false,
-  });
-  expect(gate({ ...input, mode: relaxed, text: '!ai 总结讨论' }))
-    .toMatchObject({ ok: true, promptText: '总结讨论', explicitPrefix: true });
-  for (const override of [
-    { sender: { openId: 'ou_other', senderType: 'user' } },
-    { sender: { openId: 'ou_owner', senderType: 'app' } },
-    { manualPaused: true }, { knownOwnerEcho: true }, { chatId: 'oc_other' },
-    { text: '！！' }, { text: '!' }, { text: '! ! ' }, { text: '!!!test' }, { text: '！ ! ！test' }, { text: 'ordinary' }, { mode: mode({ transport: 'platform' }) },
-  ]) expect(gate({ ...input, ...override }).ok).toBe(false);
+  expect(gate(input).reason).toBe('owner_presence_pause');
+  expect(gate({ ...input, ownerSpokeAt: undefined }))
+    .toMatchObject({ ok: true, promptText: '！介绍自己', explicitPrefix: false });
+  expect(gate({ ...input, text: '! hello', ownerSpokeAt: undefined }))
+    .toMatchObject({ ok: true, promptText: '! hello', explicitPrefix: false });
+  expect(gate({ ...input, manualPaused: true }).reason).toBe('manual_pause');
+  expect(gate({ ...input, mode: mode({ requireMention: true }) }).reason).toBe('mention_required');
 });
 
 describe('daily personal auto-reply window (Beijing time)', () => {
@@ -328,8 +507,9 @@ describe('daily personal auto-reply window (Beijing time)', () => {
   const at = (utc: string) => Date.parse('2026-12-20T' + utc + 'Z');
 
   it.each(['group', 'p2p'] as const)('handles overnight and daytime boundaries for %s', chatType => {
-    const check = (utc: string, hours = activeHours) =>
-      gate({ chatType, now: at(utc), mode: mode({ activeHours: hours }) }).ok;
+    const check = (utc: string, hours = activeHours) => (chatType === 'p2p'
+      ? dmGate({ now: at(utc), mode: dmMode({ activeHours: hours }) })
+      : gate({ chatType, now: at(utc), mode: mode({ activeHours: hours }) })).ok;
     expect(check('12:59:59')).toBe(false);
     expect(check('13:00:00')).toBe(true);
     expect(check('16:00:00')).toBe(true);
@@ -375,7 +555,7 @@ describe('daily personal auto-reply window (Beijing time)', () => {
     expect(gate(day).ok).toBe(true);
     expect(gate({ ...day, chatId: 'oc_other' }).reason).toBe('outside_active_hours');
     expect(gate({ ...day, chatId: 'oc_other', now: at('13:00:00') }).ok).toBe(true);
-    expect(gate({ ...day, chatType: 'p2p' }).reason).toBe('outside_active_hours');
+    expect(dmGate({ ...day, mode: dmMode(policy) }).reason).toBe('outside_active_hours');
     expect(gate({ ...day, targetMentioned: false }).reason).toBe('mention_required');
     expect(gate({ ...day, ownerSpokeAt: day.now - 1 }).ok).toBe(false);
     expect(gate({ ...day, mode: mode({ ...policy, excludedChats: ['oc_group'] }) }).reason).toBe('chat_blocked');
@@ -383,15 +563,15 @@ describe('daily personal auto-reply window (Beijing time)', () => {
     expect(gate({ ...day, mode: mode({ ...policy, alwaysOnChats: [] }) }).ok).toBe(false);
   });
 
-  it('keeps manual commands available without widening automatic access', () => {
+  it('keeps ordinary owner text subject to active windows and every automatic-access gate', () => {
     const current = mode({
-      activeHours, transport: 'platform', ownerCommandChats: ['oc_group'],
+      activeHours, transport: 'platform', enableDm: false,
       chatScope: 'allowlist', chats: ['oc_group'], trustedSenderOpenIds: ['ou_sender'],
       dutyMode: { enabled: true, allowMentionWithoutPrefix: true },
     });
     expect(gate({ mode: current }).reason).toBe('outside_active_hours');
     expect(gate({ mode: current, sender: { openId: 'ou_owner', senderType: 'user' },
-      targetMentioned: false, text: '！总结' }).ok).toBe(true);
+      targetMentioned: false, text: '！总结' }).reason).toBe('outside_active_hours');
     const night = { mode: current, now: at('14:00:00') };
     expect(gate({ ...night, manualPaused: true }).reason).toBe('manual_pause');
     expect(gate({ ...night, chatId: 'oc_other' }).reason).toBe('chat_not_allowed');
@@ -427,14 +607,12 @@ describe('personal substitute gate with an explicit empty prefix list', () => {
     }).reason).toBe('mention_required');
   });
 
-  it('admits a direct DM even when dmRequirePrefix stays enabled in storage', () => {
-    const result = gate({
-      chatType: 'p2p',
-      mode: mode({ triggerPrefixes: [], dmRequirePrefix: true }),
+  it('still requires an explicit prefix for an authenticated human DM when the configured list is empty', () => {
+    const result = dmGate({
+      mode: dmMode({ triggerPrefixes: [], dmRequirePrefix: true }),
       text: 'hello',
-      targetMentioned: false,
     });
-    expect(result).toMatchObject({ ok: true, reason: 'ok', promptText: 'hello', explicitPrefix: false });
+    expect(result).toMatchObject({ ok: false, reason: 'prefix_required', explicitPrefix: false });
   });
 
   it('keeps owner-presence pause strict because no prefix can count as explicit', () => {
@@ -453,11 +631,10 @@ describe('personal substitute gate with an explicit empty prefix list', () => {
       text: 'please answer',
       targetMentioned: true,
     })).toMatchObject({ ok: true });
-    expect(gate({
-      chatType: 'p2p',
-      mode: mode({ triggerPrefixes: [], dmRequirePrefix: true }),
+    expect(dmGate({
+      mode: dmMode({ triggerPrefixes: [], dmRequirePrefix: true }),
       text: 'hello',
-    })).toMatchObject({ ok: true });
+    })).toMatchObject({ ok: false, reason: 'prefix_required' });
   });
 
   it('still requires prefixes for legacy configs that omit triggerPrefixes', () => {
@@ -495,4 +672,54 @@ describe('personal substitute gate with an explicit empty prefix list', () => {
       requireMention: false, enableGroup: true, triggerPrefixes: ['/ai'],
     })).toBe(false);
   });
+
+  it('applies independent group/DM prefixes and falls back to the shared legacy list per scene', () => {
+    const split = dmMode({
+      triggerPrefixes: ['/shared'],
+      groupTriggerPrefixes: ['/group'],
+      dmTriggerPrefixes: [],
+      dmRequirePrefix: true,
+    });
+    expect(gate({ mode: split, text: '/group hello' })).toMatchObject({ ok: true, promptText: 'hello' });
+    expect(gate({ mode: split, text: '/shared hello' }).reason).toBe('prefix_required');
+    expect(dmGate({ mode: split, text: 'hello' }))
+      .toMatchObject({ ok: false, reason: 'prefix_required', explicitPrefix: false });
+
+    const groupOnly = dmMode({ triggerPrefixes: ['/shared'], groupTriggerPrefixes: [] });
+    expect(dmGate({ mode: groupOnly, text: '/shared hello' }))
+      .toMatchObject({ ok: true, promptText: 'hello' });
+    expect(isUnprefixedMentionlessCandidate({
+      requireMention: false, enableGroup: true,
+      triggerPrefixes: ['/shared'], groupTriggerPrefixes: [],
+    })).toBe(true);
+  });
+});
+
+it('allows all-internal owner commands outside scheduled hours without widening normal replies', () => {
+  const config: PersonalSubstituteGlobalConfig = personal({
+    transport: 'platform', readOnlyTools: true, ownerBangChats: ['all-internal'],
+    allowExternal: false, enableDm: false, requireMention: true,
+    activeHours: { enabled: true, start: '18:00', end: '19:00' },
+  });
+  const input = {
+    mode: mode(config), chatId: 'oc_new', sender: { senderType: 'user', openId: 'ou_owner' },
+    text: '!再看下', targetMentioned: false,
+  };
+  const paused = mode({ ...config, ownerPresencePauseMinutes: 10, explicitPrefixBypassesPresencePause: false,
+    groupTriggerPrefixes: ['!'] });
+  expect(gate({ ...input, mode: paused, ownerSpokeAt: NOW - 60000 }).reason).toBe('owner_presence_pause');
+  expect(gate({ ...input, mode: paused, text: '! ! 再看下' })).toMatchObject({ ok: true, promptText: '再看下' });
+  for (const prefix of ['!', '！', '!!', '！！', '! !']) {
+    expect(gate({ ...input, text: prefix + '再看下' })).toMatchObject({ ok: true, promptText: '再看下' });
+  }
+  expect(gate({ ...input, sender: { senderType: 'user', openId: 'ou_other' }, targetMentioned: true }).reason)
+    .toBe('outside_active_hours');
+  expect(gate({ ...input, now: Date.parse('2026-12-30T10:57:00Z'), sender: { senderType: 'user', openId: 'ou_other' } }).ok).toBe(false);
+  expect(gate({ ...input, manualPaused: true }).ok).toBe(false);
+  expect(gate({ ...input, chatType: 'p2p' }).ok).toBe(false);
+  expect(personalSubstituteTrustAdmission(config, { external: true }, { ownerSender: true }).allow).toBe(false);
+  for (const patch of [{ inboundTransport: 'plugin' as const }, { allowExternal: true }, { excludedChats: ['oc_new'] },
+    { ownerBangChats: [] }, { readOnlyTools: false }, { chatScope: 'allowlist' as const, chats: ['oc_other'] }]) {
+    expect(gate({ ...input, mode: mode({ ...config, ...patch }) }).ok).toBe(false);
+  }
 });

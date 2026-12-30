@@ -58,6 +58,7 @@ import { createAtomcodeAdapter } from './atomcode.js';
 import { createQodercliAdapter } from './qodercli.js';
 import { createOnlyLoopsAdapter } from './onlyloops.js';
 import { createLinboAdapter } from './linbo.js';
+import { createArkLoopAdapter } from './arkloop.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -130,6 +131,8 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   onlyloops: 'onlyloops',
   // Linbo CLI — NDJSON print mode (`linbo -p - --json`), wrapped by linbo-runner.
   linbo: 'linbo',
+  // ArkLoop CLI (`@byted/arkloop`) — standard ACP v1 stdio server (`arkloop acp`), wrapped by arkloop-runner.
+  arkloop: 'arkloop',
 };
 
 /**
@@ -206,6 +209,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   qodercli: ['qoder'],
   onlyloops: [],
   linbo: ['lb'],
+  arkloop: [],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -533,6 +537,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'qodercli': return createQodercliAdapter(pathOverride);
     case 'onlyloops': return createOnlyLoopsAdapter(pathOverride);
     case 'linbo': return createLinboAdapter(pathOverride);
+    case 'arkloop': return createArkLoopAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".

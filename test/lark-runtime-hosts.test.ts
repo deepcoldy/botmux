@@ -63,6 +63,16 @@ describe('lark-runtime-hosts', () => {
     expect(larkHosts('lark').console).toBe('https://open.larksuite.com');
   });
 
+  it('still honors an explicit per-Bot official origin over user config', () => {
+    // The official origin is only omitted from *hosted enrollment* writes so it
+    // does not shadow lower layers; an explicit bot field remains the highest
+    // precedence layer (users may deliberately pin official despite a global
+    // gateway).
+    writeGlobalLarkOpenApiBaseUrls({ feishu: FEISHU_CUSTOM });
+    expect(larkHosts('feishu', 'https://open.feishu.cn').openApi).toBe('https://open.feishu.cn');
+    expect(larkHosts('feishu').openApi).toBe(FEISHU_CUSTOM);
+  });
+
   it('rejects clientAssertion paired with an env-only custom origin via the effective combo guard', () => {
     // 无 bot 级 base，仅品牌 env 注入私有网关域：守卫必须按五层有效域拒绝（R14 闭合要求 #1）。
     vi.stubEnv('BOTMUX_FEISHU_OPEN_API_BASE_URL', 'https://env-custom.example.com');

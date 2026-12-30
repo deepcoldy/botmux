@@ -16,8 +16,8 @@
  */
 import { getBot, getBotOpenId } from '../../bot-registry.js';
 import { config } from '../../config.js';
-import { evaluateTalk, isTrustedSameOwnerSiblingBot } from './event-dispatcher.js';
-import { extractMentionIdentities, messageMentionsBot } from './message-parser.js';
+import { evaluateTalk, isKnownPeerBot, isTrustedSameOwnerSiblingBot, isTrustedTeamBotSender } from './event-dispatcher.js';
+import { extractMentionIdentities, mentionAppId, messageMentionsBot } from './message-parser.js';
 import { buildGrantResultCard } from './card-builder.js';
 import { isHumanOpenId, replyMessage } from './client.js';
 import { addChatGrant, chatQuotaKey } from '../../services/grant-store.js';
@@ -88,20 +88,29 @@ function delegatedGrantTargets(
   selfOpenId: string | undefined,
   selfAppId: string,
   senderIds: Set<string>,
-): Array<{ openId: string; name?: string; unionId?: string }> {
-  const out: Array<{ openId: string; name?: string; unionId?: string }> = [];
-  const seen = new Set<string>();
-  for (const m of extractMentionIdentities(message)) {
+) {
+  // 同一 open_id 可以先以简写出现、随后才带齐身份。保留每条独立证据，
+  // 不把不同 mention 的 union_id 和 app_id 拼成一对。
+  const targets = new Map<string, {
+    openId: string; name?: string; identities: Array<{ unionId?: string; appId?: string }>;
+  }>();
+  const excluded = new Set(senderIds);
+  if (selfOpenId) excluded.add(selfOpenId);
+  // extractMentionIdentities 先按原序返回 mentions[]，再追加正文里的 at。
+  for (const [i, m] of extractMentionIdentities(message).entries()) {
     const oid = m.openId;
-    if (!oid || !oid.startsWith('ou_')) continue;
-    if (selfOpenId && oid === selfOpenId) continue;
-    if (m.appId && m.appId === selfAppId) continue;
-    if (senderIds.has(oid) || (m.appId && senderIds.has(m.appId))) continue;
-    if (seen.has(oid)) continue;
-    seen.add(oid);
-    out.push({ openId: oid, name: m.name, ...(m.unionId ? { unionId: m.unionId } : {}) });
+    if (!oid?.startsWith('ou_') || excluded.has(oid)) continue;
+    const appId = m.appId || mentionAppId(message.mentions?.[i]);
+    if (appId && (appId === selfAppId || senderIds.has(appId))) {
+      excluded.add(oid);
+      targets.delete(oid);
+      continue;
+    }
+    const target = targets.get(oid) ?? { openId: oid, name: m.name, identities: [] };
+    target.identities.push({ unionId: m.unionId, appId });
+    targets.set(oid, target);
   }
-  return out;
+  return [...targets.values()];
 }
 
 /**
@@ -134,14 +143,18 @@ export async function applyDelegatedGrants(
   const delegator = resolveGrantDelegator(larkAppId, opts);
   if (!delegator) return [];
 
-  // evaluateTalk 而不是 canTalk：黑名单腿排在 chatGrant 之前，被黑用户 canTalk=false
-  // 但绝不能给 ta 落授权、更不能回「已获授权」卡（与 maybeSendGrantRequestCard 的
-  // blocked 短路一致）。其余「已能对话」（owner/oncall/peer/已有授权/开放模式）跳过。
-  // 被点名的若是本 bot 已互信的同主人 Bot，它直接 @ 本 bot 就走 bot 互信放行，不需要
-  // chatGrant；evaluateTalk 按人的规则查不到这条互信，不跳过就会白发一张「已获授权」卡。
-  const targets = mentioned.filter((tgt) => {
-    if (trustedSameOwnerBotKind(larkAppId, tgt.unionId)) return false;
-    const r = evaluateTalk(larkAppId, chatId, tgt.openId);
+  // 被点名者不是发送方，不把任意 mention 的 union 当作 bot sender。
+  // 仅用同主人 / 团队互信跳过授权；仅确认是 Bot 时才允许按团队群判断。
+  const alreadyTrusted = (tgt: typeof mentioned[number]) => tgt.identities.some(({ unionId, appId }) => {
+    if (!unionId && !appId) return false;
+    if (trustedSameOwnerBotKind(larkAppId, unionId)) return true;
+    return isTrustedTeamBotSender(config.session.dataDir, larkAppId, appId ? chatId : undefined, unionId, appId);
+  });
+  const targets = mentioned.filter(tgt => {
+    if (alreadyTrusted(tgt)) return false;
+    const appId = tgt.identities.find(id => id.appId)?.appId;
+    const targetIsBot = !!appId || isKnownPeerBot(config.session.dataDir, larkAppId, tgt.openId);
+    const r = evaluateTalk(larkAppId, chatId, tgt.openId, undefined, undefined, 'group', appId, targetIsBot);
     return !r.allowed && r.reason !== 'blocked';
   });
   if (targets.length === 0) return [];
@@ -157,7 +170,10 @@ export async function applyDelegatedGrants(
   const granted: Array<{ openId: string; name?: string }> = [];
   for (const tgt of targets) {
     try {
-      const beforeWrite = delegator === 'federatedSameOwnerBot' ? (tx: GrantTx) => {
+      const beforeWrite = (tx: GrantTx) => {
+        // 前一个目标落库或等待写锁期间，团队名册可能已经更新。
+        if (alreadyTrusted(tgt)) throw new Error('delegation_already_trusted');
+        if (delegator !== 'federatedSameOwnerBot') return;
         if (resolveGrantDelegator(larkAppId, opts) !== delegator
           || [...senders].some(id => getBot(larkAppId).resolvedBlockedUsers.includes(id))
           || evaluateTalk(larkAppId, chatId, tgt.openId).reason === 'blocked') throw new Error('delegation_revoked');
@@ -165,7 +181,7 @@ export async function applyDelegatedGrants(
         if (tx.chatHas(chatId, tgt.openId) && (existingExpiry === undefined || existingExpiry > Date.now())) {
           throw new Error('delegation_already_granted');
         }
-      } : undefined;
+      };
       const r = await addChatGrant(larkAppId, chatId, tgt.openId, quota, expiresAt, beforeWrite);
       if (!r.ok) {
         logger.warn(`[grant:${larkAppId}] delegated grant failed for ${tgt.openId}: ${r.reason}`);
@@ -173,6 +189,7 @@ export async function applyDelegatedGrants(
       }
       granted.push({ openId: tgt.openId, name: tgt.name });
     } catch (err) {
+      if (err instanceof Error && err.message === 'delegation_already_trusted') continue;
       logger.warn(`[grant:${larkAppId}] delegated grant threw for ${tgt.openId}: ${err instanceof Error ? err.message : err}`);
     }
   }

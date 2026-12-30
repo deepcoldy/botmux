@@ -71,6 +71,9 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
+  // Restore forks go through the spawn-retry seam; tests mock forkWorker itself,
+  // so execute the operation once (capacity stays disabled in this fixture).
+  withWorkerSpawnRetry: vi.fn(async (_ds: any, operation: (attempt: number) => any) => operation(0)),
   // These legacy restore controls keep capacity disabled. The real capacity
   // journal/dispatch contract is exercised separately with real SQLite.
   reconcileExecutionCapacityBeforeRestore: vi.fn(),
@@ -1217,6 +1220,52 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     );
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('ownership probe unavailable'));
   });
+
+  it.each(['missing', 'exists', 'custom', 'busy', 'error', 'shared', 'default', 'legacy', 'unverified', 'quarantine', 'cwd'] as const)(
+    'restores a delivered read-only Codex App session only after verified retirement (%s)', async result => {
+      bot.cliId = 'codex-app';
+      const s = makeActivePersistentSession('om_read_only');
+      s.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+      const name = result === 'custom' ? 'unrelated' : TmuxBackend.sessionName(s.sessionId);
+      s.persistentBackendTarget = { backendType: 'tmux', sessionName: name, socketName: 'botmux' };
+      s.lastCliInputTurnId = result === 'busy' ? 'new' : 'done';
+      s.lastCliInput = 'never replay';
+      s.lastTurn = { turnId: 'done', outcome: 'delivered', at: Date.now() };
+      s.ordinaryTurnRecovery = { logicalTurnId: 'done', currentTurnId: 'done', status: 'completed', continuationsStarted: 0 };
+      if (result === 'default') delete s.ordinaryTurnRecovery;
+      s.workingDir = result === 'cwd' ? join(tempDir, 'removed') : tempDir;
+      if (result === 'legacy') delete s.persistentBackendTarget.socketName;
+      sessionStore.updateSession(s);
+      const quarantine = new Set<string>();
+      if (result === 'shared' || result === 'quarantine') {
+        const other = makeActivePersistentSession('om_busy');
+        other.persistentBackendTarget = s.persistentBackendTarget;
+        other.lastCliInputTurnId = 'running';
+        sessionStore.updateSession(other);
+        if (result === 'quarantine') quarantine.add(other.sessionId);
+      }
+      const backend = await import('../src/core/persistent-backend.js');
+      const kill = vi.spyOn(backend, 'retireReadonlyPane').mockImplementation(() => {
+        if (result === 'error') throw new Error('retirement failed');
+        if (result === 'missing' || result === 'default' || result === 'unverified') probe.result = 'missing';
+        return result !== 'unverified';
+      });
+      const map = new Map<string, DaemonSession>();
+      wp.registry = map;
+      await restoreActiveSessions(map, quarantine);
+      const calls = kill.mock.calls.slice();
+      kill.mockRestore();
+      expect(calls.length).toBe(['missing', 'default', 'exists', 'error', 'unverified'].includes(result) ? 1 : 0);
+      const forks = vi.mocked(forkWorker).mock.calls.filter(([ds]) => ds.session.sessionId === s.sessionId);
+      if (result === 'missing' || result === 'default') {
+        expect(forks).toHaveLength(1);
+        expect(forks[0].slice(1)).toEqual(['', true, { memoryNoticeAudience: 'owner-only' }]);
+      } else if (result !== 'busy') expect(forks).toHaveLength(0);
+      expect(sessionStore.getSession(s.sessionId)?.status).toBe('active');
+      expect(closeSession).not.toHaveBeenCalled();
+
+    },
+  );
 
   it('"missing" → keeps the active record for lazy cold-resume, does NOT close', async () => {
     // A missing backing pane is never an auto-close trigger for a managed

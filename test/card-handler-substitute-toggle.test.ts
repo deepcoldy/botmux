@@ -4,8 +4,8 @@
  *
  *   - explicit desired on/off writes the real per-bot + per-chat store;
  *   - stale / cross-chat / transferred / closed cards are rejected;
- *   - live config, allow-list, excludedChats, topicGroups and strict chat mode
- *     are re-checked before the final write;
+ *   - live config, allow-list, excludedChats and strict chat mode are re-checked
+ *     before the final write;
  *   - permission stays behind the canOperate sensitive-action gate;
  *   - slow rejections surface a visible DM through afterAck.
  *
@@ -263,7 +263,6 @@ function substituteBotConfig(overrides: Record<string, unknown> = {}) {
       substituteMode: {
         enabled: true,
         targets: [{ openId: 'ou_sub' }],
-        topicGroups: true,
         ...overrides,
       },
     },
@@ -389,16 +388,17 @@ describe('toggle_substitute card action', () => {
     expect(isSubstituteEnabledForChat(LARK_APP_ID, CHAT)).toBe(true);
   });
 
-  it('rejects a topic chat when topicGroups support is off', async () => {
+  it('accepts a topic chat even when the removed raw switch is false', async () => {
     const ds = makeDs({ streamCardId: 'om_clicked' });
     setSubstituteEnabledForChat(LARK_APP_ID, CHAT, true);
     vi.mocked(getBot).mockReturnValue(substituteBotConfig({ topicGroups: false }));
     vi.mocked(getChatModeStrict).mockResolvedValue('topic');
+    vi.mocked(getCachedChatModeStrict).mockReturnValue('topic');
 
     const result = await handleCardAction(toggleData('off'), depsWith(ds), LARK_APP_ID);
 
-    expect(result.toast.content).toContain('话题群');
-    expect(isSubstituteEnabledForChat(LARK_APP_ID, CHAT)).toBe(true);
+    expect(result.toast).toEqual(expect.objectContaining({ type: 'success' }));
+    expect(isSubstituteEnabledForChat(LARK_APP_ID, CHAT)).toBe(false);
   });
 
   it('rejects an unknown chat mode instead of assuming group', async () => {
@@ -507,10 +507,9 @@ describe('toggle_substitute card action', () => {
     );
   });
 
-  it('rejects when the strict cache becomes topic while waiting for the mutation gate', async () => {
+  it('rejects when strict cache evidence is lost while waiting for the mutation gate', async () => {
     const ds = makeDs({ streamCardId: 'om_clicked' });
     setSubstituteEnabledForChat(LARK_APP_ID, CHAT, true);
-    vi.mocked(getBot).mockReturnValue(substituteBotConfig({ topicGroups: false }));
     vi.mocked(getCachedChatModeStrict).mockReturnValue('group');
 
     let startHold!: () => void;
@@ -526,9 +525,9 @@ describe('toggle_substitute card action', () => {
     const pending = handleCardAction(toggleData('off'), depsWith(ds), LARK_APP_ID);
     await strictQueried;
 
-    // Another confirmed chat.get flips the shared cache to topic before this
-    // mutation acquires the gate.
-    vi.mocked(getCachedChatModeStrict).mockReturnValue('topic');
+    // The shared strict evidence is invalidated before this mutation acquires
+    // the gate, so the pre-await snapshot cannot authorize the write.
+    vi.mocked(getCachedChatModeStrict).mockReturnValue(undefined);
     releaseHold();
     await gate;
 

@@ -34,12 +34,6 @@ export async function tryHandleSubstituteCommand(
     await reply(t('cmd.substitute.unsupported', undefined, loc));
     return true;
   }
-  if (chatMode === 'topic' && resolveEffectiveSubstituteMode(larkAppId)?.topicGroups === false) {
-    // topicGroups 是 bot 级总开关；per-chat toggle 不能越过它。若仍回 status_on /
-    // updated_on，用户会看到“已开启”但 dispatcher 永远不触发，形成假成功。
-    await reply(t('cmd.substitute.topic_disabled', undefined, loc));
-    return true;
-  }
   if (resolveEffectiveSubstituteMode(larkAppId)?.excludedChats?.includes(chatId)) {
     // 配置黑名单是硬关闭：dispatcher 里 isSubstituteAllowedChat 命中即短路，
     // per-chat /substitute on 翻不回来。若仍回 status_on / updated_on 就是假成功

@@ -1,0 +1,282 @@
+/**
+ * Regression tests for user-facing feedback and ack-reaction cleanup when
+ * execution-capacity rejects a turn (e.g. `submission_requires_reconciliation`,
+ * `capacity_queue_full`, `execution_disabled_by_limit`, `input_too_large`),
+ * plus `/stop` guidance on a workerless `reconciliation_required` session.
+ */
+import './helpers/require-fenced-data-dir.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import { handleCommand } from '../src/core/command-handler.js';
+import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import * as workerPool from '../src/core/worker-pool.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
+import * as larkClient from '../src/im/lark/client.js';
+import { admitExecutionCapacity } from '../src/services/execution-capacity.js';
+import * as sessionStore from '../src/services/session-store.js';
+
+let dataDir: string;
+let priorGlobalConfig: string | undefined;
+
+vi.mock('../src/config.js', async original => {
+  const actual = await original<typeof import('../src/config.js')>();
+  return { ...actual, config: { ...actual.config, session: { get dataDir() { return dataDir; } } } };
+});
+
+const APP_ID = 'app_capacity_reject_notice';
+const CONCURRENCY = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+
+let seq = 0;
+const sessionReplyMock = vi.fn(async () => 'om_reply');
+const activeSessions = new Map<string, DaemonSession>();
+
+function makeWorkerlessSession(extra?: { cliId?: string }): DaemonSession {
+  const idx = ++seq;
+  const session = sessionStore.createSession(
+    'oc_chat_cap_reject',
+    `om_root_cap_reject_${idx}`,
+    'Capacity rejection notice regression',
+    'group',
+    'thread',
+  );
+  session.larkAppId = APP_ID;
+  session.cliId = extra?.cliId ?? 'antigravity';
+  session.creatorOpenId = 'ou_cap_reject_creator';
+  session.workingDir = dataDir;
+  sessionStore.updateSession(session);
+  const ds = {
+    session,
+    worker: null,
+    workerPort: null,
+    workerToken: null,
+    workerReady: false,
+    cliReady: false,
+    larkAppId: APP_ID,
+    chatId: session.chatId,
+    chatType: 'group',
+    scope: 'thread',
+    spawnedAt: Date.now(),
+    cliVersion: '1.0',
+    lastMessageAt: Date.now(),
+    hasHistory: true,
+    displayMode: 'hidden',
+    lastScreenContent: '',
+    lastScreenStatus: 'idle',
+  } as unknown as DaemonSession;
+  activeSessions.set(activeSessionKey(ds), ds);
+  return ds;
+}
+
+function fenceSessionForReconciliation(ds: DaemonSession): void {
+  const policy = resolveExecutionConcurrencyPolicy(CONCURRENCY);
+  const admission = admitExecutionCapacity({
+    botId: APP_ID,
+    sessionId: ds.session.sessionId,
+    policy,
+    bootId: workerPool.getDaemonBootId(),
+    request: {
+      id: `req-fence-${ds.session.sessionId}`,
+      kind: 'fork',
+      turnId: `turn-fence-${ds.session.sessionId}`,
+      payload: { content: 'pending user turn' },
+      state: 'prepared',
+      admittedAt: Date.now(),
+    },
+  });
+  expect(admission.kind).toBe('dispatch');
+  sessionStore.mutateExecutionCapacity(APP_ID, (state, rows) => {
+    const record = state.records[ds.session.sessionId];
+    record.phase = 'reconciliation_required';
+    record.reason = 'submission_outcome_unknown';
+    record.sawWorking = true;
+    record.spawnAttempted = true;
+    const row = rows.get(ds.session.sessionId);
+    if (row) {
+      row.executionCapacity = {
+        ...row.executionCapacity,
+        phase: 'reconciliation_required',
+        reason: 'submission_outcome_unknown',
+      };
+    }
+  });
+  const fresh = sessionStore.getSessionFresh(ds.session.sessionId);
+  if (fresh?.executionCapacity) ds.session.executionCapacity = fresh.executionCapacity;
+}
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'cap-reject-notice-'));
+  priorGlobalConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'global-config.json');
+  invalidateGlobalConfigCache();
+  seq = 0;
+  activeSessions.clear();
+  sessionReplyMock.mockClear();
+  sessionStore.init(APP_ID);
+  registerBot({
+    larkAppId: APP_ID,
+    larkAppSecret: 'secret',
+    cliId: 'antigravity',
+    executionConcurrency: CONCURRENCY,
+  });
+  vi.spyOn(larkClient, 'removeReaction').mockResolvedValue(undefined as never);
+  vi.spyOn(larkClient, 'addReaction').mockResolvedValue('rx_done');
+  vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_notice');
+  vi.spyOn(larkClient, 'sendMessage').mockResolvedValue('om_notice');
+  workerPool.setActiveSessionsRegistry(activeSessions);
+  workerPool.initWorkerPool({
+    larkAppId: APP_ID,
+    sessionReply: sessionReplyMock,
+    getSessionWorkingDir: () => dataDir,
+    getActiveCount: () => activeSessions.size,
+    closeSession: vi.fn(),
+  } as any);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  workerPool.setActiveSessionsRegistry(undefined);
+  __testOnly_resetBotRegistry();
+  if (priorGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  else process.env.BOTMUX_GLOBAL_CONFIG_FILE = priorGlobalConfig;
+  invalidateGlobalConfigCache();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('execution capacity rejection user notice & ack reaction cleanup', () => {
+  it('clears the pending GoGoGo ack reaction and notifies the user when forkWorker hits submission_requires_reconciliation', async () => {
+    const ds = makeWorkerlessSession();
+    fenceSessionForReconciliation(ds);
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_turn_1', reactionId: 'rx_gogogo_1', turnId: 'om_user_turn_1' },
+      { messageId: 'om_unrelated_turn', reactionId: 'rx_other', turnId: 'om_unrelated_turn' },
+    ];
+
+    const accepted = workerPool.forkWorker(ds, 'continue working', {
+      resume: true,
+      turnId: 'om_user_turn_1',
+    });
+
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(larkClient.removeReaction).toHaveBeenCalledTimes(1);
+    expect(larkClient.removeReaction).toHaveBeenCalledWith(APP_ID, 'om_user_turn_1', 'rx_gogogo_1');
+    expect(larkClient.addReaction).not.toHaveBeenCalled();
+    expect(ds.pendingAckReactions).toEqual([
+      { messageId: 'om_unrelated_turn', reactionId: 'rx_other', turnId: 'om_unrelated_turn' },
+    ]);
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    const [rootId, text, msgType, appId, turnId] = sessionReplyMock.mock.calls[0] as unknown[];
+    expect(rootId).toBe(ds.session.rootMessageId);
+    expect(msgType).toBe('text');
+    expect(appId).toBe(APP_ID);
+    expect(turnId).toBe('om_user_turn_1');
+    expect(String(text)).toContain('/close');
+  });
+
+  it('does not post a chat reply for internal empty-prompt forks with no turnId', async () => {
+    const ds = makeWorkerlessSession();
+    fenceSessionForReconciliation(ds);
+
+    const accepted = workerPool.forkWorker(ds, '', true);
+
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('respects notifyRejection: false while still clearing the pending ack reaction', async () => {
+    const ds = makeWorkerlessSession();
+    fenceSessionForReconciliation(ds);
+    ds.pendingAckReactions = [
+      { messageId: 'om_user_turn_suppressed', reactionId: 'rx_gogogo_2', turnId: 'om_user_turn_suppressed' },
+    ];
+
+    const accepted = workerPool.forkWorker(ds, 'hello', {
+      resume: true,
+      turnId: 'om_user_turn_suppressed',
+    }, { notifyRejection: false });
+
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(larkClient.removeReaction).toHaveBeenCalledWith(APP_ID, 'om_user_turn_suppressed', 'rx_gogogo_2');
+    expect(larkClient.addReaction).not.toHaveBeenCalled();
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+
+  it('notifies and clears ack reaction when sendWorkerInput rejects on reconciliation_required or disabled quota', async () => {
+    const ds = makeWorkerlessSession();
+    fenceSessionForReconciliation(ds);
+    ds.pendingAckReactions = [
+      { messageId: 'om_input_turn_1', reactionId: 'rx_input_1', turnId: 'om_input_turn_1' },
+    ];
+
+    const sent = workerPool.sendWorkerInput(ds, 'follow-up', 'om_input_turn_1');
+    expect(sent).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(larkClient.removeReaction).toHaveBeenCalledWith(APP_ID, 'om_input_turn_1', 'rx_input_1');
+    expect(larkClient.addReaction).not.toHaveBeenCalled();
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).toContain('/close');
+
+    // Also verify execution_disabled_by_limit on a clean session via forkWorker.
+    sessionReplyMock.mockClear();
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      executionConcurrency: { enabled: true, totalPerBot: 0, defaultPerInitiator: 0 },
+    });
+    const dsZero = makeWorkerlessSession();
+    dsZero.pendingAckReactions = [
+      { messageId: 'om_zero_turn', reactionId: 'rx_zero', turnId: 'om_zero_turn' },
+    ];
+    const zeroAccepted = workerPool.forkWorker(dsZero, 'blocked by zero quota', {
+      resume: false,
+      turnId: 'om_zero_turn',
+    });
+    expect(zeroAccepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(larkClient.removeReaction).toHaveBeenCalledWith(APP_ID, 'om_zero_turn', 'rx_zero');
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).toContain('0');
+  });
+
+  it('replies with reconciliation guidance instead of cmd.stop.no_worker when /stop targets a workerless reconciliation_required session', async () => {
+    const ds = makeWorkerlessSession();
+    fenceSessionForReconciliation(ds);
+
+    await handleCommand(
+      '/stop',
+      ds.session.rootMessageId,
+      {
+        messageId: 'om_cmd_stop_1',
+        chatId: ds.chatId,
+        chatType: 'group',
+        content: '/stop',
+        senderId: 'ou_cap_reject_creator',
+        msgType: 'text',
+        createTime: String(Date.now()),
+        mentions: [],
+        rootId: ds.session.rootMessageId,
+      } as any,
+      {
+        activeSessions,
+        getActiveCount: () => activeSessions.size,
+        lastRepoScan: new Map(),
+        sessionReply: sessionReplyMock,
+      } as any,
+      APP_ID,
+    );
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    const replyText = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
+    expect(replyText).toContain('/close');
+  });
+});

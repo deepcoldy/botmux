@@ -327,12 +327,27 @@ export function normalizeBackgroundTaskPins(turnIds: unknown): string[] | undefi
  *  task the current worker still reports as running. All three replyTargets
  *  writers prune through this set. */
 export function replyTargetPinnedTurnIds(
-  ds: Pick<DaemonSession, 'session' | 'backgroundTaskPinnedTurnIds'> & {
+  ds: Pick<
+    DaemonSession,
+    'session' | 'backgroundTaskPinnedTurnIds' | 'acceptedInputTurns' | 'settledInputTurns'
+  > & {
     managedTurnOrigin?: { turnId?: string };
   },
 ): Set<string> {
   const pinned = cronPinnedTurnIds(ds.session.cronTaskReplyAnchors);
+  for (const turnId of Object.keys(ds.session.scheduledWaitTurns ?? {})) pinned.add(turnId);
   for (const turnId of ds.backgroundTaskPinnedTurnIds ?? []) pinned.add(turnId);
+  // Live and just-settled input turns can still be asked for their destination
+  // by `thinking_superseded` / terminal settlement. Keep their routing records
+  // past the 32/256 count windows so destination checks never mistake a pruned
+  // topic anchor for a target-less chat-default trigger. Map keys are
+  // `turnId\0dispatchAttempt`; accepted entries also carry `.turnId`.
+  for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+    if (entry?.turnId) pinned.add(entry.turnId);
+  }
+  for (const key of ds.settledInputTurns?.keys() ?? []) {
+    pinned.add(key.split('\0', 1)[0]!);
+  }
   if (ds.managedTurnOrigin?.turnId) pinned.add(ds.managedTurnOrigin.turnId);
   return pinned;
 }
@@ -736,6 +751,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
   });
   const prior = pickTurnReplyTarget(ds.session, sourceTurnId);
   const context = frozenReplyContextForTurn(ds, sourceTurnId);
+  const pinned = replyTargetPinnedTurnIds(ds);
   ds.session.turnReplyContexts = { ...ds.session.turnReplyContexts,
     [turnId]: { target: structuredClone(context.target),
       ...(context.quoteTargetId ? { quoteTargetId: context.quoteTargetId } : {}) } };
@@ -754,9 +770,91 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
     } : {}),
     updatedAt: new Date().toISOString(),
   } };
-  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
+  commitReplyTargetPrune(ds.session, targets, pinned);
   ds.session.replyTargets = targets;
   return () => { Object.assign(ds.session, previous); };
+}
+
+/** Validate a Feishu bot app_id (`cli_...`) carried on a trusted bot event. */
+export function isValidBotAppId(id: string | undefined): id is string {
+  return typeof id === 'string' && /^cli_[a-zA-Z0-9_-]+$/.test(id);
+}
+
+export interface InboundReplySenderInput {
+  /** Platform sender_type (e.g. 'app', 'bot', 'user', or undefined). */
+  senderType?: string;
+  /** Receiver-scoped open_id if present (empty string treated as absent). */
+  senderOpenId?: string;
+  /** Platform-stamped sender_id.app_id if present. */
+  senderAppId?: string;
+  /** Platform-stamped sender_id.union_id if present. */
+  senderUnionId?: string;
+  /** Whether the sender was positively identified as a peer bot (e.g. cross-ref). */
+  knownPeerBot?: boolean;
+  /** Receiving bot's own open_id (prevents classifying self-echo as a foreign bot). */
+  selfBotOpenId?: string;
+  /** Receiving bot's own larkAppId (prevents classifying self-echo app_id as a foreign bot). */
+  selfAppId?: string;
+}
+
+export interface InboundReplySenderIdentity {
+  senderOpenId?: string;
+  senderIsBot?: boolean;
+  senderAppId?: string;
+  senderUnionId?: string;
+  isBotSenderType: boolean;
+  isForeignBot: boolean;
+  /** Resource-download/OAuth policy: includes self echoes and stamped app ids
+   * even when Lark omits sender_type. Distinct from foreign-bot routing. */
+  resourceSenderIsBot: boolean;
+}
+
+/**
+ * Derive the minimal frozen sender identity from an inbound Lark event.
+ *
+ * - Platform-stamped bot `sender_type` (`'app' | 'bot'`) classifies the sender as
+ *   a foreign bot even when Feishu omits `open_id` and supplies only `app_id`
+ *   (excluding self-echoes matching `selfBotOpenId` or `selfAppId`).
+ * - `senderAppId` and bot-locked `senderUnionId` are preserved ONLY when platform
+ *   `sender_type` proves a bot (`'app' | 'bot'`) and it is not self; human,
+ *   cross-ref-only, or untrusted senders never freeze `senderAppId`.
+ */
+export function resolveInboundReplySenderIdentity(
+  input: InboundReplySenderInput,
+): InboundReplySenderIdentity {
+  const senderOpenId = typeof input.senderOpenId === 'string' && input.senderOpenId.trim()
+    ? input.senderOpenId.trim()
+    : undefined;
+  const rawAppId = typeof input.senderAppId === 'string' && input.senderAppId.trim()
+    ? input.senderAppId.trim()
+    : undefined;
+  const rawUnionId = typeof input.senderUnionId === 'string' && input.senderUnionId.trim()
+    ? input.senderUnionId.trim()
+    : undefined;
+  const isBotSenderType = input.senderType === 'app' || input.senderType === 'bot';
+  const isSelfBot = (Boolean(senderOpenId) && Boolean(input.selfBotOpenId) && senderOpenId === input.selfBotOpenId)
+    || (Boolean(rawAppId) && Boolean(input.selfAppId) && rawAppId === input.selfAppId);
+  const isForeignBot = !isSelfBot && (
+    isBotSenderType
+    || (Boolean(senderOpenId) && input.knownPeerBot === true)
+  );
+  const senderIsBot: boolean | undefined = isForeignBot || isBotSenderType
+    ? true
+    : input.senderType === 'user'
+      ? false
+      : undefined;
+  const trustedBotAppId = isBotSenderType && !isSelfBot && isValidBotAppId(rawAppId) ? rawAppId : undefined;
+  const trustedBotUnionId = isBotSenderType && !isSelfBot && rawUnionId ? rawUnionId : undefined;
+  const resourceSenderIsBot = isForeignBot || isBotSenderType || isSelfBot || Boolean(rawAppId);
+  return {
+    ...(senderOpenId ? { senderOpenId } : {}),
+    ...(senderIsBot !== undefined ? { senderIsBot } : {}),
+    ...(trustedBotAppId ? { senderAppId: trustedBotAppId } : {}),
+    ...(trustedBotUnionId ? { senderUnionId: trustedBotUnionId } : {}),
+    isBotSenderType,
+    isForeignBot,
+    resourceSenderIsBot,
+  };
 }
 
 export function beginReplyTargetTurn(
@@ -764,13 +862,14 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
   // for THIS turn's Codex App dispatch (steer/queued/opening). Independent of the
   // mention-back participant record below; both are written per turn.
-  const exactTarget = resolveInboundReplyTarget({
+  const planned = opts?.substituteOwnerPolicy?.personalBridge?.source?.replyTarget;
+  const exactTarget = planned ? { ...planned } : resolveInboundReplyTarget({
     scope: ds.scope,
     chatId: ds.chatId,
     threadRootId: ds.session.rootMessageId,
@@ -780,15 +879,50 @@ export function beginReplyTargetTurn(
   const exactContexts = { ...(ds.session.turnReplyContexts ?? {}) };
   // Re-insertion keeps the newest turn at the end for deterministic bounding.
   delete exactContexts[turnId];
+  const normalizedSenderOpenId = typeof opts?.senderOpenId === 'string' && opts.senderOpenId.trim()
+    ? opts.senderOpenId.trim()
+    : undefined;
+  const normalizedSenderAppId = typeof opts?.senderAppId === 'string' && opts.senderAppId.trim()
+    ? opts.senderAppId.trim()
+    : undefined;
+  const normalizedSenderUnionId = typeof opts?.senderUnionId === 'string' && opts.senderUnionId.trim()
+    ? opts.senderUnionId.trim()
+    : undefined;
+  // Never promote an untrusted `senderAppId` into a bot identity when `senderIsBot`
+  // is not explicitly true (platform-stamped bot).
+  const resolvedRequesterIsBot = opts?.senderIsBot !== undefined
+    ? opts.senderIsBot
+    : normalizedSenderOpenId
+      ? (opts?.participants?.some(p => p.openId === normalizedSenderOpenId)
+          ? opts.participants.find(p => p.openId === normalizedSenderOpenId)!.isBot
+          : ds.session.quoteTargetSenderOpenId === normalizedSenderOpenId && ds.session.quoteTargetSenderIsBot !== undefined
+            ? ds.session.quoteTargetSenderIsBot
+            : undefined)
+      : undefined;
+  const trustedSenderAppId = resolvedRequesterIsBot === true && isValidBotAppId(normalizedSenderAppId)
+    ? normalizedSenderAppId
+    : undefined;
+  const trustedSenderUnionId = resolvedRequesterIsBot === true && normalizedSenderUnionId
+    ? normalizedSenderUnionId
+    : undefined;
+  // Freeze requester identity whenever we have an open_id OR a known sender kind
+  // (including incomplete bot/human senders with missing IDs so delivery fails
+  // closed instead of falling back to a quoted author or skipping checks).
+  const freezeRequesterIdentity = Boolean(
+    (normalizedSenderOpenId || resolvedRequesterIsBot !== undefined)
+    && (!opts?.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
+      || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew),
+  );
   exactContexts[turnId] = {
     target: exactTarget,
-    ...(opts?.senderOpenId && (!opts.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
-      || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew)
-      ? { requesterOpenId: opts.senderOpenId,
-          ...(opts.participants?.some(p => p.openId === opts.senderOpenId)
-            ? { requesterIsBot: opts.participants.find(p => p.openId === opts.senderOpenId)!.isBot }
-            : ds.session.quoteTargetSenderOpenId === opts.senderOpenId && ds.session.quoteTargetSenderIsBot !== undefined
-              ? { requesterIsBot: ds.session.quoteTargetSenderIsBot } : {}) } : {}),
+    ...(freezeRequesterIdentity
+      ? {
+          ...(normalizedSenderOpenId ? { requesterOpenId: normalizedSenderOpenId } : {}),
+          ...(resolvedRequesterIsBot !== undefined ? { requesterIsBot: resolvedRequesterIsBot } : {}),
+          ...(trustedSenderAppId ? { requesterAppId: trustedSenderAppId } : {}),
+          ...(trustedSenderUnionId ? { requesterUnionId: trustedSenderUnionId } : {}),
+        }
+      : {}),
     ...(opts?.sourceMessageId && /^om_[a-zA-Z0-9_-]+$/.test(opts.sourceMessageId)
       ? { sourceMessageId: opts.sourceMessageId } : {}),
     ...(!opts?.synthetic && ds.session.quoteTargetId && !opts?.crossChatOrigin ? { quoteTargetId: ds.session.quoteTargetId } : {}),
@@ -820,6 +954,7 @@ export function beginReplyTargetTurn(
     exactContexts[turnId],
     opts?.noAnswerRequired ? { noAnswerRequired: true } : undefined,
   );
+  const pinnedTurnIds = replyTargetPinnedTurnIds(ds);
   const overflow = Object.keys(exactContexts).length - TURN_REPLY_CONTEXTS_MAX;
   if (overflow > 0) {
     for (const staleTurnId of Object.keys(exactContexts).slice(0, overflow)) {
@@ -838,7 +973,7 @@ export function beginReplyTargetTurn(
     ...(isChatScope ? { quoteOnly: opts?.quoteOnly, substitute: opts?.substitute } : {}),
     ...(opts?.substitute && opts?.substituteReplyAsOwner === true ? {
       substituteOwnerDelivery: true,
-      ...(opts.quoteOnly === true ? { substituteOwnerQuote: true } : {}),
+      ...(!planned && opts.quoteOnly === true ? { substituteOwnerQuote: true } : {}),
       ...(opts.substituteOwnerPolicy ? { substituteOwnerPolicy: structuredClone(opts.substituteOwnerPolicy) } : {}),
     } : {}),
     ...(opts?.senderOpenId ? { senderOpenId: opts.senderOpenId } : {}),
@@ -846,7 +981,7 @@ export function beginReplyTargetTurn(
     ...(opts?.participantsIncomplete ? { participantsIncomplete: true } : {}),
     ...(opts?.crossChatOrigin ? { crossChatOrigin: opts.crossChatOrigin } : {}),
   };
-  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
+  commitReplyTargetPrune(ds.session, targets, pinnedTurnIds);
   ds.session.replyTargets = targets;
 
   if (ds.scope !== 'chat' || (opts?.synthetic && !opts?.registerSharedTopic)) return;
@@ -1042,6 +1177,8 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
           crossChatOrigin: context.crossChatOrigin,
           requesterOpenId: context.requesterOpenId,
           requesterIsBot: context.requesterIsBot,
+          ...(context.requesterAppId ? { requesterAppId: context.requesterAppId } : {}),
+          ...(context.requesterUnionId ? { requesterUnionId: context.requesterUnionId } : {}),
           sourceMessageId: context.sourceMessageId,
         } : {}),
         // `inThread` is deliberately NOT carried over: it describes the shape of

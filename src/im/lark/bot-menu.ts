@@ -55,6 +55,13 @@ export interface BotMenuRuntime {
     unionId: string | undefined,
     chat: BotMenuPrivateChat | undefined,
   ) => boolean;
+  /**
+   * True when the daemon runs `BOTMUX_COORDINATION_MODE=primary`. Bare
+   * `/close` must then be queued through the durable session-control admission
+   * path, which menu events do not enter; the click keeps the typed-command
+   * guide until the menu can enqueue that control itself.
+   */
+  coordinationPrimary?: boolean;
   reply: (input: {
     openId: string;
     chat: BotMenuPrivateChat | undefined;
@@ -277,8 +284,16 @@ export async function handleBotMenuClick(event: BotMenuClickEvent, runtime: BotM
     return;
   }
 
-  if (item.guideKey) {
-    await reply(t(item.guideKey, { cmd: command }, locale));
+  // Durable-primary close control is enqueued only by the message admission
+  // layer (handleThreadReplyAdmitted); menu clicks call handleCommand directly
+  // and would hit its local-close refusal. Preserve the typed-command guide for
+  // /close in that topology until menu events enqueue the same control.
+  const primaryCloseGuideKey = runtime.coordinationPrimary && command === '/close'
+    ? 'private_chat_menu.confirm_in_chat'
+    : undefined;
+  const guideKey = item.guideKey ?? primaryCloseGuideKey;
+  if (guideKey) {
+    await reply(t(guideKey, { cmd: command }, locale));
     return;
   }
   if (hasActiveSession && item.activeSessionGuideKey) {

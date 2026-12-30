@@ -39,7 +39,7 @@
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
@@ -92,6 +92,36 @@ try {
 const TEST_DIR = 'test';
 
 /**
+ * Compile caches shared by every child of this run, and by nothing else.
+ *
+ * Each child gets a fresh HOME and TMPDIR, so without this it re-transpiles the
+ * same src files (Bun, Node, tsx) and worker fixtures re-emit the whole of src. The
+ * entries are keyed by content and never hold test state. Created per run, so a
+ * stale or foreign cache cannot influence a result, and removed on every exit.
+ */
+const compileCache = mkdtempSync(join(realTmpdir(), 'botmux-bun-cache-'));
+const tsxCache = join(compileCache, 'tsx');
+/** dist/worker.js of this run's snapshot once precompileWorker() has published it. */
+let compiledWorker;
+mkdirSync(tsxCache);
+process.once('exit', () => {
+  // Published worker snapshots are read-only trees; a non-root rm needs the bits back.
+  const unlock = directory => {
+    chmodSync(directory, 0o700);
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) unlock(join(directory, entry.name));
+    }
+  };
+  try {
+    unlock(compileCache);
+    rmSync(compileCache, { recursive: true, force: true });
+  } catch (error) {
+    // A leftover cache is litter, not a test result: never change the exit code for it.
+    console.error(`[runner] could not remove ${compileCache}: ${error.message}`);
+  }
+});
+
+/**
  * A scratch dir plus the env that confines a Bun process to it from BIRTH.
  *
  * Bun boots, resolves its preload's imports and touches its user-level caches
@@ -124,6 +154,12 @@ function mintFencedEnv() {
   // Mirrors test/helpers/fence-home-env.ts; kept here as well because that file
   // only runs after Bun has started.
   for (const name of ['BOTS_CONFIG', 'PM2_HOME', 'PLUGIN_PM2_HOME']) delete env[name];
+  env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = join(compileCache, 'bun');
+  env.NODE_COMPILE_CACHE = join(compileCache, 'node');
+  env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR = join(compileCache, 'worker');
+  if (compiledWorker) env.BOTMUX_TEST_COMPILED_WORKER = compiledWorker;
+  // tsx has no cache-location setting; it always uses <tmpdir>/tsx-<uid>.
+  if (process.platform !== 'win32') symlinkSync(tsxCache, join(childTmp, `tsx-${process.geteuid()}`));
   // Keep the tmux socket topology short on POSIX: the child's fence root is
   // /tmp/bmxt-*, NOT scratch/bmxt-*. The latter adds the scratch path to every
   // sun_path and pushes long but valid -L labels over Linux's 108-byte limit.
@@ -577,6 +613,10 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // the serial tail; the runner integration also remains the #6225 subject.
   'test/tmux-process-reaper.test.ts',
   'test/bun-runner-process-reaper.integration.test.ts',
+  // #4937: even in a separate process the native capacity fixture timed
+  // out at durable-wait and at normal child exit under shard contention.
+  // Keep both deadlines intact and let the parallel pool drain first.
+  'test/guard-adequacy-224a.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
@@ -1001,6 +1041,42 @@ function runFiles(files) {
     });
   });
 }
+
+/**
+ * Emit the worker snapshot before the pool starts.
+ *
+ * Tests start src/worker.ts under Node hundreds of times, and tsx spends seconds
+ * loading it each time. With the emitted worker ready up front, spawnNodeTsScript
+ * runs that instead, and no test spends its own time budget on the compile.
+ * A failed emit is not a verdict: the tests then run the source, as they do in a
+ * small targeted run, and report the real error.
+ */
+async function precompileWorker() {
+  const helper = './test/helpers/worker-module-snapshot.mjs';
+  if (!existsSync(helper)) return;
+  const { scratch, env } = mintFencedEnv();
+  try {
+    const probe = [
+      `const { sharedWorkerSnapshot } = await import('${helper}');`,
+      "const { resolveNodeExecutable } = await import('./test/helpers/ts-runner.ts');",
+      'const { root } = sharedWorkerSnapshot(process.env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR, process.cwd(), resolveNodeExecutable());',
+      'process.stdout.write(root);',
+    ].join('\n');
+    const child = spawn('bun', ['-e', probe], { env, stdio: ['ignore', 'pipe', 'inherit'], detached: process.platform !== 'win32' });
+    liveChildren.set(child, scratch);
+    let root = '';
+    child.stdout.on('data', chunk => { root += chunk; });
+    const code = await new Promise((done, reject) => { child.on('error', reject); child.on('close', done); });
+    liveChildren.delete(child);
+    if (code === 0 && root) compiledWorker = join(root, 'dist', 'worker.js');
+    else console.error(`[runner] worker precompile exited ${code}; worker tests run from source`);
+  } finally {
+    removeScratch(scratch);
+  }
+}
+
+// A handful of targeted files costs less from source than the compile does.
+if (runnable.length >= 32) await precompileWorker();
 
 const queue = [...groups];
 const failures = [];

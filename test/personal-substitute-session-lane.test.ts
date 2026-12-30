@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionLaneMatches,
   personalSubstituteSessionRoutingAnchor,
 } from '../src/core/personal-substitute-session-lane.js';
+import { normalizePersonalSubstituteConfig } from '../src/core/personal-substitute-config.js';
 import { personalSubstituteTrustAdmission } from '../src/core/personal-substitute-runtime.js';
 import { freezeSubstituteSessionPolicy } from '../src/core/substitute-mode-policy.js';
 import { activeSessionKey, sessionAnchorId, sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -109,6 +111,46 @@ describe('personal substitute privilege-separated session slots', () => {
       ...target, anchor: personalSubstituteSessionRoutingAnchor('om_topic', 'read-only'),
     })?.sessionId).toBe(colleague!.sessionId);
     expect(findLatestClosedTopicSession(rows, { ...target, anchor: 'om_topic' })?.sessionId).toBe(legacy!.sessionId);
+  });
+
+  it('derives owner-only scenes only from migrated legacy policy', () => {
+    const tiered = normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_owner', targets: [{ openId: 'ou_owner' }],
+      enableDm: false, readOnlyTools: false, tieredAccessEnabled: true,
+    }, { strict: true })!;
+    expect(tiered.legacyUniqueOwnerRequired).toBe(true);
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(tiered, 'group')).toBe(true);
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(tiered, 'p2p')).toBe(true);
+
+    const defaultDm = { enableDm: true, readOnlyTools: true } as const;
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(defaultDm, 'p2p')).toBe(true);
+    expect(legacyPersonalSubstituteOwnerOnlyForScene(defaultDm, 'group')).toBe(false);
+    for (const effectiveGuestToolPolicy of ['off', 'readonly'] as const) {
+      expect(legacyPersonalSubstituteOwnerOnlyForScene({ ...defaultDm, effectiveGuestToolPolicy }, 'p2p')).toBe(false);
+    }
+  });
+
+  it('keeps migrated tiered owner cold restore on the owner lane instead of unrestricted history', () => {
+    const legacy = normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_owner', targets: [{ openId: 'ou_owner' }],
+      enableDm: false, readOnlyTools: false, tieredAccessEnabled: true,
+    }, { strict: true })!;
+    const lane = personalSubstituteSessionLaneForReadOnly(
+      false,
+      legacyPersonalSubstituteOwnerOnlyForScene(legacy, 'group'),
+    );
+    expect(lane).toBe('owner');
+    const rows = (['owner', 'unrestricted'] as const).map((personalSubstituteSessionLane, index) => ({
+      sessionId: `closed-${personalSubstituteSessionLane}`,
+      larkAppId: 'cli_owner', chatId: 'oc_group', rootMessageId: 'om_topic', scope: 'thread',
+      status: 'closed', closedAt: `2026-12-25T00:00:0${index}.000Z`, lastUserPrompt: 'prior turn',
+      personalSubstituteSessionLane,
+    } as Session));
+    const selected = findLatestClosedTopicSession(rows, {
+      larkAppId: 'cli_owner', chatId: 'oc_group',
+      anchor: personalSubstituteSessionRoutingAnchor('om_topic', lane),
+    });
+    expect(selected?.sessionId).toBe('closed-owner');
   });
 
   it('does not collide with a legacy unlaned session at the same visible anchor', () => {

@@ -60,9 +60,27 @@ function revParse(runGit, cwd, spec) {
   return res.ok ? res.stdout.trim().toLowerCase() : null;
 }
 
-function hasMergeBase(runGit, cwd, baseSha, headSha) {
-  const res = runGit(['merge-base', baseSha, headSha], { cwd });
-  return res.ok && res.stdout.trim().length > 0;
+function hasVerifiedMergeBase(runGit, cwd, baseSha, headSha) {
+  const res = runGit(['merge-base', '--all', baseSha, headSha], { cwd });
+  if (!res.ok || !res.stdout.trim()) return false;
+  const candidate = res.stdout.trim();
+  if (candidate === baseSha || candidate === headSha) return true;
+
+  const shallow = runGit(['rev-parse', '--is-shallow-repository'], { cwd });
+  if (!shallow.ok) return false;
+  if (shallow.stdout.trim() === 'false') return true;
+
+  // A sync merge can expose the PR's original fork while its longer parent
+  // path to a newer common ancestor is still cut off. Shallow boundaries
+  // appear as roots. Only roots outside the candidate's ancestry matter:
+  // a normal fork needn't download any more of its shared history. Deepen
+  // conservatively if multiple bases could still turn out to be related.
+  if (!SHA40_LOWER_PATTERN.test(candidate)) return false;
+  const roots = runGit(
+    ['rev-list', '--max-parents=0', '--max-count=1', baseSha, headSha, `^${candidate}`],
+    { cwd },
+  );
+  return roots.ok && !roots.stdout.trim();
 }
 
 function fetchCommitAtDepth(runGit, cwd, sha, depth, fallbackRef = null) {
@@ -124,8 +142,7 @@ export function synthesizePrTestMerge({
 
   const prHeadFallbackRef = `refs/pull/${parsedPr}/head:refs/remotes/origin/pr-${parsedPr}-head`;
 
-  // Step 2: Fetch exact headSha and deepen history progressively until a
-  // merge-base exists between baseSha and headSha.
+  // Step 2: Fetch exact headSha and deepen until the merge base is reliable.
   let headFetched = revParse(runGit, cwd, `${headSha}^{commit}`) === headSha;
   if (!headFetched) {
     const initialHead = fetchCommitAtDepth(runGit, cwd, headSha, DEEPEN_STEPS[0], prHeadFallbackRef);
@@ -139,12 +156,12 @@ export function synthesizePrTestMerge({
     headFetched = true;
   }
 
-  let mergeBaseFound = hasMergeBase(runGit, cwd, baseSha, headSha);
+  let mergeBaseFound = hasVerifiedMergeBase(runGit, cwd, baseSha, headSha);
   for (const depth of DEEPEN_STEPS) {
     if (mergeBaseFound) break;
     fetchCommitAtDepth(runGit, cwd, baseSha, depth);
     fetchCommitAtDepth(runGit, cwd, headSha, depth, prHeadFallbackRef);
-    mergeBaseFound = hasMergeBase(runGit, cwd, baseSha, headSha);
+    mergeBaseFound = hasVerifiedMergeBase(runGit, cwd, baseSha, headSha);
   }
 
   if (!mergeBaseFound) {
@@ -156,14 +173,14 @@ export function synthesizePrTestMerge({
       runGit(['fetch', '--no-tags', 'origin', baseSha], { cwd });
     }
     fetchCommitAtDepth(runGit, cwd, headSha, null, prHeadFallbackRef);
-    mergeBaseFound = hasMergeBase(runGit, cwd, baseSha, headSha);
+    mergeBaseFound = hasVerifiedMergeBase(runGit, cwd, baseSha, headSha);
   }
 
   if (!mergeBaseFound) {
     return {
       ok: false,
       mergeConflict: false,
-      error: `Refusing to merge unrelated histories: no merge-base between ${baseSha} and ${headSha}`,
+      error: `Cannot verify merge-base between ${baseSha} and ${headSha} (unrelated or incomplete histories)`,
     };
   }
 

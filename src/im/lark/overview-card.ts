@@ -18,11 +18,15 @@ import type { SessionRow } from '../../core/dashboard-rows.js';
 import { type Locale, t } from '../../i18n/index.js';
 
 import { buildSessionsCard } from './sessions-card.js';
-import { buildSchedulesCard } from './schedules-card.js';
+import { buildSchedulesCard, parseSchedulesListBody, parseSchedulesListResponse } from './schedules-card.js';
 import { buildSettingsCard } from './settings-card.js';
-import { buildGroupsCard } from './groups-card.js';
+import {
+  buildGroupsCard,
+  formatThrownError,
+  groupsResponseFailureReason,
+} from './groups-card.js';
 import { composeSections } from '../../dashboard/settings-card-model.js';
-import type { GroupsBotInput, GroupsChatInput } from '../../dashboard/groups-card-model.js';
+import { parseGroupsMatrix } from '../../dashboard/groups-card-model.js';
 import {
   resolveWorkbenchButtonLinks,
   type WorkbenchButtonLinks,
@@ -179,6 +183,7 @@ export interface BuildOverviewCardOpts {
 export interface OverviewSnapshotInput {
   sessions: ReadonlyArray<SessionRow>;
   schedules: ReadonlyArray<ScheduleCardTaskInput>;
+  schedulesDroppedTaskCount?: number;
   settings: DashboardSettingsInput;
 }
 
@@ -322,6 +327,19 @@ export function buildOverviewCard(
         )}</font>`,
     },
   });
+  if ((snapshot.schedulesDroppedTaskCount ?? 0) > 0) {
+    elements.push({
+      tag: 'note',
+      elements: [{
+        tag: 'lark_md',
+        content: t(
+          'card.dashboard.schedules.partial_data',
+          { count: String(snapshot.schedulesDroppedTaskCount) },
+          opts.locale,
+        ),
+      }],
+    });
+  }
   elements.push({
     tag: 'action',
     actions: [{
@@ -511,16 +529,22 @@ export async function handleOverviewCardAction(
     } catch (e) {
       return errorToast('card.dashboard.schedules.list_failed', { reason: (e as Error).message }, locale);
     }
-    if (r.status !== 200) {
-      const reason = String((r.body as any)?.error ?? `http_${r.status}`);
-      return errorToast('card.dashboard.schedules.list_failed', { reason }, locale);
+    const parsed = parseSchedulesListResponse(r);
+    if (!parsed.ok) {
+      return errorToast('card.dashboard.schedules.list_failed', { reason: parsed.reason }, locale);
     }
-    const tasks = ((r.body as { schedules?: ReadonlyArray<ScheduleCardTaskInput> })?.schedules) ?? [];
     // See sessions branch above for drilldown opts. `scope: 'global'` threads
     // global view semantics through refresh/page/detail/back/pause/resume.
     const cardJson = buildSchedulesCard(
-      tasks,
-      { invokerOpenId: operatorOpenId, locale, page: 1, origin: 'overview', scope: 'global' },
+      parsed.tasks,
+      {
+        invokerOpenId: operatorOpenId,
+        locale,
+        page: 1,
+        origin: 'overview',
+        scope: 'global',
+        droppedTaskCount: parsed.droppedTaskCount,
+      },
       nowMs,
     );
     return { card: { type: 'raw', data: JSON.parse(cardJson) as Record<string, unknown> } };
@@ -557,14 +581,17 @@ export async function handleOverviewCardAction(
     try {
       r = await client.request({ method: 'GET', path: '/__daemon/groups-matrix?scope=global' });
     } catch (e) {
-      return errorToast('card.dashboard.groups.list_failed', { reason: (e as Error).message }, locale);
+      return errorToast('card.dashboard.groups.list_failed', { reason: formatThrownError(e) }, locale);
     }
     if (r.status !== 200) {
-      const reason = String((r.body as any)?.error ?? `http_${r.status}`);
+      const reason = groupsResponseFailureReason(r.body, r.status);
       return errorToast('card.dashboard.groups.list_failed', { reason }, locale);
     }
-    const body = (r.body as { chats?: ReadonlyArray<GroupsChatInput>; bots?: ReadonlyArray<GroupsBotInput> }) ?? {};
-    const matrix = { chats: body.chats ?? [], bots: body.bots ?? [] };
+    const matrix = parseGroupsMatrix(r.body);
+    if (!matrix) {
+      const reason = groupsResponseFailureReason(r.body, r.status);
+      return errorToast('card.dashboard.groups.list_failed', { reason }, locale);
+    }
     // Drilldown subcard — `origin` preserves return-to-overview;
     // `scope: 'global'` keeps full matrix semantics.
     const cardJson = buildGroupsCard(matrix, {
@@ -603,10 +630,15 @@ async function rebuildOverview(
   if (!body || typeof body !== 'object' || !body.settings) {
     return errorToast('card.dashboard.overview.overview_failed', { reason: 'malformed_body' }, locale);
   }
+  const parsedSchedules = parseSchedulesListBody(body);
+  if (!parsedSchedules.ok) {
+    return errorToast('card.dashboard.overview.overview_failed', { reason: parsedSchedules.reason }, locale);
+  }
   const cardJson = buildOverviewCard(
     {
       sessions: body.sessions ?? [],
-      schedules: body.schedules ?? [],
+      schedules: parsedSchedules.tasks,
+      schedulesDroppedTaskCount: parsedSchedules.droppedTaskCount,
       settings: body.settings,
     },
     { invokerOpenId, locale, workbench },

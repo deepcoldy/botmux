@@ -257,6 +257,18 @@ export async function setReplyModeForGroup(
   return { status: upstream.status, body: json ?? text };
 }
 
+/** Persist (or clear/inherit) the per-chat group chat policy override on the named group member bot. */
+export async function setGroupChatPolicyForGroup(
+  chatId: string, appId: string, bodyRaw: string, deps: GroupsActionDeps,
+): Promise<HandlerResult> {
+  const upstream = await deps.proxyToDaemon(appId, `/api/group-chat-policy/${encodeURIComponent(chatId)}`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: bodyRaw,
+  });
+  const { text, json } = await parseUpstream(upstream);
+  if (upstream.ok && json?.ok === true) deps.invalidateGroups?.();
+  return { status: upstream.status, body: json ?? text };
+}
+
 /** Persist the inactivity policy on the named group member bot. */
 export async function setIdleCloseForGroup(
   chatId: string, appId: string, bodyRaw: string, deps: GroupsActionDeps,

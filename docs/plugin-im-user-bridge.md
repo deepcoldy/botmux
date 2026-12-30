@@ -1,6 +1,6 @@
 # 插件扩展点：`imUserBridge` 协议规范
 
-`imUserBridge` 是 botmux 的通用用户身份 IM 桥接插件贡献点。插件通过本协议向宿主（Dashboard / Daemon）暴露本地 loopback HTTP 接口，使管理员在安装并启用插件后，能够在 Dashboard「会话历史」弹窗中以真人身份向当前 IM 群或话题发送消息，从而原生触发对应 Bot 响应。
+`imUserBridge` 通过本机回环 HTTP 接口提供用户身份的 IM 能力。Dashboard 可使用发送插件在「会话历史」中发言。Daemon 可使用独立收件插件接收[个人分身](personal-substitute.md)请求，并通过平台授权以本人身份回复。
 
 botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部客户端实现。未安装或未启用任何 `imUserBridge` 插件时，Dashboard 行为与既有版本完全一致。
 
@@ -31,9 +31,10 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 | --- | --- | --- | --- |
 | `schemaVersion` | `1` | 是 | 固定为数字 `1` |
 | `platforms` | `string[]` | 是 | 非空数组，最多 16 项；每项必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`（小写、无首尾空白），扫描时按首次出现顺序去重 |
-| `capabilities` | `string[]` | 是 | 枚举子集 `["status", "send", "react"]`，**必须同时包含 `"status"` 与 `"send"`** |
+| `capabilities` | `string[]` | 是 | 必须含 `status`，且至少包含 `send`、`inbound` 之一，另可声明 `react` |
 | `endpoints.status` | `string` | 是 | 严格 HTTP 路径（见下） |
-| `endpoints.send` | `string` | 是 | 严格 HTTP 路径（见下） |
+| `endpoints.send` | `string` | 声明 `send` 时必填 | 严格 HTTP 路径（见下） |
+| `endpoints.inboundPoll` | `string` | 声明 `inbound` 时必填 | 严格 HTTP 路径。纯收件桥只声明 `["status","inbound"]`，不会参与发送候选选择。 |
 | `endpoints.react` | `string` | 当 `capabilities` 含 `"react"` 时必填 | 严格 HTTP 路径（见下）；即使未声明 `react` 能力，只要出现该字段也必须合法 |
 
 **严格 HTTP 路径规则（`validateStrictPluginHttpPath`）**：
@@ -62,7 +63,7 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
    - 插件**必须**在所有 `imUserBridge` 端点上使用常量时间比较（如 `crypto.timingSafeEqual`）同时校验 `Authorization` 与 `X-Botmux-Plugin-Id`，校验失败返回 `401`。
    - 插件服务应仅监听 `127.0.0.1`（或 `::1`）。
 3. **保留回调路径拦截**：
-   - `imUserBridge.endpoints.{status,send,react}` 全部纳入 `collectReservedPluginCallbackEndpoints`（与 `/botmux/*`、`cardActions.endpoint`、`commands.endpoint` 同级）。
+   - `imUserBridge.endpoints.{status,send,react,inboundPoll}` 全部纳入 `collectReservedPluginCallbackEndpoints`（与 `/botmux/*`、`cardActions.endpoint`、`commands.endpoint` 同级）。
    - 禁止在同插件的 `webhooks` 路由中暴露或覆盖这些端点（安装扫描与运行时双层拒绝）。
    - Dashboard 插件服务代理 `/api/plugins/<pluginId>/service/*` 会直接以 `403 plugin_internal_endpoint_forbidden` 拦截对这些端点及其大小写/百分号编码/子路径变体的浏览器访问，浏览器无法绕过宿主网关直调插件发送接口。
 4. **防重定向与敏感信息脱敏**：
@@ -106,6 +107,23 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 - `reason`（可选）: 未就绪时的简短机器/可读原因（如 `"not_logged_in"`），可为 `null`；
 - `user`（可选）: 当前登录真人信息；`avatarUrl` 仅接受无凭据参数、无内嵌用户名密码的 `http:`/`https:` URL；
 - `capabilities`（可选）: 运行时能力列表，宿主会与清单声明的 `capabilities` 取交集，可用于动态收窄（例如当前账号暂不支持 `react` 或只读降级）。
+
+纯收件插件的清单示例如下。若不提供状态表情，移除 `react` 能力和对应端点即可。
+
+```json
+{
+  "schemaVersion": 1,
+  "platforms": ["lark"],
+  "capabilities": ["status", "inbound", "react"],
+  "endpoints": {
+    "status": "/bridge/status",
+    "inboundPoll": "/bridge/poll",
+    "react": "/bridge/react"
+  }
+}
+```
+
+插件自行完成用户登录、会话发现和消息来源核验。宿主只选择目标 Bot 已启用、`ready` 和 `authenticated` 均为真的唯一合格收件插件。使用 `transport: "platform"` 和 `inboundTransport: "plugin"` 时只需 `inbound`，发送仍要求平台授权。插件代发则收件插件还须支持 `send`。无合格来源或有多个候选时暂停轮询。官方用户读源尚未实现，`auto` 当前也选择插件。
 
 ### 3.2 发送消息：`POST <endpoints.send>`
 
@@ -202,6 +220,92 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 
 ---
 
+#### 分身原消息的状态表情
+
+插件需在状态响应中同时声明 `capabilities` 含 `react` 和 `features.react: true`。宿主的 `gateway.react` 锁定本轮收件插件，用同一 `turnKey` 关联下列操作。表情请求独立于消息发送，失败不会触发重发。
+
+```json
+{
+  "platform": "lark", "chatId": "oc_group_1", "messageId": "om_msg_1",
+  "action": "add", "emojiType": "OnIt", "turnKey": "turn_example_1"
+}
+```
+
+插件对同一会话、消息、`turnKey`、动作和表情做幂等处理。新增成功时返回 `{"ok":true,"reactionId":"rx_example_1"}`。仅当本轮确实创建了该表情时才返回其句柄。撤回时宿主携带同一组字段、`action: "remove"` 和本轮的 `reactionId`。插件需核对归属，不得按消息或表情类型批量删除。缺少句柄或结果不明时宿主跳过撤回。
+
+受理后添加 `OnIt`。等待审批、取消和失败时仅清理本轮 `OnIt`。终稿收到平台回执后才添加一次 `DONE`，包括获批后续跑的终稿。进度提醒和审批卡均不算终稿。旧版 Dashboard 的单次添加仍可省略 `action`。
+
+### 3.4 入站长轮询 `POST <endpoints.inboundPoll>`
+
+**策略同步**。支持同步的插件在 `GET <endpoints.status>?platform=lark` 的成功响应里给出 `policy`。只报告范围和数量，避免在状态页暴露会话名单。
+
+```json
+{
+  "ok": true, "platform": "lark", "ready": true, "authenticated": true,
+  "capabilities": ["status", "inbound", "react"], "features": {"react": true},
+  "policy": {
+    "groupScope": "allowlist", "dmScope": "all_internal_human",
+    "hasSelfChat": true, "excludedCount": 0, "triggerPrefixes": ["ask"]
+  }
+}
+```
+
+宿主识别有效的 `policy` 后，在轮询中附上版本化的 `effectivePolicy`。旧插件省略 `policy` 即可继续使用原请求结构。下面是一次初始请求。
+
+```json
+{
+  "platform": "lark", "sessionId": "personal-substitute:cli_example",
+  "since": "now", "waitSec": 20, "limit": 100,
+  "effectivePolicy": {
+    "version": 1, "groupScope": "allowlist", "dmScope": "all_internal_human",
+    "allowChatIds": [], "excludeChatIds": [],
+    "triggerPrefixes": ["ask"],
+    "groupTriggerPrefixes": ["ask"], "dmTriggerPrefixes": [],
+    "groupRequirePrefix": true, "dmRequirePrefix": false
+  }
+}
+```
+
+| 字段 | 插件上报的 `policy` | 宿主下发的 `effectivePolicy` v1 |
+| --- | --- | --- |
+| `groupScope` | `allowlist`、`all_internal` | 另有 `disabled` |
+| `dmScope` | `allowlist`、`owner_self_only`、`all_internal_human` | 另有 `disabled`、`inherit`（仅兼容旧对端；当前宿主下发值见下） |
+| 会话限制 | `hasSelfChat`、`excludedCount` | `allowChatIds`（必填数组）、`excludeChatIds`，使用当前应用的会话 ID |
+| `triggerPrefixes` | 插件允许的前缀，空列表表示插件不额外限制 | 已启用场景的有效前缀并集，供旧插件取交集 |
+| `groupTriggerPrefixes` / `dmTriggerPrefixes` | — | 任一场景配置独立列表时同时下发，未配置的一侧继承共有前缀，显式空列表保持为空 |
+| `groupRequirePrefix` / `dmRequirePrefix` | — | 该场景有有效前缀且未关闭强制开关时为 `true` |
+
+v1 保留表中的私聊范围枚举仅用于协议兼容。当前宿主只下发 `all_internal_human` 或 `disabled`，不再从已删除的宿主私聊范围配置生成 `inherit`、`allowlist` 或 `owner_self_only`。插件上报的旧值只描述插件自身可见范围，不会恢复宿主旧语义。群聊与私聊统一由宿主按当前 `chatScope` / `chats` / `excludedChats` 准入；为避免 v1 误收窄私聊，仅在 `enableDm=false` 且群聊使用 `allowlist` 时填充 `allowChatIds`，其余情况传空数组。
+
+旧版插件只使用共有前缀。支持新字段的插件应按场景匹配，保留各自的可见范围和排除项。历史配置中的审批命令不会进入下发的前缀列表。宿主在插件收件、平台代发时，仅为已认证轮询中与当前策略逐字段相符的内部消息授予免前缀资格。群聊必须在开头真实提及本人，同事私聊必须提供对端身份证明，自聊必须已绑定且使用固定单行签名。转发、附件和身份不符一律拒绝。
+
+插件在自身可见范围内取交集，排除项优先。未知版本不得扩大范围。配置变更会中断旧轮询。宿主在准入和发送前仍会核验当前权限，插件上报的状态不能替代消息证据。
+
+`allowExternal: true` 时 v1 无法表达“包含外部群”的范围，宿主省略 `effectivePolicy`，不让插件用 `all_internal` 提前误滤已授权消息；此时仍由宿主在准入与发送边界逐项执行完整策略。
+
+**响应与游标**。首次用 `now` 跳过历史。返回非空、不透明的 `cursor` 和经登录确认的 `self`，无新消息时也要返回游标和空数组。宿主处理完一批后才推进游标。插件应允许从原游标重读，重放时保持事件和消息 ID 稳定。游标只适用于同一收件插件和主人，进程冷启动从 `now` 开始。
+
+```json
+{
+  "ok": true, "platform": "lark", "cursor": "next_1",
+  "self": {"openId": "ou_owner_1"},
+  "messages": [{
+    "eventId": "event_1", "providerMessageId": "om_msg_1", "openMessageId": "om_msg_1",
+    "chatId": "oc_self_1", "providerChatId": "oc_self_1", "openChatId": "oc_self_1",
+    "chatType": "p2p", "chatMode": "direct", "isExternal": false,
+    "sender": {"senderType": "user", "openId": "ou_owner_1", "isSelf": true},
+    "ownerSelfChat": {"chatId": "oc_self_1", "peerOpenId": "ou_owner_1"},
+    "p2pPeer": {"chatId": "oc_self_1", "peerOpenId": "ou_owner_1", "isOwnerSelfChat": true, "isExternal": false},
+    "text": "ask 查询任务进度", "mentions": [], "hasAttachments": false, "createdAtMs": 1795980005000
+  }]
+}
+```
+
+- `chatType: "group"` 对应 `chatMode: "group"` 或 `"topic"`，`p2p` 对应 `direct`。仅在平台证明确有话题时提供 `threadId` 和 `rootMessageId`，普通引用可携带 `parentMessageId`。转发须标记 `forwarded: true`。保留完整原文供去重、签名和命令分类，交给模型时才截断。
+- 自聊必须同时证明发送者和对端都是登录本人。内部同事主动私聊时省略 `ownerSelfChat`，提供 `p2pPeer`，令 `peerOpenId` 等于同事的 `sender.openId`，`isOwnerSelfChat` 和 `sender.isSelf` 均为 `false`。会话各 ID 必须一致。主人发给同事的消息、外部联系人和身份不明的消息均不可冒充同事入站。
+- `mentions` 携带真实消息中的 `key`、身份 ID、`name` 和 `isSelf`。仅当平台提及位置紧随前缀时才标记 `afterPrefix: true`，供自聊去掉可选的本人提及。不得仅凭正文里的显示名推断身份。
+- 尽可能使用与 Bot WS 一致的 `eventId`、`openMessageId` 和 `openChatId`，保留提供方 ID。宿主在领取消息前按本人发送回执及内容指纹拦截回显，随后按消息别名与事件去重。本人富文本可附原始 `postContent` 供比对。插件也应过滤自动回复，保留本人直接发出的显式请求。普通 @Bot 和 Bot 私聊由 Bot 自身处理。
+
 ## 4. 超时、体积限制与端到端预算
 
 | 限制项 | 默认上限 | 说明 |
@@ -212,7 +316,8 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 | `react` 单次 loopback 上限 | `10,000 ms` | 实际取 `min(10_000 ms, 剩余总预算)` |
 | Dashboard 入口 JSON 请求体 | `32 KiB` | 超限返回 `413 body_too_large` |
 | 宿主 → 插件 JSON 请求体 | `128 KiB` | 超限返回 `413 plugin_im_user_bridge_request_too_large` |
-| 插件 → 宿主 JSON 响应体 | `64 KiB` | 超限截断并取消流，返回 `plugin_im_user_bridge_response_too_large` |
+| 常规插件 → 宿主 JSON 响应体 | `64 KiB` | 超限截断并取消流，返回 `plugin_im_user_bridge_response_too_large` |
+| 入站轮询 | 每批最多 100 条、响应最多 1 MiB | `waitSec` 最长 60 秒，宿主另留 10 秒传输时间。单条格式错误隔离并计入 `droppedCount` |
 | 发送文本 `text` 长度 | `8,000` 字符 | 去除首尾空白后非空、禁止 NUL（`\u0000`） |
 
 ---

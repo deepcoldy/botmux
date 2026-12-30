@@ -34,7 +34,7 @@ import { createBrowser, createPage, createAgent } from './e2e-browser/helpers.js
 import { runWithScenarioLifecycle, registerScenarioResource, scenarioSignal } from './e2e-browser/scenario-lifecycle.js';
 import { acquireLease, holdLeaseForPage } from './e2e-browser/chat-lease.js';
 import { runWithReportScope } from './e2e-browser/report-scope.js';
-import { openFeishuSession, closeAllFeishuLanes, closeFeishuLane } from './e2e-browser/feishu-session.js';
+import { openFeishuSession, closeAllFeishuLanes, closeFeishuLane, releaseFeishuSession } from './e2e-browser/feishu-session.js';
 import { runFeishuScenario, describe as suiteDescribe, beforeAll as suiteBeforeAll, afterAll as suiteAfterAll, it as suiteIt } from './e2e-browser/midscene-suite.js';
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
@@ -89,6 +89,55 @@ describe('Midscene abort resource boundaries', () => {
     await expect(result).resolves.toBe('passed');
     expect(rig.server.kill).toHaveBeenCalledOnce();
     expect(rig.context.closed).toBe(true);
+  });
+
+  it('rejects lane teardown when context close, graceful browser close and owned kill all hang', async () => {
+    const rig = browserRig();
+    rig.context.close = vi.fn(() => new Promise<void>(() => {}));
+    rig.browser.close = vi.fn(() => new Promise<void>(() => {}));
+    rig.server.close = vi.fn(() => new Promise<void>(() => {}));
+    rig.server.kill = vi.fn(() => new Promise<void>(() => {}));
+    fake.launch.mockResolvedValue(rig.server);
+    await openFeishuSession(undefined, { laneKey: 'double-fault-teardown' });
+
+    const teardown = closeFeishuLane('double-fault-teardown').catch((error) => error);
+    // 30s context bound + 30s graceful-close bound + 5s forced-kill bound.
+    await vi.advanceTimersByTimeAsync(65_001);
+    await expect(teardown).resolves.toMatchObject({ name: 'AggregateError' });
+    expect(rig.server.kill).toHaveBeenCalledOnce();
+  });
+
+  it('resolves lane teardown when graceful close rejected but owned kill reaped the browser', async () => {
+    const rig = browserRig(true);
+    fake.launch.mockResolvedValue(rig.server);
+    await openFeishuSession(undefined, { laneKey: 'reaped-after-graceful-reject' });
+
+    // The context 'close' event also starts the memoized browser close; drain
+    // its graceful rejection and successful forced kill before asserting.
+    await flush();
+    await expect(closeFeishuLane('reaped-after-graceful-reject')).resolves.toBeUndefined();
+    expect(rig.server.kill).toHaveBeenCalledOnce();
+  });
+
+  it('waits for the full serial lane cleanup budget when releasing a half-built session without a page', async () => {
+    const releaseLane = vi.fn(async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, 40_000));
+    });
+    const release = releaseFeishuSession(
+      { releaseLane } as any,
+      { closeBotSession: false, publishVideo: false },
+    );
+    let settled = false;
+    void release.then(() => { settled = true; });
+
+    // The old per-step 30s outer bound gave up while lane cleanup was still
+    // running and let the retry overlap the owned Chromium teardown.
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(settled).toBe(true);
+    expect(releaseLane).toHaveBeenCalledOnce();
+    await release;
   });
 
   it('keeps a shared lane context after normal cases while closing each case page', async () => {

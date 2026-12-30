@@ -50,7 +50,7 @@ import {
   PROTECTED_HTTP_SHARED_READ_PROTOCOL,
   protectedHttpEgressAuthTokenPath,
 } from '../../core/protected-http-egress-host.js';
-import { ensurePrivateGatewayDir } from '../../core/plugins/mcp/socket-dir.js';
+import { ensurePrivateGatewayDir, withSessionMcpGatewayLifecycleSync } from '../../core/plugins/mcp/socket-dir.js';
 import { isValidPluginId } from '../../core/plugins/ids.js';
 import { cliSurvivesWorkerExit } from '../../core/cli-pid-marker-handoff.js';
 import { SANDBOX_RELAY_ROUTE_GATE_ENV } from '../../core/sandbox-send-route.js';
@@ -1720,7 +1720,9 @@ export function prepareDirectSandbox(opts: {
       // another file-policy ancestor grant may also admit the canonical path.
       // The outer network runner reads the real directory outside bwrap.
       const egressAuthDir = dirname(protectedHttpEgressAuthTokenPath(join(hostDir, 'e.sock')));
-      ensurePrivateGatewayDir(egressAuthDir);
+      withSessionMcpGatewayLifecycleSync(opts.sessionId, opts.dataDir, () => {
+        ensurePrivateGatewayDir(egressAuthDir);
+      });
       args.push('--tmpfs', join(sandboxDir, basename(egressAuthDir)),
         '--dir', hostDir, '--tmpfs', egressAuthDir);
       sandboxMcpGatewaySocketPath = join(sandboxDir, basename(mcpSocketPath));
@@ -2025,6 +2027,7 @@ const RELAY_FLAGS_VAL = new Set([
   '--mention',
   '--quote',
   '--reply-to',
+  '--reply-format',
   '--response-kind',
   '--expected-link',
   '--as',
@@ -2251,6 +2254,9 @@ export function validateRelayRequest(
       // ['--mention','--session-id'] and have --session-id swallowed as the
       // value, corrupting the worker-forced session-id (self-DoS).
       if (v.startsWith('--')) return { ok: false, error: `flag ${f} value must not be a flag` };
+      if (f === '--reply-format' && !['text', 'post', 'card'].includes(v)) {
+        return { ok: false, error: 'flag --reply-format must be text, post, or card' };
+      }
       if (f === '--response-kind' && !['progress', 'final', 'auxiliary'].includes(v)) {
         return { ok: false, error: 'flag --response-kind must be progress, final, or auxiliary' };
       }

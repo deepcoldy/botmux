@@ -205,6 +205,9 @@ export interface DaemonSession {
   cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown; botSteerRequested?: boolean }>;
   workerPort: number | null;     // HTTP port for xterm.js
   workerToken: string | null;    // write token for xterm.js
+  /** Most recent successful deliberate suspend reason. In-memory only: restored
+   * sessions intentionally show the common-possibilities page after a restart. */
+  lastSuspendReason?: string;
   /** Independent read-only xterm capability. Optional for hydrated/legacy
    * sessions; live workers publish it with their ready event. */
   workerViewToken?: string | null;
@@ -251,6 +254,9 @@ export interface DaemonSession {
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
+    /** This exact worker generation rejects ownerless native wakes before any
+     * readiness/hold/direct-submit side effect when its own authority is live. */
+    nativeWakeOwnerlessFence?: true;
   };
   /** Per-worker-generation HMAC key for the protected local-service proxy.
    * It exists only in daemon/worker memory and crosses only their private IPC. */
@@ -332,6 +338,10 @@ export interface DaemonSession {
    *  across parked prompt_ready recovery; only an untouched receipt may restore
    *  the previous state. A worker exit/refork makes this generation stale. */
   inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
+  /** 当前会话进程还没报 ready 时，先记下这期间的重启和停止。 */
+  startingWorker?: import('./starting-worker-controls.js').StartingWorkerControls;
+  /** 会话进程新起的 CLI 还没画出第一个输入框（接回还活着的、接管外面在跑的都不算）。 */
+  firstPromptPending?: boolean;
   /** Last confirmed TraeX home of the running CLI generation (memory-only,
    *  never persisted). Updated only on confirmed spawn (`ready`) or correlated
    *  `restart_result: succeeded`, never optimistically on restart IPC send. */
@@ -817,6 +827,11 @@ export interface DaemonSession {
     owns?: () => boolean;
     turnId?: string;
   }>;
+  /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
+   *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
+   *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so
+   *  TurnResult and outcome-based reactions close cleanly and never double-fire. */
+  scheduledWaitTurns?: Map<string, number | undefined>;
   /** Card body display mode. Default 'hidden'. When user clicks 显示输出, defaults to 'screenshot'. */
   displayMode?: DisplayMode;
   /** Latest uploaded screenshot image_key for the streaming card. */
@@ -891,6 +906,17 @@ export interface DaemonSession {
    *  streamCardLabel) and a suspend guard (idle-worker-sweeper: the tasks die
    *  with the CLI). In-memory only. */
   backgroundTaskCount?: number;
+  /** Live Antigravity one-shot `schedule(DurationSeconds)` timer count reported
+   *  by `antigravity_oneshot_timers_sync`. Strictly display-only for the idle
+   *  streaming card header (see streamCardLabel); never blocks execution
+   *  capacity, idle suspend, or close-busy checks. In-memory only. */
+  activeOneShotTimerCount?: number;
+  /** In-memory latch set while a one-shot timer count is live and the card may
+   *  show the timer-wait header. Survives settleBackgroundStateOnCliLoss
+   *  clearing the count during a clean claude_exit, so the worker-exit /
+   *  retirement generation that follows can still repaint the card. Cleared
+   *  on a zero-count sync or after the teardown repaint is scheduled. */
+  oneShotTimerLossPaintPending?: boolean;
   /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
   backgroundOnly?: boolean;
   /** In-memory timestamp (ms) of the latest meaningful execution activity
@@ -1628,6 +1654,13 @@ export interface DaemonSession {
      * these old descendants; the long-lived CLI root itself is the exception. */
     preexistingProcessIdentities?: string[];
   };
+  /** Daemon-local successor epoch, advanced only by a distinct turn-bearing
+   * execution publication. Anonymous rotations/revokes do not change it. */
+  managedTurnEpoch?: import('./managed-turn-epoch.js').ManagedTurnEpoch;
+  /** Authenticated managed-origin events between ingest and actual delivery
+   * (including deferred replay). Keyed by contract eventId when available and
+   * pruned whenever the worker generation changes. */
+  managedTurnOriginPending?: Map<unknown, import('./managed-turn-epoch.js').ManagedTurnPending>;
   /** Bounded per-worker-generation tombstone set of revoked managed-origin
    *  capabilities. Prevents an async-delayed `managed_turn_origin` from
    *  reinstalling a capability whose `managed_turn_origin_revoked` already

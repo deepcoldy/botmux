@@ -1301,12 +1301,15 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     const logPath = join(dir, 'requests.jsonl');
     copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
     chmodSync(fakeCodex, 0o755);
+    const expectsHistory = ['lost-terminal', 'late-start-lost-terminal', 'history-missing-status'].includes(mode);
+    const evidenceGate = join(dir, 'release-compact-evidence');
     const control = new ControlCollector(dir);
     await control.listen();
     const harness = startRunner(fakeCodex, dir, logPath, '0.177.4', 'success', control.bootstrap.path, {
       env: {
         BOTMUX_TEST_COMPACT_MS: '80',
         BOTMUX_TEST_COMPACT_RECOVERY_TIMEOUT_MS: '500',
+        ...(expectsHistory ? { FAKE_COMPACT_EVIDENCE_GATE: evidenceGate } : {}),
         FAKE_COMPACT_MODE: mode,
       },
     });
@@ -1319,6 +1322,13 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
         'after', { text: 'after', clientUserMessageId: 'om_after' }, 'om_after', true,
       ) + '\r');
+      if (expectsHistory) {
+        // No native compaction item yet. Release it during recovery rather
+        // than racing the runner's last history poll with a delayed timer.
+        expect(fatalObserved()).toBe(false);
+        expect(readRequests(logPath).some(r => r.method === 'thread/turns/list')).toBe(false);
+        writeFileSync(evidenceGate, '');
+      }
       await waitFor(harness, fatalObserved, 5_000);
       expect(control.finals).toEqual([]);
       expect(readRequests(logPath).filter(r => r.method === 'turn/start')).toEqual([]);
@@ -1327,7 +1337,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       // Only evidence-bound native ids can trigger a history lookup. Foreign or
       // evidence-free turns must stay fenced without probing an arbitrary id.
       expect(readRequests(logPath).some(r => r.method === 'thread/turns/list'))
-        .toBe(['lost-terminal', 'late-start-lost-terminal', 'history-missing-status'].includes(mode));
+        .toBe(expectsHistory);
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -3692,7 +3702,8 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         { text: 'warm recovery' }, 'om_warm_recovery')}\r`);
       await waitForNative(() => readRequests(logPath).filter(request => request.method === 'turn/start').length === 4);
       const head = { state: 'prepared', dispatchId: 'warm-dispatch', turnId: 'om_warm_recovery',
-        codexAppSteerable: true, requesterOpenId: 'ou_original', requesterIsBot: false };
+        codexAppSteerable: true, requesterOpenId: 'ou_original', requesterIsBot: false,
+        trustedCaller: { requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_original', senderType: 'user' as const } };
       scope.codexAppGenerationCommits = [{ generation: control.bootstrap.identity.generation,
         committedThrough: control.committedThrough }];
       scope.codexAppRecoveredDispatches = [head];
@@ -5489,7 +5500,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     } finally { await stopChild(harness.child); await control.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('registers the bounded browser dynamic tool only when the bridge is enabled', async () => {
+  it.each([false, true])('registers the bounded browser dynamic tool with extensions=%s', async enabled => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-browser-tool-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -5497,8 +5508,9 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     chmodSync(fakeCodex, 0o755);
     const control = new ControlCollector(dir);
     await control.listen();
+    const extensions = [{ id: 'preview', description: 'Preview', origin: 'https://example.test', executable: join(dir, 'provider') }];
     const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'success', control.bootstrap.path, {
-      extraArgs: ['--browser-family', 'chrome'],
+      extraArgs: ['--browser-family', 'chrome', ...(enabled ? ['--browser-extensions', JSON.stringify(extensions)] : [])],
     });
     try {
       await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
@@ -5515,6 +5527,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
           }),
         }),
       ]);
+      const schema = threadStart?.params.dynamicTools[0].inputSchema;
+      expect(schema.properties.operation.enum.includes('extension_start')).toBe(enabled);
+      expect(schema.properties.extensionId?.enum).toEqual(enabled ? ['preview'] : undefined);
+      expect(JSON.stringify(schema)).not.toContain(extensions[0].executable);
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -5916,4 +5932,79 @@ describeBatched('Codex App live reasoning effort', 2, it => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === 'win32')('reports unconfirmed browser extension cleanup on SIGTERM without changing exit status', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-extension-shutdown-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    const plugin = join(dir, 'plugin');
+    const bin = join(dir, 'bin');
+    mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(plugin, 'scripts', 'browser-service.mjs'), 'export async function handleRpc(){return {}}');
+    writeFileSync(join(plugin, 'scripts', 'browser-client.mjs'), `
+      export async function setupBrowserRuntime(){return {browsers:{get:async()=>{
+        const tab={id:'7',title:async()=> 'Example',url:async()=> 'https://example.test/'};
+        return {browserId:'fake',nameSession:async()=>{},
+          user:{openTabs:async()=>[{id:'7'}],claimTab:async()=>tab},tabs:{get:async()=>tab}};
+      }}}}
+    `);
+    const provider = join(dir, 'provider');
+    writeFileSync(provider, `#!/usr/bin/env node
+      process.stdin.once('data',()=>console.log('ready'));
+      process.stdin.on('end',()=>{});
+      setInterval(()=>{},1000);
+    `, { mode: 0o700 });
+    writeFileSync(join(bin, 'botmux'), `#!/usr/bin/env node
+      console.log(JSON.stringify({selected:'approve',by:'test'}));
+    `, { mode: 0o700 });
+    writeFileSync(fakeCodex, `#!/usr/bin/env node
+      const fs=require('node:fs'),readline=require('node:readline');
+      if(process.argv.includes('--version')){console.log('codex 0.162.1');process.exit(0)}
+      const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
+      const notify=(method,params)=>send({method,params});
+      readline.createInterface({input:process.stdin}).on('line',line=>{
+        const q=JSON.parse(line);fs.appendFileSync(process.env.FAKE_CODEX_LOG,JSON.stringify(q)+'\\n');
+        if(q.id===9000&&q.result){
+          send({id:9001,method:'item/tool/call',params:{threadId:'thread-browser',turnId:'turn-browser',callId:'start',
+            tool:'botmux_browser',arguments:{operation:'extension_start',tabId:'7',extensionId:'preview'}}});return;
+        }
+        if(q.id===9001&&q.result)return;
+        if(q.id===undefined)return;
+        let result={};
+        if(q.method==='initialize')result={userAgent:'fake-codex'};
+        if(q.method==='thread/start')result={thread:{id:'thread-browser',turns:[]}};
+        if(q.method==='turn/start')result={turn:{id:'turn-browser'}};
+        send({id:q.id,result});
+        if(q.method==='turn/start'){
+          notify('turn/started',{threadId:'thread-browser',turn:{id:'turn-browser'}});
+          send({id:9000,method:'item/tool/call',params:{threadId:'thread-browser',turnId:'turn-browser',callId:'claim',
+            tool:'botmux_browser',arguments:{operation:'claim_tab',tabId:'7'}}});
+        }
+      });
+    `, { mode: 0o700 });
+    const control = new ControlCollector(dir); await control.listen();
+    const extensions = [{ id:'preview', description:'Preview', origin:'https://example.test', executable:provider }];
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'extension-shutdown', control.bootstrap.path, {
+      extraArgs: ['--browser-family','chrome','--browser-plugin-root',plugin,'--browser-extensions',JSON.stringify(extensions)],
+      env: { PATH: bin + ':' + process.env.PATH, BOTMUX_SESSION_ID:'test', BOTMUX_CHAT_ID:'chat',
+        BOTMUX_LARK_APP_ID:'app', BOTMUX_ROOT_MESSAGE_ID:'root' },
+    });
+    try {
+      await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('start extension', { text:'start extension' })}\r`);
+      await waitFor(harness, () => readRequests(logPath).some(q => q.id===9001 && q.result?.success===true));
+      const exited = new Promise<{code:number|null,signal:NodeJS.Signals|null}>(resolve => {
+        harness.child.once('exit',(code,signal)=>resolve({code,signal}));
+      });
+      harness.child.kill('SIGTERM');
+      const result = await exited;
+      expect(result).toEqual({code:0,signal:null});
+      expect(harness.stderr).toContain('Browser extension cleanup timed out');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive:true, force:true });
+    }
+  }, 90_000);
 });

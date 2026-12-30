@@ -57,5 +57,8 @@ describe('raw-passthrough cold-start ownership', () => {
     expect(create).toBeGreaterThanOrEqual(0);
     expect(trigger).toBeGreaterThan(create);
     expect(createEnd).toBeGreaterThan(trigger);
+    const lane = coldStart.indexOf('personalSubstituteSessionLane: args.personalSubstituteSessionLane', create);
+    expect(lane).toBeGreaterThan(create);
+    expect(lane).toBeLessThan(createEnd);
   });
 });

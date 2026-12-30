@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as bots from '../src/bot-registry.js';
+import * as globalConfig from '../src/global-config.js';
 import { BridgeTurnQueue } from '../src/services/bridge-turn-queue.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { unwrapCursorUserInput } from '../src/services/cursor-transcript.js';
@@ -27,6 +28,7 @@ import {
   selectSubmitActivityEvidence,
   settleDeferredSubmitConfirmation,
 } from '../src/services/submit-confirmation.js';
+import { diagnoseBackendSubmitFailure } from '../src/services/submit-failure-diagnosis.js';
 import { cancelSubmitFailureChainForTerminal } from '../src/services/submit-failure-chain.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
@@ -208,6 +210,35 @@ function createActivationSubmitHarness(opts: {
     ackMessages,
     notifyMessages,
   };
+}
+
+/**
+ * A realistic pre-write screen with no rejection block. An empty string is
+ * NOT a valid baseline: the worker treats it as an unavailable capture.
+ */
+const CLEAN_WRITE_BASELINE = [
+  '● Previous turn finished.',
+  '────────────────────────────────────────',
+  '❯ ',
+].join('\n');
+
+/**
+ * Model a screen that is captured once before the write (baseline) and again
+ * after the write resolves. The baseline is what the worker uses to tell a new
+ * rejection from a same-name rejection already visible before the attempt.
+ */
+function modelWriteScreens(
+  h: ReturnType<typeof createActivationSubmitHarness>,
+  postWriteScreen: string,
+  preWriteScreen: string = CLEAN_WRITE_BASELINE,
+): void {
+  let written = false;
+  const originalWrite = h.scope.cliAdapter.writeInput;
+  h.scope.cliAdapter.writeInput = vi.fn(async (...args: unknown[]) => {
+    written = true;
+    return originalWrite(...args);
+  });
+  h.scope.captureBackendScreen = vi.fn(() => (written ? postWriteScreen : preWriteScreen));
 }
 
 function createDaemonActivationHarness() {
@@ -790,6 +821,217 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
     expect(h.queuedActivationReceipts.size()).toBe(1);
     expect(h.notifyMessages()).toHaveLength(1);
     expect(h.notifyMessages()[0].message).toBe('worker.activation_submit_unconfirmed');
+  });
+
+  it('cleans up a Claude local unknown-command rejection and releases the durable FIFO without replaying it', async () => {
+    vi.useFakeTimers();
+    const screen = [
+      '∷ Unknown command: /worktree',
+      '',
+      '∷ Args from unknown skill: /some/path',
+      '                                                                     new task? /clear to save 436.7k tokens',
+      '─────────────────────────────────────────────────────────────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────────────────────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    ].join('\n');
+    const d = createDaemonActivationHarness();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_unknown_command', content: '/worktree /some/path' },
+    });
+    h.scope.sessionId = d.session.sessionId;
+    d.session.queuedActivationTurnId = h.item.turnId;
+    d.session.queuedActivationInput = { content: h.item.content };
+    sessionStore.updateSession(d.session);
+    for (const [turnId, content] of [
+      ['om_followup_m2', 'second message M2'],
+      ['om_followup_m3', 'third message M3'],
+    ] as const) {
+      const reservation = workerPool.reserveQueuedActivationTailAdmission(d.ds);
+      workerPool.admitQueuedActivationTail(d.ds, {
+        userPrompt: content,
+        cliInput: { content },
+        turnId,
+      }, reservation);
+    }
+    modelWriteScreens(h, screen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    // Even fresh PTY activity must not postpone the decisive local rejection.
+    h.scope.submitActivityEvidenceSince = () => 'pty-output';
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()).toHaveLength(1);
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.unknown_command');
+    expect(h.ackMessages()).toEqual([
+      expect.objectContaining({ type: 'queued_activation_submitted', activationToken: 'tok-act-001' }),
+    ]);
+    expect(h.queuedActivationReceipts.has('tok-act-001')).toBe(false);
+    expect(h.scope.dropFailedBridgeMark).toHaveBeenCalledWith(
+      expect.any(String),
+      undefined,
+      false,
+      true,
+    );
+    const ackUnknown = h.ackMessages()[0];
+    const workerEvents = h.scope.send.mock.calls.map(([message]: [any]) => message);
+    const rejectionProof = workerEvents.find(message => message.type === 'queued_activation_local_rejection');
+    expect(rejectionProof).toMatchObject({
+      sessionId: d.session.sessionId,
+      activationToken: 'tok-act-001',
+      command: '/worktree',
+      rejectionKey: expect.any(String),
+    });
+    // The existing notice is attempted before the durable proof. Thus any proof
+    // recovered after a crash never needs a second user-facing rejection notice.
+    expect(workerEvents.findIndex(message => message.type === 'user_notify'))
+      .toBeLessThan(workerEvents.indexOf(rejectionProof));
+    expect(workerEvents.indexOf(rejectionProof)).toBeLessThan(workerEvents.indexOf(ackUnknown));
+    expect(await workerPool.handleQueuedActivationLocalRejection({
+      ds: d.ds,
+      msg: rejectionProof,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+    })).toBe(true);
+    expect(d.disk().queuedActivationLocalRejection).toEqual({
+      activationToken: 'tok-act-001',
+      command: '/worktree',
+      rejectionKey: rejectionProof.rejectionKey,
+    });
+
+    const releaseNext = () => {
+      if (!d.ds.session.queuedActivationTail?.length && !d.ds.session.queuedActivationPending) {
+        d.ds.initialStartPending = false;
+        return true;
+      }
+      return workerPool.promoteQueuedActivationTail(d.ds);
+    };
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: ackUnknown,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(true);
+    expect(d.disk().queuedActivationLocalRejection).toBeUndefined();
+
+    // The rejected command itself is settled, not replayed. The first real user
+    // message advances with a fresh token while M3 retains its FIFO position.
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+    expect(d.worker.send.mock.calls[0][0]).toMatchObject({
+      type: 'message',
+      turnId: 'om_followup_m2',
+      content: 'second message M2',
+    });
+    expect(d.worker.send.mock.calls[0][0].queuedActivationToken).not.toBe('tok-act-001');
+    expect(d.disk().queuedActivationTurnId).toBe('om_followup_m2');
+    expect(d.disk().queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_followup_m3']);
+
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: ackUnknown,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(false);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+
+    const token2 = d.worker.send.mock.calls[0][0].queuedActivationToken as string;
+    await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: token2 },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    });
+    expect(d.worker.send).toHaveBeenCalledTimes(2);
+    expect(d.worker.send.mock.calls[1][0]).toMatchObject({
+      type: 'message',
+      turnId: 'om_followup_m3',
+      content: 'third message M3',
+    });
+    const token3 = d.worker.send.mock.calls[1][0].queuedActivationToken as string;
+    await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: token3 },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    });
+    expect(d.disk().queuedActivationPending).toBeUndefined();
+    expect(d.disk().queuedActivationTail).toBeUndefined();
+    expect(d.ds.initialStartPending).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.notifyMessages()).toHaveLength(1);
+    expect(d.worker.send).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not classify stale unknown-command history for a later queued /bar input', async () => {
+    vi.useFakeTimers();
+    const screen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_followup_bar', content: '/bar' },
+    });
+    // The session's opening write already happened in this worker generation.
+    h.scope.cliGenerationTurnWrites = 2;
+    h.scope.captureBackendScreen = vi.fn(() => screen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const messages = h.notifyMessages();
+    expect(messages).toHaveLength(1);
+    expect(messages[0].message).not.toBe('submitDiag.unknown_command');
+    expect(messages[0].message).toBe('worker.queued_submit_unconfirmed');
+  });
+
+  it('gives a specific screen diagnosis priority over the opening activation copy', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_opening', content: 'opening task' },
+    });
+    h.scope.cliGenerationTurnWrites = 0;
+    h.scope.diagnoseBackendSubmitFailure = vi.fn(() => ({
+      reason: 'logged_out',
+      evidence: 'screen',
+      matched: 'logged_out:waiting_for_login',
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.logged_out');
+  });
+
+  it('uses queued-message copy after an earlier turn even when the activation token is reused', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_followup', content: 'second task' },
+    });
+    h.scope.cliGenerationTurnWrites = 2;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()[0].message).toBe('worker.queued_submit_unconfirmed');
+    expect(h.notifyMessages()[0].message).not.toContain('首条消息');
+    expect(h.notifyMessages()[0].message).not.toContain('Opening message');
   });
 
   it('refuses to settle on Codex provisional task_started or 30-char prefix-only match or closed provisional terminal', async () => {
@@ -1400,6 +1642,138 @@ describe('#3748 Scenario 4: late ACK after worker generation swap / close / kill
     expect(d.ds.initialStartPending).toBe(true);
   });
 
+  it.each([1, 2, 3, 4])('recovers after ACK when pre-IPC promotion config read %s throws once', async (failAt) => {
+    vi.useFakeTimers();
+    const d = createDaemonActivationHarness();
+    const reservation = workerPool.reserveQueuedActivationTailAdmission(d.ds);
+    workerPool.admitQueuedActivationTail(d.ds, {
+      userPrompt: 'tail M2 after transient config failure',
+      cliInput: { content: 'tail M2 after transient config failure' },
+      turnId: `om_retry_config_m2_${failAt}`,
+    }, reservation);
+    const bot = bots.getBot(d.ds.larkAppId);
+    let configReads = 0;
+    vi.mocked(bots.getBot).mockImplementation(() => {
+      configReads += 1;
+      if (configReads === failAt) throw new Error('transient registry reload');
+      return bot;
+    });
+    const releaseNext = vi.fn(() => workerPool.promoteQueuedActivationTail(d.ds));
+
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: 'tok-act-001' },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(true);
+
+    // Every formerly separate pre-journal/pre-IPC read must converge safely,
+    // whether it is deduplicated or converted to the established retry result.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+    expect(d.worker.send.mock.calls[0][0]).toMatchObject({
+      type: 'message',
+      turnId: `om_retry_config_m2_${failAt}`,
+      content: 'tail M2 after transient config failure',
+    });
+    expect(d.disk().queuedActivationTurnId).toBe(`om_retry_config_m2_${failAt}`);
+    expect(d.disk().queuedActivationTail).toBeUndefined();
+    expect(d.worker.kill).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a legacy LinkRef config read failure after ACK without duplicating worker IPC', async () => {
+    vi.useFakeTimers();
+    const d = createDaemonActivationHarness();
+    d.session.queuedActivationTail = [{
+      id: 'tail-legacy-linkref',
+      order: 1,
+      userPrompt: 'legacy LinkRef M2',
+      cliInput: {
+        content: 'legacy LinkRef M2',
+        // Rows admitted before mode freezing have sources but no frozen mode;
+        // promotion must resolve live config inside the retryable pre-IPC seam.
+        linkRefs: { sources: [{ sourceType: 'user_message', kind: 'text', text: 'legacy source' }] } as any,
+      },
+      turnId: 'om_legacy_linkref_m2',
+    }];
+    d.session.queuedActivationTailNextOrder = 2;
+    sessionStore.updateSession(d.session);
+    const originalReadGlobalConfig = globalConfig.readGlobalConfig;
+    let failOnce = true;
+    vi.spyOn(globalConfig, 'readGlobalConfig').mockImplementation((options) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient global config reload');
+      }
+      return originalReadGlobalConfig(options);
+    });
+    const releaseNext = vi.fn(() => workerPool.promoteQueuedActivationTail(d.ds));
+
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: 'tok-act-001' },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(true);
+    expect(releaseNext).toHaveBeenCalledTimes(1);
+    expect(d.worker.send).not.toHaveBeenCalled();
+    expect(d.disk().queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_legacy_linkref_m2']);
+    expect(d.ds.initialStartPending).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+    expect(d.worker.send.mock.calls[0][0]).toMatchObject({
+      type: 'message',
+      turnId: 'om_legacy_linkref_m2',
+      content: 'legacy LinkRef M2',
+    });
+    expect(d.disk().queuedActivationTurnId).toBe('om_legacy_linkref_m2');
+    expect(d.disk().queuedActivationTail).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces a stale persisted rejection when the current activation rejects locally', async () => {
+    const d = createDaemonActivationHarness();
+    d.session.queuedActivationLocalRejection = {
+      activationToken: 'tok-stale-predecessor', command: '/old', rejectionKey: '1:old',
+    };
+    sessionStore.updateSession(d.session);
+    const msg = {
+      type: 'queued_activation_local_rejection' as const,
+      sessionId: d.session.sessionId,
+      activationToken: 'tok-act-001',
+      command: '/worktree',
+      rejectionKey: '2:current',
+    };
+    expect(workerPool.handleQueuedActivationLocalRejection({
+      ds: d.ds,
+      msg,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+    })).toBe(true);
+    expect(d.disk().queuedActivationLocalRejection).toEqual({
+      activationToken: 'tok-act-001', command: '/worktree', rejectionKey: '2:current',
+    });
+    // Re-delivery of the exact current proof remains idempotent.
+    expect(workerPool.handleQueuedActivationLocalRejection({
+      ds: d.ds,
+      msg,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+    })).toBe(true);
+  });
+
   it('killWorker and retireWorkerProcessOnly release initialStartPending when queuedActivationPending is true so recovery refork is never wedged', () => {
     const d1 = createDaemonActivationHarness();
     workerPool.killWorker(d1.ds);
@@ -1592,5 +1966,655 @@ describe('queued activation review fixes: detach recovery and evidence provenanc
     await vi.advanceTimersByTimeAsync(20_000);
     expect(h.ackMessages()).toHaveLength(1);
     expect(h.queuedActivationReceipts.size()).toBe(0);
+  });
+});
+
+describe('Claude unknown-command rejection settlement overlap', () => {
+  const rejectedScreen = [
+    '● Earlier turn finished.',
+    '────────────────────────────────────────',
+    '∷ Unknown command: /worktree',
+    '∷ Args from unknown skill: /tmp/example-repo',
+    '────────────────────────────────────────',
+    '❯ ',
+    '────────────────────────────────────────',
+  ].join('\n');
+
+  it('settles a durable dispatchAttempt as failed terminal and sends no IM notice', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_durable', dispatchAttempt: 3, content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]).toMatchObject({
+      turnId: 'om_durable',
+      status: 'failed',
+      errorCode: 'submit_unknown_command',
+      dispatchAttempt: 3,
+      retryable: false,
+    });
+    // Durable attempts report through the terminal; the user IM notice is skipped.
+    expect(h.notifyMessages()).toHaveLength(0);
+    expect(h.ackMessages()).toHaveLength(1);
+    expect(h.submitFailureChains.size()).toBe(0);
+  });
+
+
+  it('does not fail an activation already settled by the independent observer', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_already_confirmed', dispatchAttempt: 3, content: '/worktree x' },
+    });
+    // A receipt settles while this deferred screen recheck is still in flight.
+    h.queuedActivationReceipts.claimOnce('tok-act-001');
+    modelWriteScreens(h, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalled();
+    expect(h.notifyMessages()).toHaveLength(0);
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(0);
+  });
+
+  it('does not terminalize a durable attempt when the rejection predates the write', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_old_rejection_durable', dispatchAttempt: 4, content: '/worktree x' },
+    });
+    // The leftover rejection is present both before and after the write; the
+    // screen never changes, so it cannot be attributed to this attempt.
+    modelWriteScreens(h, rejectedScreen, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).not.toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command' }),
+    );
+    // Fail closed into the ordinary unconfirmed terminal, not a definite failure.
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unconfirmed', dispatchAttempt: 4 }),
+    );
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.notifyMessages()).toHaveLength(0);
+  });
+
+  it('does not send the unknown-command notice for a leftover rejection on a normal IM turn', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_old_rejection_im', content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages().some(m => m.message === 'submitDiag.unknown_command')).toBe(false);
+    expect(h.notifyMessages()).toHaveLength(1);
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
+  it('treats an empty pre-write capture as an unavailable baseline and fails closed', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_blank_baseline', dispatchAttempt: 5, content: '/worktree x' },
+    });
+    // TMUX read failure / HC before first paint can yield ''. That is not a
+    // proven-empty screen, so it must not seed a baseline that accepts a
+    // rejection appearing afterwards.
+    modelWriteScreens(h, rejectedScreen, '');
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).not.toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command' }),
+    );
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unconfirmed', dispatchAttempt: 5 }),
+    );
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
+  it('latches the queued rejection across a later maybeQueued=false recheck', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_maybe_queued', dispatchAttempt: 6, content: '/foo' },
+    });
+    const fooScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, fooScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    const settle = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      stale: false,
+    }));
+    settle.mockImplementationOnce(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+
+    // Second recheck flips maybeQueued to false while the screen is unchanged.
+    await vi.advanceTimersByTimeAsync(20_000);
+    const types = h.scope.send.mock.calls.map(([m]: [any]) => m?.type);
+    expect(types).not.toContain('turn_terminal');
+    expect(types.filter(t => t === 'queued_activation_submitted')).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(1);
+    // The bridge mark must remain for the queued input.
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('does not turn an unchanged latched rejection into a definite failure on owned dequeue', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_dequeue_same_rejection', dispatchAttempt: 6, content: '/foo' },
+    });
+    const fooScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, fooScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    const settle = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      queueDequeueAtMs: 20_000,
+      stale: false,
+    }));
+    settle.mockImplementationOnce(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+
+    // The same rejection stays non-decisive after dequeue. Ending queue hold
+    // may fall back to generic unconfirmed, never a definite unknown-command.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m)).toContainEqual(
+      expect.objectContaining({ type: 'turn_terminal', errorCode: 'submit_unconfirmed' }),
+    );
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
+  it('keeps the latch when a later recheck reports an error', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_queued_throw', dispatchAttempt: 8, content: '/foo' },
+    });
+    const fooScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, fooScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    const settle = vi.fn(async () => ({
+      action: { kind: 'notify-stuck' },
+      queueDequeueAtMs: 20_000,
+      stale: false,
+      recheckError: new Error('adapter recheck failed'),
+    }));
+    settle.mockImplementationOnce(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(1);
+  });
+
+  it('releases the queued latch only when the rejection block actually changes', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_changed_rejection_block', dispatchAttempt: 3, content: '/foo new-arg' },
+    });
+    const oldScreen = [
+      '∷ Unknown command: /foo',
+      '∷ Args from unknown skill: old-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, oldScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    const settle = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      stale: false,
+    }));
+    settle.mockImplementationOnce(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+
+    // Same command, but a new rejection block with different args. This is a
+    // real transition, not the old block being re-read after maybeQueued clears.
+    h.scope.captureBackendScreen = vi.fn(() => [
+      '∷ Unknown command: /foo',
+      '∷ Args from unknown skill: new-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n'));
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m)).toContainEqual(
+      expect.objectContaining({ type: 'turn_terminal', errorCode: 'submit_unknown_command' }),
+    );
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
+  it('does not attribute a late rejection to a peer dequeue while another item remains queued', async () => {
+    vi.useFakeTimers();
+    const started = Date.parse('2026-12-29T00:00:00Z');
+    vi.setSystemTime(started);
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-pr6705-peer-dequeue-'));
+    tempDirs.push(dir);
+    const transcriptPath = join(dir, 'session.jsonl');
+    const { writeFileSync } = await import('node:fs');
+    const { createClaudeQueuedSubmitProbe } = await import('../src/services/claude-queued-submit.js');
+    writeFileSync(transcriptPath, [
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(started + 1_000).toISOString() },
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(started + 2_000).toISOString() },
+      { type: 'queue-operation', operation: 'dequeue', timestamp: new Date(started + 20_000).toISOString() },
+    ].map(JSON.stringify).join('\n') + '\n');
+    const probe = createClaudeQueuedSubmitProbe({ writtenAtMs: started, contentMatches: () => false });
+    const post = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_peer_dequeue_late_rejection', dispatchAttempt: 3, content: '/foo' },
+      writeResult: {
+        submitted: false,
+        recheck: async () => ({
+          submitted: false,
+          maybeQueued: probe(transcriptPath) === 'queued',
+          ...(probe.dequeueAtMs() !== undefined ? { queueDequeueAtMs: probe.dequeueAtMs() } : {}),
+        }),
+      },
+    });
+    let written = false;
+    const originalWrite = h.scope.cliAdapter.writeInput;
+    h.scope.cliAdapter.writeInput = vi.fn(async (...args: unknown[]) => {
+      written = true;
+      return originalWrite(...args);
+    });
+    h.scope.captureBackendScreen = vi.fn(() => !written || Date.now() < started + 20_000
+      ? CLEAN_WRITE_BASELINE : post);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(1);
+  });
+
+  it('does not use occurrence growth caused only by a taller viewport as new evidence', async () => {
+    vi.useFakeTimers();
+    const baseline = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const post = [
+      '∷ Unknown command: /foo',
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_taller_viewport_occurrence', dispatchAttempt: 3, content: '/foo' },
+    });
+    let rows = 7;
+    h.scope.backend.getPaneSize = vi.fn(() => ({ cols: 120, rows }));
+    modelWriteScreens(h, post, baseline);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    rows = 12;
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
+  it('settles the genuine rejection produced when this input dequeues, without latching its grace', async () => {
+    vi.useFakeTimers();
+    const started = Date.parse('2026-12-29T00:00:00Z');
+    vi.setSystemTime(started);
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-pr6705-queue-grace-'));
+    tempDirs.push(dir);
+    const transcriptPath = join(dir, 'session.jsonl');
+    const { writeFileSync } = await import('node:fs');
+    const { createClaudeQueuedSubmitProbe } = await import('../src/services/claude-queued-submit.js');
+    writeFileSync(transcriptPath, [
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(started + 1_000).toISOString() },
+      { type: 'queue-operation', operation: 'dequeue', timestamp: new Date(started + 20_000).toISOString() },
+    ].map(JSON.stringify).join('\n') + '\n');
+    const probe = createClaudeQueuedSubmitProbe({ writtenAtMs: started, contentMatches: () => false });
+    const screen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_genuine_dequeue_rejection', dispatchAttempt: 3, content: '/foo' },
+      writeResult: {
+        submitted: false,
+        recheck: async () => {
+          const state = probe(transcriptPath);
+          const queueDequeueAtMs = probe.dequeueAtMs();
+          return {
+            submitted: false,
+            maybeQueued: state === 'queued',
+            ...(queueDequeueAtMs !== undefined ? { queueDequeueAtMs } : {}),
+          };
+        },
+      },
+    });
+    let written = false;
+    const originalWrite = h.scope.cliAdapter.writeInput;
+    h.scope.cliAdapter.writeInput = vi.fn(async (...args: unknown[]) => {
+      written = true;
+      return originalWrite(...args);
+    });
+    // This rejection appears only when the input itself dequeues at 20s.
+    h.scope.captureBackendScreen = vi.fn(() => !written || Date.now() < started + 20_000
+      ? CLEAN_WRITE_BASELINE : screen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]).toMatchObject({
+      turnId: 'om_genuine_dequeue_rejection',
+      errorCode: 'submit_unknown_command',
+      retryable: false,
+    });
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
+  it('recognizes a second identical rejection appended after the baseline', async () => {
+    vi.useFakeTimers();
+    const baseline = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const post = [
+      '∷ Unknown command: /foo',
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_second_identical_rejection', dispatchAttempt: 3, content: '/foo new-arg' },
+    });
+    modelWriteScreens(h, post, baseline);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m)).toContainEqual(
+      expect.objectContaining({ type: 'turn_terminal', errorCode: 'submit_unknown_command' }),
+    );
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
+  it('fails closed on an ANSI-only pre-write capture', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_ansi_baseline', dispatchAttempt: 3, content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen, '\x1b[?1049h\x1b[H\x1b[2J');
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).not.toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command' }),
+    );
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unconfirmed', dispatchAttempt: 3 }),
+    );
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
+  it('uses activation-aware draft copy when an activation receipt is still pending', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_act_draft', content: 'opening task' },
+    });
+    h.scope.diagnoseBackendSubmitFailure = vi.fn(() => ({
+      reason: 'draft_parked',
+      evidence: 'screen',
+      matched: 'draft_parked:claude_composer',
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.draft_parked_activation');
+  });
+
+  it('recognizes the real indented ⎿ rejection with inline args and settles', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_indented_bracket', dispatchAttempt: 7, content: '/btw how do I use this' },
+    });
+    const screen = [
+      '❯ /btw how do I use this',
+      '  ⎿  Unknown command: /btw how do I use this',
+      '───────────',
+      '❯ ',
+      '───────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, screen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command', dispatchAttempt: 7 }),
+    );
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
+  it('performs no rejection settlement after the CLI generation changes during the wait', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_stale_gen', content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    // A restart/reattach replaces the generation and backend while recheck awaits.
+    h.scope.cliSpawnGeneration = 8;
+    h.scope.backend = {};
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()).toHaveLength(0);
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('does not override authoritative structured-transcript success evidence', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_strong', content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'structured-transcript' },
+      stale: false,
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages().some(m => m.message === 'submitDiag.unknown_command')).toBe(false);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('does not override a suppress-confirmed settlement', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_confirmed', content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
+      action: { kind: 'suppress-confirmed' },
+      stale: false,
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages().some(m => m.message === 'submitDiag.unknown_command')).toBe(false);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('flushes a successor already buffered in the queue after rejection settles', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_m1', content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    h.scope.pendingMessages.push({ turnId: 'om_m2', content: 'plain follow-up text' });
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    // Drain the microtask flush scheduled by the rejection branch without
+    // advancing to the successor's own 20s recheck timer.
+    await vi.advanceTimersByTimeAsync(0);
+
+    const contents = h.scope.cliAdapter.writeInput.mock.calls.map(c => c[1]);
+    expect(contents).toContain('/worktree x');
+    expect(contents).toContain('plain follow-up text');
+    expect(h.notifyMessages()).toHaveLength(1);
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.unknown_command');
   });
 });

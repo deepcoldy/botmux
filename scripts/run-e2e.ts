@@ -362,7 +362,7 @@ const forwardedArgs = process.argv
 
 const child = spawn(
   'midscene-test',
-  ['test/e2e-browser', '--result-dir', runDir, ...forwardedArgs],
+  ['--config', 'test/e2e-browser/midscene.config.ts', 'test/e2e-browser', '--result-dir', runDir, ...forwardedArgs],
   { stdio: 'inherit', env: process.env, shell: false },
 );
 

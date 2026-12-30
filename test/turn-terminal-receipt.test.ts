@@ -340,6 +340,70 @@ describe('independent turn terminal receipt', () => {
     }
   });
 
+  it('still posts the required-reply-missing warning when silentTurnReceipt is off', async () => {
+    // The opt-out gates only the deliberate-silence receipt (!requiresReply).
+    // The missing-answer warning is an error signal and must bypass the flag.
+    const ds = makeDs();
+    const turnId = 'om_required_receipt_optout';
+    bindLarkTurn(ds, turnId, 'om_newer_route');
+    const appId = ds.larkAppId;
+    const sessionId = ds.session.sessionId;
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    const target = { mode: 'thread', rootMessageId: 'om_original_topic' } as const;
+    outputDeliveryJournal(dataDir, appId).rememberSink(sessionId, turnId,
+      { kind: 'im', context: { target }, chatId: ds.chatId, chatType: ds.chatType, answerRequired: true });
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({ larkAppId: appId, sessionId, turnId, dispatchAttempt: 2 },
+      'progress', 'progress', async () => 'om_already_visible');
+    botConfig.silentTurnReceipt = false;
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    const terminal = terminalMsg(turnId, { dispatchAttempt: 2, outputDisposition: 'nothing_to_send' });
+
+    await deliver(ds, terminal);
+    await settle(ds);
+
+    expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(),
+      expect.stringMatching(/未生成可交付答复|without an answer to deliver/), 'text', appId, turnId,
+      expect.objectContaining({ replyTarget: target, sourceSessionId: sessionId }));
+  });
+
+  it('keeps the required-reply warning at the write boundary when opt-out flips false mid-flight', async () => {
+    const ds = makeDs();
+    const turnId = 'om_required_receipt_boundary';
+    bindLarkTurn(ds, turnId, 'om_newer_route');
+    const appId = ds.larkAppId;
+    const sessionId = ds.session.sessionId;
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    const target = { mode: 'thread', rootMessageId: 'om_original_topic' } as const;
+    outputDeliveryJournal(dataDir, appId).rememberSink(sessionId, turnId,
+      { kind: 'im', context: { target }, chatId: ds.chatId, chatType: ds.chatType, answerRequired: true });
+    const ledger = new TurnSendLedger(dataDir);
+    await ledger.execute({ larkAppId: appId, sessionId, turnId, dispatchAttempt: 2 },
+      'progress', 'progress', async () => 'om_already_visible');
+    // Default on; flip only after the warning route has started, inside the
+    // simulated transport beforeWrite hook.
+    let sent = 0;
+    sessionReplyMock.mockImplementation(async (...args: any[]) => {
+      const opts = args[5] as { beforeWrite?: () => void } | undefined;
+      botConfig.silentTurnReceipt = false;
+      opts?.beforeWrite?.(); // must stay allowed for requiresReply
+      sent += 1; // only reached if the write boundary accepts the send
+      return 'om_warning';
+    });
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    const terminal = terminalMsg(turnId, { dispatchAttempt: 2, outputDisposition: 'nothing_to_send' });
+
+    await deliver(ds, terminal);
+    await settle(ds);
+
+    // The mock is entered even when beforeWrite suppresses the write, so the
+    // post-boundary send count is the positive control that the warning landed.
+    expect(sent).toBe(1);
+    expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(),
+      expect.stringMatching(/未生成可交付答复|without an answer to deliver/), 'text', appId, turnId,
+      expect.objectContaining({ replyTarget: target, sourceSessionId: sessionId }));
+  });
+
   describe('Codex empty final on the original IM topic', () => {
     const original = { mode: 'thread', rootMessageId: 'om_original_incident' } as const;
     const participant = 'ou_recovery_actor';
@@ -3188,5 +3252,77 @@ describe('independent turn terminal receipt', () => {
     });
     expect((sessionReplyMock.mock.calls[0]?.[5] as any).uuid)
       .toBe((sessionReplyMock.mock.calls[1]?.[5] as any).uuid);
+  });
+
+  it('admits Antigravity scheduled final_output handoff under frozenImOnly and settles back to worker', async () => {
+    Object.assign(botConfig, { cliId: 'antigravity' });
+    const ds = makeDs();
+    ds.session.cliId = 'antigravity';
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    bindLarkTurn(ds, 'om_origin_topic', 'om_origin_root');
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    const turnId = 'scheduled-task-1@step-1';
+    const baseOutput = {
+      type: 'final_output' as const,
+      sessionId: ds.session.sessionId,
+      turnId,
+      replyTurnId: 'om_origin_topic',
+      content: '定时任务巡检完成，一切正常。',
+      lastUuid: 'agy-sched-1',
+    };
+    const { id, fingerprint } = outputSnapshot(ds.larkAppId, baseOutput);
+    const msg: WorkerToDaemon = {
+      ...baseOutput,
+      handoff: { version: 2, id, fingerprint, token: 'trial' },
+    };
+
+    await deliver(ds, msg);
+    await settle(ds);
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    const call = sessionReplyMock.mock.calls[0] as any[];
+    expect(String(call[1])).toContain('定时任务巡检完成，一切正常。');
+    expect(call[5]?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_origin_root' });
+    expect((ds.worker as any).send).toHaveBeenCalledWith({
+      type: 'final_output_settled',
+      id,
+      fingerprint,
+      token: 'trial',
+    });
+    expect(outputDeliveryJournal(dataDir, ds.larkAppId).read(id)).toMatchObject({ state: 'settled' });
+  });
+
+  it('keeps rejecting non-Antigravity scheduled final_output handoff under frozenImOnly', async () => {
+    Object.assign(botConfig, { cliId: 'codex' });
+    const ds = makeDs();
+    ds.session.cliId = 'codex';
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    bindLarkTurn(ds, 'om_origin_topic', 'om_origin_root');
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    const turnId = 'scheduled-task-2@step-1';
+    const baseOutput = {
+      type: 'final_output' as const,
+      sessionId: ds.session.sessionId,
+      turnId,
+      replyTurnId: 'om_origin_topic',
+      content: '不应绕过 frozenImOnly 的回复',
+      lastUuid: 'codex-sched-1',
+    };
+    const { id, fingerprint } = outputSnapshot(ds.larkAppId, baseOutput);
+    const msg: WorkerToDaemon = {
+      ...baseOutput,
+      handoff: { version: 2, id, fingerprint, token: 'trial' },
+    };
+
+    await deliver(ds, msg);
+    await settle(ds);
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'final_output_settled', id }),
+    );
+    expect(outputDeliveryJournal(dataDir, ds.larkAppId).read(id)).toBeUndefined();
   });
 });

@@ -24,13 +24,13 @@ vi.mock('node:fs/promises', async () => {
   }) as typeof original.readFile };
 });
 import { authorityForDispatch, resolveDispatchSenderUnionId, directHumanForDispatchOnly, dispatchCallerFromReply, deliverDispatchWithUser, resolveDispatchUser, scheduleCreateCapabilities, DISPATCH_USER_DELIVERY_MAX_BYTES } from '../src/core/dispatch-user-delegation.js';
-import { beginReplyTargetTurn, fallbackTurnId, frozenReplyContextForTurn, pickTurnReplyTarget } from '../src/core/reply-target.js';
+import { beginReplyTargetTurn, fallbackTurnId, frozenReplyContextForTurn, pickTurnReplyTarget, resolveInboundReplySenderIdentity } from '../src/core/reply-target.js';
 import { deliverWithDispatchTurnProtocol, dispatchTurnProtocolStorePath, resolveDispatchTurnProtocol, selectDispatchKickoffContent, renderDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
 import { authorizeSessionScopedIpc } from '../src/core/daemon-ipc-session-auth.js';
 import { readJsonBody, JsonBodyTooLargeError } from '../src/core/dashboard-ipc-server.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../src/core/inject-queue-policy.js';
-import { narrowFramedPassthroughCommands } from '../src/core/passthrough-commands.js';
+import { narrowFramedPassthroughCommands, isCompactCommandContent } from '../src/core/passthrough-commands.js';
 import { buildDispatchKickoffDelivery } from '../src/core/dispatch.js';
 
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -146,7 +146,7 @@ async function submitQueuedFollowUp(h: ReturnType<typeof harness>, messageId: st
     config: h.scope.config, resolveSender: async () => ({ name: 'Alice' }),
     getBot: () => ({ config: { botName: 'source', botOpenId: 'ou_bot' } }),
     buildFollowUpCliInput: () => 'queued-input', sessionPromptInjection: () => undefined,
-    beginReplyTargetTurn, noteTurnReceived: async () => {},
+    beginReplyTargetTurn, resolveInboundReplySenderIdentity, noteTurnReceived: async () => {},
     trustedCallerForInboundTurn: async () => ({
       senderType: 'user', requestLarkAppId: 'cli_source', requestUserOpenId: 'ou_alice',
     }),
@@ -164,7 +164,7 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     isSessionTransferring: () => false, sessionStore: { updateSession: () => {} },
     getBot: () => ({ config: {} }),
     buildTurnParticipants: () => ({ participants: [{ openId: 'ou_alice', isBot: false }], incomplete: false }),
-    beginReplyTargetTurn, isLocalCliCommand: () => false,
+    beginReplyTargetTurn, resolveInboundReplySenderIdentity, isLocalCliCommand: () => false,
     invalidateIdleAutoCompactRetryForTurn: () => ({ changed: false }),
     sendWorkerSessionInput: () => true, trustedSessionController: () => undefined,
     mojoLivePatchForSession: () => undefined, beginNewTurn: () => {}, markPassthroughActivity: () => {},
@@ -179,6 +179,9 @@ function deliverPassthrough(h: ReturnType<typeof harness>, messageId: string, tu
     // The delivery fence resolves narrow framed /compact support from the same
     // table as production; this harness session has no cliId, so it returns [].
     narrowFramedPassthroughCommands,
+    // The extracted delivery function classifies `/compact` for the
+    // noAnswerRequired branch; production import is the same leaf module.
+    isCompactCommandContent,
 
     logger: { info: vi.fn(), warn: vi.fn() },
   });

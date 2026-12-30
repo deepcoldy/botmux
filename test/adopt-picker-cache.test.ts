@@ -120,6 +120,21 @@ describe('adopt-picker candidates cache', () => {
     expect((discoverResumable.mock.calls[0] as unknown[])[4]).toEqual(new Set(['sid-tmux', 'sid-herdr', 'sid-zellij']));
   });
 
+  it('skips targeted resume discovery when a Codex pid fd table is unreadable', async () => {
+    discovery.tmux.mockReturnValueOnce([{
+      source: 'tmux', tmuxTarget: '0:1.0', cliPid: 99_999_999, cliId: 'codex', cwd: '/work',
+    }] as any);
+    const discoverResumable = vi.fn(async () => []);
+
+    const result = await collectAdoptCandidates(
+      'codex', undefined, new Map(), discoverResumable, 20, undefined, { targetId: 'target-id' },
+    );
+
+    expect(discoverResumable).not.toHaveBeenCalled();
+    expect(result.resumable).toEqual([]);
+    expect(result.liveEnumerationFailed).toBe(true);
+  });
+
   it('sorts Orca sessions by most recent output', async () => {
     discovery.orca.mockReturnValueOnce([
       { source: 'orca', orcaTerminalHandle: 'old', lastOutputAt: 100 },

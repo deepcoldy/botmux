@@ -17,6 +17,7 @@ import { resolveWorkbenchButtonLinks } from '../src/core/workbench-link.js';
 import type { ScheduleCardTaskInput } from '../src/dashboard/schedule-card-model.js';
 import type { DashboardSettingsInput } from '../src/dashboard/settings-card-model.js';
 import { rotatePersistedToken } from '../src/dashboard/auth.js';
+import { t } from '../src/i18n/index.js';
 import type { CardActionData } from '../src/im/lark/card-handler.js';
 import { appCenterAppLink } from '../src/im/lark/lark-hosts.js';
 import {
@@ -607,6 +608,73 @@ describe('handleOverviewCardAction', () => {
     expect(cardJson).toContain('Dashboard 定时任务');
   });
 
+  it('goto_schedules rejects a missing schedules field instead of rendering a fake empty card', async () => {
+    const deps = makeDeps({
+      createClient: () => ({ request: async () => ({ status: 200, body: { ok: true }, raw: '' }) }),
+    });
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_GOTO_SCHEDULES, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.card).toBeUndefined();
+    expect(r.toast?.type).toBe('error');
+    expect(r.toast?.content).toContain('invalid_schedules');
+  });
+
+  it('goto_schedules preserves valid rows and marks dropped rows as partial data', async () => {
+    const deps = makeDeps({
+      createClient: () => ({
+        request: async () => ({ status: 200, body: { schedules: [scheduleTask({ id: 'good' }), null] }, raw: '' }),
+      }),
+    });
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_GOTO_SCHEDULES, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.toast).toBeUndefined();
+    const card = JSON.parse(JSON.stringify(r.card?.data));
+    const detailIds = card.elements
+      .filter((element: any) => element.tag === 'action')
+      .flatMap((element: any) => element.actions ?? [])
+      .filter((action: any) => action.value?.schedule_id)
+      .map((action: any) => action.value.schedule_id);
+    expect(detailIds).toEqual(['good']);
+    const notes = card.elements
+      .filter((element: any) => element.tag === 'note')
+      .flatMap((element: any) => element.elements ?? [])
+      .map((element: any) => element.content);
+    expect(notes).toContain(t('card.dashboard.schedules.partial_data', { count: '1' }, 'zh'));
+  });
+
+  it('overview refresh uses the same partial-data marker for malformed schedule rows', async () => {
+    const deps = makeDeps({
+      createClient: () => ({
+        request: async () => ({
+          status: 200,
+          body: { sessions: [], schedules: [scheduleTask({ id: 'good' }), null], settings: makeSettings() },
+          raw: '',
+        }),
+      }),
+    });
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_REFRESH, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.toast).toBeUndefined();
+    const card = JSON.parse(JSON.stringify(r.card?.data));
+    const notes = card.elements
+      .filter((element: any) => element.tag === 'note')
+      .flatMap((element: any) => element.elements ?? [])
+      .map((element: any) => element.content);
+    expect(notes).toContain(t('card.dashboard.schedules.partial_data', { count: '1' }, 'zh'));
+  });
+
   it('goto_settings → GET /__daemon/settings-snapshot, returns settings card as { card }', async () => {
     const deps = makeDeps();
     const r = await handleOverviewCardAction(
@@ -696,6 +764,28 @@ describe('handleOverviewCardAction', () => {
     );
     expect(r.toast?.content).toContain('bad_signature');
     expect(r.toast?.content).not.toContain('http_401');
+  });
+
+  it.each([
+    { label: 'error-shaped body', body: { ok: false, error: 'db_down' }, reason: 'db_down' },
+    { label: 'null chat', body: { chats: [null], bots: [] }, reason: 'invalid_response' },
+    { label: 'null memberBots', body: { chats: [{ chatId: 'oc_bad', memberBots: null }], bots: [] }, reason: 'invalid_response' },
+  ])('goto_groups 200 $label → error toast and no card', async ({ body, reason }) => {
+    const deps = makeDeps({
+      createClient: vi.fn(() => ({
+        request: async () => ({ status: 200, body, raw: '' }),
+      })) as any,
+    });
+
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_GOTO_GROUPS, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.card).toBeUndefined();
+    expect(r.toast?.type).toBe('error');
+    expect(r.toast?.content).toContain(reason);
   });
 
   it('unknown action → invalid_action toast, no client call', async () => {

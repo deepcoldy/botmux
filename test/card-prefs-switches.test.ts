@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
@@ -777,5 +777,240 @@ describe('suppressResumeSuccessNotice quiet resume receipt switch', () => {
     expect((await applyConfigField('cli_quiet_resume_one', field, false)).ok).toBe(true);
     expect(getBotCardPrefs('cli_quiet_resume_one').suppressResumeSuccessNotice).toBe(false);
     expect(f.read()[0]).not.toHaveProperty('suppressResumeSuccessNotice');
+  });
+});
+
+it('adaptive replies are opt-in, isolated per bot and removable', async () => {
+  const id = 'cli_adaptive_a';
+  const f = createBotsFixture('adaptive-replies-', [
+    { larkAppId: id, larkAppSecret: 'test', cliId: 'codex' },
+    { larkAppId: 'cli_adaptive_b', larkAppSecret: 'test', cliId: 'claude-code' },
+  ]);
+  expect(getBotCardPrefs(id).adaptiveReplies).toBe(false);
+  expect(await updateBotCardPrefs(id, { adaptiveReplies: true })).toMatchObject({ ok: true, prefs: { adaptiveReplies: true } });
+  expect(getBot(id).config.adaptiveReplies).toBe(true);
+  expect(getBotCardPrefs('cli_adaptive_b').adaptiveReplies).toBe(false);
+  expect(loadBotConfigs().find(b => b.larkAppId === id)?.adaptiveReplies).toBe(true);
+  await updateBotCardPrefs(id, { adaptiveReplies: false });
+  expect(f.read()[0]).not.toHaveProperty('adaptiveReplies');
+  expect(getBotCardPrefs(id).adaptiveReplies).toBe(false);
+});
+
+it('defaults native activity off only for adaptive replies and preserves explicit choices across reloads', async () => {
+  const id = 'cli_auto_activity';
+  const f = createBotsFixture('adaptive-activity-', [
+    { larkAppId: id, larkAppSecret: 'fixture', cliId: 'codex' },
+    { larkAppId: 'cli_activity_other', larkAppSecret: 'fixture', cliId: 'claude-code' },
+  ]);
+  const expectActivity = (enabled: boolean) => {
+    expect(getBotCardPrefs(id).cotEnabled).toBe(enabled);
+    expect(loadBotConfigs().find(b => b.larkAppId === id)!.cotEnabled !== false).toBe(enabled);
+    expect(getBotCardPrefs('cli_activity_other').cotEnabled).toBe(true);
+  };
+  expectActivity(true);
+  const on = await updateBotCardPrefs(id, { adaptiveReplies: true });
+  expect(on).toMatchObject({ ok: true, prefs: { cotEnabled: false } });
+  expectActivity(false);
+  expect(f.read()[0]).not.toHaveProperty('cotEnabled');
+  await updateBotCardPrefs(id, { replyCardMode: 'unified' });
+  expectActivity(true);
+  await applyConfigField(id, findConfigField('replyCardMode')!, 'legacy');
+  expectActivity(false);
+  await updateBotCardPrefs(id, { adaptiveReplies: false });
+  expectActivity(true);
+  await updateBotCardPrefs(id, { adaptiveReplies: true, cotEnabled: true });
+  expectActivity(true);
+  await applyConfigField(id, findConfigField('cotEnabled')!, false);
+  expectActivity(false);
+  await applyConfigField(id, findConfigField('cotEnabled')!, true);
+  expectActivity(true);
+  await updateBotCardPrefs(id, { cotEnabled: false });
+  await updateBotCardPrefs(id, { adaptiveReplies: false });
+  expectActivity(false);
+});
+
+describe('silentTurnReceipt explicit-@ silent turn receipt switch', () => {
+  const fixture = () => createBotsFixture('silent-turn-receipt-prefs-', [
+    { larkAppId: 'cli_receipt_one', larkAppSecret: 'test', cliId: 'claude-code' },
+    { larkAppId: 'cli_receipt_two', larkAppSecret: 'test', cliId: 'claude-code', silentTurnReceipt: false },
+  ]);
+
+  it('defaults on, reads explicit false, and round-trips through card-prefs and payload', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(true);
+    expect(getBotCardPrefs('cli_receipt_two').silentTurnReceipt).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_receipt_one' } as any, f.read()[0]).silentTurnReceipt).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_receipt_two' } as any, f.read()[1]).silentTurnReceipt).toBe(false);
+    expect(sparseOverridesFromRawBotConfig(f.read()[1]).silentTurnReceipt).toBe(false);
+
+    // Turning the receipt off persists the explicit false (default-on field).
+    const off = await updateBotCardPrefs('cli_receipt_one', { silentTurnReceipt: false });
+    expect(off.ok).toBe(true);
+    if (off.ok) expect(off.prefs.silentTurnReceipt).toBe(false);
+    expect(f.read()[0].silentTurnReceipt).toBe(false);
+    expect(getBot('cli_receipt_one').config.silentTurnReceipt).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_receipt_one' } as any, f.read()[0]).silentTurnReceipt).toBe(false);
+
+    // Re-enabling (the default side) removes the key.
+    const on = await updateBotCardPrefs('cli_receipt_one', { silentTurnReceipt: true });
+    expect(on.ok).toBe(true);
+    if (on.ok) expect(on.prefs.silentTurnReceipt).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+    expect(getBot('cli_receipt_one').config.silentTurnReceipt).toBeUndefined();
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(true);
+  });
+
+  it('agrees with the /botconfig field spec on and off', async () => {
+    const f = fixture();
+    const field = findConfigField('silentTurnReceipt')!;
+    expect(field).toBeTruthy();
+    expect(field.kind).toBe('boolean');
+    expect(field.effect).toBe('immediate');
+    expect(field.defaultOn).toBe(true);
+
+    expect((await applyConfigField('cli_receipt_one', field, false)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(false);
+    expect(f.read()[0].silentTurnReceipt).toBe(false);
+
+    expect((await applyConfigField('cli_receipt_one', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+  });
+
+  // P2 overlap regression: the Dashboard (card-prefs) and /botconfig
+  // (bot-config) entries share the bots.json lock but used to publish memory
+  // after unlocking. Holding the older request's continuation until the newer
+  // commit finishes must not let it resurrect its stale value.
+  function holdFirstLockRelease() {
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseHeld: () => void = () => {};
+    const held = new Promise<void>(resolve => { releaseHeld = resolve; });
+    let armed = false;
+    const spy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      if (!armed && String(path).endsWith('.lock')) {
+        armed = true;
+        await realUnlink(path, ...rest); // release so the newer write can acquire
+        await held;                    // pause the older post-lock continuation
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+    return {
+      armed: () => armed,
+      release: () => releaseHeld(),
+      restore: () => spy.mockRestore(),
+    };
+  }
+
+  it('keeps memory matching disk when a delayed Dashboard off write finishes after /botconfig on', async () => {
+    const f = fixture();
+    const app = 'cli_receipt_one';
+    const field = findConfigField('silentTurnReceipt')!;
+    const gate = holdFirstLockRelease();
+    try {
+      const oldWrite = updateBotCardPrefs(app, { silentTurnReceipt: false });
+      await vi.waitFor(() => expect(gate.armed()).toBe(true));
+
+      const newerWrite = await applyConfigField(app, field, true);
+      expect(newerWrite.ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+
+      gate.release();
+      await oldWrite;
+
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+    } finally {
+      gate.release();
+      gate.restore();
+    }
+  });
+
+  it('keeps memory matching disk when a delayed /botconfig off write finishes after Dashboard on', async () => {
+    const f = fixture();
+    const app = 'cli_receipt_one';
+    const field = findConfigField('silentTurnReceipt')!;
+    const gate = holdFirstLockRelease();
+    try {
+      const oldWrite = applyConfigField(app, field, false);
+      await vi.waitFor(() => expect(gate.armed()).toBe(true));
+
+      const newerWrite = await updateBotCardPrefs(app, { silentTurnReceipt: true });
+      expect(newerWrite.ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+
+      gate.release();
+      await oldWrite;
+
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+    } finally {
+      gate.release();
+      gate.restore();
+    }
+  });
+});
+
+describe('reactionEventTrigger Dashboard preferences', () => {
+  const fixture = () => createBotsFixture('reaction-trigger-prefs-', [
+    { larkAppId: 'cli_reaction_trigger', larkAppSecret: 'test', cliId: 'claude-code' },
+    {
+      larkAppId: 'cli_reaction_existing',
+      larkAppSecret: 'test',
+      cliId: 'claude-code',
+      reactionEventTrigger: { enabled: true, emojis: ['OK'] },
+    },
+  ]);
+
+  it('projects an existing trigger on first read and round-trips payload', () => {
+    const f = fixture();
+    const existing = 'cli_reaction_existing';
+    expect(getBotCardPrefs(existing).reactionEventTrigger).toEqual({ enabled: true, emojis: ['OK'] });
+    expect(botDefaultsPayload({ larkAppId: existing } as any, getBotCardPrefs(existing)).reactionEventTrigger)
+      .toEqual({ enabled: true, emojis: ['OK'] });
+    expect(f.read()[1].reactionEventTrigger).toEqual({ enabled: true, emojis: ['OK'] });
+  });
+
+  it('normalizes, persists, hot-applies, and clears the trigger', async () => {
+    const f = fixture();
+    const app = 'cli_reaction_trigger';
+
+    const on = await updateBotCardPrefs(app, {
+      reactionEventTrigger: { enabled: true, emojis: [' OK ', 'OK', 'THUMBSUP'] },
+    });
+    expect(on.ok).toBe(true);
+    if (on.ok) {
+      expect(on.prefs.reactionEventTrigger).toEqual({
+        enabled: true,
+        emojis: ['OK', 'THUMBSUP'],
+      });
+    }
+    expect(f.read()[0].reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
+    expect(getBot(app).config.reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
+    expect(getBotCardPrefs(app).reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
+    expect(botDefaultsPayload({ larkAppId: app } as any, getBotCardPrefs(app)).reactionEventTrigger)
+      .toEqual({ enabled: true, emojis: ['OK', 'THUMBSUP'] });
+
+    const malformed = await updateBotCardPrefs(app, {
+      reactionEventTrigger: 'OK' as unknown as { enabled: true },
+    });
+    expect(malformed).toEqual({ ok: false, reason: 'invalid_reaction_event_trigger' });
+
+    const off = await updateBotCardPrefs(app, { reactionEventTrigger: null });
+    expect(off.ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('reactionEventTrigger');
+    expect(getBot(app).config.reactionEventTrigger).toBeUndefined();
+    expect(getBotCardPrefs(app).reactionEventTrigger).toBeNull();
   });
 });

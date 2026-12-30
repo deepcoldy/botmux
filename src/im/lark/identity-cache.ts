@@ -35,6 +35,7 @@ export interface IdentityRecord {
   type: IdentityType;
   name?: string;
   email?: string;
+  avatarUrl?: string;
   /** A successful contact API lookup, including a valid "no email" result. */
   contactResolvedAt?: number;
   source: 'sender' | 'mention' | 'contact_api' | 'message_api' | 'bot_cross_ref' | 'bot_info';
@@ -120,8 +121,8 @@ export function flushIdentityCacheSync(): void {
 }
 
 /**
- * Merge a partial identity record into the cache. Existing `name` and `email`
- * are preserved unless the incoming record carries a real value (no
+ * Merge a partial identity record into the cache. Existing `name`, `email`, and
+ * `avatarUrl` are preserved unless the incoming record carries a real value (no
  * clobbering). Existing `type` is only overridden when the incoming value is
  * more specific (anything other than `unknown`).
  */
@@ -132,6 +133,7 @@ export function recordIdentity(
     type?: IdentityType;
     name?: string;
     email?: string;
+    avatarUrl?: string;
     contactResolvedAt?: number;
     source?: IdentityRecord['source'];
   },
@@ -140,11 +142,15 @@ export function recordIdentity(
   const store = getStore(larkAppId);
   const existing = store.get(rec.openId);
   const incomingType = rec.type && rec.type !== 'unknown' ? rec.type : undefined;
+  const avatarUrl = typeof rec.avatarUrl === 'string' && rec.avatarUrl.trim()
+    ? rec.avatarUrl.trim()
+    : existing?.avatarUrl;
   const merged: IdentityRecord = {
     openId: rec.openId,
     type: incomingType ?? existing?.type ?? 'unknown',
     name: rec.name ?? existing?.name,
     email: rec.email ?? existing?.email,
+    ...(avatarUrl ? { avatarUrl } : {}),
     contactResolvedAt: rec.contactResolvedAt ?? existing?.contactResolvedAt,
     source: rec.source ?? existing?.source ?? 'sender',
     updatedAt: Date.now(),
@@ -156,6 +162,7 @@ export function recordIdentity(
     && existing.type === merged.type
     && existing.name === merged.name
     && existing.email === merged.email
+    && existing.avatarUrl === merged.avatarUrl
     && existing.contactResolvedAt === merged.contactResolvedAt
   ) {
     return;
@@ -183,6 +190,35 @@ export function learnFromMentions(
 
 export function getIdentity(larkAppId: string, openId: string): IdentityRecord | undefined {
   return getStore(larkAppId).get(openId);
+}
+
+/**
+ * Search only this app's already-cached identities. This deliberately never
+ * calls Contact API: a picker can suggest recent contacts without turning an
+ * unscoped display-name cache into a tenant-wide people search.
+ *
+ * Name and email matching is case-insensitive substring matching. Results are
+ * deduped by the store's open_id key, ordered by recency with an open_id
+ * tie-breaker, and bounded so ambiguity cannot depend on Map insertion order.
+ */
+export function searchIdentityCache(larkAppId: string, keyword: string, limit = 20): IdentityRecord[] {
+  const query = keyword.trim().toLowerCase();
+  const max = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 20;
+  if (!query || max === 0) return [];
+  return [...getStore(larkAppId).values()]
+    .filter(rec => {
+      const name = typeof rec.name === 'string' ? rec.name.toLowerCase() : '';
+      const email = typeof rec.email === 'string' ? rec.email.toLowerCase() : '';
+      return name.includes(query) || email.includes(query);
+    })
+    .sort((a, b) => (b.updatedAt - a.updatedAt)
+      || (a.openId < b.openId ? -1 : a.openId > b.openId ? 1 : 0))
+    .slice(0, max);
+}
+
+function profileAvatarUrl(user: any): string | undefined {
+  const raw = user?.avatar?.avatar_72 ?? user?.avatar?.avatar_240;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
 /**
@@ -270,6 +306,7 @@ async function fetchUserProfile(larkAppId: string, openId: string): Promise<void
         openId,
         name,
         email,
+        avatarUrl: profileAvatarUrl(res.data?.user),
         contactResolvedAt: Date.now(),
         type: 'user',
         source: 'contact_api',
@@ -381,6 +418,7 @@ export async function resolveVerifiedUserIdentity(
       openId,
       name,
       email,
+      avatarUrl: profileAvatarUrl(user),
       contactResolvedAt: Date.now(),
       type: 'user',
       source: 'contact_api',
@@ -438,7 +476,7 @@ async function fetchRequestOwnedVerifiedIdentity(
     // No awaits between the cancellation fence and publication. Failed/cancelled
     // owned queries never modify negative caches or the shared scope breaker.
     if(controller.signal.aborted)return undefined;
-    recordIdentity(larkAppId,{openId,type:'user',name,email,contactResolvedAt:Date.now(),source:'contact_api'});
+    recordIdentity(larkAppId,{openId,type:'user',name,email,avatarUrl:profileAvatarUrl(user),contactResolvedAt:Date.now(),source:'contact_api'});
     return {openId,type:'user',name,email,...(unionId?{unionId}:{})};
   }catch{return undefined;}
   finally{clearTimeout(timer);options.signal.removeEventListener('abort',abort);}
@@ -602,6 +640,7 @@ async function fetchVerifiedUnionIdentity(
         openId,
         name,
         email,
+        avatarUrl: profileAvatarUrl(res.data?.user),
         contactResolvedAt: Date.now(),
         type: 'user',
         source: 'contact_api',

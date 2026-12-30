@@ -12,7 +12,7 @@ import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-subst
 function gatewayWith(send: ReturnType<typeof vi.fn>, reachesSend = true): ImUserBridgeGateway {
   return {
     send: async (...args: any[]) => {
-      if (reachesSend) await args[2]?.beforeSend?.();
+      if (reachesSend) await args[2]?.beforeSend?.(new AbortController().signal);
       return send(...args);
     },
   } as unknown as ImUserBridgeGateway;
@@ -55,6 +55,7 @@ describe('substitute owner-identity final delivery', () => {
     expect(result).toEqual({ messageId: 'om_owner', pluginId: 'generic_lark_bridge' });
     expect(effectHooks.beforeProviderEffect).toHaveBeenCalledTimes(1);
     expect(effectHooks.providerRequestStarted).toHaveBeenCalledTimes(1);
+    expect(effectHooks.providerRequestStarted.mock.calls[0]?.[0]).toBeUndefined();
     expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith('lark', expect.objectContaining({
       sessionId: 'session-1',
@@ -277,6 +278,21 @@ describe('substitute owner-identity final delivery', () => {
     expect(effectHooks.beforeProviderEffect).not.toHaveBeenCalled();
     expect(effectHooks.providerRequestStarted).not.toHaveBeenCalled();
     expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the legacy plugin receipt after enabling personal intake', async () => {
+    await sendSubstituteOwnerFinal({
+      ...base, bot: { ...bot, larkAppId: 'cli_before_switch' },
+      target: { mode: 'plain', chatId: 'oc_chat' },
+      gateway: gatewayWith(vi.fn().mockResolvedValue({
+        ok: true, status: 200, pluginId: 'generic_lark_bridge',
+        result: { ok: true, platform: 'lark', messageId: '880012', openMessageId: 'om_before_switch' },
+      })),
+    });
+    for (const id of ['880012', 'om_before_switch']) {
+      expect(isPersonalSubstituteOwnerMessage('cli_before_switch', 'oc_chat', id)).toBe(true);
+      expect(isPersonalSubstituteOwnerMessage('cli_other', 'oc_chat', id)).toBe(false);
+    }
   });
 
   it('persists a successful personal answer message ID for echo suppression', async () => {

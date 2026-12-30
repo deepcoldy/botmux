@@ -42,7 +42,7 @@ import video_v3_adopt_relay from '../../static/img/video-v3-adopt-relay.mp4';
 - **只列本 Bot 绑定的 CLI**：Pi Bot 不会列出 Codex 或 TRAE 的 pane，避免接入后 Bot 背后的 CLI 被悄悄换掉。
 - **不列 Botmux 自己的会话**：`bmx-*` 开头的常驻会话、Botmux 已经管理（不管是否已关闭）的会话都不会出现。自己关掉的 Botmux 会话请用会话卡片上的「恢复会话」。
 - **运行中的不会重复出现在历史里**。
-- **历史最多列最近 20 条**，更早的用搜索缩小范围，或者直接 `/adopt <会话 ID>`。
+- **历史最多列最近 20 条**。要恢复更早的 Codex 终端会话，发送 `/adopt <完整会话 ID>`。Botmux 会在当前机器人的 Codex 历史目录里查找。卡片上选过的会话即使被新记录挤出列表，仍可点击确认恢复。
 - **卡片只有发起人能点**。别人想用，自己发一条 `/adopt`。
 
 支持「历史」的 CLI：Claude Code、Codex、TRAE CLI、Grok、OpenCode / OpenCode 2、Antigravity、Genius。其它 CLI 的卡片只显示运行中的会话。
@@ -81,6 +81,10 @@ Bot 所有者可以在与该 Bot 的**私聊**中发送 `/connections`，无需�
 - 属于**别的话题** → 不会搬过来，提示你去原话题点「恢复会话」，或在本机运行 `botmux resume <id>`。
 
 ## Codex 用户注意
+
+**显式指定 Codex 的 `/adopt` 历史目录。** 飞书 Codex CLI Bot 可在 Dashboard 的「模型与目录 → 大脑与模型 → 高级与兼容设置」填写「/adopt 历史目录」（`codexAdoptHistoryDir`）。填包含 `sessions` 的 Codex 主目录，不要填 `sessions` 本身。留空或清空时沿用原有的启动身份解析：按当前话题实际生效的启动目录发现历史；没有可用启动目录时沿用既有 CLI 默认位置。
+
+填写后，这个目录会成为该 Bot 的 `/adopt` 历史发现来源，但不会改变运行中的终端、模型、账号或话题启动配置。手动指定历史目录时，只有当前话题的实际 Codex 启动目录与它一致才允许恢复；不一致会提示并拒绝，不会自动切换账号或启动环境。如果在选择期间改过配置或目录，请重新发送 `/adopt`。
 
 **输入框里有草稿时不会写入。** 接入的 Codex 终端里如果有还没提交的本地草稿，Botmux 会保留草稿、不把飞书消息拼上去，并提示你先在终端提交或清空，再重发。Orca 终端同理；Orca 连不上、无法确认输入框是否为空时，也会先停下。
 

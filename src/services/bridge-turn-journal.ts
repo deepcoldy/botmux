@@ -83,6 +83,7 @@ export interface BridgeTurnJournalEntry {
     fireId: string;
     taskId?: string;
     replyAnchorTurnId?: string;
+    replyAnchorDispatchAttempt?: number;
     replyContextTurnId?: string;
   };
   /** A quiet, fully reconciled transcript boundary. Only daemon liveness
@@ -447,6 +448,8 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && typeof scheduledFire.fireId === 'string' && scheduledFire.fireId.length > 0
         && (scheduledFire.taskId === undefined || typeof scheduledFire.taskId === 'string')
         && (scheduledFire.replyAnchorTurnId === undefined || typeof scheduledFire.replyAnchorTurnId === 'string')
+        && (scheduledFire.replyAnchorDispatchAttempt === undefined
+          || (Number.isSafeInteger(scheduledFire.replyAnchorDispatchAttempt) && scheduledFire.replyAnchorDispatchAttempt >= 0))
         && (scheduledFire.replyContextTurnId === undefined || typeof scheduledFire.replyContextTurnId === 'string'));
       const validOneShotScheduleTimers = scheduledFrontier?.oneShotScheduleTimers === undefined
         || (Array.isArray(scheduledFrontier.oneShotScheduleTimers)
@@ -470,6 +473,10 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
           fireId: scheduledFire.fireId as string,
           ...(typeof scheduledFire.taskId === 'string' ? { taskId: scheduledFire.taskId } : {}),
           ...(typeof scheduledFire.replyAnchorTurnId === 'string' ? { replyAnchorTurnId: scheduledFire.replyAnchorTurnId } : {}),
+          ...(typeof scheduledFire.replyAnchorDispatchAttempt === 'number'
+            && Number.isSafeInteger(scheduledFire.replyAnchorDispatchAttempt)
+            && scheduledFire.replyAnchorDispatchAttempt >= 0
+            ? { replyAnchorDispatchAttempt: scheduledFire.replyAnchorDispatchAttempt } : {}),
           ...(typeof scheduledFire.replyContextTurnId === 'string' ? { replyContextTurnId: scheduledFire.replyContextTurnId } : {}),
         } } : {}),
         ...(validScheduledFrontier && isJsonObject(scheduledFrontier) ? { scheduledFrontier: {

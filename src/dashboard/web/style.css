@@ -1387,6 +1387,31 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
 .resource-ws-state[data-state="connected"] { color: var(--success); }
 .resource-ws-state:is([data-state="connecting"], [data-state="reconnecting"]) { color: var(--warning); }
 .resource-ws-state[data-state="failed"] { color: var(--danger); }
+.resource-ws-quota-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  white-space: normal;
+  max-width: 34rem;
+  font-family: var(--sans);
+}
+.resource-ws-quota-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.resource-ws-quota-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
 
 .resource-runtime-list {
   max-height: calc(56px * 8 + 20px);
@@ -13963,6 +13988,10 @@ dialog :where(input:not([type=checkbox], [type=radio]), select, textarea):not(:w
   border-color: var(--border-soft);
 }
 
+.insights-page .insights-filters[hidden] {
+  display: none;
+}
+
 .page > .filters input[type=search],
 .page > .filters input[type=text],
 .page > .filters select,
@@ -14849,9 +14878,8 @@ tbody tr[data-chat]:hover {
 
 .schedule-list-row .schedule-actions .schedule-enabled-switch {
   gap: 9px;
-  width: 104px;
+  flex: none;
   min-width: 104px;
-  max-width: 104px;
   padding: 0 var(--button-padding-x);
   border-color: var(--border-soft);
   background: var(--surface);
@@ -14860,7 +14888,9 @@ tbody tr[data-chat]:hover {
 }
 
 .schedule-enabled-switch-label {
+  flex: none;
   min-width: 32px;
+  white-space: nowrap;
   text-align: left;
 }
 
@@ -14925,7 +14955,7 @@ tbody tr[data-chat]:hover {
 
 @media (max-width: 1240px) {
   .schedule-list-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     row-gap: 10px;
   }
 
@@ -14938,6 +14968,11 @@ tbody tr[data-chat]:hover {
   .schedule-list-row .schedule-actions {
     width: 100%;
     flex-wrap: wrap;
+  }
+
+  .schedule-list-row .schedule-actions-group:first-child {
+    flex-wrap: wrap;
+    justify-content: flex-end;
   }
 }
 
@@ -18985,6 +19020,30 @@ form.dashboard-toolbar > input[type="text"]:focus {
   color: var(--danger);
 }
 
+.connector-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.connector-load-error .err {
+  color: inherit;
+}
+
+.connector-retry-button {
+  flex: none;
+}
+
 @media (max-width: 720px) {
   .connector-create-modal {
     width: calc(100vw - 24px);
@@ -19397,6 +19456,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
   align-items: start;
 }
 
+.personal-substitute-two-column .settings-field-row > .settings-help {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
 .personal-substitute-group {
   min-width: 0;
   margin: 0;
@@ -19407,7 +19471,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
 }
 
 .personal-substitute-group-scopes,
-.personal-substitute-group-safety {
+.personal-substitute-group-safety,
+.personal-substitute-advanced-launcher {
   grid-column: 1 / -1;
 }
 
@@ -19474,6 +19539,26 @@ form.dashboard-toolbar > input[type="text"]:focus {
   border-color: color-mix(in srgb, var(--warning) 34%, var(--border-soft));
   color: var(--warning);
 }
+
+.personal-substitute-guest-policy {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-muted);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.personal-substitute-guest-policy > p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.personal-substitute-guest-policy > strong { color: var(--fg); }
+.personal-substitute-guest-policy.is-off { border-left-color: var(--warning); }
+.personal-substitute-guest-policy.is-off > strong { color: var(--warning); }
+.personal-substitute-guest-policy .btn-link { justify-self: start; }
 
 .personal-substitute-bridge-status {
   display: grid;
@@ -19590,6 +19675,62 @@ form.dashboard-toolbar > input[type="text"]:focus {
   color: var(--muted);
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.personal-substitute-native-p2p-panel,
+.personal-substitute-native-p2p-status {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.personal-substitute-native-p2p-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-native-p2p-status {
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface);
+}
+
+.personal-substitute-native-p2p-status > p {
+  margin: 0;
+}
+
+.personal-substitute-native-p2p-scope-list {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.personal-substitute-native-p2p-scope-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.personal-substitute-native-p2p-scope-list code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+.personal-substitute-native-p2p-scope-list .is-ready > span {
+  color: var(--success);
+}
+
+.personal-substitute-native-p2p-scope-list .is-unavailable > span {
+  color: var(--warning);
 }
 
 .personal-substitute-platform-status {
@@ -20055,7 +20196,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
     justify-self: start;
   }
 
-  .personal-substitute-bridge-channel {
+  .personal-substitute-bridge-channel,
+  .personal-substitute-native-p2p-scope-list > li {
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
   }
@@ -22849,6 +22991,104 @@ main:has(.workflows-page .v3r-runs-section) .v3r-run-list {
 
   .insight-page-status {
     text-align: left;
+  }
+}
+
+/* Native multi-agent trajectory explorer. Keep layout in CSS so the mobile
+ * breakpoint can override it without inline-style !important rules. */
+.insights-page .trajectory-browse {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 64vh;
+}
+.insights-page .trajectory-session-list {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  width: 310px;
+  min-width: 250px;
+  box-sizing: border-box;
+  border-right: 1px solid var(--border, rgba(148, 163, 184, .22));
+}
+.insights-page .trajectory-session-items {
+  flex: 1;
+  min-height: 0;
+  max-height: 68vh;
+  overflow-y: auto;
+}
+.insights-page .trajectory-detail-pane {
+  flex: 1;
+  min-width: 0;
+  padding: 10px;
+  box-sizing: border-box;
+}
+.insights-page .trajectory-detail-grid {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  min-height: 520px;
+}
+.insights-page .trajectory-detail-messages {
+  flex: 1 1 560px;
+  min-width: 0;
+  max-height: 72vh;
+  padding: 12px 14px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.insights-page .trajectory-detail-rail {
+  display: flex;
+  flex: 0 0 270px;
+  flex-direction: column;
+  gap: 12px;
+  width: 270px;
+  max-height: 72vh;
+  padding: 12px;
+  overflow-y: auto;
+  box-sizing: border-box;
+  border-left: 1px solid var(--border, rgba(148, 163, 184, .22));
+}
+.insights-page .trajectory-detail-title {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 900px) {
+  .insights-page .trajectory-browse {
+    flex: 0 0 auto;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .insights-page .trajectory-session-list {
+    width: 100%;
+    min-width: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--border, rgba(148, 163, 184, .22));
+  }
+  .insights-page .trajectory-session-items {
+    flex: 0 0 auto;
+    max-height: 300px;
+  }
+  .insights-page .trajectory-detail-pane {
+    flex: 0 0 auto;
+    width: 100%;
+    padding: 8px;
+  }
+  .insights-page .trajectory-detail-grid {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    min-height: 0;
+  }
+  .insights-page .trajectory-detail-messages {
+    flex: 1 1 auto;
+    max-height: 60vh;
+    padding: 10px;
+  }
+  .insights-page .trajectory-detail-rail {
+    flex: 1 1 auto;
+    width: 100%;
+    max-height: none;
+    border-top: 1px solid var(--border, rgba(148, 163, 184, .22));
+    border-left: 0;
   }
 }
 
@@ -32253,7 +32493,15 @@ button.skills-issue-badge:hover {
   text-overflow: ellipsis; white-space: nowrap; font-weight: 500;
 }
 .vc-bot-policy-cell { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .92; }
-.vc-bot-policy-select { font-size: 12px; padding: 2px 6px; border-radius: 4px; }
+.vc-bot-policy-select {
+  width: max-content;
+  min-width: var(--dropdown-trigger-width);
+  max-width: 100%;
+  flex: 0 1 auto;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
 .vc-bot-policy-rtv input { accent-color: var(--accent, #4c8dff); }
 .vc-bot-policy-effective { font-size: 11px; white-space: nowrap; }
 .vc-bot-policy-warn { font-style: normal; margin-left: 6px; cursor: help; opacity: .85; }
@@ -42351,6 +42599,7 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   padding: 2px 6px; border-radius: 5px; background: var(--bg-soft); color: var(--fg); font-size: 11.5px;
 }
 .bm-mem-proposal-summary { margin: 0; padding: 0 14px 10px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.bm-mem-proposal-choice { display: flex; align-items: center; gap: 8px; padding: 0 14px 12px; }
 .bm-mem-diff-badge-create { background: var(--success-soft); color: var(--success); }
 .bm-mem-diff-badge-update { background: var(--accent-soft); color: var(--accent); }
 .bm-mem-diff-stats { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
@@ -45751,4 +46000,191 @@ span.group-label-list > span.group-label-item > span.group-label-sep {
   overflow: visible;
   text-overflow: clip;
   white-space: pre;
+}
+
+.bd-turn-cost { display: grid; gap: 12px; min-width: 0; }
+.bd-turn-cost summary { color: var(--muted); cursor: pointer; font-size: 13px; }
+.bd-turn-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.bd-turn-cost details .bd-turn-fields { margin-top: 12px; }
+.bd-turn-fields label, .bd-turn-cost details > label, .bd-turn-preview {
+  display: grid; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0;
+}
+.bd-turn-fields select, .bd-turn-cost details input {
+  width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px; color: var(--text); background: var(--surface);
+}
+.bd-turn-preview { padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.bd-turn-preview output { font-size: 13px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }
+
+/* ── Native Feishu send_as_user capability & switch (Bot Defaults → Security) ── */
+.nos-bot-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.nos-bot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.nos-bot-head .bd-section-title {
+  margin: 0;
+}
+
+.nos-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.nos-pill-ok {
+  background: rgba(22, 163, 74, 0.14);
+  border-color: rgba(22, 163, 74, 0.30);
+  color: #15803d;
+}
+
+.nos-pill-warn {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.30);
+  color: #b45309;
+}
+
+.nos-pill-err {
+  background: rgba(220, 38, 38, 0.14);
+  border-color: rgba(220, 38, 38, 0.30);
+  color: #b91c1c;
+}
+
+.nos-pill-muted {
+  background: var(--surface-alt, rgba(127, 127, 127, 0.12));
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+:root[data-theme="dark"] .nos-pill-ok { color: #86efac; }
+:root[data-theme="dark"] .nos-pill-warn { color: #fcd34d; }
+:root[data-theme="dark"] .nos-pill-err { color: #fca5a5; }
+
+.nos-toggle-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.nos-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13.5px;
+  color: var(--fg);
+}
+
+.nos-toggle-desc {
+  margin: 0;
+  padding-left: 22px;
+}
+
+.nos-compat-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  background: rgba(217, 119, 6, 0.08);
+  font-size: 12.5px;
+  color: var(--fg);
+}
+
+.nos-probe-grid {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.nos-probe-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+}
+
+.nos-probe-term {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.nos-probe-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.nos-probe-meta {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.nos-inline-links {
+  margin-top: 4px;
+}
+
+.nos-inline-links a,
+.nos-auth-fallback-link {
+  color: var(--accent);
+  font-size: 12px;
+  text-decoration: underline;
+}
+
+.nos-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.nos-bot-section .bd-btn-primary,
+.nos-draft-panel .bd-btn-primary {
+  background: var(--accent, #245bdb);
+  border-color: var(--accent, #245bdb);
+  color: #ffffff;
+}
+
+.nos-bot-section .bd-btn-primary:hover:not(:disabled),
+.nos-draft-panel .bd-btn-primary:hover:not(:disabled) {
+  filter: brightness(0.94);
+}
+
+.nos-bot-section .bd-btn-primary:disabled,
+.nos-draft-panel .bd-btn-primary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }

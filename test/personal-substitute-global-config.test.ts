@@ -26,6 +26,17 @@ describe('personalSubstitute global persistence', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('round-trips the platform reminder and rejects malformed thresholds without overwriting the last choice', () => {
+    for (const sec of [0, 1, 7200]) {
+      writePersonalSubstituteConfig({ enabled: false, progressReminderSec: sec });
+      expect(readGlobalConfig({ fresh: true }).personalSubstitute?.progressReminderSec).toBe(sec);
+    }
+    for (const sec of [-1, 1.2, 7201, NaN, '300', null]) {
+      expect(() => writePersonalSubstituteConfig({ enabled: false, progressReminderSec: sec as number })).toThrow();
+      expect(readGlobalConfig({ fresh: true }).personalSubstitute?.progressReminderSec).toBe(7200);
+    }
+  });
+
   it('atomically replaces known fields while preserving future and unrelated keys', () => {
     const written = writePersonalSubstituteConfig({
       enabled: true,
@@ -42,6 +53,25 @@ describe('personalSubstitute global persistence', () => {
     expect(raw.unknownTopLevel).toEqual({ keep: true });
     expect(raw.personalSubstitute.futureNested).toEqual({ keep: true });
     expect(raw.personalSubstitute.transport).toBe('platform');
+  });
+
+  it('strips residual retired keys on save while preserving future keys', () => {
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    Object.assign(raw.personalSubstitute, {
+      dmScope: 'owner_self_only', ownerCommandEnabled: false, ownerCommandChats: ['oc_retired'],
+      ownerCommandPrefixes: ['!'], topicGroups: true, topicActiveSessionTrigger: false,
+    });
+    writeFileSync(path, JSON.stringify(raw));
+
+    expect(() => readGlobalConfig({ fresh: true, strict: true })).not.toThrow();
+    writePersonalSubstituteConfig({ enabled: false, customPrompt: 'Updated' });
+    const saved = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(saved.personalSubstitute).toMatchObject({ enabled: false, customPrompt: 'Updated' });
+    expect(saved.personalSubstitute.futureNested).toEqual({ keep: true });
+    for (const key of [
+      'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
+      'topicGroups', 'topicActiveSessionTrigger',
+    ]) expect(saved.personalSubstitute).not.toHaveProperty(key);
   });
 
   it('retains the valid unique target when a later hand edit is semantically invalid', () => {

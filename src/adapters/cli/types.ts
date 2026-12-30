@@ -101,6 +101,10 @@ export type SubmitRecheckResult = boolean | {
    *  queue. Weak evidence, only good for postponing the verdict: it neither
    *  confirms this submit nor says anything about resending it. */
   maybeQueued?: boolean;
+  /** Epoch ms when this write's potentially-owned item was observed leaving
+   *  the CLI queue with `queue-operation dequeue`. Unlike maybeQueued, this
+   *  distinguishes post-dequeue grace from an input still waiting in the queue. */
+  queueDequeueAtMs?: number;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -184,6 +188,8 @@ export interface SubmitGuard {
  *  re-spawns via `<cli> --resume <cliSessionId>` in `cwd`; the original CLI need
  *  not be running. */
 export interface ResumableSession {
+  /** Daemon-only scan source: null = legacy Codex default, absent = not captured. */
+  codexAdoptHistoryHome?: string | null;
   /** CLI-native session id passed to `--resume` (jsonl basename / rollout
    *  session_meta id / antigravity conversationId). */
   cliSessionId: string;
@@ -428,6 +434,8 @@ export interface CliAdapter {
      *  `--model` flag (or equivalent) inject it here; adapters whose CLI has no
      *  such concept simply ignore the field. Empty / undefined → CLI default. */
     model?: string;
+    /** The CJADK Pi launcher resolves --model before native Pi sees it. */
+    piLauncher?: 'cjadk';
     /** Process-scoped Codex-compatible provider origin override. Used when the
      *  active model provider shares an origin with a protected business target
      *  and must enter through the session loopback HTTP bridge. */
@@ -824,6 +832,9 @@ export interface CliAdapter {
      *  terminal keybinding). Worker surfaces this immediately. */
     failureReason?: string;
     recheck?: () => SubmitRecheckResult | Promise<SubmitRecheckResult>;
+    /** The paste itself may have been partial. Keep receipt checks read-only
+     *  even if the composer later appears to contain the intended draft. */
+    pasteUnconfirmed?: true;
     /** The input may have landed but consumption is not proven yet: a read-only probe the worker
      *  may poll later (without blocking the write path) for the same proof
      *  `ownershipProven` would have carried. Returns the owned native session
@@ -1821,7 +1832,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'dsh-web' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'dsh-web' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo' | 'arkloop';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

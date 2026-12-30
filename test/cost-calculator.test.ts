@@ -1,5 +1,5 @@
 /**
- * Unit tests for cost-calculator: getSessionJsonlPath, getSessionCost.
+ * Unit tests for cost-calculator: getSessionJsonlPath, Claude token aggregation.
  *
  * Run:  pnpm vitest run test/cost-calculator.test.ts
  */
@@ -141,7 +141,6 @@ import { findPiTranscriptBySessionId } from '../src/services/pi-transcript.js';
 import { DEFAULT_USD_CNY, type ResolvedModelPricing } from '../src/services/model-pricing.js';
 import {
   getSessionJsonlPath,
-  getSessionCost,
   getSessionUsageSnapshot,
   getSessionTokenUsage,
   getSessionUsageRecovery,
@@ -177,6 +176,21 @@ function assistantLine(opts: {
 /** Build a non-assistant JSONL entry (should be skipped). */
 function userLine(text = 'hello'): string {
   return JSON.stringify({ type: 'human', message: { content: text } });
+}
+
+/** Read Claude usage through the production entry and select the aggregate
+ *  fields covered by this suite, without snapshotting unrelated metadata. */
+function readClaudeCostFields(sessionId: string, cwd: string): SessionCost | null {
+  const usage = getSessionTokenUsage({ cliId: 'claude-code', sessionId, cwd, fresh: true });
+  if (!usage) return null;
+  return {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheCreateTokens: usage.cacheCreateTokens,
+    model: usage.model,
+    turns: usage.turns,
+  };
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────
@@ -258,9 +272,9 @@ describe('getSessionJsonlPath', () => {
   });
 });
 
-// ── getSessionCost ──────────────────────────────────────────────────────
+// ── Claude token aggregation ──────────────────────────────────────────────────────
 
-describe('getSessionCost', () => {
+describe('Claude token aggregation', () => {
   /** Arrange: make the path exist and return the given file content. */
   function setupJsonl(content: string) {
     vi.mocked(existsSync).mockReturnValue(true);
@@ -269,13 +283,13 @@ describe('getSessionCost', () => {
 
   it('returns null when the jsonl file does not exist', () => {
     vi.mocked(existsSync).mockReturnValue(false);
-    expect(getSessionCost('id', '/tmp')).toBeNull();
+    expect(readClaudeCostFields('id', '/tmp')).toBeNull();
   });
 
   it('parses a single assistant turn', () => {
     setupJsonl(assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5, model: 'claude-sonnet-4-20250514' }));
 
-    const cost = getSessionCost('s1', '/tmp')!;
+    const cost = readClaudeCostFields('s1', '/tmp')!;
     expect(cost).toEqual<SessionCost>({
       inputTokens: 100,
       outputTokens: 50,
@@ -294,7 +308,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s2', '/tmp')!;
+    const cost = readClaudeCostFields('s2', '/tmp')!;
     expect(cost.inputTokens).toBe(600);
     expect(cost.outputTokens).toBe(250);
     expect(cost.cacheReadTokens).toBe(60);
@@ -312,32 +326,22 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s3', '/tmp')!;
+    const cost = readClaudeCostFields('s3', '/tmp')!;
     expect(cost.inputTokens).toBe(50);
     expect(cost.outputTokens).toBe(25);
     expect(cost.turns).toBe(1);
   });
 
-  it('handles empty file', () => {
+  it('returns null for an empty file', () => {
     setupJsonl('');
 
-    const cost = getSessionCost('s4', '/tmp')!;
-    expect(cost).toEqual<SessionCost>({
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreateTokens: 0,
-      model: '',
-      turns: 0,
-    });
+    expect(readClaudeCostFields('s4', '/tmp')).toBeNull();
   });
 
-  it('handles file with only blank lines', () => {
+  it('returns null for a file with only blank lines', () => {
     setupJsonl('\n\n  \n');
 
-    const cost = getSessionCost('s5', '/tmp')!;
-    expect(cost.turns).toBe(0);
-    expect(cost.inputTokens).toBe(0);
+    expect(readClaudeCostFields('s5', '/tmp')).toBeNull();
   });
 
   it('skips malformed JSON lines gracefully', () => {
@@ -349,7 +353,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s6', '/tmp')!;
+    const cost = readClaudeCostFields('s6', '/tmp')!;
     expect(cost.inputTokens).toBe(300);
     expect(cost.outputTokens).toBe(150);
     expect(cost.turns).toBe(2);
@@ -362,7 +366,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s7', '/tmp')!;
+    const cost = readClaudeCostFields('s7', '/tmp')!;
     // First line is type=assistant but has no usage, so skipped
     expect(cost.turns).toBe(1);
     expect(cost.inputTokens).toBe(50);
@@ -375,7 +379,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s8', '/tmp')!;
+    const cost = readClaudeCostFields('s8', '/tmp')!;
     expect(cost.turns).toBe(1);
     expect(cost.model).toBe('my-model');
   });
@@ -391,7 +395,7 @@ describe('getSessionCost', () => {
     });
     setupJsonl(partial);
 
-    const cost = getSessionCost('s9', '/tmp')!;
+    const cost = readClaudeCostFields('s9', '/tmp')!;
     expect(cost.inputTokens).toBe(42);
     expect(cost.outputTokens).toBe(0);
     expect(cost.cacheReadTokens).toBe(0);
@@ -406,7 +410,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s10', '/tmp')!;
+    const cost = readClaudeCostFields('s10', '/tmp')!;
     expect(cost.model).toBe('first-model');
   });
 
@@ -421,7 +425,7 @@ describe('getSessionCost', () => {
     ].join('\n');
     setupJsonl(lines);
 
-    const cost = getSessionCost('s11', '/tmp')!;
+    const cost = readClaudeCostFields('s11', '/tmp')!;
     // First entry has no model field, so model comes from the second entry
     expect(cost.model).toBe('late-model');
     expect(cost.turns).toBe(2);
@@ -433,7 +437,7 @@ describe('getSessionCost', () => {
       throw new Error('EACCES: permission denied');
     });
 
-    const cost = getSessionCost('s12', '/tmp');
+    const cost = readClaudeCostFields('s12', '/tmp');
     expect(cost).toBeNull();
   });
 
@@ -441,7 +445,7 @@ describe('getSessionCost', () => {
     const content = assistantLine({ input: 10, output: 5 }) + '\n';
     setupJsonl(content);
 
-    const cost = getSessionCost('s13', '/tmp')!;
+    const cost = readClaudeCostFields('s13', '/tmp')!;
     expect(cost.turns).toBe(1);
     expect(cost.inputTokens).toBe(10);
   });
@@ -454,6 +458,93 @@ describe('getSessionTokenUsage', () => {
     vi.mocked(existsSync).mockReturnValue(true);
     vi.mocked(readFileSync).mockReturnValue(content);
   }
+
+  const replyQuery = {
+    sessionId: 'turn-demo', cwd: '/tmp', fresh: true,
+    replyQuote: { startedAtMs: 100, settings: { enabled: true, currency: 'usd', mode: 'compact', showSessionTotal: true } },
+    pricing: { usdCny: 8, overrides: { models: {
+      'demo-a': { input: 2, output: 4, cacheRead: 1, cacheWrite: 3 },
+      'demo-b': { input: 5, output: 6 },
+    } } },
+  } as const;
+
+  it('quotes only the current Claude prompt, settling revisions against their original prompt', () => {
+    const prompt = JSON.stringify({ type: 'user', timestamp: 100, message: { role: 'user', content: 'example' } });
+    const revision = (id: string, input: number, terminal: boolean) => JSON.stringify({
+      type: 'assistant', message: { id, model: 'demo-a', stop_reason: terminal ? 'end_turn' : null, usage: { input_tokens: input } },
+    });
+    setupJsonl([
+      revision('prior', 500, false), prompt, revision('current', 300, false),
+      revision('prior', 200, true), revision('current', 100, true),
+      assistantLine({ model: 'demo-b', output: 20 }),
+      assistantLine({ model: 'demo-a', cacheRead: 50, cacheCreate: 10 }),
+    ].join('\n'));
+    const query = { ...replyQuery, cliId: 'claude-code' as const };
+    const quote = getSessionUsageSnapshot(query).replyCost;
+    expect(quote).toMatchObject({ input: 160, output: 20, cacheRead: 50 });
+    expect(quote?.amount).toBeCloseTo(400 / 1e6, 9);
+    expect(quote?.sessionAmount).toBeCloseTo(800 / 1e6, 9);
+    expect(getSessionUsageSnapshot({ ...query, replyQuote: undefined }).replyCost).toBeUndefined();
+    expect(getSessionUsageSnapshot({ ...query, replyQuote: { ...query.replyQuote, startedAtMs: 101 } }).replyCost).toBeUndefined();
+  });
+
+  it('does not price unsettled Claude input or a newer prompt after delayed delivery', () => {
+    const query = { ...replyQuery, cliId: 'claude-code' as const, sessionId: 'late-example' };
+    const prompt = JSON.stringify({ type: 'user', timestamp: 500, message: { role: 'user', content: 'demo' } });
+    const provisional = JSON.stringify({ type: 'assistant', message: {
+      id: 'pending', model: 'demo-a', stop_reason: null, usage: { input_tokens: 1200 },
+    } });
+    setupJsonl([prompt, provisional].join('\n'));
+    expect(getSessionUsageSnapshot(query).replyCost).toBeUndefined();
+    setupJsonl([prompt, provisional, prompt, assistantLine({ model: 'demo-a', output: 200 })].join('\n'));
+    const next = getSessionUsageSnapshot(query).replyCost;
+    expect(next?.amount).toBeGreaterThan(0);
+    expect(next?.sessionAmount).toBeUndefined();
+    setupJsonl([prompt, assistantLine({ model: 'demo-a', output: 200 })].join('\n'));
+    expect(getSessionUsageSnapshot({ ...query, replyQuote: { ...query.replyQuote, completedAtMs: 300 } }).replyCost).toBeUndefined();
+    expect(getSessionUsageSnapshot(query).replyCost?.output).toBe(200);
+  });
+
+  it('keeps token counts but never partially prices a mixed unpriced turn', () => {
+    setupJsonl([
+      JSON.stringify({ type: 'user', timestamp: 100, message: { role: 'user', content: 'hello' } }),
+      assistantLine({ model: 'demo-a', input: 200 }), assistantLine({ model: 'unknown-demo', output: 50 }),
+    ].join('\n'));
+    const quote = getSessionUsageSnapshot({ ...replyQuery, cliId: 'claude-code' }).replyCost;
+    expect(quote).toMatchObject({ input: 200, output: 50 });
+    expect(quote).not.toHaveProperty('amount');
+    expect(quote).not.toHaveProperty('sessionAmount');
+  });
+
+  it('aggregates Pi by model, excluding repeated message IDs and using the selected currency', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/tmp/pi-example.jsonl');
+    const row = (id: string, model: string) => JSON.stringify({
+      type: 'message', message: { id, model, role: 'assistant', usage: { input: 100, output: 30, cacheRead: 20 } },
+    });
+    setupJsonl([row('prior', 'demo-b'), JSON.stringify({ type: 'message', message: { role: 'user', timestamp: 110 } }),
+      row('a', 'demo-a'), row('a', 'demo-a'), row('b', 'demo-b')].join('\n'));
+    const quote = getSessionUsageSnapshot({ ...replyQuery, cliId: 'pi', cliSessionId: 'pi-example',
+      replyQuote: { startedAtMs: 100, settings: { ...replyQuery.replyQuote.settings, currency: 'cny' } } }).replyCost;
+    expect(quote).toMatchObject({ input: 240, output: 60, cacheRead: 40, currency: 'cny' });
+    expect(quote?.amount).toBeCloseTo(1120 * 8 / 1e6, 9);
+    expect(quote?.sessionAmount).toBeCloseTo(1900 * 8 / 1e6, 9);
+  });
+
+  it('subtracts a known Codex baseline and omits the quote after a counter reset', () => {
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/tmp/demo-rollout.jsonl');
+    const sample = (n: number) => JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: {
+      total_token_usage: { input_tokens: 10 * n, output_tokens: n, cached_input_tokens: 4 * n },
+    } } });
+    const rows = [JSON.stringify({ type: 'turn_context', payload: { model: 'demo-a' } }), sample(100),
+      JSON.stringify({ type: 'event_msg', timestamp: 120, payload: { type: 'user_message' } }), sample(120), sample(130)];
+    const query = { ...replyQuery, cliId: 'codex' as const, cliSessionId: 'demo-rollout' };
+    setupJsonl(rows.join('\n'));
+    const quote = getSessionUsageSnapshot(query).replyCost;
+    expect(quote).toMatchObject({ input: 300, output: 30, cacheRead: 120 });
+    expect(quote?.amount).toBeCloseTo(600 / 1e6, 9);
+    setupJsonl([...rows, sample(2), sample(140)].join('\n'));
+    expect(getSessionUsageSnapshot(query).replyCost).toBeUndefined();
+  });
 
   it('reports dashboard token in/out from native Claude usage, including cache input tokens', () => {
     setupJsonl([
@@ -1441,7 +1532,7 @@ describe('getSessionTokenUsage', () => {
     });
   });
 
-  it('getSessionCost shares the message.id dedup with getSessionTokenUsage', () => {
+  it('Claude token aggregation shares the message.id dedup with getSessionTokenUsage', () => {
     const block = (id: string, input: number, output: number) =>
       JSON.stringify({
         type: 'assistant',
@@ -1453,7 +1544,7 @@ describe('getSessionTokenUsage', () => {
       });
     setupJsonl([block('msg_a', 100, 50), block('msg_a', 100, 50), block('msg_b', 200, 80)].join('\n'));
 
-    expect(getSessionCost('s1', '/tmp')).toEqual({
+    expect(readClaudeCostFields('s1', '/tmp')).toEqual({
       inputTokens: 300,
       outputTokens: 130,
       cacheReadTokens: 0,
@@ -1629,7 +1720,7 @@ describe('getSessionTokenUsage', () => {
       lineWithId('msg_real_1', 'claude-sonnet-4-20250514', 100, 50, 10, 5),
     ].join('\n'));
 
-    expect(getSessionCost('s-syn-single', '/tmp')).toEqual({
+    expect(readClaudeCostFields('s-syn-single', '/tmp')).toEqual({
       inputTokens: 100,
       outputTokens: 50,
       cacheReadTokens: 10,
