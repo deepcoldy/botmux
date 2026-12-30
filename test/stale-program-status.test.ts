@@ -447,6 +447,7 @@ describe('staleProgramStatusVerdict', () => {
     programStatusQuietMs: quiet,
     transcriptEndedForMs: quiet,
     backgroundTasksRunning: 0,
+    currentTurnBackgroundAgentsRunning: 0,
     ...over,
   });
 
@@ -456,13 +457,29 @@ describe('staleProgramStatusVerdict', () => {
     expect(staleProgramStatusVerdict(evidence({ transcriptEndedForMs: quiet - 1 }))).toBe('wait');
   });
 
-  it('keeps waiting while background work of the ended turn is still running', () => {
-    // Claude Code holds `working` for a background Bash / Monitor / agent after
-    // the main turn ended: a real hold, not a lost terminal report.
+  it('lets shell or Monitor work of the ended turn go to the screen instead of waiting forever', () => {
+    // Claude Code holds `working` for a background Bash / Monitor after the
+    // main turn ended. The hold belongs to that work, not to the turn: the
+    // transcript closed the turn, so the model is idle. Nothing was lost, so
+    // no quiet window applies — the screen decides (a painted busy footer
+    // means the model started working again).
     expect(staleProgramStatusVerdict(evidence({
-      programStatusQuietMs: quiet * 60,
-      transcriptEndedForMs: quiet * 60,
+      programStatusQuietMs: 0,
+      transcriptEndedForMs: 0,
       backgroundTasksRunning: 1,
+      currentTurnBackgroundAgentsRunning: 0,
+    }))).toBe('check-screen');
+  });
+
+  it('keeps waiting while a current-turn background agent is still running', () => {
+    // The worker keeps the turn working until the agent's completion
+    // notification is consumed. The stale-OSC fallback must not override that
+    // hold merely because the main transcript turn closed.
+    expect(staleProgramStatusVerdict(evidence({
+      programStatusQuietMs: 0,
+      transcriptEndedForMs: 0,
+      backgroundTasksRunning: 1,
+      currentTurnBackgroundAgentsRunning: 1,
     }))).toBe('wait');
   });
 

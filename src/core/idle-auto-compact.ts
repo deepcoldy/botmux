@@ -56,7 +56,7 @@
  * a turn that was running when the daemon went down still opens its stretch.
  */
 import type { DaemonSession } from './types.js';
-import { supportsNativeAutoCompactRuntime, type AutoCompactBlocker } from './auto-compact.js';
+import { AUTO_COMPACT_TOLERATED_BLOCKERS, supportsNativeAutoCompactRuntime, type AutoCompactBlocker } from './auto-compact.js';
 import { isLocalCliCommand } from './passthrough-commands.js';
 import { KEEPALIVE_IN_FLIGHT_STALE_MS } from '../services/prompt-cache-policy.js';
 import type { PromptCacheKeepaliveRefusal } from './unattended-input-refusal.js';
@@ -159,22 +159,13 @@ export const IDLE_AUTO_COMPACT_MAX_ATTEMPTS = 3;
 /**
  * Fire-time exclusions the idle compact does not wait for.
  *
- * `background_tasks`: a CI / release watcher shell, a Monitor or an earlier
- * prompt's background agent lives in the CLI process, not in the conversation.
- * `/compact` rewrites only the conversation; the tasks keep running and their
- * `<task-notification>` is delivered into the compacted conversation as before
- * (Claude Code's own context-limit compaction does exactly this routinely).
- * Waiting for them only helps when they end within the few minutes before the
- * cache expires, so a watcher that runs for hours kept the session from ever
- * being compacted. A background agent of the current prompt keeps the screen
- * `working`, so the idle compact never sees it as idle. The threshold
- * auto-compact keeps the full gate.
+ * The tolerated set is shared with the threshold auto-compact
+ * ({@link AUTO_COMPACT_TOLERATED_BLOCKERS}); the idle compact applies it to the
+ * raw projection it is handed, so it can still report what it did not wait
+ * for.
  */
-const IDLE_AUTO_COMPACT_TOLERATED_BLOCKERS: ReadonlySet<AutoCompactBlocker> = new Set<AutoCompactBlocker>(['background_tasks']);
-
-/** The fire-time exclusions that do hold the idle compact back. */
 export function idleAutoCompactBlockers(all: readonly AutoCompactBlocker[]): AutoCompactBlocker[] {
-  return all.filter(blocker => !IDLE_AUTO_COMPACT_TOLERATED_BLOCKERS.has(blocker));
+  return all.filter(blocker => !AUTO_COMPACT_TOLERATED_BLOCKERS.has(blocker));
 }
 
 /**
