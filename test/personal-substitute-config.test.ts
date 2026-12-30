@@ -5,6 +5,7 @@ import {
   personalSubstituteInboundTransport,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwnerTransport,
+  personalSubstituteUniqueOwnerTarget,
   parsePersonalSubstitutePrefixText,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
 } from '../src/core/personal-substitute-config.js';
@@ -213,6 +214,41 @@ describe('personalSubstitute config', () => {
     expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'platform' })).toBe('platform');
     expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'plugin' })).toBe('private-bot');
     expect(personalSubstituteNativeP2pOwnerTransport(undefined)).toBe('private-bot');
+  });
+
+  it('canonicalizes alias records only when every owner identity agrees', () => {
+    const openId = 'ou_owner';
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, unionId: 'on_owner' },
+      { openId, userId: 'owner-user' },
+    ])).toMatchObject({
+      openId, unionId: 'on_owner', userId: 'owner-user',
+    });
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, userId: 'owner-user' },
+      { openId, unionId: 'on_owner' },
+    ])).toMatchObject({
+      openId, unionId: 'on_owner', userId: 'owner-user',
+    });
+
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, unionId: 'on_owner' },
+      { openId, appId: 'cli_other' },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId, userId: 'owner-user' },
+      { openId, userId: 'other-user' },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId: 'ou_first' },
+      { openId: 'ou_second' },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId: 'ou_' + 'a'.repeat(121) },
+    ])).toBeUndefined();
+    expect(personalSubstituteUniqueOwnerTarget([
+      { openId: 'ou_' + 'a'.repeat(117) },
+    ])).toMatchObject({ openId: 'ou_' + 'a'.repeat(117) });
   });
 
   it('normalizes independent native P2P rules without enabling them by default', () => {

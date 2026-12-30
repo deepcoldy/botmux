@@ -390,6 +390,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
     claudeAdvisorButton: j?.claudeAdvisorButton === true,
     streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
+    streamingCardSharedTopicAiTitle: j?.streamingCardSharedTopicAiTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
     // Default ON: only an explicit false from the daemon is off; an older daemon
@@ -621,6 +622,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
+  streamingCardSharedTopicAiTitle: boolean | undefined;
   cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
@@ -696,6 +698,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
       ? rawEntry.streamingCardAutoTitle : undefined,
+    streamingCardSharedTopicAiTitle: typeof rawEntry?.streamingCardSharedTopicAiTitle === 'boolean'
+      ? rawEntry.streamingCardSharedTopicAiTitle : undefined,
     cotShowThinking: typeof rawEntry?.cotShowThinking === 'boolean'
       ? rawEntry.cotShowThinking : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'

@@ -590,6 +590,7 @@ export class PersonalSubstituteNativeGroupPoller {
         sender: { ...sender, isSelf: self },
         mentions,
         text,
+        ...(messageType === 'post' ? { postContent: content } : {}),
         hasAttachments: (messageType !== 'text' && messageType !== 'post')
           || /["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(content),
         createdAtMs,

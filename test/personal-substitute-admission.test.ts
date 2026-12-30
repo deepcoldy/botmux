@@ -16,6 +16,7 @@ import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
 import {
   personalSubstituteNativeGroupActive,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
   type PersonalSubstituteGlobalConfig,
@@ -25,6 +26,12 @@ import {
   personalSubstituteSessionLaneForReadOnly,
 } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
+import {
+  createPersonalSubstituteInboundDelivery,
+  PersonalSubstituteMessageDedupLedger,
+} from '../src/core/personal-substitute-inbound.js';
+
+const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 
 // 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
 // 断言的是准入结果和 trigger 变异，不是实现文本。
@@ -43,6 +50,9 @@ function admissionSource(): string {
 }
 
 function mode(personal: boolean, patch: Partial<PersonalSubstituteGlobalConfig> = {}): EffectiveSubstituteMode | undefined {
+  const bot = patch.effectiveGuestToolPolicy
+    ? { larkAppId: 'cli_a', guestToolPolicy: patch.effectiveGuestToolPolicy }
+    : undefined;
   return composeEffectiveSubstituteMode('cli_a', {
     enabled: true,
     targets: [{ openId: 'ou_owner_a' }],
@@ -56,7 +66,7 @@ function mode(personal: boolean, patch: Partial<PersonalSubstituteGlobalConfig> 
     groupRequirePrefix: true,
     readOnlyTools: false,
     ...patch,
-  } : undefined);
+  } : undefined, bot);
 }
 
 async function admit(
@@ -77,6 +87,7 @@ async function admit(
   personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
     personalSubstituteNativeGroupActive,
+    personalSubstituteNativeP2pActive,
     personalSubstituteNativeP2pOwner,
     personalSubstituteNativeP2pOwnerTransport,
     isPersonalSubstituteOwnerSender,
@@ -605,6 +616,140 @@ describe('native group owner self-trigger revalidation', () => {
     );
     expect(result.rejection).toBeUndefined();
     expect(result.trigger.sessionLane).toBe('read-only');
+  });
+
+  it('keeps native P2P owner lane consistent under same-open_id alias targets', async () => {
+    const current = mode(true, {
+      ...settings,
+      enableDm: true,
+      readOnlyTools: true,
+      targets: [
+        { openId: 'ou_owner_a' },
+        { openId: 'ou_owner_a', userId: 'owner-user' },
+      ],
+    });
+    const triggers: SubstituteTrigger[] = [];
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a',
+      resolveMode: () => current,
+      ownsSession: () => false,
+      handleNewTopic: vi.fn((_data: unknown, ctx: { substituteTrigger: SubstituteTrigger }) => {
+        triggers.push(ctx.substituteTrigger);
+      }),
+      handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(),
+        isKnownOwnerEcho: () => false,
+        isPaused: () => false,
+        ownerSpokeAt: () => undefined,
+        noteOwnerSpoke: vi.fn(),
+      },
+    });
+    await delivery({
+      eventId: 'native-p2p-alias',
+      providerMessageId: '83001',
+      openMessageId: 'om_native_p2p_alias',
+      chatId: 'oc_dm',
+      providerChatId: 'oc_dm',
+      openChatId: 'oc_dm',
+      chatType: 'p2p',
+      chatMode: 'direct',
+      isExternal: false,
+      sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+      mentions: [],
+      text: '/bot answer',
+      hasAttachments: false,
+      createdAtMs: NOW,
+    }, { nativeP2p: true, self: { openId: 'ou_owner_a' } });
+
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]!.sessionLane).toBe('owner');
+    const result = await admit(triggers[0]!, current, {
+      chatId: 'oc_dm',
+      personalBridgeInbound: true,
+    });
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('owner');
+  });
+
+  it('rejects a contradictory native P2P identity even when guests have full tools', async () => {
+    const current = mode(true, {
+      ...settings,
+      enableDm: true,
+      effectiveGuestToolPolicy: 'off',
+      targets: [
+        { openId: 'ou_owner_a', unionId: 'on_owner_a' },
+        { openId: 'ou_owner_a', userId: 'owner-user' },
+      ],
+    });
+    const trigger = personalTrigger({
+      openId: 'ou_other',
+      unionId: 'on_owner_a',
+      senderType: 'user',
+      isSelf: false,
+    });
+    trigger.sessionLane = 'owner';
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatId: 'oc_dm',
+        prefixedRequest: true,
+      },
+    };
+
+    const result = await admit(trigger, current, {
+      chatId: 'oc_dm',
+      personalBridgeInbound: true,
+    });
+    expect(result.rejection).toBe('personal_native_p2p_changed');
+  });
+
+  it('does not trust a stale self flag without a consistent native P2P target identity', async () => {
+    const current = mode(true, {
+      ...settings,
+      transport: 'plugin',
+      nativeP2pEnabled: true,
+      enableDm: true,
+      targets: [
+        { openId: 'ou_owner_a' },
+        { openId: 'ou_owner_a', userId: 'owner-user' },
+      ],
+    });
+    const trigger = personalTrigger({ senderType: 'user', isSelf: true });
+    trigger.sessionLane = 'owner';
+    trigger.ownerPolicy = { personal: true, transport: 'private-bot' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatId: 'oc_dm',
+        prefixedRequest: true,
+      },
+    };
+
+    const result = await admit(trigger, current, {
+      chatId: 'oc_dm',
+      personalBridgeInbound: true,
+    });
+    expect(result.rejection).toBe('personal_policy_changed');
   });
 
   it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {

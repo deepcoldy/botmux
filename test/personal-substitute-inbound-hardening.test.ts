@@ -90,7 +90,8 @@ describe('personal substitute inbound identity & privilege hardening', () => {
     );
     expect(admitted).toMatchObject({ ok: true, readOnly: true });
 
-    // Partial match with a conflicting secondary stable ID must also fail closed.
+    // Partial match with a conflicting secondary stable ID is rejected as a
+    // sender identity rather than promoted to owner or admitted as a guest.
     const partialConflict = makeAdmit(
       makeMessage({
         eventId: 'spoof-partial',
@@ -98,7 +99,9 @@ describe('personal substitute inbound identity & privilege hardening', () => {
       }),
       { readOnlyTools: true },
     );
-    expect(partialConflict).toMatchObject({ ok: true, readOnly: true });
+    // Conflicting secondary stable ID fails closed (#6997 identity hardening),
+    // even when openId matches; it is not admitted as a read-only guest.
+    expect(partialConflict).toMatchObject({ ok: false, reason: 'sender_ignored' });
   });
 
   it('rejects non-user senderType even when isSelf is true or target openId matches', () => {

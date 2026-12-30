@@ -11936,7 +11936,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }));
   });
 
-  it('personalSubstitute: mixed app and human targets retain the human unprefixed route', async () => {
+  it('personalSubstitute: mixed app and human targets do not establish an owner route', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ appId: 'app_peer' }, { openId: 'ou_sub' }],
@@ -11949,12 +11949,8 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     });
     await capturedHandlers['im.message.receive_v1'](event);
     await flushEventWork();
-    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
-      substituteTrigger: expect.objectContaining({
-        personalSubstitute: true,
-        target: expect.objectContaining({ openId: 'ou_sub' }),
-      }),
-    }));
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
   it.each(['ws-first', 'bridge-first'] as const)('personalSubstitute: direct Bot mention is delivered once across WS and bridge (%s)', async order => {

@@ -880,6 +880,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
     try {
       await eventually(() => expect(handled).toHaveLength(1));
       expect(seen[0]!.mentions).toEqual([{ openId: OWNER.openId, name: OWNER.name }]);
+      expect(seen[0]!.postContent).toBe(postContent);
       expect(seen[0]!.text).toBe(`@${OWNER.name} /bot hello`);
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
       await settled(store, ['om_post_at']);
@@ -1113,7 +1114,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       tieredAccessEnabled: true,
       targets: [
         { openId: OWNER.openId },
-        { openId: OWNER.openId, userId: 'u_b' },
+        { openId: OWNER.openId, userId: OWNER.userId },
       ],
     });
     try {

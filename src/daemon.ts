@@ -1385,7 +1385,8 @@ import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readColl
 import { collabPayloadHash } from './services/collab-group-config.js';
 import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplySenderIdentity, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
-import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
+import { resolveSharedTopicRootId, resolveStreamingCardTitle } from './core/cli-auto-title.js';
+import { noteSharedTopicTurnInput } from './services/shared-topic-title.js';
 import { isCrossPrincipalSerialGroupInput, isOtherSenderSerialGroupInput, isSerialGroupInput, resolveThreadReplyCodexAppSteerPolicy, shouldDivertCrossPrincipalInput, trustedSessionController } from './core/trusted-session-controller.js';
 import { resolveBotToBotSerialInput } from './core/bot-to-bot-serial-input.js';
 import {
@@ -5855,7 +5856,11 @@ async function prepareSubstituteModeAdmission(
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
         if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
             || !nativeOwner?.openId
-            || nativeOwner.openId !== trigger.target.openId) return 'personal_native_p2p_changed';
+            || nativeOwner.openId !== trigger.target.openId
+            || evidence.sender.senderType !== 'user'
+            || ownerIdentityConflict) {
+          return 'personal_native_p2p_changed';
+        }
       }
       if (nativeGroup) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
@@ -6019,11 +6024,12 @@ async function prepareSubstituteModeAdmission(
   } : undefined;
   if (mode?.personalSubstitute) {
     const evidenceSender = trigger.personalEvidence?.sender;
-    const nativeGroupOwnerSender = trigger.personalEvidence?.bridge?.nativeGroup === true
-      && !!evidenceSender
-      && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender);
-    const ownerSender = !!trigger.personalEvidence
-      && (isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender) || nativeGroupOwnerSender);
+    // Native direct evidence must use the same all-ID-consistent matcher as
+    // ingress. The legacy plugin/W S predicate may accept a partial alias ID.
+    const ownerSender = !!trigger.personalEvidence && (nativeDirectSource
+      ? !!evidenceSender
+        && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender)
+      : isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender));
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
@@ -9844,7 +9850,10 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
       ds.session,
       ds.currentTurnTitle,
       runtimeDisplayName || getCliDisplayName(effectiveCliId),
-      { autoTitle: dsBotCfg.streamingCardAutoTitle === true },
+      {
+        autoTitle: dsBotCfg.streamingCardAutoTitle === true,
+        topicRootId: resolveSharedTopicRootId(ds.session, ds.currentTurnId),
+      },
     );
     const prevMode = ds.displayMode ?? 'hidden';
     const previousCodexTierBadge = codexServiceTierBadge(effectiveCliId, ds.codexServiceTier);
@@ -9915,6 +9924,11 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
   } catch (error) {
     scheduleUsageLimitPersistenceRetry(ds);
     throw error;
+  }
+  if (!opts.unattended) {
+    noteSharedTopicTurnInput(ds, turnId, title, {
+      repaintCard: scheduleStreamingCardTitlePatch,
+    });
   }
   void postTurnStartingCard(ds, sessionReply, turnId);
 }
@@ -37022,6 +37036,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   }
   rememberOncallOrigin(ds, data, ctx);
   mirrorDurableSessionShadow(ds.session);
+  noteSharedTopicTurnInput(ds, replyAnchorId, parsed.content, {
+    mentions: parsed.mentions,
+    topicRootId: replyRootId,
+    repaintCard: scheduleStreamingCardTitlePatch,
+  });
   // transcript 模式的 solo 判定：在 fork 之前算好，让下面所有开场分支（立即 fork /
   // repo 卡片 / auto-worktree 之后的 commit）经 buildReservedInitialInput 与
   // worker-pool init 读到同一个值。send 模式零额外 API。
@@ -42030,6 +42049,17 @@ async function handleThreadReplyAdmittedInner(
     } catch (error) {
       scheduleUsageLimitPersistenceRetry(ds);
       throw error;
+    }
+    if (!ctx.dormantRawPassthroughReentry) {
+      noteSharedTopicTurnInput(
+        ds,
+        parsed.messageId,
+        ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content,
+        {
+          mentions: parsed.mentions,
+          repaintCard: scheduleStreamingCardTitlePatch,
+        },
+      );
     }
     // A cold-start-capable passthrough reuses every ordinary admission fence
     // above, but its input is NOT an ordinary follow-up prompt. Boot the native
