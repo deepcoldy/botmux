@@ -1236,6 +1236,28 @@ describe('durable-session-primary hardening', () => {
               await checkpointDurableLarkSession({ facade, message: makeMessage('om_retry'), session: retried });
               expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session.lastFailedTurn)
                 .toEqual(retried.lastFailedTurn);
+
+              // A replay with the same count cannot move the retry stamp back.
+              const olderStamp = {
+                ...retried,
+                lastFailedTurn: { ...retried.lastFailedTurn!, lastRetryAt: '2026-10-05T00:02:30.000Z' },
+              };
+              await checkpointDurableLarkSession({ facade, message: makeMessage('om_older_stamp'), session: olderStamp });
+              expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session.lastFailedTurn)
+                .toEqual(retried.lastFailedTurn);
+
+              // A newer stamp cannot hide a retry-count rollback either.
+              const lowerCount = {
+                ...retried,
+                lastFailedTurn: {
+                  ...retried.lastFailedTurn!,
+                  retryCount: retried.lastFailedTurn!.retryCount - 1,
+                  lastRetryAt: '2026-10-05T00:06:00.000Z',
+                },
+              };
+              await checkpointDurableLarkSession({ facade, message: makeMessage('om_lower_count'), session: lowerCount });
+              expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session.lastFailedTurn)
+                .toEqual(retried.lastFailedTurn);
             }
           } finally {
             await facade.stop();
