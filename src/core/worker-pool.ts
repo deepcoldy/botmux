@@ -34,7 +34,7 @@ import {
   rollbackExecutionCapacityUnspawnedStart, discardTransientUnspawnedExecutionCapacityRetry, releaseTransientWorkerSpawnRetryOwner,
   observeExecutionCapacityScreen, reconcileExecutionCapacity,
   releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
-  claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
+  claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest, type CapacityQueueNotice,
   TRANSIENT_WORKER_SPAWN_RETRY_REASON,
   executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
 } from '../services/execution-capacity.js';
@@ -28319,6 +28319,20 @@ function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botCo
   return admission;
 }
 
+/** Select the queue-notice template from the persisted enqueue snapshot.
+ *  Records written before activeCount existed keep the original wording;
+ *  non-finite values (corrupted state) take the same fallback. Pure seam. */
+export function selectExecutionCapacityQueueNoticeTemplate(notice: Pick<CapacityQueueNotice, 'position' | 'activeCount'>):
+  { key: 'worker.execution_capacity_queued_with_active'; params: { position: number; activeCount: number } }
+  | { key: 'worker.execution_capacity_queued'; params: { position: number } } {
+  const activeCount = typeof notice.activeCount === 'number' && Number.isFinite(notice.activeCount)
+    ? notice.activeCount
+    : undefined;
+  return activeCount === undefined
+    ? { key: 'worker.execution_capacity_queued', params: { position: notice.position } }
+    : { key: 'worker.execution_capacity_queued_with_active', params: { position: notice.position, activeCount } };
+}
+
 function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<typeof claimExecutionCapacityQueueNotice>): void {
   if (!callbacks) return;
   let notice = claimed;
@@ -28334,8 +28348,10 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
   if (!notice) return;
   // The existing native adapter preserves msgType=text, reply destination and
   // silent/private transport rules. Intent is committed before crossing it.
+  const template = selectExecutionCapacityQueueNoticeTemplate(notice);
+  const noticeText = tr(template.key, template.params, localeForBot(ds.larkAppId));
   void callbacks.sessionReply(sessionAnchorId(ds),
-    tr('worker.execution_capacity_queued', { position: notice.position }, localeForBot(ds.larkAppId)),
+    noticeText,
     'text', ds.larkAppId, notice.turnId, { uuid: notice.uuid, replyContext: notice.replyContext,
       replyTarget: notice.replyContext?.target }).then(messageId => {
         finishExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId, notice.uuid, messageId);

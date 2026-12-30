@@ -14,7 +14,8 @@
  * - 任何结果/日志都不携带 token、密钥或提供商响应正文。
  */
 import type { BotConfig } from '../bot-registry.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { logger } from '../utils/logger.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { isUsableOpenId } from '../utils/open-id.js';
 import {
@@ -30,14 +31,42 @@ import { splitOwnerSendSignature } from './owner-send-signature.js';
 import {
   buildOwnerSignedPayload,
   buildOwnerTextPayloadWithSignature,
+  ownerSignatureQuoteNode,
+  stringifyOwnerPostContent,
+  type OwnerPostNode,
 } from './owner-send-payload.js';
-import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
+import { config } from '../config.js';
+import {
+  commitOwnerSendProvenancePrePost,
+  noteOwnerSendProvenanceMessageId,
+  noteOwnerSendProvenancePrePost,
+  rollbackOwnerSendProvenancePrePost,
+  type OwnerSendProvenanceKind,
+  type ProvenancePrePostRollbackHandle,
+} from '../services/owner-send-provenance-store.js';
+import {
+  commitPersonalSubstituteOwnerOutbound,
+  notePersonalSubstituteOwnerOutbound,
+  rollbackPersonalSubstituteOwnerOutbound,
+  type OwnerOutboundRollbackHandle,
+} from '../services/personal-substitute-state-store.js';
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
+import {
+  abortOwnerSendEvidenceTransaction,
+  commitOwnerSendEvidenceTransaction,
+} from '../services/owner-send-evidence-transaction.js';
 
 export type OwnerBotUserBot = Pick<
   BotConfig,
-  'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion'
+  'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion' | 'nativeOwnerSendEnabled'
 >;
+
+export interface OwnerBotUserMention {
+  /** Receiver-verified app-scoped open_id in this bot's own namespace. */
+  openId: string;
+  name: string;
+}
 
 /** Reply target. `replyToMessageId` set means reply endpoint; otherwise `chatId` top-level. */
 export interface OwnerBotUserSendTarget {
@@ -54,6 +83,8 @@ export interface OwnerBotUserEchoRegistration {
   /** Chats the outbound message is expected in; defaults to the top-level target chat. */
   chatIds?: readonly string[];
   owner?: { openId?: string; unionId?: string };
+  /** Defaults to `true` (mandatory fail-closed for personal-substitute P2P); non-P2P callers with independent fail-closed provenance may set `false`. */
+  required?: boolean;
 }
 
 export interface SendOwnerTextViaPrivateBotInput {
@@ -65,6 +96,10 @@ export interface SendOwnerTextViaPrivateBotInput {
   text: string;
   /** Configured signature; non-empty values add a final Markdown quote block. */
   ownerSendSignature?: string;
+  /** Optional explicit @mentions (top-level chat messages only; never combined with replyToMessageId). */
+  mentions?: readonly OwnerBotUserMention[];
+  /** Provenance category recorded in the cross-bot structural ledger. */
+  provenanceKind?: OwnerSendProvenanceKind;
   /** Stable per logical request; hashed into the provider uuid. */
   clientRequestId: string;
   /** Register outbound echo evidence before the POST (personal-substitute guard). */
@@ -81,6 +116,14 @@ export interface SendOwnerTextViaPrivateBotInput {
 export type OwnerBotUserSendErrorCode =
   | 'invalid_request'
   | 'invalid_target'
+  | 'invalid_mentions'
+  | 'bot_mention_reply_unsupported'
+  | 'native_owner_send_disabled'
+  | 'native_owner_send_not_enabled'
+  | 'owner_changed'
+  | 'authorization_revoked'
+  | 'self_bot_identity_unknown'
+  | 'target_bot_not_in_chat'
   | 'reply_target_missing'
   | 'chat_id_required'
   | 'empty_text'
@@ -88,6 +131,7 @@ export type OwnerBotUserSendErrorCode =
   | 'missing_bot_user_scope'
   | 'request_cancelled'
   | 'bot_user_token_unavailable'
+  | 'provenance_unavailable'
   | 'echo_evidence_unavailable'
   | 'lark_send_network'
   | `lark_send_http_${number}`
@@ -184,7 +228,10 @@ export interface OwnerBotUserDeps {
   resolveToken?: typeof resolveUserTokenWithScopes;
   post?: typeof postJson;
   del?: typeof deleteJson;
-  noteOutbound?: typeof notePersonalSubstituteOwnerOutbound;
+  noteOutbound?: (...args: Parameters<typeof notePersonalSubstituteOwnerOutbound>) => OwnerOutboundRollbackHandle | void;
+  rollbackOutbound?: typeof rollbackPersonalSubstituteOwnerOutbound;
+  provenanceDataDir?: string | null;
+  provenanceLockMaxWaitMs?: number;
 }
 
 interface ResolvedDeps {
@@ -192,7 +239,10 @@ interface ResolvedDeps {
   resolveToken: typeof resolveUserTokenWithScopes;
   post: typeof postJson;
   del: typeof deleteJson;
-  noteOutbound: typeof notePersonalSubstituteOwnerOutbound;
+  noteOutbound: (...args: Parameters<typeof notePersonalSubstituteOwnerOutbound>) => OwnerOutboundRollbackHandle | void;
+  rollbackOutbound: typeof rollbackPersonalSubstituteOwnerOutbound;
+  provenanceDataDir: string | null;
+  provenanceLockMaxWaitMs?: number;
 }
 
 function resolveDeps(overrides: OwnerBotUserDeps): ResolvedDeps {
@@ -202,7 +252,67 @@ function resolveDeps(overrides: OwnerBotUserDeps): ResolvedDeps {
     post: overrides.post ?? postJson,
     del: overrides.del ?? deleteJson,
     noteOutbound: overrides.noteOutbound ?? notePersonalSubstituteOwnerOutbound,
+    rollbackOutbound: overrides.rollbackOutbound ?? rollbackPersonalSubstituteOwnerOutbound,
+    provenanceDataDir: overrides.provenanceDataDir !== undefined
+      ? overrides.provenanceDataDir
+      : config.session.dataDir,
+    ...(overrides.provenanceLockMaxWaitMs !== undefined
+      ? { provenanceLockMaxWaitMs: overrides.provenanceLockMaxWaitMs }
+      : {}),
   };
+}
+
+function encodeMentionTextName(value: string): string {
+  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+}
+
+function buildMentionedOwnerPostPayload(
+  body: string,
+  signature: string,
+  mentions: readonly OwnerBotUserMention[],
+): { msg_type: 'post'; content: string } {
+  const row: OwnerPostNode[] = [];
+  mentions.forEach((mention, index) => {
+    if (index > 0) row.push({ tag: 'text', text: ' ', un_escape: true });
+    row.push({ tag: 'at', user_id: mention.openId });
+  });
+  if (body) {
+    row.push({ tag: 'text', text: mentions.length > 0 ? ` ${body}` : body, un_escape: true });
+  }
+  const rows: OwnerPostNode[][] = [];
+  if (row.length > 0) rows.push(row);
+  if (signature) rows.push([ownerSignatureQuoteNode(signature)]);
+  return { msg_type: 'post', content: stringifyOwnerPostContent(rows) };
+}
+
+function buildMentionedOwnerTextPayload(
+  body: string,
+  signature: string,
+  mentions: readonly OwnerBotUserMention[],
+): { msg_type: 'text' | 'post'; content: string } {
+  const prefix = mentions
+    .map(mention => `<at user_id="${mention.openId}">${encodeMentionTextName(mention.name)}</at>`)
+    .join(' ');
+  const combined = prefix ? (body ? `${prefix} ${body}` : prefix) : body;
+  return signature
+    ? buildOwnerTextPayloadWithSignature(combined, signature)
+    : { msg_type: 'text', content: JSON.stringify({ text: combined }) };
+}
+
+function mapBeforeHookErrorCode(error: unknown): OwnerBotUserSendErrorCode {
+  const rawCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : undefined;
+  return rawCode === 'native_owner_send_disabled'
+    || rawCode === 'native_owner_send_not_enabled'
+    || rawCode === 'owner_changed'
+    || rawCode === 'authorization_revoked'
+    || rawCode === 'self_bot_identity_unknown'
+    || rawCode === 'target_bot_not_in_chat'
+    || rawCode === 'request_cancelled'
+    ? rawCode
+    : 'session_not_current';
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -308,6 +418,9 @@ export async function sendOwnerTextViaPrivateBot(
   overrides: OwnerBotUserDeps = {},
 ): Promise<OwnerBotUserSendOutcome> {
   const deps = resolveDeps(overrides);
+  if (!evaluateNativeOwnerSendGate(input.bot, 'private_bot_direct').allowed) {
+    return { ok: false, code: 'native_owner_send_disabled', providerAttempted: false };
+  }
   if (!nonEmptyString(input.clientRequestId)) {
     return { ok: false, code: 'invalid_request', providerAttempted: false };
   }
@@ -320,6 +433,22 @@ export async function sendOwnerTextViaPrivateBot(
   const chatId = nonEmptyString(target.chatId);
   if (!replyTo && !chatId) {
     return { ok: false, code: 'chat_id_required', providerAttempted: false };
+  }
+  const mentions: OwnerBotUserMention[] = [];
+  if (input.mentions && input.mentions.length > 0) {
+    if (replyTo) {
+      return { ok: false, code: 'bot_mention_reply_unsupported', providerAttempted: false };
+    }
+    const seen = new Set<string>();
+    for (const rawMention of input.mentions) {
+      const openId = nonEmptyString(rawMention?.openId);
+      const name = nonEmptyString(rawMention?.name);
+      if (!openId || !isUsableOpenId(openId) || !name || name.length > 200 || /[\r\n\0]/.test(name) || seen.has(openId)) {
+        return { ok: false, code: 'invalid_mentions', providerAttempted: false };
+      }
+      seen.add(openId);
+      mentions.push({ openId, name });
+    }
   }
 
   const parts = splitOwnerSendSignature(input.text ?? '', input.ownerSendSignature);
@@ -346,12 +475,16 @@ export async function sendOwnerTextViaPrivateBot(
         uuid,
       };
 
-  let payload = buildOwnerSignedPayload(parts);
+  let payload: { msg_type: 'text' | 'post'; content: string } = mentions.length > 0
+    ? buildMentionedOwnerPostPayload(parts.body, parts.signature, mentions)
+    : buildOwnerSignedPayload(parts);
   let requestBody = buildRequestBody(payload);
   if (payload.msg_type === 'post'
       && Buffer.byteLength(JSON.stringify(requestBody), 'utf8') > POST_REQUEST_MAX_BYTES) {
     // Same Feishu caps as the platform transport: post 30 KB, text 150 KB.
-    payload = buildOwnerTextPayloadWithSignature(parts.body, parts.signature);
+    payload = mentions.length > 0
+      ? buildMentionedOwnerTextPayload(parts.body, parts.signature, mentions)
+      : buildOwnerTextPayloadWithSignature(parts.body, parts.signature);
     requestBody = buildRequestBody(payload);
   }
   if (Buffer.byteLength(JSON.stringify(requestBody), 'utf8') > TEXT_REQUEST_MAX_BYTES) {
@@ -370,40 +503,104 @@ export async function sendOwnerTextViaPrivateBot(
     return { ok: false, code: 'request_cancelled', providerAttempted: false };
   }
 
+  if (input.echo) {
+    try { input.beforeEcho?.(); }
+    catch (error) {
+      return { ok: false, code: mapBeforeHookErrorCode(error), providerAttempted: false };
+    }
+  }
+
+  const provenanceChats = [...new Set(
+    [...(input.echo?.chatIds ?? []), ...(chatId ? [chatId] : [])]
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .map(id => id.trim()),
+  )];
+  const provenanceKind: OwnerSendProvenanceKind = input.provenanceKind ?? 'private_bot';
+  const evidenceTransactionId = deps.provenanceDataDir !== null && provenanceChats.length > 0 && input.echo
+    ? randomBytes(8).toString('hex')
+    : undefined;
+  let provenanceRollback: ProvenancePrePostRollbackHandle | undefined;
+  let outboxRollback: OwnerOutboundRollbackHandle | undefined;
+  const rollbackPrePostEvidence = (): void => {
+    abortOwnerSendEvidenceTransaction(evidenceTransactionId);
+    if (outboxRollback) {
+      const handle = outboxRollback;
+      outboxRollback = undefined;
+      deps.rollbackOutbound(handle);
+    }
+    if (provenanceRollback && deps.provenanceDataDir !== null) {
+      const handle = provenanceRollback;
+      provenanceRollback = undefined;
+      rollbackOwnerSendProvenancePrePost(deps.provenanceDataDir, handle);
+    }
+  };
+  if (deps.provenanceDataDir !== null && provenanceChats.length > 0) {
+    const prov = noteOwnerSendProvenancePrePost(deps.provenanceDataDir, {
+      requestKey: input.clientRequestId,
+      originAppId: input.bot.larkAppId,
+      kind: provenanceKind,
+      transactionId: evidenceTransactionId,
+      chatIds: provenanceChats,
+      msgType: payload.msg_type,
+      content: payload.content,
+      owner: {
+        openId: input.openId,
+        ...(typeof input.echo?.owner?.unionId === 'string' && input.echo.owner.unionId
+          ? { unionId: input.echo.owner.unionId }
+          : {}),
+      },
+      ...(deps.provenanceLockMaxWaitMs !== undefined ? { lockMaxWaitMs: deps.provenanceLockMaxWaitMs } : {}),
+    });
+    if (!prov.ok) {
+      logger.warn(`[owner-bot-user-send] refusing send before POST: provenance persistence failed (${prov.reason})`);
+      return { ok: false, code: 'provenance_unavailable', providerAttempted: false };
+    }
+    provenanceRollback = prov.rollback;
+  }
+
   // Register the exact provider body before the journal claim and POST, mirroring
   // the platform sender. Native polling can beat the receipt alias, so an echo
   // registration supplied by the personal substitute is mandatory, not advisory.
   if (input.echo) {
-    try { input.beforeEcho?.(); }
-    catch { return { ok: false, code: 'session_not_current', providerAttempted: false }; }
+    const echoRequired = input.echo.required !== false;
     const echoChatIds = [...new Set(
       (input.echo.chatIds ?? (chatId ? [chatId] : []))
         .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
         .map(id => id.trim()),
     )];
     if (echoChatIds.length === 0) {
-      return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
-    }
-    // The token's authorizing open_id is authoritative; a caller-supplied
-    // different id must not weaken or break sender matching.
-    const registeredOwner = {
-      openId: input.openId,
-      ...(typeof input.echo.owner?.unionId === 'string' && input.echo.owner.unionId
-        ? { unionId: input.echo.owner.unionId }
-        : {}),
-    };
-    try {
-      deps.noteOutbound(
-        input.bot.larkAppId,
-        input.clientRequestId,
-        payload.msg_type,
-        payload.content,
-        echoChatIds,
-        registeredOwner,
-        Date.now(),
-      );
-    } catch {
-      return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+      if (echoRequired) {
+        rollbackPrePostEvidence();
+        return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+      }
+    } else {
+      // The token's authorizing open_id is authoritative; a caller-supplied
+      // different id must not weaken or break sender matching.
+      const registeredOwner = {
+        openId: input.openId,
+        ...(typeof input.echo.owner?.unionId === 'string' && input.echo.owner.unionId
+          ? { unionId: input.echo.owner.unionId }
+          : {}),
+      };
+      try {
+        const handle = deps.noteOutbound(
+          input.bot.larkAppId,
+          input.clientRequestId,
+          payload.msg_type,
+          payload.content,
+          echoChatIds,
+          registeredOwner,
+          Date.now(),
+          undefined,
+          evidenceTransactionId,
+        );
+        if (handle) outboxRollback = handle;
+      } catch {
+        if (echoRequired) {
+          rollbackPrePostEvidence();
+          return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+        }
+      }
     }
   }
 
@@ -415,10 +612,28 @@ export async function sendOwnerTextViaPrivateBot(
   try {
     input.beforeSend?.(requestIdentity);
   } catch (error) {
+    rollbackPrePostEvidence();
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
-    return { ok: false, code: 'session_not_current', providerAttempted: false };
+    return { ok: false, code: mapBeforeHookErrorCode(error), providerAttempted: false };
   }
 
+  if (input.signal?.aborted) {
+    rollbackPrePostEvidence();
+    return { ok: false, code: 'request_cancelled', providerAttempted: false };
+  }
+  const outboxCommitted = commitPersonalSubstituteOwnerOutbound(outboxRollback);
+  const provenanceCommitted = commitOwnerSendProvenancePrePost(provenanceRollback);
+  const transactionCommitted = outboxCommitted && provenanceCommitted
+    ? commitOwnerSendEvidenceTransaction(evidenceTransactionId)
+    : true;
+  if (!outboxCommitted || !provenanceCommitted || !transactionCommitted) {
+    rollbackPrePostEvidence();
+    return {
+      ok: false,
+      code: !provenanceCommitted || !transactionCommitted ? 'provenance_unavailable' : 'echo_evidence_unavailable',
+      providerAttempted: false,
+    };
+  }
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let response: { status: number; json: unknown };
   try {
@@ -443,6 +658,9 @@ export async function sendOwnerTextViaPrivateBot(
     return { ok: false, code: 'lark_send_network', providerAttempted: true };
   }
 
+  // Once POST has been attempted, HTTP non-2xx or non-zero business errors do
+  // not prove absence of provider delivery; retain the bounded pre-receipt
+  // pending provenance until TTL or settlement by a valid message_id receipt.
   if (response.status < 200 || response.status >= 300) {
     return { ok: false, code: `lark_send_http_${response.status}`, providerAttempted: true };
   }
@@ -451,9 +669,19 @@ export async function sendOwnerTextViaPrivateBot(
     return { ok: false, code: 'lark_send_rejected', providerAttempted: true };
   }
   const data = responseRecord(rec.data);
-  return typeof data?.message_id === 'string' && data.message_id.length > 0
-    ? { ok: true, messageId: data.message_id }
-    : { ok: false, code: 'lark_invalid_response', providerAttempted: true };
+  if (typeof data?.message_id === 'string' && data.message_id.trim().length > 0) {
+    if (deps.provenanceDataDir !== null && provenanceChats.length > 0) {
+      noteOwnerSendProvenanceMessageId(deps.provenanceDataDir, {
+        originAppId: input.bot.larkAppId,
+        kind: provenanceKind,
+        chatIds: provenanceChats,
+        messageIds: [data.message_id],
+        requestKey: input.clientRequestId,
+      });
+    }
+    return { ok: true, messageId: data.message_id };
+  }
+  return { ok: false, code: 'lark_invalid_response', providerAttempted: true };
 }
 
 /** Add an emoji reaction as the authorizing user; returns the reaction_id. */

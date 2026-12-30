@@ -36,6 +36,36 @@ export function effectivePersonalSubstituteSceneTriggerPrefixes(
   return override ?? effectivePersonalSubstituteTriggerPrefixes(config);
 }
 
+export function requiresPersonalSubstitutePrefix(
+  config: Pick<PersonalSubstituteGlobalConfig, 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes'
+    | 'groupRequirePrefix' | 'dmRequirePrefix'>,
+  scene: 'group' | 'p2p',
+): boolean {
+  return effectivePersonalSubstituteSceneTriggerPrefixes(config, scene).length > 0
+    && (scene === 'group' ? config.groupRequirePrefix : config.dmRequirePrefix) !== false;
+}
+
+/** A self reply can beat its receipt. The reader must be able to recognize
+ * the same literal marker on the wire, even before any receipt is available. */
+export function hasFixedSelfChatSignature(config: Pick<PersonalSubstituteGlobalConfig, 'ownerSendSignature'>): boolean {
+  const value = normalizeOwnerSendSignature(config.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE);
+  return !!value && !value.includes('{{') && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+}
+
+export function unprefixedPluginError(config: Pick<PersonalSubstituteGlobalConfig,
+  'enableGroup' | 'enableDm' | 'transport' | 'inboundTransport' | 'ownerSendSignature'
+  | 'allowExternal' | 'groupRequirePrefix' | 'dmRequirePrefix' | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes'>) {
+  if (config.transport !== 'platform' || (config.inboundTransport !== 'plugin' && config.inboundTransport !== 'auto')) return;
+  const dm = config.enableDm !== false && !requiresPersonalSubstitutePrefix(config, 'p2p');
+  if (config.allowExternal && (dm || (config.enableGroup !== false && !requiresPersonalSubstitutePrefix(config, 'group')))) {
+    return 'personalSubstitute_unprefixed_internal_required';
+  }
+  // Self chat shares the DM scope. A plugin may bind it after this save.
+  if (dm && !hasFixedSelfChatSignature(config)) {
+    return 'personalSubstitute_self_chat_signature_required';
+  }
+}
+
 export interface PersonalSubstituteDutyMode {
   enabled: boolean;
   /** Epoch milliseconds. At and after this instant the ordinary gates apply again. */
@@ -172,7 +202,7 @@ export interface PersonalSubstituteGlobalConfig {
   replyMode?: 'thread' | 'quote';
   /** Eligible platform replies default to Markdown post; legacy remains an explicit opt-out. */
   replyFormat?: PersonalSubstituteReplyFormat;
-  /** One notice per verified, prefixed platform turn. Zero disables it. */
+  /** One notice per verified platform turn. Zero disables it. */
   progressReminderSec?: number;
   dmReplyMode?: PersonalSubstituteDmReplyMode;
   disableControlCard?: boolean;
@@ -229,6 +259,7 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
 ] as const;
 
 const RESERVED_COMMANDS = new Set([
+  '/ok', '/reject', '/cancel',
   ...COMMANDS.flatMap(command => [command.name, ...(command.aliases ?? [])]),
   '/substitute',
 ].map(command => command.toLowerCase()));
@@ -262,7 +293,7 @@ function normalizeStringList(raw: unknown, options: {
 function normalizeToken(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const value = raw.trim();
-  if (!value || value.length > PERSONAL_SUBSTITUTE_PREFIX_MAX || /\s/u.test(value) || hasForbiddenControl(value)) return undefined;
+  if (!value || value.length > PERSONAL_SUBSTITUTE_PREFIX_MAX || /[\s\p{Cc}\p{Cf}]/u.test(value)) return undefined;
   return value.toLowerCase();
 }
 
@@ -413,6 +444,8 @@ export function normalizePersonalSubstituteConfig(
   if (out.enabled && !out.targetBotAppId) throw new Error('personalSubstitute_target_required');
   if (strict) {
     validatePersonalSubstituteCommandConflicts(out);
+    const error = unprefixedPluginError(out);
+    if (error) throw new Error(error);
   }
   return out;
 }

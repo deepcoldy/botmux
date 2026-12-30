@@ -498,7 +498,7 @@ describe('antigravity-accounts security & reconcile hardening', () => {
       writeToken(recovery, makeTokenJson({ email: 'a@example.com' }));
       expect(() => removeAntigravityAccount('foo', storeOpts)).toThrow(/尚未托管/);
       expect(existsSync(recovery)).toBe(true);
-      expect(removeAntigravityAccount('Foo', storeOpts)).toEqual({ removedId: 'Foo', newActiveId: null });
+      expect(removeAntigravityAccount('Foo', storeOpts)).toEqual({ removedId: 'Foo', newActiveId: null, wasActive: false });
       expect(existsSync(recovery)).toBe(false);
     });
 
@@ -514,7 +514,7 @@ describe('antigravity-accounts security & reconcile hardening', () => {
     it('removes recovery with or without an account, keeping missing-account errors after cleanup', () => {
       const recovery = join(vaultDir, 'recovery', 'acc1.json');
       writeToken(recovery, makeTokenJson({ email: 'a@example.com' }));
-      expect(removeAntigravityAccount('acc1', storeOpts)).toEqual({ removedId: 'acc1', newActiveId: null });
+      expect(removeAntigravityAccount('acc1', storeOpts)).toEqual({ removedId: 'acc1', newActiveId: null, wasActive: false });
       expect(existsSync(recovery)).toBe(false);
       expect(existsSync(statePath)).toBe(false);
       expect(() => removeAntigravityAccount('acc1', storeOpts)).toThrow(/尚未托管/);
@@ -523,7 +523,7 @@ describe('antigravity-accounts security & reconcile hardening', () => {
       saveAntigravityAccount('acc1', storeOpts);
       const orphan = join(vaultDir, 'recovery', 'other.json');
       writeToken(orphan, makeTokenJson({ email: 'b@example.com' }));
-      expect(removeAntigravityAccount('other', storeOpts)).toEqual({ removedId: 'other', newActiveId: 'acc1' });
+      expect(removeAntigravityAccount('other', storeOpts)).toEqual({ removedId: 'other', newActiveId: 'acc1', wasActive: false });
       expect(existsSync(orphan)).toBe(false);
       expect(() => removeAntigravityAccount('other', storeOpts)).toThrow(/账号不存在/);
 

@@ -831,6 +831,85 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
   });
 });
 
+describe('legacy explicit error completion', () => {
+  it.each(['shutdown', 'disconnect'] as const)('retains a rejected %s close until a sweep confirms it', async cause => {
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'before interruption');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    intercept = req => req.url.includes('/complete/')
+      ? Promise.resolve({ code: 123, msg: 'completion rejected' }) : undefined;
+    if (cause === 'shutdown') await settleCotMessageForShutdown(ds);
+    else abortCotMessage(ds);
+    await settled(() => completes().length > 0);
+    await flush();
+
+    expect(completes()).toHaveLength(1);
+    expect(entities.get('cot1')!.status).toBe('open');
+    expect(markers()).toEqual(['cot1.json']);
+    expect(marker()).toMatchObject({ finishStatus: 'interrupted', resumable: false, noticeSent: true });
+    const sent = entities.get('cot1')!.events.slice();
+
+    await sweepOrphanCotMessages('app1');
+    expect(markers()).toEqual(['cot1.json']);
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+    expect(entities.get('cot1')!.events).toEqual(sent);
+    expect(completes().map(([req]) => req.params)).toEqual(
+      Array(3).fill({ message_id: 'om_cot1', reason: 'error' }),
+    );
+    expect(markers()).toEqual([]);
+  });
+
+  it.each([230011, 230110])('stops retrying if the target disappears after rejection (%s)', async code => {
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'before shutdown');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+    intercept = req => req.url.includes('/complete/') ? Promise.resolve({ code: 123 }) : undefined;
+    await settleCotMessageForShutdown(ds);
+    expect(markers()).toEqual(['cot1.json']);
+
+    intercept = req => req.url.includes('/complete/') ? Promise.resolve({ code }) : undefined;
+    await sweepOrphanCotMessages('app1');
+    await sweepOrphanCotMessages('app1');
+    expect(markers()).toEqual([]);
+    expect(completes()).toHaveLength(2);
+  });
+
+  it('keeps a recovery-bound interruption retryable on withdrawal', async () => {
+    const ds = makeDs({ session: { cliId: 'codex' } });
+    update(ds, 'before interruption');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+    intercept = req => req.url.includes('/complete/') ? Promise.resolve({ code: 230011 }) : undefined;
+    finalizeCotMessage(ds, 'om_turn', 'failed');
+    await settled(() => completes().length > 0);
+    await flush();
+    expect(marker()).toMatchObject({ finishStatus: 'interrupted', nativeSessionId: 'native1' });
+    await sweepOrphanCotMessages('app1');
+    expect(markers()).toEqual(['cot1.json']);
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(markers()).toEqual([]);
+  });
+
+  it.each([
+    { code: 123, msg: 'COT already in terminal state' },
+    { code: 230011, msg: 'withdrawn' },
+    { code: 230110, msg: 'deleted' },
+  ])('does not retry a closed or removed legacy bubble (%s)', async receipt => {
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'before shutdown');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+    intercept = req => req.url.includes('/complete/') ? Promise.resolve(receipt) : undefined;
+    await settleCotMessageForShutdown(ds);
+    expect(markers()).toEqual([]);
+    await sweepOrphanCotMessages('app1');
+    expect(completes()).toHaveLength(1);
+  });
+});
+
 describe('PR #5499 review fixes: notice delivery confirmation and resume flag', () => {
   it('does not mark the interrupted notice sent when legacy mode accepts a non-zero code, then sweep retries once', async () => {
     vi.setSystemTime(1_700_000_040_000);
@@ -1110,5 +1189,17 @@ describe('PR #5499 review fixes: notice delivery confirmation and resume flag', 
     // The mismatch must not leave a retry timer armed or throw; a fresh sweep
     // for the new identity simply ignores the stale marker.
     expect(markers().some(f => f.startsWith('cot1'))).toBe(true);
+  });
+
+  it('clears the create-pending orphan marker on explicit Feishu business rejection', async () => {
+    intercept = req => {
+      if (req.method !== 'POST') return;
+      return Promise.resolve({ code: 10011, msg: 'request rejected' });
+    };
+    const ds = makeDs();
+    update(ds, 'rejected create');
+    await flush();
+    await flush();
+    expect(markers()).toEqual([]);
   });
 });

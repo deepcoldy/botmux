@@ -6,6 +6,8 @@ import {
   durablePrimaryRejectedLiveSendDisposition,
   shouldPersistTriggeredMessage,
   forgetRemoteActiveTurnOwner,
+  ownersWithNewProviderCommit,
+  providerOwnerCandidates,
   rememberRemoteActiveTurnOwner,
   restoreRemoteActiveTurnOwner,
   settleRemoteActiveTurnOwner,
@@ -156,6 +158,45 @@ describe('remote active-turn owner recovery', () => {
     expect(ds.session.activeTurnOwners.map((owner: any) => owner.turnId)).toEqual(['om_b']);
     expect(forgetRemoteActiveTurnOwner(ds, 'om_b')).toBe(true);
     expect(ds.session.activeTurnOwners).toEqual([]);
+  });
+
+  it('keeps live provenance across JSON clones but rejects modified or terminal-replayed entries', () => {
+    const ds: any = {
+      larkAppId: 'cli_app', session: {},
+      activeInteractiveTurn: { turnId: 'om_a', caller, userPrompt: 'A' },
+    };
+    expect(rememberRemoteActiveTurnOwner(ds, 'om_a', 1)).toBe(true);
+    const original = JSON.parse(JSON.stringify(ds.session.activeTurnOwners[0]));
+    ds.session.activeTurnOwners = [JSON.parse(JSON.stringify(original))];
+    expect([...providerOwnerCandidates(ds.session, 'om_pending')].sort()).toEqual(['om_a', 'om_pending'].sort());
+
+    ds.session.activeTurnOwners = [{
+      ...original, caller: { ...original.caller, requestUserOpenId: 'ou_other' },
+    }];
+    expect([...providerOwnerCandidates(ds.session, 'om_pending')]).toEqual(['om_pending']);
+
+    ds.session.activeTurnOwners = [original];
+    expect([...providerOwnerCandidates(ds.session, 'om_pending')].sort()).toEqual(['om_a', 'om_pending'].sort());
+    expect(forgetRemoteActiveTurnOwner(ds, 'om_a')).toBe(true);
+    ds.session.activeTurnOwners = [original];
+    expect([...providerOwnerCandidates(ds.session, 'om_pending')]).toEqual(['om_pending']);
+  });
+
+  it.each(['caller', 'controller'] as const)('rejects a foreign %s even with a new provider proof', field => {
+    const previous = { turnId: 'om_previous', caller, recordedAtMs: 0 };
+    const owner: any = { turnId: 'om_new', caller, recordedAtMs: 1 };
+    if (field === 'caller') owner.caller = { ...caller, requestLarkAppId: 'cli_other' };
+    else owner.controller = { ...caller, requestLarkAppId: 'cli_other' };
+    const current: any = {
+      larkAppId: 'cli_app', activeTurnOwners: [previous], durablePrimaryInputCommits: [],
+    };
+    const next: any = {
+      activeTurnOwners: [owner],
+      durablePrimaryInputCommits: [{
+        version: 1, turnId: 'om_new', workerGeneration: 1, committedAt: '2026-10-18T00:00:00.000Z',
+      }],
+    };
+    expect(ownersWithNewProviderCommit(current, next, new Set(['om_new']))).toEqual([previous]);
   });
 
   it('fails closed for foreign or missing recovered owner identity', () => {

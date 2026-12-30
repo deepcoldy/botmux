@@ -189,6 +189,7 @@ import {
   isPersonalSubstituteOwnerOutboundEcho,
   personalCardEchoStatus,
 } from '../../services/personal-substitute-state-store.js';
+import { isRecordedOwnerSendProvenance } from '../../services/owner-send-provenance-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
 import { replyP2pDeniedOnce } from '../../services/p2p-denied-reply.js';
@@ -279,6 +280,7 @@ import {
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteScopeRejection,
+  requiresPersonalSubstitutePrefix,
 } from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
@@ -10361,9 +10363,11 @@ export function createLarkEventDispatcherRuntime(
           const ownerQuestion = matchUnifiedOwnerGroupQuestion(mode, chatId, {
             senderType: sender.sender_type, openId: sender.sender_id?.open_id,
           }, extractMessageTextForRouting(message) ?? '');
-          const owner = usesAllInternalGroups(personal) && mode && boundOwner(mode.targets);
+          const owner = (usesAllInternalGroups(personal) || (personal.chatScope === 'allowlist'
+            && personalSubstituteInboundRoute(personal, 'group') === 'plugin')) && mode && boundOwner(mode.targets);
           const mentionedQuestion = owner && resolveSubstituteMention(mode, message)?.observedMention?.openId === owner
-            && matchPersonalSubstitutePrefix(personalGateText(message), personal.triggerPrefixes)?.text;
+            && (!requiresPersonalSubstitutePrefix(personal, 'group')
+              || matchPersonalSubstitutePrefix(personalGateText(message), effectivePersonalSubstituteSceneTriggerPrefixes(personal, 'group'))?.text);
           if ((ownerQuestion || mentionedQuestion) && !messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId)) return;
         }
       }
@@ -11526,7 +11530,8 @@ export function createLarkEventDispatcherRuntime(
         && isAllowed
         && (!data.__durableRecovery || data.__durableRecovery.live === true)
         && message.message_type !== 'merge_forward'
-        && !getSessionGroup(chatId);
+        && !getSessionGroup(chatId)
+        && !isRecordedOwnerSendProvenance(config.session.dataDir, chatId, message, sender, Date.now(), larkAppId);
       if (humanBotRoundResetEligible) {
         try {
           const resetTarget = resolveHumanBotRoundResetTarget(message, () => {

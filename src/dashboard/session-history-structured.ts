@@ -115,9 +115,18 @@ export interface HistoryCardHeader {
   textTags?: Array<{ text: string; color?: string }>;
 }
 
+export interface HistoryLocalizedCardBlock {
+  kind: 'plain' | 'markdown';
+  text: string;
+  sourceTag?: string;
+  elementId?: string;
+}
+
 export interface HistoryLocalizedCardText {
   title?: string;
-  blocks: Array<{ kind: 'plain' | 'markdown'; text: string }>;
+  blocks: HistoryLocalizedCardBlock[];
+  /** True when the localized card contains bot-round confirmation control buttons. */
+  isBotRoundControl?: boolean;
 }
 
 export interface HistoryCardData {
@@ -1004,28 +1013,82 @@ function extractLocalizedBlockText(field: unknown): string | undefined {
   return hasVisibleCardText(cleaned) ? cleaned : undefined;
 }
 
-function visibleLocaleBlocks(elements: unknown): HistoryLocalizedCardText['blocks'] {
+const BOTMUX_HEADING_ELEMENT_ID_RE = /^botmux_md_h[12]_\d+$/;
+const BOT_ROUND_CONTROL_ACTION_NAMES = new Set([
+  'bot_round_continue',
+  'bot_round_exempt',
+  'bot_round_stop',
+]);
+
+function isHostRuntimeElementId(id: string | undefined): boolean {
+  return Boolean(id && id.startsWith('botmux_') && !BOTMUX_HEADING_ELEMENT_ID_RE.test(id));
+}
+
+function localizedElementHasBotRoundAction(node: unknown): boolean {
+  if (!isPlainObject(node)) return false;
+  const directAction = isPlainObject(node.value) && typeof node.value.action === 'string' ? node.value.action : '';
+  if (BOT_ROUND_CONTROL_ACTION_NAMES.has(directAction)) return true;
+  if (Array.isArray(node.behaviors)) {
+    for (const behavior of node.behaviors) {
+      if (isPlainObject(behavior) && isPlainObject(behavior.value)
+          && typeof behavior.value.action === 'string'
+          && BOT_ROUND_CONTROL_ACTION_NAMES.has(behavior.value.action)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function visibleLocaleBlocks(elements: unknown): {
+  blocks: HistoryLocalizedCardText['blocks'];
+  isBotRoundControl: boolean;
+} {
   const blocks: HistoryLocalizedCardText['blocks'] = [];
-  if (!Array.isArray(elements)) return blocks;
-  function add(node: unknown): void {
+  let isBotRoundControl = false;
+  if (!Array.isArray(elements)) return { blocks, isBotRoundControl };
+  function readElementId(obj: Record<string, unknown>, parentId?: string): string | undefined {
+    // Preserve host-owned runtime parent IDs so a provider-generated child id
+    // cannot mask a runtime wrapper (e.g. botmux_turn_plan / botmux_turn_status).
+    if (isHostRuntimeElementId(parentId)) return parentId;
+    const id = typeof obj.element_id === 'string' ? obj.element_id.trim() : '';
+    return id || parentId;
+  }
+  function add(node: unknown, sourceTag: string, elementId?: string): void {
     if (!isPlainObject(node) || (node.tag !== 'plain_text' && node.tag !== 'markdown' && node.tag !== 'lark_md')) return;
     const text = extractLocalizedBlockText(node);
-    if (text) blocks.push({ kind: node.tag === 'plain_text' ? 'plain' : 'markdown', text });
+    if (!text) return;
+    const resolvedId = readElementId(node, elementId);
+    blocks.push({
+      kind: node.tag === 'plain_text' ? 'plain' : 'markdown',
+      text,
+      sourceTag,
+      ...(resolvedId ? { elementId: resolvedId } : {}),
+    });
   }
   for (const element of elements) {
     if (!isPlainObject(element)) continue;
+    const elId = readElementId(element);
     if (element.tag === 'div') {
-      add(element.text);
+      add(element.text, 'div', elId);
       if (Array.isArray(element.fields)) {
-        for (const field of element.fields) if (isPlainObject(field)) add(field.text);
+        for (const field of element.fields) {
+          if (isPlainObject(field)) add(field.text, 'div', readElementId(field, elId));
+        }
       }
     } else if (element.tag === 'action' && Array.isArray(element.actions)) {
-      for (const action of element.actions) if (isPlainObject(action) && action.tag === 'button') add(action.text);
-    } else {
-      add(element);
+      for (const action of element.actions) {
+        if (isPlainObject(action) && action.tag === 'button') {
+          if (localizedElementHasBotRoundAction(action)) isBotRoundControl = true;
+          add(action.text, 'button', readElementId(action, elId));
+        }
+      }
+    } else if (typeof element.tag === 'string') {
+      if (element.tag === 'button' && localizedElementHasBotRoundAction(element)) isBotRoundControl = true;
+      add(element, element.tag, elId);
     }
   }
-  return blocks;
+  return { blocks, isBotRoundControl };
 }
 
 function localizedCardText(card: Record<string, unknown>): HistoryCardData['localizedText'] {
@@ -1037,9 +1100,11 @@ function localizedCardText(card: Record<string, unknown>): HistoryCardData['loca
   const cache = new Map<string, HistoryLocalizedCardText | undefined>();
   function read(locale: string): HistoryLocalizedCardText | undefined {
     if (!cache.has(locale)) {
-      const blocks = visibleLocaleBlocks(bodies[locale]);
+      const { blocks, isBotRoundControl } = visibleLocaleBlocks(bodies[locale]);
       const label = extractCardTextField(titles?.[locale]) ?? extractCardTextField(title);
-      cache.set(locale, blocks.length ? { blocks, ...(label ? { title: label } : {}) } : undefined);
+      cache.set(locale, blocks.length
+        ? { blocks, ...(label ? { title: label } : {}), ...(isBotRoundControl ? { isBotRoundControl: true } : {}) }
+        : undefined);
     }
     return cache.get(locale);
   }

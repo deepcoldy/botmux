@@ -2537,6 +2537,7 @@ export const messages: Record<string, string> = {
   'worker.execution_capacity_rejected.disabled_by_limit': '⚠️ 当前并发执行配额上限为 0，已禁止启动新任务。请调整并发配额后再试。',
   'worker.execution_capacity_rejected.input_too_large': '⚠️ 本条消息内容超过执行容量单条输入上限，未能提交。请精简内容后重试。',
   'worker.execution_capacity_rejected.principal_lane_terminal': '⚠️ 这条消息未提交给 CLI，且当前会话状态不允许安全自动重试。请发送 /close 释放会话，再新开话题重新发送。',
+  'worker.execution_capacity_queued_with_active': '执行容量排队中。入队时你排在第 {position} 位，当时有 {activeCount} 个任务正在并发执行（按发起者公平轮转，不代表固定执行顺序）。输入已持久保存，有可用名额时会自动开始。',
   'worker.inflight_requeued': '中断时还没处理完的 {count} 条消息已移入 {cliName} 的恢复队列，仍需核对是否可提交。',
   'worker.restart_interrupted.notice_tasks': '{count} 个后台任务已停止（{tasks}）',
   'worker.restart_interrupted.notice_separator': '；',

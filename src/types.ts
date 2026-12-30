@@ -315,6 +315,8 @@ export interface SubstituteOwnerTurnPolicy {
       replyTarget?: FrozenSessionReplyTarget;
       /** Only directly authored, authenticated questions with a configured prefix. */
       prefixedRequest?: true;
+      /** Authenticated plugin request explicitly permitted without a prefix. */
+      unprefixedRequest?: true;
       /** Native private-Bot intake remains independent from the owner-send transport. */
       nativeP2p?: true;
       /** Direct user-token group intake; the Bot is not a chat member. */
@@ -2349,6 +2351,9 @@ export interface PersonalSubstituteTurnEvidence {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
     prefixedRequest?: true;
+    unprefixedRequest?: true;
+    /** Native intake observed this exact self question before the plugin did. */
+    selfPresence?: { at: number; previous?: number };
     selfMentionAfterPrefix?: string;
     reactionPluginId?: string;
     ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
