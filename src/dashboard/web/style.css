@@ -14878,9 +14878,8 @@ tbody tr[data-chat]:hover {
 
 .schedule-list-row .schedule-actions .schedule-enabled-switch {
   gap: 9px;
-  width: 104px;
+  flex: none;
   min-width: 104px;
-  max-width: 104px;
   padding: 0 var(--button-padding-x);
   border-color: var(--border-soft);
   background: var(--surface);
@@ -14889,7 +14888,9 @@ tbody tr[data-chat]:hover {
 }
 
 .schedule-enabled-switch-label {
+  flex: none;
   min-width: 32px;
+  white-space: nowrap;
   text-align: left;
 }
 
@@ -14954,7 +14955,7 @@ tbody tr[data-chat]:hover {
 
 @media (max-width: 1240px) {
   .schedule-list-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     row-gap: 10px;
   }
 
@@ -14967,6 +14968,11 @@ tbody tr[data-chat]:hover {
   .schedule-list-row .schedule-actions {
     width: 100%;
     flex-wrap: wrap;
+  }
+
+  .schedule-list-row .schedule-actions-group:first-child {
+    flex-wrap: wrap;
+    justify-content: flex-end;
   }
 }
 
