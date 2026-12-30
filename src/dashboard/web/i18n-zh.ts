@@ -2838,7 +2838,7 @@ export const zh = {
   'schedules.modelChipHelp': '本任务专用的模型 / 思考强度（不是 Bot 配置）',
   'schedules.form.model': '模型',
   'schedules.form.modelPlaceholder': '留空＝用 Bot 配置的模型',
-  'schedules.form.modelHelp': '只影响这个任务，不改 Bot 配置。仅 Codex / Claude Code / Grok / TraeX / Antigravity 等支持。',
+  'schedules.form.modelHelp': '只影响这个任务，不改 Bot 配置。仅 Codex / Codex App / Claude Code / Grok / TraeX / Kimi / ZCode / Antigravity / Remote Runner 支持。',
   'schedules.form.reasoningEffort': '思考强度',
   'schedules.form.reasoningEffortDefault': '跟随 Bot 配置',
   'schedules.form.reasoningEffortHelp': '模型不支持该等级时会被拒绝保存。',

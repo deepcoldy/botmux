@@ -2834,7 +2834,7 @@ export const en: Record<keyof typeof zh, string> = {
   'schedules.modelChipHelp': 'Model / reasoning effort for this task only (not the bot config)',
   'schedules.form.model': 'Model',
   'schedules.form.modelPlaceholder': 'Empty = the bot\'s configured model',
-  'schedules.form.modelHelp': 'Applies to this task only, never to the bot config. Codex / Claude Code / Grok / TraeX / Antigravity only.',
+  'schedules.form.modelHelp': 'Applies to this task only, never to the bot config. Codex / Codex App / Claude Code / Grok / TraeX / Kimi / ZCode / Antigravity / Remote Runner only.',
   'schedules.form.reasoningEffort': 'Reasoning effort',
   'schedules.form.reasoningEffortDefault': 'Follow bot config',
   'schedules.form.reasoningEffortHelp': 'Rejected on save when the model does not offer the level.',
