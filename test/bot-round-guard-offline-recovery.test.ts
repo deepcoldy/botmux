@@ -148,6 +148,23 @@ class RecoveryDaemonClient {
     return client;
   }
 
+  async duringPausedReplay(
+    messageId: string,
+    start: () => Promise<unknown>,
+    interject: () => Promise<unknown>,
+  ): Promise<void> {
+    await this.rpc('set_faults', { pauseReplay: true });
+    const runInterjection = async () => {
+      try {
+        expect((await this.rpc('wait_for_paused_replay')).messageId).toBe(messageId);
+        await interject();
+      } finally {
+        await this.rpc('set_faults', { pauseReplay: false });
+      }
+    };
+    await Promise.all([start(), runInterjection()]);
+  }
+
   rpc<T = any>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolveRpc, rejectRpc) => {
@@ -347,11 +364,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     for (let r = 1; r <= count; r++) {
       await procA.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-        chatId, rootId, messageId: `${prefix}_toA_${r}`, settleMs: 25,
+        chatId, rootId, messageId: `${prefix}_toA_${r}`,
       });
       await procB.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-        chatId, rootId, messageId: `${prefix}_toB_${r}`, settleMs: 25,
+        chatId, rootId, messageId: `${prefix}_toB_${r}`,
       });
     }
   }
@@ -396,11 +413,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB1, chatOn, topicOn, 'om_on', 10);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatOn, rootId: topicOn, messageId: 'om_on_toA_11', settleMs: 60,
+      chatId: chatOn, rootId: topicOn, messageId: 'om_on_toA_11',
     });
     await procB1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatOn, rootId: topicOn, messageId: 'om_on_toB_11', settleMs: 60,
+      chatId: chatOn, rootId: topicOn, messageId: 'om_on_toB_11',
     });
     const cardOn = feishuReplies[feishuReplies.length - 1];
     const clickOn = await procA.rpc('card_click', {
@@ -431,11 +448,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB1, chatG, topicG, 'om_rg', 10);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatG, rootId: topicG, messageId: 'om_rg_toA_11', settleMs: 60,
+      chatId: chatG, rootId: topicG, messageId: 'om_rg_toA_11',
     });
     await procB1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatG, rootId: topicG, messageId: 'om_rg_toB_11', settleMs: 60,
+      chatId: chatG, rootId: topicG, messageId: 'om_rg_toB_11',
     });
     const cardG = feishuReplies[feishuReplies.length - 1];
     expect(cardG.appId).toBe('cli_rec_a');
@@ -468,7 +485,7 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // Subsequent natural trigger om_rg_toB_12 runs ONCE; om_rg_toB_11 is NOT re-run
     await procB2.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatG, rootId: topicG, messageId: 'om_rg_toB_12', settleMs: 80,
+      chatId: chatG, rootId: topicG, messageId: 'om_rg_toB_12',
     });
     const stateB2After12 = await procB2.rpc('get_state', { chatId: chatG, rootId: topicG, peerKey: 'ou_a_in_b' });
     expect(stateB2After12.processedDeliveries.map((d: any) => d.messageId)).toEqual(['om_rg_toB_11', 'om_rg_toB_12']);
@@ -477,7 +494,6 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // Second restart (Boot #3) -> ZERO duplicate replays!
     await procB2.gracefulShutdown();
     const procB3 = await spawnB();
-    await new Promise(r => setTimeout(r, 250));
     const stateB3 = await procB3.rpc('get_state', { chatId: chatG, rootId: topicG, peerKey: 'ou_a_in_b' });
     expect(stateB3.processedDeliveries).toHaveLength(0);
 
@@ -487,11 +503,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB3, chatC, topicC, 'om_rc', 10);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatC, rootId: topicC, messageId: 'om_rc_toA_11', settleMs: 60,
+      chatId: chatC, rootId: topicC, messageId: 'om_rc_toA_11',
     });
     await procB3.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatC, rootId: topicC, messageId: 'om_rc_toB_11', settleMs: 60,
+      chatId: chatC, rootId: topicC, messageId: 'om_rc_toB_11',
     });
     const cardC = feishuReplies[feishuReplies.length - 1];
     await procB3.hardCrash();
@@ -528,11 +544,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB1, chat503, topic503, 'om_503', 1);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat503, rootId: topic503, messageId: 'om_503_toA_2', settleMs: 60,
+      chatId: chat503, rootId: topic503, messageId: 'om_503_toA_2',
     });
     await procB1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chat503, rootId: topic503, messageId: 'om_503_toB_2', settleMs: 60,
+      chatId: chat503, rootId: topic503, messageId: 'om_503_toB_2',
     });
     const card503 = feishuReplies[feishuReplies.length - 1];
     await procB1.gracefulShutdown();
@@ -560,11 +576,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB2, chatRace, topicRace, 'om_race', 1);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatRace, rootId: topicRace, messageId: 'om_race_toA_2', settleMs: 60,
+      chatId: chatRace, rootId: topicRace, messageId: 'om_race_toA_2',
     });
     await procB2.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatRace, rootId: topicRace, messageId: 'om_race_toB_2', settleMs: 60,
+      chatId: chatRace, rootId: topicRace, messageId: 'om_race_toB_2',
     });
     const cardRace = feishuReplies[feishuReplies.length - 1];
     // Fire Continue on A (triggers IPC to B2) AND trigger_startup_recovery on B2 concurrently!
@@ -576,7 +592,6 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
       }),
       procB2.rpc('trigger_startup_recovery'),
     ]);
-    await new Promise(r => setTimeout(r, 250));
     const stateRace = await procB2.rpc('get_state', { chatId: chatRace, rootId: topicRace, peerKey: 'ou_a_in_b' });
     expect(stateRace.processedDeliveries.filter((d: any) => d.messageId === 'om_race_toB_2')).toHaveLength(1);
     expect(queryHeldRows(dataDir, 'cli_rec_b')).toHaveLength(0);
@@ -596,11 +611,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
       await runRounds(procA, procB1, chat, topic, 'om_ra', 1);
       await procA.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-        chatId: chat, rootId: topic, messageId: 'om_ra_toA_2', settleMs: 60,
+        chatId: chat, rootId: topic, messageId: 'om_ra_toA_2',
       });
       await procB1.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-        chatId: chat, rootId: topic, messageId: 'om_ra_toB_2', settleMs: 60,
+        chatId: chat, rootId: topic, messageId: 'om_ra_toB_2',
       });
       const card = feishuReplies[feishuReplies.length - 1];
       await procB1.gracefulShutdown();
@@ -622,7 +637,6 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
         },
       ));
       const procB2 = await spawnB();
-      await new Promise(r => setTimeout(r, 250));
       const st = await procB2.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_a_in_b' });
       expect(st.processedDeliveries).toHaveLength(0);
       expect(st.bucket?.budgetRounds).toBeNull(); // Offline budget grant reverted!
@@ -654,11 +668,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
         await runRounds(procA, procB1, chat, topic, prefix, 1);
         await procA.rpc('deliver_event', {
           senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-          chatId: chat, rootId: topic, messageId: `${prefix}_toA_2`, settleMs: 60,
+          chatId: chat, rootId: topic, messageId: `${prefix}_toA_2`,
         });
         await procB1.rpc('deliver_event', {
           senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-          chatId: chat, rootId: topic, messageId: `${prefix}_toB_2`, settleMs: 60,
+          chatId: chat, rootId: topic, messageId: `${prefix}_toB_2`,
         });
         return feishuReplies[feishuReplies.length - 1];
       };
@@ -761,7 +775,6 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
 
       // Restart B -> ALL 7 negative-control rows MUST have 0 replays, AND cli_rec_c's row MUST remain untouched!
       const procB2 = await spawnB();
-      await new Promise(r => setTimeout(r, 300));
       const stateBlk = await procB2.rpc('get_state', { chatId: 'oc_neg_blk', rootId: 'om_t_blk', peerKey: 'ou_a_in_b' });
       const statePause = await procB2.rpc('get_state', { chatId: 'oc_neg_pause', rootId: 'om_t_pause', peerKey: 'ou_a_in_b' });
       const stateStop = await procB2.rpc('get_state', { chatId: 'oc_neg_stop', rootId: 'om_t_stop', peerKey: 'ou_a_in_b' });
@@ -779,7 +792,7 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
       // Follow-up trigger on stopped topic stays dropped!
       await procB2.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-        chatId: 'oc_neg_stop', rootId: 'om_t_stop', messageId: 'om_ns_toB_3', settleMs: 80,
+        chatId: 'oc_neg_stop', rootId: 'om_t_stop', messageId: 'om_ns_toB_3',
       });
       const stateAfterFollow = await procB2.rpc('get_state', { chatId: 'oc_neg_stop', rootId: 'om_t_stop', peerKey: 'ou_a_in_b' });
       expect(stateAfterFollow.processedDeliveries).toHaveLength(0);
@@ -800,11 +813,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB, chatErr, topicErr, 'om_eb', 1);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatErr, rootId: topicErr, messageId: 'om_eb_toA_2', settleMs: 60,
+      chatId: chatErr, rootId: topicErr, messageId: 'om_eb_toA_2',
     });
     await procB.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatErr, rootId: topicErr, messageId: 'om_eb_toB_2', settleMs: 60,
+      chatId: chatErr, rootId: topicErr, messageId: 'om_eb_toB_2',
     });
     const cardErr = feishuReplies[feishuReplies.length - 1];
     await procA.rpc('set_faults', { failReplayCount: 1 });
@@ -847,11 +860,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB, chatCrash, topicCrash, 'om_ca', 1);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatCrash, rootId: topicCrash, messageId: 'om_ca_toA_2', settleMs: 60,
+      chatId: chatCrash, rootId: topicCrash, messageId: 'om_ca_toA_2',
     });
     await procB.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatCrash, rootId: topicCrash, messageId: 'om_ca_toB_2', settleMs: 60,
+      chatId: chatCrash, rootId: topicCrash, messageId: 'om_ca_toB_2',
     });
     const cardCrash = feishuReplies[feishuReplies.length - 1];
     // Crash B right after leasing its approved row before ACK, AND crash A right after committing approval & leasing local row!
@@ -904,8 +917,9 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     failNextMockReplies = 1;
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatPri, rootId: topicPri, messageId: 'om_pm_toA_2', settleMs: 60,
+      chatId: chatPri, rootId: topicPri, messageId: 'om_pm_toA_2',
     });
+    expect(failNextMockReplies).toBe(0);
     expect(feishuReplies).toHaveLength(0);
     // Hard-crash A BEFORE any retry runs!
     await procA1.hardCrash();
@@ -920,7 +934,7 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // Now B receives round-2 trigger -> coalesces cleanly under A's confirmed-sent card (still only 1 card!)
     await procB1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatPri, rootId: topicPri, messageId: 'om_pm_toB_2', settleMs: 60,
+      chatId: chatPri, rootId: topicPri, messageId: 'om_pm_toB_2',
     });
     expect(feishuReplies).toHaveLength(1);
 
@@ -1003,11 +1017,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA1, procB, chatL1, topicL1, 'om_mp1', 1);
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatL1, rootId: topicL1, messageId: 'om_mp1_toA_2', settleMs: 60,
+      chatId: chatL1, rootId: topicL1, messageId: 'om_mp1_toA_2',
     });
     await procB.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chatL1, rootId: topicL1, messageId: 'om_mp1_toB_2', settleMs: 60,
+      chatId: chatL1, rootId: topicL1, messageId: 'om_mp1_toB_2',
     });
     const cardL1 = feishuReplies[feishuReplies.length - 1];
     // Take B offline, approve while B offline so om_mp1_toB_2 is approved=1 in SQLite
@@ -1032,7 +1046,6 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
       procB1.rpc('trigger_startup_recovery'),
       procB2.rpc('trigger_startup_recovery'),
     ]);
-    await new Promise(r => setTimeout(r, 450));
     const stB1 = await procB1.rpc('get_state', { chatId: chatL1, rootId: topicL1, peerKey: 'ou_a_in_b' });
     const stB2 = await procB2.rpc('get_state', { chatId: chatL1, rootId: topicL1, peerKey: 'ou_a_in_b' });
     const totalDispatchesB = [
@@ -1050,16 +1063,15 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await procA1.rpc('set_faults', { holdInFlightIds: ['om_if_m1'] });
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatL2, rootId: topicL2, messageId: 'om_if_m1', settleMs: 60,
+      chatId: chatL2, rootId: topicL2, messageId: 'om_if_m1',
     });
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatL2, rootId: topicL2, messageId: 'om_if_m2', settleMs: 60,
+      chatId: chatL2, rootId: topicL2, messageId: 'om_if_m2',
     });
     const cardsBeforeA2 = feishuReplies.length;
     // Boot live second process A2 (runs full recoverPendingBotRoundStateOnStartup!)
     const procA2 = await spawnA({ skipDescriptor: true });
-    await new Promise(r => setTimeout(r, 250));
     const stA1Mid = await procA1.rpc('get_state', { chatId: chatL2, rootId: topicL2, peerKey: 'ou_b_in_a' });
     const stA2Mid = await procA2.rpc('get_state', { chatId: chatL2, rootId: topicL2, peerKey: 'ou_b_in_a' });
     // M2 MUST NOT have been dispatched on either live process!
@@ -1080,11 +1092,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await procA1.rpc('set_faults', { holdInFlightIds: ['om_ifc_m1'] });
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatL2Crash, rootId: topicL2Crash, messageId: 'om_ifc_m1', settleMs: 60,
+      chatId: chatL2Crash, rootId: topicL2Crash, messageId: 'om_ifc_m1',
     });
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chatL2Crash, rootId: topicL2Crash, messageId: 'om_ifc_m2', settleMs: 60,
+      chatId: chatL2Crash, rootId: topicL2Crash, messageId: 'om_ifc_m2',
     });
     await procA1.hardCrash();
 
@@ -1111,19 +1123,19 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // Queue TWO excess messages on BOTH A and B under Card #1!
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topic, messageId: 'om_ov_toA_2', settleMs: 60,
+      chatId: chat, rootId: topic, messageId: 'om_ov_toA_2',
     });
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topic, messageId: 'om_ov_toA_3', settleMs: 60,
+      chatId: chat, rootId: topic, messageId: 'om_ov_toA_3',
     });
     await procB.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chat, rootId: topic, messageId: 'om_ov_toB_2', settleMs: 60,
+      chatId: chat, rootId: topic, messageId: 'om_ov_toB_2',
     });
     await procB.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chat, rootId: topic, messageId: 'om_ov_toB_3', settleMs: 60,
+      chatId: chat, rootId: topic, messageId: 'om_ov_toB_3',
     });
     expect(feishuReplies).toHaveLength(1);
     const card1 = feishuReplies[0];
@@ -1152,7 +1164,6 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await procB.gracefulShutdown();
     procA = await spawnA();
     procB = await spawnB();
-    await new Promise(r => setTimeout(r, 250));
     const stARestart = await procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_b_in_a' });
     const stBRestart = await procB.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'ou_a_in_b' });
     expect(stARestart.processedDeliveries).toHaveLength(0);
@@ -1216,19 +1227,19 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     const setupPendingAB = async (chatId: string, rootId: string | undefined, prefix: string) => {
       await procA.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-        chatId, rootId, messageId: `${prefix}_toA_1`, settleMs: 40,
+        chatId, rootId, messageId: `${prefix}_toA_1`,
       });
       await procB1.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-        chatId, rootId, messageId: `${prefix}_toB_1`, settleMs: 40,
+        chatId, rootId, messageId: `${prefix}_toB_1`,
       });
       await procA.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-        chatId, rootId, messageId: `${prefix}_toA_2`, settleMs: 60,
+        chatId, rootId, messageId: `${prefix}_toA_2`,
       });
       await procB1.rpc('deliver_event', {
         senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-        chatId, rootId, messageId: `${prefix}_toB_2`, settleMs: 60,
+        chatId, rootId, messageId: `${prefix}_toB_2`,
       });
       return feishuReplies[feishuReplies.length - 1];
     };
@@ -1244,19 +1255,19 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // 5) Different pair C <-> B in the EXACT SAME (oc_hr1, om_t1)!
     await procC.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_c', senderUnionId: 'on_rec_bot_b',
-      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toC_1', settleMs: 40,
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toC_1',
     });
     await procB1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_c_in_b', senderUnionId: 'on_rec_bot_c',
-      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toB_1', settleMs: 40,
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toB_1',
     });
     await procC.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_c', senderUnionId: 'on_rec_bot_b',
-      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toC_2', settleMs: 60,
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toC_2',
     });
     await procB1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_c_in_b', senderUnionId: 'on_rec_bot_c',
-      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toB_2', settleMs: 60,
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_cb_toB_2',
     });
     const cardCB = feishuReplies[feishuReplies.length - 1];
 
@@ -1285,13 +1296,13 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await procA.rpc('deliver_event', {
       senderType: 'user', senderOpenId: 'ou_guest_a', senderUnionId: 'on_guest_only',
       chatId: 'oc_hr_unauth', rootId: 'om_t_unauth', messageId: 'om_h_guest_1',
-      text: 'guest comment on A', mentionBot: false, settleMs: 80,
+      text: 'guest comment on A', mentionBot: false,
     });
     //  - Authorized admin speaks ONLY in A's target (oc_hr1, om_t1)
     await procA.rpc('deliver_event', {
       senderType: 'user', senderOpenId: 'ou_admin_a', senderUnionId: 'on_admin',
       chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_h_admin_1',
-      text: 'admin interjection on A', mentionBot: false, settleMs: 80,
+      text: 'admin interjection on A', mentionBot: false,
     });
 
     // Restart B -> wait for all 5 expected intact controls to replay.
@@ -1327,7 +1338,7 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // Post-reset new message from A to B in (oc_hr1, om_t1) runs cleanly as Round 1!
     await procB2.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_tgt_after_reset', settleMs: 80,
+      chatId: 'oc_hr1', rootId: 'om_t1', messageId: 'om_hr_tgt_after_reset',
     });
     const stB2After = await procB2.rpc('get_state', { chatId: 'oc_hr1', rootId: 'om_t1', peerKey: 'ou_a_in_b' });
     expect(stB2After.processedDeliveries.filter((d: any) => d.messageId === 'om_hr_tgt_after_reset')).toHaveLength(1);
@@ -1350,7 +1361,7 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await procA1.rpc('set_faults', { slowPreprocessHoldIds: ['om_slow_m1'] });
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topicSlow, messageId: 'om_slow_m1', settleMs: 60,
+      chatId: chat, rootId: topicSlow, messageId: 'om_slow_m1',
     });
     const stA1Mid = await procA1.rpc('get_state', { chatId: chat, rootId: topicSlow, peerKey: 'cli_rec_b' });
     expect(stA1Mid.processedDeliveries.map((d: any) => d.messageId)).toEqual(['om_slow_m1']);
@@ -1368,7 +1379,7 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // Second live OS process A2 receives M2 -> MUST NOT preempt live A1 or dispatch M2!
     await procA2.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topicSlow, messageId: 'om_slow_m2', settleMs: 80,
+      chatId: chat, rootId: topicSlow, messageId: 'om_slow_m2',
     });
     const stA2Mid = await procA2.rpc('get_state', { chatId: chat, rootId: topicSlow, peerKey: 'cli_rec_b' });
     expect(stA2Mid.processedDeliveries).toHaveLength(0);
@@ -1388,11 +1399,11 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await procA1.rpc('set_faults', { earlyReturnNoAdmitIds: ['om_early_m1'] });
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topicEarly, messageId: 'om_early_m1', settleMs: 60,
+      chatId: chat, rootId: topicEarly, messageId: 'om_early_m1',
     });
     await procA1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topicEarly, messageId: 'om_early_m2', settleMs: 80,
+      chatId: chat, rootId: topicEarly, messageId: 'om_early_m2',
     });
     const stEarly = await procA1.rpc('get_state', { chatId: chat, rootId: topicEarly, peerKey: 'cli_rec_b' });
     expect(stEarly.processedDeliveries.filter((d: any) => d.messageId === 'om_early_m2')).toHaveLength(1);
@@ -1412,34 +1423,33 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     await runRounds(procA, procB1, chat, topic, 'om_g2p', 1);
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topic, messageId: 'om_g2p_toA_2', settleMs: 60,
+      chatId: chat, rootId: topic, messageId: 'om_g2p_toA_2',
     });
     await procB1.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chat, rootId: topic, messageId: 'om_g2p_toB_2', settleMs: 60,
+      chatId: chat, rootId: topic, messageId: 'om_g2p_toB_2',
     });
     const card = feishuReplies[feishuReplies.length - 1];
 
-    // Delay BOTH A and B right AFTER leaseApprovedHeldMessages and BEFORE resumeBotRoundMessage runs!
-    await procA.rpc('set_faults', { slowReplayMs: 350 });
-    await procB1.rpc('set_faults', { slowReplayMs: 350 });
-
-    // Start Continue click (leases BOTH A's and B's approved rows immediately, then pauses 350ms before final admission)
-    const clickPromise = procA.rpc('card_click', {
-      operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
-      chatId: chat, cardMessageId: card.messageId,
-      actionValue: findCardActionValue(card.content, BOT_ROUND_CONTINUE_ACTION),
-    });
-
-    // While BOTH leased rows are mid-gap (after lease, before final admission), authorized human speaks on A!
-    await new Promise(r => setTimeout(r, 120));
-    await procA.rpc('deliver_event', {
-      senderType: 'user', senderOpenId: 'ou_admin_a', senderUnionId: 'on_admin',
-      chatId: chat, rootId: topic, messageId: 'om_g2p_human_interject',
-      text: 'human takes over mid-replay', mentionBot: false, settleMs: 80,
-    });
-    await clickPromise;
-    await new Promise(r => setTimeout(r, 250));
+    // Continue awaits local admission before notifying B. Let B recover its
+    // approved row independently so both leases are live when the human speaks.
+    await procA.duringPausedReplay(
+      'om_g2p_toA_2',
+      () => procA.rpc('card_click', {
+        operatorOpenId: 'ou_admin_a', operatorUnionId: 'on_admin',
+        chatId: chat, cardMessageId: card.messageId,
+        actionValue: findCardActionValue(card.content, BOT_ROUND_CONTINUE_ACTION),
+      }),
+      () => procB1.duringPausedReplay(
+        'om_g2p_toB_2',
+        () => procB1.rpc('trigger_startup_recovery'),
+        () => procA.rpc('deliver_event', {
+          senderType: 'user', senderOpenId: 'ou_admin_a', senderUnionId: 'on_admin',
+          chatId: chat, rootId: topic, messageId: 'om_g2p_human_interject',
+          text: 'human takes over mid-replay', mentionBot: false,
+        }),
+      ),
+    );
 
     // NEITHER A nor B may have dispatched the stale pre-reset approved message!
     const stA = await procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_b' });
@@ -1452,17 +1462,16 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
     // Restart B (new OS process) -> stale message STILL never replays, and fresh post-reset message runs cleanly as Round 1!
     await procB1.gracefulShutdown();
     const procB2 = await spawnB();
-    await new Promise(r => setTimeout(r, 200));
     const stB2Pre = await procB2.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_a' });
     expect(stB2Pre.processedDeliveries.filter((d: any) => d.messageId === 'om_g2p_toB_2')).toHaveLength(0);
 
     await procA.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_b_in_a', senderUnionId: 'on_rec_bot_b',
-      chatId: chat, rootId: topic, messageId: 'om_g2p_new_toA_1', settleMs: 80,
+      chatId: chat, rootId: topic, messageId: 'om_g2p_new_toA_1',
     });
     await procB2.rpc('deliver_event', {
       senderType: 'app', senderOpenId: 'ou_a_in_b', senderUnionId: 'on_rec_bot_a',
-      chatId: chat, rootId: topic, messageId: 'om_g2p_new_toB_1', settleMs: 80,
+      chatId: chat, rootId: topic, messageId: 'om_g2p_new_toB_1',
     });
     const stAFinal = await procA.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_b' });
     const stBFinal = await procB2.rpc('get_state', { chatId: chat, rootId: topic, peerKey: 'cli_rec_a' });
