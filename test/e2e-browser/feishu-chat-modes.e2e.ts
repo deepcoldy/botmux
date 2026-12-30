@@ -43,7 +43,7 @@ import {
   openNativeTopicForMessage,
 } from './helpers.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
-import { dmLeaseKey, holdLeaseForPage } from './chat-lease.js';
+import { acquireLease, dmLeaseKey, holdLeaseForPage } from './chat-lease.js';
 import {
   localTestDaemonEnabled,
   readDmModeViaDaemon,
@@ -159,26 +159,19 @@ async function restoreWithRetry(label: string, restore: () => Promise<void>): Pr
 
 /**
  * A page lease ends as soon as an aborted attempt closes its page, while the
- * daemon-side mode restore may still be running. Chain each mode key across
- * attempts so a retry cannot set a new mode before that restore has finished.
- * Different bots and setting kinds keep their independent lanes.
+ * daemon-side mode restore may still be running. Use a separate operation
+ * lease: cancellation/timeout can drop a waiter, never the active restore.
+ * A bot's regular-group cases depend on both its reply and mention modes.
  */
-const modeOperationTails = new Map<string, Promise<void>>();
-
 async function withSerializedModeOperation<T>(key: string, run: () => Promise<T>): Promise<T> {
-  const previous = modeOperationTails.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const tail = previous.then(() => gate, () => gate);
-  modeOperationTails.set(key, tail);
+  const signal = scenarioSignal();
+  const release = await acquireLease(`mode:${key}`, 'exclusive', undefined, signal);
   try {
-    await previous;
-    // A cancelled waiter must not perform its set when the predecessor ends.
-    scenarioSignal()?.throwIfAborted();
+    // Cancellation can race the grant before this continuation resumes.
+    signal?.throwIfAborted();
     return await run();
   } finally {
     release();
-    if (modeOperationTails.get(key) === tail) modeOperationTails.delete(key);
   }
 }
 
@@ -554,6 +547,18 @@ export async function withGroupSetting(
   mode: string,
   run: () => Promise<void>,
 ): Promise<void> {
+  await withSerializedModeOperation(`group:${bot}`, () => withGroupSettingHeld(session, bot, kind, mode, run));
+}
+
+/** The caller already holds the group operation lease, including nested changes. */
+async function withGroupSettingHeld(
+  session: BrowserSession,
+  bot: ChatModeBot,
+  kind: keyof typeof GROUP_SETTINGS,
+  mode: string,
+  run: () => Promise<void>,
+): Promise<void> {
+  scenarioSignal()?.throwIfAborted();
   const { agent, page } = session;
   const setting = GROUP_SETTINGS[kind];
   const reopen = () => reopenGroup(session);
@@ -577,33 +582,31 @@ export async function withGroupSetting(
     );
     return label;
   };
-  await withSerializedModeOperation(`${kind}:${bot}`, async () => {
-    const original = await baselineMode(`${kind}:${bot}`, async () => {
-      if (localTestDaemonEnabled()) {
-        return readGroupModeWithUiFallback(bot, getGroupChatName(), kind, readViaChat);
-      }
-      return readViaChat();
-    });
-    const restoreViaChat = async (): Promise<void> => {
-      await backToGroup(session);
-      await set(original);
-    };
-    await withRestore(async () => {
-      // A mode command can land on the daemon while its reply is missing from a
-      // stale view. Restore even when that observation throws, or later cases
-      // inherit the mode and wait for replies in the wrong chat/topic view.
-      await set(mode);
-      await run();
-    }, () =>
-      restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
-        if (localTestDaemonEnabled()) {
-          await restoreGroupModeWithUiFallback(bot, getGroupChatName(), kind, original, restoreViaChat);
-          return;
-        }
-        await restoreViaChat();
-      }),
-    );
+  const original = await baselineMode(`${kind}:${bot}`, async () => {
+    if (localTestDaemonEnabled()) {
+      return readGroupModeWithUiFallback(bot, getGroupChatName(), kind, readViaChat);
+    }
+    return readViaChat();
   });
+  const restoreViaChat = async (): Promise<void> => {
+    await backToGroup(session);
+    await set(original);
+  };
+  await withRestore(async () => {
+    // A mode command can land on the daemon while its reply is missing from a
+    // stale view. Restore even when that observation throws, or later cases
+    // inherit the mode and wait for replies in the wrong chat/topic view.
+    await set(mode);
+    await run();
+  }, () =>
+    restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
+      if (localTestDaemonEnabled()) {
+        await restoreGroupModeWithUiFallback(bot, getGroupChatName(), kind, original, restoreViaChat);
+        return;
+      }
+      await restoreViaChat();
+    }),
+  );
 }
 
 function resetGroupSession(session: BrowserSession, bot: ChatModeBot): Promise<void> {
@@ -734,7 +737,8 @@ async function groupMentionMode(
       }
       case 'topic': {
         // Inside the bot's own topic a reply continues the session without an @.
-        await withGroupSetting(session, bot, 'reply', 'new-topic', async () => {
+        // The outer mention operation owns this lease until both restores finish.
+        await withGroupSettingHeld(session, bot, 'reply', 'new-topic', async () => {
           await sendMentionMessage(page, agent, bot, p1);
           await startSessionBelow(page, p1);
           await openThreadForMessage(agent, { msgHint: p1, page, timeoutMs: 180_000 });
