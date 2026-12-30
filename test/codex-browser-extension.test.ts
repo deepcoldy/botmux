@@ -11,30 +11,39 @@ const other = { ...config, id: 'contrast' };
 let broker: CodexBrowserBroker;
 afterEach(async () => { vi.useRealTimers(); await broker?.close(); });
 
-function setup(enabled = true) {
+function setup(enabled = true, options: {
+  extensionClose?: () => Promise<void>;
+  moduleClose?: () => Promise<void>;
+  setupRuntime?: () => Promise<void>;
+} = {}) {
+  let open = true;
   const tab = { id: '17', title: async () => 'Example', url: vi.fn(async () => config.origin + '/'),
     back: async () => {}, forward: async () => {}, goto: async () => {}, screenshot: async () => new Uint8Array(),
     markDeliverable: async () => {}, markHandoff: async () => {},
     close: vi.fn(async () => {}), reload: vi.fn(async () => {}) };
   const requestApproval = vi.fn(async () => ({ action: 'accept' as 'accept' | 'decline' }));
-  const close = vi.fn(async () => {});
-  const launch = vi.fn(() => ({ ready: Promise.resolve(), close }));
+  const close = vi.fn(options.extensionClose ?? (async () => {}));
+  const closeModules = vi.fn(options.moduleClose ?? (async () => {}));
+  const setupRuntime = vi.fn(options.setupRuntime ?? (async () => {}));
+  const unexpectedExit = new Promise<void>(() => {});
+  const launch = vi.fn((_extension: typeof config, _tabId: string) => ({ ready: Promise.resolve(), unexpectedExit, close }));
   broker = new CodexBrowserBroker({
     sessionId: 'test', family: 'chrome', autoApproveOrigins: true, requestApproval,
     extensions: enabled ? [config, other] : undefined, launchExtension: launch,
     modules: {
-      async setupBrowserRuntime() { return { browsers: { async get() { return {
+      async setupBrowserRuntime() { await setupRuntime(); return { browsers: { async get() { return {
         browserId: 'fake', async nameSession() {},
         tabs: { async get() { return tab; }, async list() { return []; },
           async new() { throw new Error('unused'); }, async selected() { return undefined; } },
-        user: { async openTabs() { return [{ id: '17', url: config.origin, title: 'Test' }]; }, async claimTab() { return tab; } },
-      }; } } }; }, async handleRpc() { return {}; },
+        user: { async openTabs() { return open ? [{ id: '17', url: config.origin, title: 'Test' }] : []; }, async claimTab() { return tab; } },
+      }; } } }; }, async handleRpc() { return {}; }, close: closeModules,
     },
   });
   const call = (operation: string, extensionId = config.id, turnId = 'turn') => broker.handleToolCall({
     tool: 'botmux_browser', arguments: { operation, tabId: '17', extensionId }, callId: 'call', threadId: 'thread', turnId,
   });
-  return { call, close, launch, requestApproval, tab };
+  return { call, close, closeModules, launch, requestApproval, setupRuntime, tab, unexpectedExit,
+    setOpenTabs(value: boolean) { open = value; } };
 }
 
 const start = 'extension_start';
@@ -108,7 +117,7 @@ it('limits grants by registration and releases only the owning turn', async () =
 it.each(['close_tab', 'disconnect', 'shutdown', 'startup failure'])('cleans up on %s', async reason => {
   const h = setup();
   await h.call('claim_tab');
-  if (reason === 'startup failure') h.launch.mockImplementation(() => ({ ready: Promise.reject(Error('startup')), close: h.close }));
+  if (reason === 'startup failure') h.launch.mockImplementation(() => ({ ready: Promise.reject(Error('startup')), unexpectedExit: h.unexpectedExit, close: h.close }));
   expect((await h.call(start)).success).toBe(reason !== 'startup failure');
   if (reason === 'close_tab') await h.call('close_tab');
   if (reason === 'disconnect') {
@@ -129,6 +138,76 @@ it('does not reactivate after an uncertain cleanup', async () => {
   expect(h.launch).toHaveBeenCalledOnce();
   await expect(broker.close()).rejects.toThrow('uncertain');
   broker = undefined!;
+});
+
+it.skipIf(process.platform === 'win32')('does not report an extension active after its provider exits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'extension-exit-'));
+  try {
+    const executable = join(dir, 'provider');
+    writeFileSync(executable, '#!/bin/sh\nread -r request\necho ready\nexit 0\n', { mode: 0o700 });
+    const h = setup();
+    await h.call('claim_tab');
+    let launched = false;
+    h.launch.mockImplementation((extension, tabId) => {
+      launched = true;
+      return launchExtension({ ...extension, executable }, tabId);
+    });
+    h.tab.url.mockImplementation(async () => {
+      if (launched) await new Promise(resolve => setTimeout(resolve, 75));
+      return config.origin + '/';
+    });
+    const result = await h.call(start);
+    const text = result.contentItems[0]?.type === 'inputText' ? result.contentItems[0].text : '';
+    await broker.close().catch(() => {});
+    broker = undefined!;
+    expect(result.success).toBe(false);
+    expect(text).toContain('cleanup not confirmed');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('waits for extension and module teardown before reviving a dead runtime', async () => {
+  let release!: () => void;
+  let moduleClosed = false;
+  let markStarted!: () => void;
+  const moduleStarted = new Promise<void>(resolve => { markStarted = resolve; });
+  const moduleClosing = new Promise<void>(resolve => {
+    release = () => { moduleClosed = true; resolve(); };
+  });
+  const h = setup(true, {
+    extensionClose: async () => { throw new Error('uncertain'); },
+    moduleClose: () => { markStarted(); return moduleClosing; },
+  });
+  await h.call('claim_tab');
+  expect((await h.call(start)).success).toBe(true);
+  h.tab.reload.mockRejectedValueOnce(Error('Browser Node runtime exited: test'));
+  let settled = false;
+  const result = h.call('reload').then(value => { settled = true; return value; });
+  await moduleStarted;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const settledBeforeRelease = settled;
+  release();
+  const failed = await result;
+  const next = await h.call('list_tabs');
+  const setupCount = h.setupRuntime.mock.calls.length;
+  const closedBeforeRestart = moduleClosed;
+  await broker.close().catch(() => {});
+  broker = undefined!;
+  expect(setupCount).toBe(2);
+  expect(closedBeforeRestart).toBe(true);
+  expect(settledBeforeRelease).toBe(false);
+  expect(failed.success).toBe(false);
+  expect(next.success).toBe(true);
+});
+
+it('reclaims and stops an extension when openTabs proves its tab disappeared', async () => {
+  const h = setup();
+  await h.call('claim_tab');
+  expect((await h.call(start)).success).toBe(true);
+  h.setOpenTabs(false);
+  expect((await h.call('list_tabs')).success).toBe(true);
+  expect(h.close).toHaveBeenCalledOnce();
+  expect((await h.call(start)).success).toBe(false);
+  expect(h.launch).toHaveBeenCalledOnce();
 });
 
 it.skipIf(process.platform === 'win32')('sends a fixed request to a child and waits for EOF cleanup', async () => {

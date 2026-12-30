@@ -3,6 +3,8 @@ import type { BrowserExtensionConfig } from '../core/codex-browser-config.js';
 
 export interface ExtensionProcess {
   ready: Promise<void>;
+  /** Resolves when a ready provider exits before cleanup was requested. */
+  unexpectedExit: Promise<void>;
   close(): Promise<void>;
 }
 
@@ -17,9 +19,14 @@ export function launchExtension(config: BrowserExtensionConfig, tabId: string): 
   let closing: Promise<void> | undefined;
   let failed = false;
   let started = false;
+  let reportUnexpectedExit!: () => void;
+  const unexpectedExit = new Promise<void>(resolve => { reportUnexpectedExit = resolve; });
   const exited = new Promise<boolean>(resolve => {
     child.once('error', () => resolve(child.pid === undefined));
-    child.once('close', code => resolve((!!closing || !started) && code === 0 && !failed));
+    child.once('close', code => {
+      if (started && !closing) reportUnexpectedExit();
+      resolve((!!closing || !started) && code === 0 && !failed);
+    });
   });
   const ready = new Promise<void>((resolve, reject) => {
     const fail = () => reject(new Error('Browser extension failed to start'));
@@ -47,6 +54,7 @@ export function launchExtension(config: BrowserExtensionConfig, tabId: string): 
   });
   return {
     ready,
+    unexpectedExit,
     close() {
       return closing ??= new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {

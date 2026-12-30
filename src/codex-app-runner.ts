@@ -3879,7 +3879,9 @@ async function shutdown(code: number): Promise<void> {
   cancelRunnerIdleSettle();
   if (controlReconnectTimer) clearTimeout(controlReconnectTimer);
   controlSocket?.destroy();
-  await browserBroker?.close().catch(() => {});
+  await browserBroker?.close().catch(error => {
+    console.error(`[codex-app] browser cleanup was not confirmed during shutdown: ${asError(error).message}`);
+  });
   client?.close();
   process.exit(code);
 }

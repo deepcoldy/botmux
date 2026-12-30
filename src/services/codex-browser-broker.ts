@@ -732,6 +732,11 @@ export class CodexBrowserBroker {
       }
       const child = (this.opts.launchExtension ?? launchExtension)(config, tab.id);
       active.process = child;
+      void child.unexpectedExit.then(() => {
+        // A ready process that exits without close() has an unconfirmed cleanup.
+        // Enter the same latched stop path immediately; never report it active.
+        if (this.extension === active && !active.stopping) void this.stopExtension().catch(() => {});
+      });
       await child.ready;
       check(await tab.url());
       return textResult({ active: true, extensionId: config.id, tabId: tab.id });
@@ -867,7 +872,8 @@ export class CodexBrowserBroker {
     if (this.invalidation?.init === init) return this.invalidation.done;
     const modules = this.pluginModules;
     const done = Promise.resolve().then(async () => {
-      await Promise.all([modules?.close?.(), this.stopExtension()]);
+      const results = await Promise.allSettled([modules?.close?.(), this.stopExtension()]);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     }).finally(() => {
       if (this.invalidation?.done === done) this.invalidation = undefined;
       // Judge takeover by the actual runtime identity, not by init: an
@@ -888,6 +894,23 @@ export class CodexBrowserBroker {
     return done;
   }
 
+  private async reconcileClosedExtension(
+    browser: BrowserBinding,
+    generation: number,
+    tabs: Array<{ id: string }>,
+  ): Promise<void> {
+    if (this.browser !== browser || this.browserGeneration !== generation) return;
+    const active = this.extension;
+    if (!active || tabs.some(tab => tab.id === active.tab.id)) return;
+    // openTabs is positive structural evidence that this tab is gone. Revoke the
+    // cached claim as well as stopping the process so its old object is unusable.
+    this.explicitTabs.delete(active.tab);
+    for (const [id, claimed] of this.claimedTabs) {
+      if (claimed === active.tab) this.claimedTabs.delete(id);
+    }
+    await this.stopExtension();
+  }
+
   private async executeWithBrowser(
     input: Json,
     operation: string,
@@ -895,11 +918,15 @@ export class CodexBrowserBroker {
     generation: number,
   ): Promise<DynamicToolCallResponse> {
     if (operation === 'list_tabs') {
-      return textResult({ browserFamily: this.opts.family, tabs: await browser.user.openTabs() });
+      const tabs = await browser.user.openTabs();
+      await this.reconcileClosedExtension(browser, generation, tabs);
+      return textResult({ browserFamily: this.opts.family, tabs });
     }
     if (operation === 'claim_tab') {
       const tabId = requiredString(input.tabId, 'tabId', 256);
-      const info = (await browser.user.openTabs()).find(tab => tab.id === tabId);
+      const tabs = await browser.user.openTabs();
+      await this.reconcileClosedExtension(browser, generation, tabs);
+      const info = tabs.find(tab => tab.id === tabId);
       if (!info) throw new Error(`user tab is no longer available: ${tabId}`);
       const tab = await browser.user.claimTab(info);
       this.rememberTab(browser, generation, tab, tabId);
