@@ -5443,6 +5443,14 @@ const STARTUP_CMD_NON_OSC_RESUBMIT_DELAY_MS = parseTestMsEnv('BOTMUX_TEST_STARTU
 const STARTUP_CMD_EMPTY_HOLD_CAP_MS = parseTestMsEnv('BOTMUX_TEST_STARTUP_CMD_EMPTY_HOLD_CAP_MS') ?? DEFAULT_STARTUP_CMD_EMPTY_HOLD_CAP_MS;
 const SUBMIT_POST_SESSION_START_GRACE_MS = parseTestMsEnv('BOTMUX_TEST_SUBMIT_POST_SESSION_START_GRACE_MS') ?? DEFAULT_SUBMIT_POST_SESSION_START_GRACE_MS;
 const TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TEST_TRAEX_CONTINUATION_GRANT_TIMEOUT_MS') ?? DEFAULT_TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS;
+// Test-only barrier: while this file exists the continuation grant deadline
+// is neither armed nor expired, so a test can enqueue the successor before the
+// timeout path runs regardless of host scheduling stalls. Removing the file
+// starts the normal deadline on the next flush.
+const TRAEX_CONTINUATION_GRANT_HOLD_FILE = process.env.BOTMUX_TEST_TRAEX_CONTINUATION_GRANT_HOLD_FILE;
+function traexContinuationGrantHoldActive(): boolean {
+  return !!TRAEX_CONTINUATION_GRANT_HOLD_FILE && existsSync(TRAEX_CONTINUATION_GRANT_HOLD_FILE);
+}
 /**
  * Bounded fallback for an unbounded viewport busy-marker veto. After a defer
  * episode lasts this long WITH the composer visible and the screen frozen, a
@@ -46427,6 +46435,7 @@ function armTraexContinuationGrantWait(): void {
     clearTraexContinuationGrantWait(continuation.execution);
     return;
   }
+  if (traexContinuationGrantHoldActive()) return;
   if (traexContinuationGrantWait?.input === input && traexContinuationGrantWait.physicalId === binding.physicalId) return;
   clearTraexContinuationGrantWait();
   input.traexAutoModelContinuationDeadlineAt ??= Date.now() + TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS;
@@ -47942,10 +47951,12 @@ async function flushPending(): Promise<void> {
         const scope = workerSessionEventScope;
         const binding = scope.currentBinding();
         const recovery = pendingMessages[0]!;
-        recovery.traexAutoModelContinuationDeadlineAt ??= Date.now() + TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS;
-        if (binding && Date.now() >= recovery.traexAutoModelContinuationDeadlineAt) {
-          abandonTraexAutoModelContinuation(continuation, binding.bindingId, 'timeout');
-          continue;
+        if (!traexContinuationGrantHoldActive()) {
+          recovery.traexAutoModelContinuationDeadlineAt ??= Date.now() + TRAEX_AUTO_MODEL_CONTINUATION_GRANT_TIMEOUT_MS;
+          if (binding && Date.now() >= recovery.traexAutoModelContinuationDeadlineAt) {
+            abandonTraexAutoModelContinuation(continuation, binding.bindingId, 'timeout');
+            continue;
+          }
         }
         if (binding && Date.now() - traexContinuationGrantRecheckAt >= 1_000) {
           traexContinuationGrantRecheckAt = Date.now();
