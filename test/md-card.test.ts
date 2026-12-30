@@ -625,6 +625,50 @@ describe('buildCardBodyElements', () => {
         ]);
       });
 
+      it.each([
+        ['bare URL', 'https://example.com/a_b'],
+        ['image syntax', '![alt](https://example.com/a.png)'],
+        ['strong punctuation', '**label:**value'],
+      ])('does not run prose normalization on recovered code: %s', (_label, body) => {
+        const fence = ['```js', body, '```'].join('\n');
+        expect(markdownContents(buildCardBodyElements([
+          '> 1. ```js', `> ${body}`, '> ```',
+        ].join('\n')))).toEqual(['> 1.', fence]);
+        expect(markdownContents(buildCardBodyElements([
+          '1. > 2. ```js', `   > ${body}`, '   > ```',
+        ].join('\n')))).toEqual(['1.', '> 2.', fence]);
+      });
+
+      it('reparses until every exposed numbered fence is separated', () => {
+        const source = [
+          '> 1. ```js', '> a();', '> ```',
+          '> 2. ~~~js', '> b();', '> ~~~',
+        ].join('\n');
+        expect(markdownContents(buildCardBodyElements(source))).toEqual([
+          '> 1.', '```js\na();\n```',
+          '> 2.', '~~~js\nb();\n~~~',
+        ]);
+      });
+
+      it.each([
+        ['top-level quote', [
+          '> 1. ```js', '> a();', '> ```',
+          '> 2. ```js', '> b();', '> ```',
+        ].join('\n'), [
+          '> 1.', '```js\na();\n```', '> 2.', '```js\nb();\n```',
+        ]],
+        ['quote lifted from a list', [
+          '1. > 1. ```js', '   > a();', '   > ```',
+          '   > 2. ```js', '   > b();', '   > ```',
+          '2. next',
+        ].join('\n'), [
+          '1.', '> 1.', '```js\na();\n```',
+          '> 2.', '```js\nb();\n```', '2. next',
+        ]],
+      ] as const)('separates adjacent same-delimiter numbered blocks in a %s', (_label, source, expected) => {
+        expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
+      });
+
       it('dedents quote continuation lines by the outer marker width', () => {
         const source = '12. > first line\n    > second line\n13. next';
         expect(markdownContents(buildCardBodyElements(source))).toEqual([
@@ -637,6 +681,8 @@ describe('buildCardBodyElements', () => {
           ['> 1.', '```js\n```', 'x();', '```py\n```']],
         ['different delimiter run', '> 1. ````js\n> x();\n> ```',
           ['> 1.', '````js\n````', 'x();', '```\n```']],
+        ['different delimiter character', '> 1. ```js\n> x();\n> ~~~',
+          ['> 1.', '```js\n```', 'x();', '~~~\n~~~']],
       ])('does not merge across a %s fence', (_label, source, expected) => {
         expect(markdownContents(buildCardBodyElements(source))).toEqual(expected);
       });

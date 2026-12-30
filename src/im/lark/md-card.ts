@@ -1882,8 +1882,10 @@ export function buildCardBodyElements(
     } catch { /* A JSON fragment inside prose continues through Markdown. */ }
   }
   input = stripCodexCitationMarkers(input);
-  // Recover model-escaped fences first so markdown-it can classify their
-  // contents as code before local-link normalization inspects link tokens.
+  // Recover malformed quoted-list fences before any prose normalizer can
+  // rewrite their future code contents. This also unescapes model-escaped
+  // fences, so local-link normalization sees the repaired block structure.
+  input = repairQuotedListFences(input);
   input = prepareCardMarkdown(input, cwd, localHomeLinkMode);
   // Only sanitize at the rendering boundary: sandbox relay preparation runs
   // before --images uploads resolve img:N placeholders to real image keys.
@@ -1948,19 +1950,36 @@ interface BuildMarkdownElementsOptions {
   liftedQuote?: boolean;
 }
 
+/** A complete fence normally owns its body. An unclosed numbered fence inside
+ *  that body instead identifies the next malformed item: its opening line was
+ *  swallowed before markdown-it could emit a token for it. */
+function hasOpenNumberedListFence(content: string): boolean {
+  const tokens = md.parse(content, {});
+  for (let i = 0; i < tokens.length; i++) {
+    const open = tokens[i];
+    if (open.type !== 'fence' || !open.map || open.map[1] !== open.map[0] + 1) continue;
+    const start = open.map[0];
+    for (let j = i - 1; j >= 0; j--) {
+      const parent = tokens[j];
+      if (parent.nesting !== 1 || parent.map?.[0] !== start) break;
+      if (parent.type === 'list_item_open' && /^\d/.test(parent.info)) return true;
+    }
+  }
+  return false;
+}
+
 /** A quote can repeat its marker without repeating the list's indentation:
  *  "> 2. ```js", "> run()", "> ```". Markdown-it then sees two openers.
  *  Move the first fence below its number only when a bare matching delimiter
- *  follows in the same quote. Reparse so the tail after the closer stays prose. */
+ *  follows in the same quote. Repair one opener per parse so every later token
+ *  map still points at the unmodified source lines. */
 function separateQuotedListFences(lines: string[], tokens: Token[]): boolean {
-  let changed = false;
   for (let i = 0; i < tokens.length; i++) {
     const open = tokens[i];
     if (open.type !== 'fence' || !open.map || open.map[1] !== open.map[0] + 1) continue;
     const line = lines[open.map[0]] ?? '';
-    if (!/^[ \t]*>/.test(line)) continue;
     const marker = leadingListMarker(line, tokens, i);
-    if (!marker || !/\d/.test(marker)) continue;
+    if (!marker?.includes('>') || !/\d/.test(marker)) continue;
     for (let j = i + 1; j < tokens.length; j++) {
       const next = tokens[j];
       if (next.type === 'blockquote_close' || next.type === 'blockquote_open' || next.type === 'list_item_open') break;
@@ -1970,15 +1989,30 @@ function separateQuotedListFences(lines: string[], tokens: Token[]): boolean {
       const closer = lines[from];
       const prefix = closer.slice(0, closer.indexOf(next.markup));
       if (!/^[ \t>]*>[ \t]*$/.test(prefix)) break;
-      // An independently closed fence owns its body, even in this quote.
       const last = lines[to - 1].replace(/^[ \t>]+/, '').trimEnd();
-      if (to > from + 1 && last.startsWith(next.markup) && /^(`+|~+)$/.test(last)) break;
+      if (to > from + 1 && last.startsWith(next.markup) && /^(`+|~+)$/.test(last)
+        && !hasOpenNumberedListFence(next.content)) break;
       lines[open.map[0]] = `${marker}\n${prefix}${line.slice(line.indexOf(open.markup))}`;
-      changed = true;
-      break;
+      return true;
     }
   }
-  return changed;
+  return false;
+}
+
+/** Reparse after every source-line insertion: a repaired fence can expose the
+ *  next malformed opener that was previously hidden inside a fence token. The
+ *  original line count is a strict upper bound on the available openers. */
+function repairQuotedListFences(input: string): string {
+  input = unescapeFenceLines(input);
+  if (!input.includes('>')) return input;
+  const maxRepairs = input.split('\n').length;
+  for (let repair = 0; repair < maxRepairs; repair++) {
+    const tokens = md.parse(input, {});
+    const lines = input.split('\n');
+    if (!separateQuotedListFences(lines, tokens)) break;
+    input = lines.join('\n');
+  }
+  return input;
 }
 
 function buildMarkdownElements(
@@ -1988,13 +2022,8 @@ function buildMarkdownElements(
 ): any[] {
   if (!input) return [];
   input = unescapeFenceLines(input);
-  let tokens = md.parse(input, {});
-  let lines = input.split('\n');
-  if (input.includes('>') && separateQuotedListFences(lines, tokens)) {
-    input = lines.join('\n');
-    tokens = md.parse(input, {});
-    lines = input.split('\n');
-  }
+  const tokens = md.parse(input, {});
+  const lines = input.split('\n');
   const elements: any[] = [];
   const buf: string[] = [];
   // Indexes of buf entries that are code blocks.
