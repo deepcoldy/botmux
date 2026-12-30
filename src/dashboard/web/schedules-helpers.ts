@@ -426,12 +426,12 @@ export function parseChineseScheduleRule(s: string): ParsedChineseScheduleRule |
   m = input.match(/^(\d+)\s*分钟后$/);
   if (m) {
     const n = Number.parseInt(m[1]!, 10);
-    return n > 0 ? { kind: 'once_offset', ms: n * 60_000 } : null;
+    return { kind: 'once_offset', ms: n * 60_000 };
   }
   m = input.match(/^(\d+)\s*小时后$/);
   if (m) {
     const n = Number.parseInt(m[1]!, 10);
-    return n > 0 ? { kind: 'once_offset', ms: n * 3_600_000 } : null;
+    return { kind: 'once_offset', ms: n * 3_600_000 };
   }
   m = input.match(/^明天\s*(.+)$/);
   if (m) {
@@ -491,9 +491,10 @@ function parseWeekdayList(raw: string): number[] | null {
       const start = WEEKDAY_TOKEN_MAP[rangeMatch[1]!];
       const end = WEEKDAY_TOKEN_MAP[rangeMatch[2]!];
       if (start === undefined || end === undefined) return null;
-      // Treat 6-7 (Sat-Sun) or Mon-Sun cleanly; reject inverted numeric ranges like 5-1.
+      // Sunday is 0 at the start of SUN-SAT, but 7 at the end of MON-SUN / FRI-SUN.
       const startOrd = rangeMatch[1] === '7' ? 7 : start;
-      const endOrd = rangeMatch[2] === '7' ? 7 : end;
+      let endOrd = rangeMatch[2] === '7' ? 7 : end;
+      if (rangeMatch[2] === 'sun' && startOrd > 0) endOrd = 7;
       if (startOrd > endOrd) return null;
       for (let d = startOrd; d <= endOrd; d += 1) {
         days.add(d % 7);
@@ -534,7 +535,7 @@ function describeCronFields(parts: readonly string[], locale: 'zh' | 'en'): stri
     const stepMatch = minPart.match(/^\*\/(\d+)$/);
     if (stepMatch) {
       const step = Number.parseInt(stepMatch[1]!, 10);
-      if (step < 1 || step > 60) return null;
+      if (step < 1 || step > 60 || 60 % step !== 0) return null;
       if (step === 1) return locale === 'en' ? 'Every minute' : '每分钟';
       if (step === 60) return locale === 'en' ? 'Every hour' : '每小时';
       return locale === 'en' ? `Every ${step} minutes` : `每 ${step} 分钟`;
@@ -553,7 +554,7 @@ function describeCronFields(parts: readonly string[], locale: 'zh' | 'en'): stri
     if (hourStepMatch) {
       const step = Number.parseInt(hourStepMatch[1]!, 10);
       const fixedMin = parseStrictIntInRange(minPart, 0, 59);
-      if (fixedMin === null || step < 1 || step > 24) return null;
+      if (fixedMin === null || step < 1 || step > 24 || 24 % step !== 0) return null;
       if (step === 1) {
         if (fixedMin === 0) return locale === 'en' ? 'Every hour' : '每小时';
         return locale === 'en' ? `Every hour at :${pad2(fixedMin)}` : `每小时第 ${pad2(fixedMin)} 分`;
@@ -754,6 +755,9 @@ export function previewNextScheduleRuns(
   if (cn) {
     if (cn.kind === 'cron') return runCron(cn.expr);
     if (cn.kind === 'once_offset') {
+      // Preserve the existing empty preview for immediate zero-offset one-shots;
+      // form validation accepts them like the Lark scheduler and the 0m/0h forms.
+      if (cn.ms <= 0) return [];
       const dt = new Date(nowMs + cn.ms);
       return Number.isNaN(dt.getTime()) ? [] : [dt.toISOString()];
     }

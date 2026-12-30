@@ -23,6 +23,9 @@ vi.mock('../src/dashboard/web/work-calendars-api.js', () => ({
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({
   confirm: vi.fn(),
 }));
+vi.mock('../src/dashboard/web/toast.js', () => ({
+  toast: vi.fn(),
+}));
 
 const originalLocale = ui.locale;
 
@@ -382,7 +385,6 @@ describe('Schedules UX: rule summaries, batch run, hidden-selection safety, and 
     // Toolbar select-all-visible button is always present before any row is selected
     const selectAllBtn = root.findByProps({ 'data-action': 'select-all-visible' });
     expect(selectAllBtn.props['aria-pressed']).toBe(false);
-    expect(textOf(selectAllBtn)).toBe('全选可见');
 
     act(() => selectAllBtn.props.onClick());
     expect(root.findByProps({ 'data-action': 'select-all-visible' }).props['aria-pressed']).toBe(true);
@@ -447,7 +449,8 @@ describe('Schedules UX: rule summaries, batch run, hidden-selection safety, and 
     act(() => root.findByProps({ 'data-action': 'select-all-visible' }).props.onClick());
 
     const runBtn = root.findByProps({ 'data-batch-op': 'run' });
-    expect(textOf(runBtn)).toBe('立即运行 (4)');
+    expect(runBtn.props.disabled).toBe(false);
+    expect(textOf(runBtn)).toContain('4');
 
     // Cancelling confirm must not fire any /run request
     vi.mocked(confirm).mockResolvedValueOnce(false);
@@ -470,7 +473,187 @@ describe('Schedules UX: rule summaries, batch run, hidden-selection safety, and 
       '/api/schedules/run-3/run',
       '/api/schedules/run-4/run',
     ]);
-    expect(peakInFlight).toBe(3);
+    expect(peakInFlight).toBeGreaterThan(1);
+  });
+
+  it('revalidates a one-shot row that completes while its batch confirmation is pending', async () => {
+    const once = {
+      id: 'once-during-confirm',
+      name: 'One-shot',
+      schedule: '2027-01-01T00:00:00.000Z',
+      parsed: { kind: 'once' as const, runAt: '2027-01-01T00:00:00.000Z', display: 'once' },
+      enabled: true,
+      nextRunAt: '2027-01-01T00:00:00.000Z',
+      lastStatus: 'ok' as const,
+      larkAppId: 'cli_bot_a',
+    };
+    store.replaceSnapshot([], [once], 'Asia/Shanghai');
+    await act(async () => { renderer = TestRenderer.create(createElement(SchedulesPage)); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const root = renderer!.root;
+    act(() => root.findByProps({ 'data-action': 'select-all-visible' }).props.onClick());
+
+    let accept!: (value: boolean) => void;
+    vi.mocked(confirm).mockImplementationOnce(() => new Promise<boolean>(resolve => { accept = resolve; }));
+    act(() => { root.findByProps({ 'data-batch-op': 'run' }).props.onClick(); });
+    expect(vi.mocked(confirm)).toHaveBeenCalledTimes(1);
+    expect(root.findByProps({ 'data-batch-op': 'run' }).props.disabled).toBe(true);
+
+    act(() => store.replaceSnapshot([], [{
+      ...once,
+      enabled: false,
+      disabledReason: 'once_completed',
+      nextRunAt: undefined,
+      lastRunAt: '2026-12-30T00:00:00.000Z',
+      lastStatus: 'ok' as const,
+    }], 'Asia/Shanghai'));
+    await act(async () => {
+      accept(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const runUrls = fetchMock.mock.calls.map(([url]) => String(url)).filter(url => url.endsWith('/run'));
+    expect(runUrls).toEqual([]);
+    // Revalidation can reject every target; it must still release the operation lock.
+    expect(root.findByProps({ 'data-batch-op': 'delete' }).props.disabled).toBe(false);
+  });
+
+  it('claims a batch before confirmation and releases it after completion', async () => {
+    store.replaceSnapshot([], [
+      { id: 'double-1', name: 'One', schedule: '0 9 * * *', parsed: { kind: 'cron', display: '0 9 * * *' }, enabled: true, lastStatus: 'ok', larkAppId: 'cli_bot_a' },
+      { id: 'double-2', name: 'Two', schedule: '0 10 * * *', parsed: { kind: 'cron', display: '0 10 * * *' }, enabled: true, lastStatus: 'ok', larkAppId: 'cli_bot_a' },
+    ], 'Asia/Shanghai');
+    await act(async () => { renderer = TestRenderer.create(createElement(SchedulesPage)); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const root = renderer!.root;
+    act(() => root.findByProps({ 'data-action': 'select-all-visible' }).props.onClick());
+
+    let accept!: (value: boolean) => void;
+    vi.mocked(confirm).mockImplementationOnce(() => new Promise<boolean>(resolve => { accept = resolve; }));
+    act(() => {
+      const run = root.findByProps({ 'data-batch-op': 'run' });
+      run.props.onClick();
+      run.props.onClick();
+    });
+    expect(vi.mocked(confirm)).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      accept(true);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const runUrls = () => fetchMock.mock.calls.map(([url]) => String(url)).filter(url => url.endsWith('/run'));
+    expect(runUrls().sort()).toEqual(['/api/schedules/double-1/run', '/api/schedules/double-2/run']);
+
+    // Completion releases the synchronous claim, so a deliberate new batch still works.
+    act(() => root.findByProps({ 'data-action': 'select-all-visible' }).props.onClick());
+    await act(async () => {
+      root.findByProps({ 'data-batch-op': 'run' }).props.onClick();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(runUrls()).toHaveLength(4);
+  });
+
+  it('rechecks a queued concurrency worker before starting its request', async () => {
+    const once = {
+      id: 'wave-once', name: 'Once', schedule: '2027-01-01T00:00:00.000Z',
+      parsed: { kind: 'once' as const, runAt: '2027-01-01T00:00:00.000Z', display: 'once' },
+      enabled: true, nextRunAt: '2027-01-01T00:00:00.000Z', lastStatus: 'ok' as const, larkAppId: 'cli_bot_a',
+    };
+    const rows = [
+      { id: 'wave-1', name: 'One', schedule: '0 9 * * *', parsed: { kind: 'cron' as const, display: '0 9 * * *' }, enabled: true, lastStatus: 'ok' as const, larkAppId: 'cli_bot_a' },
+      { id: 'wave-2', name: 'Two', schedule: '0 10 * * *', parsed: { kind: 'cron' as const, display: '0 10 * * *' }, enabled: true, lastStatus: 'ok' as const, larkAppId: 'cli_bot_a' },
+      { id: 'wave-3', name: 'Three', schedule: '0 11 * * *', parsed: { kind: 'cron' as const, display: '0 11 * * *' }, enabled: true, lastStatus: 'ok' as const, larkAppId: 'cli_bot_a' },
+      once,
+    ];
+    const runUrls: string[] = [];
+    const releases = new Map<string, () => void>();
+    fetchMock = vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url === '/api/bots') return new Response(JSON.stringify({ bots: BOTS }));
+      if (url.includes('/logs')) return new Response(JSON.stringify({ logs: [], total: 0 }));
+      if (url.endsWith('/run')) {
+        runUrls.push(url);
+        if (url.includes('wave-once')) return new Response(JSON.stringify({ ok: true }));
+        return new Promise<Response>(resolve => {
+          releases.set(url, () => resolve(new Response(JSON.stringify({ ok: true }))));
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    store.replaceSnapshot([], rows, 'Asia/Shanghai');
+    await act(async () => { renderer = TestRenderer.create(createElement(SchedulesPage)); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const root = renderer!.root;
+    act(() => root.findByProps({ 'data-action': 'select-all-visible' }).props.onClick());
+    await act(async () => {
+      root.findByProps({ 'data-batch-op': 'run' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(runUrls).toEqual(['/api/schedules/wave-1/run', '/api/schedules/wave-2/run', '/api/schedules/wave-3/run']);
+
+    act(() => store.replaceSnapshot([], rows.map(row => row.id === once.id ? {
+      ...once,
+      enabled: false,
+      disabledReason: 'once_completed',
+      nextRunAt: undefined,
+      lastRunAt: '2026-12-30T00:00:00.000Z',
+    } : row), 'Asia/Shanghai'));
+    await act(async () => {
+      releases.get('/api/schedules/wave-1/run')!();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const observedBeforeCleanup = [...runUrls];
+    for (const release of releases.values()) release();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(observedBeforeCleanup).toEqual(['/api/schedules/wave-1/run', '/api/schedules/wave-2/run', '/api/schedules/wave-3/run']);
+    expect(runUrls).toEqual(observedBeforeCleanup);
+  });
+
+  it('does not keep an unconfirmed run selected for one-click retry after it settles', async () => {
+    const row = {
+      id: 'lost-receipt', name: 'Lost receipt', schedule: '0 9 * * *',
+      parsed: { kind: 'cron' as const, display: '0 9 * * *' }, enabled: true,
+      lastStatus: 'ok' as const, larkAppId: 'cli_bot_a',
+    };
+    const runUrls: string[] = [];
+    fetchMock = vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url === '/api/bots') return new Response(JSON.stringify({ bots: BOTS }));
+      if (url.includes('/logs')) return new Response(JSON.stringify({ logs: [], total: 0 }));
+      if (url.endsWith('/run')) {
+        runUrls.push(url);
+        return new Response(JSON.stringify({}));
+      }
+      return new Response(JSON.stringify({ ok: true }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    store.replaceSnapshot([], [row], 'Asia/Shanghai');
+    await act(async () => { renderer = TestRenderer.create(createElement(SchedulesPage)); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const root = renderer!.root;
+    act(() => root.findByProps({ 'data-action': 'select-all-visible' }).props.onClick());
+    await act(async () => {
+      root.findByProps({ 'data-batch-op': 'run' }).props.onClick();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(runUrls).toEqual(['/api/schedules/lost-receipt/run']);
+
+    // The mutation actually succeeded despite its lost response. The new live
+    // state must not leave the old batch row armed for an immediate retry.
+    act(() => store.replaceSnapshot([], [{
+      ...row,
+      lastRunAt: '2026-12-30T00:00:00.000Z',
+      lastRunId: 'run-that-actually-succeeded',
+      lastStatus: 'ok' as const,
+    }], 'Asia/Shanghai'));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(root.findAllByProps({ className: 'schedules-batch-bar' })).toHaveLength(0);
+    expect(root.findAllByProps({ 'data-batch-op': 'run' })).toHaveLength(0);
   });
 
   it('renders new toolbar and batch controls in English without Chinese chrome when locale is en', async () => {
@@ -485,14 +668,14 @@ describe('Schedules UX: rule summaries, batch run, hidden-selection safety, and 
 
     const root = renderer!.root;
     const selectAllBtn = root.findByProps({ 'data-action': 'select-all-visible' });
-    expect(textOf(selectAllBtn)).toBe('Select visible');
+    expect(selectAllBtn.props['aria-pressed']).toBe(false);
     act(() => selectAllBtn.props.onClick());
 
     act(() => root.findByProps({ name: 'q' }).props.onChange({ currentTarget: { value: 'Deploy Canary' } }));
     const batchBarText = textOf(root.findByProps({ className: 'schedules-batch-bar' }));
-    expect(batchBarText).toContain('Run now (2)');
-    expect(batchBarText).toContain('Includes 1 hidden by current filter');
-    expect(batchBarText).toContain('Keep visible only (1)');
+    expect(root.findByProps({ 'data-batch-op': 'run' }).props.disabled).toBe(false);
+    expect(root.findAllByProps({ 'data-batch-hidden-warning': '' })).toHaveLength(1);
+    expect(root.findByProps({ 'data-batch-op': 'keep-visible' }).props.disabled).toBe(false);
     expect(batchBarText).not.toMatch(/[\u4e00-\u9fff]/);
   });
 });

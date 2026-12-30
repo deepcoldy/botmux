@@ -157,6 +157,18 @@ function selectionKey(s: ScheduleRow): string {
   return s.wecom ? `${s.id}:${s.wecom.revision}` : s.id;
 }
 
+/** Resolve the latest safe form of a confirmed run target. This check is used
+ * both after the confirmation and at every concurrency worker start: a queued
+ * worker must not dispatch a one-shot that completed while earlier waves ran. */
+function refreshBatchRunTarget(
+  target: ScheduleRow,
+  latestRows: readonly ScheduleRow[],
+): ScheduleRow | undefined {
+  const latest = latestRows.find(row => row.id === target.id);
+  if (!latest || selectionKey(latest) !== selectionKey(target)) return undefined;
+  return filterBatchRunnableSchedules([latest]).runnable[0];
+}
+
 function readScheduleLogs(s: ScheduleRow, limit: number, offset: number, signal: AbortSignal): Promise<Response> {
   if (s.wecom) return postWecomSchedule(s.wecom.connectionId, { action: 'logs', id: s.wecom.taskId, limit, offset }, signal);
   return fetch(`/api/schedules/${encodeURIComponent(s.id)}/logs?limit=${limit}&offset=${offset}`, { signal });
@@ -1848,6 +1860,9 @@ export function SchedulesPage() {
   const logTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
+  const batchInFlightRef = useRef(false);
+  const scheduleRowsRef = useRef(scheduleRows);
+  scheduleRowsRef.current = scheduleRows;
 
   useEffect(() => {
     fetch('/api/bots')
@@ -2055,7 +2070,9 @@ export function SchedulesPage() {
   }
 
   async function handleBatchAction(op: 'run' | 'resume' | 'pause' | 'delete'): Promise<void> {
-    if (batchBusy) return;
+    // State rendering is asynchronous; claim synchronously before any confirmation
+    // await so a second activation cannot queue another batch with the same rows.
+    if (batchInFlightRef.current) return;
     let targets: ScheduleRow[];
     let skippedRunCount = 0;
     if (op === 'run') {
@@ -2071,41 +2088,65 @@ export function SchedulesPage() {
     }
     if (targets.length === 0) return;
 
-    if (op === 'run') {
-      const visibleKeySet = new Set(visibleSelectionKeys);
-      const hiddenTargetCount = targets.filter(s => !visibleKeySet.has(selectionKey(s))).length;
-      const ok = await confirm({
-        title: uxCopy.batchRunTitle,
-        message: uxCopy.batchRunConfirm(targets.length, skippedRunCount, hiddenTargetCount),
-        confirmLabel: uxCopy.batchRunConfirmLabel,
-        cancelLabel: tr('schedules.form.cancel'),
-      });
-      if (!ok) return;
-    } else if (op === 'delete') {
-      const ok = await confirm({
-        title: tr('schedules.batch.deleteTitle'),
-        message: tr('schedules.batch.deleteConfirm', { count: targets.length }),
-        danger: true,
-        confirmLabel: tr('schedules.batch.delete'),
-      });
-      if (!ok) return;
-    }
-
+    batchInFlightRef.current = true;
     setBatchBusy(true);
+    let attempted = false;
     try {
+      if (op === 'run') {
+        const visibleKeySet = new Set(visibleSelectionKeys);
+        const hiddenTargetCount = targets.filter(s => !visibleKeySet.has(selectionKey(s))).length;
+        const ok = await confirm({
+          title: uxCopy.batchRunTitle,
+          message: uxCopy.batchRunConfirm(targets.length, skippedRunCount, hiddenTargetCount),
+          confirmLabel: uxCopy.batchRunConfirmLabel,
+          cancelLabel: tr('schedules.form.cancel'),
+        });
+        if (!ok) return;
+
+        // The confirmation can span a natural fire, settlement, or a WeCom edit.
+        // Re-read every target and repeat the safety filter before the first request.
+        // A changed WeCom revision needs an explicit re-selection; do not silently
+        // run the replacement definition. An unchanged key still picks up the newest
+        // expectedRevision / expectedLastRunId for the gateway's stale-run checks.
+        targets = targets.flatMap(target => {
+          const latest = refreshBatchRunTarget(target, scheduleRowsRef.current);
+          return latest ? [latest] : [];
+        });
+        if (targets.length === 0) return;
+      } else if (op === 'delete') {
+        const ok = await confirm({
+          title: tr('schedules.batch.deleteTitle'),
+          message: tr('schedules.batch.deleteConfirm', { count: targets.length }),
+          danger: true,
+          confirmLabel: tr('schedules.batch.delete'),
+        });
+        if (!ok) return;
+      }
+
       const executeOne = async (s: ScheduleRow) => {
+        let target = s;
+        if (op === 'run') {
+          // A concurrency worker can wait behind earlier slow requests. Recheck at
+          // its actual start, not only at the beginning of the whole batch.
+          const latest = refreshBatchRunTarget(s, scheduleRowsRef.current);
+          if (!latest) return { id: selectionKey(s), kind: 'skipped' as const };
+          target = latest;
+        }
         try {
-          const response = await changeSchedule(s, op);
+          const response = await changeSchedule(target, op);
           const receipt = await readScheduleMutationReceipt(response);
-          return { id: selectionKey(s), kind: receipt.kind };
+          return { id: selectionKey(target), kind: receipt.kind };
         } catch {
-          return { id: selectionKey(s), kind: 'unconfirmed' as const };
+          return { id: selectionKey(target), kind: 'unconfirmed' as const };
         }
       };
+      attempted = true;
       const settled = op === 'run'
         ? await runWithConcurrency(targets, BATCH_RUN_CONCURRENCY, executeOne)
         : await Promise.all(targets.map(executeOne));
-      const summary = summarizeBatchOutcome(settled);
+      // A worker skipped by the latest-state guard never produced a mutation
+      // receipt and must not be counted as either success or failure.
+      const summary = summarizeBatchOutcome(settled.flatMap(r => r.kind === 'skipped' ? [] : [r]));
       if (summary.rejected === 0 && summary.unconfirmed === 0) {
         toast(tr('schedules.batch.doneAll', { count: summary.confirmed }), { kind: 'success' });
         setSelectedIds(new Set());
@@ -2114,16 +2155,23 @@ export function SchedulesPage() {
           confirmed: summary.confirmed,
           failed: summary.rejected + summary.unconfirmed,
         }), { kind: summary.confirmed > 0 ? 'warning' : 'error' });
-        // Keep only non-confirmed items selected for easy retry.
-        const confirmedIds = new Set(settled.filter(r => r.kind === 'confirmed').map(r => r.id));
+        if (summary.unconfirmed > 0) {
+          toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        }
+        // Only definite rejections stay selected for one-click retry. An
+        // unconfirmed Lark run may already have executed and settled; keeping it
+        // selected would let the next batch mint a fresh run after a lost reply.
+        // Worker-side skips are likewise resolved against the latest live row.
+        const resolvedIds = new Set(settled.filter(r => r.kind !== 'rejected').map(r => r.id));
         setSelectedIds(current => {
           const next = new Set(current);
-          for (const id of confirmedIds) next.delete(id);
+          for (const id of resolvedIds) next.delete(id);
           return next;
         });
       }
     } finally {
-      if (targets.some(s => s.wecom)) void wecom.refresh();
+      if (attempted && targets.some(s => s.wecom)) void wecom.refresh();
+      batchInFlightRef.current = false;
       setBatchBusy(false);
     }
   }

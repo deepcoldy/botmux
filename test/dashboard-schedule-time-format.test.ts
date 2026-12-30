@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { computeNextRun, parseSchedule } from '../src/core/scheduler.js';
 import { formatScheduleNext } from '../src/dashboard/web/overview-page.js';
-import { previewNextScheduleRuns } from '../src/dashboard/web/schedules-helpers.js';
-import { fmtScheduleDate } from '../src/dashboard/web/schedules-page.js';
+import { describeScheduleRule, previewNextScheduleRuns } from '../src/dashboard/web/schedules-helpers.js';
+import { checkSchedule, fmtScheduleDate } from '../src/dashboard/web/schedules-page.js';
 
 // #5110: 守护进程下发的时区名在 WKWebView 较小的 ICU 表上可能无法识别，
 // toLocaleString 会在渲染期抛 RangeError 并打掉整个总览页。这里钉住降级行为。
@@ -84,6 +84,44 @@ describe('Chinese clock phrase parity between previewNextScheduleRuns and schedu
     expect(previewNextScheduleRuns('0小时后', 5, 'Asia/Shanghai', now)).toEqual([]);
     expect(previewNextScheduleRuns('99999999d', 5, 'Asia/Shanghai', now)).toEqual([]);
     expect(previewNextScheduleRuns('every 99999999d', 5, 'Asia/Shanghai', now)).toEqual([]);
+  });
+
+  it.each(['0分钟后', '0小时后', '0m', '0h'])('accepts %s as the same immediate one-shot in form and Lark scheduler', input => {
+    const now = Date.parse('2026-12-07T00:00:00.000Z');
+    const tr = ((key: string) => key) as Parameters<typeof checkSchedule>[1];
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(now));
+      expect(parseSchedule(input)).toMatchObject({ kind: 'once', runAt: new Date(now).toISOString() });
+      expect(checkSchedule(input, tr, 'Asia/Shanghai').ok).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('Cron step summaries across field boundaries', () => {
+  it.each([
+    {
+      rule: '*/7 * * * *',
+      now: '2026-12-30T10:56:00.000Z',
+      expected: ['2026-12-30T11:00:00.000Z', '2026-12-30T11:07:00.000Z'],
+    },
+    {
+      rule: '0 */5 * * *',
+      now: '2026-12-30T12:00:00.000Z',
+      expected: ['2026-12-30T16:00:00.000Z', '2026-12-30T21:00:00.000Z'],
+    },
+  ])('does not promise a fixed elapsed interval for $rule', ({ rule, now, expected }) => {
+    expect(describeScheduleRule(rule, 'zh')).toBeNull();
+    expect(describeScheduleRule(rule, 'en')).toBeNull();
+    expect(previewNextScheduleRuns(rule, 2, 'Asia/Shanghai', Date.parse(now))).toEqual(expected);
+  });
+
+  it.each(['5-0', '6-0', '1-0', '7-0'])('keeps Croner-rejected numeric range %s unsummarized', range => {
+    const rule = `0 9 * * ${range}`;
+    expect(describeScheduleRule(rule, 'zh')).toBeNull();
+    expect(previewNextScheduleRuns(rule, 2, 'Asia/Shanghai', Date.parse('2026-12-30T00:00:00.000Z'))).toEqual([]);
   });
 });
 
