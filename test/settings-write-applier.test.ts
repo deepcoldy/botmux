@@ -1777,11 +1777,17 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
     for (const inboundTransport of ['plugin', 'auto', 'platform']) {
       expect((await write(inboundTransport)).ok).toBe(true);
-      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, inboundTransport });
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({
+        ...original,
+        inboundTransport,
+        // Explicit plugin ingress disables native group polling and advances
+        // its independent generation so an old cursor cannot resume later.
+        ...(inboundTransport === 'plugin' ? { nativeGroupEpoch: 1 } : {}),
+      });
     }
     const reset = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: { ...original, inboundTransport: 'plugin' } }) });
     expect((await applySettingsWrite({ personalSubstitute: { inboundTransport: null } }, reset)).ok).toBe(true);
-    expect(composedLockedBlock(reset, 'personalSubstitute')).toEqual(original);
+    expect(composedLockedBlock(reset, 'personalSubstitute')).toEqual({ ...original, nativeGroupEpoch: 1 });
   });
 
   it('requires fresh consent on enabling tiered access and changing its single target', async () => {
@@ -1969,6 +1975,21 @@ describe('applySettingsWrite — personalSubstitute', () => {
       else expect(saved?.nativeGroupEpoch).toBe(100);
       expect(saved?.nativeP2pEpoch).toBe(77);
     }
+  });
+
+  it('ignores null deletion for server-managed native activation epochs', async () => {
+    const current = {
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      targets: [{ openId: 'ou_owner' }], enableDm: false, enableGroup: true,
+      nativeP2pEpoch: 77, nativeGroupEpoch: 100,
+    };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: current }) });
+    expect((await applySettingsWrite({ personalSubstitute: {
+      nativeP2pEpoch: null, nativeGroupEpoch: null, customPrompt: 'unrelated edit',
+    } }, deps)).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject({
+      nativeP2pEpoch: 77, nativeGroupEpoch: 100, customPrompt: 'unrelated edit',
+    });
   });
 
   it('keeps the native P2P epoch stable across async validation and locked recomposition', async () => {

@@ -5790,6 +5790,7 @@ async function prepareSubstituteModeAdmission(
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
         if (evidence.chatType !== 'group' || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
             || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
+            || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
             || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
             || evidence.sender.senderType !== 'user' || evidence.sender.isSelf) {
           return 'personal_native_group_changed';

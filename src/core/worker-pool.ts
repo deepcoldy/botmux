@@ -32110,12 +32110,13 @@ export function nativeGroupReadContext(ds: DaemonSession): { ownerOpenId: string
     .at(-1)?.substituteOwnerPolicy;
   const pendingOwner = ds.pendingSubstituteTrigger?.personalEvidence?.bridge?.nativeGroup === true
     ? ds.pendingSubstituteTrigger.target.openId : undefined;
+  const scope = ds.scope ?? ds.session.scope;
   return {
-    // An empty value is deliberate fail-closed evidence: the worker must not
-    // fall back to Bot APIs when a legacy/corrupt native row lacks its owner.
+    // Empty owner/topic values are deliberate fail-closed evidence: the worker
+    // must not widen a malformed native thread into a chat read or Bot fallback.
     ownerOpenId: pendingOwner ?? latestPolicy?.personalOwner?.openId
       ?? ds.session.nativeGroupOwnerOpenId ?? '',
-    ...(ds.session.larkThreadId ? { threadId: ds.session.larkThreadId } : {}),
+    ...(scope === 'chat' ? {} : { threadId: ds.session.larkThreadId ?? '' }),
   };
 }
 

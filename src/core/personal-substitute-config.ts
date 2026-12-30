@@ -103,9 +103,10 @@ export function personalSubstituteNativeP2pActive(
  * is deliberately no second feature switch: group reads activate only where
  * owner delivery already uses the centralized send_as_user grant. */
 export function personalSubstituteNativeGroupActive(
-  config: Pick<PersonalSubstituteGlobalConfig, 'enabled' | 'enableGroup' | 'transport'> | undefined,
+  config: Pick<PersonalSubstituteGlobalConfig, 'enabled' | 'enableGroup' | 'transport' | 'inboundTransport'> | undefined,
 ): boolean {
   return config?.enabled === true && config.enableGroup !== false
+    && config.inboundTransport !== 'plugin'
     && personalSubstituteTransport(config) === 'platform';
 }
 

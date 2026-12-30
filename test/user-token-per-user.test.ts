@@ -556,6 +556,56 @@ describe('handleCallbackUrl — attribution must be proven, never assumed', () =
     expect(saved.onDemandScopes).not.toContain('im:message.send_as_user');
   });
 
+  it('refuses a restricted-flow downgrade for a different forwarded-link clicker', async () => {
+    const original = tokenFor({
+      appId: APP, brand: 'feishu', openId: BOB,
+      scope: 'offline_access im:message.send_as_user im:message.group_msg:get_as_user',
+      onDemandScopes: ['im:message.send_as_user', 'im:message.group_msg:get_as_user'],
+    });
+    files.set(perUserPath(APP, BOB), original);
+    const mod = await fresh();
+    const { authUrl } = mod.generateAuthUrl(
+      APP, 'sec', 'feishu', ['im:message.group_msg:get_as_user'], ALICE,
+      undefined, undefined, { excludeScopes: ['im:message.send_as_user'] },
+    );
+    const requested = new URL(authUrl).searchParams.get('scope')!;
+    const state = new URL(authUrl).searchParams.get('state')!;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('/oauth/token')
+      ? { ok: true, json: async () => ({
+        access_token: 'NEW_BOB', refresh_token: 'RT', token_type: 'Bearer',
+        expires_in: 7200, refresh_token_expires_in: 604800, scope: requested,
+      }) }
+      : { ok: true, status: 200, json: async () => ({ code: 0, data: { open_id: BOB } }) }));
+    const msg = await mod.handleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
+    expect(msg).toContain('避免覆盖后降权');
+    expect(files.get(perUserPath(APP, BOB))).toBe(original);
+  });
+
+  it('refuses to exclude a grant acquired after the restricted link was issued', async () => {
+    const mod = await fresh();
+    const { authUrl } = mod.generateAuthUrl(
+      APP, 'sec', 'feishu', ['im:message.group_msg:get_as_user'], ALICE,
+      undefined, undefined, { excludeScopes: ['im:message.send_as_user'] },
+    );
+    const requested = new URL(authUrl).searchParams.get('scope')!;
+    const state = new URL(authUrl).searchParams.get('state')!;
+    const original = tokenFor({
+      appId: APP, brand: 'feishu', openId: ALICE,
+      scope: 'offline_access im:message.send_as_user im:message.group_msg:get_as_user',
+      onDemandScopes: ['im:message.send_as_user', 'im:message.group_msg:get_as_user'],
+    });
+    files.set(perUserPath(APP, ALICE), original);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('/oauth/token')
+      ? { ok: true, json: async () => ({
+        access_token: 'NEW_ALICE', refresh_token: 'RT', token_type: 'Bearer',
+        expires_in: 7200, refresh_token_expires_in: 604800, scope: requested,
+      }) }
+      : { ok: true, status: 200, json: async () => ({ code: 0, data: { open_id: ALICE } }) }));
+    const msg = await mod.handleCallbackUrl(`http://127.0.0.1:9768/callback?code=abc&state=${state}`);
+    expect(msg).toContain('避免覆盖后降权');
+    expect(files.get(perUserPath(APP, ALICE))).toBe(original);
+  });
+
   it('records an explicit /login --scope im:resource and keeps requesting it afterwards', async () => {
     const mod = await fresh();
     const { authUrl } = mod.generateAuthUrl(APP, 'sec', 'feishu', ['im:resource'], ALICE);

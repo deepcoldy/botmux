@@ -270,6 +270,8 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     const { ctx } = await deliver(
       groupMessage(COLLEAGUE),
       { nativeGroup: true, self: { openId: OWNER } },
+      // Native group is deliberately unavailable on the explicit plugin lane.
+      { inboundTransport: undefined },
     );
     expect(ctx.nativeGroupSubstituteInbound).toBe(true);
     expect(ctx.botReadOnly).toMatchObject({ active: true, readOnly: true, lane: 'read-only' });

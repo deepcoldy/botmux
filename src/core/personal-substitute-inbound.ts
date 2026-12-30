@@ -36,6 +36,7 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 import { planPersonalReplyForAdmission, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
+import { isNativeTopicId } from './native-topic-id.js';
 import { personalSubstituteInboundRoute, pluginInboundPolicy, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
 import {
   botReadOnlySessionRoutingAnchor,
@@ -542,6 +543,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
   if (!resolvedChatId || !resolvedMessageId) {
     return { ok: false, reason: 'invalid_identity' };
   }
+  // Native topic reads require a provider-native omt_ container. Root/parent
+  // evidence alone can route a reply, but it must never widen later tools to chat.
+  if (input.nativeGroup === true && message.chatMode === 'topic' && !isNativeTopicId(message.threadId)) {
+    return { ok: false, reason: 'unverified_thread' };
+  }
 
   const chatIds = [...new Set([openChatId, providerChatId, preferredChatId]
     .filter((chatId): chatId is string => !!chatId))];
@@ -825,7 +831,7 @@ export function createPersonalSubstituteInboundDelivery(
       if (message.chatType !== 'group' || (message.chatMode !== 'group' && message.chatMode !== 'topic')
           || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
           || !personalSubstituteNativeP2pOwner({ targets: mode.targets })
-          || message.sender.senderType !== 'user' || message.sender.isSelf) return;
+          || message.sender.senderType !== 'user') return;
     } else if (personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) !== 'plugin') return;
     // Native P2P owns the internal DM lane when active. Peer-attested external
     // DMs stay on the authenticated generic bridge: native evidence is internal-only.
@@ -884,6 +890,13 @@ export function createPersonalSubstituteInboundDelivery(
         const logChatId = nonEmptyId(message.openChatId) ?? nonEmptyId(message.providerChatId) ?? nonEmptyId(message.chatId) ?? '';
         log.info(`[personal-substitute:${options.larkAppId}] ${admission.reason} chat=${logChatId}`);
       }
+      return;
+    }
+
+    if (nativeGroup && message.sender.isSelf) {
+      // Echo, owner presence and pause/resume have already been evaluated above.
+      // Owner speech is observation only in a native group, never an execution.
+      admission.completeClaim('ignored');
       return;
     }
 

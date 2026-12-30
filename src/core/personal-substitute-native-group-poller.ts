@@ -694,10 +694,10 @@ export class PersonalSubstituteNativeGroupPoller {
             this.options.larkAppId, active.owner.openId, chat.chatId, converted.messageId,
           );
           try {
-            // Owner and Bot messages are settled locally with zero daemon/LLM
-            // work. This is also the final self-/peer-loop barrier before the
-            // ordinary personal admission gate evaluates human questions.
-            if (converted.message.sender.senderType === 'user' && !converted.message.sender.isSelf) {
+            // Owner user messages must reach the existing echo/presence/pause
+            // admission gate, which never constructs an execution turn for them.
+            // Bot messages are still settled locally with zero daemon/LLM work.
+            if (converted.message.sender.senderType === 'user') {
               await abortableNativeGroupDelivery(() => this.options.deliver(converted.message, {
                 nativeGroup: true,
                 self: {
@@ -777,9 +777,12 @@ export class PersonalSubstituteNativeGroupPoller {
         && this.now() - cached.checkedAtMs < 15_000) return cached.ready;
     let ready = false;
     try {
+      const bot = this.bot();
+      const platformUrl = bot.larkTransport?.mode === 'hosted' && bot.larkTransport.platformUrl
+        ? bot.larkTransport.platformUrl : undefined;
       const probe = await (this.options.probeCapabilities ?? probeLarkCapabilities)({
         ...(active.owner.unionId ? { unionId: active.owner.unionId } : {}),
-      }, { signal });
+      }, { signal, ...(platformUrl ? { platformUrl } : {}) });
       ready = ownerSendReady(probe);
     } catch (error) {
       if (signal.aborted) throw error;

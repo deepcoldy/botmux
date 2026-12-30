@@ -1167,6 +1167,9 @@ export async function applySettingsWrite(
         merged.nativeGroupEpoch = nextPersonalSubstituteNativeGroupEpoch(currentBlock.nativeGroupEpoch);
       }
       for (const [key, value] of Object.entries(incoming)) {
+        // Managed activation generations are restored/advanced above from the
+        // latest locked block. A form null is not authority to reset cursors.
+        if (key === 'nativeP2pEpoch' || key === 'nativeGroupEpoch') continue;
         if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
             || key === 'customPrompt') && value === '')) {
           delete merged[key];
