@@ -1190,4 +1190,16 @@ describe('PR #5499 review fixes: notice delivery confirmation and resume flag', 
     // for the new identity simply ignores the stale marker.
     expect(markers().some(f => f.startsWith('cot1'))).toBe(true);
   });
+
+  it('clears the create-pending orphan marker on explicit Feishu business rejection', async () => {
+    intercept = req => {
+      if (req.method !== 'POST') return;
+      return Promise.resolve({ code: 10011, msg: 'request rejected' });
+    };
+    const ds = makeDs();
+    update(ds, 'rejected create');
+    await flush();
+    await flush();
+    expect(markers()).toEqual([]);
+  });
 });

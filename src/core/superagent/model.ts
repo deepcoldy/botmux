@@ -147,6 +147,8 @@ export interface SuperAgentTicket {
   status: SuperAgentTicketStatus;
   originChatId: string;
   originMessageId?: string;
+  /** 发起路由时所处的原话题根消息 ID（话题群 / 线程入口），用于 relay 回传到原发起话题。 */
+  originRootMessageId?: string;
   ownerOpenId?: string;
   workerAppId?: string;
   workerChatId?: string;
@@ -187,6 +189,8 @@ export interface SuperAgentRoutingEvent {
   sourcePreview?: string;
   parentMessageId?: string;
   rootMessageId?: string;
+  /** 已确认属于话题群话题根的锚点；普通群引用 root 不写入此字段。 */
+  originRootMessageId?: string;
   path: SuperAgentRoutingPath;
   ticketId?: string;
   targetAppId?: string;

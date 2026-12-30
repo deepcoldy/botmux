@@ -17,7 +17,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { bytedcliTurnHome, renderIdentityWrapper, writeSessionIdentity } from '../src/core/cli-identity.js';
+import { bytedcliTurnHome, installIdentityWrapper, sessionIdentityBinDir, writeSessionIdentity } from '../src/core/cli-identity.js';
 import { ensureMeegoStore } from '../src/services/bytedcli-home.js';
 import { ensureSessionTempDir } from '../src/core/session-temp.js';
 
@@ -103,8 +103,7 @@ const botmuxCalls = () => existsSync(botmuxLog()) ? readFileSync(botmuxLog(), 'u
 /** A session whose current turn acts for `openId` (single storage model). */
 function session(id: string, openId: string | undefined): string {
   ensureSessionTempDir(dataDir(), id);
-  const wrapper = join(dir, `wrapper-${id}`);
-  writeFileSync(wrapper, renderIdentityWrapper('bytedcli', realCli, 'single'));
+  const wrapper = installIdentityWrapper(sessionIdentityBinDir(dataDir(), id), 'bytedcli', realCli, 'single')!;
   writeSessionIdentity(dataDir(), id, { tool: 'bytedcli', cloudJwt: 'jwt', ...(openId ? { openId, meegoHome: ensureMeegoStore(openId) } : {}) }, 'single');
   return wrapper;
 }
@@ -390,8 +389,7 @@ describe('the Meego tenant the call runs under is the one botmux logs in', () =>
 describe('bytedcli not authorized', () => {
   function denied(id: string, message: string): string {
     ensureSessionTempDir(dataDir(), id);
-    const wrapper = join(dir, `wrapper-${id}`);
-    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', realCli, 'single'));
+    const wrapper = installIdentityWrapper(sessionIdentityBinDir(dataDir(), id), 'bytedcli', realCli, 'single')!;
     writeSessionIdentity(dataDir(), id, { tool: 'bytedcli', mode: 'denied', message }, 'single');
     return wrapper;
   }

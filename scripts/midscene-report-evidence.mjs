@@ -36,12 +36,12 @@ export function testRunDump(html) {
 
 function reportArtifactPath(root, candidate) {
   if (typeof candidate !== 'string' || !candidate || path.isAbsolute(candidate)) {
-    throw new Error('Midscene report artifact path must be relative');
+    throw new ReportArtifactEscapeError('Midscene report artifact path must be relative');
   }
   const resolved = path.resolve(root, candidate);
   const relative = path.relative(root, resolved);
   if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new Error('Midscene report artifact path escapes the report directory');
+    throw new ReportArtifactEscapeError('Midscene report artifact path escapes the report directory');
   }
   return resolved;
 }
@@ -142,37 +142,67 @@ function scriptAttributes(source) {
   return attributes;
 }
 
-async function reportData(html, reportFile) {
+/**
+ * Load group executions without reading screenshot bytes or the separate runner
+ * summary.
+ *
+ * `tolerateErrors` is for the local dashboard, which lists partially written
+ * reports and keeps the groups it can parse. The publication path (reportData)
+ * leaves it false: a corrupt dump still rejects the whole report so the pages
+ * builder skips it instead of publishing cases without evidence. Path
+ * containment failures always propagate, even in tolerate mode.
+ */
+export async function loadReportDumps(html, reportFile, { tolerateErrors = false } = {}) {
   const dumps = [];
+  const parseErrors = [];
   for (const match of html.matchAll(
     /<script\s+([^>]*\btype=["']midscene_web_dump["'][^>]*)>\s*(\{[\s\S]*?)<\/script>/g,
   )) {
-    const attributes = scriptAttributes(match[1]);
-    dumps.push({
-      reportId:
-        attributes.get('data-report-id') ??
-        attributes.get('data-group-id') ??
-        null,
-      dump: JSON.parse(normalizeJsonControlCharacters(match[2].trim())),
-    });
+    try {
+      const attributes = scriptAttributes(match[1]);
+      dumps.push({
+        reportId:
+          attributes.get('data-report-id') ??
+          attributes.get('data-group-id') ??
+          null,
+        dump: JSON.parse(normalizeJsonControlCharacters(match[2].trim())),
+      });
+    } catch (error) {
+      parseErrors.push(error);
+    }
   }
 
   // Directory mode stores the same dump objects in report.json's group files
   // instead of inline script tags. Preserve each group's reportId so step deep
   // links resolve to the same execution evidence as inline reports.
-  if (dumps.length === 0) {
+  let manifest = null;
+  if (dumps.length === 0 && reportFile) {
     const external = await externalReportManifest(reportFile);
-    for (const group of external?.manifest?.groups ?? []) {
+    manifest = external?.manifest ?? null;
+    for (const group of manifest?.groups ?? []) {
       const reportId = group?.attributes?.['data-report-id']
         ?? group?.attributes?.['data-group-id']
         ?? group?.id
         ?? null;
       for (const file of group?.dumps ?? []) {
-        dumps.push({ reportId, dump: await readReportJson(external.root, file) });
+        try {
+          dumps.push({ reportId, dump: await readReportJson(external.root, file) });
+        } catch (error) {
+          // A symlink/escape is a security boundary, not a corrupt group: fail
+          // closed for every caller.
+          if (error instanceof ReportArtifactEscapeError) throw error;
+          parseErrors.push(error);
+        }
       }
     }
   }
 
+  if (!tolerateErrors && parseErrors.length > 0) throw parseErrors[0];
+  return { dumps, manifest, parseErrors };
+}
+
+async function reportData(html, reportFile) {
+  const { dumps } = await loadReportDumps(html, reportFile);
   const images = new Map();
   for (const match of html.matchAll(
     /<script\s+type=["']midscene-image["']\s+data-id=["']([^"']+)["'][^>]*>\s*data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)\s*<\/script>/g,
