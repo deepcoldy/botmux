@@ -1,6 +1,6 @@
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import type { DaemonSession } from './types.js';
-import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, ReplyTargetsPrunedRecord, Session, TurnParticipant } from '../types.js';
+import type { CodexAppDeliverySink, FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, ReplyTargetsPrunedRecord, Session, TurnParticipant } from '../types.js';
 import { clearStreamingCardPostSlots } from './streaming-card-post-slot.js';
 
 /** Merge participants by open_id, keeping the richest label (a later entry can
@@ -867,7 +867,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; deliverySink?: CodexAppDeliverySink; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -882,6 +882,7 @@ export function beginReplyTargetTurn(
     quoteOnly: opts?.quoteOnly,
   });
   const exactContexts = { ...(ds.session.turnReplyContexts ?? {}) };
+  const priorReplyContext = exactContexts[turnId];
   // Re-insertion keeps the newest turn at the end for deterministic bounding.
   delete exactContexts[turnId];
   const normalizedSenderOpenId = typeof opts?.senderOpenId === 'string' && opts.senderOpenId.trim()
@@ -918,8 +919,27 @@ export function beginReplyTargetTurn(
     && (!opts?.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
       || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew),
   );
+  const deliverySink: CodexAppDeliverySink = opts?.deliverySink
+    ?? (ds.pendingWaitPromises?.has(turnId)
+      ? 'http_wait'
+      : ds.asyncTriggerResults?.has(turnId)
+        ? 'http_async'
+        : ds.suppressedFinalOutputTurns?.has(turnId)
+          ? 'suppressed'
+          : 'lark');
   exactContexts[turnId] = {
     target: exactTarget,
+    deliverySink,
+    ...(priorReplyContext?.deliverySink === deliverySink
+      && priorReplyContext.deliverySinkAttempt !== undefined
+      ? { deliverySinkAttempt: priorReplyContext.deliverySinkAttempt }
+      : {}),
+    ...(priorReplyContext?.deliverySinkByAttempt
+      ? { deliverySinkByAttempt: structuredClone(priorReplyContext.deliverySinkByAttempt) }
+      : {}),
+    ...(priorReplyContext?.deliverySinkOrder
+      ? { deliverySinkOrder: [...priorReplyContext.deliverySinkOrder] }
+      : {}),
     ...(freezeRequesterIdentity
       ? {
           ...(normalizedSenderOpenId ? { requesterOpenId: normalizedSenderOpenId } : {}),
@@ -1170,6 +1190,20 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
     for (const [turnId, context] of Object.entries(ds.session.turnReplyContexts)) {
       contexts[turnId] = {
         target,
+        ...(context.deliverySink
+          ? {
+              deliverySink: context.deliverySink,
+              ...(context.deliverySinkAttempt !== undefined
+                ? { deliverySinkAttempt: context.deliverySinkAttempt }
+                : {}),
+            }
+          : {}),
+        ...(context.deliverySinkByAttempt
+          ? { deliverySinkByAttempt: structuredClone(context.deliverySinkByAttempt) }
+          : {}),
+        ...(context.deliverySinkOrder
+          ? { deliverySinkOrder: [...context.deliverySinkOrder] }
+          : {}),
         ...(context.replyTargetSenderOpenId
           ? { replyTargetSenderOpenId: context.replyTargetSenderOpenId }
           : {}),

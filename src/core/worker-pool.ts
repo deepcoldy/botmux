@@ -513,7 +513,7 @@ import {
 import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError } from '../im/lark/api-gate.js';
-import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
+import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, recordTurnDeliverySink, restoreTurnDeliverySink, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard, snapshotTurnDeliverySink, syncTurnDeliverySinkFromLedger } from './turn-absorption.js';
 import {
   codexAppSupersededHeadMatchesSuccessor,
   frozenReplyContextForTurnOrigin,
@@ -27311,7 +27311,9 @@ function acceptCodexAppDispatch(
   const effectiveCliId = sessionCliId(ds, botCfg);
   if (!isCodexAppCliId(effectiveCliId) || !turnId) return undefined;
   const dispatchId = randomUUID();
+  const deliverySink = codexAppDeliverySinkForTurn(ds, turnId, dispatchAttempt);
   const priorLedger = ds.session.codexAppDispatchLedger;
+  const priorReplySink = snapshotTurnDeliverySink(ds, turnId);
   ds.session.codexAppDispatchLedger = appendAcceptedCodexAppDispatch(
     ds.session.codexAppDispatchLedger ?? [],
     {
@@ -27333,7 +27335,7 @@ function acceptCodexAppDispatch(
         ? { replyTargetSenderIsBot: payload.replyTargetSenderIsBot }
         : {}),
       ...(payload.crossChatOrigin ? { crossChatOrigin: payload.crossChatOrigin } : {}),
-      deliverySink: codexAppDeliverySinkForTurn(ds, turnId, dispatchAttempt),
+      deliverySink,
       ...codexAppSteerFields(payload),
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       ...(payload.linkRefMode ? { linkRefMode: payload.linkRefMode } : {}),
@@ -27346,11 +27348,13 @@ function acceptCodexAppDispatch(
       ...(vcMeetingImTurnOrigin ? { vcMeetingImTurnOrigin } : {}),
     },
   );
+  recordTurnDeliverySink(ds, turnId, deliverySink, dispatchAttempt);
   if (opts.persist !== false) {
     try {
       sessionStore.updateSession(ds.session);
     } catch (err) {
       ds.session.codexAppDispatchLedger = priorLedger;
+      restoreTurnDeliverySink(ds, turnId, priorReplySink);
       throw err;
     }
   }
@@ -27371,8 +27375,10 @@ function rollbackAcceptedCodexAppDispatch(
   });
   if (!cancelled.ok) return false;
   const priorLedger = ds.session.codexAppDispatchLedger;
+  const priorReplySink = snapshotTurnDeliverySink(ds, turnId);
   ds.session.codexAppDispatchLedger = cancelled.ledger;
   try {
+    syncTurnDeliverySinkFromLedger(ds, turnId, { dispatchAttempt, previousLedger: priorLedger });
     sessionStore.updateSession(ds.session);
     if (!hasUnsettledCodexAppDispatch(ds.session.codexAppDispatchLedger)) {
       void Promise.resolve(callbacks?.onCodexAppLedgerDrained?.(ds)).catch(err => {
@@ -27384,6 +27390,7 @@ function rollbackAcceptedCodexAppDispatch(
     }
   } catch {
     ds.session.codexAppDispatchLedger = priorLedger;
+    restoreTurnDeliverySink(ds, turnId, priorReplySink);
     return false;
   }
   return true;
@@ -27649,35 +27656,51 @@ function rollbackWorkerForkPreInit(
   const exactActivationTurnId = ds.session.queuedActivationTurnId;
   const exactActivationDispatchAttempt = ds.session.queuedActivationDispatchAttempt;
   const exactActivationResume = ds.session.queuedActivationResume;
-  let changed = false;
-  if (acceptedDispatch) {
-    const cancelled = cancelCodexAppDispatch(
-      ds.session.codexAppDispatchLedger ?? [],
-      acceptedDispatch,
-    );
-    if (!cancelled.ok) {
-      throw new Error(`failed to cancel pre-init Codex App dispatch: ${cancelled.error}`);
+  const priorCodexLedger = ds.session.codexAppDispatchLedger;
+  const priorReplySink = acceptedDispatch
+    ? snapshotTurnDeliverySink(ds, acceptedDispatch.turnId)
+    : undefined;
+  try {
+    let changed = false;
+    if (acceptedDispatch) {
+      const cancelled = cancelCodexAppDispatch(
+        ds.session.codexAppDispatchLedger ?? [],
+        acceptedDispatch,
+      );
+      if (!cancelled.ok) {
+        throw new Error(`failed to cancel pre-init Codex App dispatch: ${cancelled.error}`);
+      }
+      ds.session.codexAppDispatchLedger = cancelled.ledger;
+      syncTurnDeliverySinkFromLedger(ds, acceptedDispatch.turnId, {
+        ...acceptedDispatch,
+        previousLedger: priorCodexLedger,
+      });
+      changed = true;
     }
-    ds.session.codexAppDispatchLedger = cancelled.ledger;
-    changed = true;
+    if (queuedSnapshot) {
+      ds.session.queued = queuedSnapshot.queued;
+      restoreQueuedActivationJournal(ds.session, queuedSnapshot);
+      // The activation may have folded a triggering group reply into the final
+      // init payload. Retain that exact retry body even though the in-flight
+      // marker/token are rolled back with the fenced child.
+      ds.session.queuedActivationPending = undefined;
+      ds.session.queuedActivationToken = undefined;
+      ds.session.queuedActivationLocalRejection = undefined;
+      ds.session.queuedActivationInput = exactActivationInput;
+      ds.session.queuedActivationTurnId = exactActivationTurnId;
+      ds.session.queuedActivationDispatchAttempt = exactActivationDispatchAttempt;
+      ds.session.queuedActivationResume = exactActivationResume;
+      ds.initialStartPending = queuedSnapshot.initialStartPending;
+      changed = true;
+    }
+    if (changed) sessionStore.updateSession(ds.session);
+  } catch (error) {
+    if (acceptedDispatch) {
+      ds.session.codexAppDispatchLedger = priorCodexLedger;
+      restoreTurnDeliverySink(ds, acceptedDispatch.turnId, priorReplySink!);
+    }
+    throw error;
   }
-  if (queuedSnapshot) {
-    ds.session.queued = queuedSnapshot.queued;
-    restoreQueuedActivationJournal(ds.session, queuedSnapshot);
-    // The activation may have folded a triggering group reply into the final
-    // init payload. Retain that exact retry body even though the in-flight
-    // marker/token are rolled back with the fenced child.
-    ds.session.queuedActivationPending = undefined;
-    ds.session.queuedActivationToken = undefined;
-    ds.session.queuedActivationLocalRejection = undefined;
-    ds.session.queuedActivationInput = exactActivationInput;
-    ds.session.queuedActivationTurnId = exactActivationTurnId;
-    ds.session.queuedActivationDispatchAttempt = exactActivationDispatchAttempt;
-    ds.session.queuedActivationResume = exactActivationResume;
-    ds.initialStartPending = queuedSnapshot.initialStartPending;
-    changed = true;
-  }
-  if (changed) sessionStore.updateSession(ds.session);
 }
 
 function effectiveActiveSilentScheduleStatus(ds: DaemonSession): string | undefined {
@@ -30287,6 +30310,10 @@ export function promoteQueuedActivationTail(
     restoreQueuedActivationJournal(ds.session, priorJournal);
     ds.session.queuedActivationTail = priorTail;
     ds.session.codexAppDispatchLedger = priorLedger;
+    syncTurnDeliverySinkFromLedger(ds, head.turnId, {
+      dispatchAttempt: head.dispatchAttempt,
+      previousLedger: priorLedger,
+    });
     ds.pendingPrompt = priorPendingPrompt;
     ds.pendingPromptEnqueuedAt = priorPendingPromptEnqueuedAt;
     ds.initialStartPending = priorInitialStartPending;
