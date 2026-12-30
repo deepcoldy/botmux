@@ -2353,6 +2353,8 @@ export interface PersonalSubstituteTurnEvidence {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
     prefixedRequest?: true;
+    /** External native-group prefix evidence; external turns stay read-only. */
+    externalPrefixedRequest?: true;
     unprefixedRequest?: true;
     /** Native intake observed this exact self question before the plugin did. */
     selfPresence?: { at: number; previous?: number };

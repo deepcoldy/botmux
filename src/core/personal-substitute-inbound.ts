@@ -1029,14 +1029,26 @@ export function createPersonalSubstituteInboundDelivery(
       const deliveryTargetMentioned = mentionsBridgeTarget(
         mode, message, directBotMention, unprefixedRequest,
       );
-      const prefixedRequest = mode.personalSubstitute.transport === 'platform'
+      const internalPrefixedRequest = mode.personalSubstitute.transport === 'platform'
         && admission.gate.explicitPrefix && !!prefix?.text
-        && (message.isExternal === false
-          || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true))
+        && message.isExternal === false
         && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
         && (!nativeGroup || deliveryTargetMentioned)
         && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
+      const externalNativePrefixedRequest = nativeGroup === true
+        && message.isExternal === true
+        && mode.personalSubstitute.allowExternal === true
+        && admission.gate.explicitPrefix && !!prefix?.text
+        && !message.forwarded && !message.hasAttachments
+        && message.sender.senderType === 'user'
+        && deliveryTargetMentioned;
+      const prefixedRequest = internalPrefixedRequest
+        || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true
+          && admission.gate.explicitPrefix && !!prefix?.text
+          && !message.forwarded && !message.hasAttachments
+          && message.sender.senderType === 'user')
+        || externalNativePrefixedRequest;
       const verifiedRequest = prefixedRequest || unprefixedRequest;
       const reactionPluginId = verifiedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
@@ -1098,6 +1110,7 @@ export function createPersonalSubstituteInboundDelivery(
           bridge: {
             ...bridgeGateEvidence(message, gateText),
             ...(prefixedRequest ? { prefixedRequest: true as const } : {}),
+            ...(externalNativePrefixedRequest ? { externalPrefixedRequest: true as const } : {}),
             ...(unprefixedRequest ? { unprefixedRequest: true as const } : {}),
             ...(admission.selfPresence ? { selfPresence: admission.selfPresence } : {}),
             ...(reactionPluginId ? { reactionPluginId } : {}),

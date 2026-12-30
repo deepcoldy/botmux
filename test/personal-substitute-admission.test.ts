@@ -583,6 +583,46 @@ describe('native group owner self-trigger revalidation', () => {
     expect(result.rejection).toBeUndefined();
   });
 
+  it('covers a secondary owner alias when prefix policy drifts', async () => {
+    const trigger = nativeGroupTrigger(
+      { senderType: 'user' as const, openId: 'ou_owner_a', userId: 'owner-user', isSelf: false },
+      { prefixedRequest: true },
+    );
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        groupRequirePrefix: false,
+        triggerPrefixes: ['/other'],
+        targets: [
+          { openId: 'ou_owner_a' },
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBe('personal_policy_changed');
+  });
+
+  it('accepts explicitly allowed external native-group prefix evidence read-only', async () => {
+    const trigger = nativeGroupTrigger(owner, {
+      external: true,
+      externalPrefixedRequest: true,
+    });
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        allowExternal: true,
+        chatScope: 'allowlist',
+        chats: ['oc_chat'],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(trigger.sessionLane).toBe('read-only');
+  });
+
   it('rejects native group prefixed owner requests without a verified mention', async () => {
     const trigger = nativeGroupTrigger(owner, { prefixedRequest: true });
     trigger.personalEvidence!.targetMentioned = false;

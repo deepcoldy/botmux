@@ -5841,6 +5841,11 @@ async function prepareSubstituteModeAdmission(
       if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
         return 'personal_gate_target_changed';
       }
+      const ownerIdentityConflict = personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender);
+      const ownerMatchesTarget = personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidence.sender);
+      const externalNativePrefixAllowed = source?.externalPrefixedRequest === true
+        && source?.external === true
+        && mode.personalSubstitute.allowExternal === true;
       if (nativeP2p) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
         if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
@@ -5849,9 +5854,9 @@ async function prepareSubstituteModeAdmission(
       }
       if (nativeGroup) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        const ownerIdentityConflict = personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender);
-        const ownerMatchesTarget = personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidence.sender);
-        const ownerWithoutPrefix = ownerMatchesTarget && source?.prefixedRequest !== true;
+        const ownerWithoutPrefix = ownerMatchesTarget
+          && source?.prefixedRequest !== true
+          && !externalNativePrefixAllowed;
         const nativeGroupRejected = evidence.chatType !== 'group'
             || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
             || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
@@ -5905,7 +5910,8 @@ async function prepareSubstituteModeAdmission(
       if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
       // The native-group owner exemption above trusts the ingress-verified
       // prefix evidence; require the live gate to still see that prefix.
-      if (nativeGroup && evidence.sender.isSelf && source?.prefixedRequest === true
+      if (nativeGroup && ownerMatchesTarget
+          && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
           && !decision.explicitPrefix) {
         return 'personal_policy_changed';
       }

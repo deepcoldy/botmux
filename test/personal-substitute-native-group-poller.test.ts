@@ -1128,6 +1128,18 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
+  it('does not execute an app-only sender even when sender_type claims user', async () => {
+    const raw = restMessage('om_probe_app_only_guest', '/bot hi');
+    raw.sender = { id: 'cli_app', id_type: 'app_id', sender_type: 'user' };
+    const { store, handled, poller } = await startWith([raw]);
+    try {
+      await settled(store, ['om_probe_app_only_guest']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('does not treat a non-first target owner with a plain message as executable', async () => {
     const raw = restMessage('om_alternate_owner_plain', 'hello');
     raw.sender = { sender_type: 'user', sender_id: { user_id: 'u_b' } };

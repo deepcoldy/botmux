@@ -620,6 +620,13 @@ describe('native private-Bot P2P adaptive polling', () => {
         sender_id: { open_id: 'ou_owner' },
       },
     };
+    const items = [
+      item,
+      {
+        ...rawMessage('om_app_only_sender', NOW + 2, '/ai hello', 'ou_owner', true),
+        sender: { id: 'cli_app', id_type: 'app_id', sender_type: 'user' },
+      },
+    ];
     const get = vi.fn(async (urlText: string) => {
       const url = new URL(urlText);
       if (url.pathname.endsWith('/chats')) {
@@ -627,16 +634,17 @@ describe('native private-Bot P2P adaptive polling', () => {
           items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false,
         } } };
       }
-      return { status: 200, json: { code: 0, data: { items: [item], has_more: false } } };
+      return { status: 200, json: { code: 0, data: { items, has_more: false } } };
     });
     const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
       delivered.push(message);
     }));
     poller.start();
     try {
-      await eventually(() => expect(delivered).toHaveLength(1));
+      await eventually(() => expect(delivered).toHaveLength(2));
       expect(delivered[0]!.sender).not.toMatchObject({ isSelf: true, openId: 'ou_owner' });
       expect(delivered[0]!.sender.senderType).toBe('unknown');
+      expect(delivered[1]!.sender.senderType).toBe('unknown');
     } finally {
       await poller.stop();
     }

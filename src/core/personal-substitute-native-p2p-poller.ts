@@ -212,10 +212,9 @@ function senderIdentity(raw: Record<string, unknown>): {
     nonEmptyString(sender.appId),
     ...(restIdType === 'app_id' && restId ? [restId] : []),
   ].filter((value): value is string => !!value);
-  const hasHumanId = !!(nestedIds.openId || nestedIds.userId || nestedIds.unionId || restKey);
-  // An app identity and a human identity in one sender payload are ambiguous
-  // and must not establish owner (or guest) authority.
-  if (appIds.length > 0 && hasHumanId) return undefined;
+  // Any explicit app identity is not a human sender. App/human combinations
+  // are ambiguous and must not establish owner/guest authority either.
+  if (appIds.length > 0) return undefined;
   // A REST id without a recognized namespace, or a contradictory WS/REST pair,
   // is never promoted to owner/guest authority.
   if (restId && (!restIdType || (restIdType !== 'app_id' && !restKey))) return undefined;
