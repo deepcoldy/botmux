@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -44,7 +44,11 @@ import {
   type DispatchLaunchPrepareRequestV1,
 } from '../src/core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from '../src/core/dispatch-launch-operation-store.js';
-import { createDispatchLaunchTargetCoordinator } from '../src/core/dispatch-launch-target.js';
+import {
+  createDispatchLaunchTargetCoordinator,
+  DispatchLaunchCapacityUnavailableError,
+  type DispatchLaunchSessionEvidence,
+} from '../src/core/dispatch-launch-target.js';
 import {
   hasCapacityForLiveWorker,
   reclaimIdleWorkersForLiveCapAfterTurnDrain,
@@ -164,6 +168,8 @@ function createHarness(input: {
   resolveChatType?: () => Promise<'group' | 'p2p' | undefined>;
   onEnsureRoot?: () => Promise<string>;
   onEnsureWorker?: (sessionId: string) => Promise<{ kickoffTurnId: string; workerGeneration: number }>;
+  inspectLaunchSession?: (operation: import('../src/core/dispatch-launch-contract.js').DispatchLaunchOperationV1) => DispatchLaunchSessionEvidence;
+  cancelSession?: (dispatchId: string, sessionId?: string) => Promise<boolean | void>;
 }) {
   const initialConfig = {
     larkAppId: input.appId,
@@ -187,7 +193,9 @@ function createHarness(input: {
     quota: vi.fn(async () => ({ allow: true })),
     root: vi.fn(async () => (input.onEnsureRoot ? input.onEnsureRoot() : `om_root_${++sessionCounter}`)),
     session: vi.fn(async () => ({ sessionId: `launched-${++sessionCounter}` })),
-    cancelSession: vi.fn(async () => {}),
+    cancelSession: vi.fn(async (dispatchId: string, sessionId?: string) => (
+      input.cancelSession ? input.cancelSession(dispatchId, sessionId) : true
+    )),
     ensureLaunchCapacity: vi.fn(async (capInput?: { excludeSessionId?: string }) => {
       const result = await reclaimIdleWorkersForLiveCapAfterTurnDrain(input.appId, input.sessions, {
         get maxLiveWorkers() { return getBot(input.appId).config.maxLiveWorkers; },
@@ -228,6 +236,7 @@ function createHarness(input: {
     resolveIdentity: () => TEST_IDENTITY,
     resolveWorkingDir: () => '/repo',
     resolveChatType: input.resolveChatType ?? (async () => 'group'),
+    isCapacityUnlimited: () => (getBot(input.appId).config.maxLiveWorkers ?? 30) <= 0,
     capacityAvailable: (capInput) => hasCapacityForLiveWorker(input.sessions, {
       maxLiveWorkers: getBot(input.appId).config.maxLiveWorkers,
       reservedSlots: capInput?.reservedSlots,
@@ -237,6 +246,7 @@ function createHarness(input: {
       now: nowRef.value,
     }),
     ensureLaunchCapacity: effects.ensureLaunchCapacity,
+    ...(input.inspectLaunchSession ? { inspectLaunchSession: input.inspectLaunchSession } : {}),
     resolveSourceOpenId: async () => 'ou_source',
     authorizeTalk: () => ({ allowed: true, reason: 'chatGrant', quotaKey: 'chat:oc_chat:ou_source', grantChatId: 'oc_chat' }),
     consumeQuotaOnce: effects.quota,
@@ -247,7 +257,7 @@ function createHarness(input: {
     verifyDirectBinding: () => true,
   });
 
-  return { coordinator, operationStore, admissionStore, effects, initialConfig, nowRef };
+  return { coordinator, operationStore, admissionStore, effects, initialConfig, nowRef, dataDir };
 }
 
 beforeEach(() => {
@@ -635,5 +645,124 @@ describe('dispatch launch idle worker reclaim and live maxLiveWorkers', () => {
     const req2 = makePrepareRequest(appId, '2');
     expect(await coordinator.prepare(req2, { sourceProofVerified: true }))
       .toMatchObject({ ok: true, operation: { state: 'prepared' } });
+  });
+
+  it('fails closed when reservation batch scan throws and skips disk scans when maxLiveWorkers <= 0', async () => {
+    const appId = 'cli_DlScanFailClosed';
+    const busy = makeSession(appId, 'busy', { screenStatus: 'working' });
+    const idle = makeSession(appId, 'idle', { screenStatus: 'idle' });
+    const sessions = new Map<string, DaemonSession>([['busy', busy], ['idle', idle]]);
+    const { coordinator, admissionStore, operationStore, initialConfig } = createHarness({
+      appId,
+      initialMaxLiveWorkers: 2,
+      sessions,
+    });
+
+    // Whole admission batch unreadable -> fail-closed with CAPACITY_UNAVAILABLE (do NOT assume 0 reservations).
+    const listAuthSpy = vi.spyOn(admissionStore, 'listAuthorized').mockImplementation(() => {
+      throw new Error('EIO reading admission directory');
+    });
+    expect(await coordinator.prepare(makePrepareRequest(appId, '1'), { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'CAPACITY_UNAVAILABLE' });
+    listAuthSpy.mockRestore();
+
+    // Whole operation batch unreadable -> fail-closed with CAPACITY_UNAVAILABLE.
+    const listRecSpy = vi.spyOn(operationStore, 'listRecoverable').mockImplementation(() => {
+      throw new Error('EIO reading operation directory');
+    });
+    expect(await coordinator.prepare(makePrepareRequest(appId, '2'), { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'CAPACITY_UNAVAILABLE' });
+    listRecSpy.mockRestore();
+
+    // Unlimited cap (maxLiveWorkers <= 0) -> skip BOTH reservation directory scans completely.
+    hotReloadBotConfigSnapshot(appId, { ...initialConfig, maxLiveWorkers: 0 });
+    const authScan = vi.spyOn(admissionStore, 'listAuthorized');
+    const opScan = vi.spyOn(operationStore, 'listRecoverable');
+    expect(await coordinator.prepare(makePrepareRequest(appId, '3'), { sourceProofVerified: true }))
+      .toMatchObject({ ok: true, operation: { state: 'prepared' } });
+    expect(authScan).not.toHaveBeenCalled();
+    expect(opScan).not.toHaveBeenCalled();
+  });
+
+  it('isolates a single corrupt admission json file on disk while preserving other valid reservations', async () => {
+    const appId = 'cli_DlCorruptAdmissionFile';
+    const busy = makeSession(appId, 'busy', { screenStatus: 'working' });
+    const idle = makeSession(appId, 'idle', { screenStatus: 'idle' });
+    const sessions = new Map<string, DaemonSession>([['busy', busy], ['idle', idle]]);
+    const { coordinator, admissionStore, dataDir } = createHarness({
+      appId,
+      initialMaxLiveWorkers: 2,
+      sessions,
+    });
+
+    // Valid reservation consumes the 1 reclaimable slot.
+    expect(await coordinator.prepare(makePrepareRequest(appId, '1'), { sourceProofVerified: true }))
+      .toMatchObject({ ok: true, operation: { state: 'prepared' } });
+
+    // Plant a corrupt receipt JSON next to the valid receipt.
+    const { createHash } = await import('node:crypto');
+    const ownerHash = createHash('sha256').update(appId).digest('hex');
+    writeFileSync(join(dataDir, 'dispatch-launch', 'admissions', ownerHash, `dl_${'e'.repeat(32)}.json`), '{corrupt');
+
+    // listAuthorized skips the corrupt file and still retains the valid reservation -> next prepare sees 1 reserved slot and is rejected.
+    expect(admissionStore.listAuthorized()).toHaveLength(1);
+    expect(await coordinator.prepare(makePrepareRequest(appId, '2'), { sourceProofVerified: true }))
+      .toMatchObject({ ok: false, errorCode: 'CAPACITY_UNAVAILABLE' });
+  });
+
+  it('distinguishes unstarted orphan sessions from already-started cold sessions and preserves retry on cleanup failure', async () => {
+    const appId = 'cli_DlSessionEvidence';
+    const busy1 = makeSession(appId, 'busy-1', { screenStatus: 'working' });
+    const busy2 = makeSession(appId, 'busy-2', { screenStatus: 'working' });
+    const sessions = new Map<string, DaemonSession>([['busy-1', busy1], ['busy-2', busy2]]);
+
+    // Case A: session created before targetSessionId persisted, retry lacks capacity -> unstarted session is closed.
+    let evidence: DispatchLaunchSessionEvidence = { kind: 'unstarted', sessionId: 'orphan-unpersisted' };
+    let cleanupResult = true;
+    const { coordinator, operationStore, effects } = createHarness({
+      appId,
+      initialMaxLiveWorkers: 3,
+      sessions,
+      inspectLaunchSession: () => evidence,
+      cancelSession: async () => cleanupResult,
+      onEnsureWorker: async () => {
+        throw new DispatchLaunchCapacityUnavailableError('cap dropped before fork');
+      },
+    });
+
+    const reqA = makePrepareRequest(appId, 'a');
+    expect(await coordinator.prepare(reqA, { sourceProofVerified: true })).toMatchObject({ ok: true });
+    // Cleanup refused first -> keeps operation in `starting` (retryable) and returns INTERNAL_ERROR.
+    cleanupResult = false;
+    expect(await withBotTurnMutation(appId, () => coordinator.start(makeStartRequest(reqA))))
+      .toMatchObject({ ok: false, errorCode: 'INTERNAL_ERROR' });
+    expect(operationStore.get(reqA.dispatchId)?.state).toBe('starting');
+
+    // Retry once cleanup succeeds -> closes unstarted session and settles to CAPACITY_UNAVAILABLE.
+    cleanupResult = true;
+    expect(await withBotTurnMutation(appId, () => coordinator.start(makeStartRequest(reqA))))
+      .toMatchObject({ ok: true, operation: { state: 'failed', errorCode: 'CAPACITY_UNAVAILABLE' } });
+    expect(effects.cancelSession).toHaveBeenCalledWith(reqA.dispatchId, 'orphan-unpersisted');
+
+    // Case B: already-started session (e.g. forked with workerGeneration=1, then turned cold before checkpoint) -> NEVER closed, reconciled to awaiting_proof.
+    const reqB = makePrepareRequest(appId, 'b');
+    expect(await coordinator.prepare(reqB, { sourceProofVerified: true })).toMatchObject({ ok: true });
+    evidence = { kind: 'started', sessionId: 'cold-started-session', workerGeneration: 1 };
+    effects.cancelSession.mockClear();
+    const resB = await withBotTurnMutation(appId, () => coordinator.start(makeStartRequest(reqB)));
+    expect(resB).toMatchObject({
+      ok: true,
+      operation: { state: 'awaiting_proof', workerGeneration: 1 },
+    });
+    expect(effects.cancelSession).not.toHaveBeenCalled();
+
+    // Case C: started evidence without recoverable positive workerGeneration -> NEVER closed, marked DELIVERY_UNKNOWN.
+    const reqC = makePrepareRequest(appId, 'c');
+    expect(await coordinator.prepare(reqC, { sourceProofVerified: true })).toMatchObject({ ok: true });
+    evidence = { kind: 'started', sessionId: 'started-no-gen' };
+    effects.cancelSession.mockClear();
+    expect(await withBotTurnMutation(appId, () => coordinator.start(makeStartRequest(reqC))))
+      .toMatchObject({ ok: true, operation: { state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' } });
+    expect(effects.cancelSession).not.toHaveBeenCalled();
   });
 });

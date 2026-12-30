@@ -16,8 +16,27 @@ import {
 } from './dispatch-launch-contract.js';
 import type { DispatchLaunchAdmissionStore } from './dispatch-launch-admission-store.js';
 import type { DispatchLaunchOperationStore } from './dispatch-launch-operation-store.js';
+import { logger } from '../utils/logger.js';
 
 export const DISPATCH_LAUNCH_PROVIDER_IDEMPOTENCY_MS = 60 * 60_000;
+
+/**
+ * Typed error thrown by `ensureWorker` when the synchronous pre-fork capacity
+ * fence observes `liveCount >= maxLiveWorkers` (e.g. after a live cap reduction
+ * during async setup) and no eligible idle worker can be safely reclaimed.
+ */
+export class DispatchLaunchCapacityUnavailableError extends Error {
+  constructor(message = 'target has no launch capacity before fork') {
+    super(message);
+    this.name = 'DispatchLaunchCapacityUnavailableError';
+  }
+}
+
+export type DispatchLaunchSessionEvidence =
+  | { kind: 'absent' }
+  | { kind: 'unstarted'; sessionId: string }
+  | { kind: 'started'; sessionId: string; workerGeneration?: number }
+  | { kind: 'conflict'; reason: string };
 
 export interface DispatchLaunchTargetConfig {
   larkAppId: string;
@@ -51,6 +70,11 @@ export interface DispatchLaunchTargetDependencies {
     chatType: 'group' | 'p2p',
   ): Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
   resolveChatType(chatId: string): Promise<'group' | 'p2p' | undefined>;
+  /**
+   * Optional fast-path check indicating live worker cap is disabled (`<= 0`).
+   * When true, `prepare` skips scanning disk reservation stores.
+   */
+  isCapacityUnlimited?(): boolean;
   capacityAvailable(input?: {
     reservedSlots: number;
     reservedSessionIds?: ReadonlyArray<string>;
@@ -62,6 +86,13 @@ export interface DispatchLaunchTargetDependencies {
    * When omitted, `start` falls back to `capacityAvailable`.
    */
   ensureLaunchCapacity?(input?: { excludeSessionId?: string }): Promise<boolean> | boolean;
+  /**
+   * Inspect target session ownership and real runtime evidence by
+   * `dispatchId`, `rootMessageId`, `chatId`, and `targetLarkAppId`. Used before
+   * cancelling on `CAPACITY_UNAVAILABLE` so only provably unstarted sessions
+   * are closed and already-started sessions are recovered or marked unknown.
+   */
+  inspectLaunchSession?(operation: DispatchLaunchOperationV1): DispatchLaunchSessionEvidence;
   resolveSourceOpenId(chatId: string, sourceLarkAppId: string): Promise<string>;
   /** Authorize the target-app-scoped source bot identity only. */
   authorizeTalk(chatId: string, sourceOpenId: string, sourceLarkAppId: string, sourceProofVerified: boolean): {
@@ -96,7 +127,7 @@ export interface DispatchLaunchTargetDependencies {
   }): Promise<{ kickoffTurnId: string; workerGeneration: number }>;
   isLaunchSessionActive?(operation: Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>): boolean;
   onRecoveryError?(dispatchId: string, error: unknown): void;
-  cancelSession?(dispatchId: string, sessionId?: string): Promise<void>;
+  cancelSession?(dispatchId: string, sessionId?: string): Promise<boolean | void>;
 }
 
 export interface DispatchLaunchPrepareAuthority {
@@ -152,49 +183,79 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
    *  reclaim/commit and `forkWorker`. */
   const activeStartReservations = new Set<string>();
 
-  const countReservedLaunchSlots = (excludeDispatchId?: string): {
-    reservedSlots: number;
-    reservedSessionIds: string[];
-  } => {
+  const countReservedLaunchSlots = (excludeDispatchId?: string):
+    | { ok: true; reservedSlots: number; reservedSessionIds: string[] }
+    | { ok: false; reason: string } => {
     const now = deps.now();
     const reservedWithoutSession = new Set<string>();
     const reservedWithSession = new Map<string, string>();
+    let authorizedReceipts: ReturnType<DispatchLaunchAdmissionStore['listAuthorized']>;
     try {
-      for (const receipt of deps.admissionStore.listAuthorized()) {
-        if (receipt.dispatchId === excludeDispatchId) continue;
-        let op: DispatchLaunchOperationV1 | undefined;
-        try { op = deps.operationStore.get(receipt.dispatchId); }
-        catch { continue; }
-        if (!op || terminal(op) || op.state === 'awaiting_proof' || expired(op, now)) continue;
-        if ('targetSessionId' in op && op.targetSessionId) {
-          reservedWithSession.set(receipt.dispatchId, op.targetSessionId);
-        } else {
-          reservedWithoutSession.add(receipt.dispatchId);
-        }
+      authorizedReceipts = deps.admissionStore.listAuthorized();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      logger.warn(`[dispatch-launch] admission reservation scan failed (fail-closed): ${reason}`);
+      return { ok: false, reason };
+    }
+    for (const receipt of authorizedReceipts) {
+      if (receipt.dispatchId === excludeDispatchId) continue;
+      let op: DispatchLaunchOperationV1 | undefined;
+      try { op = deps.operationStore.get(receipt.dispatchId); }
+      catch (error) {
+        logger.warn(
+          `[dispatch-launch] skipping unreadable operation ${receipt.dispatchId} during reservation scan: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+        );
+        continue;
       }
-    } catch { /* isolate unrelated store read errors */ }
+      if (!op || terminal(op) || op.state === 'awaiting_proof' || expired(op, now)) continue;
+      if ('targetSessionId' in op && op.targetSessionId) {
+        reservedWithSession.set(receipt.dispatchId, op.targetSessionId);
+      } else {
+        reservedWithoutSession.add(receipt.dispatchId);
+      }
+    }
     // Committed `starting` operations survive transient errors and daemon
     // restarts until their worker forks or the operation expires/fails.
+    let recoverableOps: ReturnType<DispatchLaunchOperationStore['listRecoverable']>;
     try {
-      for (const op of deps.operationStore.listRecoverable()) {
-        if (op.dispatchId === excludeDispatchId || op.owner !== 'target') continue;
-        if (op.state !== 'starting' || op.workerGeneration || expired(op, now)) continue;
-        if (op.targetSessionId) {
-          reservedWithoutSession.delete(op.dispatchId);
-          reservedWithSession.set(op.dispatchId, op.targetSessionId);
-        } else if (!reservedWithSession.has(op.dispatchId)) {
-          reservedWithoutSession.add(op.dispatchId);
-        }
+      recoverableOps = deps.operationStore.listRecoverable();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      logger.warn(`[dispatch-launch] operation reservation scan failed (fail-closed): ${reason}`);
+      return { ok: false, reason };
+    }
+    for (const op of recoverableOps) {
+      if (op.dispatchId === excludeDispatchId || op.owner !== 'target') continue;
+      if (op.state !== 'starting' || op.workerGeneration || expired(op, now)) continue;
+      if (op.targetSessionId) {
+        reservedWithoutSession.delete(op.dispatchId);
+        reservedWithSession.set(op.dispatchId, op.targetSessionId);
+      } else if (!reservedWithSession.has(op.dispatchId)) {
+        reservedWithoutSession.add(op.dispatchId);
       }
-    } catch { /* isolate unrelated store read errors */ }
+    }
     for (const dispatchId of activeStartReservations) {
       if (dispatchId === excludeDispatchId || reservedWithSession.has(dispatchId)) continue;
       reservedWithoutSession.add(dispatchId);
     }
     return {
+      ok: true,
       reservedSlots: reservedWithoutSession.size,
       reservedSessionIds: [...reservedWithSession.values()],
     };
+  };
+
+  const checkPrepareCapacity = (dispatchId: string): boolean => {
+    if (deps.isCapacityUnlimited?.()) {
+      return deps.capacityAvailable({ reservedSlots: 0 });
+    }
+    const reservation = countReservedLaunchSlots(dispatchId);
+    if (!reservation.ok) return false;
+    return deps.capacityAvailable({
+      reservedSlots: reservation.reservedSlots,
+      reservedSessionIds: reservation.reservedSessionIds,
+    });
   };
 
   const failOperation = (
@@ -336,7 +397,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       return fail('OPERATION_CONFLICT', `admission receipt is already ${existingAdmission.state}`);
     }
 
-    if (!deps.capacityAvailable(countReservedLaunchSlots(request.dispatchId))) {
+    if (!checkPrepareCapacity(request.dispatchId)) {
       failOperation(created, 'CAPACITY_UNAVAILABLE');
       return fail('CAPACITY_UNAVAILABLE', 'target has no launch capacity');
     }
@@ -374,7 +435,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       || latest.state === 'starting' || latest.state === 'awaiting_proof' || terminal(latest))) {
       return { ok: true, operation: latest };
     }
-    if (!deps.capacityAvailable(countReservedLaunchSlots(request.dispatchId))) {
+    if (!checkPrepareCapacity(request.dispatchId)) {
       failOperation(created, 'CAPACITY_UNAVAILABLE');
       return fail('CAPACITY_UNAVAILABLE', 'target has no launch capacity');
     }
@@ -509,12 +570,79 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       }
     }
     const failCapacityUnavailable = async (op: DispatchLaunchOperationV1): Promise<DispatchLaunchTargetResult> => {
+      if (deps.inspectLaunchSession) {
+        const evidence = deps.inspectLaunchSession(op);
+        if (evidence.kind === 'started') {
+          const validGen = typeof evidence.workerGeneration === 'number'
+            && Number.isSafeInteger(evidence.workerGeneration)
+            && evidence.workerGeneration >= 1
+            ? evidence.workerGeneration
+            : undefined;
+          const directGen = op.state === 'starting' && op.directProtocol
+            ? deps.readDirectWorkerGeneration?.({ ...op, targetSessionId: op.targetSessionId ?? evidence.sessionId })
+            : undefined;
+          const settledGen = op.directProtocol ? directGen : validGen;
+          if (op.state === 'starting' && op.rootMessageId && settledGen) {
+            const kickoffTurnId = op.kickoffTurnId ?? (op.directProtocol ? op.rootMessageId : op.sourceTurnId);
+            const reconciled = deps.operationStore.transition({
+              dispatchId: op.dispatchId,
+              expectedState: 'starting',
+              next: {
+                ...op,
+                state: 'awaiting_proof',
+                targetSessionId: op.targetSessionId ?? evidence.sessionId,
+                kickoffTurnId,
+                workerGeneration: settledGen,
+                updatedAt: deps.now().toISOString(),
+              } as DispatchLaunchOperationV1,
+            });
+            return { ok: true, operation: reconciled };
+          }
+          return { ok: true, operation: failOperation(op, 'DELIVERY_UNKNOWN') };
+        }
+        if (evidence.kind === 'conflict') {
+          logger.warn(`[dispatch-launch] refusing session cleanup on capacity failure for ${op.dispatchId}: ${evidence.reason}`);
+          return { ok: true, operation: failOperation(op, 'DELIVERY_UNKNOWN') };
+        }
+        if (evidence.kind === 'unstarted' && deps.cancelSession) {
+          let cleaned: boolean | void;
+          try {
+            cleaned = await deps.cancelSession(op.dispatchId, evidence.sessionId);
+          } catch (error) {
+            logger.warn(
+              `[dispatch-launch] cleanup of unstarted session ${evidence.sessionId} failed for ${op.dispatchId}: `
+              + `${error instanceof Error ? error.message : String(error)}`,
+            );
+            return fail('INTERNAL_ERROR', 'failed to clean up unstarted dispatch launch session');
+          }
+          if (cleaned === false) {
+            logger.warn(`[dispatch-launch] cleanup refused for unstarted session ${evidence.sessionId} (${op.dispatchId}); preserving retry`);
+            return fail('INTERNAL_ERROR', 'failed to clean up unstarted dispatch launch session');
+          }
+        }
+        return { ok: true, operation: failOperation(op, 'CAPACITY_UNAVAILABLE') };
+      }
       if (op.state === 'starting' && op.targetSessionId && deps.cancelSession) {
-        await deps.cancelSession(op.dispatchId, op.targetSessionId);
+        let cleaned: boolean | void;
+        try {
+          cleaned = await deps.cancelSession(op.dispatchId, op.targetSessionId);
+        } catch (error) {
+          logger.warn(
+            `[dispatch-launch] cleanup of session ${op.targetSessionId} failed for ${op.dispatchId}: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return fail('INTERNAL_ERROR', 'failed to clean up unstarted dispatch launch session');
+        }
+        if (cleaned === false) {
+          return fail('INTERNAL_ERROR', 'failed to clean up unstarted dispatch launch session');
+        }
       }
       return { ok: true, operation: failOperation(op, 'CAPACITY_UNAVAILABLE') };
     };
-    const excludeSessionId = 'targetSessionId' in operation ? operation.targetSessionId : undefined;
+    const inspected = operation.state === 'starting' ? deps.inspectLaunchSession?.(operation) : undefined;
+    const excludeSessionId = ('targetSessionId' in operation && operation.targetSessionId)
+      ? operation.targetSessionId
+      : (inspected && (inspected.kind === 'unstarted' || inspected.kind === 'started') ? inspected.sessionId : undefined);
     if (operation.directProtocol) {
       if (!deps.capacityAvailable({ reservedSlots: 0, excludeSessionId })) {
         return failCapacityUnavailable(operation);
@@ -623,6 +751,9 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
             operation: starting, rootMessageId, sessionId: starting.targetSessionId!, sourceOpenId: admission.sourceOpenId,
           });
         } catch (error) {
+          if (error instanceof DispatchLaunchCapacityUnavailableError) {
+            return await failCapacityUnavailable(starting);
+          }
           if (!starting.directProtocol) throw error;
           return { ok: true, operation: settleWorkerAttempt(starting) };
         }

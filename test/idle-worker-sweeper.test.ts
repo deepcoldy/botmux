@@ -2187,6 +2187,54 @@ describe('live-cap capacity check and reclaim for dispatch launch', () => {
     expect(busy.worker).not.toBeNull();
   });
 
+  it('protects freshly accepted input before any CLI terminal and long-running final deliveries past 600s', async () => {
+    // 1. Freshly accepted turn on a CLI that has never reported a turn terminal yet:
+    //    `lastScreenStatus` is still 'idle' and CLI input backlog is empty,
+    //    yet `acceptedInputTurns` is unsettled -> must NOT reclaim or clear it.
+    const acceptedOnly = ds('accepted-unsettled', 'tmux', now - 90 * 60_000);
+    acceptedOnly.workerGeneration = 1;
+    acceptedOnly.acceptedInputTurns = new Map([
+      ['turn-1:1', { workerGeneration: 1, turnId: 'turn-1', phase: 'native-submit', at: now - 1_000 }],
+    ]);
+    acceptedOnly.latestAcceptedInputKey = 'turn-1:1';
+
+    // 2. Final output delivery still in flight even past the legacy 600s grace window:
+    const longDelivery = ds('long-delivery', 'tmux', now - 90 * 60_000);
+    const finishDelivery = beginFinalOutputDelivery(longDelivery, 'turn-long');
+    const pastLegacyGraceNow = Date.now() + 601_000;
+
+    // 3. Enabled idle auto-compact & prompt-cache keepalive must also be protected.
+    const compactArm = ds('compact-arm', 'tmux', now - 90 * 60_000);
+    compactArm.idleAutoCompactArm = { at: now, busy: false };
+    const keepalive = ds('keepalive', 'tmux', now - 90 * 60_000);
+    keepalive.promptCacheKeepalive = { pings: 1, idleSinceAt: now - 60_000 };
+
+    const sessions = new Map<string, any>([
+      ['a', acceptedOnly],
+      ['b', longDelivery],
+      ['c', compactArm],
+      ['d', keepalive],
+    ]);
+
+    try {
+      expect(hasCapacityForLiveWorker(sessions, {
+        maxLiveWorkers: 4, larkAppId: 'cli_test', now: pastLegacyGraceNow,
+      })).toBe(false);
+      const result = await reclaimIdleWorkersForLiveCapAsync(
+        sessions,
+        { maxLiveWorkers: 4, larkAppId: 'cli_test', now: pastLegacyGraceNow },
+        () => Promise.resolve(),
+      );
+      expect(result).toEqual({ available: false, suspended: [] });
+      for (const entry of sessions.values()) {
+        expect(entry.worker).not.toBeNull();
+      }
+      expect(acceptedOnly.acceptedInputTurns.size).toBe(1);
+    } finally {
+      finishDelivery();
+    }
+  });
+
   it('revokes durable primary suspend permission when flush stalls past effect timeout', async () => {
     const appId = 'cli_primary_live_cap_stuck';
     const candidate = { ...ds('primary-oldest', 'tmux', now - 90 * 60_000), larkAppId: appId };

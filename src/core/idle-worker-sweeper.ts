@@ -873,7 +873,7 @@ function hasSettledRateLimitedTrigger(ds: DaemonSession): boolean {
  * Order by the last activity, including the idle edge: a long-running turn
  * can have the oldest message and still have just finished work.
  */
-function matchesIdleReclaimGuards(ds: DaemonSession, now: number, logHold: boolean): boolean {
+function canReclaimIdleWorker(ds: DaemonSession, now: number): boolean {
   // The normal worker-null resume path does not reattach adopted panes.
   // Check both the runtime mirror and the persisted adoption marker.
   return !ds.adoptedFrom && !ds.session.adoptedFrom
@@ -885,43 +885,38 @@ function matchesIdleReclaimGuards(ds: DaemonSession, now: number, logHold: boole
     && !(ds.backgroundTaskCount && ds.backgroundTaskCount > 0)
     && !authorizationContinuationHolds(ds, now)
     && !hasUnacceptedCliInput(ds)
-    && (logHold ? !holdsReclaimForUnsettledTurn(ds, now) : unsettledReplyHoldUntil(ds, now) === undefined);
+    && !holdsReclaimForUnsettledTurn(ds, now);
 }
 
-function canReclaimIdleWorker(ds: DaemonSession, now: number): boolean {
-  return matchesIdleReclaimGuards(ds, now, true);
-}
-
+/**
+ * Strict safety predicate for on-demand live-cap reclaim (dispatch-launch).
+ * Reuses `hasUnsettledIdleSuspendState` so freshly accepted inputs (even before
+ * a CLI reports its first turn terminal), long-running final output deliveries,
+ * auto-compact/keepalive state, and pending turns are never dropped, while
+ * keeping the legacy periodic sweeper's grace timers untouched.
+ */
 function canReclaimIdleWorkerForLiveCap(
   ds: DaemonSession,
   worker: LiveWorkerTarget['worker'],
   now: number,
-  logHold: boolean,
   suspendOperationId?: string,
 ): boolean {
   return ds.session.status === 'active'
     && ds.session.locked !== true
+    && !ds.adoptedFrom
+    && !ds.session.adoptedFrom
+    && !ds.initConfig?.adoptMode
+    && isSuspendableBackendType(ds.initConfig?.backendType)
+    && ds.lastScreenStatus === 'idle'
     && isWorkerReadyForSuspend(ds, suspendOperationId)
     && !isSessionEffortChangeInFlight(ds)
-    && matchesIdleReclaimGuards(ds, now, logHold)
     && !terminalViewerHoldsWorker(worker, now)
-    && !isSessionTransferring(ds)
-    && !hasProtectedSessionMutationOwnership(ds)
-    && !ds.pendingRepo
-    && !ds.pendingRepoCommitInFlight
-    && !ds.worktreeCreating
-    && !ds.pendingRawInput
-    && !ds.pendingFollowUpInput
-    && (ds.pendingFollowUps?.length ?? 0) === 0
-    && !ds.cascadeInFlight
-    && (ds.cascadeDeferred?.length ?? 0) === 0
-    && !ds.tuiPromptCardId
-    && (ds.tuiPromptOptions?.length ?? 0) === 0
-    && !ds.tuiPromptProcessing
-    && !ds.agentAttention
-    && ds.session.deferredScheduleRun === undefined
-    && ds.deferredScheduleUndeliveredTurnId === undefined
-    && ds.deferredScheduleUnconfirmedTurnId === undefined;
+    && !hasUnsettledIdleSuspendState(ds, now)
+    && protectedMcpCallHoldUntil(ds, now) === undefined
+    && !ds.activeInteractiveTurn
+    && !ds.preparingInteractiveTurn
+    && !hasPendingSessionTurns(ds.session.sessionId)
+    && !hasDurableIngressWaiting(ds, now);
 }
 
 function countScopedUniqueLiveWorkers(
@@ -949,7 +944,7 @@ function countScopedUniqueLiveWorkers(
 function liveCapReclaimCandidates(
   activeSessions: Map<string, DaemonSession>,
   now: number,
-  opts: { larkAppId?: string; excludeSessionId?: string; logHold: boolean },
+  opts: { larkAppId?: string; excludeSessionId?: string },
 ): Array<{ target: LiveWorkerTarget; ds: DaemonSession; sessionId: string; backendKey: string }> {
   const seen = new Set<string>();
   const ranked: Array<{ target: LiveWorkerTarget; ds: DaemonSession; sessionId: string; backendKey: string; activity: number; lastMessage: number }> = [];
@@ -960,7 +955,7 @@ function liveCapReclaimCandidates(
     if (seen.has(target.sessionId)) continue;
     seen.add(target.sessionId);
     if (opts.excludeSessionId !== undefined && target.sessionId === opts.excludeSessionId) continue;
-    if (!canReclaimIdleWorkerForLiveCap(ds, target.worker, now, opts.logHold)) continue;
+    if (!canReclaimIdleWorkerForLiveCap(ds, target.worker, now)) continue;
     const backendKey = admissionReclaimBackendKey(ds);
     if (backendKey === undefined) continue;
     ranked.push({
@@ -1339,6 +1334,26 @@ export function sweepIdleWorkersAfterTurnDrain(
 }
 
 /**
+ * Synchronous pre-fork capacity fence: returns true only when spawning one
+ * worker for `excludeSessionId` stays within `maxLiveWorkers` right now
+ * without relying on any further eviction (`cap <= 0`, session already owns a
+ * live worker, or `liveCount < cap`).
+ */
+export function hasImmediateLiveWorkerSlot(
+  activeSessions: Map<string, DaemonSession>,
+  opts: Pick<LiveWorkerCapacityCheckOptions, 'maxLiveWorkers' | 'larkAppId' | 'excludeSessionId'> = {},
+): boolean {
+  const cap = opts.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
+  if (cap <= 0) return true;
+  const { liveCount, excludedHasLiveWorker } = countScopedUniqueLiveWorkers(
+    activeSessions,
+    opts.larkAppId,
+    opts.excludeSessionId,
+  );
+  return excludedHasLiveWorker || liveCount < cap;
+}
+
+/**
  * Read-only capacity check for pre-launch admission (e.g. dispatch-launch
  * `prepare` and `reserve-root`). Returns true when one additional live worker
  * (on top of `reservedSlots` already promised to other in-flight launches) can
@@ -1372,7 +1387,6 @@ export function hasCapacityForLiveWorker(
   const candidates = liveCapReclaimCandidates(activeSessions, now, {
     larkAppId: opts.larkAppId,
     excludeSessionId: opts.excludeSessionId,
-    logHold: false,
   });
   return candidates.length >= needed;
 }
@@ -1403,7 +1417,6 @@ export async function reclaimIdleWorkersForLiveCapAsync(
   const candidates = liveCapReclaimCandidates(activeSessions, initialNow, {
     larkAppId: opts.larkAppId,
     excludeSessionId: opts.excludeSessionId,
-    logHold: true,
   });
 
   if (candidates.length < initialNeeded) {
@@ -1463,7 +1476,7 @@ export async function reclaimIdleWorkersForLiveCapAsync(
             && stillOwnsLiveWorker(activeSessions, entry.target)
             && isUniqueLiveWorkerRepresentative(activeSessions, entry.target)
             && admissionReclaimBackendKey(entry.ds) === entry.backendKey
-            && canReclaimIdleWorkerForLiveCap(entry.ds, entry.target.worker, recheckNow, false)) {
+            && canReclaimIdleWorkerForLiveCap(entry.ds, entry.target.worker, recheckNow)) {
             stillEligibleCount++;
             if (stillEligibleCount >= remainingNeededAfterYield) break;
           }
@@ -1486,7 +1499,7 @@ export async function reclaimIdleWorkersForLiveCapAsync(
           && stillOwnsLiveWorker(activeSessions, target)
           && isUniqueLiveWorkerRepresentative(activeSessions, target)
           && admissionReclaimBackendKey(ds) === backendKey
-          && canReclaimIdleWorkerForLiveCap(ds, target.worker, opts.now ?? Date.now(), true, operationId)
+          && canReclaimIdleWorkerForLiveCap(ds, target.worker, opts.now ?? Date.now(), operationId)
           && hasTime();
         if (ok) ownedAtEffect = true;
         return ok;
