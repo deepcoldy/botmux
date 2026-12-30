@@ -2613,7 +2613,9 @@ export function buildCanonicalFinalReplyCard(opts: {
     ...(opts.completionProposal
       ? { completionProposal: buildCompletionProposalElement(opts.completionProposal) }
       : {}),
-    ...(opts.feedback ? { feedback: buildFeedbackElement(opts.feedback.policy) } : {}),
+    ...(opts.feedback
+      ? { feedback: buildFeedbackElement(opts.feedback.policy), feedbackPlacement: opts.feedback.policy.buttonPlacement }
+      : {}),
   });
   fitBuiltCard(card, 'final_reply');
   return JSON.stringify(card);
@@ -2777,8 +2779,6 @@ export function buildContextualReplyCard(opts: {
     : [{ tag: 'markdown', content: `*${t('common.empty_paren', undefined, locale)}*` }];
   for (const el of bodyElements) elements.push(el);
 
-  if (opts.feedback) elements.push(buildFeedbackElement(opts.feedback.policy));
-
   const footerElements = buildReplyCardFooterElements({
     brand,
     recipientOpenIds: recipientOpenId ? [recipientOpenId] : [],
@@ -2794,6 +2794,12 @@ export function buildContextualReplyCard(opts: {
   elements.push(...footerElements);
 
   const card = createReplyCard(elements);
+  if (opts.feedback) {
+    composeFinalCardSections(card, {
+      feedback: buildFeedbackElement(opts.feedback.policy),
+      feedbackPlacement: opts.feedback.policy.buttonPlacement,
+    });
+  }
   fitBuiltCard(card, 'contextual_reply');
   return JSON.stringify(card);
 }

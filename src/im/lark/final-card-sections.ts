@@ -1,4 +1,7 @@
 import type { ReplyCardV2 } from './md-card.js';
+import type { FeedbackButtonPlacement } from '../../services/feedback-policy.js';
+import { REPLY_CARD_ACTIONS_ELEMENT_ID } from './reply-card-actions.js';
+import { stripFeedbackElements } from './skill-feedback-card.js';
 
 export const FINAL_CARD_PROPOSAL_ELEMENT_ID = 'botmux_completion_proposal';
 export const FINAL_CARD_FEEDBACK_ELEMENT_ID = 'botmux_feedback';
@@ -22,18 +25,60 @@ export function composeFinalCardSections(
   sections: {
     completionProposal?: Record<string, unknown>;
     feedback?: Record<string, unknown>;
+    feedbackPlacement?: FeedbackButtonPlacement;
   },
 ): ReplyCardV2 {
-  const elements = card.body.elements.filter((element) =>
-    !containsElementId(element, FINAL_CARD_PROPOSAL_ELEMENT_ID)
-    && !containsElementId(element, FINAL_CARD_FEEDBACK_ELEMENT_ID));
+  const elements = stripFeedbackElements(
+    card.body.elements.filter((element) => !containsElementId(element, FINAL_CARD_PROPOSAL_ELEMENT_ID)),
+  );
   const footerIndex = elements.findIndex(element => containsElementId(element, FINAL_CARD_FOOTER_ELEMENT_ID));
   const insertionIndex = footerIndex > 0
     && (elements[footerIndex - 1] as { tag?: unknown } | undefined)?.tag === 'hr'
     ? footerIndex - 1
     : footerIndex >= 0 ? footerIndex : elements.length;
-  const insertion = [sections.completionProposal, sections.feedback]
-    .filter((element): element is Record<string, unknown> => !!element);
+
+  let inlineFooterMerged = false;
+  if (sections.feedback && sections.feedbackPlacement === 'footer') {
+    const targetFooterIndex = footerIndex >= 0
+      ? footerIndex
+      : elements.findIndex(element => (element as { element_id?: unknown })?.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID);
+    if (targetFooterIndex >= 0) {
+      const footerRow = elements[targetFooterIndex] as Record<string, unknown>;
+      const feedbackColumn = {
+        tag: 'column',
+        width: 'auto',
+        vertical_align: 'center',
+        elements: [sections.feedback],
+      };
+      if (footerRow.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID && Array.isArray(footerRow.columns)) {
+        footerRow.flex_mode = 'stretch';
+        footerRow.columns.push(feedbackColumn);
+      } else {
+        elements[targetFooterIndex] = {
+          tag: 'column_set',
+          element_id: REPLY_CARD_ACTIONS_ELEMENT_ID,
+          flex_mode: 'stretch',
+          horizontal_spacing: 'small',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              vertical_align: 'center',
+              elements: [footerRow],
+            },
+            feedbackColumn,
+          ],
+        };
+      }
+      inlineFooterMerged = true;
+    }
+  }
+
+  const insertion = [
+    sections.completionProposal,
+    inlineFooterMerged ? undefined : sections.feedback,
+  ].filter((element): element is Record<string, unknown> => !!element);
   elements.splice(insertionIndex, 0, ...insertion);
   card.body.elements = elements;
   return card;

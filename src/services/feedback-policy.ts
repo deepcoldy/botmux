@@ -2,6 +2,8 @@ export type FeedbackSemantic = 'positive' | 'progress' | 'negative';
 export type FeedbackButtonStyle = 'primary' | 'default' | 'danger';
 /** Horizontal placement of the feedback button rows. Unset is the same as `left`. */
 export type FeedbackButtonAlign = 'left' | 'right';
+/** Vertical placement of the feedback buttons on final reply cards. Unset is the same as `standalone`. */
+export type FeedbackButtonPlacement = 'standalone' | 'footer';
 
 /**
  * Who may click the feedback buttons.
@@ -58,6 +60,11 @@ export interface FeedbackPolicy {
    * serialize exactly as before.
    */
   buttonAlign?: 'right';
+  /**
+   * Only present when non-standalone. Absent means standalone (a dedicated row
+   * above the footer divider), preserving legacy policy snapshots byte for byte.
+   */
+  buttonPlacement?: 'footer';
 }
 
 export interface FeedbackPolicyInput {
@@ -69,6 +76,7 @@ export interface FeedbackPolicyInput {
   negativeFollowup?: unknown;
   allowReselect?: unknown;
   buttonAlign?: unknown;
+  buttonPlacement?: unknown;
 }
 
 const SEMANTICS: FeedbackSemantic[] = ['positive', 'progress', 'negative'];
@@ -82,6 +90,12 @@ const KEY = /^[a-z0-9_-]+$/;
 /** Shared by the full normalizer and the partial layer validator. */
 export function validateButtonAlign(value: unknown, path = 'feedback.buttonAlign'): FeedbackButtonAlign {
   if (value !== 'left' && value !== 'right') throw new Error(`${path} must be left or right`);
+  return value;
+}
+
+/** Shared by the full normalizer and the partial layer validator. */
+export function validateButtonPlacement(value: unknown, path = 'feedback.buttonPlacement'): FeedbackButtonPlacement {
+  if (value !== 'standalone' && value !== 'footer') throw new Error(`${path} must be standalone or footer`);
   return value;
 }
 
@@ -178,6 +192,7 @@ export function normalizeFeedbackPolicy(raw: unknown): FeedbackPolicy {
   }
 
   const buttonAlign = input.buttonAlign === undefined ? 'left' : validateButtonAlign(input.buttonAlign);
+  const buttonPlacement = input.buttonPlacement === undefined ? 'standalone' : validateButtonPlacement(input.buttonPlacement);
 
   let visibleSemantics = [...SEMANTICS];
   if (input.visibleSemantics !== undefined) {
@@ -229,6 +244,7 @@ export function normalizeFeedbackPolicy(raw: unknown): FeedbackPolicy {
     reviewers,
     allowReselect: input.allowReselect === true,
     ...(buttonAlign === 'left' ? {} : { buttonAlign }),
+    ...(buttonPlacement === 'standalone' ? {} : { buttonPlacement }),
     visibleSemantics,
     buttons,
     negativeFollowup: {

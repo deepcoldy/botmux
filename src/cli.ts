@@ -19972,7 +19972,9 @@ async function cmdSend(
           ...(completionProposalRecord
             ? { completionProposal: buildCompletionProposalElement(completionProposalRecord) }
             : {}),
-          ...(feedbackPolicy ? { feedback: buildFeedbackElement(feedbackPolicy) } : {}),
+          ...(feedbackPolicy
+            ? { feedback: buildFeedbackElement(feedbackPolicy), feedbackPlacement: feedbackPolicy.buttonPlacement }
+            : {}),
         });
       }
       if (feedbackPolicy && effectiveResponseKind === 'final') {

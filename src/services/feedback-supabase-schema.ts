@@ -112,6 +112,7 @@ BEGIN
   IF jsonb_typeof(policy)<>'object' OR policy->'enabled' IS DISTINCT FROM 'true'::jsonb THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   IF policy ? 'audience' AND COALESCE(policy->>'audience','') NOT IN ('requester','reviewers','everyone') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   IF policy ? 'buttonAlign' AND COALESCE(policy->>'buttonAlign','') NOT IN ('left','right') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
+  IF policy ? 'buttonPlacement' AND COALESCE(policy->>'buttonPlacement','') NOT IN ('standalone','footer') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   reviewers:=COALESCE(policy->'reviewers','[]');
   IF jsonb_typeof(reviewers)<>'array' OR jsonb_array_length(reviewers)>50 THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   FOR item IN SELECT value FROM jsonb_array_elements(reviewers) LOOP
@@ -150,6 +151,7 @@ BEGIN
   result:=jsonb_build_object('enabled',true,'audience',COALESCE(policy->>'audience','requester'),'reviewers',reviewers,'allowReselect',COALESCE(policy->'allowReselect'='true'::jsonb,false),'visibleSemantics',semantics,'buttons',buttons,
     'negativeFollowup',jsonb_build_object('reasons',reasons,'comment',jsonb_build_object('enabled',comment_data->'enabled' IS DISTINCT FROM 'false'::jsonb,'required',COALESCE(comment_data->'required'='true'::jsonb,false),'placeholder',COALESCE(comment_data->>'placeholder','${JSON.stringify(normalizeFeedbackPolicy({ enabled: true }).negativeFollowup.comment.placeholder).slice(1, -1).replaceAll("'", "''")}'),'maxLength',max_length)));
   IF policy->>'buttonAlign'='right' THEN result:=result||jsonb_build_object('buttonAlign','right'); END IF;
+  IF policy->>'buttonPlacement'='footer' THEN result:=result||jsonb_build_object('buttonPlacement','footer'); END IF;
   RETURN result;
 END
 $fn$;
@@ -426,7 +428,7 @@ BEGIN
     card:=NULL; tail:=NULL;
     IF jsonb_typeof(input#>'{baseCard,body,elements}')='array' THEN
       SELECT jsonb_agg(value ORDER BY ordinal) INTO tail FROM jsonb_array_elements(input#>'{baseCard,body,elements}') WITH ORDINALITY AS elements(value,ordinal)
-      WHERE ordinal>=(SELECT MIN(ordinal) FROM jsonb_array_elements(input#>'{baseCard,body,elements}') WITH ORDINALITY AS items(value,ordinal) WHERE value->>'element_id'='botmux_feedback');
+      WHERE ordinal>=(SELECT MIN(ordinal) FROM jsonb_array_elements(input#>'{baseCard,body,elements}') WITH ORDINALITY AS items(value,ordinal) WHERE value->>'element_id'='botmux_feedback' OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(value->'columns')='array' THEN value->'columns' ELSE '[]'::jsonb END) col, jsonb_array_elements(CASE WHEN jsonb_typeof(col->'elements')='array' THEN col->'elements' ELSE '[]'::jsonb END) child WHERE child->>'element_id'='botmux_feedback'));
       IF tail IS NOT NULL THEN card:=jsonb_set(input->'baseCard','{body,elements}',tail); END IF;
     END IF;
     IF p_operation='createDelivery' THEN
