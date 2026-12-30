@@ -42003,6 +42003,7 @@ function setupWorkerHandlers(
         const prevStatus = ul.prevStatus;
         const prevStatusFromSuppressed = ds.lastScreenStatusFromSuppressedFrame === true;
         const prevBackgroundTaskCount = ds.backgroundTaskCount;
+        const deferredBeforeFrame = ds.turnReactionsDeferredForBackground;
         const prevBackgroundOnly = ds.backgroundOnly === true;
         const prevActiveTurnSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true;
         const prevLabel = streamCardLabel(ds);
@@ -42093,6 +42094,7 @@ function setupWorkerHandlers(
           && typeof msg.backgroundTasks === 'number' && msg.backgroundTasks > 0
           ? Math.floor(msg.backgroundTasks)
           : undefined;
+        ds.lastScreenCotHoldForBackground = msg.cotHoldForBackground === true;
         const backgroundOnlyChanged = syncBackgroundOnlyProjection(ds);
         // Only the worker's raw working/idle frame uses omission as the same
         // tracker's explicit zero. A stalled/limited frame (including sticky
@@ -42297,8 +42299,10 @@ function setupWorkerHandlers(
                     workerGeneration,
                   };
                 }
-              } else if (!ds.turnReactionsDeferredForBackground) {
-                void finishTurnReactions(ds);
+              } else {
+                // Release the protected snapshot before the idle-frame reaction
+                // settlement below; the per-frame settle is idempotent.
+                settleDeferredBackgroundReactions(ds, msg, workerGeneration);
               }
               if (screenTurnId && !sessionUsesTurnTerminal(ds, botCfg)) {
                 if (!ds.backgroundTaskCount && !msg.cotHoldForBackground) personalSubstituteReactions.endWorkerTurn(ds, screenTurnId);
@@ -42362,6 +42366,16 @@ function setupWorkerHandlers(
         // so the snapshot, the cotHold-only veto and cross-status recovery all
         // converge here exactly once.
         settleDeferredBackgroundReactions(ds, msg, workerGeneration);
+        if (ds.lastScreenStatus === 'idle') {
+          settleIdleFrameTurnReactions(ds, screenTurnId, {
+            isEdge: prevStatus === 'working' || prevStatus === 'analyzing',
+            isIdleContinuation: prevStatus === 'idle',
+            hadDeferred: !!deferredBeforeFrame,
+            protectedMessageIds: ds.turnReactionsDeferredForBackground
+              ? new Set(ds.turnReactionsDeferredForBackground.ackMessageIds)
+              : undefined,
+          });
+        }
 
         // A hidden run retains its identity after the worker retires its capture
         // turn; retained sessions require an exact host-written run association.
@@ -46565,6 +46579,7 @@ function setupWorkerHandlers(
           )) {
             releaseBotRoundAdmittedTurn(ds, msg.turnId);
           }
+          const deferredAtTerminal = ds.turnReactionsDeferredForBackground;
           void recordTurnOutcome(
             ds,
             supersededFollowUpActive !== undefined
@@ -46579,7 +46594,21 @@ function setupWorkerHandlers(
             clearSupersededAttemptAttention(ds, settled);
             // The turn-end marker catch-up may have resolved this turn's blocker.
             clearResolvedTurnAttention(ds, msg.turnId, msg.dispatchAttempt);
-            if (!usesOutcomeBasedTurnReactions(ds)) return;
+            if (!usesOutcomeBasedTurnReactions(ds)) {
+              // Screen-edge CLIs (Claude Code etc.) normally settle acks on the
+              // working→idle edge, but the terminal is still authoritative
+              // delivery evidence. Use it to release a stale background deferral
+              // when the terminal reports no remaining background wait.
+              const terminalOwns = () => (ds.worker === worker && ds.workerGeneration === workerGeneration
+                && ds.session.status === 'active') || (refusalReplay === 'failed' && ownsTerminalLifecycle());
+              const terminalBlocked = (requiresReply || msg.outputDisposition === 'scheduled_wait')
+                && msg.status === 'completed' && !delivered && !requiredReplyMissing
+                && !isTurnBlocked(ds, msg.turnId, msg.dispatchAttempt);
+              settleLegacyTurnReactionsOnTerminal(
+                ds, msg, workerGeneration, delivered, terminalOwns, terminalBlocked, deferredAtTerminal,
+              );
+              return;
+            }
             // The persistent delivery owner may still be reconciling a provider
             // effect. Keep the original ack until it can report an actual result.
             // A blocked turn's reply was the blocker itself: nothing is left to
@@ -50998,6 +51027,138 @@ function settleDeferredBackgroundReactions(
   ds.pendingAckReactions = pending.filter(ack => !snapshot.has(ack.messageId));
   void swapAckReactionBatch(ds, batch);
 }
+
+/** Settle the acknowledgement reactions belonging to the turn that just
+ * reached an idle screen frame, without letting an older turn's background
+ * deferral hostage the newer turn's receipt.
+ *
+ * A real working→idle edge with no deferral keeps the historical whole-batch
+ * settlement. Same-status idle frames (instant text turns whose working edge
+ * was never sampled) may settle only when the frame carries an explicit turn
+ * identity: the frame itself is execution evidence. Background task count or
+ * a held CoT bubble means work is still running, so neither identified nor
+ * anonymous frames may DONE acks while those signals are live (an idle→idle
+ * frame does not create the deferral snapshot that an edge would). An
+ * anonymous idle continuation proves neither that the current turn executed
+ * nor that an admitted type-ahead started — `currentTurnId` only proves
+ * admission — so it fails closed; the terminal delivery path and the
+ * admission reconcile remain the fallback release evidence. */
+function settleIdleFrameTurnReactions(
+  ds: DaemonSession,
+  screenTurnId: string | undefined,
+  opts: {
+    isEdge: boolean;
+    /** A same-status idle frame (not a cold first frame / limited recovery). */
+    isIdleContinuation: boolean;
+    hadDeferred: boolean;
+    protectedMessageIds?: ReadonlySet<string>;
+  },
+): void {
+  // Outcome-based CLIs settle only after terminal/delivery evidence; a screen
+  // idle frame (even an idle→idle continuation) must never claim DONE for them.
+  if (usesOutcomeBasedTurnReactions(ds)) return;
+  // Live background work / CoT hold owns the batch. The edge snapshot and the
+  // per-frame deferred settle already handle its release; do not let an
+  // identified continuation (which skips snapshot creation) DONE the ack.
+  if (ds.backgroundTaskCount
+    || ds.cotHeldForBackground
+    || ds.lastScreenCotHoldForBackground) {
+    return;
+  }
+  if (opts.isEdge && !opts.hadDeferred && !opts.protectedMessageIds) {
+    void finishTurnReactions(ds);
+    return;
+  }
+  // Same-status frames only settle on an idle→idle continuation: an
+  // undefined/starting→idle first frame belongs to a freshly attached worker
+  // and must not release a previous generation's acks (cold resume).
+  if (!opts.isEdge && !opts.isIdleContinuation) return;
+  // No explicit turn identity: an anonymous frame cannot distinguish an old
+  // background wake from a newer admitted-but-unstarted type-ahead. Fail closed
+  // rather than treating admission identity as completion evidence.
+  if (!screenTurnId) return;
+  // An explicit frame identity is authoritative; protected snapshot ids are
+  // filtered below, so an old background-wake frame cannot settle the newer
+  // type-ahead turn's ack.
+  const targetTurnId = screenTurnId;
+  const protectedIds = opts.protectedMessageIds;
+  const pending = ds.pendingAckReactions ?? [];
+  const batch = pending.filter(ack =>
+    (ack.turnId ?? ack.messageId) === targetTurnId
+    && !protectedIds?.has(ack.messageId));
+  if (batch.length === 0) return;
+  ds.pendingAckReactions = pending.filter(ack => !batch.includes(ack));
+  void swapAckReactionBatch(ds, batch);
+}
+
+/** Terminal evidence for screen-edge reaction CLIs (Claude Code and other
+ * non-lifecycle-blocking drivers). Their ordinary settlement is the idle edge,
+ * but an explicit turn_terminal with no remaining background wait is positive
+ * completion evidence: settle this turn's ack with the delivery outcome and
+ * release a stale deferred snapshot (e.g. a zero-count screen frame never
+ * arrived, or a later turn's terminal advanced the session). A terminal that
+ * still reports backgroundTasks / authorityHeldForBackground keeps the
+ * snapshot — the background drain is the owner of that batch.
+ *
+ * The terminal outcome is async (delivery drain can take seconds); a newer
+ * type-ahead turn may rebind the batch meanwhile. Only the exact snapshot
+ * observed at terminal entry may be released, so this turn's outcome can never
+ * settle a newer turn's ack ids. The callback runs after the drain: if the
+ * worker lifecycle was replaced in between, the old callback must not mutate
+ * the current session's latch or ack list (and must not clear a latch the new
+ * generation created), even when the replacement kept the same generation
+ * number — ownership is the `owns()` predicate, not generation equality alone. */
+function settleLegacyTurnReactionsOnTerminal(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
+  workerGeneration: number,
+  delivered: boolean,
+  owns: () => boolean,
+  shouldSkip: boolean,
+  capturedDeferred: DeferredBackgroundReactionBatch | undefined,
+): void {
+  // The drain callback is delayed: a worker/session replacement or refusal
+  // replay can end this lifecycle's ownership before it runs. Neither the
+  // turn-scoped swap nor the snapshot release below may touch the new owner's
+  // reaction state; the generation-mismatch cleanup would otherwise wipe a
+  // latch the replacement worker just created.
+  if (!owns()) return;
+  if (shouldSkip) return;
+  const deferred = ds.turnReactionsDeferredForBackground;
+  if (deferred && deferred.workerGeneration !== workerGeneration) {
+    ds.turnReactionsDeferredForBackground = undefined;
+  }
+  if (msg.backgroundTasks || msg.authorityHeldForBackground === true) return;
+  // Turn-scoped settlement is safe even if the shared batch was rebound: the
+  // belongs filter only matches this terminal's turn.
+  void finishTurnReactions(ds, { turnId: msg.turnId, delivered, owns });
+  if (!deferred || deferred.workerGeneration !== workerGeneration) return;
+  if (deferred !== capturedDeferred) return;
+  ds.turnReactionsDeferredForBackground = undefined;
+  const snapshot = new Set(deferred.ackMessageIds);
+  const pending = ds.pendingAckReactions ?? [];
+  const batch = pending.filter(ack => snapshot.has(ack.messageId));
+  if (batch.length === 0) return;
+  ds.pendingAckReactions = pending.filter(ack => !snapshot.has(ack.messageId));
+  void swapAckReactionBatch(ds, batch);
+}
+
+/** Admission seam for a new user turn. If the previous turn's background
+ * deferral is already over (no aggregate count, no held CoT bubble, session
+ * idle) release its snapshot before the new ack is registered; the snapshot
+ * never contains the new message id. Active background work keeps the batch. */
+export function reconcileDeferredBackgroundReactionsOnAdmission(ds: DaemonSession): void {
+  const deferred = ds.turnReactionsDeferredForBackground;
+  if (!deferred) return;
+  if (ds.workerGeneration !== undefined && deferred.workerGeneration !== ds.workerGeneration) {
+    ds.turnReactionsDeferredForBackground = undefined;
+    return;
+  }
+  if (ds.backgroundTaskCount || ds.cotHeldForBackground || ds.lastScreenCotHoldForBackground
+    || ds.lastScreenStatus !== 'idle') return;
+  settleDeferredBackgroundReactions(ds, undefined, deferred.workerGeneration);
+}
+
 
 /** Deliver a bridge `final_output` to Lark. The current worker generation pops
  *  the turn at emit time, while replacement recovery may replay it with the
