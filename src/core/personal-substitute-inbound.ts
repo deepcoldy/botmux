@@ -36,6 +36,7 @@ import {
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteNativeGroupActive,
   personalSubstituteTransport,
+  personalSubstituteUniqueOwnerTarget,
   requiresPersonalSubstitutePrefix,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
@@ -115,9 +116,10 @@ function normalizeIdentity(identity: ImUserBridgeInboundIdentity): ImUserBridgeI
   };
 }
 
-/** Return true when `identity` supplies at least one stable ID that is comparable
- * with at least one configured human target, yet no human target matches it
- * consistently. Missing/disjoint ID namespaces remain non-contradicting. */
+/** Return true when an authenticated self/mention identity supplies a stable
+ * ID that conflicts with any configured alias. Missing/disjoint ID namespaces
+ * remain non-contradicting; this stricter sanitizer also rejects an unrelated
+ * identity claiming isSelf. */
 function hasContradictingTargetIds(
   targets: readonly SubstituteTarget[],
   identity: ImUserBridgeInboundIdentity,
@@ -127,36 +129,20 @@ function hasContradictingTargetIds(
   const unionId = nonEmptyId(identity.unionId);
   if (!openId && !userId && !unionId) return false;
 
-  const humanTargets = targets.filter(target => !target.appId);
-  if (humanTargets.length === 0) return false;
-
-  const hasComparableField = humanTargets.some(target =>
-    (openId !== undefined && nonEmptyId(target.openId) !== undefined)
-    || (userId !== undefined && nonEmptyId(target.userId) !== undefined)
-    || (unionId !== undefined && nonEmptyId(target.unionId) !== undefined),
-  );
-  if (!hasComparableField) return false;
-
-  const matchesConsistentTarget = humanTargets.some(target => {
-    const targetOpenId = nonEmptyId(target.openId);
-    const targetUserId = nonEmptyId(target.userId);
-    const targetUnionId = nonEmptyId(target.unionId);
-    let matched = false;
-    if (openId !== undefined && targetOpenId !== undefined) {
-      if (openId !== targetOpenId) return false;
-      matched = true;
-    }
-    if (userId !== undefined && targetUserId !== undefined) {
-      if (userId !== targetUserId) return false;
-      matched = true;
-    }
-    if (unionId !== undefined && targetUnionId !== undefined) {
-      if (unionId !== targetUnionId) return false;
-      matched = true;
-    }
-    return matched;
-  });
-  return !matchesConsistentTarget;
+  let comparable = false;
+  let mismatched = false;
+  const compare = (value: string | undefined, targetValue: string | undefined): void => {
+    if (!value || !targetValue) return;
+    comparable = true;
+    if (value !== targetValue) mismatched = true;
+  };
+  for (const target of targets) {
+    if (target.appId) continue;
+    compare(openId, nonEmptyId(target.openId));
+    compare(userId, nonEmptyId(target.userId));
+    compare(unionId, nonEmptyId(target.unionId));
+  }
+  return comparable && mismatched;
 }
 
 function sanitizeInboundSenderForMode(
@@ -532,11 +518,17 @@ function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], 
 function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: ImUserBridgeInboundMessage,
   directBotMention = false, unprefixed = false): boolean {
   if (message.chatType === 'group' && (unprefixed || (!directBotMention && usesAllInternalGroups(mode.personalSubstitute)))) {
-    const owner = boundOwner(mode.targets);
+    const owner = personalSubstituteUniqueOwnerTarget(mode.targets);
     const text = message.text.trimStart();
     return !!owner && message.mentions.some(mention => {
       const name = mention.name?.trim();
-      return isVerifiedTargetMention(mode, mention) && nonEmptyId(mention.openId) === owner && !!name && text.startsWith('@' + name) && /^\s/u.test(text.slice(name.length + 1));
+      const matchedTarget = personalSubstituteOwnerTargetMatch(mode.targets, mention);
+      return isVerifiedTargetMention(mode, mention)
+        && !!matchedTarget
+        && nonEmptyId(matchedTarget.openId) === owner.openId
+        && !!name
+        && text.startsWith('@' + name)
+        && /^\s/u.test(text.slice(name.length + 1));
     });
   }
   return message.mentions.some(mention => isVerifiedTargetMention(mode, mention));
@@ -951,11 +943,17 @@ export function createPersonalSubstituteInboundDelivery(
     // only a synchronized plugin can present that question for peer checks.
     if (!nativeP2p && message.chatType === 'p2p' && message.isExternal !== true
         && personalSubstituteNativeP2pActive(mode.personalSubstitute) && !unprefixedRequest) return;
+    const canonicalOwner = personalSubstituteUniqueOwnerTarget(mode.targets);
+    const hasAppTarget = mode.targets.some(item => item.appId?.trim());
     const target = nativeDirect
       ? personalSubstituteNativeP2pOwner({ targets: mode.targets })
-      : mode.targets.find(
-        item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)),
-      );
+      : canonicalOwner
+        ?? (hasAppTarget
+          ? undefined
+          : mode.targets.find(
+            item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)),
+          ));
+    if (!target) return;
     if (message.ownerSelfChat && context?.self?.openId !== message.ownerSelfChat.peerOpenId) return;
     if (mode.personalSubstitute.transport === 'platform' && context?.self?.openId
         && target?.openId && context.self.openId !== target.openId) {

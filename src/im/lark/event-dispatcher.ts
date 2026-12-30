@@ -154,7 +154,7 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { personalSubstituteInboundRoute, usesAllInternalGroups } from '../../core/personal-substitute-inbound-source.js';
-import { boundOwner } from '../../core/personal-substitute-config.js';
+import { boundOwner, personalSubstituteUniqueOwnerTarget } from '../../core/personal-substitute-config.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
@@ -3436,7 +3436,12 @@ export function resolveSubstituteTrigger(
 
   // DM and explicitly mentionless prefix routes use the sole configured human
   // target as canonical policy. App targets never become a DM owner identity.
-  const target = cfg.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId));
+  const canonicalTarget = personalSubstituteUniqueOwnerTarget(cfg.targets);
+  const hasAppTarget = cfg.targets.some(target => target.appId?.trim());
+  const target = canonicalTarget
+    ?? (hasAppTarget
+      ? undefined
+      : cfg.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId)));
   if (!target) return undefined;
   const synthetic = (): import('../../types.js').SubstituteTrigger => ({
     target: {

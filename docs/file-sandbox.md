@@ -15,12 +15,16 @@ BotMux 有**两种 OS 文件沙盒和一种工具权限模式**，统一为四�
 
 ## 四模式的配置
 
-- dashboard：bot 默认设置面板「文件沙盒」四选一分段控件（关闭 / 只读工具 / 白名单隔离 / scratch 一次性），scratch 下可选存储（内存即焚 / 磁盘可跨重启续跑）。
+- Dashboard 的「文件沙盒」可选关闭、白名单隔离或 scratch 一次性。访客的只读工具权限单独设置。选择 scratch 时还可以选内存或磁盘存储。
 - `bots.json`：`"sandbox": true`（=oncall，向后兼容）、`"sandbox": "readonly"`、`"sandbox": "oncall"`、`"sandbox": "scratch"`、省略/`false`/`"off"`。
 - 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。`readonly` 目前只能通过 Dashboard / `bots.json` 按 Bot 配置，`BOTMUX_SANDBOX=readonly` 也属于非法值并拒绝启动。
 - 优先级：`BOTMUX_SANDBOX` 为 `1`/`oncall`/`scratch` > 旧字段 `readIsolation: true`（= oncall）> bot 自己的 `sandbox`。未设、空、`0`、`false` 都是「不强制」，按 bot 配置走，**不会关掉 bot 自己开的沙盒**——这个变量只能全局强制开，不能全局关。
 
-在 Dashboard 的白名单隔离设置里，切到文本模式可一次编辑多条路径。每行写一条规则，用空格或制表符分隔权限和路径，例如 `rw ~/work`、`ro ~/docs` 或 `deny ~/work/secrets`。空行和以 `#` 开头的注释会跳过。无法识别的规则会标明行号，修正后才能预览、切回目录树或保存整份策略。
+「文件沙盒」显示 Bot 保存的偏好。对于在本机运行的 Bot，即使这里选择关闭，只要 `BOTMUX_SANDBOX=oncall` 强制启用了白名单隔离，仍可在「沙盒目录白名单」里编辑路径。反过来，如果 Bot 保存了白名单隔离，但当前强制使用 scratch，也可以提前编辑规则。路径预览包含未保存的改动，保存后的规则供采用白名单隔离的新会话使用。
+
+飞书 Bot 选择动态单卡时，如果文件沙盒会让新会话回退到默认回复方式，「消息卡片」的「当前设置」预览会展示回退结果。手动切换预览示例不会修改偏好。
+
+在「沙盒目录白名单」里，切到文本模式可一次编辑多条路径。每行写一条规则，用空格或制表符分隔权限和路径，例如 `rw ~/work`、`ro ~/docs` 或 `deny ~/work/secrets`。空行和以 `#` 开头的注释会跳过。无法识别的规则会标明行号，修正后才能预览、切回目录树或保存整份策略。
 
 scratch 专属字段（均可选）：
 

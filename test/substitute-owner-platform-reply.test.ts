@@ -8,6 +8,8 @@ import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/se
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { isPersonalSubstituteOwnerMessage, setPersonalSubstituteChatPaused } from '../src/services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat, setSubstituteEnabledForChat } from '../src/services/substitute-chat-toggle-store.js';
+import { resolveSubstituteTrigger } from '../src/im/lark/event-dispatcher.js';
+import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 
 const BOT = {
   larkAppId: 'cli_target', larkAppSecret: 'unused',
@@ -668,6 +670,92 @@ it('rechecks all-internal owner scope before sending', async () => {
   });
   await expect(sendSubstituteOwnerFinal({ ...BASE, global, platform: deps, ownerPolicy, readLiveGlobal: () => live }))
     .rejects.toMatchObject({ code: 'not_enabled' });
+  expect(deps.post).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ['union alias after open_id alias', [
+    { openId: 'ou_owner' },
+    { openId: 'ou_owner', unionId: 'on_owner' },
+  ]],
+  ['union alias before open_id alias', [
+    { openId: 'ou_owner', unionId: 'on_owner' },
+    { openId: 'ou_owner' },
+  ]],
+])('sends an owner bang using the merged canonical union id (%s)', async (_label, targets) => {
+  const personal = {
+    ...GLOBAL.personalSubstitute,
+    targets,
+    ownerBangChats: ['all-internal'],
+    allowExternal: false,
+    readOnlyTools: true,
+  };
+  const mode = composeEffectiveSubstituteMode('cli_target', undefined, personal as any);
+  const message = {
+    message_id: 'om_owner_bang_alias',
+    chat_id: 'oc_group',
+    chat_type: 'group',
+    message_type: 'text',
+    content: JSON.stringify({ text: '!hello' }),
+    create_time: '1767100800000',
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+  };
+  const trigger = resolveSubstituteTrigger('cli_target', message as any, mode as any, message.sender);
+  expect(trigger?.personalEvidence?.ownerBang).toBe(true);
+  expect(trigger?.ownerPolicy?.personalOwner).toMatchObject({
+    openId: 'ou_owner',
+    unionId: 'on_owner',
+  });
+
+  const ownerPolicy = { ...trigger!.ownerPolicy!, ownerBang: true };
+  const deps = platformDeps();
+  await expect(sendSubstituteOwnerFinal({
+    ...BASE,
+    global: { ...GLOBAL, personalSubstitute: personal },
+    ownerPolicy: ownerPolicy as any,
+    platform: deps,
+  })).resolves.toMatchObject({ messageId: 'om_platform' });
+  expect(deps.post).toHaveBeenCalledOnce();
+});
+
+it('keeps an owner-bang send when aliases are reordered during grant', async () => {
+  const initialTargets = [
+    { openId: 'ou_owner' },
+    { openId: 'ou_owner', unionId: 'on_owner' },
+  ];
+  const personal = {
+    ...GLOBAL.personalSubstitute,
+    targets: initialTargets,
+    ownerBangChats: ['all-internal'],
+    allowExternal: false,
+    readOnlyTools: true,
+  };
+  let live = { ...GLOBAL, personalSubstitute: personal };
+  const deps = platformDeps();
+  deps.requestGrant.mockImplementationOnce(async () => {
+    live = {
+      ...live,
+      personalSubstitute: {
+        ...personal,
+        targets: [
+          { openId: 'ou_owner', unionId: 'on_owner' },
+          { openId: 'ou_owner' },
+        ],
+      },
+    };
+    return grant();
+  });
+  await expect(sendSubstituteOwnerFinal({
+    ...BASE,
+    global: live,
+    readLiveGlobal: () => live,
+    platform: deps,
+    ownerPolicy: {
+      ...POLICY,
+      ownerBang: true,
+      personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
+    },
+  })).resolves.toMatchObject({ messageId: 'om_platform' });
   expect(deps.post).toHaveBeenCalledOnce();
 });
 

@@ -2,18 +2,21 @@ import { existsSync, readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { zh } from '../src/dashboard/web/i18n-zh.js';
 
 // 非文本断言：真实的成员权限组件 + 真实 dashboard CSS 放进群管理抽屉（#g-drawer）交给 Chromium，
-// 用鼠标点击验证勾选行为。抽屉样式把 .checkbox-row 里的原生复选框隐藏且 pointer-events:none，
+// 验证窄屏排布和鼠标勾选。抽屉样式把 .checkbox-row 里的原生复选框隐藏且 pointer-events:none，
 // 只有 <label> 行能把对胶囊的点击转给复选框，这一点只能在真实浏览器里看到。
+const GRANTED_MEMBER = 'ou_demo_both_5a70ccdf23c3d74981879';
 const MEMBERS = [
   { openId: 'ou_person_a', name: 'Person A', memberType: 'unknown' },
   { openId: 'ou_person_b', name: 'Person B', memberType: 'unknown' },
   { openId: 'ou_viewpoint_bot', name: 'Viewpoint Bot', memberType: 'bot', self: true },
   { openId: 'ou_peer_bot', name: 'Peer Bot', memberType: 'bot' },
+  { openId: GRANTED_MEMBER, name: '演示成员丙', memberType: 'unknown' },
 ];
 
-describe('member access rows in the group drawer are selectable with a mouse', () => {
+describe('member access rows in the group drawer', () => {
   let browser: Browser;
   let page: Page;
   let script: string;
@@ -28,8 +31,10 @@ describe('member access rows in the group drawer are selectable with a mouse', (
           import React from 'react';
           import { createRoot } from 'react-dom/client';
           import { MemberAccessSection } from './src/dashboard/web/member-access-section.tsx';
+          import { createDashboardTranslator, ensureDashboardLocale } from './src/dashboard/web/i18n.ts';
 
           const members = ${JSON.stringify(MEMBERS)};
+          const granted = ${JSON.stringify(GRANTED_MEMBER)};
           window.__calls = [];
           const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
           window.fetch = async (input, init = {}) => {
@@ -50,13 +55,21 @@ describe('member access rows in the group drawer are selectable with a mouse', (
               return json({ ok: true, raw: entries, resolved: entries });
             }
             if (path.endsWith('/grants/chat')) {
-              return json({ ok: true, subjects: body.subjectOpenIds.map(id => ({ subjectOpenId: id, chatGrantActive: false, changed: false, grantsTalk: false, grantsOperate: false })) });
+              return json({ ok: true, subjects: body.subjectOpenIds.map(id => ({
+                subjectOpenId: id, chatGrantActive: id === granted, changed: false, grantsTalk: id === granted, grantsOperate: false,
+              })) });
+            }
+            if (path.endsWith('/grants/global')) {
+              return json({ ok: true, items: [{ openId: granted }] });
             }
             return json({ ok: false, error: 'not_found' }, 404);
           };
-          const tr = key => key;
           const chat = { chatId: 'oc_drawer', memberBots: [{ larkAppId: 'cli_viewpoint', botName: 'Viewpoint Bot', inChat: true }] };
-          createRoot(document.getElementById('root')).render(<MemberAccessSection chat={chat} members={chat.memberBots} tr={tr} />);
+          const locale = document.documentElement.lang;
+          ensureDashboardLocale(locale).then(() => {
+            const tr = createDashboardTranslator(locale);
+            createRoot(document.getElementById('root')).render(<MemberAccessSection chat={chat} members={chat.memberBots} tr={tr} />);
+          });
         `,
       },
       bundle: true,
@@ -68,7 +81,7 @@ describe('member access rows in the group drawer are selectable with a mouse', (
       logLevel: 'silent',
     });
     script = result.outputFiles[0].text;
-    css = readFileSync('src/dashboard/web/style.css', 'utf8');
+    css = readFileSync('src/dashboard/web/style.css', 'utf8') + readFileSync('src/dashboard/web/design-tokens.css', 'utf8');
 
     const systemChromium = [
       '/usr/bin/chromium',
@@ -91,11 +104,12 @@ describe('member access rows in the group drawer are selectable with a mouse', (
     await page?.close();
   });
 
-  async function openDrawer(failure?: string, empty = false): Promise<Page> {
-    page = await browser.newPage({ viewport: { width: 900, height: 900 } });
-    const html = `<!doctype html><html lang="zh" data-theme="light"><head><style>${css}</style></head>`
+  type DrawerOptions = { failure?: string; empty?: boolean; locale?: 'zh' | 'en' };
+  async function openDrawer({ failure, empty = false, locale = 'zh' }: DrawerOptions = {}): Promise<Page> {
+    page = await browser.newPage({ viewport: { width: 900, height: 900 }, reducedMotion: 'reduce' });
+    const html = `<!doctype html><html lang="${locale}" data-theme="light"><head><style>${css}</style></head>`
       + '<body><dialog id="g-drawer" class="groups-manage-drawer" open><article class="g-manage-dialog">'
-      + '<div class="g-manage-body"><section role="tabpanel"><div id="root"></div></section></div>'
+      + '<div class="g-manage-body"><section role="tabpanel" id="root"></section></div>'
       + '</article></dialog></body></html>';
     await page.route('http://drawer.test/**', route => route.fulfill({ contentType: 'text/html', body: html }));
     await page.goto('http://drawer.test/');
@@ -113,8 +127,8 @@ describe('member access rows in the group drawer are selectable with a mouse', (
   const box = (openId: string) => row(openId).locator('input[type=checkbox]');
 
   it.each(['unavailable', 'malformed'])('recovers from a %s roster without writing a grant', async failure => {
-    await openDrawer(failure);
-    const retry = page.getByRole('button', { name: 'grantAdmin.retryLoad' });
+    await openDrawer({ failure });
+    const retry = page.getByRole('button', { name: zh['grantAdmin.retryLoad'] });
     await retry.waitFor({ timeout: 2000 });
     expect(await page.locator('[data-action="whole-grant"]').count()).toBe(0);
     await retry.click();
@@ -126,9 +140,45 @@ describe('member access rows in the group drawer are selectable with a mouse', (
   });
 
   it('renders an authoritative empty roster without offering a retry', async () => {
-    await openDrawer(undefined, true);
+    await openDrawer({ empty: true });
     await page.locator('[data-member-group="users"]').waitFor();
-    expect(await page.getByRole('button', { name: 'grantAdmin.retryLoad' }).count()).toBe(0);
+    expect(await page.getByRole('button', { name: zh['grantAdmin.retryLoad'] }).count()).toBe(0);
+  });
+
+  it.each(['zh', 'en'] as const)('keeps both grant badges and actions readable in %s without horizontal scrolling', async locale => {
+    await openDrawer({ locale });
+    const member = row(GRANTED_MEMBER);
+    await member.locator('[data-action="row-revoke-global"]').waitFor();
+    for (const width of [390, 820]) {
+      await page.setViewportSize({ width, height: 900 });
+      const layout = await member.evaluate(el => {
+        const panel = el.closest('.g-manage-body')!;
+        const bounds = panel.getBoundingClientRect();
+        const badges = el.querySelectorAll('.hint-ok');
+        const buttons = el.querySelectorAll('button');
+        const parts = [...badges, ...buttons];
+        const rects = parts.map(part => part.getBoundingClientRect());
+        // 元素自身可能完全在行内，文字却被裁切或挤成多行。按文字片段的纵向位置判断换行。
+        const unreadable = parts.filter((part, i) => {
+          const range = document.createRange();
+          range.selectNodeContents(part);
+          const text = [...range.getClientRects()];
+          const box = rects[i];
+          return !text.length || box.left < bounds.left || box.right > bounds.right
+            || text.some(r => r.left < box.left - 1 || r.right > box.right + 1
+              || Math.abs(r.top - text[0].top) > text[0].height / 2);
+        });
+        return {
+          badges: badges.length,
+          buttons: buttons.length,
+          unreadable: unreadable.map(part => part.textContent),
+          overflow: panel.scrollWidth > panel.clientWidth + 1,
+          overlap: rects.some((a, i) => rects.slice(i + 1).some(b =>
+            a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)),
+        };
+      });
+      expect(layout, `${width}px`).toEqual({ badges: 2, buttons: 2, unreadable: [], overflow: false, overlap: false });
+    }
   });
 
   it('clicking a member pill selects it and enables the grant button; clicking again unselects', async () => {

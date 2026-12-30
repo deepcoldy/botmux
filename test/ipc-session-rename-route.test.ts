@@ -230,4 +230,30 @@ describe('POST /api/sessions/:sessionId/rename — handler semantics', () => {
     });
     expect(active.worker.send).not.toHaveBeenCalled();
   });
+
+  it('pins a Dashboard inline rename to the current Feishu topic in a shared chat session', async () => {
+    const [a] = setupStore();
+    a.scope = 'chat';
+    a.replyTargets = {
+      om_turn_b: { rootMessageId: 'om_topic_b', updatedAt: '2026-12-30T10:05:00.000Z' },
+    };
+    a.currentReplyTarget = {
+      rootMessageId: 'om_topic_b',
+      turnId: 'om_turn_b',
+      updatedAt: '2026-12-30T10:05:00.000Z',
+    };
+    const active = activeFor(a, CAP_A);
+    active.currentTurnId = 'om_turn_b';
+    findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(active);
+    await startAuthServer();
+
+    // The Dashboard web UI sends no `source`; the route defaults to 'dashboard'.
+    const res = await postRename(a.sessionId, { title: 'Dashboard 话题名' }, { trustedHost: true });
+    expect(res.status).toBe(200);
+    const stored = sessionStore.getSession(a.sessionId)!;
+    expect(stored.sharedTopicTitles?.om_topic_b).toMatchObject({
+      title: 'Dashboard 话题名',
+      source: 'manual',
+    });
+  });
 });

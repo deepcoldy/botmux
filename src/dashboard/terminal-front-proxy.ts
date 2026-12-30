@@ -8,7 +8,7 @@ import type { Duplex } from 'node:stream';
 import { requestLiteralIp, requestLiteralLoopback } from '../core/loopback-target.js';
 import { isTerminalWakePost, parseTarget } from '../core/terminal-proxy.js';
 import { terminalStatusHtml, localeFromAcceptLanguage } from '../core/terminal-status-page.js';
-import { TERMINAL_VIEW_FORWARD_HEADER, TERMINAL_WAKE_HEADER } from '../core/terminal-control-grant.js';
+import { TERMINAL_OWNER_DM_PROOF_HEADER, TERMINAL_VIEW_FORWARD_HEADER, TERMINAL_WAKE_HEADER } from '../core/terminal-control-grant.js';
 import { TERMINAL_PLATFORM_READONLY_HINT_HEADER } from '../core/terminal-write-auth.js';
 import type {
   TerminalControlManager,
@@ -46,6 +46,17 @@ export interface TerminalFrontProxyOptions {
    * yields to a live owner elsewhere and otherwise still cold-starts locally. */
   isLocalTerminalLive?(sessionId: string): boolean;
   resolveActor(req: IncomingMessage): TerminalDashboardActor | null;
+  /** Exact personal-substitute turn owner for token-free owner-DM terminal
+   * links. Missing union identity is always fail-closed. */
+  personalOwnerDmUnionId?(sessionId: string, turnId: string): string | undefined;
+  /** First-hop proof used to re-mint the same scoped grant on the owning replica. */
+  ownerDmProof?(sessionId: string, turnId: string, capability: TerminalDashboardActor['terminalCapability']): string | null | undefined;
+  verifyOwnerDmProof?(
+    sessionId: string,
+    turnId: string,
+    capability: TerminalDashboardActor['terminalCapability'] | undefined,
+    proof: string | string[] | undefined,
+  ): 'controlled' | 'owner' | 'readonly' | false;
   control: TerminalControlManager;
   /** P1-5: resolve which auth session a bound `?viewToken=` read capability
    * belongs to (null for anything that is not a valid bound capability for
@@ -71,7 +82,7 @@ export interface TerminalFrontProxyOptions {
   wakeProof?(sessionId: string): string | null | undefined;
 }
 
-function terminalRemoteHeaders(headers: IncomingHttpHeaders): OutgoingHttpHeaders {
+function terminalRemoteHeaders(headers: OutgoingHttpHeaders): OutgoingHttpHeaders {
   const forwarded: OutgoingHttpHeaders = {};
   for (const [name, value] of Object.entries(headers)) {
     // A peer Dashboard has a different machine-local management/auth secret.
@@ -81,6 +92,11 @@ function terminalRemoteHeaders(headers: IncomingHttpHeaders): OutgoingHttpHeader
     forwarded[name] = value;
   }
   forwarded[TERMINAL_ROUTE_HOP_HEADER] = '1';
+  // Only the peer-signed owner-delegation proof crosses the replica hop. It is
+  // stripped again before the owning replica talks to its own worker.
+  if (headers[TERMINAL_OWNER_DM_PROOF_HEADER]) {
+    forwarded[TERMINAL_OWNER_DM_PROOF_HEADER] = headers[TERMINAL_OWNER_DM_PROOF_HEADER];
+  }
   return forwarded;
 }
 
@@ -210,6 +226,9 @@ type PreparedTerminalRequest =
       /** Auth session whose read stream this bridge would carry — registered so
        * logout/expiry of that authentication closes the socket immediately. */
       readAuthSessionId: string | undefined;
+      /** A valid peer owner-delegation proof is the authentication basis. Its
+       * synthetic actor has no corresponding local Dashboard login session. */
+      ownerDmDelegated: boolean;
       headers: OutgoingHttpHeaders;
     };
 
@@ -222,11 +241,14 @@ type PreparedTerminalRequest =
  * SOLE authorization basis, so the opener's ambient authentication must not
  * decide its fate in either direction. Everything else — a bound view
  * capability, an injected read grant, an injected write grant (leased or the
- * platform owner's fixed one) — lives and dies with its auth session.
+ * platform owner's fixed one) — lives and dies with its auth session. A valid
+ * peer owner-delegation proof instead stands on its own: looking up its synthetic
+ * id in this replica's login store would falsely revoke every remote upgrade.
  */
 function bridgeAuthSession(
   prepared: Extract<PreparedTerminalRequest, { revoked: false }>,
 ): string | undefined {
+  if (prepared.ownerDmDelegated) return undefined;
   return prepared.readAuthSessionId
     ?? (prepared.proxyGrant ? prepared.actor?.authSessionId : undefined);
 }
@@ -240,6 +262,48 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
     if (!parsed) return null;
     const port = options.resolvePort(parsed.sessionId);
     const actor = options.resolveActor(req);
+    let authorizedActor = actor;
+    let ownerDmProof: string | undefined;
+    let ownerDmDelegated = false;
+    // A token-free personal owner-DM link carries only the exact turn. The
+    // platform-injected principal must match that turn's frozen owner union;
+    // a peer-signed delegation may replace the principal on the owning replica.
+    const twinTurns = url.searchParams.getAll('twinTurn');
+    if (twinTurns.length > 0) {
+      const turnId = twinTurns.length === 1 ? twinTurns[0] : '';
+      const ownerUnionId = turnId
+        ? options.personalOwnerDmUnionId?.(parsed.sessionId, turnId)
+        : undefined;
+      const actorMatches = !!ownerUnionId && actor?.principalUnionId === ownerUnionId;
+      if (actorMatches && ownerUnionId) {
+        ownerDmProof = options.ownerDmProof?.(parsed.sessionId, turnId, actor?.terminalCapability) ?? undefined;
+      } else if (ownerUnionId) {
+        const capability = options.verifyOwnerDmProof?.(
+          parsed.sessionId,
+          turnId,
+          actor?.terminalCapability,
+          req.headers[TERMINAL_OWNER_DM_PROOF_HEADER],
+        );
+        if (capability) {
+          ownerDmDelegated = true;
+          authorizedActor = {
+            userId: `personal-owner-dm:${turnId}`,
+            authSessionId: `personal-owner-dm:${turnId}`,
+            expiresAt: Number.MAX_SAFE_INTEGER,
+            terminalCapability: capability,
+            principalUnionId: ownerUnionId,
+          };
+          ownerDmProof = typeof req.headers[TERMINAL_OWNER_DM_PROOF_HEADER] === 'string'
+            ? req.headers[TERMINAL_OWNER_DM_PROOF_HEADER]
+            : undefined;
+        } else {
+          authorizedActor = null;
+        }
+      } else {
+        authorizedActor = null;
+      }
+      if (!ownerUnionId || !authorizedActor) return { ...parsed, port, revoked: true };
+    }
     // An explicit `?token=` / `?viewToken=` query capability — no matter who
     // carries it, platform/H5 actors included — is the SOLE authorization basis
     // for the request (P1-6). No internal grant is injected next to it: a
@@ -286,19 +350,20 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
     // travels as an HMAC-signed `X-Botmux-Terminal-Control` header, never as a
     // passed-through client cookie/role. A guest/teammate viewToken opener has no
     // owner actor, so this branch does not fire and they stay read-only.
-    const ownerWithViewToken = actor?.terminalCapability === 'owner'
+    const ownerWithViewToken = authorizedActor?.terminalCapability === 'owner'
       && url.searchParams.has('viewToken')
       && !url.searchParams.has('token');
-    const proxyGrant = actor && (!hasExplicitQueryCapability || ownerWithViewToken)
-      ? options.control.grantForProxy(actor, parsed.sessionId)
+    const proxyGrant = authorizedActor && (!hasExplicitQueryCapability || ownerWithViewToken)
+      ? options.control.grantForProxy(authorizedActor, parsed.sessionId)
       : undefined;
-    if (actor && proxyGrant?.scope === 'read') readAuthSessionId = actor.authSessionId;
+    if (authorizedActor && proxyGrant?.scope === 'read') readAuthSessionId = authorizedActor.authSessionId;
     const headers = terminalForwardHeaders(req.headers, proxyGrant?.token, {
       // Validate the explicit capability at the worker, but do not also send
       // the legacy management cookie: a garbage `?token=` must not become a
       // writable request merely because its opener is the owner Dashboard.
       stripBrowserCredentials: hasExplicitQueryCapability,
     });
+    if (ownerDmProof) headers[TERMINAL_OWNER_DM_PROOF_HEADER] = ownerDmProof;
     // Set AFTER the header build, which drops every client-supplied `x-botmux-*`
     // on this path: a browser can never smuggle its own forward proof through.
     if (viewForwardProof) headers[TERMINAL_VIEW_FORWARD_HEADER] = viewForwardProof;
@@ -316,11 +381,11 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
     // 浏览器凭据，daemon 看不出「这是登录过的人」，所以对已鉴权的身份（本机登录 /
     // H5 / 平台 SSO，含只读访客）另附一枚唤醒证明；平台免登录访客不附。同样设在
     // terminalForwardHeaders 之后，客户端自带的同名头已被丢弃。
-    if (actor && !actor.anonymous) {
+    if (authorizedActor && !authorizedActor.anonymous) {
       const proof = options.wakeProof?.(parsed.sessionId);
       if (proof) headers[TERMINAL_WAKE_HEADER] = proof;
     }
-    return { ...parsed, port, revoked: false, actor, proxyGrant, readAuthSessionId, headers };
+    return { ...parsed, port, revoked: false, actor: authorizedActor, proxyGrant, readAuthSessionId, ownerDmDelegated, headers };
   };
 
   /** #2062 routing decision. `local` is the pre-#2062 behaviour and the only
@@ -392,7 +457,12 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
       }
       return true;
     }
-    const localOptions = { method: req.method, path: req.url, headers: prepared.headers };
+    const localOptions = {
+      method: req.method,
+      path: req.url,
+      headers: Object.fromEntries(Object.entries(prepared.headers)
+        .filter(([name]) => name !== TERMINAL_OWNER_DM_PROOF_HEADER)),
+    };
     if (plan.kind === 'local') {
       pipeHttp(req, res, onResponse => requestLiteralLoopback(
         { host: '127.0.0.1', port: plan.port },
@@ -409,7 +479,7 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
         pipeHttp(req, res, onResponse => requestLiteralIp(remote, {
           method: req.method,
           path: req.url,
-          headers: terminalRemoteHeaders(req.headers),
+          headers: terminalRemoteHeaders(prepared.headers),
         }, onResponse), bridgeAuthSession(prepared));
       } else if (plan.fallbackPort) {
         pipeHttp(req, res, onResponse => requestLiteralLoopback(
@@ -501,7 +571,6 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
         socketError(clientSocket, 403, 'authentication ended');
         return;
       }
-
       let acquisition: string | undefined;
       if (prepared.actor && prepared.proxyGrant?.scope === 'write' && prepared.proxyGrant.acquisition) {
         const registered = options.control.registerWritableSocket(
@@ -635,7 +704,8 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
     const localUpgrade = (port: number) => requestLiteralLoopback({ host: '127.0.0.1', port }, {
       method: req.method,
       path: req.url,
-      headers: prepared.headers,
+      headers: Object.fromEntries(Object.entries(prepared.headers)
+        .filter(([name]) => name !== TERMINAL_OWNER_DM_PROOF_HEADER)),
     });
     if (plan.kind === 'local') {
       startUpgrade(localUpgrade(plan.port));
@@ -647,7 +717,7 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
         startUpgrade(requestLiteralIp(remote, {
           method: req.method,
           path: req.url,
-          headers: terminalRemoteHeaders(req.headers),
+          headers: terminalRemoteHeaders(prepared.headers),
         }));
         return;
       }

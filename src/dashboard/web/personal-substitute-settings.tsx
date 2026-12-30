@@ -252,6 +252,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     progressReminderSec: validProgressReminderSec(source.progressReminderSec) ? source.progressReminderSec : DEFAULT_PROGRESS_REMINDER_SEC,
     replyFormat: isPersonalSubstituteReplyFormat(source.replyFormat) ? source.replyFormat : DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT,
     disableControlCard: source.disableControlCard === true,
+    ownerDmStreamingCard: source.ownerDmStreamingCard !== false && source.disableControlCard !== true,
     requireMention: source.requireMention !== false,
     triggerPrefixes: legacyTriggerPrefixes,
     groupTriggerPrefixes: stringList(source.groupTriggerPrefixes, legacyTriggerPrefixes),
@@ -352,6 +353,7 @@ export function personalSubstituteConfigForSave(
     progressReminderSec: value.progressReminderSec,
     ...(value.dmReplyMode !== undefined ? { dmReplyMode: value.dmReplyMode } : {}),
     disableControlCard: value.disableControlCard,
+    ownerDmStreamingCard: value.ownerDmStreamingCard,
     requireMention: value.requireMention,
     triggerPrefixes: parsePersonalSubstitutePrefixText(value.triggerPrefixes.join('\n')),
     groupTriggerPrefixes: parsePersonalSubstitutePrefixText(value.groupTriggerPrefixes.join('\n')),
@@ -2197,7 +2199,13 @@ export function PersonalSubstituteSettingsEditor(props: {
             </div>
           ) : null}
           <div className="personal-substitute-toggle-grid">
-            <ToggleRow title={tr('settings.personalSubstituteDisableControlCard')} checked={draft.disableControlCard} disabled={controlsDisabled} dataAction="personal-substitute-disable-control-card" onChange={disableControlCard => patch({ disableControlCard })} />
+            <ToggleRow
+              title={tr('settings.personalSubstituteOwnerDmStreamingCard')}
+              checked={draft.ownerDmStreamingCard}
+              disabled={controlsDisabled}
+              dataAction="personal-substitute-owner-dm-streaming-card"
+              onChange={ownerDmStreamingCard => patch({ ownerDmStreamingCard, disableControlCard: !ownerDmStreamingCard })}
+            />
           </div>
           <div className="personal-substitute-two-column">
             <div className="settings-field-row">

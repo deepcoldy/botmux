@@ -53,6 +53,8 @@ export interface FrozenCard {
   /** 冻结时的 idle 卡头标签：'silent' = 判定无需回复；'completed' = transcript
    *  模式下最终回复卡已投递。新写入以此为准，`silentIdle` 仅为读旧盘保留。 */
   idleLabel?: 'silent' | 'completed' | 'failed';
+  /** Exact owner-authored delivery outcome captured when this card was frozen. */
+  ownerDelivery?: { status: 'delivered' | 'failed'; reason?: string };
 }
 
 /** Resolve effective display mode for a frozen card.
@@ -1078,6 +1080,16 @@ export interface DaemonSession {
    *  idle 时卡头显示「已完成」而非「等待输入」。清理点与 `silentIdleTurnId`
    *  完全一致（每个新轮次入口）。内存态，不落盘。 */
   completedIdleTurnId?: string;
+  /** Exact personal-owner delivery outcome for the current owner-DM live card.
+   * Set only after the owner-authored final send settles, never from CLI idle. */
+  personalOwnerDmDelivery?: {
+    turnId: string;
+    status: 'delivered' | 'failed';
+    reason?: string;
+    ownerOpenId: string;
+    cardId?: string;
+    cardNonce?: string;
+  };
   failedIdleTurnId?: string;
   /** Last user-visible output carrier observed for each in-flight turn. The
    *  worker reconstructs explicit-send entries from the durable turn-sends

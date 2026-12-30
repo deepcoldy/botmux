@@ -72,7 +72,8 @@
 - 话题群与已有活跃会话的话题续聊始终开启。
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
 - `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
-- `disableControlCard`：是否关闭既有替身控制卡。
+- `ownerDmStreamingCard`：是否向「目标 Bot ↔ 机主私聊」推送实时流式进度卡，默认 `true`。Dashboard 只显示这一个正向开关；旧配置 `disableControlCard: true` 同样表示关闭。关闭新开关会同时停用旧静态控制卡，不会再退回旧卡片。
+- `disableControlCard`：旧版负向兼容字段。读取时与 `ownerDmStreamingCard: false` 等效；在 Dashboard 切换新开关会同步更新这两个字段，不会出现两个互相冲突的开关。
 
 ## 有 Bot 群实时接收与无 Bot 群增量轮询
 
@@ -136,6 +137,7 @@
 - 正常轮询间隔默认为 1–15 秒，空闲时逐渐拉长。限流、服务端错误和网络故障使用带抖动的指数退避，默认上限 60 秒。普通单聊请求失败或入站失败只影响该会话。全局限流、撤权、配置异常和停止会中止本轮，关闭时取消定时器和在途请求。
 - 缺少私有 Bot 的读取/表情权限时不解析 token、不请求 OpenAPI；平台模式缺少中心平台 `send_as_user` 授权时，最终发送同样 fail-closed。供应商明确拒绝或撤权后停止供应商轮询，直到本机授权状态变化。不会静默形成重试风暴，也不会退化为 Bot 或其他用户身份。
 - 复用 `ownerPresencePauseMinutes`、手动暂停、只读策略与独立会话 lane。中心平台或私有 Bot 代发前都会按目标私有 Bot 的 `larkAppId`、会话、正文指纹与机主身份登记回声证据；证据无法持久化时，原生回合在任何 payload 类型下都于 provider POST 前失败，绝不带着回声回环风险继续发送。轮询器读回时在触发前拦截，本人亲自发言仍按原规则形成避让窗口。
+- 源会话仍不发送 Bot 流式进度卡或旧静态替身控制卡。`ownerDmStreamingCard` 默认开启时，私聊免拉 Bot、群聊免拉 Bot（Bot 不在群）、用户桥插件收件以及 Bot 所在群的 AI 分身回合，统一由目标 Bot 通过 `sendUserMessage` 向已解析的唯一机主 `openId` 私聊发送一张实时流式卡，后续沿用 `updateMessage` PATCH。机主身份缺失、不是目标应用有效 `openId` 或不唯一时 fail-closed，绝不降级发往对方私聊、同事群或任何源会话。卡片标明「私聊 · 对方」或「群聊 · 群名（提问人）」与截断后的首行提问，复用实时工具/输出、状态、耗时和用量展示；终端、停止、关闭、折叠等回调按 `sessionId + messageId + nonce` 精确路由，并再次校验操作人就是本轮机主。终端不直出 read/write capability URL，只在平台绑定且 frozen owner union 可校验时提供 token-free SSO 链接，proxy 会拒绝其他身份的转发访问；compact、restart、model 和自定义命令不进入机主卡控件白名单。最终代答成功或失败后分别更新「已以本人身份回复」或「代发失败：简明原因」，终态与实际 DM 发布证明绑定，支持有界重试、pending 保留、ACK 清理和启动恢复。每轮保留实际 DM publication 证明；新轮在途不会丢弃旧轮迟到结果，恢复时按所有未 ACK 回执逐卡结算，替换终态先落盘再切换结算 attempt，recall 或终态 PATCH 确认撤回/过期时释放回执。既有分权审批流继续使用独立的机主审批卡与授权状态机，不重复加发普通流式卡。发卡/PATCH 异常只记录日志并降级，不阻断正文，也不向源会话补发卡片。
 - 不发送 Bot 流式卡、进度状态卡或替身控制卡。`nativeP2pReactionReceipts !== false` 时，个人分身全入口（原生私聊/群聊、纯收件插件入站及 Bot WebSocket）统一由本机 daemon 通过私有 Bot 的本人 `user_access_token`（需授权 `im:message.reactions:write_only` 或 `im:message`，仅要求机主本人在会话内、不要求私有 Bot 在群内）贴 `nativeP2pReactionEmoji`（默认 `Get`），并在最终答复确认送达后撤回处理中表情、贴 `nativeP2pDoneReactionEmoji`（默认 `DONE`，显式设为空串 `""` 关闭完成表情；若处理中与完成表情相同且已贴出则直接保留不重复删贴）。失败、超时、取消、空回复、被拦截或 Worker 异常退出仅按精确 `reaction_id` 撤回处理中表情，绝不贴完成表情，也不退化为 Bot 身份；未授权或失败只记录调试日志，绝不阻断正文。最终答复默认按 Markdown 富文本 `post` 以本人身份引用回复，平台模式由 `owner-platform-send.ts` 发送，插件原生模式由 `owner-bot-user-send.ts` 发送。标题、表格与中文标点邻接的加粗先转换为飞书可渲染形式，配置签名时末尾附独立引用块；裸 `<at>` 文本会被中和。超出 post 限制时复用既有 text 降级，并登记与实际请求体一致的持久回声证据，不会转成当前原生链路不支持的 `reply.md` 附件。
 
 以下实测图使用完全虚构的 Bot、身份和授权数据，分别展示浅色/深色、桌面/窄屏与权限就绪/待授权状态：
