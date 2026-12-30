@@ -325,6 +325,15 @@ describe('silentTurnRecheck', () => {
     expect(receipts()).toEqual(['om_restart']);
   });
 
+  it('只 @ 了它、没带别的字，也算直接发给它', async () => {
+    const ds = await openTopic();
+    const data = event('om_bare', 'bot');
+    data.message.content = JSON.stringify({ text: '@_user_1' });
+    await handleThreadReply(data, ctx('om_bare', { senderOpenId: OWNER }));
+    await terminal(ds, 'om_bare');
+    expect(rechecks(ds)).toEqual([recheckId('om_bare')]);
+  });
+
   it('私聊里不用 @ 也算直接发给它', async () => {
     getBot(APP).config.regularGroupMentionMode = 'never';
     const ds = await openTopic({ chatType: 'p2p' });
@@ -377,29 +386,36 @@ describe('silentTurnRecheck', () => {
     expect(rechecks(ds)).toEqual([]);
   });
 
-  it('不补：别人私聊的是主人，机器人只是替他代答', async () => {
+  // 同事私聊主人默认走访客审批，不进普通会话；机器人的访客权限单独设过，或对方是外部人，才会走到这里。
+  it.each<[string, boolean]>([
+    ['同事，机器人的访客权限设成只读', false],
+    ['外部人，消息由插件转来', true],
+  ])('不补：别人私聊的是主人，机器人只是替他代答（%s）', async (_name, external) => {
     const bot = getBot(APP);
     bot.config.replyDelivery = 'transcript';
-    bot.config.substituteMode = { enabled: true, targets: [{ openId: OWNER, name: '主人' }], replyAsOwner: true, readOnlyTools: false } as any;
+    if (!external) bot.config.guestToolPolicy = 'readonly';
     personal.config = {
-      enabled: true, targetBotAppId: APP, targets: [{ openId: OWNER, name: '主人' }], nativeP2pEnabled: true,
-      enableDm: true, dmRequirePrefix: false, readOnlyTools: false, dmScope: 'all', transport: 'platform',
+      enabled: true, targetBotAppId: APP, targets: [{ openId: OWNER, name: '主人' }], chatScope: 'all',
+      enableDm: true, triggerPrefixes: ['ask'], transport: 'platform',
+      ...(external ? { allowExternal: true, inboundTransport: 'plugin' } : {}),
     };
     const DM = 'oc_owner_and_peer';
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: APP, resolveMode: () => resolveEffectiveSubstituteMode(APP), ownsSession: () => false,
       handleNewTopic, handleThreadReply,
       admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false, isPaused: () => false, ownerSpokeAt: () => undefined },
-    } as any);
+    });
     await deliver({
       eventId: 'e_peer', providerMessageId: 'om_peer', openMessageId: 'om_peer', chatId: DM, providerChatId: DM, openChatId: DM,
-      chatType: 'p2p', chatMode: 'direct', isExternal: false, sender: { openId: OTHER, senderType: 'user', isSelf: false },
-      mentions: [], text: '在吗', hasAttachments: false, createdAtMs: Date.now(),
-    } as any, { nativeP2p: true, self: { openId: OWNER } } as any);
+      chatType: 'p2p', chatMode: 'direct', isExternal: external, sender: { openId: OTHER, senderType: 'user', isSelf: false },
+      p2pPeer: { chatId: DM, peerOpenId: OTHER, isOwnerSelfChat: false, isExternal: external },
+      mentions: [], text: 'ask 在吗', hasAttachments: false, createdAtMs: Date.now(),
+    }, { self: { openId: OWNER }, ...(external ? { pluginId: 'im-bridge' } : { nativeP2p: true }) });
     const ds = readyFork();
     const id = forks[0]!.turnId!;
     expect(ds.directlyAddressedTurns?.has(id)).toBe(true);
-    expect(recheckSilentTurn(ds, id)).toBeUndefined();
+    await terminal(ds, id);
+    expect(rechecks(ds)).toEqual([]);
   });
 
   it('bots.json 里只认明确的 true，/botconfig 也能改', () => {
