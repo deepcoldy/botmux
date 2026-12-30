@@ -45,6 +45,8 @@ export interface SetupBotFlags {
   foldBackgroundUpdates?: string;
   /** 实时卡片标题优先展示手动重命名或 CLI 自动总结的会话标题（默认 false）。 */
   streamingCardAutoTitle?: string;
+  /** 共享会话新话题异步 AI 总结标题（默认 false）。 */
+  streamingCardSharedTopicAiTitle?: string;
   /** 仅 add：feishu | lark。 */
   brand?: string;
   /** UI 语言：zh | en。 */
@@ -95,6 +97,7 @@ const BOT_FIELD_FLAGS: Record<string, keyof SetupBotFlags> = {
   '--show-in-team': 'showInTeam',
   '--fold-background-updates': 'foldBackgroundUpdates',
   '--streaming-card-auto-title': 'streamingCardAutoTitle',
+  '--streaming-card-shared-topic-ai-title': 'streamingCardSharedTopicAiTitle',
   '--brand': 'brand',
   '--lang': 'lang',
   '--welcome-message': 'welcomeMessage',
@@ -447,6 +450,7 @@ export function buildBotFromAddFlags(flags: SetupBotFlags): Record<string, any> 
     showInTeam: flags.showInTeam,
     foldBackgroundUpdates: flags.foldBackgroundUpdates,
     streamingCardAutoTitle: flags.streamingCardAutoTitle,
+    streamingCardSharedTopicAiTitle: flags.streamingCardSharedTopicAiTitle,
     // 显式 --wrapper-cli 覆盖 --cli 推导出的前缀（undefined 时不动 base 里的值）。
     wrapperCli: flags.wrapperCli,
     lang: flags.lang,
@@ -505,6 +509,7 @@ export function editInputFromFlags(flags: SetupBotFlags): BotConfigEditInput {
   if (flags.showInTeam !== undefined) input.showInTeam = flags.showInTeam;
   if (flags.foldBackgroundUpdates !== undefined) input.foldBackgroundUpdates = flags.foldBackgroundUpdates;
   if (flags.streamingCardAutoTitle !== undefined) input.streamingCardAutoTitle = flags.streamingCardAutoTitle;
+  if (flags.streamingCardSharedTopicAiTitle !== undefined) input.streamingCardSharedTopicAiTitle = flags.streamingCardSharedTopicAiTitle;
   if (flags.lang !== undefined) input.lang = flags.lang;
   if (flags.welcomeMessage !== undefined) input.welcomeMessage = flags.welcomeMessage;
   return input;

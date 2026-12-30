@@ -337,6 +337,16 @@ export interface ReplyTargetsPrunedRecord {
   evictedAt?: Record<string, string>;
 }
 
+export type SharedTopicTitleSource = 'manual' | 'cli' | 'ai' | 'request';
+
+export interface SharedTopicTitleEntry {
+  title: string;
+  source: SharedTopicTitleSource;
+  /** Native CLI episode that produced a `cli` title; ignored after /clear, /resume, or fork. */
+  nativeSessionId?: string;
+  updatedAt: string;
+}
+
 export interface ReplyTargetEntry {
   rootMessageId?: string;
   updatedAt: string;
@@ -907,6 +917,10 @@ export interface Session {
    *  Card rendering must not promote those titles after /clear, /resume or a
    *  native fork; the canonical session.title itself remains untouched. */
   cliTitleNativeSessionId?: string;
+  /** Per-topic card titles for chat-scoped shared sessions (`regularGroupReplyMode: 'shared'`),
+   *  keyed by Feishu topic `rootMessageId` (`om_...`). Bounded (oldest pruned). Keeps distinct
+   *  topics inside one shared session from leaking an earlier topic's session-level title. */
+  sharedTopicTitles?: Record<string, SharedTopicTitleEntry>;
   /** Lower bound for Dashboard request previews after a native /clear or /resume.
    * The routing queue itself spans native conversations. */
   dashboardTaskSinceMs?: number;

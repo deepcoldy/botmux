@@ -1624,6 +1624,7 @@ export const messages: Record<string, string> = {
   'config.label.claudeAdvisorButton': 'Advisor 选项',
   'config.label.claudeAdvisorButtonModel': 'Advisor 开启时的模型',
   'config.label.streamingCardAutoTitle': '实时卡片使用自动总结标题',
+  'config.label.streamingCardSharedTopicAiTitle': '共享会话按新话题自动 AI 总结标题',
   'config.label.pinStreamingCard': '置顶实时卡片',
   'config.label.usageDisplay': '用量显示位置',
   'config.label.showUsageQuota': '显示账号额度（5h / 7d）',

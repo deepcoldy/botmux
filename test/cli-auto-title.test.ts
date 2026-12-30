@@ -4,13 +4,19 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyCliAutoTitleToSession,
+  applySharedTopicTitle,
   cliSupportsLiveAutoTitlePolling,
   createCliAutoTitlePoller,
   normalizeCliAutoTitle,
   pickClaudeAutoTitle,
+  pruneSharedTopicTitles,
   readLiveCliAutoTitle,
+  recordSharedTopicRequestTitle,
   resolveNamedSessionTitle,
+  resolveSharedTopicRootId,
   resolveStreamingCardTitle,
+  SHARED_TOPIC_TITLES_MAX,
+  shouldScheduleSharedTopicAiTitle,
 } from '../src/core/cli-auto-title.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
@@ -579,5 +585,164 @@ describe('daemon footer session name', () => {
     loadWorkerPoolFunction<(ds: unknown, turnId?: string) => unknown>('auxiliaryReplyPresentation',
       { getBot: () => ({ config: {} }), privateReplyEnabled })(ds, turnId);
     expect(privateReplyEnabled).not.toHaveBeenCalled();
+  });
+});
+
+describe('shared-session per-topic streaming card titles', () => {
+  it('resolves exact topic root id only for chat-scoped topic turns', () => {
+    // Thread-scoped sessions never engage shared-topic isolation
+    expect(resolveSharedTopicRootId({
+      scope: 'thread',
+      replyTargets: { om_1: { rootMessageId: 'om_root_1', updatedAt: '2026-12-30T10:00:00.000Z' } },
+    }, 'om_1')).toBeUndefined();
+
+    // Flat chat mode turns without rootMessageId or with synthetic oc_ chat id return undefined
+    expect(resolveSharedTopicRootId({
+      scope: 'chat',
+      replyTargets: { om_1: { updatedAt: '2026-12-30T10:00:00.000Z' } },
+      currentReplyTarget: { rootMessageId: 'oc_group_1', turnId: 'om_1', updatedAt: '2026-12-30T10:00:00.000Z' },
+    }, 'om_1')).toBeUndefined();
+
+    // Exact per-turn lookup survives currentReplyTarget advancing to a newer topic
+    const session = {
+      scope: 'chat' as const,
+      replyTargets: {
+        om_turn_a: { rootMessageId: 'om_topic_a', updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_turn_b: { rootMessageId: 'om_topic_b', updatedAt: '2026-12-30T10:05:00.000Z' },
+      },
+      currentReplyTarget: { rootMessageId: 'om_topic_b', turnId: 'om_turn_b', updatedAt: '2026-12-30T10:05:00.000Z' },
+    };
+    expect(resolveSharedTopicRootId(session, 'om_turn_a')).toBe('om_topic_a');
+    expect(resolveSharedTopicRootId(session, 'om_turn_b')).toBe('om_topic_b');
+    expect(resolveSharedTopicRootId(session)).toBe('om_topic_b');
+  });
+
+  it('prevents an earlier topic title from leaking into a newer unrelated topic in a shared session', () => {
+    const sharedSession = {
+      scope: 'chat' as const,
+      rootMessageId: 'om_topic_a',
+      title: '支付链路超时排查',
+      titleSource: 'cli' as const,
+      ...CURRENT_NATIVE,
+      cliAutoTitle: '支付链路超时排查',
+      sharedTopicTitles: {
+        om_topic_a: {
+          title: '支付链路超时排查',
+          source: 'cli' as const,
+          nativeSessionId: 'native-1',
+          updatedAt: '2026-12-30T10:00:00.000Z',
+        },
+      },
+    };
+
+    // Topic A displays Topic A's title
+    expect(resolveStreamingCardTitle(sharedSession, '继续查下日志', 'Antigravity', {
+      autoTitle: true,
+      topicRootId: 'om_topic_a',
+    })).toBe('支付链路超时排查');
+
+    // Brand-new Topic B must NOT leak Topic A's cliAutoTitle or session.title
+    expect(resolveStreamingCardTitle(sharedSession, '@静香 帮我升级一下开发机上的 magpie 网关', 'Antigravity', {
+      autoTitle: true,
+      topicRootId: 'om_topic_b',
+    })).toBe('升级一下开发机上的 magpie 网关');
+
+    // Recording Topic B's opening request preserves it across bare follow-ups like "继续"
+    recordSharedTopicRequestTitle(sharedSession, 'om_topic_b', '@静香 帮我升级一下开发机上的 magpie 网关', [{ name: '静香' }]);
+    expect(resolveStreamingCardTitle(sharedSession, '继续', 'Antigravity', {
+      autoTitle: true,
+      topicRootId: 'om_topic_b',
+    })).toBe('升级一下开发机上的 magpie 网关');
+
+    // Returning to Topic A restores Topic A's title immediately
+    expect(resolveStreamingCardTitle(sharedSession, '对了再确认下刚才的支付日志', 'Antigravity', {
+      autoTitle: true,
+      topicRootId: 'om_topic_a',
+    })).toBe('支付链路超时排查');
+
+    // Legacy compatibility: opening topic without sharedTopicTitles entry still uses session-level title,
+    // while a second topic does not
+    const legacyShared = {
+      scope: 'chat' as const,
+      rootMessageId: 'om_topic_a',
+      title: '首轮原始输入',
+      ...CURRENT_NATIVE,
+      cliAutoTitle: '首话题原生标题',
+    };
+    expect(resolveStreamingCardTitle(legacyShared, '继续', 'Antigravity', {
+      autoTitle: true,
+      topicRootId: 'om_topic_a',
+    })).toBe('首话题原生标题');
+    expect(resolveStreamingCardTitle(legacyShared, '帮我查下权限配置', 'Antigravity', {
+      autoTitle: true,
+      topicRootId: 'om_topic_b',
+    })).toBe('查下权限配置');
+  });
+
+  it('enforces manual > ai > cli > request precedence, native episode guards, and bounded pruning', () => {
+    const session: {
+      scope: 'chat';
+      cliSessionId?: string;
+      sharedTopicTitles?: Record<string, { title: string; source: 'manual' | 'cli' | 'ai' | 'request'; nativeSessionId?: string; updatedAt: string }>;
+    } = { scope: 'chat', cliSessionId: 'native-1' };
+
+    expect(applySharedTopicTitle(session, 'om_b', '初始请求标题', 'request', '2026-12-30T10:00:00.000Z').changed).toBe(true);
+    // Second request does not overwrite first opening request
+    expect(applySharedTopicTitle(session, 'om_b', '后续追问标题', 'request', '2026-12-30T10:01:00.000Z').changed).toBe(false);
+    // CLI upgrades request
+    expect(applySharedTopicTitle(session, 'om_b', 'CLI 总结标题', 'cli', '2026-12-30T10:02:00.000Z').changed).toBe(true);
+    // AI upgrades CLI
+    expect(applySharedTopicTitle(session, 'om_b', 'AI 总结标题', 'ai', '2026-12-30T10:03:00.000Z').changed).toBe(true);
+    // CLI cannot downgrade AI
+    expect(applySharedTopicTitle(session, 'om_b', '迟到的 CLI 标题', 'cli', '2026-12-30T10:04:00.000Z').changed).toBe(false);
+    // Manual upgrades AI and freezes against later AI/CLI
+    expect(applySharedTopicTitle(session, 'om_b', '手动改名标题', 'manual', '2026-12-30T10:05:00.000Z').changed).toBe(true);
+    expect(applySharedTopicTitle(session, 'om_b', '迟到的 AI 标题', 'ai', '2026-12-30T10:06:00.000Z').changed).toBe(false);
+    expect(session.sharedTopicTitles?.om_b?.title).toBe('手动改名标题');
+
+    // Stale CLI entry from a previous native episode is ignored after /clear
+    const staleCliSession = {
+      scope: 'chat' as const,
+      title: '首轮',
+      cliSessionId: 'native-2',
+      sharedTopicTitles: {
+        om_c: { title: '旧原生会话 CLI 标题', source: 'cli' as const, nativeSessionId: 'native-1', updatedAt: '2026-12-30T10:00:00.000Z' },
+      },
+    };
+    expect(resolveStreamingCardTitle(staleCliSession, '全新话题排查', 'Antigravity', {
+      autoTitle: true,
+      topicRootId: 'om_c',
+    })).toBe('全新话题排查');
+
+    // Bounded pruning keeps the newest SHARED_TOPIC_TITLES_MAX entries
+    const huge: Record<string, { title: string; source: 'request'; updatedAt: string }> = {};
+    for (let i = 0; i < SHARED_TOPIC_TITLES_MAX + 5; i++) {
+      const ts = new Date(Date.UTC(2026, 11, 30, 10, 0, i)).toISOString();
+      huge[`om_${i}`] = { title: `主题 ${i}`, source: 'request', updatedAt: ts };
+    }
+    const pruned = pruneSharedTopicTitles(huge);
+    expect(Object.keys(pruned)).toHaveLength(SHARED_TOPIC_TITLES_MAX);
+    expect(pruned.om_0).toBeUndefined();
+    expect(pruned[`om_${SHARED_TOPIC_TITLES_MAX + 4}`]).toBeDefined();
+  });
+
+  it('gates async shared-topic AI summarization on substantive new requests only', () => {
+    const session = {
+      scope: 'chat' as const,
+      cliSessionId: 'native-1',
+      sharedTopicTitles: {
+        om_done_ai: { title: '已完成 AI 标题', source: 'ai' as const, updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_done_manual: { title: '手动标题', source: 'manual' as const, updatedAt: '2026-12-30T10:00:00.000Z' },
+      },
+    };
+    expect(shouldScheduleSharedTopicAiTitle(session, 'om_done_ai', '帮我重构任务队列').eligible).toBe(false);
+    expect(shouldScheduleSharedTopicAiTitle(session, 'om_done_manual', '帮我重构任务队列').eligible).toBe(false);
+    expect(shouldScheduleSharedTopicAiTitle(session, 'om_new', '继续').eligible).toBe(false);
+    expect(shouldScheduleSharedTopicAiTitle(session, 'om_new', '/compact').eligible).toBe(false);
+    expect(shouldScheduleSharedTopicAiTitle({ scope: 'thread' }, 'om_new', '帮我重构任务队列').eligible).toBe(false);
+    expect(shouldScheduleSharedTopicAiTitle(session, 'om_new', '@静香 帮我重构任务队列', [{ name: '静香' }])).toEqual({
+      eligible: true,
+      userText: '帮我重构任务队列',
+    });
   });
 });

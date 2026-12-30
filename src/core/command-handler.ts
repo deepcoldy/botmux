@@ -9,6 +9,7 @@ import { validCodexAppSideQuestion } from '../services/codex-app-side-question.j
 import { markCodexAppBtwQuotaDispatched, settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { replyTargetKey } from './reply-target.js';
+import { applySharedTopicTitle, resolveSharedTopicRootId } from './cli-auto-title.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import { resolveSessionLaunchEffort, resolveSessionLaunchModel, resolveSessionModelPinView } from './session-model.js';
 import { resolveQoderModelId } from '../services/qoder-models.js';
@@ -5617,6 +5618,14 @@ export async function handleCommand(
         if (!updated.ok) {
           await sessionReply(rootId, t('cmd.rename.usage', undefined, loc));
           break;
+        }
+        const sharedTopicRootId = ds.session.scope === 'chat'
+          ? ((message.rootId && !message.rootId.startsWith('oc_') ? message.rootId : undefined)
+            ?? resolveSharedTopicRootId(ds.session, ds.currentTurnId))
+          : undefined;
+        if (sharedTopicRootId) {
+          const topicApplied = applySharedTopicTitle(ds.session, sharedTopicRootId, updated.title, 'manual');
+          if (topicApplied.changed) sessionStore.updateSession(ds.session);
         }
         scheduleStreamingCardTitlePatch(ds);
         const agentSync = requestAgentSessionRename(ds, updated.title);

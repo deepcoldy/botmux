@@ -2045,11 +2045,13 @@ import { failedTurnCaller } from './failed-turn-caller.js';
 import { readAntigravityConversationTitle, findAttestedAntigravityConversationId } from '../services/antigravity-discovery.js';
 import {
   applyCliAutoTitleToSession,
+  applySharedTopicTitle,
   cliSupportsLiveAutoTitlePolling,
   createCliAutoTitlePoller,
   currentCliAutoTitle,
   readLiveCliAutoTitle,
   resolveNamedSessionTitle,
+  resolveSharedTopicRootId,
   resolveStreamingCardTitle,
 } from './cli-auto-title.js';
 import { antigravityTurnFailedWithoutOutput, resolveAntigravityTranscriptPath } from '../services/antigravity-transcript.js';
@@ -3969,7 +3971,10 @@ function streamingCardTitleFor(ds: DaemonSession, botCfg: BotConfig, fallback?: 
     ds.session,
     ds.currentTurnTitle,
     fallback ?? sessionCliDisplayName(ds, botCfg),
-    { autoTitle },
+    {
+      autoTitle,
+      topicRootId: resolveSharedTopicRootId(ds.session, ds.currentTurnId),
+    },
   );
 }
 
@@ -35121,13 +35126,21 @@ function setupWorkerHandlers(
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) return false;
     const previous = ds.session.cliAutoTitle;
     const previousNativeSessionId = ds.session.cliTitleNativeSessionId;
+    const previousSharedTopicTitles = ds.session.sharedTopicTitles
+      ? { ...ds.session.sharedTopicTitles }
+      : undefined;
     const result = applyCliAutoTitleToSession(ds.session, rawTitle);
     if (!result.changed || !result.title) return false;
+    const topicRootId = resolveSharedTopicRootId(ds.session, ds.currentTurnId);
+    if (topicRootId) {
+      applySharedTopicTitle(ds.session, topicRootId, result.title, 'cli');
+    }
     try {
       sessionStore.updateSession(ds.session);
     } catch (error) {
       ds.session.cliAutoTitle = previous;
       ds.session.cliTitleNativeSessionId = previousNativeSessionId;
+      ds.session.sharedTopicTitles = previousSharedTopicTitles;
       logger.warn(`[${t}] CLI auto-title persistence failed: ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
