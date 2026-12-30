@@ -10,6 +10,7 @@ import {
   isPersonalSubstituteOwnerOutboundEcho,
   notePersonalSubstituteOwnerSpokeAliases,
   getPersonalSubstituteOwnerPresenceObservation,
+  notePersonalSubstituteOwnerSpokeWithPresenceObservation,
   recordPersonalSubstituteOwnerPresenceObservation,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
@@ -666,17 +667,29 @@ export function admitPersonalSubstituteInboundMessage(input: {
     // A self question must not pause itself during daemon revalidation.
     if (ownerSender && withinActiveScope && !(message.ownerSelfChat && input.unprefixedRequest)) {
       const spokeAt = Number.isFinite(message.createdAtMs) ? message.createdAtMs : now;
-      if (deps.noteOwnerSpoke) deps.noteOwnerSpoke(chatIds, spokeAt);
-      else notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
-      if (nativeGroupPresenceToRecord) {
-        recordPersonalSubstituteOwnerPresenceObservation(
+      if (deps.noteOwnerSpoke) {
+        deps.noteOwnerSpoke(chatIds, spokeAt);
+        if (nativeGroupPresenceToRecord) {
+          recordPersonalSubstituteOwnerPresenceObservation(
+            larkAppId,
+            chatIds,
+            resolvedMessageId,
+            nativeGroupPresenceToRecord.at,
+            nativeGroupPresenceToRecord.previous,
+            now,
+          );
+        }
+      } else if (nativeGroupPresenceToRecord) {
+        notePersonalSubstituteOwnerSpokeWithPresenceObservation(
           larkAppId,
           chatIds,
           resolvedMessageId,
-          nativeGroupPresenceToRecord.at,
+          spokeAt,
           nativeGroupPresenceToRecord.previous,
           now,
         );
+      } else {
+        notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
       }
     }
     if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };

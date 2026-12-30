@@ -346,6 +346,54 @@ export function notePersonalSubstituteOwnerSpoke(
   notePersonalSubstituteOwnerSpokeAliases(larkAppId, [chatId], eventAt, now);
 }
 
+function applyOwnerSpokeAliases(
+  store: Store,
+  larkAppId: string,
+  chatIds: readonly string[],
+  at: number,
+  now: number,
+): void {
+  const byBot = store.ownerSpokeAt[larkAppId] ?? {};
+  for (const chatId of chatIds) {
+    if ((byBot[chatId] ?? -1) < at) byBot[chatId] = at;
+  }
+  const entries = Object.entries(byBot)
+    .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
+  if (entries.length) store.ownerSpokeAt[larkAppId] = Object.fromEntries(entries);
+  else delete store.ownerSpokeAt[larkAppId];
+}
+
+function applyPresenceObservation(
+  store: Store,
+  larkAppId: string,
+  chatIds: readonly string[],
+  messageId: string,
+  at: number,
+  previous: number | undefined,
+  now: number,
+): void {
+  const cutoff = now - PRESENCE_RETENTION_MS;
+  const byApp = store.ownerPresence[larkAppId] ??= {};
+  for (const chatId of chatIds) {
+    const messages = byApp[chatId] ??= {};
+    // The first attempt owns the original previous timestamp. Retries must
+    // not replace it with the timestamp written by this message itself.
+    if (!messages[messageId]) {
+      messages[messageId] = {
+        at,
+        ...(previous === undefined ? {} : { previous }),
+      };
+    }
+    const entries = Object.entries(messages)
+      .filter(([, entry]) => entry.at >= cutoff)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
+    byApp[chatId] = Object.fromEntries(entries);
+  }
+}
+
 /** Freeze every alias before one store mutation. A retry must never observe the
  * current event's timestamp on only a subset of its authenticated chat aliases. */
 export function notePersonalSubstituteOwnerSpokeAliases(
@@ -357,18 +405,7 @@ export function notePersonalSubstituteOwnerSpokeAliases(
   const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
   const chats = [...new Set(chatIds.filter(Boolean))];
   if (chats.length === 0) return;
-  mutate(store => {
-    const byBot = store.ownerSpokeAt[larkAppId] ?? {};
-    for (const chatId of chats) {
-      if ((byBot[chatId] ?? -1) < at) byBot[chatId] = at;
-    }
-    const entries = Object.entries(byBot)
-      .filter(([, timestamp]) => now - timestamp <= PRESENCE_RETENTION_MS)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_PRESENCE_CHATS_PER_BOT);
-    if (entries.length) store.ownerSpokeAt[larkAppId] = Object.fromEntries(entries);
-    else delete store.ownerSpokeAt[larkAppId];
-  });
+  mutate(store => applyOwnerSpokeAliases(store, larkAppId, chats, at, now));
 }
 
 export function personalSubstituteOwnerSpokeAt(larkAppId: string, chatId: string): number | undefined {
@@ -400,25 +437,24 @@ export function recordPersonalSubstituteOwnerPresenceObservation(
   if (!larkAppId || !messageId || !Number.isSafeInteger(at) || at < 0) return;
   const chats = [...new Set(chatIds.filter(Boolean))];
   if (chats.length === 0) return;
-  const cutoff = now - PRESENCE_RETENTION_MS;
+  mutate(store => applyPresenceObservation(store, larkAppId, chats, messageId, at, previous, now));
+}
+
+/** Update latest presence and the retry observation in one durable write. */
+export function notePersonalSubstituteOwnerSpokeWithPresenceObservation(
+  larkAppId: string,
+  chatIds: readonly string[],
+  messageId: string,
+  eventAt: number,
+  previous: number | undefined,
+  now: number = Date.now(),
+): void {
+  const at = Math.max(0, Math.min(now, Number.isSafeInteger(eventAt) ? eventAt : now));
+  const chats = [...new Set(chatIds.filter(Boolean))];
+  if (chats.length === 0 || !messageId) return;
   mutate(store => {
-    const byApp = store.ownerPresence[larkAppId] ??= {};
-    for (const chatId of chats) {
-      const messages = byApp[chatId] ??= {};
-      // The first attempt owns the original previous timestamp. Retries must
-      // not replace it with the timestamp written by this message itself.
-      if (!messages[messageId]) {
-        messages[messageId] = {
-          at,
-          ...(previous === undefined ? {} : { previous }),
-        };
-      }
-      const entries = Object.entries(messages)
-        .filter(([, entry]) => entry.at >= cutoff)
-        .sort((a, b) => b[1].at - a[1].at)
-        .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
-      byApp[chatId] = Object.fromEntries(entries);
-    }
+    applyOwnerSpokeAliases(store, larkAppId, chats, at, now);
+    applyPresenceObservation(store, larkAppId, chats, messageId, at, previous, now);
   });
 }
 
