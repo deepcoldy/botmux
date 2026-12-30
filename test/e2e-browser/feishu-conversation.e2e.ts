@@ -236,11 +236,14 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     // tie, fail closed rather than guess.
     if (tied.some((candidate) => !candidate.panel)) return '';
     if (tagNodes.length === 0) return '';
-    const anchored = tied.filter((candidate) =>
-      tagNodes.some((node) => candidate.panel.contains(node)));
-    if (anchored.length === 0) return '';
-    let deepest = anchored[0];
-    for (const candidate of anchored.slice(1)) {
+    // Panels virtualize independently: a surviving tag copy in one panel does
+    // not prove that panel is current once the other copy is gone. Require the
+    // tag to still render in EVERY tied panel before using depth to pick the
+    // unique deepest one; otherwise fail closed instead of reading history.
+    if (tied.some((candidate) =>
+      !tagNodes.some((node) => candidate.panel.contains(node)))) return '';
+    let deepest = tied[0];
+    for (const candidate of tied.slice(1)) {
       if (depthOf(candidate.panel) > depthOf(deepest.panel)) deepest = candidate;
       else if (depthOf(candidate.panel) === depthOf(deepest.panel)) return '';
     }

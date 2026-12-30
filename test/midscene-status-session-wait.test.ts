@@ -468,8 +468,11 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
-    it('uses the probe tag to disambiguate same-bottom panels that both have titles', async () => {
-      await expectResolves(`
+    it('fails closed when a same-bottom titled background panel lacks the tag', async () => {
+      // Two independent 「话题」 panels tie at the same edge. A tag in only the
+      // side panel cannot rule out virtualization of the other copy, so the
+      // background history must not be read and the wait stays fail closed.
+      await expectRejects(`
         <div id="main">
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
             <div class="panel-title" style="height:48px;"><span>话题</span></div>
@@ -544,6 +547,30 @@ if (hasChromium) {
           <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
             <div id="backgroundTopic">
               <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+              <div contenteditable="true" data-placeholder="回复话题"
+                style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+            </div>
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('rejects when only the background tag copy survives virtualization in a tie', async () => {
+      // The current side panel's tag is virtualized away and it has no echo;
+      // the wrapped background panel keeps the tag and a historical UUID.
+      // A lone background anchor must not be treated as current ownership.
+      await expectRejects(`
+        <div id="main">
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div id="late"></div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div id="backgroundTopic">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">${TAG} probe</div>
               <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
               <div contenteditable="true" data-placeholder="回复话题"
                 style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
