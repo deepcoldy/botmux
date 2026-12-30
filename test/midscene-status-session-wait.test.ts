@@ -314,6 +314,49 @@ if (hasChromium) {
       }
     }, 30_000);
 
+    it('excludes the background conversation in a native right-side topic panel', async () => {
+      const page = await openPage(`
+        <div id="main" style="position:fixed;left:610px;top:0;right:0;height:100%;">
+          <div id="background" style="position:absolute;inset:0;">
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div id="late"></div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set(), 1_000, undefined, ROOT_MESSAGE),
+        ).rejects.toThrow(/No \/status reply with a new session id/);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('reads the echo inside a native right-side topic panel', async () => {
+      const page = await openPage(`
+        <div id="main" style="position:fixed;left:610px;top:0;right:0;height:100%;">
+          <div id="background" style="position:absolute;inset:0;">
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+      try {
+        await expect(
+          waitForNewStatusSession(page, new Set(), 10_000, undefined, ROOT_MESSAGE),
+        ).resolves.toBe(NEW_SESSION);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
     it('finds the composer from its ancestor text without a placeholder attribute', async () => {
       await expectResolves(`
         <div id="main">

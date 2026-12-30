@@ -167,6 +167,35 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     }
   }
 
+  // The open topic has a 「话题」 header. Its LCA with the composer is the
+  // topic panel. In native side-panel mode the background conversation is a
+  // sibling outside that panel, so geometry (both are in the main area) cannot
+  // separate them; title containment does.
+  const height = document.documentElement.clientHeight || 1080;
+  const titles = [];
+  const titleWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let titleText;
+  while ((titleText = titleWalker.nextNode())) {
+    const value = (titleText.nodeValue || '').trim();
+    if (!/^(话题|Topic)$/.test(value)) continue;
+    const titleEl = titleText.parentElement;
+    if (!titleEl) continue;
+    const rect = titleEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    if (rect.top > height * 0.15) continue; // left-nav 「话题」 section header
+    if (rect.left < width * 0.25) continue;
+    if (titles.indexOf(titleEl) === -1) titles.push(titleEl);
+  }
+
+  let titlePanel = null;
+  for (const titleEl of titles) {
+    let candidate = composer;
+    while (candidate && !candidate.contains(titleEl)) candidate = candidate.parentElement;
+    if (!candidate || candidate === document.body || candidate === document.documentElement) continue;
+    if (candidate.getBoundingClientRect().left < width * 0.28) continue;
+    if (!titlePanel || titlePanel.contains(candidate)) titlePanel = candidate;
+  }
+
   const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const echoes = [];
   let echoText;
@@ -174,20 +203,24 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (!echoText.nodeValue || echoText.nodeValue.indexOf('/status') === -1) continue;
     const el = echoText.parentElement;
     if (!visibleMain(el)) continue;
+    if (titlePanel && !titlePanel.contains(el)) continue;
     // The echo must precede the composer in document order.
     if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
     if (tagNode && !(tagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
     echoes.push(echoText);
   }
   if (echoes.length === 0) return '';
-  const echo = echoes[echoes.length - 1];
-  const echoEl = echo.parentElement;
 
+  if (titlePanel) return titlePanel.innerText || '';
+
+  // Fallback for markup without a detectable 「话题」 header: deepest common
+  // ancestor of the echo and composer, rejecting shared wrappers spanning the
+  // left list.
+  const echoEl = echoes[echoes.length - 1].parentElement;
   let panel = composer;
   while (panel && !panel.contains(echoEl)) panel = panel.parentElement;
   if (!panel || panel === document.body || panel === document.documentElement) return '';
-  const rect = panel.getBoundingClientRect();
-  if (rect.left < edge) return ''; // shared wrapper also spans the left list
+  if (panel.getBoundingClientRect().left < width * 0.28) return '';
   return panel.innerText || '';
 })`;
 
