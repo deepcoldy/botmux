@@ -459,6 +459,22 @@ describe('delegated schedule add route', () => {
     expect(created.chatType).toBeUndefined();
     expect(h.scope.logger.warn).toHaveBeenCalledWith(expect.stringContaining('chatType lookup failed'));
   });
+
+  it('does not query chat facts for the virtual personal-delivery chat id', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.body.task.executionPosition = 'top-level';
+    h.body.task.chatId = SCHEDULE_PRIVATE_CHAT_ID;
+    h.body.task.resultDelivery = { users: ['ou_recipient'], chats: [] };
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'p2p' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect((await h.run()).status).toBe(201);
+    expect(h.scope.getChatRoutingFacts).not.toHaveBeenCalled();
+    const created = h.scope.scheduler.addTask.mock.calls[0][0];
+    expect(created.chatId).toBe(SCHEDULE_PRIVATE_CHAT_ID);
+    expect(created.chatType).toBeUndefined();
+  });
 });
 
 describe('bot-turn follow-up creation (botTurnFollowUpGrants)', () => {
