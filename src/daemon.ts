@@ -9623,6 +9623,7 @@ export const __testOnly_prewarmDocCommentSession = prewarmDocCommentSession;
 async function submitQueuedMessage(
   ds: DaemonSession, message: LarkMessage, text: string,
   replyTarget?: import('./types.js').FrozenSessionReplyTarget,
+  skipMessageUnionRepair = false,
 ): Promise<boolean> {
   const worker = ds.worker;
   const generation = ds.session.workerGeneration;
@@ -9696,6 +9697,7 @@ async function submitQueuedMessage(
     message.senderUnionId,
     senderIsBot,
     message.messageId,
+    { skipMessageUnionRepair },
   );
   if (!isCurrent()) { rollbackReplyContext(); return false; }
   // The awaits above (sender lookup, turn receipt, trusted-caller resolution)
@@ -9811,6 +9813,8 @@ function commandDepsForInvocation(input: {
   runtimeRoutingAnchor?: string;
   /** Sender identity already resolved by the route, including cross-ref peer bots. */
   senderIsBot: boolean;
+  /** Evidence from the authenticated native poller for this command only. */
+  nativeP2pSubstituteInbound?: true;
   /** Current-route readonly admission, rechecked at fork commit time. */
   revalidateReadOnly?: CommandHandlerDeps['revalidateReadOnly'];
 }): CommandHandlerDeps {
@@ -9830,6 +9834,10 @@ function commandDepsForInvocation(input: {
       },
     } : {}),
     invocationReplyTarget: replyTarget,
+    submitQueuedMessage: (ds, message, text, target) => submitQueuedMessage(
+      ds, message, text, target,
+      input.nativeP2pSubstituteInbound === true && message.messageId === input.messageId,
+    ),
     revalidateReadOnly: input.revalidateReadOnly,
     deliverCliCommand: (ds, command, message) => {
       // Same refusal as a routed passthrough: a raw command must not overtake
@@ -36756,6 +36764,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       messageId: parsed.messageId,
       replyRootId,
       runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
+      nativeP2pSubstituteInbound: ctx.nativeP2pSubstituteInbound,
       senderIsBot: isForeignBotSender,
       revalidateReadOnly: source => validateBotReadOnlyAdmission(ctx, source, substituteTrigger),
     });
@@ -42627,6 +42636,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       messageId: parsed.messageId,
       replyRootId,
       runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
+      nativeP2pSubstituteInbound: ctx.nativeP2pSubstituteInbound,
       senderIsBot: isForeignBotSender,
       revalidateReadOnly: source => validateBotReadOnlyAdmission(ctx, source, substituteTrigger),
     });
