@@ -460,6 +460,21 @@ describe('personal bridge admission without a Bot in chat', () => {
     }
   });
 
+  it('keeps a generic plugin userId-only sender on the read-only lane', () => {
+    const result = admit(message({
+      eventId: 'plugin-user-id-only',
+      providerMessageId: '81004',
+      openMessageId: 'om_plugin_user_id_only',
+      sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+    }), {
+      transport: 'platform',
+      inboundTransport: 'plugin',
+      chatScope: 'allowlist',
+      chats: ['oc_group'],
+    });
+    expect(result).toMatchObject({ ok: true, readOnly: true });
+  });
+
   it('enables human DM by default but requires its trigger prefix', () => {
     const dmPolicy = { transport: 'platform' as const, inboundTransport: 'auto' as const, chatScope: 'all' as const };
     const dm = message({

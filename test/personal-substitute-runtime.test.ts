@@ -262,6 +262,30 @@ describe('personal substitute trigger gate', () => {
     expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
   });
 
+  it('recognizes a consistent userId alias when mutual-target suppression is enabled', () => {
+    const result = gate({
+      mode: mode({
+        targets: [
+          { openId: 'ou_owner' },
+          { openId: 'ou_owner', userId: 'owner-user' },
+        ],
+        ignoreMentionsBetweenTargets: true,
+        transport: 'platform',
+        inboundTransport: 'auto',
+        triggerPrefixes: ['/bot'],
+      }),
+      sender: { userId: 'owner-user', senderType: 'user' },
+      text: '/bot hello',
+      targetMentioned: true,
+      bridge: {
+        nativeGroup: true,
+        external: false,
+        chatMode: 'group',
+      },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'sender_ignored' });
+  });
+
   it('does not make target conflict detection depend on target order', () => {
     const identity = { openId: 'ou_owner', userId: 'wrong-user' };
     expect(personalSubstituteOwnerIdentityConflict([
