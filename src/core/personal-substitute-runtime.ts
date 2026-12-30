@@ -151,8 +151,12 @@ export function isPersonalSubstituteNativeOwnerSender(
   mode: EffectiveSubstituteMode | undefined,
   sender: PersonalSubstituteSenderIdentity,
 ): boolean {
-  return !!mode?.personalSubstitute && sender.senderType === 'user'
-    && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
+  if (!mode?.personalSubstitute || sender.senderType !== 'user') return false;
+  const canonical = personalSubstituteUniqueOwnerTarget(mode.targets);
+  if (!canonical) return false;
+  if (personalSubstituteOwnerIdentityConflict(mode.targets, sender)) return false;
+  return !!personalSubstituteOwnerTargetMatch(mode.targets, sender)
+    || sender.isSelf === true;
 }
 
 export function personalSubstituteOwnerTargetMatch(
@@ -163,20 +167,20 @@ export function personalSubstituteOwnerTargetMatch(
   const userId = identity.userId?.trim();
   const unionId = identity.unionId?.trim();
   if (!openId && !userId && !unionId) return undefined;
-  return targets.find(target => {
-    if (target.appId) return false;
-    let compared = 0;
-    let matched = 0;
-    const compare = (value: string | undefined, targetValue: string | undefined): void => {
-      if (!value || !targetValue) return;
-      compared += 1;
-      if (value === targetValue) matched += 1;
-    };
-    compare(openId, target.openId?.trim());
-    compare(userId, target.userId?.trim());
-    compare(unionId, target.unionId?.trim());
-    return compared > 0 && matched === compared;
-  });
+  const canonical = personalSubstituteUniqueOwnerTarget(targets);
+  if (!canonical) return undefined;
+
+  let compared = 0;
+  let mismatched = false;
+  const compare = (value: string | undefined, targetValue: string | undefined): void => {
+    if (!value || !targetValue) return;
+    compared += 1;
+    if (value !== targetValue) mismatched = true;
+  };
+  compare(openId, canonical.openId?.trim());
+  compare(userId, canonical.userId?.trim());
+  compare(unionId, canonical.unionId?.trim());
+  return compared > 0 && !mismatched ? canonical : undefined;
 }
 
 /**
@@ -206,24 +210,21 @@ export function personalSubstituteOwnerIdentityConflict(
   const unionId = identity.unionId?.trim();
   if (!openId && !userId && !unionId) return false;
 
-  let partialMatch = false;
-  for (const target of targets.filter(item => !item.appId)) {
-    let compared = 0;
-    let mismatched = 0;
-    let matched = 0;
-    const compare = (value: string | undefined, targetValue: string | undefined): void => {
-      if (!value || !targetValue) return;
-      compared += 1;
-      if (value === targetValue) matched += 1;
-      else mismatched += 1;
-    };
+  let matched = false;
+  let mismatched = false;
+  const compare = (value: string | undefined, targetValue: string | undefined): void => {
+    if (!value || !targetValue) return;
+    if (value === targetValue) matched = true;
+    else mismatched = true;
+  };
+  // Check every alias record instead of stopping at the first fully matching
+  // record: a clean open_id alias must not mask a conflicting user/union ID.
+  for (const target of targets) {
     compare(openId, target.openId?.trim());
     compare(userId, target.userId?.trim());
     compare(unionId, target.unionId?.trim());
-    if (compared > 0 && mismatched === 0 && matched > 0) return false;
-    if (compared > 0 && matched > 0 && mismatched > 0) partialMatch = true;
   }
-  return partialMatch;
+  return matched && mismatched;
 }
 
 function escapeSignatureRegExp(value: string): string {
@@ -457,6 +458,9 @@ export function evaluatePersonalSubstituteGate(
     matchedOwnerTarget?.unionId,
   ].filter((value): value is string => !!value);
   if (ignoredIdentityValues.some(id => config.ignoredSenderOpenIds?.includes(id))) {
+    return denied('sender_ignored');
+  }
+  if (personalSubstituteOwnerIdentityConflict(mode.targets, sender)) {
     return denied('sender_ignored');
   }
   const nativeGroupOwnerSender = input.bridge?.nativeGroup === true

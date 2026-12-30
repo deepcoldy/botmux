@@ -1229,7 +1229,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       tieredAccessEnabled: true,
       targets: [
         { openId: OWNER.openId },
-        { openId: OWNER.openId, userId: 'u_b' },
+        { openId: OWNER.openId, userId: OWNER.userId },
       ],
     });
     try {

@@ -3,6 +3,7 @@ import type { SubstituteTriggerIdentity } from '../types.js';
 import { COMMANDS } from './command-schema.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-send-signature.js';
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 
 export const DEFAULT_PROGRESS_REMINDER_SEC = 0;
 export const MAX_PROGRESS_REMINDER_SEC = 7200;
@@ -103,21 +104,39 @@ export function boundOwner(targets: readonly SubstituteTriggerIdentity[]): strin
 
 type UniqueOwnerTargetIdentity = {
   appId?: string;
+  name?: string;
   openId?: string;
+  userId?: string;
+  unionId?: string;
 };
 
-/** Alias records for one human (for example an open_id plus a user_id record)
- * are still one owner. Distinct open_ids remain ambiguous and fail closed. */
+/** Alias records for one human are merged into one canonical owner. Distinct
+ * open_ids, conflicting shared aliases, malformed ids and mixed app targets
+ * remain ambiguous and fail closed. */
 export function personalSubstituteUniqueOwnerTarget<T extends UniqueOwnerTargetIdentity>(
   targets: readonly T[],
 ): T | undefined {
-  const humans = targets.filter(target => !target.appId);
-  if (humans.length === 0
-      || humans.some(target => !/^ou_[a-zA-Z0-9_-]+$/.test(target.openId ?? ''))) {
-    return undefined;
+  if (targets.length === 0 || targets.some(target => target.appId?.trim())) return undefined;
+  for (const target of targets) {
+    const openId = target.openId?.trim();
+    if (!isUsableOpenId(openId) || !openId.startsWith('ou_')) return undefined;
   }
-  const openIds = new Set(humans.map(target => target.openId));
-  return openIds.size === 1 ? humans[0] : undefined;
+  const openIds = new Set(targets.map(target => target.openId!.trim()));
+  if (openIds.size !== 1) return undefined;
+
+  const canonical: T = { ...targets[0] };
+  for (const field of ['userId', 'unionId'] as const) {
+    const values = new Set(
+      targets
+        .map(target => target[field]?.trim())
+        .filter((value): value is string => !!value),
+    );
+    if (values.size > 1) return undefined;
+    if (values.size === 1) canonical[field] = [...values][0] as T[typeof field];
+  }
+  const name = targets.map(target => target.name?.trim()).find(Boolean);
+  if (name) canonical.name = name as T['name'];
+  return canonical;
 }
 
 /** Shared by admission, queued work and the final send. One chat policy applies
