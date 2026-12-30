@@ -1180,6 +1180,46 @@ describe('restricted capacity-recovery policy', () => {
       disposeOrdinaryTurnRecovery(live);
     }
   });
+  it('moves cancellation protection to the next persisted owner after a failed stop (#6834)', () => {
+    const live = { sessionId: 'replacement-stop', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const stored = structuredClone(live);
+    attach(live, { persist: (next: OrdinaryTurnRecoveryState) => {
+      if (next.status === 'cancelled') throw new Error('stop failed');
+      stored.ordinaryTurnRecovery = structuredClone(next);
+    } });
+    try {
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'stop-a');
+      expect(live.ordinaryTurnRecovery.status).toBe('cancelled');
+      beginOrdinaryTurnRecovery(live, 'om_b');
+      handleOrdinaryTurnRecoveryTerminal(live, {
+        turnId: 'om_b', status: 'failed', retryable: true, errorCode: 'codex_capacity_exceeded',
+      });
+      expect(stored.ordinaryTurnRecovery).toMatchObject({ logicalTurnId: 'om_b', status: 'backoff' });
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'stop-b');
+      const refreshed = structuredClone(stored);
+      reapplyRetainedRecoveryCancellation(refreshed, live);
+      expect(refreshed.ordinaryTurnRecovery).toMatchObject({ logicalTurnId: 'om_b', status: 'cancelled' });
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+  it('keeps the original durable owner when both stop and the next begin fail to persist (#6834)', () => {
+    const live = { sessionId: 'consecutive-write-failures', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const stored = structuredClone(live);
+    const persist = vi.fn(() => { throw new Error('disk full'); });
+    attach(live, { persist });
+    try {
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'stop-a');
+      expect(live.ordinaryTurnRecovery.status).toBe('cancelled');
+      expect(() => beginOrdinaryTurnRecovery(live, 'om_b')).toThrow('disk full');
+      expect(persist).toHaveBeenCalledTimes(2);
+      expect(live.ordinaryTurnRecovery).toMatchObject({ logicalTurnId: 'om_b', status: 'cancelled' });
+      reapplyRetainedRecoveryCancellation(stored, live);
+      expect(stored.ordinaryTurnRecovery).toEqual(live.ordinaryTurnRecovery);
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
   it('keeps the replacement backoff armed when the previous session is disposed late', () => {
     const original = { sessionId: 'capacity-replace', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
     const replacement = structuredClone(original);
