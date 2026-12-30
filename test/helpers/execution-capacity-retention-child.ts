@@ -371,11 +371,13 @@ function noticeBurst(kind: 'sent' | 'suppressed', retained?: 'unknown' | 'pendin
         sql: realSql() }));
     }
     const saved = priors.find(value => value.uuid === original!.uuid);
-    assert.deepEqual(saved, original, 'unknown/pending old notice must retain its original complete identity outside the resolved window');
-    const newerResolved = priors.slice(priors.findIndex(value => value.uuid === original!.uuid) + 1).filter(value => value.state === 'sent' || value.state === 'suppressed');
-    assert(newerResolved.length >= WINDOW, 'retained original must actually be outside the ordinary resolved window');
-    Object.assign(noticeAudit, { originalBefore: original, originalAfterRetention: saved, newerResolvedCount: newerResolved.length, outsideResolvedWindow: true });
-    if (retained === 'unknown') {
+    if (original.state === 'pending') {
+      assert.equal(saved, undefined, 'cancelled unclaimed notice outlived the resolved window');
+    } else {
+      assert.deepEqual(saved, original, 'unknown old notice must retain its original complete identity outside the resolved window');
+      const newerResolved = priors.slice(priors.findIndex(value => value.uuid === original!.uuid) + 1).filter(value => value.state === 'sent' || value.state === 'suppressed');
+      assert(newerResolved.length >= WINDOW, 'retained original must actually be outside the ordinary resolved window');
+      Object.assign(noticeAudit, { originalBefore: original, originalAfterRetention: saved, newerResolvedCount: newerResolved.length, outsideResolvedWindow: true });
       const current = cap.claimExecutionCapacityQueueNotice(APP, target.sessionId);
       assert(current);
       assert.notEqual(current.uuid, original.uuid);
