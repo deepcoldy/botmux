@@ -16,6 +16,10 @@ export interface PendingCliInput {
   displayText?: string;
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
+  /** Conditional group mode provenance. Unlike queueAfterActiveTurn, this is
+   * re-evaluated against the active principal at the actual write edge and is
+   * preserved by the unsent-input journal. */
+  queueIfOtherSender?: true;
   /** Bot queue provenance. Followed replies still carry their own serial
    * constraint and remain excluded from isHeldBotInput. */
   foreignBotInput?: true;
@@ -331,6 +335,9 @@ export function mergeQueuedCliInput(
   if (automaticScheduledInputTask(tail) || automaticScheduledInputTask(next)
     || isDecisionBoardTurnId(tail.turnId) || isDecisionBoardTurnId(next.turnId)
     || tail.queueAfterActiveTurn || next.queueAfterActiveTurn
+    // A conditional marker belongs to one logical envelope. Mixed coalescing
+    // would either drop that constraint or apply it to a message that never had it.
+    || (!!tail.queueIfOtherSender !== !!next.queueIfOtherSender)
     || tail.dispatchAttempt !== undefined || next.dispatchAttempt !== undefined
     || tail.codexAppDispatchId || next.codexAppDispatchId
     || tail.traexAutoModelRecovery || next.traexAutoModelRecovery

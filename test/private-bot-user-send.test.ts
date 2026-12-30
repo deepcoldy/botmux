@@ -379,7 +379,7 @@ describe('sendOwnerTextViaPrivateBot', () => {
     expect(deps.noteOutbound).not.toHaveBeenCalled();
   });
 
-  it('skips echo evidence for a reply target without any chat id instead of writing an empty entry', async () => {
+  it('fails closed when a requested echo registration has no routable chat id', async () => {
     const deps = baseDeps();
     const result = await sendOwnerTextViaPrivateBot({
       bot: BOT, openId: ALICE,
@@ -387,8 +387,11 @@ describe('sendOwnerTextViaPrivateBot', () => {
       text: 'reply-only', clientRequestId: 'req-reply-echo',
       echo: {},
     }, deps);
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      ok: false, code: 'echo_evidence_unavailable', providerAttempted: false,
+    });
     expect(deps.noteOutbound).not.toHaveBeenCalled();
+    expect(deps.post).not.toHaveBeenCalled();
   });
 
   it('binds echo owner to the token holder and ignores a mismatched caller open id', async () => {

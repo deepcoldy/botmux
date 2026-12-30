@@ -2008,9 +2008,10 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         turnId: 'om_pre_a', status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, 'om_pre_a'))?.phase).toBe('ambiguous');
-      expect(postedReplies.find(r => r.turnId === 'om_pre_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_pre' });
+      await vi.waitFor(() => {
+        expect(store.read(replyCardKey(ds, 'om_pre_a'))?.phase).toBe('ambiguous');
+        expect(postedReplies.find(r => r.turnId === 'om_pre_a')?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_pre' });
+      });
     }
 
     // Control 2: Genuine same-topic Pi `/new`, `/clone`, `/import /valid/session.jsonl` stay legitimately silent.
@@ -2046,8 +2047,8 @@ describe('session rotation command causality (Pi & Antigravity raw_input → rot
         turnId: turnA, status: 'ambiguous', errorCode: 'pi_session_rotated',
         ...(wh.emittedTerminals[0]!.mergedMeta ?? {}),
       } as WorkerToDaemon);
-      await drainAsync();
-      expect(store.read(replyCardKey(ds, turnA))?.phase).toBe('superseded');
+      // Check silence only once this turn has actually settled.
+      await vi.waitFor(() => expect(store.read(replyCardKey(ds, turnA))?.phase).toBe('superseded'));
       expect(postedReplies.filter(r => r.turnId === turnA)).toHaveLength(0);
     }
 

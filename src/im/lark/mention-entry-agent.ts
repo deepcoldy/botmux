@@ -25,7 +25,7 @@ export function feishuMentionLaunchSnapshot(
   if (!rule || ctx.chatType !== 'group' || isForeignBot
     || event.sender?.sender_type !== 'user' || ctx.sessionGroupBirth || ctx.messageListener
     || ctx.substituteTrigger || ctx.commandTrigger || ctx.crossChatThreadFollowUp
-    || ctx.vcMeetingImTurnOrigin || ctx.completionProposalContinuation || ctx.oncallPrivateIntake) return;
+    || ctx.vcMeetingImTurnOrigin || ctx.completionProposalContinuation || ctx.reactionEventTrigger || ctx.oncallPrivateIntake) return;
   const mentioned = (message: MentionEvent['message']) => messageMentionsBot(message, ctx.larkAppId, bot.botOpenId);
   const seed: MentionEvent | undefined = ctx.forwardSeedData;
   const sameSenderSeed = seed?.sender?.sender_type === 'user' && !!event.sender.sender_id?.open_id
@@ -73,7 +73,7 @@ export function feishuTemplateRequest(
   const aliases = bot.config.agentAliases;
   if (!aliases?.length || foreign || data.sender?.sender_type !== 'user' || ctx.chatType !== 'group'
     || ctx.messageListener || ctx.forwardSeedData || ctx.substituteTrigger || ctx.crossChatThreadFollowUp
-    || ctx.sessionGroupBirth || ctx.cascadeBodyReentry || ctx.effortTaskReentry || ctx.completionProposalContinuation) return;
+    || ctx.sessionGroupBirth || ctx.cascadeBodyReentry || ctx.effortTaskReentry || ctx.completionProposalContinuation || ctx.reactionEventTrigger) return;
   const cmd = agentCommand(data, ctx.larkAppId, bot.botOpenId);
   if (!cmd || (!messageMentionsBot(data.message, ctx.larkAppId, bot.botOpenId)
     && ctx.commandTrigger?.cmd !== '/agent_' + cmd.alias)) return;

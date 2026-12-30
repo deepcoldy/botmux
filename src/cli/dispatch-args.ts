@@ -78,6 +78,20 @@ export function validateNewTopicRepoDispatchArgs(args: DispatchArgs): string | n
   return null;
 }
 
+/** Options that the direct new-topic launch cannot deliver. Check before any grant or provider write. */
+export function unsupportedDirectLaunchOption(args: DispatchArgs): string | undefined {
+  if (args.into || args.sharedThread || args.startIn || (args.model === undefined && args.reasoningEffort === undefined)) return;
+  if (args.repo !== undefined) {
+    if (args.botApps.length && args.bots.length) return '--bot';
+    if (args.standby) return '--standby';
+    return;
+  }
+  if (args.resultDelivery && args.resultDelivery !== 'relay') return '--result-delivery';
+  if (args.delegates?.length) return '--delegate';
+  if (args.noDelegates?.length) return '--no-delegate';
+  if (args.steer) return '--steer';
+}
+
 export function dispatchRelayTimeoutMs(args: DispatchArgs): number {
   const targets = new Set(args.botApps.map(spec => spec.split(':', 1)[0]?.trim()));
   const count = topicDispatchDirectory(args) === undefined && !args.sharedThread ? 1 : Math.max(1, targets.size);

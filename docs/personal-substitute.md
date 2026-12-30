@@ -8,9 +8,9 @@
 
 ### 插件统一收件，平台以本人身份回复
 
-1. 给目标 Bot 启用一个已登录且支持 `inbound` 的收件插件。将允许的群聊和真人私聊会话 ID 同时填入插件和分身白名单。
-2. 将发送通道 `transport` 设为 `platform`，绑定本人身份并确认平台的 `send_as_user` 授权。将收件来源 `inboundTransport` 设为 `plugin`，按需开启群聊和真人私聊。群内有无 Bot 都由插件接收分身消息，直接 @Bot 和 Bot 私聊仍走原路。
-3. 选 `auto` 可分别按群聊和私聊的能力选择来源。官方读源暂未实现，当前仍需恰好一个就绪的收件插件。要固定回插件，只需将收件来源改回 `plugin`。显式设为 `platform` 会暂停分身收件。
+1. 群聊插件收件需给目标 Bot 启用一个已登录且支持 `inbound` 的插件，并将允许的群聊 ID 同时填入插件和分身白名单；平台模式的原生私聊不依赖此插件。
+2. 将发送通道 `transport` 设为 `platform`，绑定本人身份并确认平台的 `send_as_user` 授权。将收件来源 `inboundTransport` 设为 `plugin`，按需开启群聊和真人私聊。群内有无 Bot 都由插件接收分身消息；平台模式的真人私聊由私有 Bot 原生读取，未命中分身条件的直接 @Bot 和 Bot 私聊仍走原路。
+3. `auto` 的群聊仍需要恰好一个就绪插件，因为官方群聊读源暂未实现；平台模式的私聊由原生轮询独立处理。固定 `plugin` 只选择插件收件源，不会抢占已自动启用的原生私聊；显式 `platform` 会暂停插件/官方读源，但不替代 `enableDm` 的原生私聊开关。
 
 收件来源选「跟随发送通道」会移除 `inboundTransport`，恢复原有行为。平台发送时只接收 Bot 所在群的 WS 消息，插件发送时仍需同一插件收发。更换收件来源不会改变发送通道。平台授权或发送失败时停止投递。
 
@@ -50,11 +50,13 @@
 
 ## 主客分权
 
-`personalSubstitute.tieredAccessEnabled` 默认 `false`。省略它会沿用原有会话和 `readOnlyTools` 设置，单独开启的 `all_internal_human` 私聊始终执行主客分权。希望同事能查资料、但敏感操作需要本人确认时，可在「AI 分身」开启「主客分权」。
+`personalSubstitute.tieredAccessEnabled` 默认 `false`。新配置不再在「AI 分身」页编辑这个开关：请前往目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」，在关闭、只读工具、分级审批中选一档。AI 分身页只展示目标 Bot 的生效策略、CLI 能力提示和跳转入口。
+
+省略 Bot 的 `guestToolPolicy` 时，旧全局 `tieredAccessEnabled: true`（含旧版 `all_internal_human` 私聊规则）仍按分级审批生效，旧 `readOnlyTools` 缺省/true 仍按只读生效；不会把旧限制静默变成“关闭”。在 Bot 页显式保存任一档后，`guestToolPolicy` 成为唯一权威，旧字段原样保留用于降级恢复。选择“关闭”或从只读切到分级审批必须显式确认；启用一个不受限的分身目标也需要确认。
 
 1. 选择本机可独立启动的 CLI，明确指定模型和可信工作目录。只绑定一名真人，须有目标 Bot 所属应用签发的 `openId`。显示名、转发、引用和消息正文都不能证明本人身份。
 2. 若选 `transport: "platform"`，还需要同一人的 `unionId`、已绑定且支持本人发送的平台和本人的有效授权。未指定收件来源时仅接收群聊。保存时检查就绪状态，分权回合发送前再次核验身份及授权，失败时停止发送。
-3. 展开「查看全部入口的主客分权能力」，检查当前入口的限制。启用分权、切换分权 Bot 或恢复更宽松的工具权限时，Dashboard 要求再次确认。取消确认不会保存。分权期间保留原只读偏好，关闭后恢复。
+3. 查看当前 CLI 的主客分权能力与登录提示。启用分权、切换分权 Bot 或恢复更宽松的工具权限时，Dashboard 要求再次确认，取消不会保存。唯一主人绑定、PreToolUse、敏感读取/写入合单审批与发送前复核保持原有语义。
 
 确认是内部会话后，绑定本人使用独立的主人会话。其他已核实用户的每个问题使用新访客会话。访客可直接执行可识别的普通查询。对守卫收到的敏感读取、写入和不明操作，先暂停并回复可公开的结论，再把本轮待批项合成一张卡私发给主人。以 `/discuss` 开头的问题只讨论和做普通查询，不能申请审批。
 
@@ -86,38 +88,36 @@
 ## 场景与会话范围
 
 - `enableGroup`：普通群与话题群，默认 `true`。
-- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。Bot 自身的私聊独立处理。
-- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
-- `dmScope` 省略或设为 `inherit` 时沿用群范围。配置文件也接受 `follow_chat_scope`。设为 `allowlist` 可单独限制私聊。
-- `owner_self_only` 要求开启私聊时在 `chats` 填写本人的自聊会话 ID，并由插件核验登录本人、发送者和会话对端三者一致。只凭本人发言无法触发。本人自聊仍须使用有效前缀，无需 @自己。
-- `all_internal_human` 允许已核验的本人自聊和内部同事主动发来的问题，需要插件收件、平台发送及完整前缀。主人发给同事的消息不会触发。即使群聊未开启主客分权，同事私聊也走独立访客流程。普通只读查询可直接回答，敏感读取、写入等先向主人的 Bot 私聊发送审批卡。私聊文字 `/ok` 无效。
-- `chats`：`allowlist` 使用的会话 ID 列表。
-- `excludedChats`：硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
-- `topicGroups`：是否覆盖话题群，默认 `true`。
-- `topicActiveSessionTrigger`：已有活跃话题会话时是否仍允许个人替身触发，默认 `true`。
+- `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。开启后覆盖已核验的本人自聊和内部同事私聊；外部联系人仍由 `allowExternal` 单独控制。Bot 自身的私聊独立处理。
+- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`，群聊与私聊统一应用。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
+- `chats`：`allowlist` 对群聊和私聊共用的会话 ID 白名单。
+- `excludedChats`：群聊和私聊共用的硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
+- 话题群与已有活跃会话的话题续聊始终开启。
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
 - `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
 - `disableControlCard`：是否关闭既有替身控制卡。
 
-## 私有 Bot 原生私聊（可选）
+## 私有 Bot 原生私聊
 
-原生私聊与既有插件/平台群聊通道相互独立，默认关闭。只有同时满足以下条件才会启动：
+原生私聊把「读取与表情回执」和「最终回复代发」解耦。本机 daemon 始终使用机主在私有 Bot 上的 `user_access_token` 读取私聊、贴/撤处理中表情；最终回复按当前出站模式选择中心平台或私有 Bot，绝不因权限不足退化为 Bot 身份。
 
-- `enabled=true`、选中当前 `targetBotAppId`、`enableDm !== false`，且显式设置 `nativeP2pEnabled=true`；
-- 只有一个真人机主，且具备目标应用签发的有效 `openId`；多人或身份不完整时 fail-closed；
-- 机主通过「AI 分身 → 私聊规则 → 一键增量授权」显式取得全部按需权限：`im:chat:read`、`im:message.p2p_msg:get_as_user`、`im:message.send_as_user`、`im:message.reactions:write_only`。授权状态逐项可见，入口仅对主机管理员开放，不改变普通 `/login` 的默认权限集。
+中心化平台模式（`transport: "platform"`）下，打开「启用私聊」即自动启用原生收件，不再需要第二个 `nativeP2pEnabled` 开关：
 
-启动后，本机 daemon 直接使用该机主在私有 Bot 上的 `user_access_token` 调用飞书 OpenAPI，不经中心平台或插件代读。直连与托管 Bot 都复用同一套本地 token 管理；token 不写入轮询状态、日志或 Dashboard 响应。
+- 全局 `enabled=true`、选中当前 `targetBotAppId`、`enableDm !== false`，并且只有一个具备目标应用有效 `openId` 的真人机主；多人或身份不完整时 fail-closed；
+- 私有 Bot 只申请 3 项零审批权限：`im:chat:read`、`im:message.p2p_msg:get_as_user`、`im:message.reactions:write_only`，**不申请** `im:message.send_as_user`；
+- 最终回复复用上方中心化平台已审批、已授权的 `im:message.send_as_user`。平台尚未授权时会明确失败，不会改用私有 Bot 或 Bot 身份发送。发送通道、目标 Bot 或机主有未保存修改时，需先保存再检查/发起私有 Bot 授权，避免使用旧权限包。
+
+插件模式（`transport: "plugin"`）默认仍由插件桥接私聊；只有显式打开 `nativeP2pEnabled=true` 才切换到原生收件。此时没有平台代发，私有 Bot 需要完整 4 项权限（上述 3 项加 `im:message.send_as_user`），并通过 `owner-bot-user-send.ts` 直接回复。两种授权入口都只对主机管理员开放，均不改变普通 `/login` 或默认 `lark-scopes.json` 的权限集。
 
 ```json
 {
   "personalSubstitute": {
     "enabled": true,
+    "transport": "platform",
     "targetBotAppId": "cli_target",
-    "targets": [{ "openId": "ou_owner" }],
+    "targets": [{ "openId": "ou_owner", "unionId": "on_owner" }],
     "enableGroup": true,
     "enableDm": true,
-    "nativeP2pEnabled": true,
     "groupTriggerPrefixes": ["/group-ai"],
     "dmTriggerPrefixes": ["/dm-ai"],
     "groupRequirePrefix": true,
@@ -131,15 +131,17 @@
 轮询与投递语义：
 
 - 会话发现使用 `GET /open-apis/im/v1/chats`（用户态、`types=p2p`、活跃时间倒序），消息增量使用 `GET /open-apis/im/v1/messages`（`container_id_type=chat`、创建时间升序）。只接受明确标记为 `chat_mode=p2p` 且可确认内外部属性的会话；群聊绝不进入该链路。
-- 首次开启先持久化当前水位线，不回放历史私聊。新发现的既有单聊也从当前轮次起算。正常 daemon 重启会从持久化水位线继续；关闭原生私聊后再开启则建立新的无历史回放代际。`nativeP2pEpoch` 由服务端在启用、切换 Bot 或机主时单调递增，浏览器不能回退它；配置读取异常只停止轮询，不会把游标当成已禁用状态删除。状态文件仅保存 Bot、机主、会话、消息 ID 和时间戳，权限为 `0600`，不保存正文或 token。
-- 消息先写入持久 pending 标记，再进入 daemon。原生回合的 Session/FIFO/opening 接单记录与该 Session 的 SQLite 写入同事务落入 `native_p2p_admissions`；若接单已提交而 cursor 尚未结算，恢复时只补游标，不重复执行 prompt。live-worker 回合固定串行，先把冻结输入写入 durable `queuedActivationTail` 并同事务登记 admission，再 promote 到 worker；worker 在 IPC 或提交回执前退出、或接单后收尾失败时，cursor 可凭已提交 admission 结算，输入由既有 FIFO 恢复。策略拒绝等确定未执行结果正常结算。明确没有接单记录才允许重投，读取失败则 fail-closed。
-- 当前只执行 `text` / `post` 文本回合；图片、文件、媒体及含这些附件的消息显式结算为不支持，不构造空 prompt。附件仍会经过回声抑制、owner presence、暂停与发送人门禁观察，本人发附件也会形成既有避让窗口。原生链路拥有的同一批 Bot WebSocket 私聊候选会让出普通 Bot 路由，避免同一轮执行两次；需要前缀时，未命中个人前缀的直接 Bot 私聊仍走原普通路由。
-- 原生 direct-P2P 沿用 legacy `replyMode`，其中 `thread` 按 `plain` 处理；`dmReplyMode` 只用于普通桥接私聊，不能覆盖原生选择。首次准入与 daemon 二次重验共用同一 reply planner。
-- 秒级查询重叠页由已结算消息 ID 去重，并与既有 `PersonalSubstituteMessageDedupLedger` 共同避免跨入口重复答复。活跃重叠窗口不会按容量淘汰证据；完整页链和发现链都持久化续页 token，且同一消息页链冻结原始 `start_time`，因此同秒超过两页或超过 200 个会话也能在后续轮次继续，不会反复停在同一页。续页 token 被供应商明确拒绝或响应无法继续时，只作废该 continuation 并从现有 watermark 重建查询，settled ID 与 pending 均保留。
-- 活跃期使用较短间隔，静默期逐步拉长（默认 1–15 秒）；429、5xx 和网络错误使用带抖动的有界指数退避（默认上限 60 秒）。每轮最多 2 页会话、16 个单聊、每个单聊 2 页消息，单轮串行执行。单个会话的普通 4xx 或入站失败按会话独立退避，不阻塞健康会话；全局限流、撤权、配置异常与停止仍会中止当前轮。停止或关闭设置会取消定时器和在途请求。
-- 缺少权限时不解析 token、不请求 OpenAPI；供应商明确拒绝或撤权后停止供应商轮询，直到本机授权状态变化。不会静默形成重试风暴，也不会退化为 Bot 或其他用户身份。
-- 复用 `ownerPresencePauseMinutes`、手动暂停、只读/主客分权与独立会话 lane。本人代发回声在触发前拦截；本人亲自发言仍按原规则形成避让窗口。
-- 不发送 Bot 流式卡、进度卡或替身控制卡。`nativeP2pReactionReceipts !== false` 时，开始处理会以本人身份贴 `nativeP2pReactionEmoji`（默认 `Get`），完成后仅撤掉处理中表情；贴/撤失败只记录日志，不阻断正文。最终答复默认按 Markdown 富文本 `post` 以本人身份发送，标题、表格与中文标点邻接的加粗先转换为飞书可渲染形式，配置签名时末尾附独立引用块；裸 `<at>` 文本会被中和。超出 post 限制时复用既有 text 降级，并登记与实际请求体一致的持久回声证据，不会转成当前原生链路不支持的 `reply.md` 附件。
+- 首次获授权轮询时记录机主的起始水位，之后才发现的会话也从这个水位或更近的归档水位起算。daemon 重启沿用游标，关闭后重新启用则从新水位开始。启用、显式关闭 `enableDm`、切换 Bot 或机主时，服务端递增 `nativeP2pEpoch`，浏览器不能回退它。读取配置失败只暂停轮询，同一代的退避仍然有效。权限为 `0600` 的 JSON 文件保存标识、会话元数据、时间戳和分页状态，不保存消息正文或访问令牌。
+- 消息进入 daemon 前先标为 pending。原生回合接单时，Session、FIFO 或 opening 的写入与 `native_p2p_admissions` 在同一 SQLite 事务中提交。已有 worker 的输入先冻结并写入 `queuedActivationTail`，再串行发给 worker。即使 worker 在 IPC 或提交回执前退出，已有 FIFO 也能恢复已接单的输入。
+- 轮询器把已确定的处理结果（包括策略拒绝）写入 SQLite 的 `native_p2p_settlements`，然后更新 JSON 游标。恢复时若发现接单或结算记录，只补游标。两者均不存在才可重投，查询失败时停止处理。重启后旧投递才完成时，保留结算记录，旧轮次不会把消息 ID 或续页标记写入新游标。
+- 当前只执行 `text` / `post` 文本回合；图片、文件、媒体及含这些附件的消息显式结算为不支持，不构造空 prompt。附件仍会经过回声抑制、owner presence、暂停与发送人门禁观察，本人发附件也会形成既有避让窗口。原生链路只让出同一范围内、符合触发条件的 Bot WebSocket 私聊候选，避免同一轮执行两次；未命中个人前缀的直接 Bot 私聊仍走原普通路由。即使 `dmRequirePrefix=false` 允许同事免前缀，机主自己发出的原生私聊也始终必须命中有效前缀，不会把机主与同事的普通聊天误触发为分身任务。
+- 原生 direct-P2P 沿用 legacy `replyMode`，其中 `thread` 按 `plain` 处理；`dmReplyMode` 只用于普通桥接私聊，不能覆盖原生选择。直达私聊始终以 `chatId` 作为会话锚点：不带 root 的普通追问以及带引用/回复标记的追问都续用同一 chat 会话，daemon 重启后也一样；只有明确的 `chatMode=topic` 才按话题根隔离。只读/主客分权仍使用各自 lane，不改变直达私聊的续聊范围。首次准入与 daemon 二次重验共用同一 reply planner。
+- 消息分页会保存续页标记并固定原始 `start_time`。标记失效时只重置续页进度，保留 pending 和已结算的消息 ID。查询末尾的重叠秒按消息 ID 去重，跨入口复用 `PersonalSubstituteMessageDedupLedger`。每位机主通常保留 200 个 JSON 游标，未完成的工作和当前活跃窗口可临时超出上限。淘汰前先在 SQLite 归档会话水位和剩余的结算 ID。
+- 每轮从活跃度最高的会话首页开始，符合条件的单聊不足 20 个时最多补一页。每轮串行读取最多 20 个单聊，每个单聊最多两页消息。仍在候选中的会话等到实际尝试读取才离开等候队列。单个会话退避时不占名额。恢复中断任务时，若遇到全局限流或网络请求重试耗尽，本轮立即结束。下次有可读的普通活跃会话时先读一个。同一份配置暂时读不到时，保留未读次序和这次优先机会。
+- 正常轮询间隔默认为 1–15 秒，空闲时逐渐拉长。限流、服务端错误和网络故障使用带抖动的指数退避，默认上限 60 秒。普通单聊请求失败或入站失败只影响该会话。全局限流、撤权、配置异常和停止会中止本轮，关闭时取消定时器和在途请求。
+- 缺少私有 Bot 的读取/表情权限时不解析 token、不请求 OpenAPI；平台模式缺少中心平台 `send_as_user` 授权时，最终发送同样 fail-closed。供应商明确拒绝或撤权后停止供应商轮询，直到本机授权状态变化。不会静默形成重试风暴，也不会退化为 Bot 或其他用户身份。
+- 复用 `ownerPresencePauseMinutes`、手动暂停、只读/主客分权与独立会话 lane。中心平台或私有 Bot 代发前都会按目标私有 Bot 的 `larkAppId`、会话、正文指纹与机主身份登记回声证据；证据无法持久化时，原生回合在任何 payload 类型下都于 provider POST 前失败，绝不带着回声回环风险继续发送。轮询器读回时在触发前拦截，本人亲自发言仍按原规则形成避让窗口。
+- 不发送 Bot 流式卡、进度状态卡或替身控制卡。`nativeP2pReactionReceipts !== false` 时，开始处理会继续使用私有 Bot 的本人 token 贴 `nativeP2pReactionEmoji`（默认 `Get`），完成后仅撤掉处理中表情；即使最终答复改走平台也不会误用插件反应网关。贴/撤失败只记录日志，不阻断正文。最终答复默认按 Markdown 富文本 `post` 以本人身份引用回复，平台模式由 `owner-platform-send.ts` 发送，插件原生模式由 `owner-bot-user-send.ts` 发送。标题、表格与中文标点邻接的加粗先转换为飞书可渲染形式，配置签名时末尾附独立引用块；裸 `<at>` 文本会被中和。超出 post 限制时复用既有 text 降级，并登记与实际请求体一致的持久回声证据，不会转成当前原生链路不支持的 `reply.md` 附件。
 
 以下实测图使用完全虚构的 Bot、身份和授权数据，分别展示浅色/深色、桌面/窄屏与权限就绪/待授权状态：
 
@@ -150,7 +152,7 @@
 
 ## 回复格式与进度提醒
 
-插件收件、平台以本人身份回复时，已核验的内部会话可对匹配 `triggerPrefixes` 的请求使用以下设置。更换前缀无需更换格式。本人自聊直接回答，发送前会清理多余的代答前缀和裸提及标签，按配置统一署名。
+插件或私有 Bot 原生收件、平台以本人身份回复时，已核验的内部会话可对匹配 `triggerPrefixes` 的请求使用以下设置；原生私聊的合规免前缀回合也沿用同一默认格式。更换前缀无需更换格式。本人自聊直接回答，发送前会清理多余的代答前缀和裸提及标签，按配置统一署名。
 
 默认回复格式在浅色与深色主题下的实际渲染：
 
@@ -182,7 +184,6 @@
 - `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
 - `dmRequirePrefix`：私聊是否必须有前缀，默认 `true`。
 - `keywords`：可选的大小写不敏感关键词子串过滤，语义与既有替身关键词一致。
-- `ownerCommandChats` 默认空。限平台通道的只读代答或主客分权，需配置单个本人目标及其应用内 open ID。列入的群内，本人可用 `!`、`！`、`!!` 或 `！！` 加任意指令（两个叹号可混用全半角，也可用空格隔开），无需 @自己，也不受本人活跃暂停限制。手动暂停和群范围仍有效。其他成员的触发条件保持不变。
 - `trustedSenderOpenIds`：可信发送者可免前缀；若 `requireMention=true`，仍必须 @本人。它不绕过权限、只读、黑名单或外群边界。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。
 - `ignoreMentionsBetweenTargets`：抑制配置对象之间的互触发。
@@ -215,16 +216,16 @@
 
 - `customPrompt`：仅在个人替身触发回合注入，用于人设、语气、回答原则与拒答边界；最多 4000 字符。换行和 Tab 可用于排版，其它控制字符会被拒绝。Dashboard「自定义中心」的「个人替身触发回合」场景使用同一生产 prompt builder 预览已保存内容。
 - `ownerSendSignature`：代答末尾签名；留空继承管家签名。签名走既有幂等追加层，并冻结到精确回合。带本人代答署名的桥接消息不会再次触发自替身，也不会被记作本人主动发言；成功投递的桥接消息 ID 还会作为有界持久证据记录，因此后续修改签名也不会让旧答案重新触发。若独立证据写入失败，当前进程会先保留内存围栏，恢复时还会只读复用 output-delivery-journal 中已投递回执，不重发消息。
-- `readOnlyTools`：全局个人替身默认 `true`，复用既有硬只读约束、会话级冻结准入与 output-delivery-journal 幂等发送。只读能力支持范围见 [本人身份代答与只读工具](./substitute-owner-read-only.md)。普通历史会话不会被回溯降格为个人替身会话。
+- `guestToolPolicy`：目标 Bot 的 `off | readonly | tiered` 三档是唯一的新配置入口。`readonly` 复用既有六类硬只读约束、owner 豁免、独立会话冻结准入与 output-delivery-journal 幂等发送。`tiered` 的审批流程只在 AI 分身回合生效；未启用 AI 分身时，普通访客会话按只读工具准入，不会在没有审批工作流时放开写入。只读能力支持范围见 [本人身份代答与只读工具](./substitute-owner-read-only.md)。普通历史会话不会被回溯降格为个人替身会话；旧 `personalSubstitute.readOnlyTools` 仅在 Bot 字段缺失时提供兼容兜底。
 
 ## 外部会话
 
 - `allowExternal=false`（默认）：外部群、外部联系人或无法确认 `external === false` 的会话直接静默，不触发个人替身。
-- `allowExternal=true` 仅在关闭主客分权时允许外部会话，并强制使用裁剪后的只读工具。开启主客分权后，外部会话或无法核实为内部的会话均不会进入分权流程。
+- `allowExternal=true` 仅在目标 Bot 未选择分级审批时允许外部会话，并强制使用裁剪后的只读工具。即使 Bot 选择“关闭”，外部会话或状态未知的 AI 分身回合仍硬只读；分级审批下，这些会话不会进入分权流程。
 
 ## 兼容与配置热生效
 
 - 全局 `personalSubstitute.enabled !== true` 时，旧 per-bot `substituteMode.replyAsOwner` 保持原行为，便于尚未迁移的安装。
 - 全局开启且目标有效时，目标 Bot 使用全局规则；其它 Bot 只失去本人身份投递能力，Bot 自身身份代答不受影响。
 - 配置通过现有 global-config 快照与 BotRegistry 热重载生效。回合已经冻结的 owner 身份若不再满足全局目标，会 fail-closed，不会悄悄换身份。
-- `nativeP2pEnabled`、拆分前缀与表情回执字段均可省略；省略时不会启动原生轮询，既有 `plugin` / `platform`、群聊和旧私聊路径保持原行为。原生私聊回合冻结为 `private-bot` 投递后，群聊通道切换不会改变该回合的身份或目的会话。
+- 历史 `nativeP2pEnabled`、拆分前缀与表情回执字段均可平滑读取和保存。平台模式仅以 `enabled` 与 `enableDm` 自动判断原生收件，历史 `nativeP2pEnabled: false` 不再要求用户寻找第二个开关；插件模式仍用该字段显式切换，省略时保持插件桥接。原生回合分别冻结「原生私聊来源」与最终出站通道，配置或群聊通道变化不会让旧回合改换身份或目的会话。

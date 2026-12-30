@@ -576,7 +576,7 @@ export interface ImUserBridgeInboundMessage {
   chatMode: 'group' | 'topic' | 'direct';
   /** Present only for an explicitly opted-in, provider-verified self DM. */
   ownerSelfChat?: { chatId: string; peerOpenId: string };
-  p2pPeer?: { chatId: string; peerOpenId: string; isOwnerSelfChat: boolean; isExternal: false };
+  p2pPeer?: { chatId: string; peerOpenId: string; isOwnerSelfChat: boolean; isExternal: boolean };
   /** Wire post for pre-claim echo detection only. Never sent to the model. */
   postContent?: string;
   chatName?: string;
@@ -1068,13 +1068,16 @@ export function parseImUserBridgeInboundMessage(
   let p2pPeer: ImUserBridgeInboundMessage['p2pPeer'];
   if (record.p2pPeer !== undefined) {
     const peer = record.p2pPeer;
-    if (!isPlainObject(peer) || record.chatType !== 'p2p' || record.isExternal !== false || peer.isExternal !== false
+    if (!isPlainObject(peer) || record.chatType !== 'p2p'
+        || typeof peer.isExternal !== 'boolean' || peer.isExternal !== record.isExternal
+        || (record.isExternal === true && !!ownerSelfChat)
         || !chatId?.startsWith('oc_') || peer.chatId !== chatId || providerChatId !== chatId
         || (record.openChatId !== undefined && record.openChatId !== chatId)
         || typeof peer.peerOpenId !== 'string' || !/^ou_[\w-]{1,125}$/.test(peer.peerOpenId)
         || senderType !== 'user' || senderIdentity?.openId !== peer.peerOpenId
         || peer.isOwnerSelfChat !== !!ownerSelfChat || senderRecord.isSelf !== peer.isOwnerSelfChat) return invalid();
-    p2pPeer = { chatId, peerOpenId: peer.peerOpenId, isOwnerSelfChat: !!ownerSelfChat, isExternal: false };
+    p2pPeer = { chatId, peerOpenId: peer.peerOpenId, isOwnerSelfChat: !!ownerSelfChat,
+      isExternal: record.isExternal as boolean };
   }
   if (!Array.isArray(record.mentions) || record.mentions.length > PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS) invalid();
   const rawMentions = record.mentions as unknown[];

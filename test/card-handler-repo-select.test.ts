@@ -417,6 +417,38 @@ describe('topic startup form', () => {
     }
   });
 
+  it.each([false, true])('revokes the alternate startup pin after route removal (worktree=%s)', async worktree => {
+    const ds = pendingTopic();
+    Object.assign(ds.session, { cliId: 'codex', larkAppId: APP_ID, chatType: 'group', creationSource: 'ordinary-feishu' });
+    const bot = getBot(APP_ID);
+    const model = 'extra/model';
+    bot.config = {
+      ...bot.config, cliId: 'codex', model: 'base/a', codexRpcInput: false, customModelsOnly: true, customModels: ['base/a'],
+      codexModelRoute: { model, provider: 'primary', port: 9123, defaultChats: [], defaultTasks: [], excludeChats: [], excludeKeywords: [] },
+    };
+    bot.resolvedAllowedUsers = [OWNER];
+    vi.mocked(getBot).mockReturnValue(bot);
+    const root = mkdtempSync(join(tmpdir(), 'botmux-start-route-'));
+    try {
+      const source = join(root, 'source');
+      const path = join(root, 'worktree');
+      mkdirSync(source);
+      mkdirSync(path);
+      const branch = 'feat/example';
+      if (worktree) ds.session.pendingRepoSetup!.preparedWorktree = {
+        sources: [source], requestedBranch: branch, creation: { path, branch, baseRef: 'main' },
+      };
+      const form = worktree ? { topic_start_worktree_repos: [source], topic_start_branch: branch } : { topic_start_path: source };
+      await handleCardAction(submit(ds, { ...form, topic_start_model: model }, worktree), makeDeps(ds).deps, APP_ID);
+      await vi.waitFor(() => expect(forkWorker).toHaveBeenCalledOnce());
+      expect(resolveSessionLaunchModel(ds, bot.config)).toBe(model);
+      delete bot.config.codexModelRoute;
+      expect(resolveSessionLaunchModel(ds, bot.config)).toBe('base/a');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('confirms both the directory and default model choice', async () => {
     const ds = pendingTopic();
     const { deps, sessionReply } = makeDeps(ds);

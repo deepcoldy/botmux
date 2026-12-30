@@ -272,3 +272,27 @@ describe('internalTaskIngress bot config parsing', () => {
     expect(parse(bad)?.internalTaskIngress).toEqual(bad);
   });
 });
+
+describe('reactionEventTrigger bot config parsing', () => {
+  const parse = (reactionEventTrigger: unknown) => parseBotConfigsFromText(JSON.stringify([
+    { larkAppId: 'cli_reaction_parse', larkAppSecret: 'secret', cliId: 'codex', reactionEventTrigger },
+  ]))[0];
+
+  it('stays disabled when absent, false, or explicitly disabled', () => {
+    expect(parse(undefined)?.reactionEventTrigger).toBeUndefined();
+    expect(parse(false)?.reactionEventTrigger).toBeUndefined();
+    expect(parse({ enabled: false })?.reactionEventTrigger).toBeUndefined();
+    expect(parse({ enabled: false, emojis: ['OK'] })?.reactionEventTrigger).toBeUndefined();
+    expect(parse('OK')?.reactionEventTrigger).toBeUndefined();
+  });
+
+  it('accepts boolean shorthand true and object config with deduped emojis', () => {
+    expect(parse(true)?.reactionEventTrigger).toEqual({ enabled: true });
+    expect(parse({ enabled: true })?.reactionEventTrigger).toEqual({ enabled: true });
+    expect(parse({ enabled: true, emojis: [] })?.reactionEventTrigger).toEqual({ enabled: true });
+    expect(parse({ enabled: true, emojis: [' OK ', '', 123, 'THUMBSUP', 'OK'] })?.reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
+  });
+});

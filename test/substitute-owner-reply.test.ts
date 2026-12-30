@@ -12,7 +12,7 @@ import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-subst
 function gatewayWith(send: ReturnType<typeof vi.fn>, reachesSend = true): ImUserBridgeGateway {
   return {
     send: async (...args: any[]) => {
-      if (reachesSend) await args[2]?.beforeSend?.();
+      if (reachesSend) await args[2]?.beforeSend?.(new AbortController().signal);
       return send(...args);
     },
   } as unknown as ImUserBridgeGateway;
@@ -55,6 +55,7 @@ describe('substitute owner-identity final delivery', () => {
     expect(result).toEqual({ messageId: 'om_owner', pluginId: 'generic_lark_bridge' });
     expect(effectHooks.beforeProviderEffect).toHaveBeenCalledTimes(1);
     expect(effectHooks.providerRequestStarted).toHaveBeenCalledTimes(1);
+    expect(effectHooks.providerRequestStarted.mock.calls[0]?.[0]).toBeUndefined();
     expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith('lark', expect.objectContaining({
       sessionId: 'session-1',

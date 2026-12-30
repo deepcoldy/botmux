@@ -7,6 +7,7 @@ import { createDispatchLaunchAdmissionStore } from '../src/core/dispatch-launch-
 import {
   DISPATCH_LAUNCH_POLICY_SCHEMA_VERSION,
   canonicalizeDispatchLaunchKickoff,
+  dispatchLaunchIdentityDigest,
   dispatchLaunchPolicyDigest,
   type DispatchLaunchIdentityV1,
   type DispatchLaunchPolicyV1,
@@ -61,6 +62,8 @@ function setup(resolveIdentity: () => DispatchLaunchIdentityV1 = () => identity)
     now: () => new Date('2026-09-03T10:00:00.000Z'),
     resolveIdentity,
     resolveWorkingDir: () => '/repo',
+    resolveRequestedWorkingDir: async () => ({ ok: true, workingDir: '/repo' }),
+    verifyDirectBinding: () => true,
     resolveChatType: async () => 'group' as const,
     capacityAvailable: () => true,
     resolveSourceOpenId: async () => 'ou_source',
@@ -77,7 +80,7 @@ function setup(resolveIdentity: () => DispatchLaunchIdentityV1 = () => identity)
 function actionInput(input: {
   target: ReturnType<typeof setup>['target'];
   managedEnabled: boolean;
-  action?: 'prepare' | 'start' | 'cancel';
+  action?: 'prepare' | 'reserve-root' | 'start' | 'cancel';
   body?: unknown;
 }) {
   return {
@@ -92,6 +95,46 @@ function actionInput(input: {
 }
 
 describe('dispatch launch authenticated IPC actions', () => {
+  it('authenticates the direct source and runs reserve-root under the target mutation lock', async () => {
+    const { target, worker } = setup();
+    const req = { ...request(), directProtocol: 'v1' as const };
+    const prepare = actionInput({ target, managedEnabled: true, action: 'prepare', body: req });
+    expect(await handleDispatchLaunchIpcAction({ ...prepare, verifiedSourceLarkAppId: undefined })).toMatchObject({ status: 403 });
+    expect(target.query(DISPATCH_ID)).toBeUndefined();
+    expect(await handleDispatchLaunchIpcAction(prepare)).toMatchObject({ status: 200 });
+    const reserve = {
+      ...actionInput({ target, managedEnabled: true, action: 'reserve-root', body: {
+        schemaVersion: 1, protocol: 'v1', dispatchId: DISPATCH_ID, kickoffDigest: req.kickoff.digest,
+        policyDigest: identity.policyDigest, launchIdentityDigest: dispatchLaunchIdentityDigest(identity),
+      } }),
+      runMutation: vi.fn((callback: () => Promise<any>) => callback()),
+    };
+    expect(await handleDispatchLaunchIpcAction({ ...reserve, verifiedSourceLarkAppId: undefined })).toMatchObject({ status: 403 });
+    expect(await handleDispatchLaunchIpcAction({ ...reserve, managedEnabled: false })).toMatchObject({ status: 403 });
+    expect(reserve.runMutation).not.toHaveBeenCalled();
+    expect(await handleDispatchLaunchIpcAction(reserve)).toMatchObject({ status: 200, payload: { operation: { state: 'root_reserved' } } });
+    expect(reserve.runMutation).toHaveBeenCalledTimes(1);
+    expect(worker).not.toHaveBeenCalled();
+  });
+
+  it('reserves and starts a target-default directory dispatch with the managed gate closed', async () => {
+    const { target, worker } = setup();
+    const req: DispatchLaunchPrepareRequestV1 = { ...request(), directProtocol: 'v1', requestedOverride: null };
+    req.kickoff = canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload, workingDir: '/repo' });
+    const managedEnabled = false;
+    const body = {
+      schemaVersion: 1, protocol: 'v1', dispatchId: DISPATCH_ID, kickoffDigest: req.kickoff.digest,
+      policyDigest: identity.policyDigest, launchIdentityDigest: dispatchLaunchIdentityDigest(identity),
+    };
+    expect(await handleDispatchLaunchIpcAction(actionInput({ target, managedEnabled, action: 'prepare', body: req })))
+      .toMatchObject({ status: 200 });
+    expect(await handleDispatchLaunchIpcAction(actionInput({ target, managedEnabled, action: 'reserve-root', body })))
+      .toMatchObject({ status: 200, payload: { operation: { state: 'root_reserved' } } });
+    worker.mockResolvedValue({ kickoffTurnId: 'om_root', workerGeneration: 1 });
+    expect(await handleDispatchLaunchIpcAction(actionInput({ target, managedEnabled, action: 'start', body })))
+      .toMatchObject({ status: 200, payload: { operation: { state: 'awaiting_proof', effectiveOverride: null } } });
+  });
+
   it('keeps new managed prepare closed when policy is disabled', async () => {
     const { target, operationStore, worker } = setup();
     const result = await handleDispatchLaunchIpcAction(actionInput({

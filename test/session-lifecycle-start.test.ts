@@ -14130,6 +14130,7 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
 });
 
 describe('providerRecovery switch (Claude auto-continue)', () => {
+  const sessions: DaemonSession['session'][] = [];
   const RETRY_AT_OFFSET = 117_000;
 
   async function boot(
@@ -14149,6 +14150,7 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
     });
     const ds = makeDs();
     prepare?.(ds);
+    sessions.push(ds.session);
     forkWorker(ds, openingInput, 'om_original');
     const worker = forkMock.mock.results.at(-1)!.value;
     worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
@@ -14181,7 +14183,7 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
-    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
   });
 
   it('is off by default: the failure settles at once with one card naming the provider\'s time, and nothing is continued', async () => {
@@ -16341,6 +16343,7 @@ describe('protected rollback live-cache fork projection', () => {
 });
 
 describe('providerRecovery switch (Antigravity executor error auto-continue)', () => {
+  const sessions: DaemonSession['session'][] = [];
   async function bootAntigravity(
     botConfig: Record<string, unknown>,
     prepare?: (ds: any) => void,
@@ -16358,6 +16361,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     const ds = makeDs({ backendType: 'tmux' });
     ds.session.cliId = 'antigravity';
     prepare?.(ds);
+    sessions.push(ds.session);
     forkWorker(ds, 'check mr 102', 'om_agy_orig');
     const worker = forkMock.mock.results.at(-1)!.value;
     worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
@@ -16378,7 +16382,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
   afterEach(() => {
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
-    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
   });
 
   it('auto-continues retryable Antigravity provider_server_error (404) when providerRecovery is enabled and suppresses duplicate failure cards', async () => {

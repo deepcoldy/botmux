@@ -1638,11 +1638,17 @@ describe('RiffBackend', () => {
       });
     });
 
-    it('the settle time runs from when the request failed, not only from when it was first sent', async () => {
+    it('the settle time runs from when the request failed, not only from when it was first sent', () => {
       const be = makeBackend({ injectStatusLines: false });
-      const sentLongAgo = Date.now() - 60_000;
-      (be as any).noteUnansweredWrite(timeoutErr(), sentLongAgo, 30_000);
-      expect((be as any).unansweredWrite.settleAtMs).toBeGreaterThanOrEqual(Date.now() + (be as any).unknownWriteSettleSlackMs - 5);
+      // The send budget has expired. Only the failure time starts the grace period.
+      const failedAt = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(failedAt);
+      try {
+        (be as any).noteUnansweredWrite(timeoutErr(), failedAt - 60_000, 30_000);
+        expect((be as any).unansweredWrite.settleAtMs).toBe(failedAt + (be as any).unknownWriteSettleSlackMs);
+      } finally {
+        clock.mockRestore();
+      }
     });
 
     it('an HTTP error answer is definite: nothing was created, no thread check', async () => {

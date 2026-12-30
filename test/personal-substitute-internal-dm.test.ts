@@ -20,7 +20,7 @@ const peer = 'ou_colleague';
 const policy: PersonalSubstituteGlobalConfig = {
   enabled: true, targetBotAppId: app, tieredAccessEnabled: true, targets: [owner],
   enableDm: true, transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
-  chatScope: 'all', dmScope: 'all_internal_human', dmReplyMode: 'thread', chats: [],
+  chatScope: 'all', dmReplyMode: 'thread', chats: [],
 };
 const journal = () => outputDeliveryJournal(config.session.dataDir, app);
 let sequence = 0;
@@ -226,12 +226,12 @@ it('projects only authenticated leading self placeholders without changing the a
   ] as const) {
     const m = { ...message(true), text, mentions: mention ? [mention] : [], rootMessageId: 'om_self_root', threadId: 'omt_self' };
     const parsed = parseImUserBridgeInboundPollResponse({ ok: true, cursor: 'v1', self: owner, messages: [m] }, 'lark');
-    await deliver(parsed.messages[0], { pluginId: 'fixture', self: owner });
+    await deliver(parsed.messages[0], { pluginId: 'fixture', self: owner, nativeP2p: true, ownerOutboundEcho: false });
     const [event, ctx] = handler.mock.calls.at(-1)!;
     expect(ctx.substituteTrigger.promptText).toBe(expected);
     expect(ctx.substituteTrigger.personalEvidence.gateText).toBe(text);
     expect(JSON.parse(event.message.content).text).toBe(text);
-    expect(ctx.anchor).toBe('om_self_root');
+    expect(ctx.anchor).toBe(m.chatId);
   }
   expect(admit({ ...message(true), mentions: [self], text: 'ask @自己' })).toMatchObject({ ok: false, reason: 'empty_prompt' });
   expect(admit({ ...message(false), mentions: [self], text: 'ask @自己 你好' })).toMatchObject({ promptText: '@自己 你好' });
@@ -538,14 +538,15 @@ it('freezes the format and reaction source for every configured prefix but skips
   }
 });
 
-it('isolates DM roots and author lanes, carries the exact peer into the queue and drops wrong-direction messages', async () => {
+it('keeps native direct DMs chat-scoped, carries the exact peer into the queue and drops wrong-direction messages', async () => {
   const handler = vi.fn();
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => mode(), ownsSession: () => false,
     handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
   const context = { pluginId: 'fixture', self: owner };
+  const nativeContext = { ...context, nativeP2p: true as const, ownerOutboundEcho: false };
   const inputs = [message(true), message(false), message(false), message(true)];
-  for (const m of inputs) await deliver(m, context);
-  expect(new Set(handler.mock.calls.map(([, ctx]) => ctx.runtimeRoutingAnchor)).size).toBe(4);
+  for (const m of inputs) await deliver(m, nativeContext);
+  expect(new Set(handler.mock.calls.map(([, ctx]) => ctx.runtimeRoutingAnchor)).size).toBe(2);
   expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.sessionLane)).toEqual(['owner', 'read-only', 'read-only', 'owner']);
   const guest = inputs[1];
   expect(handler.mock.calls[1][1].substituteTrigger.personalEvidence.bridge.p2pPeer).toEqual(guest.p2pPeer);
@@ -563,6 +564,30 @@ it('isolates DM roots and author lanes, carries the exact peer into the queue an
   expect(admit({ ...message(false, false), mentions: [], text: 'ask question' }).ok).toBe(false);
   expect(parseImUserBridgeInboundPollResponse({ ok: true, cursor: 'v1', self: { openId: peer }, messages: [guest] }, 'lark'))
     .toMatchObject({ messages: [], droppedCount: 1 });
+});
+
+it('admits an authenticated external human DM only with allowExternal and keeps it hard read-only', () => {
+  const base = message(false);
+  const external = { ...base, isExternal: true, p2pPeer: { ...base.p2pPeer!, isExternal: true } };
+  expect(admit(external)).toMatchObject({ ok: false, reason: 'chat_not_allowed' });
+  expect(admit(external, { allowExternal: true, readOnlyTools: false, tieredAccessEnabled: false }))
+    .toMatchObject({ ok: true, readOnly: true, promptText: 'question' });
+
+  for (const patch of [
+    { isExternal: undefined },
+    { isExternal: false },
+    { p2pPeer: undefined },
+    { p2pPeer: { ...external.p2pPeer, isExternal: false } },
+    { p2pPeer: { ...external.p2pPeer, peerOpenId: 'ou_other' } },
+    { forwarded: true },
+    { hasAttachments: true },
+    { text: 'hello' },
+  ]) {
+    expect(admit({ ...external, ...patch }, { allowExternal: true }).ok).toBe(false);
+  }
+  expect(admit(external, { allowExternal: true, chatScope: 'allowlist', chats: ['oc_other'] }).reason)
+    .toBe('chat_not_allowed');
+  expect(admit(external, { allowExternal: true, excludedChats: [external.chatId] }).reason).toBe('chat_blocked');
 });
 
 it('recognizes a provider-bound rich post before taking an inbound lease even with no receipt', () => {
@@ -688,16 +713,16 @@ it('rechecks platform capability for DM-only tiered access before final delivery
   expect(post).toHaveBeenCalledOnce();
 });
 
-it('keeps a verified self chat sendable when enableDm uses the documented default', async () => {
+it('keeps a verified self chat sendable under the unified allowlist when enableDm uses the documented default', async () => {
   const { input, post } = sendInput(message(true), {
-    dmScope: 'owner_self_only', chats: ['oc_me'], enableDm: undefined,
+    chatScope: 'allowlist', chats: ['oc_me'], enableDm: undefined,
   });
   await sendSubstituteOwnerFinal(input);
   expect(post).toHaveBeenCalledOnce();
 });
 
-it.each([undefined, 'inherit'] as const)('keeps an admitted colleague DM sendable when dmScope=%s', async dmScope => {
-  const { input, post } = sendInput(message(false), { dmScope });
+it('keeps an admitted colleague DM sendable when enableDm uses the documented default', async () => {
+  const { input, post } = sendInput(message(false), { enableDm: undefined });
   await sendSubstituteOwnerFinal(input);
   expect(post).toHaveBeenCalledOnce();
 });

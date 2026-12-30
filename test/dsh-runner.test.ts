@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, readlinkSync, existsSync, writeFileSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -64,7 +65,9 @@ function spawnRunner(
 ): Harness {
   const home = homeOverride ?? mkdtempSync(join(tmpdir(), 'dsh-runner-test-'));
   const logPath = join(home, 'prompts.jsonl');
-  const child = spawnTsScript(RUNNER_PATH, [
+  const runner = envOverrides.FAKE_DSH_ADV_TIMER_CHAIN === '1'
+    ? resolve('test/fixtures/dsh-deadline-runner.mjs') : RUNNER_PATH;
+  const child = spawnTsScript(runner, [
     '--session-id', 'test-session',
     '--dsh-bin', FAKE_SERVER,
     '--cwd', home,
@@ -925,12 +928,19 @@ describe('dsh-runner', () => {
       ...(merged ? {} : { FAKE_DSH_ADV_TIMER_NO_MERGE: '1' }),
     }, home);
     await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    // close follows exit and drains both pipes before inspecting the transcript.
+    const closed = once(h.child, 'close', { signal: AbortSignal.timeout(5_000) });
     h.child.stdin.write(makeFrame('周期 Goal 事件与合并', 'om_timer_chain_origin'));
-    await waitFor(() => h!.child.exitCode !== null, { label: 'original hard deadline', timeout: 5000 });
+    await closed;
     expect(h.child.exitCode).toBe(1);
     expect(h.stderr).toContain('hard limit');
-    // The original 800ms cap must fire before the 1200ms fourth native turn.
-    expect(readLog(h).filter(r => r.advTimerSummaryTurn === 4)).toEqual([]);
+    const ticks = [...h.stderr.split('hard limit')[0].matchAll(/\[clock (\d+)\]/g)];
+    expect(ticks.at(-1)?.[1]).toBe('800');
+    // Receiving turn/start does not prove the runner accepted the continuation.
+    const accepted = [...h.stdout.matchAll(/\[dsh\] autonomous continuation turn (\d+)/g)];
+    expect(accepted.map(match => Number(match[1]))).toEqual(merged ? [2, 3] : [2]);
+    expect(readLog(h).filter(r => r.advTimerSummaryTurn))
+      .toEqual(merged ? [{ advTimerSummaryTurn: 3, at: 600 }] : []);
   });
 
   it('does not resurrect an autonomous follow-up when the engine exits during wait', async () => {
@@ -1065,19 +1075,25 @@ describe('dsh-runner', () => {
   });
 
   it('releases a new prompt when the native quiescence wait never answers', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-wait-hang-'));
     h = spawnRunner('subagent-yield', [], {
+      // A hung wait RPC does not stop the fake server's independent summary.
+      // Keep the children yielded until the user has interrupted the first turn.
+      FAKE_DSH_SUBAGENT_RELEASE: join(home, 'release-subagents'),
       FAKE_DSH_WAIT_HANG: '1',
       FAKE_DSH_COALESCE_EVENTS: '1',
       FAKE_DSH_FINAL_TEXT: 'wait 卡住时的新用户答复',
-    });
+    }, home);
     await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
     h.child.stdin.write(makeFrame('触发永不返回的 wait', 'om_wait_hang_origin'));
     await waitFor(() => readLog(h!).some(r => r.wait), { label: 'pending session/wait' });
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toEqual([]);
     h.child.stdin.write(makeFrame('人工中途介入', 'om_wait_hang_new_user'));
     await waitFor(() => readPrompts(h!).length === 2
       && parseMarkers(h!.stdout).some(m => m.kind === 'final' && m.payload.content === 'wait 卡住时的新用户答复'), {
       label: 'new prompt admitted and settled without a wait response',
     });
+    expect(readLog(h).some(r => r.subagentFinalized)).toBe(false);
     expect(parseMarkers(h.stdout).filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual([
       '正在等待两个子任务完成后汇总', 'wait 卡住时的新用户答复',
     ]);

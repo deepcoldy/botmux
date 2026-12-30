@@ -5,6 +5,12 @@ import type { MessageResource } from '../im/lark/message-parser.js';
 import type { ResourceDownloadRefusal } from '../core/session-manager.js';
 import type { LarkAttachment } from '../types.js';
 
+export interface QuotedDownloadSender {
+  senderType?: string;
+  senderId?: string;
+  senderAppId?: string;
+}
+
 interface QuotedReadOptions {
   messageIds: string[];
   batch: boolean;
@@ -56,7 +62,12 @@ export async function readQuotedMessages(
     getMessageDetail: Parameters<typeof getQuotedMessageDetail>[2];
     expandMergeForward: ExpandMergeForwardFn;
     resolveMergedCard: ResolveMergedCardFn;
-    downloadResources: (appId: string, messageId: string, resources: MessageResource[]) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean; refusals?: ResourceDownloadRefusal[] }>;
+    downloadResources: (
+      appId: string,
+      messageId: string,
+      resources: MessageResource[],
+      sender?: QuotedDownloadSender,
+    ) => Promise<{ attachments: LarkAttachment[]; needLogin?: boolean; refusals?: ResourceDownloadRefusal[] }>;
     decorate: (message: QuotedReadMessage) => Promise<unknown>;
     /** Authoritative per-chat policy check. When installed, every message and
      *  every merge-forward descendant must be allowed; a missing/unprovable
@@ -90,7 +101,18 @@ export async function readQuotedMessages(
         delete message.mergedStructuredContent;
         if (message.resources.length) {
           if (options.download) {
-            const downloaded = await deps.downloadResources(appId, messageId, message.resources);
+            // Use the raw platform sender_type, not the display parser's
+            // 'unknown' sentinel: a missing type must stay "unknown identity"
+            // so resource policy keeps the human fallback (an absent type is
+            // not proof of a non-human sender).
+            const rawSenderType = rawMessage.sender?.sender_type ?? rawMessage.sender_type;
+            const downloaded = await deps.downloadResources(appId, messageId, message.resources, {
+              senderType: rawSenderType,
+              senderId: message.senderId,
+              senderAppId: rawMessage.sender?.app_id
+                ?? (rawMessage.sender?.id_type === 'app_id' ? rawMessage.sender?.id : undefined)
+                ?? rawMessage.sender_id?.app_id,
+            });
             message.attachments = downloaded.attachments;
             if (downloaded.needLogin) message.needLogin = true;
             if (downloaded.refusals?.length) message.attachmentRefusals = downloaded.refusals;

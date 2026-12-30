@@ -1942,7 +1942,10 @@ async function setupDaemonEligibilityScenario() {
   sessionStore.updateSession(session);
 
   setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
-  __testOnly_setupWorkerHandlers(ds, worker as never, 1);
+  // Third arg is the per-worker startup state; generation is the fourth.
+  // Passing the generation as the startup state makes the restart reset's
+  // failureNotified write throw on the numeric primitive.
+  __testOnly_setupWorkerHandlers(ds, worker as never, undefined, 1);
 
   return {
     ds,

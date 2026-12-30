@@ -35,7 +35,7 @@ function createService(appId: string, bindings: GuestBindings) {
   const snapshot = () => {
     const cfg = bot();
     const global = readGlobalConfig({ fresh: true, strict: true });
-    const mode = composeEffectiveSubstituteMode(appId, cfg.substituteMode, global.personalSubstitute);
+    const mode = composeEffectiveSubstituteMode(appId, cfg.substituteMode, global.personalSubstitute, cfg);
     const ownerId = mode?.personalSubstitute && tieredForScene(mode.personalSubstitute, 'p2p') && boundOwner(mode.targets);
     if (!ownerId || stopped) throw new Error('guest_disabled');
     const runtime = guestRuntime(cfg, dataDir);
@@ -43,14 +43,17 @@ function createService(appId: string, bindings: GuestBindings) {
     // Presentation changes must not invalidate or re-authorize pending approvals.
     const policy = { ...mode, personalSubstitute: { ...mode.personalSubstitute, replyFormat: undefined, progressReminderSec: undefined } };
     const revision = digest([policy, cliId, cfg.model, cfg.reasoningEffort, runtime, bindings.revision, cfg.plugins, global.plugins]);
-    return { identity: { appId, ownerId, cliId, model: cfg.model!, revision }, dmScope: mode.personalSubstitute?.dmScope };
+    return {
+      identity: { appId, ownerId, cliId, model: cfg.model!, revision },
+      humanDm: mode.personalSubstitute?.enableDm !== false,
+    };
   };
   function current(origin: TaskOrigin) {
     try {
-      const { identity: live, dmScope } = snapshot();
+      const { identity: live, humanDm } = snapshot();
       const bridge = origin.delivery?.ownerPolicy.personalBridge;
       const source = bridge?.source;
-      if (origin.delivery && origin.chatType === 'p2p' && dmScope === 'all_internal_human'
+      if (origin.delivery && origin.chatType === 'p2p' && humanDm
           && !source?.p2pPeer && !(source?.ownerSelfChat && live.ownerId === origin.senderId)) return false;
       if (source?.p2pPeer && (origin.chatType !== 'p2p' || source.chatType !== 'p2p' || !source.internal
           || source.chatId !== origin.chatId || bridge?.providerChatId !== origin.chatId
@@ -211,7 +214,8 @@ async function contextFor(appId: string, chatId: string, root: string, quote?: s
 }
 
 /** Called inside both admission locks before any command, workflow or worker.
- * Return false only for a verified owner or a non-personal, non-tiered route. */
+ * Return false only for a verified owner, a non-tiered route, or a revalidated
+ * hard-read-only external DM. */
 export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: (
   appId: string, chatId: string, trigger: NonNullable<RoutingContext['substituteTrigger']>
 ) => Promise<string | undefined>, peer: boolean): Promise<boolean | (() => void)> {
@@ -223,15 +227,19 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   const senderId = data.sender?.sender_id?.open_id;
   const evidence = trigger?.personalEvidence;
   if (trigger) {
-    if (chatType === 'p2p' && mode.personalSubstitute.dmScope === 'owner_self_only'
-        && (!ctx.personalBridgeInbound || !senderId || senderId !== boundOwner(mode.targets)
-          || evidence?.bridge?.ownerSelfChat?.chatId !== chatId || evidence.bridge.ownerSelfChat.peerOpenId !== senderId)) return true;
     if (!evidence || !trigger.personalSubstitute || evidence.messageId !== messageId || evidence.chatType !== chatType
         || evidence.sender.openId !== senderId || evidence.sender.senderType !== data.sender?.sender_type
         || !['text', 'post'].includes(data.message.message_type)
         || await prepare(appId, chatId, trigger) || !trigger.ownerPolicy || !trigger.promptText) return true;
   } else if (ctx.personalBridgeInbound || !senderId || senderId !== boundOwner(mode.targets)
       || !['text', 'post', 'image', 'file', 'audio', 'media', 'sticker'].includes(data.message.message_type)) return true;
+
+  // External human DMs never enter the internal approval/write workflow. The
+  // daemon revalidation above must also have preserved their hard read-only lane.
+  if (trigger && chatType === 'p2p' && evidence?.bridge?.external === true) {
+    const current = resolveEffectiveSubstituteMode(appId)?.personalSubstitute;
+    return current?.allowExternal === true && current.enableDm !== false && trigger.readOnly ? false : true;
+  }
 
   const question = trigger?.promptText ?? directQuestion(data.message);
   const internal = evidence?.bridge ? evidence.bridge.external === false
@@ -247,7 +255,12 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   if (plan && (plan.anchor !== ctx.anchor || plan.scope !== ctx.scope
       || data.message.root_id !== evidence.bridge?.rootMessageId || data.message.parent_id !== evidence.bridge?.parentMessageId
       || data.message.thread_id !== evidence.bridge?.threadId)) return true;
-  const rootId = plan?.anchor ?? (data.message.root_id || ctx.recoveredThreadRootId || quote || messageId);
+  // A chat-scoped native DM shares its CLI session, not its approval task.
+  // Only a verified thread plan inherits the thread root; each direct question
+  // keeps its own message identity even when it carries a quote/root marker.
+  const rootId = plan
+    ? plan.scope === 'thread' ? plan.anchor : messageId
+    : data.message.root_id || ctx.recoveredThreadRootId || quote || messageId;
   const messages = chatType === 'group' && !evidence?.bridge ? await contextFor(appId, chatId, rootId, quote) : [];
   const { workflow, ledger, snapshot } = await service(appId);
   if (JSON.stringify(mode) !== JSON.stringify(resolveEffectiveSubstituteMode(appId))) return true;
