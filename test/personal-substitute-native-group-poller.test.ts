@@ -1129,7 +1129,9 @@ describe('native group REST mention identity and owner self-trigger', () => {
   });
 
   it('does not execute an app-only sender even when sender_type claims user', async () => {
-    const raw = restMessage('om_probe_app_only_guest', '/bot hi');
+    const raw = restMessage('om_probe_app_only_guest', '@_user_1 /bot hi', {
+      mentions: [REST_OWNER_MENTION],
+    });
     raw.sender = { id: 'cli_app', id_type: 'app_id', sender_type: 'user' };
     const { store, handled, poller } = await startWith([raw]);
     try {
