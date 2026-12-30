@@ -2581,5 +2581,101 @@ describe('AG-UI event ordering and tool call parent binding', () => {
       setCotAppendRetryDelaysForTest();
     }
   });
+
+  it('retries rate-limit and gateway HTTP status errors with the stable error shape', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) {
+            throw Object.assign(new Error('Request failed with status code 502'), {
+              response: { status: 502 },
+            });
+          }
+          if (putAttempts === 3) {
+            throw Object.assign(new Error('Request failed with status code 429'), { status: 429 });
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      // 1 prologue + 1 initial entry + 2 retries = 4 PUTs, then success.
+      expect(putAttempts).toBe(4);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2 after recovery')]))).toBe(true);
+      await flush();
+      await flush();
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('retries a transient business rejection wrapped by assertCotResponse', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) throw new Error('CoT request rejected: 99991400');
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      // 1 prologue + 1 initial entry + 1 retry = 3 PUTs, then accepted.
+      expect(putAttempts).toBe(3);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2 after recovery')]))).toBe(true);
+      await flush();
+      await flush();
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('does not retry deterministic HTTP 4xx append failures', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) {
+            throw Object.assign(new Error('Request failed with status code 400'), {
+              response: { status: 400 },
+            });
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      handleCotThinkingUpdate(ds, upd([think('step 1')]));
+      await flush();
+      await flush();
+      // Only the prologue and the single failed entry attempt: no retry.
+      expect(putAttempts).toBe(2);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('too late')]))).toBe(false);
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
 });
 
