@@ -70,13 +70,18 @@ function addNamespaceValue(
 }
 
 function ownString(recordValue: Record<string, unknown>, ...keys: readonly string[]): string | undefined {
+  return ownValues(recordValue, ...keys)[0];
+}
+
+function ownValues(recordValue: Record<string, unknown>, ...keys: readonly string[]): string[] {
+  const values: string[] = [];
   for (const key of keys) {
     if (Object.prototype.hasOwnProperty.call(recordValue, key)) {
       const value = nonEmptyString(recordValue[key]);
-      if (value) return value;
+      if (value) values.push(value);
     }
   }
-  return undefined;
+  return [...new Set(values)];
 }
 
 /** Parse one top-level `mentions[]` entry without ever promoting an app id. */
@@ -86,32 +91,40 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
   const key = ownString(mention, 'key');
   const name = ownString(mention, 'name');
 
-  const nested = record(mention.id);
+  const nested = record(mention.id) ?? {};
   const restId = ownString(mention, 'id');
-  const idType = ownString(mention, 'id_type', 'idType');
+  const idTypes = new Set(ownValues(mention, 'id_type', 'idType'));
   const values: Record<HumanNamespace, Set<string>> = {
     openId: new Set(),
     userId: new Set(),
     unionId: new Set(),
   };
-  const appIds = new Set<string>();
+  const appIds = new Set<string>([
+    ...ownValues(nested, 'app_id', 'appId'),
+    ...ownValues(mention, 'app_id', 'appId'),
+  ]);
 
   for (const namespace of HUMAN_NAMESPACES) {
     const [snakeKey, camelKey] = NAMESPACE_ALIASES[namespace];
-    addNamespaceValue(values, namespace, ownString(nested ?? {}, snakeKey));
+    for (const value of ownValues(nested, snakeKey, camelKey)) {
+      addNamespaceValue(values, namespace, value);
+    }
     // Legacy/camelCase flat sibling fields are retained as identity candidates
     // so a partial owner match plus a conflicting secondary ID fails closed in
     // target-aware admission instead of disappearing during projection.
-    addNamespaceValue(values, namespace, ownString(mention, snakeKey, camelKey));
+    for (const value of ownValues(mention, snakeKey, camelKey)) {
+      addNamespaceValue(values, namespace, value);
+    }
   }
-  const nestedAppId = ownString(nested ?? {}, 'app_id', 'appId');
-  const flatAppId = ownString(mention, 'app_id', 'appId');
-  if (nestedAppId) appIds.add(nestedAppId);
-  if (flatAppId) appIds.add(flatAppId);
 
-  const recognizedRestNamespace = idType
-    && Object.prototype.hasOwnProperty.call(ID_NAMESPACE, idType)
-    ? ID_NAMESPACE[idType]
+  const recognizedNamespaces = [...idTypes]
+    .map(idType => Object.prototype.hasOwnProperty.call(ID_NAMESPACE, idType)
+      ? ID_NAMESPACE[idType]
+      : undefined)
+    .filter((namespace): namespace is HumanNamespace => namespace !== undefined);
+  const typeConflict = idTypes.size > 1;
+  const recognizedRestNamespace = !typeConflict && recognizedNamespaces.length === 1
+    ? recognizedNamespaces[0]
     : undefined;
   if (restId && recognizedRestNamespace) {
     addNamespaceValue(values, recognizedRestNamespace, restId);
@@ -132,18 +145,18 @@ function strictTopLevelMention(raw: unknown): ParsedTopLevelMention | undefined 
     ...[...appIds].map(id => `app:${id}`),
   ])];
 
-  const explicitAppId = idType === 'app_id' || appIds.size > 0;
+  const explicitAppId = idTypes.has('app_id') || appIds.size > 0;
   // A REST string without a recognized human namespace cannot establish human
   // identity. Deny the entry and block an inline node from re-promoting the
   // same raw ID through a different source.
   const unrecognizedRestId = !!restId && !recognizedRestNamespace && !explicitAppId;
-  const denied = conflict || explicitAppId || unrecognizedRestId;
+  const denied = conflict || typeConflict || explicitAppId || unrecognizedRestId;
 
   if (denied) {
     for (const appId of appIds) {
       if (appId.startsWith('ou_')) candidates.push(`open:${appId}`);
     }
-    if (restId?.startsWith('ou_') && (unrecognizedRestId || explicitAppId)) {
+    if (restId?.startsWith('ou_')) {
       candidates.push(`open:${restId}`);
     }
     // Keep key/name for text projection, but refuse to promote any identity.

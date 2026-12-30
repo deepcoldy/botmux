@@ -69,6 +69,46 @@ describe('parseNativeInboundMentions', () => {
     ]);
   });
 
+  it.each([
+    ['snake then camel', { open_id: 'ou_snake', openId: 'ou_camel' }],
+    ['camel then snake', { openId: 'ou_camel', open_id: 'ou_snake' }],
+    ['user aliases', { user_id: 'u_snake', userId: 'u_camel' }],
+    ['union aliases', { union_id: 'on_snake', unionId: 'on_camel' }],
+  ])('rejects conflicting snake/camel aliases (%s)', (_label, fields) => {
+    const mentions = parseNativeInboundMentions([
+      { id: { open_id: OWNER.openId }, key: '@_user_1', name: 'Owner', ...fields },
+    ], undefined, 'text');
+    expect(mentions).toEqual([{ key: '@_user_1', name: 'Owner' }]);
+  });
+
+  it('rejects conflicting id_type and idType aliases in both orders', () => {
+    for (const fields of [
+      { id_type: 'open_id', idType: 'app_id' },
+      { idType: 'app_id', id_type: 'open_id' },
+    ]) {
+      const mentions = parseNativeInboundMentions([
+        { id: OWNER.openId, key: '@_user_1', name: 'Owner', ...fields },
+      ], undefined, 'text');
+      expect(mentions).toEqual([{ key: '@_user_1', name: 'Owner' }]);
+    }
+  });
+
+  it('preserves every app_id alias as denied inline identity', () => {
+    const content = JSON.stringify({
+      content: [[{ tag: 'at', user_id: OWNER.openId, user_name: 'Owner' }]],
+    });
+    const rawVariants = [
+      { app_id: 'cli_app', appId: OWNER.openId },
+      { id: { app_id: 'cli_app', appId: OWNER.openId } },
+    ];
+    for (const raw of rawVariants) {
+      const mentions = parseNativeInboundMentions([
+        { key: '@_user_1', name: 'Owner', ...raw },
+      ], content, 'post');
+      expect(mentions).toEqual([{ key: '@_user_1', name: 'Owner' }]);
+    }
+  });
+
   it('extracts inline at nodes from posts when top-level mentions are empty', () => {
     const content = JSON.stringify({
       zh_cn: { content: [[

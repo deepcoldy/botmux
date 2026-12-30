@@ -1108,6 +1108,25 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
+  it('does not admit conflicting snake/camel mention identity aliases', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_snake_camel_conflict', '@_user_1 /bot hi', {
+        mentions: [{
+          key: '@_user_1',
+          name: OWNER.name,
+          open_id: OWNER.openId,
+          openId: 'ou_other',
+        }],
+      }),
+    ]);
+    try {
+      await settled(store, ['om_snake_camel_conflict']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('does not execute when nested app_id coexists with a human open_id', async () => {
     const { store, handled, poller } = await startWith([
       restMessage('om_nested_app_human', '@_user_1 /bot hi', {
