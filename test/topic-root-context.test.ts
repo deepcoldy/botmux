@@ -242,7 +242,7 @@ describe('isBareSelfMention', () => {
     })).toBe(true);
   });
 
-  it('detects bare @bot in a rich-text post message with inline at node and empty mentions[]', () => {
+  it.each(['zh_cn', 'ja_jp'])('detects bare @bot in a %s post with inline at and empty mentions[]', locale => {
     const { parsed, resources } = parseEventMessage({
       sender: { sender_type: 'user', sender_id: { open_id: 'ou_user_1' } },
       message: {
@@ -251,7 +251,7 @@ describe('isBareSelfMention', () => {
         chat_type: 'group',
         message_type: 'post',
         content: JSON.stringify({
-          zh_cn: {
+          [locale]: {
             title: '',
             content: [[{ tag: 'at', user_id: SELF.botOpenId, user_name: 'MyBot' }]],
           },
@@ -425,7 +425,7 @@ describe('resolveBareSelfMentionPromptBody', () => {
     }))).toBe('');
   });
 
-  it('handles rich-text post at nodes missing from mentions[]', () => {
+  it.each(['zh_cn', 'ko_kr'])('strips inline at nodes missing from mentions[] in a %s post', locale => {
     const post = parseEventMessage({
       sender: { sender_type: 'user', sender_id: { open_id: 'ou_user_1' } },
       message: {
@@ -434,7 +434,7 @@ describe('resolveBareSelfMentionPromptBody', () => {
         chat_type: 'group',
         message_type: 'post',
         content: JSON.stringify({
-          zh_cn: {
+          [locale]: {
             title: '',
             content: [[{ tag: 'at', user_id: SELF.botOpenId, user_name: 'MyBot' }]],
           },

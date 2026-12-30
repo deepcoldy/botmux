@@ -3872,6 +3872,18 @@ describe('messageMentionsBot', () => {
   const BOT_OPEN = 'ou_this_bot';
   const BOT_APP = 'cli_this_bot';
 
+  it('uses only the rendered translation for inline mentions in events and REST messages', () => {
+    const content = JSON.stringify({
+      ja_jp: { content: [[{ tag: 'at', user_id: BOT_OPEN, user_name: 'Bot' }]] },
+      zh_cn: { content: [[{ tag: 'at', user_id: 'ou_other', user_name: 'Other' }]] },
+    });
+    expect(extractPostAtParticipants({ content }).map(m => m.openId)).toEqual([BOT_OPEN]);
+    for (const message of [{ content }, { body: { content } }]) {
+      expect(messageMentionsBot(message, undefined, BOT_OPEN)).toBe(true);
+      expect(messageMentionsBot(message, undefined, 'ou_other')).toBe(false);
+    }
+  });
+
   const matchCases: Array<[string, any]> = [
     ['WS object open_id', { mentions: [{ id: { open_id: BOT_OPEN } }] }],
     ['REST bare-string open_id + id_type', { mentions: [{ id: BOT_OPEN, id_type: 'open_id' }] }],
@@ -3936,6 +3948,7 @@ describe('extractPostAtParticipants (post inline @ → routing-only participants
 
   it('non-post shapes / parse errors → empty', () => {
     expect(extractPostAtParticipants({ content: '{"text":"plain"}' })).toEqual([]);
+    expect(extractPostAtParticipants({ content: 'null' })).toEqual([]);
     expect(extractPostAtParticipants({ content: 'not json' })).toEqual([]);
     expect(extractPostAtParticipants(undefined)).toEqual([]);
   });
