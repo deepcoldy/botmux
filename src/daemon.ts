@@ -1202,7 +1202,7 @@ import { explicitOpeningSnapshot, feishuTemplateRequest, feishuMentionLaunchSnap
 import { applyTopicModelSpec, resolveTopicSpec, type TopicSpec } from './core/topic-spec.js';
 import { topicHeaderErrorText, topicHeaderReadyText, topicSpecErrorText } from './core/topic-header-messages.js';
 import { SLASH_COMMAND_SHAPE, narrowFramedPassthroughCommands } from './core/passthrough-commands.js';
-import { AutoCompactCoordinator, autoCompactBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
+import { AutoCompactCoordinator, autoCompactBlockers, autoCompactBlockingBlockers, formatAutoCompactSkipLog, isAutoCompactEligible, isStaleTakeoverExitToken, reconcileAutoCompactAwaySummaryDeferral, supportsNativeAutoCompactRuntime, type AutoCompactEligibilitySnapshot } from './core/auto-compact.js';
 import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
@@ -1248,6 +1248,7 @@ import {
   ensureSessionWhiteboard,
   resumeSession,
   takeOverDurableActiveRemoteSession,
+  reuseClaimedDurableActiveRemoteSession,
   closeCliMismatchedSessionsForBot,
   promptHookRunsInCli,
   setSuperAgentContextBlockProvider,
@@ -9363,7 +9364,9 @@ function observeAutoCompact(ds: DaemonSession, status: string): void {
     eligible: () => autoCompactEligible(ds),
     // Structured projection drives the skip reason log and the bounded retry
     // for self-clearing blockers (delivery drain, queued turns, away recap…).
-    blockers: () => autoCompactBlockers(autoCompactSnapshot(ds)),
+    // The tolerated exclusions (background work) are already out of the way at
+    // this point, so the log names only the blockers that really held it back.
+    blockers: () => autoCompactBlockingBlockers(autoCompactSnapshot(ds)),
     onSkip: (event) => logger.info(
       `[${tag(ds)}] ${formatAutoCompactSkipLog(event)}`,
     ),
@@ -48144,7 +48147,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 takeoverFailureBudget.recordSuccess(stableKey);
               }
               await externalAuthorizationCoordinator?.restoreSession(local);
-              return { session: local.session, owner: local };
+              return reuseClaimedDurableActiveRemoteSession(
+                local, claimed.session, session => sessionStore.updateSession(session),
+              );
             }
             const takeover = await takeOverDurableActiveRemoteSession(
               claimed.session,

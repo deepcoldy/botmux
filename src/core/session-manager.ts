@@ -35,6 +35,8 @@ import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
 import * as sessionStore from '../services/session-store.js';
+import { rememberRemoteCheckpoint } from '../services/durable-primary-turn-admission.js';
+import { synchronizeClaimedRemoteSession } from '../services/durable-session-primary.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
 import {
@@ -4008,7 +4010,7 @@ function finalizeCliTurnInput(
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
   }
-  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops' || opts?.cliId === 'linbo') && opts.attachments?.length) {
+  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops' || opts?.cliId === 'linbo' || opts?.cliId === 'arkloop') && opts.attachments?.length) {
     const localImages = extractLocalImagePaths(opts.attachments);
     if (localImages?.length) {
       payload = { ...payload, localImages };
@@ -6857,6 +6859,18 @@ function activeCanonicalTakeoverUnsupportedReason(
   return undefined;
 }
 
+/** Reuse an already-materialized owner after its fenced re-claim. Reconcile the
+ * exact runtime object with canonical progress before it writes another snapshot. */
+export function reuseClaimedDurableActiveRemoteSession(
+  owner: DaemonSession, claimed: Session, persist?: (session: Session) => void,
+): { session: Session; owner: DaemonSession } {
+  synchronizeClaimedRemoteSession(owner.session, claimed);
+  // Re-claim is the retry boundary for a prior local write failure too. Skipping
+  // an unchanged live object would leave its older on-disk row stuck indefinitely.
+  persist?.(owner.session);
+  return { session: owner.session, owner };
+}
+
 /**
  * Materialize one already-active canonical Remote Runner Session on this
  * replica after the caller has acquired its distributed Session lease. The
@@ -6949,6 +6963,7 @@ export async function takeOverDurableActiveRemoteSession(
       };
     }
 
+    rememberRemoteCheckpoint(persisted, canonical);
     const ds: DaemonSession = {
       session: persisted,
       worker: null,

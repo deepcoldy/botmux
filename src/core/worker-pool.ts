@@ -2176,6 +2176,11 @@ import {
   managedOriginCapabilityPath,
   replaceManagedOriginCapabilityFile,
 } from './managed-origin-capability.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from './managed-turn-epoch.js';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
 import { recentCliUpgrade } from './cli-version-history.js';
 import {
@@ -8246,7 +8251,7 @@ function loadKnownBotOpenIdsForApp(larkAppId: string): Set<string> {
  *  mircli runner). They can't @-trigger a peer bot themselves, so for bot-to-bot
  *  handoffs the fallback card must carry the real <at> back to the dispatcher. */
 function isRunnerDeliveryCli(cliId?: string): boolean {
-  return cliId === 'mira' || cliId === 'mir' || cliId === 'dsh' || cliId === 'dsh-web' || cliId === 'linbo';
+  return cliId === 'mira' || cliId === 'mir' || cliId === 'dsh' || cliId === 'dsh-web' || cliId === 'linbo' || cliId === 'arkloop';
 }
 
 /** A topic opened by `botmux dispatch` carries a verified report binding: its
@@ -38887,6 +38892,7 @@ function setupWorkerHandlers(
           ...(msg.cliLaunchComboKey !== undefined ? { cliLaunchComboKey: msg.cliLaunchComboKey } : {}),
           ...(msg.cliSnapshotDir !== undefined ? { cliSnapshotDir: msg.cliSnapshotDir } : {}),
           ...(msg.cliSpawnGeneration !== undefined ? { cliSpawnGeneration: msg.cliSpawnGeneration } : {}),
+          ...(msg.nativeWakeOwnerlessFence === true ? { nativeWakeOwnerlessFence: true as const } : {}),
           ...(msg.enginePid !== undefined ? { enginePid: msg.enginePid } : {}),
           ...(msg.engineProcStart !== undefined
             ? { engineProcStart: msg.engineProcStart }
@@ -47522,6 +47528,7 @@ function setupWorkerHandlers(
             // Keep a conflicting source without grant authority, not as a worker error.
           }
         }
+        noteManagedTurnPublication(ds, msg);
         ds.managedTurnOrigin = {
           capability: msg.capability,
           ...(msg.policyCapability ? { policyCapability: msg.policyCapability } : {}),
@@ -48665,9 +48672,22 @@ function setupWorkerHandlers(
     };
     const suppressOutputProjection = msg.type === 'final_output' && journal && msg.sessionId === ds.session.sessionId
       && isInternalBridgeFinal(journal.sink(msg.sessionId, finalOutputPolicyTurnId(msg)), msg);
-    let admission = sessionController.ingest(msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
-      contractWorker, recoveredOrigin, suppressOutputProjection ? { suppressOutputProjection: true } : undefined);
+    const managedOriginPending = (msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked')
+      ? beginManagedTurnOriginPending(ds, msg, metadata?.eventId)
+      : undefined;
+    let admission: ReturnType<typeof sessionController.ingest>;
+    try {
+      admission = sessionController.ingest(msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
+        contractWorker, recoveredOrigin, suppressOutputProjection ? { suppressOutputProjection: true } : undefined);
+    } catch (error) {
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
+      throw error;
+    }
+    // Only accepted/deferred admissions advance the successor epoch, and do so
+    // before the first flush await. A definite ingest rejection is not a turn.
+    if (admission.kind !== 'reject' && msg.type === 'managed_turn_origin') noteManagedTurnPublication(ds, msg);
     if (admission.kind === 'reject') {
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       // A late native-consumption receipt stamped with a retired runtime is
       // refused by the scope gate for current-runtime callbacks, but its
       // envelope and exact execution were authenticated before that gate. It
@@ -48757,21 +48777,34 @@ function setupWorkerHandlers(
       && (admission.kind === 'current' || admission.kind === 'historical')
       ? { turnId: msg.turnId, context: admission.context }
       : undefined;
-    await sessionController.flushPrimary();
-    if (ingestedNativeDelivery) {
-      completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
+    try {
+      await sessionController.flushPrimary();
+      if (ingestedNativeDelivery) {
+        completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
+      }
+      admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg),
+        sessionController.preparedOriginFor(
+          msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
+          admission.context,
+        ));
+    } catch (error) {
+      // Persistence/gateway failed before legacy delivery. Clear the pending
+      // gate without rolling back the epoch: later requests use its new baseline.
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
+      throw error;
     }
-    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg),
-      sessionController.preparedOriginFor(
-        msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
-        admission.context,
-      ));
     if (admission.kind === 'reject') {
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       logRejected(admission.reason);
       applyLiveWorkerRevokeBackstop(admission.reason);
       return;
     }
-    if (admission.kind === 'defer') { logDeferred('gateway'); return; }
+    if (admission.kind === 'defer') {
+      // Deferred is not delivered. Keep the eventId-keyed fence through replay;
+      // only definite rejection or actual deferred delivery may clear it.
+      logDeferred('gateway');
+      return;
+    }
     // A physical exit can be durably settled yet remain historical solely
     // because a replacement reservation is still pending. Retain its original
     // notification until that reservation resolves; otherwise a later refusal
@@ -49157,8 +49190,12 @@ function setupWorkerHandlers(
       if (physicalExitClaimOwner) {
         sessionController.store.releasePhysicalExitNotification(sessionController.ref, metadata!.eventId, physicalExitClaimOwner);
       }
+      // Once legacy was entered, an uncertain outcome must not erase the
+      // successor fence. Pending is cleared on every path; epochs never roll back.
+      if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
       throw error;
     }
+    if (managedOriginPending) settleManagedTurnOriginPending(ds, managedOriginPending);
     if (metadata && !retainPhysicalExit) sessionController.store.acknowledgeDeferred(sessionController.ref, metadata.eventId);
   };
   worker.on('message', msg => {
@@ -52045,6 +52082,12 @@ function deliverFinalOutput(
         } catch {
           feedbackPolicy = undefined;
         }
+      }
+      if (feedbackPolicy?.buttonPlacement === 'footer') {
+        const { gateFeedbackFooterPlacement } = await import('../services/feedback-footer-placement.js');
+        const gated = await gateFeedbackFooterPlacement({ dataDir: config.session.dataDir, policy: feedbackPolicy });
+        feedbackPolicy = gated.policy;
+        if (gated.downgraded) logger.warn(`[${t}] Feedback footer placement ${gated.reason}; using standalone. Supabase requires reinstalling botmux feedback storage supabase-schema SQL and restarting long-lived processes`);
       }
       // The turn's requester, even when the body addressed the reply elsewhere.
       const feedbackRequesterSubjectId = requesterOpenId;

@@ -294,4 +294,27 @@ describe('feedback policy', () => {
       expect(normalizeFeedbackPolicy(JSON.parse(JSON.stringify(policy)))).toEqual(policy);
     });
   });
+
+  describe('buttonPlacement', () => {
+    it('keeps footer placement on the normalized policy', () => {
+      expect(normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' }).buttonPlacement).toBe('footer');
+    });
+
+    it('treats standalone and unset the same and adds no key for either', () => {
+      const unset = normalizeFeedbackPolicy({ enabled: true });
+      const standalone = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'standalone' });
+      expect('buttonPlacement' in unset).toBe(false);
+      expect('buttonPlacement' in standalone).toBe(false);
+      expect(JSON.stringify(standalone)).toBe(JSON.stringify(unset));
+    });
+
+    it.each(['inline', 'top', 'FOOTER', '', 1, null, true, {}])('rejects invalid value %j', value => {
+      expect(() => normalizeFeedbackPolicy({ enabled: true, buttonPlacement: value })).toThrow('feedback.buttonPlacement must be standalone or footer');
+    });
+
+    it('survives a persisted snapshot round trip', () => {
+      const policy = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+      expect(normalizeFeedbackPolicy(JSON.parse(JSON.stringify(policy)))).toEqual(policy);
+    });
+  });
 });

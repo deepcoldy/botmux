@@ -21,7 +21,7 @@ import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
 import { codexAdoptHistorySource } from '../../services/codex-adopt-history.js';
-import { adoptResumeKey } from '../../core/adopt-target.js';
+import { adoptResumeId, adoptResumeKey, supportsExactAdoptId } from '../../core/adopt-target.js';
 import { applySharedCodexModel, hasSharedCodexEndpoint } from './shared-codex-models.js';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels, authorizeSessionPinModel } from './session-model-picker.js';
 import { TOPIC_START_ACTION, TOPIC_START_DEFAULT, topicStartCanChooseModel, topicStartInheritedModelLabel, topicStartModelTarget, topicStartRawInputSelectsModel } from './topic-start-card.js';
@@ -5131,7 +5131,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const botCfg = getBot(ds.larkAppId).config;
-    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
+    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, collectLiveExclusionSet, collectLiveAdoptableSessions, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
 
     const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfg, ds.session);
     const historySource = codexAdoptHistorySource(botCfg, ds);
@@ -5142,30 +5142,51 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
     // ── Resume-import path (key = "resume:<cliSessionId>") ──────────────
     if (entryKey.startsWith('resume:')) {
-      const cliSessionId = entryKey.slice('resume:'.length);
+      const cliSessionId = botCfg.cliId === 'codex'
+        ? adoptResumeId(entryKey, historySource)
+        : entryKey.slice('resume:'.length);
       const { adoptHistoryDiscovery, startResumeImportSession, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
       const discoverResumableSessionsForBot = adoptHistoryDiscovery(botCfg.cliId, historySource);
       // Re-query with the same live-session exclusion the card was rendered
       // with, or entries that filled the cap in place of live duplicates would
-      // be cut off. Panes are not re-scanned here (3s callback budget); an
-      // expired snapshot falls back to the query without live ids.
+      // be cut off. While a fresh snapshot exists its ids are authoritative and
+      // panes are not re-scanned (3s callback budget). A missing/expired
+      // snapshot (cache TTL, daemon restart, an old card whose target left the
+      // 20-entry list) loses those ids; for ID-targeted lookup re-enumerate
+      // live panes once so a same-id running session is excluded instead of
+      // resume-imported into a second CLI on the same rollout.
+      const exactSupported = supportsExactAdoptId(botCfg.cliId);
       const snapshot = getCachedAdoptCandidates(pickerKey, Date.now());
-      const liveSessionIds = snapshot
+      let liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
-      const resumable = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
-        ? await discoverResumableSessionsForBot(
-            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv, cliSessionId,
-          )
-        : await discoverResumableSessionsForBot(
-            botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
-          );
+      // The flag is cached with the snapshot: a fresh card rendered while a
+      // Codex fd table was unreadable must not fail open on confirm.
+      let liveEnumerationFailed = snapshot?.liveEnumerationFailed === true;
+      if (exactSupported && !snapshot && cliSessionId !== undefined) {
+        const liveSessions = await collectLiveAdoptableSessions(
+          botCfg.cliId, botCfg.cliRuntime?.executable, activeSessions,
+        );
+        const exclusion = collectLiveExclusionSet(liveSessions);
+        liveSessionIds = exclusion.ids;
+        liveEnumerationFailed = exclusion.codexEnumerationFailed;
+      }
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
         || activeSessions.get(sKey) !== ds || isSessionTransferring(ds)
       ) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
       }
+      if (liveEnumerationFailed) {
+        // Cannot prove the target is not live (unreadable Codex fd table).
+        // Keep the card for retry instead of resume-importing a duplicate.
+        await pickerReply(t('cmd.adopt.live_check_unavailable', undefined, localeForBot(ds.larkAppId)));
+        return;
+      }
+      const resumable = cliSessionId === undefined ? [] : await discoverResumableSessionsForBot(
+        botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,
+        exactSupported ? cliSessionId : undefined,
+      );
       const target = resumable.find(r => adoptResumeKey(r) === entryKey);
       if (!target) {
         await pickerReply(t('cmd.adopt.resume_not_found', undefined, localeForBot(ds.larkAppId)));

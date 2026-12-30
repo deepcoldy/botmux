@@ -11,7 +11,7 @@
  * Run:  pnpm vitest run test/session-adopt.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, openSync, closeSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -686,6 +686,148 @@ describe('Adopt card actions', () => {
       expect(confirm).toBeDefined();
       return click(confirm!);
     }
+
+    describe.each(['direct', 'confirm'] as const)('Codex exact history ID via %s', path => {
+      function addRollout(index: number) {
+        const id = '019ebfca-4b59-7131-a924-' + String(index).padStart(12, '0');
+        const file = join(desktopHome, 'sessions', '2026', '12', '29', `rollout-2026-12-29T00-00-00-${id}.jsonl`);
+        writeFileSync(file, [
+          { type: 'session_meta', payload: { id, cwd: desktopHome } },
+          { type: 'event_msg', payload: { type: 'user_message', message: 'external task ' + index } },
+        ].map(row => JSON.stringify(row)).join('\n') + '\n');
+        const stamp = 1_750_000_000 + index;
+        utimesSync(file, stamp, stamp);
+        return id;
+      }
+
+      async function select(deps: CardHandlerDeps, id: string) {
+        if (path === 'confirm') {
+          const button = await confirmButton(deps, id);
+          return () => handleCardAction(button, deps, APP_ID);
+        }
+        const { handleCommand } = await import('../src/core/command-handler.js');
+        return () => handleCommand('/adopt', ROOT_ID, { messageId: 'om_direct', rootId: ROOT_ID,
+          senderId: 'ou_user', senderType: 'user', msgType: 'text', content: '/adopt ' + id, createTime: '0' },
+        { ...deps, getActiveCount: () => 1 }, APP_ID);
+      }
+
+      it.each([false, true])('imports a session beyond the newest 20 (explicit home=%s)', async explicit => {
+        const { ds, deps } = setup(explicit ? desktopHome : undefined);
+        // Include the existing fixture in the ordering so the target lands at position 21.
+        utimesSync(join(desktopHome, 'sessions', '2026', '12', '29', 'rollout-desktop-only.jsonl'), 1, 1);
+        const target = addRollout(1);
+        const submit = await select(deps, target);
+        for (let i = 2; i <= 21; i++) addRollout(i);
+        const listed = await render(deps, false);
+        expect(listed).toHaveLength(20);
+        expect(listed).not.toContain(target);
+
+        await submit();
+        expect(ds.session.cliSessionId).toBe(target);
+        expect(ds.session.workingDir).toBe(desktopHome);
+        expect(forkWorker).toHaveBeenCalledTimes(1);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, expect.anything());
+      });
+
+      it('still excludes a history ID that became managed before admission', async () => {
+        const { ds, deps } = setup(desktopHome);
+        const target = addRollout(1);
+        const submit = await select(deps, target);
+        vi.mocked(sessionStore.collectBotmuxSessionIdentities).mockReturnValueOnce(new Set([target]));
+        await submit();
+        expect(ds.session.cliSessionId).toBeUndefined();
+        expect(forkWorker).not.toHaveBeenCalled();
+      });
+    });
+
+    async function setupExpiredConfirm(id: string, cliPid: number) {
+      const { ds, deps } = setup(desktopHome);
+      const day = join(desktopHome, 'sessions', '2026', '12', '29');
+      mkdirSync(day, { recursive: true });
+      const file = join(day, `rollout-2026-12-29T10-00-00-${id}.jsonl`);
+      writeFileSync(file, [
+        { type: 'session_meta', payload: { id, cwd: desktopHome } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'external task live check' } },
+      ].map(row => JSON.stringify(row)).join('\n') + '\n');
+      utimesSync(file, 1_750_000_000, 1_750_000_000);
+      const button = await confirmButton(deps, id);
+      const { clearAdoptCandidates } = await import('../src/services/adopt-picker.js');
+      clearAdoptCandidates(await cacheKey(deps));
+      const discovery = await import('../src/core/session-discovery.js');
+      vi.mocked(discovery.discoverAdoptableSessions).mockImplementationOnce(() => [{
+        source: 'tmux',
+        sessionId: id,
+        tmuxTarget: 'probe:0.0',
+        cliPid,
+        cwd: desktopHome,
+        paneCols: 80,
+        paneRows: 24,
+        lastOutputAt: Date.now(),
+        title: 'live probe',
+        cliId: 'codex',
+      }] as any);
+      return { ds, deps, button, file };
+    }
+
+    it('rechecks live panes after the confirm snapshot expires before resume import', async () => {
+      const id = '019ebfca-4b59-7131-a924-000000000078';
+      const { ds, deps, button, file } = await setupExpiredConfirm(id, process.pid);
+      const fd = openSync(file, 'r');
+      try {
+        await handleCardAction(button, deps, APP_ID);
+      } finally {
+        closeSync(fd);
+      }
+
+      // A same-id pane is live (resolved through real open fds): do not resume-import.
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1]).toMatch(/已被占用|already in use/i);
+    });
+
+    it('stops confirm and keeps the card when a live Codex fd table cannot be enumerated', async () => {
+      const id = '019ebfca-4b59-7131-a924-000000000079';
+      const { ds, deps, button } = await setupExpiredConfirm(id, 99_999_999);
+      vi.mocked(deleteMessage).mockClear();
+      await handleCardAction(button, deps, APP_ID);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1])
+        .toMatch(/暂时无法确认|Unable to verify/i);
+      // The stale card is retained so the user can retry after re-running /adopt.
+      expect(deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('blocks a confirm on a fresh snapshot whose first render could not enumerate Codex fds', async () => {
+      const { ds, deps } = setup(desktopHome);
+      const id = '019ebfca-4b59-7131-a924-000000000080';
+      const day = join(desktopHome, 'sessions', '2026', '12', '29');
+      mkdirSync(day, { recursive: true });
+      const file = join(day, `rollout-2026-12-29T10-01-00-${id}.jsonl`);
+      writeFileSync(file, [
+        { type: 'session_meta', payload: { id, cwd: desktopHome } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'fresh snapshot live check' } },
+      ].map(row => JSON.stringify(row)).join('\n') + '\n');
+      const discovery = await import('../src/core/session-discovery.js');
+      // First render lists the history (plain picker ignores the flag) but the
+      // dead pid makes live rollout enumeration fail closed.
+      vi.mocked(discovery.discoverAdoptableSessions).mockImplementationOnce(() => [{
+        source: 'tmux', tmuxTarget: 'probe:0.0', cliPid: 99_999_999,
+        cwd: desktopHome, paneCols: 80, paneRows: 24, lastOutputAt: Date.now(),
+        title: 'dead codex pane', cliId: 'codex',
+      }] as any);
+
+      // confirmButton renders /adopt, selects the row and returns the confirm click.
+      const button = await confirmButton(deps, id);
+      await handleCardAction(button, deps, APP_ID);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1])
+        .toMatch(/暂时无法确认|Unable to verify/i);
+    });
+
     it.each([false, true])('does not relabel an in-flight scan after clearing the override (callback=%s)', async callback => {
       const { deps } = setup(overrideHome);
       const started = Promise.withResolvers<void>();
