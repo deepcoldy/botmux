@@ -260,6 +260,29 @@ describe('secretary v2 turn injection', () => {
     expect(world.sends[0]!.text).toBe(`请更新任务 ${ref} 的进展。`);
   });
 
+  it('falls back to a no-mention nudge when mention policy rewrites the approved body', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const task = await run(world, ownerFacts(GROUP), { action: 'task.new', title: 'task', assignee: EXEC_APP });
+    const ref = String(task.data!.ref);
+    let attempts = 0;
+    world.sendImpl = async input => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('approved_text_changed');
+      await input.beforeWrite();
+      world.sends.push({ chatId: input.chatId, topicId: input.topicId, text: input.text, uuid: input.uuid });
+      return 'om_policy_fallback';
+    };
+    const facts = scheduleFacts();
+    const result = await executeSecretaryV2Action({
+      deps: world.deps, sessionChatId: DM, liveFacts: () => facts,
+    }, { action: 'nudge', ref, text: 'remind', requestId: 'mention-policy' });
+    expect(result.data?.messageId).toBe('om_policy_fallback');
+    expect(attempts).toBe(2);
+    expect(world.sends).toHaveLength(1);
+    expect(world.sends[0]!.text).toBe(`请更新任务 ${ref} 的进展。`);
+  });
+
   it.each(['release', 'takeover'])('keeps the no-mention fallback after the executor rejoins before %s', async mode => {
     const world = makeWorld(makeDataDir());
     bind(world);

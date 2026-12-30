@@ -1656,8 +1656,10 @@ export async function executeSecretaryV2Action(
         messageId = await sendNudge();
       } catch (error) {
         let handledError = error;
-        if (autoMention && executorOpenId && !crossed && error instanceof SecretaryV2Error
-          && error.code === 'nudge_mention_out_of_scope') {
+        const mentionScopeError = error instanceof SecretaryV2Error
+          && error.code === 'nudge_mention_out_of_scope';
+        const mentionPolicyBlocked = error instanceof Error && error.message === 'approved_text_changed';
+        if (autoMention && executorOpenId && !crossed && (mentionScopeError || mentionPolicyBlocked)) {
           // 最终写前发现执行者退群/映射变化：第一次调用未越过发送边界，改用无 @ 模板再发一次。
           try {
             dropNudgeAutoMention(run.ctx, fence, executorOpenId);

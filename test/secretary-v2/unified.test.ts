@@ -104,6 +104,18 @@ it('parses literal delivery intent after stripping a leading mention placeholder
   expect(origin.deliveryIntent?.literal).toEqual({ selector: '项目群', text: '原文' });
 });
 
+it('does not parse first-person questions as a group delivery literal', () => {
+  const data = {
+    sender: { sender_type: 'user', sender_id: { open_id: owner.ownerOpenId, union_id: owner.ownerUnionId } },
+    message: { chat_id: owner.dmChatId, message_id: 'om_self_question', chat_type: 'p2p', message_type: 'text',
+      content: JSON.stringify({ text: '告诉我：这个项目怎么样' }) },
+  };
+  const ctx: RoutingContext = { larkAppId: owner.secretaryAppId, chatId: owner.dmChatId, messageId: 'om_self_question',
+    chatType: 'p2p', scope: 'chat', anchor: owner.dmChatId };
+  const intent = secretaryInput(binding, data, ctx, false)!.origin.deliveryIntent!;
+  expect(intent.literal).toBeUndefined();
+});
+
 it('keeps an overlong literal intent locked instead of degrading to free proposal', async () => {
   const text = `告诉 项目群：${'字'.repeat(4001)}`;
   const data = {
@@ -655,6 +667,48 @@ describe('request-bound delivery', () => {
 
     await requests.deliver('om_dm', intent, undefined, deps, () => {});
     await expect(requests.deliver('om_dm', intent, undefined, deps, () => {}, { confirm: true })).resolves.toContain('待主人确认');
+  });
+
+  it('reuses an existing external draft when audience lookup recovers and confirm changes', async () => {
+    const chat = { chatId: 'oc_one', name: '项目群', chatMode: 'group' };
+    const deps = delivery();
+    deps.send = vi.fn();
+    deps.listAuthorizedCandidateChats = async () => [chat];
+    let reviewCalls = 0;
+    deps.review = vi.fn(async () => {
+      reviewCalls += 1;
+      return reviewCalls === 1 ? undefined : 'om_review_recovered';
+    });
+    deps.internalGroup = async () => false;
+    const intent = { revision: binding.revision, literal: { selector: '项目群', text: '原文' } };
+    await expect(requests.deliver('om_draft_recovery', intent, undefined, deps, () => {}))
+      .rejects.toThrow('未取得私聊预览回执');
+    deps.internalGroup = async () => true;
+    const result = await requests.deliver('om_draft_recovery', intent, undefined, deps, () => {});
+    expect(result).toContain('待主人确认');
+    expect(reviewCalls).toBe(2);
+  });
+
+  it('reopens confirmation when audience changes internal to external after preparation', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const deps = delivery();
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = async () => [{ openId: 'ou_exec', displayName: 'Exec' }];
+    deps.internalGroup = async () => true;
+    const first = await requests.preparePublic(origin.requestId, '进度', deps, () => true, ['Exec'], { reviewOnly: true });
+    expect(first).toContain('确认');
+    const ticketPath = join(boardDirFor(dataDir, owner.secretaryAppId, owner.ownerUnionId), 'requests', `${origin.requestId}.json`);
+    const firstTicket = JSON.parse(readFileSync(ticketPath, 'utf8'));
+    expect(firstTicket.audience).toBe('internal');
+    deps.internalGroup = async () => false;
+    const second = await requests.preparePublic(origin.requestId, '进度', deps, () => true, ['Exec'], { reviewOnly: true });
+    const secondTicket = JSON.parse(readFileSync(ticketPath, 'utf8'));
+    expect(second).toContain('确认');
+    expect(secondTicket.audience).toBe('external');
+    expect(secondTicket.reviewId).toBeUndefined();
+    expect(secondTicket.draft.nonce).not.toBe(firstTicket.draft.nonce);
   });
 
   it('accepts the legacy open_id:name mention selector', async () => {

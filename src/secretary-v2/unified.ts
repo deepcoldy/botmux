@@ -102,11 +102,14 @@ async function resolveDeliveryMentions(selectors: string[], binding: SecretaryBi
   });
 }
 
+const FIRST_PERSON_SELECTORS = new Set(['我', '我们', '俺', '俺们', '本人', '我自己', 'me', 'my', 'myself', 'i', 'we', 'us']);
+
 function deliveryIntent(text: string, revision: number): DeliveryIntent {
   const match = /^(?:请)?(?:告诉|通知|发到|发送到|投送到)[ \t]*([^：:\r\n]{1,120})[：:]([\s\S]+)$/u.exec(text.trim());
   const selector = match?.[1].trim();
   const body = match?.[2].trim();
   if (!selector || !body) return Object.freeze({ revision });
+  if (FIRST_PERSON_SELECTORS.has(selector.normalize('NFKC').trim().toLowerCase())) return Object.freeze({ revision });
   // 即使正文超长也保留字面锁定；deliver 会按长度拒绝，不能降级成可被模型改写的自由 proposal。
   return Object.freeze({ revision, literal: Object.freeze({ selector, text: body }) });
 }
@@ -509,7 +512,11 @@ export class SecretaryRequests {
     let claimed = false;
     const ticket = this.change(requestId, (current, exists) => {
       if (exists) {
-        if (!current.origin.outbound || current.origin.inputDigest !== digest) throw new Error('本轮投送已锁定，不能更换目标或正文。');
+        if (!current.origin.outbound
+          || !this.sameDeliveryRequest(current, { chatId, selector, text, mentions, digest })) {
+          throw new Error('本轮投送已锁定，不能更换目标、正文或收件人。');
+        }
+        // 保留已落盘的 audience/确认要求；受众查询结果恢复或 confirm 计算变化不应重新锁定同一份草稿。
         return;
       }
       if (confirm) {
@@ -548,6 +555,18 @@ export class SecretaryRequests {
       if (error instanceof Error && error.message === 'secretary_duplicate_notice') throw new Error('同一通知已发送或仍待核实，本次未重复投送。请先核对群消息。');
       throw new Error(`未取得投送回执，请勿重发。请主人私聊「查看秘书请求 ${requestId}」核实。`);
     }
+  }
+
+  private sameDeliveryRequest(ticket: Ticket, input: { chatId: string; selector: string; text: string; mentions: DeliveryMention[]; digest: string }): boolean {
+    const { outbound } = ticket.origin;
+    if (!outbound || ticket.origin.chatId !== input.chatId) return false;
+    if (outbound.selector !== input.selector && outbound.selector !== input.chatId) return false;
+    const storedMentions = outbound.mentions ?? [];
+    if (storedMentions.length !== input.mentions.length
+      || storedMentions.some((member, index) => member.openId !== input.mentions[index]?.openId)) return false;
+    if (ticket.state === 'cancelled') return ticket.origin.inputDigest === input.digest;
+    if (ticket.draft) return ticket.draft.text === input.text;
+    return ticket.publicDigest === sha256Hex(input.text);
   }
 
   private deliveryStatus(ticket: Ticket): string {
@@ -643,15 +662,22 @@ export class SecretaryRequests {
       if (current.origin.outbound || !['waiting', 'working', 'draft'].includes(current.state)) throw new Error('secretary_request_closed');
       const mentions = preparedMentions?.length ? preparedMentions : undefined;
       if (current.state === 'draft') {
-        if (current.draft?.text === text && JSON.stringify(current.publicMentions) === JSON.stringify(mentions)) {
+        const sameContent = current.draft?.text === text
+          && JSON.stringify(current.publicMentions) === JSON.stringify(mentions);
+        if (sameContent) {
           if (audience === undefined || current.audience === audience) return;
-          // 外部确认卡已生成后受众变为内部：升级为内部草稿仍可复用；反向变化必须重新确认。
+          // 外部确认卡已生成后受众变为内部：升级为内部草稿可复用；内部再变外部：作废旧 proof/binding 后重新确认。
           if (current.audience === 'external' && audience === 'internal') {
             current.audience = 'internal';
             return;
           }
+          if (current.audience === 'internal' && audience === 'external') {
+            // 落到下方统一重建 draft nonce、reviewId 与 audience。
+          } else {
+            throw new Error('secretary_request_closed');
+          }
         }
-        if (preparedMentions || current.publicMentions) throw new Error('secretary_request_closed');
+        if (!sameContent && (preparedMentions || current.publicMentions)) throw new Error('secretary_request_closed');
       }
       current.state = 'draft';
       if (audience !== undefined) current.audience = audience;
