@@ -345,23 +345,35 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
       && getComputedStyle(container).display === 'contents') container = container.parentElement;
     return container || titlePanel;
   };
-  const matches = [];
-  for (const el of titlePanel.querySelectorAll('*')) {
-    const text = el.innerText || '';
-    if (text.indexOf('/status') === -1 || !SESSION_RE.test(text)) continue;
-    const container = renderedContainer(el);
-    if (!visibleMain(container) || !inViewport(container)) continue;
-    if (inNestedSurface(el)) continue;
-    if (!(composer.compareDocumentPosition(el) & PRECEDING)) continue;
-    if (panelTagNode && !(panelTagNode.compareDocumentPosition(el) & FOLLOWING)) continue;
-    matches.push(el);
-  }
-  // Keep the deepest matching message in each branch, preserving the original
-  // rendered innerText and avoiding duplicated ancestor wrappers.
-  const replies = matches.filter((el) =>
+  const elements = [titlePanel, ...titlePanel.querySelectorAll('*')];
+  const commandMatches = elements.filter((el) => (el.innerText || '').indexOf('/status') !== -1);
+  const sessionMatches = elements.filter((el) => SESSION_RE.test(el.innerText || ''));
+  const deepest = (matches) => matches.filter((el) =>
     !matches.some((other) => other !== el && el.contains(other)));
-  if (replies.length === 0) return '';
-  return replies[replies.length - 1].innerText || '';
+  const commands = deepest(commandMatches);
+  const sessions = deepest(sessionMatches);
+  if (commands.length === 0 || sessions.length === 0) return '';
+  const latest = [
+    [commands[commands.length - 1], /status/i],
+    [sessions[sessions.length - 1], /session:/i],
+  ];
+  for (const [el, needle] of latest) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let sourceNode = null;
+    let textNode;
+    while ((textNode = walker.nextNode())) {
+      if (textNode.nodeValue && needle.test(textNode.nodeValue)) sourceNode = textNode;
+    }
+    if (!sourceNode) return '';
+    const container = renderedContainer(sourceNode.parentElement);
+    if (!visibleMain(container) || inNestedSurface(sourceNode)) return '';
+    if (!(composer.compareDocumentPosition(sourceNode) & PRECEDING)) return '';
+    if (panelTagNode && !(panelTagNode.compareDocumentPosition(sourceNode) & FOLLOWING)) return '';
+  }
+  // Keep the panel's rendered conversation intact so a newer command-only echo
+  // still cuts off older replies. The two latest sources were validated above.
+  // A trailing newline also makes a final bare /status a real cutoff.
+  return titlePanel.innerText + '\\n';
 })`;
 
 async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {

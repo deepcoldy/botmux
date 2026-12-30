@@ -1037,6 +1037,55 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
+    it('does not accept an older reply after a newer command-only echo', async () => {
+      await expectRejects(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div class="msg">/status</div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('reads a bare rendered status reply after the local tag', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="topicPanel">
+            <span>${TAG} probe</span>
+            /status<br>Session: ${NEW_SESSION}<br>Status: 运行中
+            ${COMPOSER}
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('keeps the selected title content when the composer is a sibling', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="content">
+              <div class="panel-title" style="height:48px;"><span>话题</span></div>
+              <div class="msg">${TAG} probe</div>
+              <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            </div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+    }, 30_000);
+
+    it('does not let a repeated root preview hide the current reply', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="topicPanel">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div class="msg">${TAG} probe</div>
+            ${COMPOSER}
+          </div>
+        </div>`);
+    }, 30_000);
+
     it('fails closed when the lowest composer has no title panel instead of falling back to background', async () => {
       // Body-level siblings (LCA is the excluded body): the lower current
       // composer has no 话题 header, while the higher background panel does.
