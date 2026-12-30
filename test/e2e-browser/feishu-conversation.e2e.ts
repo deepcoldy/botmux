@@ -152,13 +152,17 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
 
   // Optional lower bound: when the probe tag is still rendered in the main
   // area, only accept echoes after it. Virtualized-away tags simply drop it.
+  // The same tag text may be duplicated in the background conversation and
+  // the current topic panel, so keep every visible node for panel anchoring;
+  // the earliest one still serves as the document-order lower bound.
   let tagNode = null;
+  const tagNodes = [];
   const tagWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let tagText;
   while ((tagText = tagWalker.nextNode())) {
     if (tagText.nodeValue && tagText.nodeValue.indexOf(tag) !== -1 && visibleMain(tagText.parentElement)) {
-      tagNode = tagText;
-      break;
+      tagNodes.push(tagText);
+      if (!tagNode) tagNode = tagText;
     }
   }
 
@@ -231,8 +235,9 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     // one (closest ancestor of the tag) wins. Without tag evidence or with a
     // tie, fail closed rather than guess.
     if (tied.some((candidate) => !candidate.panel)) return '';
-    if (!tagNode) return '';
-    const anchored = tied.filter((candidate) => candidate.panel.contains(tagNode));
+    if (tagNodes.length === 0) return '';
+    const anchored = tied.filter((candidate) =>
+      tagNodes.some((node) => candidate.panel.contains(node)));
     if (anchored.length === 0) return '';
     let deepest = anchored[0];
     for (const candidate of anchored.slice(1)) {

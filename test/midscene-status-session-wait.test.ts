@@ -487,6 +487,25 @@ if (hasChromium) {
         </div>`);
     }, 30_000);
 
+    it('anchors the side panel when the probe tag is duplicated in the background conversation', async () => {
+      await expectResolves(`
+        <div id="main">
+          <div id="background" style="position:absolute;left:0;top:0;width:900px;height:100%;">
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">background /status<br>Session: ${HISTORICAL_SESSION}<br>等待中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+          <div id="sidePanel" style="position:absolute;left:590px;top:0;width:700px;height:100%;background:#fff;">
+            <div class="panel-title" style="height:48px;"><span>话题</span></div>
+            <div class="msg">${TAG} probe</div>
+            <div class="msg">/status<br>Session: ${NEW_SESSION}<br>Status: 运行中</div>
+            <div contenteditable="true" data-placeholder="回复话题"
+              style="position:absolute;bottom:0;left:0;width:100%;height:100px;"></div>
+          </div>
+        </div>`);
+    }, 30_000);
+
     it('does not let a deeper background wrapper win a same-bottom tie without a current echo', async () => {
       // The tag anchors the current (titled) panel, but it has no /status echo
       // yet. The background panel adds a meaningless wrapper that makes its
