@@ -1351,6 +1351,250 @@ describe('durable-session-primary hardening', () => {
       });
     });
 
+    it.each(['checkpoint', 'admission', 'control', 'background'] as const)(
+      'keeps a newer same-generation handoff across a stale %s',
+      async path => {
+        await withSqliteTempDir('botmux-same-generation-', async dir => {
+          const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'));
+          const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+          try {
+            const local = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+            await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: local });
+            const newer = remoteFields(6);
+            newer.remoteRunnerUsage.generation = remote.generation;
+            newer.lastFailedTurn.failedAt = '2026-10-05T00:03:00.000Z';
+            const handoff = makeSession({ remoteBackendState: remote, ...newer });
+            expect((await commitDurableLarkRemoteSnapshot({ facade, session: handoff })).kind).toBe('committed');
+
+            const message = makeMessage('om_next');
+            local.remoteBackendState = { ...remote, agentThreadId: 'updated' };
+            if (path === 'checkpoint') {
+              expect((await checkpointDurableLarkSession({ facade, message, session: local })).kind).toBe('checkpointed');
+            } else if (path === 'admission') {
+              expect((await admitDurableLarkSession({ facade, message, session: local })).kind).toBe('committed');
+            } else {
+              local.status = 'closed';
+              const written = path === 'control'
+                ? await commitDurableLarkSessionControl({
+                  facade, session: local, control: makeControl('ctrl-close', 'close'), result: { status: 'closed' },
+                })
+                : await commitDurableLarkBackgroundClose({ facade, session: local, reason: 'idle' });
+              expect(written.kind).toBe('committed');
+            }
+            const saved = parseDurablePrimarySessionRecord((await store.readSession(key))!);
+            expect(saved.session).toMatchObject({ ...newer, remoteBackendState: local.remoteBackendState, status: local.status });
+            expect(saved.admission.messageId).toBe(path === 'admission' ? 'om_next' : 'om_seed');
+          } finally {
+            await facade.stop();
+            await store.close();
+          }
+        });
+      },
+    );
+
+    it('does not let an incomplete same-generation checkpoint erase evidence or reintroduce it after a drain', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const fields = remoteFields(5);
+        const seed = makeSession({ remoteBackendState: remote, ...fields });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: seed });
+        const message = makeMessage('om_next');
+        const partial = makeSession({ remoteBackendState: remote });
+        await checkpointDurableLarkSession({ facade, message, session: partial });
+        expect(read()).toMatchObject(fields);
+
+        const drained = makeSession({ remoteBackendState: remote, activeTurnOwners: [] });
+        await commitDurableLarkRemoteSnapshot({ facade, session: drained });
+        await checkpointDurableLarkSession({ facade, message, session: seed });
+        const saved = read();
+        expect(saved.remoteRunnerUsage).toBeUndefined();
+        expect(saved.openTodos).toBeUndefined();
+        expect(saved.activeTurnOwners).toBeUndefined();
+        expect(saved.lastFailedTurn).toBeUndefined();
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('orders same-generation checkpoints from a live owner even when the first is still pending', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      const started = deferred<void>();
+      const release = deferred<void>();
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        const original = store.writeSession.bind(store);
+        vi.mocked(store.writeSession).mockImplementationOnce(async input => {
+          started.resolve();
+          await release.promise;
+          return original(input);
+        });
+        const input = { facade, message: makeMessage('om_pending'), session: live };
+        live.openTodos = remoteFields(7).openTodos;
+        const first = checkpointDurableLarkSession(input);
+        await started.promise;
+        live.openTodos = remoteFields(8).openTodos;
+        live.activeTurnOwners = [];
+        const second = checkpointDurableLarkSession(input);
+        release.resolve();
+        await Promise.all([first, second]);
+        expect(read().openTodos).toEqual(live.openTodos);
+        expect(read().activeTurnOwners ?? []).toEqual([]);
+      } finally {
+        release.resolve();
+        await facade.stop();
+      }
+    });
+
+    it('accepts same-generation progress from a claimed owner but keeps unrelated fields updated by another write', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const seed = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: seed });
+        const claimed = await claimDurableLarkActiveSession({
+          facade, sessionKey: key, expectedSessionId: seed.sessionId, expectedLarkAppId: 'cli_test',
+        });
+        if (claimed.kind !== 'claimed') throw new Error(claimed.kind);
+        const detached = { ...seed, openTodos: remoteFields(6).openTodos };
+        await commitDurableLarkRemoteSnapshot({ facade, session: detached });
+        const local = claimed.session;
+        local.remoteRunnerUsage!.snapshot.tokens!.in = 3;
+        const input = { facade, message: makeMessage('om_next'), session: local };
+        await checkpointDurableLarkSession(input);
+        expect(read().remoteRunnerUsage).toEqual(local.remoteRunnerUsage);
+        expect(read().openTodos).toEqual(detached.openTodos);
+        await admitDurableLarkSession(input);
+        expect(read().openTodos).toEqual(detached.openTodos);
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it.each(['admission', 'before', 'after', 'cancel'] as const)(
+      'continues same-generation progress after an interrupted write (%s)',
+      async phase => {
+        const { store, records } = fakeStore();
+        const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+        const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+        try {
+          const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+          if (phase !== 'admission') {
+            await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+          }
+          let cancelled = false;
+          const original = store.writeSession.bind(store);
+          vi.mocked(store.writeSession).mockImplementationOnce(async input => {
+            if (phase === 'before') throw new Error('interrupted before write');
+            const result = await original(input);
+            if (phase === 'admission' || phase === 'after') throw new Error('interrupted after write');
+            cancelled = true;
+            return result;
+          });
+          live.openTodos = remoteFields(6).openTodos;
+          const request = { facade, message: makeMessage('om_pending'), session: live };
+          const interrupted = phase === 'admission' ? admitDurableLarkSession(request) : checkpointDurableLarkSession({
+            ...request,
+            assertCurrent() { if (cancelled) throw new Error('interrupted by user'); },
+          });
+          await expect(interrupted).rejects.toThrow(/interrupted/);
+          expect(read().openTodos).toEqual(remoteFields(phase === 'before' ? 5 : 6).openTodos);
+
+          live.openTodos = remoteFields(7).openTodos;
+          await checkpointDurableLarkSession(request);
+          expect(read().openTodos).toEqual(live.openTodos);
+        } finally {
+          await facade.stop();
+        }
+      },
+    );
+
+    it.each(['control', 'background'] as const)('records same-generation terminal data on a live %s close', async path => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        live.openTodos = remoteFields(6).openTodos;
+        live.activeTurnOwners = [];
+        live.status = 'closed';
+        if (path === 'control') {
+          await commitDurableLarkSessionControl({
+            facade, session: live, control: makeControl('ctrl-close', 'close'), result: { status: 'closed' },
+          });
+        } else {
+          await commitDurableLarkBackgroundClose({ facade, session: live, reason: 'idle' });
+        }
+        const saved = parseDurablePrimarySessionRecord(records.get(key)!).session;
+        expect(saved.status).toBe('closed');
+        expect(saved.openTodos).toEqual(live.openTodos);
+        expect(saved.activeTurnOwners ?? []).toEqual([]);
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('merges a proven same-generation owner without rolling back an unrelated retry or dropping its owner', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: live });
+        const local = structuredClone(live);
+        markRetryAttempt(live, new Date('2026-10-05T00:05:00.000Z'));
+        await checkpointDurableLarkSession({ facade, message: makeMessage('om_retry'), session: live });
+        const owner = remoteFields(6).activeTurnOwners[0]!;
+        local.activeTurnOwners = [owner, ...remoteFields(7).activeTurnOwners];
+        local.durablePrimaryInputCommits = appendDurablePrimaryInputCommit([], {
+          turnId: owner.turnId, workerGeneration: 1, committedAt: '2026-10-05T00:06:00.000Z',
+        }, 64).history;
+        await admitDurableLarkSession({ facade, message: makeMessage(owner.turnId), session: local });
+        const saved = parseDurablePrimarySessionRecord(records.get(key)!).session;
+        expect(saved.activeTurnOwners).toEqual([...live.activeTurnOwners!, owner]);
+        expect(saved.lastFailedTurn?.retryCount).toBe(1);
+        expect(saved.lastFailedTurn).toEqual(live.lastFailedTurn);
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('cannot restore a retired same-generation owner or replay old failure evidence', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+      const read = () => parseDurablePrimarySessionRecord(records.get(key)!).session;
+      try {
+        const live = makeSession({ remoteBackendState: remote, ...remoteFields(5) });
+        const request = { facade, message: makeMessage('om_pending'), session: live };
+        await admitDurableLarkSession(request);
+        const older = structuredClone(live);
+        live.activeTurnOwners = [];
+        live.lastFailedTurn = { ...remoteFields(6).lastFailedTurn, failedAt: '2026-10-05T00:04:00.000Z' };
+        clearRecoveredRemoteTurnMarker(live);
+        await checkpointDurableLarkSession(request);
+        const resolved = structuredClone(live);
+        expect(read().lastFailedTurn).toEqual(resolved.lastFailedTurn);
+        live.activeTurnOwners = older.activeTurnOwners;
+        live.lastFailedTurn = older.lastFailedTurn;
+        await checkpointDurableLarkSession(request);
+        expect(read().activeTurnOwners ?? []).toEqual([]);
+        expect(read().lastFailedTurn).toEqual(resolved.lastFailedTurn);
+        const replay = structuredClone(resolved);
+        await checkpointDurableLarkSession({ ...request, session: resolved });
+        delete resolved.lastFailedTurn;
+        await checkpointDurableLarkSession({ ...request, session: resolved });
+        expect(read().lastFailedTurn).toBeUndefined();
+        await checkpointDurableLarkSession({ ...request, session: replay });
+        expect(read().lastFailedTurn).toBeUndefined();
+      } finally {
+        await facade.stop();
+      }
+    });
+
     it('allows an initial binding and metadata updates within one generation', async () => {
       const { store, records } = fakeStore();
       const facade = createDurableSessionFacade({ store, ownerId: 'owner' });

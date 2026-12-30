@@ -4,6 +4,45 @@ import { canonicalJson } from '../utils/canonical-input-hash.js';
 
 export type DurablePrimaryExistingTurnDisposition = 'committed' | 'retry' | 'ready';
 
+// Usage and TODO reports have no timestamp or per-turn sequence. A full
+// Session can replace them only against a value this live replica observed.
+// Keep that evidence off the wire: a replayed JSON snapshot is not a writer.
+const remoteFields = ['remoteRunnerUsage', 'openTodos', 'activeTurnOwners', 'lastFailedTurn'] as const;
+type RemoteField = typeof remoteFields[number];
+type RemoteCheckpoint = Partial<Record<RemoteField, string[]>>;
+const remoteCheckpoints = new WeakMap<Session, RemoteCheckpoint>();
+
+function remoteValue(session: Session, field: RemoteField): string {
+  const state = session.remoteBackendState;
+  return canonicalJson([session.larkAppId ?? null, session.sessionId, state?.provider ?? null,
+    state?.generation ?? null, state?.remoteSessionId ?? null, session[field] ?? null]);
+}
+
+/** Keep only the submitted fields the merge accepted. While a write has
+ * no receipt the store may contain either the original or proposed value.
+ * Neither grants authority until it matches the next fenced read. */
+export function rememberRemoteCheckpoint(
+  live: Session, submitted: Session, saved = submitted, beforeWrite?: Session,
+): void {
+  if (!submitted.remoteBackendState || !saved.remoteBackendState) return;
+  const known = remoteCheckpoints.get(live);
+  const checkpoint: RemoteCheckpoint = {};
+  for (const field of remoteFields) {
+    const options: string[] = [];
+    const previous = beforeWrite && remoteValue(beforeWrite, field);
+    if (previous && known?.[field]?.includes(previous)) options.push(previous);
+    const value = remoteValue(submitted, field);
+    if (!options.includes(value) && (submitted === saved || value === remoteValue(saved, field))) options.push(value);
+    if (options.length) checkpoint[field] = options;
+  }
+  remoteCheckpoints.set(live, checkpoint);
+}
+
+/** Read in the exact-write lane, after earlier checkpoints on this same live Session. */
+export function matchesRemoteCheckpoint(live: Session, current: Session, field: RemoteField): boolean {
+  return remoteCheckpoints.get(live)?.[field]?.includes(remoteValue(current, field)) ?? false;
+}
+
 // Observations must not add fields to ordinary routing/Session serialization.
 const durableAdmissionReceipts = new WeakMap<object, number>();
 export function recordDurableAdmissionReceipt(context: object, receivedAtMs: number): void {

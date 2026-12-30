@@ -14,6 +14,11 @@ import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createTakeoverFailureBudget, TAKEOVER_PRE_READY_FAILURE_LIMIT } from '../src/core/takeover-failure-budget.js';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
+import {
+  admitDurableLarkSession, checkpointDurableLarkSession, parseDurablePrimarySessionRecord,
+} from '../src/services/durable-session-primary.js';
 
 const archiveRpc = vi.hoisted(() => vi.fn());
 vi.mock('../src/services/codex-app-threads.js', async importOriginal => ({
@@ -324,6 +329,35 @@ describe('takeOverDurableActiveRemoteSession', () => {
     expect(map.get(sessionKey('om_remote_root', 'app_test'))?.session.sessionId)
       .toBe(canonical.sessionId);
     expect(sessionStore.getOwnedSession(canonical.sessionId)?.status).toBe('active');
+  });
+
+  it('checkpoints the first same-generation report from a materialized takeover', async () => {
+    const store = new SqliteDurableCoordinationStore(join(tempDir, 'coordination.db'));
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+    const message = {
+      eventType: 'lark.im.message.receive_v1' as const, eventId: 'im.message.receive_v1:app_test:om_seed',
+      partitionKey: 'lark-message-routing:app_test:oc_remote', larkAppId: 'app_test', messageId: 'om_seed',
+      attempts: 1, data: { message: { message_id: 'om_seed' } },
+    };
+    try {
+      const canonical = activeRemoteCanonical();
+      await admitDurableLarkSession({ facade, message, session: canonical });
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt, _resume, opts: any) => {
+        ds.worker = { killed: false };
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+      const result = await takeOverDurableActiveRemoteSession(canonical, new Map());
+      if (!result.ok) throw new Error(result.error);
+      const session = result.ds.session;
+      session.remoteRunnerUsage = { generation: 7, snapshot: { context: null, tokens: { in: 12, out: 3 } } };
+      await checkpointDurableLarkSession({ facade, message, session });
+      const record = await store.readSession(sessionKey('om_remote_root', 'app_test'));
+      expect(parseDurablePrimarySessionRecord(record!).session.remoteRunnerUsage).toEqual(session.remoteRunnerUsage);
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
   });
 
   it('counts real pre-ready exits and clears the budget only at worker readiness', async () => {
