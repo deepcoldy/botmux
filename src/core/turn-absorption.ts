@@ -67,6 +67,7 @@ type ChatDestinationDs = Pick<
   | 'pendingWaitPromises'
   | 'asyncTriggerResults'
   | 'settledHttpTerminalTurns'
+  | 'suppressedFinalOutputTurns'
   | 'acceptedInputTurns'
   | 'settledInputTurns'
 > & { chatId?: string };
@@ -84,6 +85,11 @@ export function resolveTurnDeliverySink(
   turnId: string,
   dispatchAttempt?: number,
 ): CodexAppDeliverySink | 'unknown' {
+  const armedThrough = dispatchAttempt !== undefined
+    ? ds.suppressedFinalOutputTurns?.get(turnId)
+    : undefined;
+  if (armedThrough !== undefined && dispatchAttempt! <= armedThrough) return 'suppressed';
+
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return 'http_wait';
   if (ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
   if (ds.asyncTriggerResults?.has(turnId)) return 'http_async';
@@ -100,8 +106,19 @@ export function resolveTurnDeliverySink(
   }
   if (ledgerEntry) return ledgerEntry.deliverySink ?? 'lark';
 
-  const durableSink = ds.session.turnReplyContexts?.[turnId]?.deliverySink;
-  return durableSink ?? 'unknown';
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (context?.deliverySink) {
+    // A turn-level field only proves the latest written attempt. Never inherit
+    // it for an explicit older attempt after its ledger entry has been removed.
+    if (
+      dispatchAttempt === undefined
+      || context.deliverySinkAttempt === undefined
+      || context.deliverySinkAttempt === dispatchAttempt
+    ) {
+      return context.deliverySink;
+    }
+  }
+  return 'unknown';
 }
 
 export function isProgramOnlySinkTurn(
@@ -111,6 +128,28 @@ export function isProgramOnlySinkTurn(
 ): boolean {
   const sink = resolveTurnDeliverySink(ds, turnId, dispatchAttempt);
   return sink !== 'lark' && sink !== 'unknown';
+}
+
+/** Keep the durable context sink aligned with the latest remaining ledger
+ *  attempt after rollback/cancellation. With no ledger proof, clear the field so
+ *  replay fails closed instead of inheriting a rolled-back attempt's sink. */
+export function syncTurnDeliverySinkFromLedger(
+  ds: ChatDestinationDs,
+  turnId: string,
+): void {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (!context) return;
+  const entries = ds.session.codexAppDispatchLedger?.filter(entry => entry.turnId === turnId) ?? [];
+  const latest = entries.length > 0
+    ? [...entries].sort((a, b) => (a.dispatchAttempt ?? -1) - (b.dispatchAttempt ?? -1)).at(-1)
+    : undefined;
+  if (latest?.deliverySink) {
+    context.deliverySink = latest.deliverySink;
+    context.deliverySinkAttempt = latest.dispatchAttempt;
+  } else {
+    delete context.deliverySink;
+    delete context.deliverySinkAttempt;
+  }
 }
 
 /** Positive admission/settlement evidence for the current worker generation.
@@ -159,14 +198,35 @@ export function sameChatReplyDestination(
   ds: ChatDestinationDs,
   hostTurnId: string,
   memberTurnId: string,
+  options: { hostDispatchAttempt?: number; memberDispatchAttempt?: number } = {},
 ): boolean {
   if (ds.scope === 'thread') return true;
   if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
-  const hostProgramOnly = isProgramOnlySinkTurn(ds, hostTurnId);
-  const memberProgramOnly = isProgramOnlySinkTurn(ds, memberTurnId);
-  // A program-only HTTP turn addresses the caller, not the public group; it
-  // can never be the successor destination for a public IM turn (or vice versa).
-  if (hostProgramOnly !== memberProgramOnly) return false;
+  const hostSink = resolveTurnDeliverySink(ds, hostTurnId, options.hostDispatchAttempt);
+  const memberSink = resolveTurnDeliverySink(ds, memberTurnId, options.memberDispatchAttempt);
+  const sinkCompatible = (a: CodexAppDeliverySink | 'unknown', b: CodexAppDeliverySink | 'unknown'): boolean => {
+    if (a === b) return true;
+    // Legacy records without sink evidence retain the pre-existing destination
+    // behavior; concrete non-Lark consumers must match exactly.
+    if (a === 'unknown' || b === 'unknown') return true;
+    if (a === 'lark' || b === 'lark') return false;
+    return false;
+  };
+  const durableAttemptMismatch = (
+    turnId: string,
+    dispatchAttempt: number | undefined,
+  ): boolean => {
+    if (dispatchAttempt === undefined) return false;
+    const durableAttempt = ds.session.turnReplyContexts?.[turnId]?.deliverySinkAttempt;
+    return durableAttempt !== undefined && durableAttempt !== dispatchAttempt;
+  };
+  if (durableAttemptMismatch(hostTurnId, options.hostDispatchAttempt)
+    || durableAttemptMismatch(memberTurnId, options.memberDispatchAttempt)) {
+    return false;
+  }
+  if (!sinkCompatible(hostSink, memberSink)) return false;
+  const hostProgramOnly = hostSink !== 'lark' && hostSink !== 'unknown';
+  const memberProgramOnly = memberSink !== 'lark' && memberSink !== 'unknown';
   const host = resolveTurnDestination(ds, hostTurnId);
   const member = resolveTurnDestination(ds, memberTurnId);
   if (host.kind === 'invalid' || member.kind === 'invalid') return false;

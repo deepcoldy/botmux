@@ -918,7 +918,9 @@ export function beginReplyTargetTurn(
       ? 'http_wait'
       : ds.asyncTriggerResults?.has(turnId)
         ? 'http_async'
-        : 'lark');
+        : ds.suppressedFinalOutputTurns?.has(turnId)
+          ? 'suppressed'
+          : 'lark');
   exactContexts[turnId] = {
     target: exactTarget,
     deliverySink,
@@ -1172,6 +1174,14 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
     for (const [turnId, context] of Object.entries(ds.session.turnReplyContexts)) {
       contexts[turnId] = {
         target,
+        ...(context.deliverySink
+          ? {
+              deliverySink: context.deliverySink,
+              ...(context.deliverySinkAttempt !== undefined
+                ? { deliverySinkAttempt: context.deliverySinkAttempt }
+                : {}),
+            }
+          : {}),
         ...(context.replyTargetSenderOpenId
           ? { replyTargetSenderOpenId: context.replyTargetSenderOpenId }
           : {}),

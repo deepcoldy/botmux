@@ -510,7 +510,7 @@ import {
 import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError } from '../im/lark/api-gate.js';
-import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
+import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard, syncTurnDeliverySinkFromLedger } from './turn-absorption.js';
 import {
   codexAppSupersededHeadMatchesSuccessor,
   frozenReplyContextForTurnOrigin,
@@ -27154,6 +27154,7 @@ function acceptCodexAppDispatch(
   const priorLedger = ds.session.codexAppDispatchLedger;
   const replyContext = ds.session.turnReplyContexts?.[turnId];
   const priorReplyDeliverySink = replyContext?.deliverySink;
+  const priorReplyDeliverySinkAttempt = replyContext?.deliverySinkAttempt;
   ds.session.codexAppDispatchLedger = appendAcceptedCodexAppDispatch(
     ds.session.codexAppDispatchLedger ?? [],
     {
@@ -27190,6 +27191,7 @@ function acceptCodexAppDispatch(
   );
   if (replyContext) {
     replyContext.deliverySink = deliverySink;
+    replyContext.deliverySinkAttempt = dispatchAttempt;
   }
   if (opts.persist !== false) {
     try {
@@ -27199,6 +27201,8 @@ function acceptCodexAppDispatch(
       if (replyContext) {
         if (priorReplyDeliverySink === undefined) delete replyContext.deliverySink;
         else replyContext.deliverySink = priorReplyDeliverySink;
+        if (priorReplyDeliverySinkAttempt === undefined) delete replyContext.deliverySinkAttempt;
+        else replyContext.deliverySinkAttempt = priorReplyDeliverySinkAttempt;
       }
       throw err;
     }
@@ -27221,6 +27225,7 @@ function rollbackAcceptedCodexAppDispatch(
   if (!cancelled.ok) return false;
   const priorLedger = ds.session.codexAppDispatchLedger;
   ds.session.codexAppDispatchLedger = cancelled.ledger;
+  syncTurnDeliverySinkFromLedger(ds, turnId);
   try {
     sessionStore.updateSession(ds.session);
     if (!hasUnsettledCodexAppDispatch(ds.session.codexAppDispatchLedger)) {
@@ -30107,6 +30112,7 @@ export function promoteQueuedActivationTail(
     restoreQueuedActivationJournal(ds.session, priorJournal);
     ds.session.queuedActivationTail = priorTail;
     ds.session.codexAppDispatchLedger = priorLedger;
+    syncTurnDeliverySinkFromLedger(ds, head.turnId);
     ds.pendingPrompt = priorPendingPrompt;
     ds.pendingPromptEnqueuedAt = priorPendingPromptEnqueuedAt;
     ds.initialStartPending = priorInitialStartPending;

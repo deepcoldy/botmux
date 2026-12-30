@@ -1037,6 +1037,15 @@ describe('frozen reply context', () => {
       replyTargetSenderOpenId: 'ou_b',
       replyTargetSenderIsBot: true,
     });
+
+    ds.session.turnReplyContexts!.om_a!.deliverySink = 'http_wait';
+    ds.session.turnReplyContexts!.om_a!.deliverySinkAttempt = 4;
+    rehomeReplyTargetState(ds as DaemonSession);
+
+    expect(ds.session.turnReplyContexts!.om_a).toMatchObject({
+      deliverySink: 'http_wait',
+      deliverySinkAttempt: 4,
+    });
   });
 });
 

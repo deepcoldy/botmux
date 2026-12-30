@@ -34,7 +34,7 @@ import {
   sameTurnConversation,
   scopeCodexAppSteerPolicyForSession,
 } from '../src/core/superseded-turn-origin.js';
-import { samePrivateReplySender } from '../src/core/turn-absorption.js';
+import { samePrivateReplySender, syncTurnDeliverySinkFromLedger } from '../src/core/turn-absorption.js';
 import { inheritTriggerReplyAnchor } from '../src/core/trigger-final-suppression.js';
 import { replyCardKey, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { TurnReplyCardStore, type ReplyCardPhase } from '../src/services/turn-reply-card.js';
@@ -5004,6 +5004,128 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 2 })).toBe(true);
     expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(true);
     expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 1 })).toBe(false);
+
+    // After ledger cleanup, the turn-level context only proves attempt 2.
+    ds.session.codexAppDispatchLedger = [];
+    const context = ds.session.turnReplyContexts?.[threadTurnId];
+    if (context) {
+      context.deliverySink = 'lark';
+      context.deliverySinkAttempt = 2;
+    }
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 1 })).toBe(false);
+  });
+
+  it('does not let an old suppressed attempt pass through the exact-destination fast path', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_UNIFIED,
+      cliId: 'codex',
+      scope: 'chat',
+      chatId: 'oc_exact_attempt_sink',
+    });
+    beginReplyTargetTurn(ds, 'om_exact_root', 'om_exact_a', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_exact_a',
+    });
+    beginReplyTargetTurn(ds, 'om_exact_root', 'om_exact_b', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_exact_b',
+    });
+    ds.session.codexAppDispatchLedger = [
+      { dispatchId: 'd1', turnId: 'om_exact_b', state: 'accepted', content: 'suppressed', deliverySink: 'suppressed', dispatchAttempt: 1 },
+      { dispatchId: 'd2', turnId: 'om_exact_b', state: 'accepted', content: 'lark', deliverySink: 'lark', dispatchAttempt: 2 },
+    ] as any;
+
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 1 })).toBe(false);
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 2 })).toBe(true);
+
+    ds.session.codexAppDispatchLedger = [];
+    const exactContext = ds.session.turnReplyContexts?.['om_exact_b'];
+    if (exactContext) {
+      exactContext.deliverySink = 'lark';
+      exactContext.deliverySinkAttempt = 2;
+    }
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 1 })).toBe(false);
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 2 })).toBe(true);
+  });
+
+  it('reads attempt-scoped suppression for non-Codex CLIs', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_agy_suppressed',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_supp_plain', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_supp_plain',
+    });
+    beginReplyTargetTurn(ds, 'om_supp_plain', 'om_supp_thread', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_supp_thread',
+    });
+    ds.suppressedFinalOutputTurns = new Map([['om_supp_thread', 1]]);
+
+    expect(sameTurnConversation(ds, 'om_supp_plain', 'om_supp_thread', { dispatchAttempt: 1 })).toBe(false);
+  });
+
+  it('does not treat doc-comment and HTTP-wait sinks as the same destination', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'chat',
+      chatId: 'oc_consumer_sinks',
+    });
+    beginReplyTargetTurn(ds, 'om_shared_root', 'om_doc_turn', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_doc_turn',
+    });
+    beginReplyTargetTurn(ds, 'om_shared_root', 'om_http_turn', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_http_turn',
+    });
+    ds.session.codexAppDispatchLedger = [{
+      dispatchId: 'd_doc',
+      turnId: 'om_doc_turn',
+      state: 'accepted',
+      content: 'doc comment',
+      deliverySink: 'doc_comment',
+    }] as any;
+    ds.pendingWaitPromises = new Map([['om_http_turn', { resolve: () => undefined }]]);
+
+    expect(sameTurnConversation(ds, 'om_doc_turn', 'om_http_turn')).toBe(false);
+  });
+
+  it('clears durable context sink when ledger rollback removes the only attempt', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'chat',
+      chatId: 'oc_rollback_sink',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_rollback_turn', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_rollback_turn',
+    });
+    const context = ds.session.turnReplyContexts?.['om_rollback_turn'];
+    if (context) {
+      context.deliverySink = 'suppressed';
+      context.deliverySinkAttempt = 1;
+    }
+    ds.session.codexAppDispatchLedger = [];
+
+    syncTurnDeliverySinkFromLedger(ds, 'om_rollback_turn');
+
+    expect(context?.deliverySink).toBeUndefined();
+    expect(context?.deliverySinkAttempt).toBeUndefined();
   });
 
   it('top-level predecessor final is not marked as externalFinal for a promoted thread successor', async () => {

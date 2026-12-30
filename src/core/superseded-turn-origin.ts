@@ -66,6 +66,7 @@ type ConversationSinkDs = Pick<
   | 'pendingWaitPromises'
   | 'asyncTriggerResults'
   | 'settledHttpTerminalTurns'
+  | 'suppressedFinalOutputTurns'
 >;
 
 function turnCrossChatOrigin(
@@ -156,7 +157,9 @@ function chatReplyDestinationCoversTurn(
   coveringTurnId: string,
   dispatchAttempt?: number,
 ): boolean {
-  if (sameChatReplyDestination(ds, coveredTurnId, coveringTurnId)) return true;
+  if (sameChatReplyDestination(ds, coveredTurnId, coveringTurnId, {
+    memberDispatchAttempt: dispatchAttempt,
+  })) return true;
   const coveredTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveredTurnId]?.target);
   const coveringTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveringTurnId]?.target);
   return isPlainRootPromotedToThread(
