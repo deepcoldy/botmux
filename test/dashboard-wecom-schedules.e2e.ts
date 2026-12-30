@@ -35,6 +35,16 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   const requests: { path: string; csrf?: string; data: WecomScheduleRequest }[] = [];
   const unexpected: string[] = [];
 
+  // Keep the browser's locale and use the gateway clock even though the
+  // browser itself is in Los Angeles. Default numeric fields omit zeroes.
+  function expectedNextRun() {
+    return page.evaluate(iso => new Date(iso).toLocaleString(undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      timeZone: 'Asia/Shanghai', timeZoneName: 'short',
+    }), task.nextRunAt);
+  }
+
   beforeAll(async () => {
     const result = await build({
       stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
@@ -355,9 +365,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await dialog.locator('input[name=name]').fill(definition.name);
     await dialog.locator('input[aria-describedby]').fill(definition.schedule);
     await dialog.locator('.schedule-prompt-textarea').fill(definition.prompt);
-    const nextRun = await page.evaluate(iso => new Date(iso).toLocaleString(undefined, {
-      timeZone: 'Asia/Shanghai', timeZoneName: 'short',
-    }), task.nextRunAt);
+    const nextRun = await expectedNextRun();
     expect(await dialog.locator('.schedule-form-preview').innerText()).toContain(nextRun);
     await dialog.locator('form').evaluate((form: HTMLFormElement) => form.requestSubmit());
     await group.selectOption(definition.chatId);
@@ -579,9 +587,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await page.evaluate(() => (window as any).finishLarkLoad());
     await larkOption.click();
     await dialog.locator('input[type=text][aria-describedby]').fill(definition.schedule);
-    const nextRun = await page.evaluate(iso => new Date(iso).toLocaleString(undefined, {
-      timeZone: 'Asia/Shanghai', timeZoneName: 'short',
-    }), task.nextRunAt);
+    const nextRun = await expectedNextRun();
     expect(await dialog.locator('.schedule-form-preview').innerText()).toContain(nextRun);
   });
 
