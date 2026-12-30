@@ -152,6 +152,30 @@ function parseTargetBot(raw: unknown): DurableTargetBotRef | undefined {
   };
 }
 
+/** Refresh only live-roster ACK metadata; mention/platform identity is immutable. */
+function refreshTargetAckBinding(
+  record: DurableOwnerSendRecord,
+  targetBot: DurableTargetBotRef | undefined,
+): void {
+  if (!record.targetBot || !targetBot) {
+    if (record.mode === 'dispatch_group_bot' || targetBot) {
+      throw new NativeOwnerSendLedgerError('invalid_record');
+    }
+    return;
+  }
+  if (
+    record.targetBot.targetBotId !== targetBot.targetBotId
+    || record.targetBot.displayName !== targetBot.displayName
+    || record.targetBot.platformAppId !== targetBot.platformAppId
+    || record.targetBot.platformBotId !== targetBot.platformBotId
+  ) {
+    throw new NativeOwnerSendLedgerError('invalid_record');
+  }
+  record.targetBot.sameMachineAckSupported = targetBot.sameMachineAckSupported;
+  if (targetBot.localBotAppId) record.targetBot.localBotAppId = targetBot.localBotAppId;
+  else delete record.targetBot.localBotAppId;
+}
+
 function parseTickets(raw: unknown): Record<string, DurableTicketBinding> {
   const out: Record<string, DurableTicketBinding> = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
@@ -594,6 +618,7 @@ export class NativeOwnerSendLedger {
           if (!existing.messageId) {
             throw new NativeOwnerSendLedgerError('invalid_schema');
           }
+          refreshTargetAckBinding(existing, input.targetBot);
           existing.tickets[input.tokenHash] = ticketBinding;
           existing.tickets = trimTickets(existing.tickets);
           existing.updatedAt = now;
@@ -619,6 +644,7 @@ export class NativeOwnerSendLedger {
           };
         }
         // Transition `uncertain` -> `in_flight`, preserving original createdAt & retentionExpiresAt!
+        refreshTargetAckBinding(existing, input.targetBot);
         existing.state = 'in_flight';
         existing.inFlightOwner = { pid: input.pid, instanceId: input.instanceId, claimedAt: now };
         existing.authEpoch = input.authEpoch;

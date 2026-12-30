@@ -14,7 +14,7 @@
  * - 任何结果/日志都不携带 token、密钥或提供商响应正文。
  */
 import type { BotConfig } from '../bot-registry.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { logger } from '../utils/logger.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { isUsableOpenId } from '../utils/open-id.js';
@@ -52,6 +52,10 @@ import {
   type OwnerOutboundRollbackHandle,
 } from '../services/personal-substitute-state-store.js';
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
+import {
+  abortOwnerSendEvidenceTransaction,
+  commitOwnerSendEvidenceTransaction,
+} from '../services/owner-send-evidence-transaction.js';
 
 export type OwnerBotUserBot = Pick<
   BotConfig,
@@ -512,9 +516,13 @@ export async function sendOwnerTextViaPrivateBot(
       .map(id => id.trim()),
   )];
   const provenanceKind: OwnerSendProvenanceKind = input.provenanceKind ?? 'private_bot';
+  const evidenceTransactionId = deps.provenanceDataDir !== null && provenanceChats.length > 0 && input.echo
+    ? randomBytes(8).toString('hex')
+    : undefined;
   let provenanceRollback: ProvenancePrePostRollbackHandle | undefined;
   let outboxRollback: OwnerOutboundRollbackHandle | undefined;
   const rollbackPrePostEvidence = (): void => {
+    abortOwnerSendEvidenceTransaction(evidenceTransactionId);
     if (outboxRollback) {
       const handle = outboxRollback;
       outboxRollback = undefined;
@@ -531,6 +539,7 @@ export async function sendOwnerTextViaPrivateBot(
       requestKey: input.clientRequestId,
       originAppId: input.bot.larkAppId,
       kind: provenanceKind,
+      transactionId: evidenceTransactionId,
       chatIds: provenanceChats,
       msgType: payload.msg_type,
       content: payload.content,
@@ -582,6 +591,8 @@ export async function sendOwnerTextViaPrivateBot(
           echoChatIds,
           registeredOwner,
           Date.now(),
+          undefined,
+          evidenceTransactionId,
         );
         if (handle) outboxRollback = handle;
       } catch {
@@ -610,8 +621,19 @@ export async function sendOwnerTextViaPrivateBot(
     rollbackPrePostEvidence();
     return { ok: false, code: 'request_cancelled', providerAttempted: false };
   }
-  commitPersonalSubstituteOwnerOutbound(outboxRollback);
-  commitOwnerSendProvenancePrePost(provenanceRollback);
+  const outboxCommitted = commitPersonalSubstituteOwnerOutbound(outboxRollback);
+  const provenanceCommitted = commitOwnerSendProvenancePrePost(provenanceRollback);
+  const transactionCommitted = outboxCommitted && provenanceCommitted
+    ? commitOwnerSendEvidenceTransaction(evidenceTransactionId)
+    : true;
+  if (!outboxCommitted || !provenanceCommitted || !transactionCommitted) {
+    rollbackPrePostEvidence();
+    return {
+      ok: false,
+      code: !provenanceCommitted || !transactionCommitted ? 'provenance_unavailable' : 'echo_evidence_unavailable',
+      providerAttempted: false,
+    };
+  }
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let response: { status: number; json: unknown };
   try {

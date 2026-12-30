@@ -561,6 +561,7 @@ export class NativeOwnerSendService {
     chatId: string;
     ownerOpenId: string;
     ownerUnionId?: string;
+    targetBotId?: string;
     targetBotName?: string;
     targetBotAppId?: string;
     sentAt: number;
@@ -1279,6 +1280,7 @@ export class NativeOwnerSendService {
                 messageId: persisted.messageId,
                 ownerOpenId: persisted.ownerOpenId,
                 ownerUnionId: persisted.ownerUnionId,
+                targetBotId: persisted.targetBot?.targetBotId,
                 targetBotName: persisted.targetBot?.displayName,
                 targetBotAppId: persisted.targetBot?.localBotAppId,
                 signal: options.signal,
@@ -1379,7 +1381,6 @@ export class NativeOwnerSendService {
           chatId: persisted.chatId,
           originRootMessageId: persisted.originRootMessageId,
           targetBotId: persisted.targetBot?.targetBotId,
-          targetBotName: persisted.targetBot?.displayName,
           platformAppId: persisted.targetBot?.platformAppId,
           platformBotId: persisted.targetBot?.platformBotId,
           safeBodyText: parsed.bodyText,
@@ -1460,7 +1461,8 @@ export class NativeOwnerSendService {
             messageId: record.messageId,
             ownerOpenId: record.ownerOpenId,
             ownerUnionId: record.ownerUnionId,
-            targetBotName: record.targetBot?.displayName,
+            targetBotId: record.targetBot?.targetBotId,
+              targetBotName: record.targetBot?.displayName,
             targetBotAppId: record.targetBot?.localBotAppId,
             signal: options.signal,
             singleShot: true,
@@ -1517,6 +1519,7 @@ export class NativeOwnerSendService {
               messageId: latestSettled.messageId,
               ownerOpenId: record.ownerOpenId,
               ownerUnionId: record.ownerUnionId,
+              targetBotId: record.targetBot?.targetBotId,
               targetBotName: record.targetBot?.displayName,
               targetBotAppId: record.targetBot?.localBotAppId,
               signal: options.signal,
@@ -1620,7 +1623,7 @@ export class NativeOwnerSendService {
     const existingActiveRam = this.findInMemoryActiveOperation(record.operationKey, this.now());
     if (existingActiveRam && existingActiveRam.confirmationToken !== record.confirmationToken) {
       let diskSettled: DurableOwnerSendRecord | undefined;
-      if (existingActiveRam.state !== 'succeeded' && this.ledger) {
+      if (this.ledger) {
         try {
           const byOp = this.ledger.findActiveByOperation(record.operationKey, this.now());
           if (byOp?.state === 'succeeded' && byOp.messageId) {
@@ -1641,39 +1644,10 @@ export class NativeOwnerSendService {
           existingActiveRam.channel = diskSettled.channel;
           existingActiveRam.providerClientRequestId = diskSettled.clientRequestId;
         }
-        const ack = record.mode === 'dispatch_group_bot'
-          ? await this.observeAck({
-              appId: record.appId,
-              chatId: record.chatId,
-              messageId: diskSettled.messageId,
-              ownerOpenId: record.ownerOpenId,
-              ownerUnionId: record.ownerUnionId,
-              targetBotName: record.targetBot?.displayName,
-              targetBotAppId: record.targetBot?.localBotAppId,
-              signal: options.signal,
-              singleShot: true,
-            })
-          : null;
-        return {
-          sent: true,
-          replayed: true,
-          messageId: diskSettled.messageId,
-          channel: diskSettled.channel,
-          mode: record.mode,
-          clientRequestId: diskSettled.clientRequestId,
-          chatId: record.chatId,
-          ...(record.originRootMessageId ? { originRootMessageId: record.originRootMessageId } : {}),
-          ...(record.targetBot ? {
-            targetBot: {
-              targetBotId: record.targetBot.targetBotId,
-              displayName: record.targetBot.displayName,
-              ...(record.targetBot.localBotAppId ? { localBotAppId: record.targetBot.localBotAppId } : {}),
-            },
-          } : {}),
-          ack,
-        };
+        // Continue through the normal claimInFlight already_succeeded path so
+        // this ticket is atomically bound to the durable record before replay.
       }
-      if (existingActiveRam.state === 'succeeded' && existingActiveRam.messageId) {
+      if (!diskSettled?.messageId && existingActiveRam.state === 'succeeded' && existingActiveRam.messageId) {
         record.state = 'succeeded';
         record.messageId = existingActiveRam.messageId;
         record.channel = existingActiveRam.channel;
@@ -1685,6 +1659,7 @@ export class NativeOwnerSendService {
               messageId: existingActiveRam.messageId,
               ownerOpenId: record.ownerOpenId,
               ownerUnionId: record.ownerUnionId,
+              targetBotId: record.targetBot?.targetBotId,
               targetBotName: record.targetBot?.displayName,
               targetBotAppId: record.targetBot?.localBotAppId,
               signal: options.signal,
@@ -1710,7 +1685,7 @@ export class NativeOwnerSendService {
           ack,
         };
       }
-      if (existingActiveRam.state !== 'succeeded' && existingActiveRam.channel !== record.channel) {
+      if (!diskSettled?.messageId && existingActiveRam.state !== 'succeeded' && existingActiveRam.channel !== record.channel) {
         throw new NativeOwnerSendError('channel_switch_blocked_uncertain_operation', 409, {
           providerAttempted: false,
           outcomeUnknown: true,
@@ -1876,7 +1851,8 @@ export class NativeOwnerSendService {
                 messageId: settled.messageId!,
                 ownerOpenId: record.ownerOpenId,
                 ownerUnionId: record.ownerUnionId,
-                targetBotName: record.targetBot?.displayName,
+                targetBotId: record.targetBot?.targetBotId,
+              targetBotName: record.targetBot?.displayName,
                 targetBotAppId: record.targetBot?.localBotAppId,
                 signal: options.signal,
                 singleShot: true,
@@ -2155,6 +2131,7 @@ export class NativeOwnerSendService {
         chatId: record.chatId,
         ownerOpenId: record.ownerOpenId,
         ...(record.ownerUnionId ? { ownerUnionId: record.ownerUnionId } : {}),
+        ...(record.targetBot?.targetBotId ? { targetBotId: record.targetBot.targetBotId } : {}),
         ...(record.targetBot?.displayName ? { targetBotName: record.targetBot.displayName } : {}),
         ...(record.targetBot?.localBotAppId ? { targetBotAppId: record.targetBot.localBotAppId } : {}),
         sentAt: this.now(),
@@ -2178,7 +2155,8 @@ export class NativeOwnerSendService {
             messageId,
             ownerOpenId: record.ownerOpenId,
             ownerUnionId: record.ownerUnionId,
-            targetBotName: record.targetBot?.displayName,
+            targetBotId: record.targetBot?.targetBotId,
+              targetBotName: record.targetBot?.displayName,
             targetBotAppId: record.targetBot?.localBotAppId,
             signal: options.signal,
           })
@@ -2317,6 +2295,7 @@ export class NativeOwnerSendService {
           chatId: persisted.chatId,
           ownerOpenId: persisted.ownerOpenId,
           ...(persisted.ownerUnionId ? { ownerUnionId: persisted.ownerUnionId } : {}),
+          ...(persisted.targetBot?.targetBotId ? { targetBotId: persisted.targetBot.targetBotId } : {}),
           ...(persisted.targetBot?.displayName ? { targetBotName: persisted.targetBot.displayName } : {}),
           ...(persisted.targetBot?.localBotAppId ? { targetBotAppId: persisted.targetBot.localBotAppId } : {}),
           sentAt: persisted.updatedAt,
@@ -2332,6 +2311,7 @@ export class NativeOwnerSendService {
       messageId: cleanId,
       ownerOpenId: sent.ownerOpenId,
       ownerUnionId: sent.ownerUnionId,
+      targetBotId: sent.targetBotId,
       targetBotName: sent.targetBotName,
       targetBotAppId: sent.targetBotAppId,
       signal: options.signal,
@@ -2362,6 +2342,7 @@ export class NativeOwnerSendService {
     messageId: string;
     ownerOpenId: string;
     ownerUnionId?: string;
+    targetBotId?: string;
     targetBotName?: string;
     targetBotAppId?: string;
     signal?: AbortSignal;
@@ -2377,6 +2358,25 @@ export class NativeOwnerSendService {
       waitedMs: 0,
       checkedDaemons: 0,
     };
+    let targetBotAppId = input.targetBotAppId;
+    if (input.targetBotName) {
+      // Every ACK path, including successful replay fast paths, must use the
+      // current roster. A name without immutable target ID is never sufficient.
+      targetBotAppId = undefined;
+      const liveBot = input.targetBotId ? this.deps.readBot() : undefined;
+      if (liveBot?.larkAppId === input.appId && input.targetBotId) {
+        const roster = await this.listVerifiedGroupBots(
+          liveBot,
+          input.chatId,
+          { state: 'resolved', openId: input.ownerOpenId, unionId: input.ownerUnionId },
+          input.signal,
+        );
+        if (roster.ok) {
+          const match = roster.bots.find(candidate => candidate.targetBotId === input.targetBotId);
+          if (match?.displayName === input.targetBotName) targetBotAppId = match.localBotAppId;
+        }
+      }
+    }
     if (!this.deps.listLocalDaemons || !this.deps.readDaemonOwner || !this.deps.queryDaemonAck) {
       return { ...base, status: 'no_local_daemon', waitedMs: Math.max(0, this.now() - startedAt) };
     }
@@ -2395,7 +2395,7 @@ export class NativeOwnerSendService {
       // Bot was uniquely bound to a concrete `localBotAppId`. Never fall back
       // to display-name or chat-wide matching, which could borrow another
       // same-name local daemon's receipt.
-      if (!input.targetBotAppId) {
+      if (!targetBotAppId) {
         const hasSameNameLocalDaemon = Boolean(
           input.targetBotName
           && sameOwner.some(daemon => daemon.botName?.trim() === input.targetBotName),
@@ -2408,7 +2408,7 @@ export class NativeOwnerSendService {
           checkedDaemons: 0,
         };
       }
-      const targets = sameOwner.filter(daemon => daemon.botAppId === input.targetBotAppId);
+      const targets = sameOwner.filter(daemon => daemon.botAppId === targetBotAppId);
       checkedDaemons = targets.length;
       if (targets.length !== 1) {
         return {

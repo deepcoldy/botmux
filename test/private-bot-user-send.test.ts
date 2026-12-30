@@ -356,7 +356,7 @@ describe('sendOwnerTextViaPrivateBot', () => {
   it('registers echo evidence before the provider POST when asked', async () => {
     const order: string[] = [];
     const deps = baseDeps({
-      noteOutbound: vi.fn(() => order.push('note')),
+      noteOutbound: vi.fn(() => { order.push('note'); return undefined; }),
       post: vi.fn(async () => { order.push('post'); return { status: 200, json: { code: 0 } }; }),
     });
     await sendOwnerTextViaPrivateBot({

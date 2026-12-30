@@ -14,7 +14,7 @@ import { inertPersonalText, sanitizePersonalAnswer, signedPersonalText } from '.
 import { personalFlatMarkdown, personalReplyPayloads, type PersonalPayload } from './personal-substitute-card.js';
 import type { PersonalSubstituteReplyFormat } from './personal-substitute-config.js';
 import { logger } from '../utils/logger.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { TRANSIENT_LARK_CODES } from '../im/lark/api-gate.js';
@@ -42,6 +42,10 @@ import {
   rollbackOwnerSendProvenancePrePost,
   type ProvenancePrePostRollbackHandle,
 } from '../services/owner-send-provenance-store.js';
+import {
+  abortOwnerSendEvidenceTransaction,
+  commitOwnerSendEvidenceTransaction,
+} from '../services/owner-send-evidence-transaction.js';
 
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'nativeOwnerSendEnabled'>;
 
@@ -966,7 +970,11 @@ async function sendOwnerTextViaPlatformInner(
   const provenanceDataDir = overrides.provenanceDataDir !== undefined
     ? overrides.provenanceDataDir
     : config.session.dataDir;
+  const evidenceTransactionId = provenanceDataDir !== null && (input.personalPost || input.echo)
+    ? randomBytes(8).toString('hex')
+    : undefined;
   const rollbackPrePostEvidence = (): void => {
+    abortOwnerSendEvidenceTransaction(evidenceTransactionId);
     if (outboxRollback) {
       const handle = outboxRollback;
       outboxRollback = undefined;
@@ -986,6 +994,7 @@ async function sendOwnerTextViaPlatformInner(
     const recordBody = (body: PersonalPayload) => notePersonalSubstituteOwnerOutbound(
       input.bot.larkAppId, input.clientRequestId, body.msg_type, body.content, chatIds, input.owner, Date.now(),
       signatureBot?.openId && signatureBot.echoIds?.length ? { [signatureBot.openId]: signatureBot.echoIds } : undefined,
+      evidenceTransactionId,
     );
     try {
       outboxRollback = recordBody(request.body);
@@ -1022,6 +1031,8 @@ async function sendOwnerTextViaPlatformInner(
           echoChats,
           echoOwner,
           Date.now(),
+          undefined,
+          evidenceTransactionId,
         );
       } catch (error) {
         if (echoRequired) return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
@@ -1039,6 +1050,7 @@ async function sendOwnerTextViaPlatformInner(
       requestKey: input.clientRequestId,
       originAppId: input.bot.larkAppId,
       kind: 'platform',
+      transactionId: evidenceTransactionId,
       chatIds: provenanceChats,
       msgType: request.body.msg_type,
       content: request.body.content,
@@ -1083,8 +1095,19 @@ async function sendOwnerTextViaPlatformInner(
       rollbackPrePostEvidence();
       return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
     }
-    commitPersonalSubstituteOwnerOutbound(outboxRollback);
-    commitOwnerSendProvenancePrePost(provenanceRollback);
+    const outboxCommitted = commitPersonalSubstituteOwnerOutbound(outboxRollback);
+    const provenanceCommitted = commitOwnerSendProvenancePrePost(provenanceRollback);
+    const transactionCommitted = outboxCommitted && provenanceCommitted
+      ? commitOwnerSendEvidenceTransaction(evidenceTransactionId)
+      : true;
+    if (!outboxCommitted || !provenanceCommitted || !transactionCommitted) {
+      rollbackPrePostEvidence();
+      return {
+        ok: false,
+        code: !provenanceCommitted || !transactionCommitted ? 'provenance_unavailable' : 'echo_evidence_unavailable',
+        providerAttempted: false,
+      };
+    }
     let response: { status: number; json: unknown };
     const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
     const postStartedAt = Date.now();

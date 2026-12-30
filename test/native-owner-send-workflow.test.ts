@@ -20,6 +20,7 @@ import {
   isRecordedOwnerSendProvenance,
   noteOwnerSendProvenanceMessageId,
   noteOwnerSendProvenancePrePost,
+  commitOwnerSendProvenancePrePost,
 } from '../src/services/owner-send-provenance-store.js';
 import {
   handleNativeOwnerSendDashboardRoutes,
@@ -631,7 +632,7 @@ describe('structural send_as_user provenance (anti botRoundGuard bypass without 
     // 3. During active pre-receipt WS race, matches across apps with `<at>` ↔ `@_user_1` canonicalization
     // and cross-app open_id namespace separation, then retires immediately when messageId is recorded.
     const now = Date.now();
-    noteOwnerSendProvenancePrePost(dataDir, {
+    const wsRaceNote = noteOwnerSendProvenancePrePost(dataDir, {
       requestKey: 'ws-race-req-1',
       originAppId: 'cli_bot_a',
       kind: 'native_owner_send',
@@ -641,6 +642,8 @@ describe('structural send_as_user provenance (anti botRoundGuard bypass without 
       owner: { openId: 'ou_owner_in_app_a' },
       now,
     });
+    if (!wsRaceNote.ok) throw new Error(wsRaceNote.reason);
+    expect(commitOwnerSendProvenancePrePost(wsRaceNote.rollback)).toBe(true);
     expect(isRecordedOwnerSendProvenance(
       dataDir,
       'oc_group_prov',
