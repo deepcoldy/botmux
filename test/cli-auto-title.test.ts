@@ -4,7 +4,10 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyCliAutoTitleToSession,
+  applyObservedCliAutoTitle,
   applySharedTopicTitle,
+  cliAutoTitleObservationForTurn,
+  cliAutoTitlePollingAllowedForTurn,
   cliSupportsLiveAutoTitlePolling,
   createCliAutoTitlePoller,
   normalizeCliAutoTitle,
@@ -230,6 +233,10 @@ describe('applyCliAutoTitleToSession & pickClaudeAutoTitle', () => {
 
   it('prefers non-synthetic customTitle over aiTitle in Claude transcripts', () => {
     expect(pickClaudeAutoTitle({ customTitle: '手动改名', aiTitle: '自动标题' })).toBe('手动改名');
+    expect(pickClaudeAutoTitle(
+      { customTitle: '其他话题的手动改名', aiTitle: '本话题自动标题' },
+      { allowCustomTitle: false },
+    )).toBe('本话题自动标题');
     expect(pickClaudeAutoTitle({ customTitle: '[BotMux·Lark] 原始用户输入', aiTitle: '自动总结标题' })).toBe('自动总结标题');
     expect(pickClaudeAutoTitle({ customTitle: '', aiTitle: 'EOY 营收赛性能排查' })).toBe('EOY 营收赛性能排查');
     expect(pickClaudeAutoTitle({})).toBeUndefined();
@@ -308,6 +315,15 @@ describe('readLiveCliAutoTitle', () => {
       sessionId: 'sess-claude',
       claudeTranscriptPath: transcriptPath,
     })).toBe('登录超时修复最终版');
+
+    // A shared topic must not inherit a customTitle written by another topic's
+    // manual /rename; its own automatic ai-title remains eligible.
+    expect(await readLiveCliAutoTitle({
+      cliId: 'claude-code',
+      sessionId: 'sess-claude',
+      claudeTranscriptPath: transcriptPath,
+      allowClaudeCustomTitle: false,
+    })).toBe('修复登录接口超时与重试逻辑');
   });
 });
 
@@ -522,6 +538,139 @@ describe('createCliAutoTitlePoller', () => {
 
     poller.dispose();
   });
+
+  it('keeps a late read out of topic entries after the session advances', async () => {
+    const session: any = {
+      scope: 'chat', chatType: 'group', rootMessageId: 'om_topic_a',
+      title: '首轮标题', cliSessionId: 'native-1', cliTitleNativeSessionId: 'native-1',
+      replyTargets: {
+        om_turn_a: { rootMessageId: 'om_topic_a', updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_turn_b: { rootMessageId: 'om_topic_b', updatedAt: '2026-12-30T10:01:00.000Z' },
+      },
+      currentReplyTarget: { rootMessageId: 'om_topic_a', turnId: 'om_turn_a', updatedAt: '2026-12-30T10:00:00.000Z' },
+      sharedTopicTitles: {
+        om_topic_a: { title: 'A 请求', source: 'request', updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_topic_b: { title: 'B 请求', source: 'request', updatedAt: '2026-12-30T10:01:00.000Z' },
+      },
+    };
+    const ds = { currentTurnId: 'om_turn_a' };
+    let resolveRead!: (title: string) => void;
+    const poller = createCliAutoTitlePoller({
+      isEligible: () => true,
+      getCurrentTitle: () => undefined,
+      captureContext: () => cliAutoTitleObservationForTurn(
+        session,
+        ds.currentTurnId,
+        session.cliSessionId,
+      ),
+      readTitle: () => new Promise<string>(resolve => { resolveRead = resolve; }),
+      onTitleChanged: (title, observation) => {
+        if (observation) applyObservedCliAutoTitle(session, title, observation, ds.currentTurnId);
+      },
+      retryDelaysMs: [],
+    });
+    const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+
+    poller.trigger();
+    await flush();
+    ds.currentTurnId = 'om_turn_b';
+    session.currentReplyTarget = { rootMessageId: 'om_topic_b', turnId: 'om_turn_b', updatedAt: '2026-12-30T10:01:00.000Z' };
+    resolveRead('A 晚到 CLI 摘要');
+    await flush();
+
+    expect(session.sharedTopicTitles.om_topic_a).toMatchObject({ title: 'A 请求', source: 'request' });
+    expect(session.sharedTopicTitles.om_topic_b).toMatchObject({ title: 'B 请求', source: 'request' });
+    // The native baseline still advances so the next turn does not mistake the
+    // same late title for a newly generated one.
+    expect(session.cliAutoTitle).toBe('A 晚到 CLI 摘要');
+    poller.dispose();
+  });
+
+  it('does not assign B\'s title appended during A\'s read to either topic entry', async () => {
+    const dir = makeTempDir();
+    const transcriptPath = join(dir, 'session.jsonl');
+    writeFileSync(transcriptPath, JSON.stringify({ type: 'ai-title', aiTitle: 'A 原标题' }) + '\n');
+    const session: any = {
+      scope: 'chat', chatType: 'group', rootMessageId: 'om_topic_a',
+      title: '首轮', cliSessionId: 'native-1', cliTitleNativeSessionId: 'native-1',
+      replyTargets: {
+        om_turn_a: { rootMessageId: 'om_topic_a', updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_turn_b: { rootMessageId: 'om_topic_b', updatedAt: '2026-12-30T10:01:00.000Z' },
+      },
+      currentReplyTarget: { rootMessageId: 'om_topic_a', turnId: 'om_turn_a', updatedAt: '2026-12-30T10:00:00.000Z' },
+      sharedTopicTitles: {
+        om_topic_a: { title: 'A 请求', source: 'request', updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_topic_b: { title: 'B 请求', source: 'request', updatedAt: '2026-12-30T10:01:00.000Z' },
+      },
+    };
+    const ds = { currentTurnId: 'om_turn_a' };
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>(resolve => { markReadStarted = resolve; });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    const poller = createCliAutoTitlePoller({
+      isEligible: () => true,
+      getCurrentTitle: () => undefined,
+      captureContext: () => cliAutoTitleObservationForTurn(session, ds.currentTurnId, session.cliSessionId),
+      readTitle: async () => {
+        markReadStarted();
+        await readGate;
+        return readLiveCliAutoTitle({
+          cliId: 'claude-code', sessionId: 'sess-shared', claudeTranscriptPath: transcriptPath,
+          allowClaudeCustomTitle: false,
+        });
+      },
+      onTitleChanged: (title, observation) => {
+        if (observation) applyObservedCliAutoTitle(session, title, observation, ds.currentTurnId);
+      },
+      retryDelaysMs: [],
+    });
+
+    poller.trigger();
+    await readStarted;
+    ds.currentTurnId = 'om_turn_b';
+    session.currentReplyTarget = { rootMessageId: 'om_topic_b', turnId: 'om_turn_b', updatedAt: '2026-12-30T10:01:00.000Z' };
+    appendFileSync(transcriptPath, JSON.stringify({ type: 'ai-title', aiTitle: 'B 在读取期间生成的新标题' }) + '\n');
+    releaseRead();
+    await vi.waitFor(() => expect(session.cliAutoTitle).toBe('B 在读取期间生成的新标题'));
+
+    expect(session.sharedTopicTitles.om_topic_a).toMatchObject({ title: 'A 请求', source: 'request' });
+    expect(session.sharedTopicTitles.om_topic_b).toMatchObject({ title: 'B 请求', source: 'request' });
+    poller.dispose();
+  });
+
+  it('captures a fresh topic for a retry that starts after a topic switch', async () => {
+    let observation = { turnId: 'om_turn_a', topicRootId: 'om_topic_a', nativeSessionId: 'native-1' };
+    const scheduled: Array<() => void> = [];
+    const readTitle = vi.fn()
+      .mockImplementationOnce(async () => undefined)
+      .mockImplementationOnce(async () => 'B 新摘要');
+    const onTitleChanged = vi.fn();
+    const poller = createCliAutoTitlePoller({
+      isEligible: () => true,
+      getCurrentTitle: () => undefined,
+      captureContext: () => observation,
+      readTitle,
+      onTitleChanged,
+      retryDelaysMs: [100],
+      setTimer: fn => {
+        scheduled.push(fn);
+        return fn as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+    });
+    const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+
+    poller.trigger();
+    await flush();
+    expect(scheduled).toHaveLength(1);
+    observation = { turnId: 'om_turn_b', topicRootId: 'om_topic_b', nativeSessionId: 'native-1' };
+    scheduled[0]();
+    await flush();
+
+    expect(onTitleChanged).toHaveBeenCalledExactlyOnceWith('B 新摘要', observation);
+    poller.dispose();
+  });
 });
 
 describe('resolveNamedSessionTitle', () => {
@@ -677,6 +826,99 @@ describe('shared-session per-topic streaming card titles', () => {
       autoTitle: true,
       topicRootId: 'om_topic_b',
     })).toBe('查下权限配置');
+  });
+
+  it.each(['missing', 'stale', 'evicted'] as const)('does not use another topic\'s global title when the opening entry is %s', kind => {
+    const session: any = {
+      scope: 'chat', chatType: 'group', rootMessageId: 'om_topic_a',
+      title: 'A 老会话标题', titleSource: 'initial', ...CURRENT_NATIVE,
+      cliAutoTitle: 'B 话题的 CLI 摘要',
+      sharedTopicTitles: {
+        om_topic_b: { title: 'B 话题的 CLI 摘要', source: 'cli', nativeSessionId: 'native-1', updatedAt: '2026-12-30T10:01:00.000Z' },
+      },
+    };
+    if (kind === 'stale') {
+      session.sharedTopicTitles.om_topic_a = {
+        title: 'A 旧原生标题', source: 'cli', nativeSessionId: 'native-old', updatedAt: '2026-12-30T09:00:00.000Z',
+      };
+    }
+    if (kind === 'evicted') {
+      const entries: Record<string, { title: string; source: 'request'; updatedAt: string }> = {
+        om_topic_a: { title: 'A 已淘汰请求', source: 'request', updatedAt: '2026-12-30T08:00:00.000Z' },
+      };
+      for (let i = 0; i < SHARED_TOPIC_TITLES_MAX; i++) {
+        entries[`om_other_${i}`] = {
+          title: `其他话题 ${i}`, source: 'request',
+          updatedAt: new Date(Date.UTC(2026, 11, 30, 10, 0, i)).toISOString(),
+        };
+      }
+      session.sharedTopicTitles = pruneSharedTopicTitles(entries);
+      expect(session.sharedTopicTitles.om_topic_a).toBeUndefined();
+    }
+
+    expect(resolveStreamingCardTitle(session, 'A 本轮请求', 'Claude Code', {
+      autoTitle: true, topicRootId: 'om_topic_a',
+    })).toBe('A 本轮请求');
+
+    if (kind === 'missing') {
+      // A manual rename in B is session-global canonical metadata, but is not
+      // evidence that opening topic A shares that name either.
+      session.title = 'B 手动标题';
+      session.titleSource = 'user';
+      session.nativeSessionTitleUserDefined = true;
+      expect(resolveStreamingCardTitle(session, 'A 下一轮请求', 'Claude Code', {
+        autoTitle: true, topicRootId: 'om_topic_a',
+      })).toBe('A 下一轮请求');
+    }
+  });
+
+  it('accepts B\'s CLI title after A is manually renamed without changing A or the canonical title', () => {
+    const session: any = {
+      scope: 'chat', chatType: 'group', rootMessageId: 'om_topic_a',
+      title: 'A 手动标题', titleSource: 'user', nativeSessionTitleUserDefined: true,
+      cliSessionId: 'native-1', cliTitleNativeSessionId: 'native-1', cliAutoTitle: 'A 旧自动标题',
+      replyTargets: {
+        om_turn_a: { rootMessageId: 'om_topic_a', updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_turn_b: { rootMessageId: 'om_topic_b', updatedAt: '2026-12-30T10:01:00.000Z' },
+      },
+      currentReplyTarget: { rootMessageId: 'om_topic_b', turnId: 'om_turn_b', updatedAt: '2026-12-30T10:01:00.000Z' },
+      sharedTopicTitles: {
+        om_topic_a: { title: 'A 手动标题', source: 'manual', updatedAt: '2026-12-30T10:00:00.000Z' },
+        om_topic_b: { title: 'B 请求', source: 'request', updatedAt: '2026-12-30T10:01:00.000Z' },
+      },
+    };
+    expect(cliAutoTitlePollingAllowedForTurn(session, 'om_turn_a')).toBe(true);
+    expect(cliAutoTitlePollingAllowedForTurn(session, 'om_turn_b')).toBe(true);
+    expect(cliAutoTitlePollingAllowedForTurn({ scope: 'thread', titleSource: 'user' }, 'om_turn')).toBe(false);
+
+    // An in-flight A read may refresh the native observation baseline after A's
+    // rename, but it must not overwrite A's manual display title.
+    expect(applyObservedCliAutoTitle(session, 'A 改名前启动的自动摘要', {
+      turnId: 'om_turn_a', topicRootId: 'om_topic_a', nativeSessionId: 'native-1',
+    }, 'om_turn_b')).toEqual({ changed: true, title: 'A 改名前启动的自动摘要' });
+    expect(session.sharedTopicTitles.om_topic_a).toMatchObject({ title: 'A 手动标题', source: 'manual' });
+
+    expect(applyObservedCliAutoTitle(session, 'B 新 CLI 摘要', {
+      turnId: 'om_turn_b', topicRootId: 'om_topic_b', nativeSessionId: 'native-1',
+    }, 'om_turn_b')).toEqual({ changed: true, title: 'B 新 CLI 摘要' });
+    expect(session.sharedTopicTitles.om_topic_a).toMatchObject({ title: 'A 手动标题', source: 'manual' });
+    expect(session.sharedTopicTitles.om_topic_b).toMatchObject({ title: 'B 新 CLI 摘要', source: 'cli' });
+    expect(session.title).toBe('A 手动标题');
+    expect(session.cliAutoTitle).toBe('B 新 CLI 摘要');
+  });
+
+  it('drops a late observation when its frozen native episode is no longer current', () => {
+    const session: any = {
+      cliSessionId: 'native-new', cliTitleNativeSessionId: 'native-new', cliAutoTitle: '当前标题',
+      sharedTopicTitles: {
+        om_topic_a: { title: 'A 请求', source: 'request', updatedAt: '2026-12-30T10:00:00.000Z' },
+      },
+    };
+    expect(applyObservedCliAutoTitle(session, '旧 native 晚到标题', {
+      turnId: 'om_turn_a', topicRootId: 'om_topic_a', nativeSessionId: 'native-old',
+    }, 'om_turn_a')).toEqual({ changed: false });
+    expect(session.cliAutoTitle).toBe('当前标题');
+    expect(session.sharedTopicTitles.om_topic_a.title).toBe('A 请求');
   });
 
   it('enforces manual > ai > cli > request precedence, native episode guards, and bounded pruning', () => {

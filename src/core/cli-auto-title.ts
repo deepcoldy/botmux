@@ -216,8 +216,13 @@ export function currentCliAutoTitle(
  * automatic `ai-title`, except synthetic `[BotMux·Lark]` prefixes which are
  * botmux-generated fallbacks rather than CLI summaries.
  */
-export function pickClaudeAutoTitle(titles: { customTitle?: string; aiTitle?: string }): string | undefined {
-  const rawCustom = typeof titles.customTitle === 'string' ? titles.customTitle.trim() : '';
+export function pickClaudeAutoTitle(
+  titles: { customTitle?: string; aiTitle?: string },
+  options?: { allowCustomTitle?: boolean },
+): string | undefined {
+  const rawCustom = options?.allowCustomTitle === false || typeof titles.customTitle !== 'string'
+    ? ''
+    : titles.customTitle.trim();
   if (rawCustom && !BOTMUX_LARK_TITLE_PREFIX_RE.test(rawCustom)) {
     const normalized = normalizeSessionTitle(rawCustom);
     if (normalized) return normalized;
@@ -261,10 +266,13 @@ export function resolveStreamingCardTitle(
         : normalizeCliAutoTitle(topicEntry.title);
       if (normalized) return normalized;
     }
-    // Legacy compatibility: if an existing shared session already had a
-    // session-level title on its opening topic before per-topic tracking
-    // existed, keep displaying it for that opening topic only.
-    if (session.rootMessageId === topicRootId) {
+    // Legacy compatibility is safe only while no other topic has acquired an
+    // entry. Once another topic exists, the mutable session-level title may
+    // belong to that topic; an absent, evicted, or stale opening entry must not
+    // resurrect it as the opening topic's title.
+    const hasOtherTopicEntry = Object.keys(session.sharedTopicTitles ?? {})
+      .some(rootId => rootId !== topicRootId);
+    if (session.rootMessageId === topicRootId && !hasOtherTopicEntry) {
       const openingNamed = resolveNamedSessionTitle(session);
       if (openingNamed) return openingNamed;
     }
@@ -304,8 +312,12 @@ export function resolveNamedSessionTitle(
 export function applyCliAutoTitleToSession(
   session: Pick<Session, 'cliAutoTitle' | 'cliSessionId' | 'cliTitleNativeSessionId' | 'nativeSessionTitleUserDefined' | 'titleSource'>,
   rawTitle: unknown,
+  options?: { sharedTopicObservation?: boolean },
 ): { changed: boolean; title?: string } {
-  if (hasManualSessionTitle(session)) return { changed: false };
+  // A shared topic still needs the session-level value as the native-title
+  // observation baseline after another topic was manually renamed. Canonical
+  // title fields remain manual; non-shared sessions retain the legacy freeze.
+  if (!options?.sharedTopicObservation && hasManualSessionTitle(session)) return { changed: false };
   const title = normalizeCliAutoTitle(rawTitle);
   if (!title || (session.cliAutoTitle === title && session.cliTitleNativeSessionId === session.cliSessionId)) {
     return { changed: false };
@@ -313,6 +325,64 @@ export function applyCliAutoTitleToSession(
   session.cliAutoTitle = title;
   session.cliTitleNativeSessionId = session.cliSessionId;
   return { changed: true, title };
+}
+
+export interface CliAutoTitleObservation {
+  turnId: string | undefined;
+  topicRootId: string | undefined;
+  nativeSessionId: string | undefined;
+}
+
+export function cliAutoTitleObservationForTurn(
+  session: Partial<Pick<Session, 'scope' | 'chatType' | 'replyTargets' | 'currentReplyTarget'>>,
+  turnId: string | undefined,
+  nativeSessionId: string | undefined,
+): CliAutoTitleObservation {
+  return {
+    turnId,
+    topicRootId: resolveSharedTopicRootId(session, turnId),
+    nativeSessionId,
+  };
+}
+
+/** Commit a native title while its frozen turn is still current. The global
+ * observation always remains a polling baseline, never proof of a topic's
+ * display title. Once a shared-session turn changes, the latest transcript
+ * title has no per-turn provenance: it may already belong to the newer turn,
+ * so only the baseline is updated and no topic entry is written. A native
+ * episode change invalidates the whole observation. */
+export function applyObservedCliAutoTitle(
+  session: Pick<Session, 'cliAutoTitle' | 'cliSessionId' | 'cliTitleNativeSessionId' | 'nativeSessionTitleUserDefined' | 'titleSource' | 'sharedTopicTitles'>,
+  rawTitle: unknown,
+  observation: CliAutoTitleObservation,
+  currentTurnId: string | undefined,
+): { changed: boolean; title?: string } {
+  if (observation.nativeSessionId !== session.cliSessionId) return { changed: false };
+  const title = normalizeCliAutoTitle(rawTitle);
+  if (!title) return { changed: false };
+  const globalResult = applyCliAutoTitleToSession(session, title, {
+    sharedTopicObservation: !!observation.topicRootId,
+  });
+  const topicResult = observation.topicRootId && observation.turnId === currentTurnId
+    ? applySharedTopicTitle(session, observation.topicRootId, title, 'cli')
+    : { changed: false };
+  return globalResult.changed || topicResult.changed
+    ? { changed: true, title }
+    : { changed: false };
+}
+
+/** Shared topics keep observing native AI titles even when one topic is
+ * manual: applySharedTopicTitle protects that topic, while the global
+ * observation baseline stays fresh for later topics. Flat / non-shared
+ * sessions retain the historical session-level freeze. */
+export function cliAutoTitlePollingAllowedForTurn(
+  session: Pick<Session, 'nativeSessionTitleUserDefined' | 'titleSource'>
+    & Partial<Pick<Session, 'scope' | 'chatType' | 'replyTargets' | 'currentReplyTarget' | 'sharedTopicTitles'>>,
+  turnId?: string,
+): boolean {
+  const topicRootId = resolveSharedTopicRootId(session, turnId);
+  if (topicRootId) return true;
+  return !hasManualSessionTitle(session);
 }
 
 export interface LiveCliAutoTitleQuery {
@@ -323,6 +393,9 @@ export interface LiveCliAutoTitleQuery {
   larkAppId?: string;
   antigravityDbPath?: string;
   claudeTranscriptPath?: string;
+  /** Shared topics accept Claude's automatic ai-title only: customTitle is
+   * native-session-global and may be a manual rename from another topic. */
+  allowClaudeCustomTitle?: boolean;
 }
 
 export function cliSupportsLiveAutoTitlePolling(cliId: string | undefined): boolean {
@@ -335,13 +408,14 @@ export function cliSupportsLiveAutoTitlePolling(cliId: string | undefined): bool
  *  {@link readLiveCliAutoTitle}. */
 export async function readClaudeAutoTitleFromTranscript(
   resolved: ResolvedTranscriptPath | undefined,
+  options?: { allowCustomTitle?: boolean },
 ): Promise<string | undefined> {
   if (!resolved || resolved.kind !== 'claude') return undefined;
   try {
     const titles = await findLatestClaudeTitles(resolved.path, {
       writableTreeRoot: resolved.writableTreeRoot,
     });
-    return pickClaudeAutoTitle(titles);
+    return pickClaudeAutoTitle(titles, options);
   } catch {
     return undefined;
   }
@@ -379,16 +453,20 @@ export async function readLiveCliAutoTitle(query: LiveCliAutoTitleQuery): Promis
         return undefined;
       }
     }
-    return readClaudeAutoTitleFromTranscript(resolved);
+    return readClaudeAutoTitleFromTranscript(resolved, {
+      allowCustomTitle: query.allowClaudeCustomTitle !== false,
+    });
   }
   return undefined;
 }
 
-export interface CliAutoTitlePollerDeps {
+export interface CliAutoTitlePollerDeps<TContext = undefined> {
   isEligible: () => boolean;
   getCurrentTitle: () => string | undefined;
-  readTitle: () => Promise<string | undefined>;
-  onTitleChanged: (title: string) => void;
+  /** Capture immediately before each actual read, including backoff retries. */
+  captureContext?: () => TContext;
+  readTitle: (context: TContext | undefined) => Promise<string | undefined>;
+  onTitleChanged: (title: string, context: TContext | undefined) => void;
   /** Backoff delays in ms after the immediate check (default: 1s, 2s, 4s, 8s, 16s). */
   retryDelaysMs?: readonly number[];
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -410,7 +488,7 @@ export interface CliAutoTitlePoller {
  * baseline, checks immediately, and retries until a different non-empty title
  * is observed, eligibility ends, or retries are exhausted.
  */
-export function createCliAutoTitlePoller(deps: CliAutoTitlePollerDeps): CliAutoTitlePoller {
+export function createCliAutoTitlePoller<TContext = undefined>(deps: CliAutoTitlePollerDeps<TContext>): CliAutoTitlePoller {
   const retryDelaysMs = deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   const setTimer = deps.setTimer ?? ((fn, ms) => {
     const t = setTimeout(fn, ms);
@@ -446,12 +524,17 @@ export function createCliAutoTitlePoller(deps: CliAutoTitlePollerDeps): CliAutoT
         timer = undefined;
         if (disposed || myCycle !== cycleId || !deps.isEligible()) return;
         void Promise.resolve()
-          .then(() => deps.readTitle())
-          .then((raw) => {
-            if (disposed || myCycle !== cycleId || !deps.isEligible()) return;
-            const observed = normalizeCliAutoTitle(raw);
+          .then(async () => {
+            if (disposed || myCycle !== cycleId || !deps.isEligible()) return undefined;
+            const context = deps.captureContext?.();
+            const raw = await deps.readTitle(context);
+            return { raw, context };
+          })
+          .then((result) => {
+            if (!result || disposed || myCycle !== cycleId || !deps.isEligible()) return;
+            const observed = normalizeCliAutoTitle(result.raw);
             if (observed && observed !== baseline) {
-              deps.onTitleChanged(observed);
+              deps.onTitleChanged(observed, result.context);
               return;
             }
             if (attempt < retryDelaysMs.length) {

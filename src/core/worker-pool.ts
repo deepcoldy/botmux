@@ -2044,8 +2044,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { failedTurnCaller } from './failed-turn-caller.js';
 import { readAntigravityConversationTitle, findAttestedAntigravityConversationId } from '../services/antigravity-discovery.js';
 import {
-  applyCliAutoTitleToSession,
-  applySharedTopicTitle,
+  applyObservedCliAutoTitle,
+  cliAutoTitleObservationForTurn,
+  cliAutoTitlePollingAllowedForTurn,
   cliSupportsLiveAutoTitlePolling,
   createCliAutoTitlePoller,
   currentCliAutoTitle,
@@ -2053,6 +2054,7 @@ import {
   resolveNamedSessionTitle,
   resolveSharedTopicRootId,
   resolveStreamingCardTitle,
+  type CliAutoTitleObservation,
 } from './cli-auto-title.js';
 import { antigravityTurnFailedWithoutOutput, resolveAntigravityTranscriptPath } from '../services/antigravity-transcript.js';
 import type { AntigravityQuotaRecoveryCursor } from '../services/antigravity-quota-state.js';
@@ -35122,19 +35124,20 @@ function setupWorkerHandlers(
       publishActivationStatePatch: publishQueuedActivationStatePatch,
     });
   };
-  const recordCliAutoTitle = (rawTitle: string): boolean => {
+  const captureCliAutoTitleObservation = (): CliAutoTitleObservation => cliAutoTitleObservationForTurn(
+    ds.session,
+    ds.currentTurnId,
+    ds.session.cliSessionId,
+  );
+  const recordCliAutoTitle = (rawTitle: string, observation: CliAutoTitleObservation): boolean => {
     if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) return false;
     const previous = ds.session.cliAutoTitle;
     const previousNativeSessionId = ds.session.cliTitleNativeSessionId;
     const previousSharedTopicTitles = ds.session.sharedTopicTitles
       ? { ...ds.session.sharedTopicTitles }
       : undefined;
-    const result = applyCliAutoTitleToSession(ds.session, rawTitle);
+    const result = applyObservedCliAutoTitle(ds.session, rawTitle, observation, ds.currentTurnId);
     if (!result.changed || !result.title) return false;
-    const topicRootId = resolveSharedTopicRootId(ds.session, ds.currentTurnId);
-    if (topicRootId) {
-      applySharedTopicTitle(ds.session, topicRootId, result.title, 'cli');
-    }
     try {
       sessionStore.updateSession(ds.session);
     } catch (error) {
@@ -35144,12 +35147,18 @@ function setupWorkerHandlers(
       logger.warn(`[${t}] CLI auto-title persistence failed: ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
-    scheduleStreamingCardTitlePatch(ds);
+    // Late shared-topic reads update only the native observation baseline.
+    // Without per-turn transcript provenance they cannot safely populate a
+    // topic entry or repaint the newer topic's card.
+    if (!observation.topicRootId || ds.currentTurnId === observation.turnId) {
+      scheduleStreamingCardTitlePatch(ds);
+    }
     return true;
   };
   const cliAutoTitlePoller = createCliAutoTitlePoller({
     isEligible: () => {
-      if (!ownsLifecycleMutation() || isRemoteBackendSession(ds) || hasManualSessionTitle(ds.session)) return false;
+      if (!ownsLifecycleMutation() || isRemoteBackendSession(ds)
+        || !cliAutoTitlePollingAllowedForTurn(ds.session, ds.currentTurnId)) return false;
       if (internalTaskWorkerInitFlags(ds).internalTaskExecution) return false;
       if (new InternalParentWaitStore(config.session.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) return false;
       try {
@@ -35161,18 +35170,20 @@ function setupWorkerHandlers(
       }
     },
     getCurrentTitle: () => currentCliAutoTitle(ds.session),
-    readTitle: () => {
+    captureContext: captureCliAutoTitleObservation,
+    readTitle: (observation) => {
       const liveBotCfg = getBot(ds.larkAppId).config;
       return readLiveCliAutoTitle({
         cliId: sessionCliId(ds, liveBotCfg),
         sessionId: ds.session.sessionId,
-        cliSessionId: ds.session.cliSessionId,
+        cliSessionId: observation?.nativeSessionId,
         cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
         larkAppId: ds.larkAppId,
+        allowClaudeCustomTitle: !observation?.topicRootId,
       });
     },
-    onTitleChanged: (title) => {
-      recordCliAutoTitle(title);
+    onTitleChanged: (title, observation) => {
+      if (observation) recordCliAutoTitle(title, observation);
     },
   });
   ds.cliAutoTitleControl = cliAutoTitlePoller;
@@ -35186,7 +35197,7 @@ function setupWorkerHandlers(
     if (committed && ds.scope === 'chat' && ds.chatType === 'group') {
       acceptSessionGroupTitle(ds.larkAppId, ds.session, title);
     }
-    recordCliAutoTitle(title);
+    recordCliAutoTitle(title, captureCliAutoTitleObservation());
     return committed;
   };
   let antigravityTitleLookup: string | undefined;
