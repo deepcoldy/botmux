@@ -891,6 +891,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
   handleCotThinkingUpdate: vi.fn(() => true),
   prepareCotMessageBeforeReply: vi.fn(async () => {}),
   hasCotMessageForTurn: vi.fn(() => true),
+  cotMessageCarriesTurn: vi.fn(() => true),
   cotMessageFinishStatus: vi.fn(() => undefined),
 }));
 
