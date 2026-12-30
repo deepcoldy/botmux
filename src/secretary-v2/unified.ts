@@ -33,7 +33,6 @@ interface Ticket {
   origin: SecretaryOrigin;
   state: 'waiting' | 'working' | 'draft' | 'sending' | 'sent' | 'cancelled' | 'unknown' | 'failed';
   draft?: { text: string; nonce: string };
-  draftCreatedAt?: number;
   reviewId?: string;
   sentAt?: number;
   cardId?: string;
@@ -575,6 +574,7 @@ export class SecretaryRequests {
     const source = turnId.startsWith('secretary_') ? this.change(turnId.slice('secretary_'.length), () => undefined) : undefined;
     if (source && (!source.admitted || source.origin.outbound || source.origin.chatId !== proposal?.chat
       || !['waiting', 'working'].includes(source.state))) throw new Error('secretary_delivery_origin_invalid');
+    if (source && Date.now() - source.origin.createdAt > DRAFT_TTL_MS) throw new Error('secretary_confirmation_expired');
     const requestId = sha256Hex(JSON.stringify(['outbound', this.binding.secretaryAppId, intent.revision, turnId])).slice(0, 24);
     const saved = this.readTicket(requestId);
     if (saved?.state === 'sent' && saved.resultId && saved.origin.outbound) {
@@ -616,7 +616,6 @@ export class SecretaryRequests {
         current.state = 'draft';
         current.audience = audience;
         current.draft = { text, nonce: randomBytes(16).toString('hex') };
-        current.draftCreatedAt = Date.now();
       } else {
         current.state = 'sending';
         current.publicDigest = sha256Hex(text);
@@ -755,6 +754,7 @@ export class SecretaryRequests {
     if (!validReplyText(text)) throw new Error('secretary_text_required');
     const ticket = this.change(requestId, current => {
       if (current.origin.outbound || !['waiting', 'working', 'draft'].includes(current.state)) throw new Error('secretary_request_closed');
+      if (Date.now() - current.origin.createdAt > DRAFT_TTL_MS) throw new Error('secretary_confirmation_expired');
       const mentions = preparedMentions?.length ? preparedMentions : undefined;
       if (current.state === 'draft') {
         const sameContent = current.draft?.text === text
@@ -784,7 +784,6 @@ export class SecretaryRequests {
       current.publicMentions = mentions;
       delete current.reviewId;
       current.draft = { text, nonce: randomBytes(16).toString('hex') };
-      current.draftCreatedAt = Date.now();
     });
     return this.describe(ticket);
   }
@@ -883,12 +882,11 @@ export class SecretaryRequests {
       if (reviewId && current.reviewId !== reviewId) throw new Error('secretary_review_denied');
       const canCancel = !publish && current.state === 'sending' && !current.writeStarted;
       if ((current.state !== 'draft' && !canCancel) || !current.draft || token(current) !== proof) throw new Error('secretary_draft_invalid');
-      const draftAge = Date.now() - (current.draftCreatedAt ?? current.origin.createdAt);
-      if (publish && draftAge > DRAFT_TTL_MS) {
+      const requestAge = Date.now() - current.origin.createdAt;
+      if (publish && requestAge > DRAFT_TTL_MS) {
         expired = true;
         current.state = 'cancelled';
         delete current.draft;
-        delete current.draftCreatedAt;
         return;
       }
       current.state = publish ? 'sending' : 'cancelled';
