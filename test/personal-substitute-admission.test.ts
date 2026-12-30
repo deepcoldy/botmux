@@ -30,6 +30,7 @@ import {
   createPersonalSubstituteInboundDelivery,
   PersonalSubstituteMessageDedupLedger,
 } from '../src/core/personal-substitute-inbound.js';
+import { freezePersonalSubstituteOwnerDmCardContext } from '../src/core/personal-substitute-owner-dm-card.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 
@@ -105,6 +106,7 @@ async function admit(
     personalSubstituteSessionLaneForReadOnly,
     substituteReadOnlySupportReason: () => undefined,
     resolveBotCodexRpcInput: () => false,
+    freezePersonalSubstituteOwnerDmCardContext,
     config: { codexRpcInputDefault: false },
   };
   const proxy = new Proxy(scope, {
