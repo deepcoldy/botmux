@@ -3,7 +3,7 @@ import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } f
 import { normalizeBackendType } from '../../src/core/backend-type.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
-import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
+import { ActiveTurnAuthority, hasQueuedOtherSenderAhead, waitsBehindOtherSender } from '../../src/core/active-turn-authority.js';
 import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from '../../src/core/execution-capacity-observation-gate.js';
 import { PiSubmitReadyGate, isPiSubmitReadyEvent, shouldArmPiSubmitReadyGate } from '../../src/adapters/cli/pi-submit-ready.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
@@ -701,6 +701,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
+    if (key === 'waitsBehindOtherSender') return waitsBehindOtherSender;
+    if (key === 'hasQueuedOtherSenderAhead') return hasQueuedOtherSenderAhead;
     // Fixtures without a journal path use the worker's normal no-path guards.
     if (key === 'bridgeTurnJournalFilePath') return () => undefined;
     if (key === 'dropStructuredPendingTurn' || key === 'checkpointCodexAdoptRecovery'

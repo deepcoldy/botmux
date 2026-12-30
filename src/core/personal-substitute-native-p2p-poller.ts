@@ -1,3 +1,4 @@
+import { dirname } from 'node:path';
 import { getBot, type SubstituteTarget } from '../bot-registry.js';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
@@ -13,7 +14,11 @@ import { larkScopeSatisfies } from '../utils/lark-scope-match.js';
 import { extractMessageTextForRouting } from '../im/lark/message-parser.js';
 import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
 import { PersonalSubstituteNativeP2pStore } from '../services/personal-substitute-native-p2p-store.js';
-import { hasNativeP2pAdmission } from '../services/session-store.js';
+import {
+  hasNativeP2pAdmission,
+  hasNativeP2pSettlement,
+  recordNativeP2pSettlement,
+} from '../services/session-store.js';
 import type { OwnerBotUserBot } from './owner-bot-user-send.js';
 import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
@@ -75,6 +80,9 @@ export interface PersonalSubstituteNativeP2pPollerOptions {
   ): Promise<void>;
   /** Exact durable Session admission proof. Errors must stop replay fail-closed. */
   hasPersistedAdmission?(chatId: string, messageId: string): boolean;
+  /** Conclusive outcomes that never created a Session admission. */
+  hasPersistedSettlement?(chatId: string, messageId: string): boolean;
+  recordPersistedSettlement?(chatId: string, messageId: string): void;
   store?: PersonalSubstituteNativeP2pStore;
   checkScopes?: typeof checkUserTokenScopes;
   resolveToken?: typeof resolveUserTokenWithScopes;
@@ -137,6 +145,11 @@ function transientNetworkError(value: unknown): boolean {
     current = raw?.cause;
   }
   return false;
+}
+
+function nativeP2pChatConflict(error: unknown): boolean {
+  return error instanceof Error && (error.message === 'native_p2p_admission_chat_mismatch'
+    || error.message === 'native_p2p_settlement_chat_mismatch');
 }
 
 function boundedInteger(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -236,9 +249,11 @@ export class PersonalSubstituteNativeP2pPoller {
   private active?: ActiveNativeP2pConfig;
   private blockedCredentialKey?: string;
   private previousActiveRanks = new Map<string, number>();
-  private deferredActiveChatIds = new Set<string>();
+  private deferredChatIds = new Set<string>();
   private stableCursorChatId?: string;
+  private activeReadOwed = false;
   private supplementalFailureLogged = false;
+  private retryOwnerKey?: string;
   private readonly chatRetries = new Map<string, { count: number; retryAt: number }>();
 
   constructor(private readonly options: PersonalSubstituteNativeP2pPollerOptions) {
@@ -303,15 +318,21 @@ export class PersonalSubstituteNativeP2pPoller {
     this.active = next;
     this.generation += 1;
     this.previousActiveRanks.clear();
-    this.deferredActiveChatIds.clear();
+    this.deferredChatIds.clear();
+    this.activeReadOwed = false;
     this.stableCursorChatId = undefined;
     this.supplementalFailureLogged = false;
     this.iterationController?.abort();
     if (key === null) return;
+    // Keep backoff through a config read failure, but never across owner epochs.
+    const retryOwnerKey = next && JSON.stringify([next.owner.openId, next.epoch]);
+    if (retryOwnerKey !== this.retryOwnerKey) {
+      this.retryOwnerKey = retryOwnerKey;
+      this.chatRetries.clear();
+    }
     // A confirmed disabled state or an owner switch starts a fresh generation.
     // Epoch checks in ensureOwner additionally cover edits made while stopped.
     if (!next || (previous && previous.owner.openId !== next.owner.openId)) {
-      this.chatRetries.clear();
       try { this.store.resetBot(this.options.larkAppId); }
       catch { this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] failed to reset inactive cursors`); }
     }
@@ -497,6 +518,7 @@ export class PersonalSubstituteNativeP2pPoller {
         ownerOpenId: active.owner.openId,
         chats,
         discoveredAtMs: roundStartedAtMs,
+        pinnedChatIds: [...firstPage, ...supplemental].map(chat => chat.chatId),
       });
       if (page === 0) firstPage.push(...chats);
       else supplemental.push(...chats);
@@ -591,9 +613,18 @@ export class PersonalSubstituteNativeP2pPoller {
     };
   }
 
-  private persistedAdmission(chatId: string, messageId: string): boolean {
-    return (this.options.hasPersistedAdmission ?? ((chat, message) =>
-      hasNativeP2pAdmission(this.options.larkAppId, chat, message, config.session.dataDir)))(chatId, messageId);
+  private persistedOutcome(chatId: string, messageId: string): boolean {
+    const dataDir = dirname(this.store.filename);
+    const admitted = (this.options.hasPersistedAdmission ?? ((chat, message) =>
+      hasNativeP2pAdmission(this.options.larkAppId, chat, message, dataDir)))(chatId, messageId);
+    if (admitted) return true;
+    return (this.options.hasPersistedSettlement ?? ((chat, message) =>
+      hasNativeP2pSettlement(this.options.larkAppId, chat, message, dataDir)))(chatId, messageId);
+  }
+
+  private recordSettlement(chatId: string, messageId: string): void {
+    (this.options.recordPersistedSettlement ?? ((chat, message) =>
+      recordNativeP2pSettlement(this.options.larkAppId, chat, message, dirname(this.store.filename))))(chatId, messageId);
   }
 
   private async readChat(
@@ -646,10 +677,10 @@ export class PersonalSubstituteNativeP2pPoller {
         // A pending message may be older than a later watermark in the same
         // interrupted page. Only that durable pending marker bypasses this filter.
         if (converted.createdAtMs < cursor!.watermarkMs && !alreadyPending) continue;
-        // Durable admission is authoritative for every candidate, not only a
-        // pending marker: capacity eviction may have removed that marker and
-        // its settled ledger before an already-handled chat is rediscovered.
-        if (this.persistedAdmission(chat.chatId, converted.messageId)) {
+        // Durable admission/settlement is authoritative for every candidate,
+        // not only a pending marker: capacity eviction may have removed that
+        // marker and its settled ledger before an already-handled chat returns.
+        if (this.persistedOutcome(chat.chatId, converted.messageId)) {
           this.store.settleMessage(
             this.options.larkAppId, active.owner.openId, chat.chatId,
             converted.messageId, converted.createdAtMs,
@@ -673,10 +704,17 @@ export class PersonalSubstituteNativeP2pPoller {
           } catch {
             // A post-admission cleanup failure is not a pre-ingress rejection.
             // The durable FIFO/opening write owns the turn; only heal the cursor.
-            if (!this.persistedAdmission(chat.chatId, converted.messageId)) {
+            if (!this.persistedOutcome(chat.chatId, converted.messageId)) {
               throw new NativeP2pChatFailure();
             }
           }
+          // Persist the conclusive outcome before healing the JSON cursor. A
+          // crash between these writes leaves pending proof and replays only the
+          // SQLite settlement check, never the business handler.
+          this.recordSettlement(chat.chatId, converted.messageId);
+          // Delivery may outlive stop(). Keep the durable result, but the JSON
+          // cursor and page token can already belong to a replacement epoch.
+          if (signal.aborted) return activity;
           this.store.settleMessage(
             this.options.larkAppId, active.owner.openId, chat.chatId,
             converted.messageId, converted.createdAtMs,
@@ -734,55 +772,87 @@ export class PersonalSubstituteNativeP2pPoller {
     // unauthorized must not make the later first authorized round replay a gap.
     this.store.ensureOwner(this.options.larkAppId, active.owner.openId, active.epoch, this.now());
     const { firstPage, supplemental } = await this.discoverChats(active, auth, roundStartedAtMs, signal);
+    if (signal.aborted) return 0;
     const activeWindow = [...firstPage, ...supplemental];
     const currentRanks = new Map(activeWindow.map((chat, rank) => [chat.chatId, rank]));
+    const interrupted = this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId);
+    const interruptedIds = new Set(interrupted.map(chat => chat.chatId));
+    const candidatesById = new Map(activeWindow.map(chat => [chat.chatId, chat]));
+    for (const chat of interrupted) {
+      if (!candidatesById.has(chat.chatId)) candidatesById.set(chat.chatId, chat);
+    }
+    // A single FIFO spans interrupted and active work. Anything eligible but cut
+    // by the cap keeps its age ahead of fresh discoveries in the next round.
+    // Falling out of both the active window and interrupted store drops the id.
+    const deferred = [...this.deferredChatIds].flatMap(chatId => {
+      const chat = candidatesById.get(chatId);
+      return chat ? [chat] : [];
+    });
+    const deferredIds = new Set(deferred.map(chat => chat.chatId));
     const promoted = activeWindow.filter(chat => {
+      if (deferredIds.has(chat.chatId) || interruptedIds.has(chat.chatId)) return false;
       const previous = this.previousActiveRanks.get(chat.chatId);
-      return this.deferredActiveChatIds.has(chat.chatId)
-        || previous === undefined || currentRanks.get(chat.chatId)! < previous;
+      return previous === undefined || currentRanks.get(chat.chatId)! < previous;
     });
     const promotedIds = new Set(promoted.map(chat => chat.chatId));
-    const stable = activeWindow.filter(chat => !promotedIds.has(chat.chatId));
+    const stable = activeWindow.filter(chat =>
+      !deferredIds.has(chat.chatId) && !promotedIds.has(chat.chatId) && !interruptedIds.has(chat.chatId));
     const stableIds = new Set(stable.map(chat => chat.chatId));
     const stableIndex = this.stableCursorChatId
       ? stable.findIndex(chat => chat.chatId === this.stableCursorChatId) : -1;
     const stableOrdered = stableIndex >= 0
       ? [...stable.slice(stableIndex + 1), ...stable.slice(0, stableIndex + 1)] : stable;
-    const interrupted = this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId);
+    const inBackoff = (chatId: string): boolean => {
+      const retry = this.chatRetries.get(chatId);
+      return !!retry && retry.retryAt > this.now();
+    };
+    // Keep one discovery slot available whenever a non-interrupted active chat
+    // is ready. Continuation/pending work can use every remaining slot, but can
+    // never phase-lock an intermittently visible active chat out of every round.
+    const hasReadyActiveCandidate = activeWindow.some(chat =>
+      !interruptedIds.has(chat.chatId) && !inBackoff(chat.chatId));
     const selected: NativeP2pChat[] = [];
-    const selectedIds = new Set<string>();
-    // Interrupted work is small in normal operation and must not be starved by
-    // a busy active window, even if more than the ordinary per-round cap exists.
-    for (const chat of interrupted) {
+    // Reserve candidates in FIFO order. Selection is not a read: an earlier
+    // global failure (e.g. HTTP 429) can end the round before their turn.
+    const nextDeferred = new Set<string>();
+    let selectedInterrupted = 0;
+    for (const chat of [...deferred, ...interrupted, ...promoted, ...stableOrdered]) {
+      if (nextDeferred.has(chat.chatId)) continue;
+      nextDeferred.add(chat.chatId);
+      if (inBackoff(chat.chatId)) continue;
+      const interruptedLaneFull = hasReadyActiveCandidate && interruptedIds.has(chat.chatId)
+        && selectedInterrupted >= MAX_CHATS_PER_ITERATION - 1;
+      if (selected.length >= MAX_CHATS_PER_ITERATION || interruptedLaneFull) continue;
       selected.push(chat);
-      selectedIds.add(chat.chatId);
+      if (interruptedIds.has(chat.chatId)) selectedInterrupted += 1;
     }
-    for (const chat of [...promoted, ...stableOrdered]) {
-      if (selected.length >= MAX_CHATS_PER_ITERATION) break;
-      if (selectedIds.has(chat.chatId)) continue;
-      selected.push(chat);
-      selectedIds.add(chat.chatId);
+    this.deferredChatIds = nextDeferred;
+    // A rate limit can end the round before the reserved active slot is read.
+    // Preserve that turn even if the next discovery page has no active chats.
+    if (this.activeReadOwed) {
+      const activeIndex = selected.findIndex(chat => !interruptedIds.has(chat.chatId));
+      if (activeIndex > 0) selected.unshift(...selected.splice(activeIndex, 1));
     }
-    // Candidates promoted but cut by the cap retain priority next round. Stable
-    // chats rotate only inside this active snapshot, never across dormant history.
-    this.deferredActiveChatIds = new Set(
-      promoted.filter(chat => !selectedIds.has(chat.chatId)).map(chat => chat.chatId),
-    );
-    const lastStable = [...selected].reverse().find(chat => stableIds.has(chat.chatId));
-    if (lastStable) this.stableCursorChatId = lastStable.chatId;
-    else if (activeWindow.length === 0) this.stableCursorChatId = undefined;
+    if (activeWindow.length === 0) this.stableCursorChatId = undefined;
     this.previousActiveRanks = currentRanks;
     if (selected.length === 0) return 0;
     let activity = 0;
     for (const chat of selected) {
       if (signal.aborted) break;
-      const retry = this.chatRetries.get(chat.chatId);
-      if (retry && retry.retryAt > this.now()) continue;
+      nextDeferred.delete(chat.chatId);
+      if (!interruptedIds.has(chat.chatId)) this.activeReadOwed = false;
+      if (stableIds.has(chat.chatId)) this.stableCursorChatId = chat.chatId;
       try {
         activity += await this.readChat(active, auth, chat, signal);
-        this.chatRetries.delete(chat.chatId);
+        if (!signal.aborted) this.chatRetries.delete(chat.chatId);
       } catch (error) {
-        if (error instanceof NativeP2pChatFailure) {
+        if (signal.aborted) throw error;
+        if (interruptedIds.has(chat.chatId) && error instanceof NativeP2pRetryable && error.kind === 'rate_limited') {
+          this.activeReadOwed = true;
+        }
+        if (error instanceof NativeP2pChatFailure || nativeP2pChatConflict(error)) {
+          // A deterministic id conflict is isolated to this chat. Uncertain
+          // SQLite busy/corruption errors still abort the whole round fail-closed.
           this.noteChatFailure(chat.chatId);
           continue;
         }

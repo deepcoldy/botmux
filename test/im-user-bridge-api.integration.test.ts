@@ -10,6 +10,7 @@ import {
   clearRootMessageAnchorCacheForTests,
   forwardDaemonProxyResponse,
   handleDashboardImUserBridgeHttp,
+  handleImUserBridgeMembersRequest,
   handleImUserBridgeStatusRequest,
   handleSendAsUserRequest,
   readBoundedJsonBodyWithSize,
@@ -165,7 +166,7 @@ function sendKeepAliveRawRequest(
   path: string,
   headers: Record<string, string>,
   partialBody: string,
-  contentLength = 200,
+  contentLength: number | 'chunked' = 200,
 ): Promise<RawHttpResponse> {
   return new Promise<RawHttpResponse>((resolve, reject) => {
     const socket = connectNet(port, '127.0.0.1');
@@ -197,7 +198,9 @@ function sendKeepAliveRawRequest(
     const requestHeaders = {
       host: `127.0.0.1:${port}`,
       'content-type': 'application/json',
-      'content-length': String(contentLength),
+      ...(contentLength === 'chunked'
+        ? { 'transfer-encoding': 'chunked' }
+        : { 'content-length': String(contentLength) }),
       connection: 'keep-alive',
       ...headers,
     };
@@ -1915,6 +1918,46 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(budgetConsumedResp.json.code).toBe('plugin_im_user_bridge_timeout');
     expect(findSessionHits).toBe(0);
     expect(sendSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(['stalled', 'chunked'] as const)('closes a %s members request on the daemon keep-alive socket', async mode => {
+    const findSessionRecord = vi.fn(() => undefined);
+    const server = createServer((req, res) => {
+      if (mode === 'chunked') return handleImUserBridgeMembersRequest(req, res, { findSessionRecord });
+
+      // Only advance the handler's deadline. The network and the outer
+      // timeout run on real time, including when the handler fails to close.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const handling = handleImUserBridgeMembersRequest(req, res, { findSessionRecord });
+        vi.advanceTimersByTime(13_000);
+        return handling;
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    servers.push(server);
+    const port = await listen(server);
+    const path = '/api/im-user-bridge/members';
+    const limit = 32 * 1024;
+    // Send exactly the limit, then one more byte, with no terminating chunk.
+    const chunks = `${limit.toString(16)}\r\n${'a'.repeat(limit)}\r\n1\r\nb\r\n`;
+    const response = await awaitWithin(
+      mode === 'chunked'
+        ? sendKeepAliveRawRequest(port, path, {}, chunks, 'chunked')
+        : sendKeepAliveRawRequest(port, path, {}, '{"sessionId":"unfinished'),
+      1_500,
+      `members ${mode} body and keep-alive close`,
+    );
+    expect(response.status).toBe(mode === 'chunked' ? 413 : 504);
+    expect(JSON.parse(response.body)).toMatchObject({
+      ok: false,
+      code: mode === 'chunked' ? 'body_too_large' : 'plugin_im_user_bridge_timeout',
+    });
+    expect(response.headers.connection).toBe('close');
+    expect(response.socket.destroyed).toBe(true);
+    await waitForServerConnections(server, 0);
+    expect(findSessionRecord).not.toHaveBeenCalled();
   });
 
   it('bounds stalled Dashboard request-body reads and stops without responding after client disconnect', async () => {
