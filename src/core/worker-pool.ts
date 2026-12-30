@@ -15728,6 +15728,7 @@ export function requestSessionRestart(
         // owning settlement and skip settleResumeImportWithoutCallback, leaving a
         // pending managed resume-import unrolled-back on a rejected restart.
         preserveResumeImportSettlement: true,
+        notifyRejection: false,
         onAdmission: outcome => {
           if (outcome !== 'rejected') return;
           forkRejected = true;
@@ -28339,6 +28340,63 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
       });
 }
 
+function executionCapacityRejectionNoticeKey(reason: string):
+  | 'worker.execution_capacity_rejected.reconciliation_required'
+  | 'worker.execution_capacity_rejected.queue_full'
+  | 'worker.execution_capacity_rejected.disabled_by_limit'
+  | 'worker.execution_capacity_rejected.input_too_large'
+  | undefined {
+  switch (reason) {
+    case 'submission_requires_reconciliation':
+      return 'worker.execution_capacity_rejected.reconciliation_required';
+    case 'capacity_queue_full':
+    case 'session_input_queue_full':
+      return 'worker.execution_capacity_rejected.queue_full';
+    case 'execution_disabled_by_limit':
+      return 'worker.execution_capacity_rejected.disabled_by_limit';
+    case 'input_too_large':
+      return 'worker.execution_capacity_rejected.input_too_large';
+    default:
+      return undefined;
+  }
+}
+
+function notifyExecutionCapacityRejection(
+  ds: DaemonSession,
+  reason: string,
+  opts: {
+    turnId?: string;
+    hasUserContent?: boolean;
+    notifyRejection?: false;
+    replyContext?: CapacityRequest['replyContext'];
+  },
+): void {
+  if (opts.turnId) {
+    void finishTurnReactions(ds, { turnId: opts.turnId, delivered: false, owns: () => true }).catch(err => {
+      logger.debug(`[${tag(ds)}] Failed to clear ack reaction after execution capacity rejection: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+  if (opts.notifyRejection === false || (!opts.turnId && !opts.hasUserContent) || !callbacks) return;
+  const noticeKey = executionCapacityRejectionNoticeKey(reason);
+  if (!noticeKey) return;
+  const replyOpts = opts.replyContext
+    ? { replyContext: opts.replyContext, replyTarget: opts.replyContext.target }
+    : undefined;
+  void callbacks.sessionReply(
+    sessionAnchorId(ds),
+    tr(noticeKey, undefined, localeForBot(ds.larkAppId)),
+    'text',
+    ds.larkAppId,
+    opts.turnId,
+    replyOpts,
+  ).catch(err => {
+    logger.warn(
+      `[${tag(ds)}] Failed to notify execution capacity rejection (${reason}): `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+  });
+}
+
 /** Enable dequeue only after restore has reconciled backing processes. */
 export function resumeExecutionCapacityQueue(): void {
   const appId = callbacks?.larkAppId ?? executionCapacityDriverReceiver();
@@ -28848,7 +28906,16 @@ export function sendWorkerInput(
       Object.entries(opts).filter(([, value]) => typeof value !== 'function'),
     ) as typeof request.inputOptions;
     const admission = capacityAdmissionFor(ds, request);
-    if (admission?.kind === 'rejected') return false;
+    if (admission?.kind === 'rejected') {
+      logger.warn(`[${tag(ds)}] Execution capacity input rejected: ${admission.reason}`);
+      notifyExecutionCapacityRejection(ds, admission.reason, {
+        turnId,
+        hasUserContent: request.payload.content.trim().length > 0,
+        notifyRejection: opts.notifyRejection,
+        replyContext: request.replyContext,
+      });
+      return false;
+    }
     if (admission?.kind === 'dispatch' && ds.adoptedFrom
       && ds.session.projectImportSource !== 'resume_import') return startCapacityAdopt(ds, {
       payload: request.payload, turnId: request.turnId, atMostOnce: opts.atMostOnce,
@@ -28979,6 +29046,12 @@ function sendWorkerInputUnmetered(
     const admission = capacityAdmissionFor(ds, request, bot.config);
     if (admission?.kind === 'rejected') {
       logger.warn(`[${tag(ds)}] Execution capacity input rejected: ${admission.reason}`);
+      notifyExecutionCapacityRejection(ds, admission.reason, {
+        turnId,
+        hasUserContent: request.payload.content.trim().length > 0,
+        notifyRejection: opts.notifyRejection,
+        replyContext: request.replyContext,
+      });
       return false;
     }
     if (admission && admission.kind !== 'dispatch') {
@@ -30714,6 +30787,8 @@ export type ForkWorkerOptions = {
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
   /** Replace the direct provider reply when the caller owns a durable output lane. */
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
+  /** Suppress user-facing rejection reply when the caller owns its own error surface. */
+  notifyRejection?: false;
   /** Report a final host-memory refusal for this exact input before worker startup. */
   onHostMemoryAdmissionRejected?: (turnId: string) => void;
   /** Report a deferred launch failure for this exact turn (e.g., marginal
@@ -31452,6 +31527,12 @@ function forkWorkerAdmitted(
     const admission = capacityAdmissionFor(ds, request, bot.config);
     if (admission?.kind === 'rejected') {
       logger.warn(`[${tag(ds)}] Execution capacity fork rejected: ${admission.reason}`);
+      notifyExecutionCapacityRejection(ds, admission.reason, {
+        turnId: turn.turnId,
+        hasUserContent: request.payload.content.trim().length > 0,
+        notifyRejection: opts.notifyRejection,
+        replyContext: request.replyContext,
+      });
       opts.onAdmission?.('rejected');
       return false;
     }
@@ -53250,6 +53331,7 @@ export interface AdoptWorkerOptions {
   turnId?: string;
   atMostOnce?: boolean;
   trustedCaller?: TrustedCaller;
+  notifyRejection?: false;
   onWorkerGenerationReserved?: (workerGeneration: number) => void;
   onIpcDispatchAttempted?: () => void;
 }
@@ -53263,7 +53345,16 @@ export function forkAdoptWorker(ds: DaemonSession, opts: AdoptWorkerOptions = {}
   request.adoptOptions = { restoredFromMetadata: opts.restoredFromMetadata,
     atMostOnce: opts.atMostOnce, trustedCaller: opts.trustedCaller };
   const admission = capacityAdmissionFor(ds, request);
-  if (admission?.kind === 'rejected') return 'rejected';
+  if (admission?.kind === 'rejected') {
+    logger.warn(`[${tag(ds)}] Execution capacity adopt fork rejected: ${admission.reason}`);
+    notifyExecutionCapacityRejection(ds, admission.reason, {
+      turnId: opts.turnId,
+      hasUserContent: request.payload.content.trim().length > 0,
+      notifyRejection: opts.notifyRejection,
+      replyContext: request.replyContext,
+    });
+    return 'rejected';
+  }
   if (admission && admission.kind !== 'dispatch') {
     if (admission.kind === 'waiting') executionCapacityAdoptWaiters.set(`${ds.session.sessionId}:${request.id}`, opts);
     return 'accepted'; // Durable input ownership, not proof of native submission.
