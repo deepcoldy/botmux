@@ -235,6 +235,15 @@ describe('personal substitute admission source freeze', () => {
     expect(forged.trigger.readOnly).toEqual({ external: false });
   });
 
+  it('rejects external chats when external access is disabled', async () => {
+    const result = await admit(
+      personalTrigger({ openId: 'ou_owner_a', senderType: 'user' }),
+      mode(true, { allowExternal: false }),
+      { trust: async () => ({ external: true, trust: 'external' }) },
+    );
+    expect(result.rejection).toBe('external_chat_disabled');
+  });
+
   it('refuses to reuse a stale routing lane after policy or trust changes', async () => {
     const colleague = personalTrigger({ openId: 'ou_colleague', senderType: 'user' });
     colleague.sessionLane = 'unrestricted';

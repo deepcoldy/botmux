@@ -5715,7 +5715,13 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
-  const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined, trigger);
+  const current = resolveDaemonBotReadOnly(
+    ctx,
+    trigger?.readOnly !== undefined
+      || trigger?.sessionLane === 'read-only'
+      || ctx.personalSubstituteSessionLane === 'read-only',
+    trigger,
+  );
   const routed = ctx.botReadOnly;
   if (!current && !routed) return undefined;
   if (!current || !routed || current.lane !== routed.lane || current.readOnly !== routed.readOnly) {
@@ -5733,10 +5739,40 @@ function validateBotReadOnlyAdmission(
     return 'bot_readonly_session_lane_mismatch';
   }
   if (current.readOnly && !trigger) {
-    const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, { external: false, trust: 'internal' });
+    const turnTrust = ctx.personalSubstituteTrust
+      ?? (ctx.personalSubstituteSessionLane
+        ? { external: true, trust: 'unknown' as const }
+        : { external: false, trust: 'internal' as const });
+    const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, turnTrust);
     if (!admission.ok) return admission.reason;
   }
   if (!current.readOnly && ds.session.substituteReadOnly) return 'existing_read_only_session';
+  return undefined;
+}
+
+/** Daemon-side authority for bare group slash commands, which intentionally have
+ * no substituteTrigger. Recompute from the authenticated sender, live personal
+ * policy and fresh chat trust; the dispatcher's early ownership evidence is only
+ * a request and may have aged across routing and admission awaits. */
+async function validateBarePersonalSubstituteAdmission(ctx: RoutingContext): Promise<string | undefined> {
+  if (ctx.substituteTrigger || !ctx.personalSubstituteSessionLane) return undefined;
+  const evidence = ctx.personalSubstituteTrust;
+  const sender = ctx.botReadOnlySender;
+  if (!evidence || !sender || sender.senderType !== 'user') return 'personal_policy_changed';
+  const trust = await resolveSubstituteChatTrust(ctx.larkAppId, ctx.chatId, { forceRefresh: true });
+  const mode = resolveEffectiveSubstituteMode(ctx.larkAppId);
+  const policy = mode?.personalSubstitute;
+  if (!policy) return 'personal_policy_changed';
+  const admission = personalSubstituteTrustAdmission(policy, trust, {
+    ownerSender: isPersonalSubstituteOwnerSender(mode, sender),
+    scene: 'group',
+  });
+  if (!admission.allow) return 'external_chat_disabled';
+  const lane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, policy.tieredAccessEnabled);
+  if (lane !== ctx.personalSubstituteSessionLane
+      || trust.external !== evidence.external || trust.trust !== evidence.trust) {
+    return 'personal_policy_changed';
+  }
   return undefined;
 }
 
@@ -5973,12 +6009,19 @@ async function prepareSubstituteModeAdmission(
 async function validateCurrentReadOnlySessionTrust(
   ds: DaemonSession,
   trigger?: RoutingContext['substituteTrigger'],
+  ctx?: Pick<RoutingContext, 'personalSubstituteSessionLane' | 'personalSubstituteTrust'>,
 ): Promise<string | undefined> {
   const marker = ds.session.substituteReadOnly;
   if (!marker || marker.external) return undefined;
-  const current = trigger?.readOnly ?? (marker.source === 'im-user-bridge'
-    ? marker
-    : await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId));
+  // Bridge markers carry per-turn authenticated evidence when a personal
+  // trigger exists. Bare WS commands have no trigger; re-probe chat trust so a
+  // stale internal marker cannot survive an internal -> external chat move.
+  const current = trigger?.readOnly
+    ?? (ctx?.personalSubstituteSessionLane
+      ? await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId)
+      : marker.source === 'im-user-bridge'
+        ? marker
+        : await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId));
   const admission = substituteReadOnlySessionAdmission(marker, current);
   return admission.ok ? undefined : admission.reason;
 }
@@ -33763,6 +33806,8 @@ async function startInitialPassthroughSession(args: {
   botReadOnly?: RoutingContext['botReadOnly'];
   /** Authenticated lane for bare slash commands without substituteTrigger. */
   personalSubstituteSessionLane?: RoutingContext['personalSubstituteSessionLane'];
+  /** Trust evidence for a bare slash command without substituteTrigger. */
+  personalSubstituteTrust?: RoutingContext['personalSubstituteTrust'];
   substituteReplyAsOwner?: boolean;
   /** Bot-locked union_id (quota gate's teamBot leg — bot senders only). */
   senderUnionId?: string;
@@ -33858,6 +33903,7 @@ async function startInitialPassthroughSession(args: {
     substituteTrigger,
     botReadOnly: args.botReadOnly,
     personalSubstituteSessionLane: args.personalSubstituteSessionLane,
+    personalSubstituteTrust: args.personalSubstituteTrust,
   });
   if (args.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = args.personalSubstituteSessionLane;
@@ -35154,6 +35200,10 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
 }
 
 async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
+  // Bare personal commands must pass fresh admission before callback handling,
+  // saved workflows, observations or any other command side effect.
+  const barePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (barePersonalRejection) { await rejectSubstituteAdmission(ctx, barePersonalRejection); return; }
   // Callback paste-back is login bookkeeping, not a task. Intercept it before
   // feedback/fork handling and, in particular, before p2pMode=group preflight,
   // reservation, quota charging, group creation, or CLI startup.
@@ -36251,6 +36301,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     substituteTrigger,
     botReadOnly: ctx.botReadOnly,
     personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+    personalSubstituteTrust: ctx.personalSubstituteTrust,
   });
   if (ctx.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -36971,6 +37022,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           substitute: !!substituteTrigger, substituteTrigger,
           botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          personalSubstituteTrust: ctx.personalSubstituteTrust,
           substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
@@ -37073,6 +37125,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         substituteTrigger,
         botReadOnly: ctx.botReadOnly,
         personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+        personalSubstituteTrust: ctx.personalSubstituteTrust,
         creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
           trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
       });
@@ -38528,6 +38581,10 @@ async function handleThreadReplyAdmittedInner(
   replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
+  // As in new-topic admission, no saved workflow or other command side effect
+  // may run before fresh bare-personal evidence has been accepted.
+  const initialBarePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (initialBarePersonalRejection) { await rejectSubstituteAdmission(ctx, initialBarePersonalRejection); return; }
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   const turnInputOrder = nextTurnInputOrder();
   if (ctx.secretaryOrigin) {
@@ -39361,7 +39418,7 @@ async function handleThreadReplyAdmittedInner(
   const initialBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
   if (initialBotReadOnlyRejection) { await rejectSubstituteAdmission(ctx, initialBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
-    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
+    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger, ctx);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
   // Slash commands can create/fork sessions. Execute them only after the live
@@ -39781,10 +39838,12 @@ async function handleThreadReplyAdmittedInner(
     }
     await rejectSubstituteAdmission(ctx, rejection);
   };
+  const resumedBarePersonalRejection = await validateBarePersonalSubstituteAdmission(ctx);
+  if (resumedBarePersonalRejection) { await rejectPostContinuityAdmission(resumedBarePersonalRejection); return; }
   const resumedBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
   if (resumedBotReadOnlyRejection) { await rejectPostContinuityAdmission(resumedBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
-    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
+    const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger, ctx);
     if (rejection) { await rejectPostContinuityAdmission(rejection); return; }
   }
   if (substituteTrigger && dsPre) {
@@ -40626,6 +40685,7 @@ async function handleThreadReplyAdmittedInner(
       substituteTrigger,
       botReadOnly: ctx.botReadOnly,
       personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+      personalSubstituteTrust: ctx.personalSubstituteTrust,
     });
     if (ctx.personalSubstituteSessionLane) {
       session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -42906,6 +42966,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           substitute: !!substituteTrigger, substituteTrigger,
           botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          personalSubstituteTrust: ctx.personalSubstituteTrust,
           substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
@@ -43123,6 +43184,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
           botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          personalSubstituteTrust: ctx.personalSubstituteTrust,
           substituteTrigger,
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),

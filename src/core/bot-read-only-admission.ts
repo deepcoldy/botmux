@@ -58,11 +58,15 @@ export function freezeBotReadOnlySessionPolicy(
     substituteTranscriptDelivery?: boolean;
   },
   decision: BotReadOnlyTurnDecision | undefined,
+  turnTrust?: { external: boolean; trust: 'internal' | 'external' | 'unknown' },
 ): void {
   if (!decision) return;
   session.readOnlySessionLane = decision.lane;
   if (decision.readOnly) {
-    session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+    session.substituteReadOnly = {
+      schemaVersion: 1,
+      ...(turnTrust ?? { external: false, trust: 'internal' as const }),
+    };
     session.substituteTranscriptDelivery = true;
   }
 }
