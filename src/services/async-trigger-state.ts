@@ -124,6 +124,12 @@ export interface AsyncStateInputs {
 
 export const HOST_MEMORY_ADMISSION_REJECTED = 'host_memory_admission_rejected';
 
+// Soft reads must retain terminal evidence even when its clock is unusable.
+// Date.toJSON returns null outside the date range, where toISOString would throw.
+function terminalTime(ms: number | undefined): string | undefined {
+  return typeof ms === 'number' ? new Date(ms).toJSON() ?? undefined : undefined;
+}
+
 export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse {
   const { sessionId, chatId } = inp;
 
@@ -158,7 +164,7 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       : undefined);
 
   if (completed) {
-    const finishedAt = completed.completedAt ? new Date(completed.completedAt).toISOString() : undefined;
+    const finishedAt = terminalTime(completed.completedAt || undefined);
     return {
       ok: true,
       state: 'completed',
@@ -184,7 +190,7 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       state: 'interrupted',
       triggerId: interrupted.triggerId,
       target: { kind: 'turn', sessionId, chatId },
-      finishedAt: interrupted.interruptedAt ? new Date(interrupted.interruptedAt).toISOString() : undefined,
+      finishedAt: terminalTime(interrupted.interruptedAt || undefined),
       message: 'async trigger interrupted',
     };
   }
@@ -226,9 +232,7 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       ...(explicitFailure.terminalScreenTail ? { terminalScreenTail: explicitFailure.terminalScreenTail } : {}),
       error: admissionRejected ? 'The worker could not start because of host memory pressure'
         : `worker reported terminal failure: ${explicitFailure.terminalErrorCode ?? 'unknown'}`,
-      finishedAt: explicitFailure.failedAt
-        ? new Date(explicitFailure.failedAt).toISOString()
-        : undefined,
+      finishedAt: terminalTime(explicitFailure.failedAt || undefined),
       message: admissionRejected ? 'async trigger rejected before worker startup' : 'async trigger failed (worker terminal)',
     };
   }
@@ -250,7 +254,7 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       error: inp.persisted.result.reason === 'dispatch_unknown'
         ? '上一次派发结果未知（歧义崩溃），按至多一次语义不重跑'
         : '会话未捕获最终产出',
-      finishedAt: failedAt ? new Date(failedAt).toISOString() : undefined,
+      finishedAt: terminalTime(failedAt || undefined),
       message: 'async trigger failed (durable outcome)',
     };
   }
@@ -263,8 +267,7 @@ export function resolveAsyncTriggerState(inp: AsyncStateInputs): TriggerResponse
       ok: true, state: 'failed', triggerId: inp.capacityTerminal.triggerId,
       target: { kind: 'turn', sessionId, chatId }, errorCode: 'trigger_failed',
       terminalErrorCode: inp.capacityTerminal.reason,
-      finishedAt: inp.capacityTerminal.finishedAt === undefined ? undefined
-        : new Date(inp.capacityTerminal.finishedAt).toISOString(),
+      finishedAt: terminalTime(inp.capacityTerminal.finishedAt),
       error: `execution capacity request terminated before dispatch: ${inp.capacityTerminal.reason}`,
       message: 'async trigger terminated while waiting for execution capacity',
     };

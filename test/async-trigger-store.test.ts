@@ -955,6 +955,68 @@ describe('non-finite persisted timestamps', () => {
     }
   });
 
+  it('validates optional timestamps without rejecting finite fields from another status', () => {
+    const sid = 'sess_optional_times';
+    for (const field of ['completedAt', 'interruptedAt', 'failedAt']) {
+      for (const literal of ['1e400', '-1e400', 'null', '"123"']) {
+        const { filePath, raw } = seedRaw(sid, `{"trg_bad":{"status":"pending","createdAt":10,"${field}":${literal}}}`);
+        expect(() => lookupStrict(sid, 'trg_bad')).toThrow(/corrupt/);
+        expect(() => recordCompletedStrict(sid, 'trg_bad', 'answer', 20, 'cli_test')).toThrow(/corrupt/);
+        expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+      }
+    }
+    seedRaw(sid, '{"trg_old":{"status":"pending","createdAt":10,"completedAt":11,"failedAt":12,"interruptedAt":13}}');
+    expect(lookupStrict(sid, 'trg_old')?.result.status).toBe('pending');
+  });
+
+  it('refuses lossy sibling rewrites before settlement and recovers once the file is repaired', () => {
+    const sid = 'sess_sibling_times';
+    const { filePath, raw } = seedRaw(sid, '{"trg_bad":{"status":"pending","createdAt":1e400},'
+      + '"trg_live":{"status":"pending","createdAt":10},'
+      + '"trg_done":{"status":"completed","createdAt":10,"completedAt":20,"content":"ok"}}');
+    const settled = vi.fn();
+    setAsyncTriggerSettlementObserver(settled);
+    try {
+      expect(lookupStrict(sid, 'trg_done')?.result.content).toBe('ok');
+      expect(() => recordCompletedStrict(sid, 'trg_live', 'answer', 30, 'cli_test')).toThrow(/corrupt/);
+      expect(() => recordFailedStrict(sid, 'trg_live', 30, 'cli_test')).toThrow(/corrupt/);
+      expect(() => recordInterruptedStrict(sid, 'trg_live', 30, 'cli_test')).toThrow(/corrupt/);
+      expect(() => supersedePendingTriggerByCompletedSuccessorStrict(
+        sid, 'trg_live', 'trg_done', 30, 'cli_test',
+      )).toThrow(/corrupt/);
+      recordPending(sid, 'trg_new', 30, 'cli_test');
+      recordCompleted(sid, 'trg_live', 'answer', 30, 'cli_test');
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+      expect(settled).not.toHaveBeenCalled();
+
+      writeFileSync(filePath, raw.replace('1e400', '10'));
+      expect(recordCompletedStrict(sid, 'trg_live', 'answer', 30, 'cli_test')).toBe('completed');
+      expect(settled).toHaveBeenCalledOnce();
+      expect(lookupStrict(sid, 'trg_done')?.result.content).toBe('ok');
+    } finally {
+      setAsyncTriggerSettlementObserver(undefined);
+    }
+  });
+
+  it('does not stamp an owner onto an invalid pending entry', () => {
+    const sid = 'sess_owner_times';
+    const { filePath } = seedRaw(sid, '{}');
+    for (const value of ['-1e400', 'null']) {
+      const raw = '{"results":{"trg_bad":{"status":"pending","createdAt":10,"completedAt":' + value + '}}}';
+      writeFileSync(filePath, raw);
+      recordPending(sid, 'trg_bad', 20, 'cli_test');
+      expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+    }
+  });
+
+  it('does not block a sibling write for an unrelated malformed but JSON-safe record', () => {
+    const sid = 'sess_roundtrip';
+    seedRaw(sid, '{"trg_bad":{"status":"pending","createdAt":null},"trg_ok":{"status":"pending","createdAt":10}}');
+    expect(recordCompletedStrict(sid, 'trg_ok', 'answer', 20, 'cli_test')).toBe('completed');
+    expect(() => lookupStrict(sid, 'trg_bad')).toThrow(/corrupt/);
+    expect(lookupStrict(sid, 'trg_ok')?.result.content).toBe('answer');
+  });
+
   it('still accepts normal finite timestamps', () => {
     const sid = 'sess_finite_ok';
     seedRaw(sid, '{"trg_ok":{"status":"completed","createdAt":1000,"completedAt":1100,"content":"x"},'

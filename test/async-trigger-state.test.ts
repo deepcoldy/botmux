@@ -66,6 +66,37 @@ describe('decideAsyncOwnership — fail-closed cross-bot isolation (P1-1)', () =
   });
 });
 
+describe('invalid terminal timestamps', () => {
+  it('keeps terminal evidence but omits dates the HTTP response cannot represent', () => {
+    for (const result of [
+      { status: 'completed', completedAt: Infinity, content: 'done' },
+      { status: 'failed', reason: 'turn_terminal', failedAt: -Infinity, terminalErrorCode: 'unavailable' },
+      { status: 'failed', reason: 'dispatch_unknown', failedAt: Infinity },
+      { status: 'interrupted', interruptedAt: 1e300 },
+    ] as const) {
+      const response = resolveAsyncTriggerState({
+        sessionId: 's1', liveActive: false, storedStatus: 'open',
+        persisted: { triggerId: 'trg_a', result },
+      });
+      expect(response.state).toBe(result.status);
+      expect(response.finishedAt).toBeUndefined();
+      if (result.status === 'completed') {
+        expect(response.output?.content).toBe('done');
+        expect(response.async?.completedAt).toBeUndefined();
+      }
+    }
+  });
+
+  it('retains a capacity failure and distinguishes an unusable date from the epoch', () => {
+    const resolve = (finishedAt: number) => resolveAsyncTriggerState({
+      sessionId: 's1', liveActive: false,
+      capacityTerminal: { triggerId: 'trg_a', reason: 'expired', finishedAt },
+    });
+    expect(resolve(1e300)).toMatchObject({ state: 'failed', terminalErrorCode: 'expired', finishedAt: undefined });
+    expect(resolve(0).finishedAt).toBe(new Date(0).toISOString());
+  });
+});
+
 describe('resolveAsyncTriggerState — completed', () => {
   it('from live in-memory result', () => {
     const r = resolveAsyncTriggerState({
