@@ -1,4 +1,5 @@
 import { normalizeFeedbackPolicy } from './feedback-policy.js';
+import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from './feedback-storage-types.js';
 import { FEEDBACK_TABLES } from './feedback-tables.js';
 
 export function feedbackSupabaseSchemaSql(schema: string, instanceId: string): string {
@@ -338,7 +339,7 @@ BEGIN
     SELECT * INTO meta FROM feedback_storage_meta WHERE singleton=1 FOR SHARE;
   END IF;
   IF meta.instance_id IS DISTINCT FROM p_instance_id OR meta.version IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'feedback_storage_target_identity_conflict'; END IF;
-  IF p_operation='migration_status' THEN RETURN jsonb_build_object('version',1,'result',to_jsonb(meta)); END IF;
+  IF p_operation='migration_status' THEN RETURN jsonb_build_object('version',1,'result',to_jsonb(meta) || jsonb_build_object('capabilities',jsonb_build_array('${FEEDBACK_FOOTER_PLACEMENT_CAPABILITY}'))); END IF;
 
   IF p_operation LIKE 'migration_%' THEN
     IF p_args->>0 IS NULL OR (p_args->>0)!~'^[A-Za-z0-9_-]{1,100}$' THEN RAISE EXCEPTION 'feedback_migration_id_invalid'; END IF;

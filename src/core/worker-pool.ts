@@ -51897,6 +51897,12 @@ function deliverFinalOutput(
           feedbackPolicy = undefined;
         }
       }
+      if (feedbackPolicy?.buttonPlacement === 'footer') {
+        const { gateFeedbackFooterPlacement } = await import('../services/feedback-footer-placement.js');
+        const gated = await gateFeedbackFooterPlacement({ dataDir: config.session.dataDir, policy: feedbackPolicy });
+        feedbackPolicy = gated.policy;
+        if (gated.downgraded) logger.warn(`[${t}] Feedback footer placement ${gated.reason}; using standalone. Supabase requires reinstalling botmux feedback storage supabase-schema SQL and restarting long-lived processes`);
+      }
       // The turn's requester, even when the body addressed the reply elsewhere.
       const feedbackRequesterSubjectId = requesterOpenId;
       // `reviewers`/`everyone` audiences gate clicks without a human requester,
