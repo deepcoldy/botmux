@@ -154,6 +154,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  workerPool.__testOnly_resetOrdinaryImDeliveries();
   vi.restoreAllMocks();
   workerPool.setActiveSessionsRegistry(new Map());
   workerPool.__testOnly_resetRestartCoordinator();
@@ -210,6 +211,21 @@ describe('workerless restart while fenced in reconciliation_required', () => {
     expect(req?.startFailure).toBeDefined();
     expect(workerPool.isSessionRestartInFlight(ds)).toBe(false);
     expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not read the capacity ledger for a disabled restart when the session has no projection', () => {
+    const ds = makeWorkerlessSession();
+    writeGlobalConcurrency(false);
+    const readSpy = vi.spyOn(sessionStore, 'readExecutionCapacityRecord');
+
+    const req = workerPool.requestSessionRestart(ds, {
+      source: 'dashboard',
+      notify: () => undefined,
+    });
+
+    expect(req?.startFailure).toBeUndefined();
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -356,5 +372,53 @@ describe('disabled executionConcurrency with historical session.executionCapacit
     expect(spawnWorkerMock).not.toHaveBeenCalled();
     const recordAfter = sessionStore.readExecutionCapacityRecord(APP_ID, ds.session.sessionId);
     expect(recordAfter?.pending.map(p => p.turnId)).toEqual(['om_waiting_turn', 'om_followup_waiting']);
+  });
+
+  it('cold-forks through sendWorkerInput when a settled projection bypasses admission', () => {
+    const ds = makeWorkerlessSession();
+    const policy = resolveExecutionConcurrencyPolicy(ENABLED_POLICY);
+    const admitted = admitExecutionCapacity({
+      botId: APP_ID,
+      sessionId: ds.session.sessionId,
+      policy,
+      bootId: workerPool.getDaemonBootId(),
+      request: {
+        id: '["send-old",null]',
+        kind: 'input',
+        turnId: 'send-old',
+        payload: { content: 'old work' },
+        state: 'prepared',
+        admittedAt: Date.now(),
+      },
+    });
+    expect(admitted.kind).toBe('dispatch');
+
+    sessionStore.mutateExecutionCapacity(APP_ID, (state, rows) => {
+      const record = state.records[ds.session.sessionId];
+      record.token = undefined;
+      record.phase = 'idle';
+      record.reason = 'foreground_delivered';
+      record.inFlight = [];
+      record.pending = [];
+      const row = rows.get(ds.session.sessionId);
+      if (row) {
+        row.executionCapacity = {
+          phase: 'idle',
+          initiator: record.initiator,
+          reason: record.reason,
+          pendingInputs: 0,
+        };
+      }
+    });
+    ds.session.executionCapacity = sessionStore.getOwnedSession(ds.session.sessionId)?.executionCapacity;
+    writeGlobalConcurrency(false);
+
+    const accepted = workerPool.sendWorkerInput(ds, 'new message while disabled', 'send-new');
+
+    expect(accepted).toBe(true);
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+    const recordAfter = sessionStore.readExecutionCapacityRecord(APP_ID, ds.session.sessionId);
+    expect(recordAfter?.token).toBeUndefined();
+    expect(recordAfter?.phase).toBe('idle');
   });
 });

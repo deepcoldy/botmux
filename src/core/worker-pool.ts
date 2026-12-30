@@ -15724,8 +15724,9 @@ export function requestSessionRestart(
       // capacity is fenced in reconciliation_required: forkWorker refuses that
       // start, so killing the CLI first would only lose it for nothing.
       const restartCwd = callbacks?.getSessionWorkingDir(ds);
-      const capacityReconciliationFenced =
-        sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId)?.phase === 'reconciliation_required';
+      const capacityReconciliationFenced = ds.session.executionCapacity
+        ? sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId)?.phase === 'reconciliation_required'
+        : false;
       if (!capacityReconciliationFenced && (!restartCwd || existsSync(restartCwd))) {
         destroyLivePaneBeforeRestart(ds);
       }
@@ -28953,6 +28954,15 @@ export function sendWorkerInput(
       resume: ds.hasHistory, turnId: request.turnId, dispatchAttempt: opts.dispatchAttempt,
       atMostOnce: opts.atMostOnce, trustedCaller: opts.trustedCaller,
     }, { executionCapacityReceipt: { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch } });
+    if (!admission) {
+      // Policy is disabled and the durable ledger is settled. The projection
+      // still gates entry into this cold-start branch; fork without a capacity
+      // receipt so the ordinary spawn path owns the worker.
+      return forkWorker(ds, capacityColdForkPayload(payload, request.inputOptions), {
+        resume: ds.hasHistory, turnId: request.turnId, dispatchAttempt: opts.dispatchAttempt,
+        atMostOnce: opts.atMostOnce, trustedCaller: opts.trustedCaller,
+      });
+    }
     if (admission) {
       // Waiting/queued admission owns the input durably but it has not reached
       // a worker: report deferral so callers do not treat true as consumed.
