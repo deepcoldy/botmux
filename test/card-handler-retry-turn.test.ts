@@ -968,6 +968,131 @@ describe('/quote cold admission', () => {
     expect(ds.currentTurnId).toBeUndefined();
     expect(ds.streamCardPending).not.toBe(true);
   });
+  it('injects already-fetched recent replies with a partial receipt when a later quote page fails, and recovers on retry', async () => {
+    const client = await import('../src/im/lark/client.js');
+    const listMock = vi.mocked(client.listMessagesByThreadId);
+    const originalImpl = listMock.getMockImplementation();
+    try {
+      listMock.mockImplementationOnce(async (_app, _tid, _limit, opts: any) => {
+        opts?.partialRecovery?.recordGap({
+          partial: true,
+          failedPage: 2,
+          pagesFetched: 1,
+          retainedCount: 2,
+          reason: 'Request failed with status code 503',
+          httpStatus: 503,
+          retryable: true,
+        }, new Error('503'));
+        return [
+          { message_id: 'om_r1', msg_type: 'text', create_time: '100', body: { content: JSON.stringify({ text: 'recent one' }) }, sender: { id: 'ou_a', sender_type: 'user' } },
+          { message_id: 'om_r2', msg_type: 'text', create_time: '200', body: { content: JSON.stringify({ text: 'recent two' }) }, sender: { id: 'ou_a', sender_type: 'user' } },
+        ];
+      });
+      const ds = makeDs({ worker: null });
+      const deps = depsWith(ds);
+      const replySpy = vi.mocked(deps.sessionReply);
+      await handleCardAction(event(), deps, LARK_APP_ID);
+
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      const injectedPrompt = rememberLastCliInputMock.mock.calls[0]?.[1] as string;
+      expect(injectedPrompt).toContain('truncated="partial"');
+      expect(injectedPrompt).toContain('recent one');
+      expect(injectedPrompt).toContain('recent two');
+      expect(injectedPrompt).not.toContain('已全部包含');
+      const receipt = replySpy.mock.calls[0]?.[1] as string;
+      expect(receipt).toContain('2');
+      expect(receipt).toContain('/quote');
+    } finally {
+      if (originalImpl) listMock.mockImplementation(originalImpl);
+    }
+  });
+  it('returns a failure toast (not empty-topic) and preserves follow-up token when a partial quote has zero renderable text', async () => {
+    const client = await import('../src/im/lark/client.js');
+    const { stashQuoteFollowUp, takeQuoteFollowUp } = await import('../src/services/quote-topic-picker.js');
+    const listMock = vi.mocked(client.listMessagesByThreadId);
+    const originalImpl = listMock.getMockImplementation();
+    const followUpToken = stashQuoteFollowUp('请总结刚才的结论');
+    try {
+      listMock.mockImplementationOnce(async (_app, _tid, _limit, opts: any) => {
+        opts?.partialRecovery?.recordGap({
+          partial: true,
+          failedPage: 2,
+          pagesFetched: 1,
+          retainedCount: 1,
+          reason: 'Request failed with status code 503',
+          httpStatus: 503,
+          retryable: true,
+        }, new Error('503'));
+        return [{ message_id: 'om_blank', msg_type: 'text', create_time: '100', body: { content: JSON.stringify({ text: '   ' }) }, sender: { id: 'ou_a', sender_type: 'user' } }];
+      });
+      const ds = makeDs({ worker: null });
+      const click = event();
+      (click.action.value as any).follow_up = followUpToken;
+      const result = await handleCardAction(click, depsWith(ds), LARK_APP_ID);
+
+      expect(result?.toast?.type).toBe('error');
+      expect(result?.toast?.content).toContain('503');
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+      expect(takeQuoteFollowUp(followUpToken)).toBe('请总结刚才的结论');
+    } finally {
+      if (originalImpl) listMock.mockImplementation(originalImpl);
+    }
+  });
+  it('emits truncated-unknown receipt when 120 capped messages succeeded and only the 121st HAS-MORE probe failed', async () => {
+    const client = await import('../src/im/lark/client.js');
+    const { QUOTE_TRANSCRIPT_MAX_MESSAGES } = await import('../src/services/quote-transcript.js');
+    const listMock = vi.mocked(client.listMessagesByThreadId);
+    const originalImpl = listMock.getMockImplementation();
+    try {
+      listMock.mockImplementationOnce(async (_app, _tid, _limit, opts: any) => {
+        opts?.partialRecovery?.recordGap({
+          partial: true,
+          failedPage: 4,
+          pagesFetched: 3,
+          retainedCount: QUOTE_TRANSCRIPT_MAX_MESSAGES,
+          reason: 'Request failed with status code 503',
+          httpStatus: 503,
+          retryable: true,
+        }, new Error('503'));
+        return Array.from({ length: QUOTE_TRANSCRIPT_MAX_MESSAGES }, (_, i) => ({
+          message_id: `om_cap_${i}`,
+          msg_type: 'text',
+          create_time: String(100 + i),
+          body: { content: JSON.stringify({ text: `msg ${i}` }) },
+          sender: { id: 'ou_a', sender_type: 'user' },
+        }));
+      });
+      const ds = makeDs({ worker: null });
+      const deps = depsWith(ds);
+      const replySpy = vi.mocked(deps.sessionReply);
+      await handleCardAction(event(), deps, LARK_APP_ID);
+
+      expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+      const injectedPrompt = rememberLastCliInputMock.mock.calls[0]?.[1] as string;
+      expect(injectedPrompt).toContain('truncated="tail"');
+      expect(injectedPrompt).not.toContain('truncated="partial"');
+      const receipt = replySpy.mock.calls[0]?.[1] as string;
+      expect(receipt).toContain(String(QUOTE_TRANSCRIPT_MAX_MESSAGES));
+      expect(receipt).not.toContain('/quote');
+      expect(receipt).not.toContain(`共 ${QUOTE_TRANSCRIPT_MAX_MESSAGES} 条`);
+    } finally {
+      if (originalImpl) listMock.mockImplementation(originalImpl);
+    }
+  });
+  it('preserves the parked follow-up token when worker injection is refused mid-operation (accepted === false)', async () => {
+    const { stashQuoteFollowUp, takeQuoteFollowUp } = await import('../src/services/quote-topic-picker.js');
+    const followUpToken = stashQuoteFollowUp('请帮我提炼行动项');
+    const ds = makeDs({ worker: { killed: false } as any });
+    ds.lastScreenStatus = 'idle';
+    sendWorkerInputMock.mockReturnValueOnce(false);
+    const click = event();
+    (click.action.value as any).follow_up = followUpToken;
+
+    const refused = await handleCardAction(click, depsWith(ds), LARK_APP_ID);
+    expect(refused?.toast?.type).toBe('error');
+    // Follow-up token must survive so retry still carries the user's question.
+    expect(takeQuoteFollowUp(followUpToken)).toBe('请帮我提炼行动项');
+  });
   it.each([['live', { killed: false }], ['cold', null]] as const)(
     'moves the「下一步」row from the previous turn\'s card to the quote turn (%s worker)', async (_kind, worker) => {
       const ds = makeDs({ worker: worker as any });

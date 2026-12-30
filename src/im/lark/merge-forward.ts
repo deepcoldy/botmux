@@ -1,4 +1,6 @@
 import { getMessageDetail } from './client.js';
+import type { LarkRequestOptions } from './lark-get.js';
+import { isAbortCancellationError } from './message-list-recovery.js';
 import {
   parseApiMessage,
   extractResources,
@@ -227,15 +229,19 @@ export async function fetchMergeForwardItems(
   rootMessageId: string,
   initialDetail?: { items?: any[] },
   initialDetailFormat?: InitialDetailFormat,
+  requestOptions?: LarkRequestOptions,
 ): Promise<any[]> {
+  requestOptions?.signal?.throwIfAborted();
   let detail: any = Array.isArray(initialDetail?.items)
     && initialDetail.items.some(item => item?.message_id === rootMessageId) ? initialDetail : undefined;
   let detailIsFormatA = false;
   if (!detail) try {
-    detail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: true });
+    detail = await getMessageDetail(larkAppId, rootMessageId, { ...requestOptions, userCardContent: true });
   } catch (err) {
+    if (isAbortCancellationError(err, requestOptions?.signal)) throw err;
     logger.debug(`[merge_forward] userCardContent:true failed for ${rootMessageId}, falling back to false: ${describeAxiosErr(err)}`);
-    detail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false });
+    requestOptions?.signal?.throwIfAborted();
+    detail = await getMessageDetail(larkAppId, rootMessageId, { ...requestOptions, userCardContent: false });
     detailIsFormatA = true;
   } else if (initialDetailFormat === 'A') {
     // The caller already fetched Format A (e.g. the `botmux quoted` true→false
@@ -265,8 +271,9 @@ export async function fetchMergeForwardItems(
   // the false fallback above already was Format A, so it never fetches twice.
   let formatACardLinks: Map<string, unknown> | undefined;
   if (!detailIsFormatA && interactiveItems.some((m: any) => !cardLinkOf(m.body?.content))) {
+    requestOptions?.signal?.throwIfAborted();
     try {
-      const formatADetail = await getMessageDetail(larkAppId, rootMessageId, { userCardContent: false });
+      const formatADetail = await getMessageDetail(larkAppId, rootMessageId, { ...requestOptions, userCardContent: false });
       formatACardLinks = new Map<string, unknown>();
       for (const item of formatADetail?.items ?? []) {
         if (item?.msg_type !== 'interactive' || typeof item.message_id !== 'string') continue;
@@ -274,6 +281,7 @@ export async function fetchMergeForwardItems(
         if (link) formatACardLinks.set(item.message_id, link);
       }
     } catch (err) {
+      if (isAbortCancellationError(err, requestOptions?.signal)) throw err;
       logger.debug(`[merge_forward] card_link parent read failed for ${rootMessageId}: ${describeAxiosErr(err)}`);
     }
   }
@@ -282,8 +290,9 @@ export async function fetchMergeForwardItems(
     interactiveItems
       .filter((m: any) => cardContentHasUpgradeFallback(m.body?.content ?? ''))
       .map(async (m: any) => {
+        requestOptions?.signal?.throwIfAborted();
         try {
-          const real = await getMessageDetail(larkAppId, m.message_id, { userCardContent: true });
+          const real = await getMessageDetail(larkAppId, m.message_id, { ...requestOptions, userCardContent: true });
           const realItem = real?.items?.[0];
           const content = realItem?.body?.content;
           if (content && !isPureCardUpgradeFallback(content)) {
@@ -295,6 +304,7 @@ export async function fetchMergeForwardItems(
             if (mergedMentions) m.mentions = mergedMentions;
           }
         } catch (err) {
+          if (isAbortCancellationError(err, requestOptions?.signal)) throw err;
           logger.debug(`[merge_forward] per-sub card refetch failed for ${m.message_id}: ${describeAxiosErr(err)}`);
         }
       }),
@@ -349,8 +359,9 @@ export async function buildForwardedTree(
   maxDepth: number,
   initialDetail?: { items?: any[] },
   initialDetailFormat?: InitialDetailFormat,
+  requestOptions?: LarkRequestOptions,
 ): Promise<{ nodes: ForwardedNode[]; extraResources: MessageResource[] }> {
-  const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail, initialDetailFormat);
+  const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail, initialDetailFormat, requestOptions);
   const mentionNames = buildHistoryMentionNames(larkAppId, allItems);
   const extraResources: MessageResource[] = [];
   const resourcesByKey = new Map<string, MessageResource & { fallbackMessageIds: string[] }>();
@@ -437,15 +448,17 @@ export async function expandMergeForward(
   numberer = createImgNumberer(),
   initialDetail?: { items?: any[] },
   initialDetailFormat?: InitialDetailFormat,
+  requestOptions?: LarkRequestOptions,
 ): Promise<{ extraResources: MessageResource[] }> {
   const MAX_DEPTH = 5;
   try {
-    const { nodes, extraResources } = await buildForwardedTree(larkAppId, messageId, numberer, MAX_DEPTH, initialDetail, initialDetailFormat);
+    const { nodes, extraResources } = await buildForwardedTree(larkAppId, messageId, numberer, MAX_DEPTH, initialDetail, initialDetailFormat, requestOptions);
     if (nodes.length === 0) return { extraResources };
     parsed.content = renderForwardedXml(nodes);
     parsed.msgType = 'merge_forward_expanded';
     return { extraResources };
   } catch (err) {
+    if (isAbortCancellationError(err, requestOptions?.signal)) throw err;
     logger.warn(`Failed to expand merge_forward ${messageId}: ${describeAxiosErr(err)}`);
     return { extraResources: [] };
   }

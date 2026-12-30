@@ -18372,7 +18372,13 @@ describe('im.message.receive_v1 — /summary command', () => {
     await capturedHandlers['im.message.receive_v1'](event);
     await flushEventWork();
 
-    expect(mockListThreadMessages).toHaveBeenCalledWith(MY_APP_ID, 'chat-topic-summary-incremental', 'topic-root-summary', 0);
+    expect(mockListThreadMessages).toHaveBeenCalledWith(
+      MY_APP_ID,
+      'chat-topic-summary-incremental',
+      'topic-root-summary',
+      0,
+      expect.objectContaining({ partialRecovery: expect.any(Object) }),
+    );
     const ctx = handlers.handleNewTopic.mock.calls[0][1] as any;
     expect(ctx.promptOverride).toContain('window="since-last-summary"');
     expect(ctx.promptOverride).toContain('话题里本轮新增讨论');

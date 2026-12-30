@@ -377,6 +377,69 @@ describe('renderQuoteTranscript', () => {
     const r = renderQuoteTranscript([textMsg({ id: 'om_1', text: '   ' })], '空话题');
     expect(r.rendered).toBe(0);
   });
+
+  it('marks partial-read gaps honestly, deduplicates overlapping ids, and never claims completeness', () => {
+    const partial = renderQuoteTranscript(
+      [
+        textMsg({ id: 'om_2', text: '较近一条', sender: 'A', createTime: 200 }),
+        textMsg({ id: 'om_2', text: '重复副本', sender: 'A', createTime: 200 }),
+        textMsg({ id: 'om_3', text: '最新一条', sender: 'B', createTime: 300 }),
+      ],
+      '长话题',
+      undefined,
+      false,
+      undefined,
+      {
+        partial: true,
+        failedPage: 2,
+        pagesFetched: 1,
+        retainedCount: 2,
+        reason: 'Request failed with status code 503',
+        errorCode: 99991500,
+        httpStatus: 503,
+        retryable: true,
+      },
+    );
+    expect(partial.partial).toBe(true);
+    expect(partial.totalUnknown).toBe(true);
+    expect(partial.rendered).toBe(2);
+    expect(partial.text).toContain('truncated="partial"');
+    expect(partial.text).toContain('第 2 页');
+    expect(partial.text).toContain('/quote');
+    expect(partial.text).not.toContain('已全部包含');
+    expect(partial.text).toContain('较近一条');
+    expect(partial.text).toContain('最新一条');
+    expect(partial.text).not.toContain('重复副本');
+  });
+
+  it('reports cap truncation with unknown total (not retryable partial gap) when all 120 capped messages were fetched and only the 121st probe page failed', () => {
+    const fullCap = Array.from({ length: QUOTE_TRANSCRIPT_MAX_MESSAGES }, (_, i) =>
+      textMsg({ id: `om_cap_${i + 1}`, text: `消息 ${i + 1}`, sender: 'A', createTime: 100 + i }),
+    );
+    const res = renderQuoteTranscript(
+      fullCap,
+      '120条长话题',
+      undefined,
+      false,
+      undefined,
+      {
+        partial: true,
+        failedPage: 4,
+        pagesFetched: 3,
+        retainedCount: QUOTE_TRANSCRIPT_MAX_MESSAGES,
+        reason: 'Request failed with status code 503',
+        httpStatus: 503,
+        retryable: true,
+      },
+    );
+    expect(res.partial).toBe(false);
+    expect(res.totalUnknown).toBe(true);
+    expect(res.rendered).toBe(QUOTE_TRANSCRIPT_MAX_MESSAGES);
+    expect(res.text).toContain('truncated="tail"');
+    expect(res.text).toContain(`超过 ${QUOTE_TRANSCRIPT_MAX_MESSAGES} 条`);
+    expect(res.text).not.toContain('truncated="partial"');
+    expect(res.text).not.toContain('重新执行 /quote');
+  });
 });
 
 describe('quote follow-up parking', () => {

@@ -250,6 +250,15 @@ export function stashQuoteFollowUp(text: string): string {
   return token;
 }
 
+/** Read a parked follow-up without consuming it so retries after a failed read
+ *  or rejected injection still keep the user's original question. */
+export function peekQuoteFollowUp(token: string | undefined): string | undefined {
+  if (!token) return undefined;
+  const now = Date.now();
+  sweepExpiredFollowUps(now);
+  return pendingFollowUps.get(token)?.text;
+}
+
 /** Retrieve and consume a parked follow-up. Returns undefined when the token
  *  is unknown or expired — callers fall back to two-round mode. */
 export function takeQuoteFollowUp(token: string | undefined): string | undefined {

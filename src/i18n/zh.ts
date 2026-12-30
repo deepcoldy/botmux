@@ -729,6 +729,7 @@ export const messages: Record<string, string> = {
   'cmd.quote.injected_truncated': '📖 已把话题「{title}」读进本会话：共 {total} 条，因长度限制只放入最近 {count} 条（较早的 {dropped} 条未包含）。',
   // 取数本身被上限截断时用这条：真实总条数拿不到，绝不能报一个由取数上限推出的数字。
   'cmd.quote.injected_truncated_unknown': '📖 已把话题「{title}」读进本会话：该话题超过 {count} 条，只放入了最近 {count} 条，更早的未包含（更早的条数未知）。',
+  'cmd.quote.injected_partial': '📖 已把话题「{title}」已取到的最近 {count} 条消息读进本会话（拉取更早消息页时失败，更早历史存在缺口；可稍后重新执行 /quote 补读）。',
 
   // ─── /relay picker card (pull mode) ─────────────────────────────────────
   'card.relay.title': '📋 选择要接力到本群的会话',

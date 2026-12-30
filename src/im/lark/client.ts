@@ -81,6 +81,14 @@ import { observeSessionHistoryLive } from '../../dashboard/session-history-live-
 // by every onboarding / allowedUsers write path) can use the same no-body GET
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
+import {
+  buildMessageListPartialGap,
+  isAbortCancellationError,
+  isRecoverableLaterPageError,
+  runBoundedOptionalRead,
+  type MessageListPartialRecovery,
+  type RecoverableMessageListOptions,
+} from './message-list-recovery.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
 import { sessionHistoryThreadIdCache } from './session-history-thread-cache.js';
 import { assertExistingAncestorWithinRoot, assertWithinRoot, prepareRealAttachmentRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
@@ -4125,7 +4133,10 @@ export async function resolveAllowedUsers(larkAppId: string, raw: string[]): Pro
  *  by-root_id fallback scan can't see the 话题 either, since its replies carry
  *  `thread_id` but no `root_id` pointing at the missing root). */
 export async function listMessagesByThreadId(
-  larkAppId: string, threadId: string, pageSize: number = 50, options?: LarkRequestOptions,
+  larkAppId: string,
+  threadId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions & { expectedChatId?: string },
 ): Promise<any[]> {
   return listByThread(getBotClient(larkAppId), threadId, pageSize, options);
 }
@@ -4181,13 +4192,25 @@ export async function dispatchConsentCardAvailable(appId: string, chatId: string
     && ['app', 'bot'].includes(item.sender.sender_type);
 }
 
-export async function listThreadMessages(larkAppId: string, chatId: string, rootMessageId: string, pageSize: number = 50): Promise<any[]> {
-  return (await listThreadMessagesWithContext(larkAppId, chatId, rootMessageId, pageSize)).messages;
+export async function listThreadMessages(
+  larkAppId: string,
+  chatId: string,
+  rootMessageId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<any[]> {
+  return (await listThreadMessagesWithContext(larkAppId, chatId, rootMessageId, pageSize, options)).messages;
 }
 
 /** Preserve whether membership was proved by a native thread container. A
  * root-only chat scan also matches ordinary quoted replies, so is not proof. */
-export async function listThreadMessagesWithContext(larkAppId: string, chatId: string, rootMessageId: string, pageSize: number = 50): Promise<{
+export async function listThreadMessagesWithContext(
+  larkAppId: string,
+  chatId: string,
+  rootMessageId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<{
   messages: any[];
   threadId?: string;
   verifiedThread: boolean;
@@ -4196,23 +4219,52 @@ export async function listThreadMessagesWithContext(larkAppId: string, chatId: s
 
   // Resolve the thread_id (omt_xxx) from a known thread reply.
   // container_id_type="thread" is faster and more reliable than scanning the whole chat.
-  const threadId = await resolveThreadId(c, rootMessageId);
+  const threadId = await resolveThreadId(c, rootMessageId, chatId, options);
 
   if (threadId) {
-    return { messages: await listByThread(c, threadId, pageSize), threadId, verifiedThread: true };
+    return {
+      messages: await listByThread(c, threadId, pageSize, { ...options, expectedChatId: chatId }),
+      threadId,
+      verifiedThread: true,
+    };
   }
   // Fallback: scan chat messages and filter by root_id
-  return { messages: await listByChatFilter(c, chatId, rootMessageId, pageSize), verifiedThread: false };
+  return { messages: await listByChatFilter(c, chatId, rootMessageId, pageSize, options), verifiedThread: false };
 }
 
 /** Get the thread_id (omt_xxx) from the root message via message.get. */
-async function resolveThreadId(c: any, rootMessageId: string): Promise<string | undefined> {
-  try {
-    const res = await larkGet(c, `/open-apis/im/v1/messages/${encodeURIComponent(rootMessageId)}`);
+async function resolveThreadId(
+  c: any,
+  rootMessageId: string,
+  expectedChatId?: string,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<string | undefined> {
+  options?.signal?.throwIfAborted();
+  const rootTimeout = options?.rootResolveTimeoutMs ?? options?.timeoutMs;
+  const fetchRoot = async (signal?: AbortSignal): Promise<string | undefined> => {
+    const res = await larkGet(
+      c,
+      `/open-apis/im/v1/messages/${encodeURIComponent(rootMessageId)}`,
+      {},
+      { ...(rootTimeout ? { timeoutMs: rootTimeout } : {}), ...(signal ? { signal } : {}) },
+    );
+    options?.signal?.throwIfAborted();
     if (res.code === 0) {
-      return res.data?.items?.[0]?.thread_id;
+      const item = res.data?.items?.[0];
+      if (expectedChatId && typeof item?.chat_id === 'string' && item.chat_id && item.chat_id !== expectedChatId) {
+        throw new Error(`Thread root message ${rootMessageId} belongs to a different chat`);
+      }
+      return item?.thread_id;
     }
-  } catch {
+    return undefined;
+  };
+  try {
+    return rootTimeout || options?.signal
+      ? await runBoundedOptionalRead(fetchRoot, rootTimeout, 'resolve topic thread_id', options?.signal)
+      : await fetchRoot();
+  } catch (err) {
+    if (isAbortCancellationError(err, options?.signal)) throw err;
+    if (err instanceof Error && err.message.includes('belongs to a different chat')) throw err;
     // Ignore — fallback to chat scan
   }
   return undefined;
@@ -4236,6 +4288,8 @@ interface MessagePageScan {
   requireCompletePages?: boolean;
   containerType: 'thread' | 'chat';
   containerId: string;
+  /** Optional chat boundary check: rows carrying a different explicit `chat_id` fail closed. */
+  expectedChatId?: string;
   /** page_size sent on every request (already within the API max of 50). */
   pageSize: number;
   /** `Failed to <errorAction>: …` text of the thrown {@link LarkApiError}. Differs
@@ -4251,6 +4305,10 @@ interface MessagePageScan {
   endTimeMs?: number;
   /** Awaited before every page request (e.g. a caller-side request pacer). */
   beforePage?: () => Promise<void>;
+  /** Opt-in partial-read recovery; disabled whenever `requireCompletePages` is true. */
+  partialRecovery?: MessageListPartialRecovery;
+  /** Returns the caller's current retained message count; recovery requires > 0. */
+  retainedCount?: () => number;
 }
 
 /**
@@ -4266,10 +4324,32 @@ interface MessagePageScan {
  * paying for the next one).
  */
 async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerator<any[], void, void> {
+  const MAX_RECOVERY_EMPTY_PAGES = 8;
   let pageToken: string | undefined;
+  let pageIndex = 0;
+  let consecutiveEmptyPages = 0;
+  const recovery = scan.requireCompletePages ? undefined : scan.partialRecovery;
   const visited = scan.requireCompletePages ? new Set<string>() : undefined;
+  const seenRecoveryTokens = recovery ? new Set<string>() : undefined;
   do {
     scan.signal?.throwIfAborted();
+    if (seenRecoveryTokens && pageToken) {
+      if (seenRecoveryTokens.has(pageToken)) {
+        const loopErr = new Error('Repeated message page token');
+        const retained = scan.retainedCount?.() ?? 0;
+        if (pageIndex > 0 && retained > 0) {
+          recovery!.recordGap(buildMessageListPartialGap({
+            failedPage: pageIndex + 1,
+            pagesFetched: pageIndex,
+            retainedCount: retained,
+            error: loopErr,
+          }), loopErr);
+          return;
+        }
+        throw loopErr;
+      }
+      seenRecoveryTokens.add(pageToken);
+    }
     if (scan.beforePage) {
       await scan.beforePage();
       scan.signal?.throwIfAborted();
@@ -4280,31 +4360,98 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
       ...(Number.isFinite(scan.endTimeMs)
         ? { end_time: String(Math.ceil((scan.endTimeMs as number) / 1000)) } : {}),
     } : {};
-    const res = await larkGet(c, '/open-apis/im/v1/messages', {
-      container_id_type: scan.containerType,
-      container_id: scan.containerId,
-      ...timeBounds,
-      page_size: scan.pageSize,
-      sort_type: 'ByCreateTimeDesc',
-      with_sender_name: 'true',
-      ...(pageToken ? { page_token: pageToken } : {}),
-    }, { timeoutMs: scan.timeoutMs, signal: scan.signal });
-    scan.signal?.throwIfAborted();
-
-    if (res.code !== 0) {
-      throw larkApiError(scan.errorAction, res);
+    let res: any;
+    try {
+      res = await larkGet(c, '/open-apis/im/v1/messages', {
+        container_id_type: scan.containerType,
+        container_id: scan.containerId,
+        ...timeBounds,
+        page_size: scan.pageSize,
+        sort_type: 'ByCreateTimeDesc',
+        with_sender_name: 'true',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      }, { timeoutMs: scan.timeoutMs, signal: scan.signal });
+      scan.signal?.throwIfAborted();
+      if (res.code !== 0) {
+        throw larkApiError(scan.errorAction, res);
+      }
+    } catch (err) {
+      const retained = scan.retainedCount?.() ?? 0;
+      if (recovery && pageIndex > 0 && retained > 0 && isRecoverableLaterPageError(err, scan.signal)) {
+        recovery.recordGap(buildMessageListPartialGap({
+          failedPage: pageIndex + 1,
+          pagesFetched: pageIndex,
+          retainedCount: retained,
+          error: err,
+        }), err);
+        return;
+      }
+      throw err;
     }
 
-    pageToken = res.data?.page_token;
+    const rawNextToken = typeof res.data?.page_token === 'string' && res.data.page_token.length > 0
+      ? res.data.page_token
+      : undefined;
     if (visited) {
-      if (!Array.isArray(res.data?.items) || (res.data.has_more && !pageToken)
-          || (pageToken && (visited.has(pageToken) || !res.data.items.length))) throw new Error('Incomplete message page');
-      if (pageToken) visited.add(pageToken);
+      if (!Array.isArray(res.data?.items) || (res.data.has_more && !rawNextToken)
+          || (rawNextToken && (visited.has(rawNextToken) || !res.data.items.length))) throw new Error('Incomplete message page');
+      if (rawNextToken) visited.add(rawNextToken);
+    }
+    pageToken = recovery
+      ? (res.data?.has_more === false ? undefined : rawNextToken)
+      : res.data?.page_token;
+
+    const rawItems: any[] = res.data?.items ?? [];
+    for (const item of rawItems) {
+      if (!item || typeof item !== 'object') continue;
+      if (scan.expectedChatId && typeof item.chat_id === 'string' && item.chat_id && item.chat_id !== scan.expectedChatId) {
+        throw new Error(`Message ${typeof item.message_id === 'string' ? item.message_id : '(unknown)'} belongs to a different chat`);
+      }
+      if (scan.containerType === 'thread' && typeof item.thread_id === 'string' && item.thread_id && item.thread_id !== scan.containerId) {
+        throw new Error(`Message ${typeof item.message_id === 'string' ? item.message_id : '(unknown)'} belongs to a different thread`);
+      }
     }
     const protection = new ProtectedResultStore(config.session.dataDir);
-    yield (res.data?.items ?? []).map((item: unknown) => protection.redactMessage(
+    yield rawItems.map((item: unknown) => protection.redactMessage(
       item, scan.containerType === 'chat' ? scan.containerId : undefined,
     ));
+    pageIndex += 1;
+
+    if (recovery) {
+      if (res.data?.has_more === true && !pageToken) {
+        const missingTokenErr = new Error('Incomplete message page: missing page_token while has_more=true');
+        const retained = scan.retainedCount?.() ?? 0;
+        if (retained > 0) {
+          recovery.recordGap(buildMessageListPartialGap({
+            failedPage: pageIndex + 1,
+            pagesFetched: pageIndex,
+            retainedCount: retained,
+            error: missingTokenErr,
+          }), missingTokenErr);
+          return;
+        }
+        throw missingTokenErr;
+      }
+      if (rawItems.length === 0 && pageToken) {
+        consecutiveEmptyPages += 1;
+        if (consecutiveEmptyPages >= MAX_RECOVERY_EMPTY_PAGES) {
+          const emptyLoopErr = new Error('Incomplete message page: too many consecutive empty pages');
+          const retained = scan.retainedCount?.() ?? 0;
+          if (retained > 0) {
+            recovery.recordGap(buildMessageListPartialGap({
+              failedPage: pageIndex + 1,
+              pagesFetched: pageIndex,
+              retainedCount: retained,
+              error: emptyLoopErr,
+            }), emptyLoopErr);
+            return;
+          }
+          throw emptyLoopErr;
+        }
+      } else if (rawItems.length > 0) {
+        consecutiveEmptyPages = 0;
+      }
+    }
   } while (pageToken);
 }
 
@@ -4313,19 +4460,33 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
  *  {@link listByThread} and {@link listChatMessages}. */
 async function listContainerTail(
   c: any,
-  scan: Omit<MessagePageScan, 'pageSize'>,
+  scan: Omit<MessagePageScan, 'pageSize' | 'retainedCount'>,
   pageSize: number,
 ): Promise<any[]> {
+  scan.partialRecovery?.reset();
   const allMessages: any[] = [];
+  const seenIds = scan.partialRecovery ? new Set<string>() : undefined;
   const unlimited = wantsUnlimitedMessages(pageSize);
 
-  for await (const items of iterateMessagePages(c, { ...scan, pageSize: messageListRequestPageSize(pageSize) })) {
-    allMessages.push(...items);
+  for await (const items of iterateMessagePages(c, {
+    ...scan,
+    pageSize: messageListRequestPageSize(pageSize),
+    retainedCount: () => allMessages.length,
+  })) {
+    for (const item of items) {
+      if (seenIds && typeof item?.message_id === 'string' && item.message_id.length > 0) {
+        if (seenIds.has(item.message_id)) continue;
+        seenIds.add(item.message_id);
+      }
+      allMessages.push(item);
+    }
     if (!unlimited && allMessages.length >= pageSize) break;
   }
 
   // Cap to pageSize newest, then reverse to chronological for the caller.
-  return (unlimited ? allMessages : allMessages.slice(0, pageSize)).reverse();
+  const result = (unlimited ? allMessages : allMessages.slice(0, pageSize)).reverse();
+  if (scan.partialRecovery?.gap) scan.partialRecovery.updateRetainedCount(result.length);
+  return result;
 }
 
 /** List thread-container messages, most-recent first but returned chronologically
@@ -4336,10 +4497,23 @@ async function listContainerTail(
  *  to come back as its oldest N here while the chat-scope sibling returned its
  *  newest N — and the two ends are indistinguishable downstream, because both
  *  are N real messages in chronological order. */
-async function listByThread(c: any, threadId: string, pageSize: number, options?: LarkRequestOptions): Promise<any[]> {
+async function listByThread(
+  c: any,
+  threadId: string,
+  pageSize: number,
+  options?: LarkRequestOptions & RecoverableMessageListOptions & { expectedChatId?: string },
+): Promise<any[]> {
   return listContainerTail(
     c,
-    { ...options, containerType: 'thread', containerId: threadId, errorAction: 'list thread messages' },
+    {
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
+      partialRecovery: options?.partialRecovery,
+      expectedChatId: options?.expectedChatId,
+      containerType: 'thread',
+      containerId: threadId,
+      errorAction: 'list thread messages',
+    },
     pageSize,
   );
 }
@@ -4351,11 +4525,22 @@ async function listByThread(c: any, threadId: string, pageSize: number, options?
  *  not its head — that's the context the caller wants. The caller controls
  *  how much history they get via `pageSize`. */
 export async function listChatMessages(
-  larkAppId: string, chatId: string, pageSize: number = 50,
+  larkAppId: string,
+  chatId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
 ): Promise<any[]> {
   return listContainerTail(
     getBotClient(larkAppId),
-    { containerType: 'chat', containerId: chatId, errorAction: 'list chat messages' },
+    {
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
+      partialRecovery: options?.partialRecovery,
+      expectedChatId: chatId,
+      containerType: 'chat',
+      containerId: chatId,
+      errorAction: 'list chat messages',
+    },
     pageSize,
   );
 }
@@ -4621,6 +4806,8 @@ export interface ChatMessageScanOptions {
   endTimeMs?: number;
   /** Awaited before every page request; lets a caller pace a large scan. */
   beforePage?: () => Promise<void>;
+  /** Opt-in partial-read recovery (ignored when `requireCompletePages` is true). */
+  partialRecovery?: MessageListPartialRecovery;
 }
 
 /** Scan chat-container messages newest -> oldest until the caller's stop
@@ -4630,21 +4817,30 @@ export async function listChatMessagesUntil(
   chatId: string,
   options: ChatMessageScanOptions = {},
 ): Promise<any[]> {
+  options.partialRecovery?.reset();
   const c = getBotClient(larkAppId);
   const allMessages: any[] = [];
+  const seenIds = options.partialRecovery ? new Set<string>() : undefined;
   const rawPageSize = Number.isFinite(options.pageSize) ? Math.floor(options.pageSize as number) : LARK_MESSAGE_LIST_MAX_PAGE;
   const pageSize = Math.min(Math.max(rawPageSize, 1), LARK_MESSAGE_LIST_MAX_PAGE);
 
   for await (const items of iterateMessagePages(c, {
-    containerType: options.threadId ? 'thread' : 'chat', containerId: options.threadId ?? chatId, pageSize, errorAction: 'list chat messages',
+    containerType: options.threadId ? 'thread' : 'chat', containerId: options.threadId ?? chatId,
+    expectedChatId: chatId, pageSize, errorAction: 'list chat messages',
     requireCompletePages: options.requireCompletePages,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
     startTimeMs: options.startTimeMs,
     endTimeMs: options.endTimeMs,
     beforePage: options.beforePage,
+    partialRecovery: options.partialRecovery,
+    retainedCount: () => allMessages.length,
   })) {
     for (const item of items) {
+      if (seenIds && typeof item?.message_id === 'string' && item.message_id.length > 0) {
+        if (seenIds.has(item.message_id)) continue;
+        seenIds.add(item.message_id);
+      }
       allMessages.push(item);
       if (options.stopAfter?.(item, allMessages.length)) {
         return allMessages.reverse();
@@ -4652,10 +4848,12 @@ export async function listChatMessagesUntil(
     }
   }
 
-  return allMessages.reverse();
+  const result = allMessages.reverse();
+  if (options.partialRecovery?.gap) options.partialRecovery.updateRetainedCount(result.length);
+  return result;
 }
 
-export interface AmbientChatMessageOptions {
+export interface AmbientChatMessageOptions extends LarkRequestOptions, RecoverableMessageListOptions {
   /**
    * Exclude messages at/after this timestamp (Lark create_time, milliseconds as
    * a string). Used by `/t` thread sessions to fetch the chat tail that existed
@@ -4669,15 +4867,14 @@ export interface AmbientChatMessageOptions {
   scanLimit?: number;
 }
 
-export function filterAmbientChatMessages(
+function filterAmbientChatMessagesUnbounded(
   messages: any[],
-  pageSize: number,
   options: Pick<AmbientChatMessageOptions, 'beforeCreateTime' | 'excludeRootMessageId'> = {},
 ): any[] {
   const beforeMs = options.beforeCreateTime ? Number(options.beforeCreateTime) : undefined;
   const root = options.excludeRootMessageId;
 
-  const filtered = messages.filter((m: any) => {
+  return messages.filter((m: any) => {
     if (root && (m.message_id === root || m.root_id === root)) return false;
     if (Number.isFinite(beforeMs)) {
       const createdMs = Number(m.create_time);
@@ -4687,7 +4884,14 @@ export function filterAmbientChatMessages(
     }
     return true;
   });
+}
 
+export function filterAmbientChatMessages(
+  messages: any[],
+  pageSize: number,
+  options: Pick<AmbientChatMessageOptions, 'beforeCreateTime' | 'excludeRootMessageId'> = {},
+): any[] {
+  const filtered = filterAmbientChatMessagesUnbounded(messages, options);
   return filtered.slice(Math.max(0, filtered.length - pageSize));
 }
 
@@ -4706,20 +4910,60 @@ export async function listAmbientChatMessages(
   options: AmbientChatMessageOptions = {},
 ): Promise<any[]> {
   const scanLimit = Math.max(pageSize, options.scanLimit ?? Math.min(Math.max(pageSize * 4, 50), 200));
-  const raw = await listChatMessages(larkAppId, chatId, scanLimit);
-  return filterAmbientChatMessages(raw, pageSize, options);
+  const raw = await listChatMessages(larkAppId, chatId, scanLimit, {
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+    partialRecovery: options.partialRecovery,
+  });
+  const matching = filterAmbientChatMessagesUnbounded(raw, options);
+  const filtered = matching.slice(Math.max(0, matching.length - pageSize));
+  if (options.partialRecovery?.gap) {
+    if (filtered.length === 0) {
+      const cause = options.partialRecovery.error ?? new Error(options.partialRecovery.gap.reason);
+      options.partialRecovery.reset();
+      throw cause;
+    }
+    if (pageSize > 0 && matching.length >= pageSize) {
+      // Earlier pages are strictly older than the newest `pageSize` matching
+      // ambient messages already collected, so the requested tail is complete.
+      options.partialRecovery.reset();
+    } else {
+      options.partialRecovery.updateRetainedCount(filtered.length);
+    }
+  }
+  return filtered;
 }
 
 /** Fallback: scan chat messages and filter by root_id. */
-async function listByChatFilter(c: any, chatId: string, rootMessageId: string, pageSize: number): Promise<any[]> {
+async function listByChatFilter(
+  c: any,
+  chatId: string,
+  rootMessageId: string,
+  pageSize: number,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<any[]> {
+  options?.partialRecovery?.reset();
   const allMessages: any[] = [];
+  const seenIds = options?.partialRecovery ? new Set<string>() : undefined;
   const unlimited = wantsUnlimitedMessages(pageSize);
 
   for await (const items of iterateMessagePages(c, {
-    containerType: 'chat', containerId: chatId, pageSize: messageListRequestPageSize(pageSize), errorAction: 'list messages',
+    containerType: 'chat',
+    containerId: chatId,
+    expectedChatId: chatId,
+    pageSize: messageListRequestPageSize(pageSize),
+    errorAction: 'list messages',
+    timeoutMs: options?.timeoutMs,
+    signal: options?.signal,
+    partialRecovery: options?.partialRecovery,
+    retainedCount: () => allMessages.length,
   })) {
     for (const item of items) {
       if (item.message_id === rootMessageId || item.root_id === rootMessageId) {
+        if (seenIds && typeof item?.message_id === 'string' && item.message_id.length > 0) {
+          if (seenIds.has(item.message_id)) continue;
+          seenIds.add(item.message_id);
+        }
         allMessages.push(item);
       }
     }
@@ -4742,7 +4986,9 @@ async function listByChatFilter(c: any, chatId: string, rootMessageId: string, p
   // `slice(negative)` counts from the end, dropping the OLDEST messages
   // instead. Without the guard this trades a rare bug for a common one.
   // Same idiom as `filterAmbientChatMessages` above.
-  return unlimited ? allMessages : allMessages.slice(Math.max(0, allMessages.length - pageSize));
+  const result = unlimited ? allMessages : allMessages.slice(Math.max(0, allMessages.length - pageSize));
+  if (options?.partialRecovery?.gap) options.partialRecovery.updateRetainedCount(result.length);
+  return result;
 }
 
 /**
