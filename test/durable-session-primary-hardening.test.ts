@@ -19,6 +19,9 @@ import {
 import type { DurableLarkMessageClaim } from '../src/services/durable-inbox-shadow.js';
 import type { DurableLarkSessionControlClaim } from '../src/services/durable-lark-session-control.js';
 import type { EffortTaskConfirmation } from '../src/services/codex-effort-task-state.js';
+import { createDurableLarkCanonicalDispatch } from '../src/services/durable-lark-canonical-dispatch.js';
+import { appendDurablePrimaryInputCommit } from '../src/services/durable-primary-turn-admission.js';
+import { clearRecoveredRemoteTurnMarker } from '../src/services/failed-turn-retry.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import {
   admitDurableLarkSession,
@@ -1156,6 +1159,72 @@ describe('durable-session-primary hardening', () => {
             expect(saved.openTodos).toEqual(expected.openTodos);
             expect(saved.activeTurnOwners).toEqual(expected.activeTurnOwners);
             expect(saved.lastFailedTurn).toEqual(expected.lastFailedTurn);
+          } finally {
+            await facade.stop();
+            await store.close();
+          }
+        });
+      },
+    );
+
+    it.each(['newer', 'resolved', 'older', 'same-time-other', 'invalid-time', 'stale-marker', 'older-ordinary'] as const)(
+      'reconciles %s failure evidence on canonical dispatch from an older remote generation',
+      async mode => {
+        await withSqliteTempDir('botmux-admission-failure-', async dir => {
+          const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'));
+          const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+          try {
+            const failure = remoteFields(5).lastFailedTurn;
+            const seed = makeSession({ backendType: 'remote-runner', remoteBackendState: remote, lastFailedTurn: failure });
+            if (mode === 'stale-marker' || mode === 'older-ordinary') clearRecoveredRemoteTurnMarker(seed);
+            await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: seed });
+            const msg = makeMessage('om_new');
+            const times = {
+              newer: '2026-10-05T00:03:00.000Z',
+              older: '2026-10-05T00:01:00.000Z',
+              'older-ordinary': '2026-10-05T00:01:00.000Z',
+              'same-time-other': failure.failedAt,
+              'invalid-time': 'not-a-time',
+            };
+            const ordinary = mode === 'resolved' || mode === 'stale-marker'
+              ? undefined : { ...failure, turnId: 'local', recoveredRemoteTurn: undefined, failedAt: times[mode] };
+            const local = makeSession({
+              backendType: 'remote-runner', remoteBackendState: stale, lastFailedTurn: ordinary ?? { ...failure },
+            });
+            const dispatch = createDurableLarkCanonicalDispatch({
+              facade, store,
+              handle: async () => {
+                const commit = appendDurablePrimaryInputCommit([], {
+                  turnId: msg.messageId, workerGeneration: 1, committedAt: '2026-10-05T00:04:00.000Z',
+                }, 64);
+                if (mode === 'resolved') expect(clearRecoveredRemoteTurnMarker(local)).toBe(true);
+                local.durablePrimaryInputCommits = commit.history;
+                return { kind: 'admitted', session: local };
+              },
+            });
+            const result = await dispatch(msg, {
+              claim: {
+                event: { eventId: msg.eventId, partitionKey: msg.partitionKey, payload: {}, visibleAt: 1, createdAt: 1 },
+                workerId: 'worker', claimEpoch: 1, claimUntil: 60_000, attempts: 1,
+              },
+              signal: new AbortController().signal,
+            });
+            expect(result.kind).toBe('committed');
+            const saved = parseDurablePrimarySessionRecord((await store.readSession(key))!).session;
+            expect(saved.remoteBackendState).toEqual(remote);
+            expect(saved.durablePrimaryInputCommits?.map(item => item.turnId)).toEqual(['om_new']);
+            expect(saved.lastFailedTurn).toEqual(
+              mode === 'resolved' || mode === 'newer' ? local.lastFailedTurn : seed.lastFailedTurn,
+            );
+            if (mode === 'resolved') {
+              // A late incomplete checkpoint cannot erase the /retry record after the orphan bit clears.
+              await checkpointDurableLarkSession({
+                facade, message: makeMessage('om_late'),
+                session: makeSession({ backendType: 'remote-runner', remoteBackendState: stale }),
+              });
+              expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session.lastFailedTurn)
+                .toEqual(local.lastFailedTurn);
+            }
           } finally {
             await facade.stop();
             await store.close();

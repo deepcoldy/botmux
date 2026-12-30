@@ -1,4 +1,4 @@
-import type { Session } from '../types.js';
+import type { FailedTurnRecord, Session } from '../types.js';
 import { sessionKey, storedRuntimeSessionAnchorId } from '../core/types.js';
 import type {
   CommitControlOperationCanonicalResult,
@@ -21,6 +21,7 @@ import {
   durableLarkAdmissionReceipt,
   type DurableLarkAdmissionReceipt,
 } from './durable-lark-admission.js';
+import { ownersWithNewProviderCommit } from './durable-primary-turn-admission.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 
 export const DURABLE_PRIMARY_SESSION_VERSION = 1 as const;
@@ -129,6 +130,33 @@ function preserveContractCheckpoint(current: Session, next: Session): Session {
     sessionLifecycle: saved.session.lifecycle, status: saved.session.lifecycle === 'closed' ? 'closed' : 'active' };
 }
 
+function sameFailure(a: FailedTurnRecord, b: FailedTurnRecord): boolean {
+  return a.turnId === b.turnId && a.failedAt === b.failedAt;
+}
+
+function newerFailure(incoming: FailedTurnRecord, saved: FailedTurnRecord): boolean {
+  const after = Date.parse(incoming.failedAt);
+  const before = Date.parse(saved.failedAt);
+  return Number.isFinite(after) && Number.isFinite(before) && after > before;
+}
+
+/** A rejected remote binding cannot introduce or resurrect orphan evidence.
+ * A provider commit may still resolve this exact failure or report a newer
+ * ordinary failure. Omission alone cannot prove resolution on a stale write. */
+function failureOnRemoteConflict(
+  saved: Session['lastFailedTurn'], incoming: Session['lastFailedTurn'],
+): Session['lastFailedTurn'] {
+  if (incoming?.recoveredRemoteTurn) return saved;
+  if (!saved) return incoming;
+  if (!incoming) return saved;
+  if (sameFailure(incoming, saved)) {
+    if (!saved.recoveredRemoteTurn) return incoming;
+    const { recoveredRemoteTurn: _resolved, ...failure } = saved;
+    return failure;
+  }
+  return newerFailure(incoming, saved) ? incoming : saved;
+}
+
 // A worker can bind an id for the first time in the current generation.
 // A replacement or explicit retirement must advance the generation.
 function conflictsWithRemoteBinding(current: Session, next: Session): boolean {
@@ -138,7 +166,7 @@ function conflictsWithRemoteBinding(current: Session, next: Session): boolean {
     && incoming.remoteSessionId !== prior.remoteSessionId;
 }
 
-function preserveRemoteBackendLineage(current: Session, next: Session): Session {
+function preserveRemoteBackendLineage(current: Session, next: Session, admissionTurnId?: string): Session {
   if (current.sessionId !== next.sessionId || !current.remoteBackendState) return next;
   const prior = current.remoteBackendState.generation;
   if (typeof prior !== 'number' || !Number.isFinite(prior)) return next;
@@ -150,21 +178,20 @@ function preserveRemoteBackendLineage(current: Session, next: Session): Session 
   // Keep the same remote-owned fields together as commitDurableLarkRemoteSnapshot.
   // Missing values on either side matter: an old snapshot must neither erase
   // current recovery data nor resurrect a turn the current owner has cleared.
-  const keepFailure = current.lastFailedTurn?.recoveredRemoteTurn || next.lastFailedTurn?.recoveredRemoteTurn;
   return {
     ...next,
     remoteBackendState: current.remoteBackendState,
     remoteRunnerUsage: current.remoteRunnerUsage,
     openTodos: current.openTodos,
-    activeTurnOwners: current.activeTurnOwners,
-    lastFailedTurn: keepFailure ? current.lastFailedTurn : next.lastFailedTurn,
+    activeTurnOwners: ownersWithNewProviderCommit(current, next, admissionTurnId),
+    lastFailedTurn: failureOnRemoteConflict(current.lastFailedTurn, next.lastFailedTurn),
   };
 }
 
 /** Full local snapshots can lag both independently committed checkpoints.
  * Retiring a remote session advances its generation, so its cleared state wins. */
-function preserveSessionCheckpoints(current: Session, next: Session): Session {
-  return preserveRemoteBackendLineage(current, preserveContractCheckpoint(current, next));
+function preserveSessionCheckpoints(current: Session, next: Session, admissionTurnId?: string): Session {
+  return preserveRemoteBackendLineage(current, preserveContractCheckpoint(current, next), admissionTurnId);
 }
 
 const DURABLE_PRIMARY_INPUT_COMMIT_LIMIT = 64;
@@ -540,6 +567,7 @@ function mergePrimaryProjection(
         const mergedSession = preserveSessionCheckpoints(
           parsed.session,
           mergeEffortTaskConfirmations(parsed.session, nextSession),
+          next.admission.messageId,
         );
         const admittedSession = settleCurrentAdmissionConfirmation(
           mergedSession,
@@ -807,17 +835,8 @@ export async function commitDurableLarkRemoteSnapshot(input: {
       const canonicalFailed = parsed.session.lastFailedTurn;
       const localFailed = local.lastFailedTurn;
       if (localFailed?.recoveredRemoteTurn) {
-        const localTs = Date.parse(localFailed.failedAt);
-        const canonicalTs = canonicalFailed ? Date.parse(canonicalFailed.failedAt) : Number.NaN;
-        const localIsStrictlyNewer = !!canonicalFailed
-          && Number.isFinite(localTs)
-          && Number.isFinite(canonicalTs)
-          && localTs > canonicalTs;
-        const sameStillRecovered = !!canonicalFailed
-          && localFailed.turnId === canonicalFailed.turnId
-          && localFailed.failedAt === canonicalFailed.failedAt
-          && canonicalFailed.recoveredRemoteTurn === true;
-        if (!canonicalFailed || localIsStrictlyNewer || sameStillRecovered) {
+        if (!canonicalFailed || newerFailure(localFailed, canonicalFailed)
+          || (canonicalFailed.recoveredRemoteTurn && sameFailure(localFailed, canonicalFailed))) {
           session.lastFailedTurn = localFailed;
         }
       } else if (canonicalFailed?.recoveredRemoteTurn) {
@@ -826,16 +845,7 @@ export async function commitDurableLarkRemoteSnapshot(input: {
         // record from the authoritative owner clears the stale stranded marker;
         // an older or same-millisecond unrelated local record cannot overwrite
         // canonical evidence.
-        const sameRecord = !!localFailed
-          && localFailed.turnId === canonicalFailed.turnId
-          && localFailed.failedAt === canonicalFailed.failedAt;
-        const localTs = localFailed ? Date.parse(localFailed.failedAt) : Number.NaN;
-        const canonicalTs = Date.parse(canonicalFailed.failedAt);
-        const localIsNewer = !!localFailed
-          && Number.isFinite(localTs)
-          && Number.isFinite(canonicalTs)
-          && localTs > canonicalTs;
-        if (!localFailed || sameRecord || localIsNewer) {
+        if (!localFailed || sameFailure(localFailed, canonicalFailed) || newerFailure(localFailed, canonicalFailed)) {
           if (localFailed) session.lastFailedTurn = localFailed;
           else delete session.lastFailedTurn;
         }
@@ -1045,7 +1055,8 @@ export async function checkpointDurableLarkSession(input: {
     // Preserve the exact admission/control envelope, including legacy optional
     // fields. Only this frozen Session snapshot belongs to the checkpoint.
     const value = mergeEffortTaskConfirmations(parsed.session, nextSession);
-    return { ...object(current.value)!, session: cloneSession(preserveSessionCheckpoints(parsed.session, value)) } as DurableJson;
+    const saved = preserveSessionCheckpoints(parsed.session, value, input.message.messageId);
+    return { ...object(current.value)!, session: cloneSession(saved) } as DurableJson;
   });
   input.assertCurrent?.();
   if (written.kind !== 'written' && written.kind !== 'unchanged') return written;

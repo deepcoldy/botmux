@@ -7,6 +7,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Session } from '../src/types.js';
+import type { DaemonSession } from '../src/core/types.js';
+import {
+  appendDurablePrimaryInputCommit, rememberRemoteActiveTurnOwner, restoreRemoteActiveTurnOwner,
+  settleRemoteActiveTurnOwner,
+} from '../src/services/durable-primary-turn-admission.js';
 import type {
   DurableInboxStore,
   DurableOutboxStore,
@@ -24,6 +29,7 @@ import { startDurableInboxPrimaryConsumer } from '../src/services/durable-inbox-
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import {
   admitDurableLarkSession,
+  commitDurableLarkRemoteSnapshot,
   parseDurablePrimarySessionRecord,
 } from '../src/services/durable-session-primary.js';
 
@@ -110,6 +116,72 @@ function fakeStore() {
 }
 
 describe('durable Lark canonical dispatch', () => {
+  it.each(['admission', 'checkpoint', 'no-proof'] as const)(
+    'carries only the newly committed owner across stale remote lineage (%s)', async path => {
+      mkdirSync(join(homedir(), 'temp'), { recursive: true });
+      const root = mkdtempSync(join(homedir(), 'temp', 'canonical-turn-owner-'));
+      const store = new SqliteDurableCoordinationStore(join(root, 'coordination.db'));
+      const facade = createDurableSessionFacade({ store, ownerId: 'canonical-turn-owner' });
+      const read = async () => parseDurablePrimarySessionRecord((await store.readSession('om_root::cli_test'))!).session;
+      const caller = { requestUserOpenId: 'ou_user', requestLarkAppId: 'cli_test', senderType: 'user' as const };
+      const remote = { version: 1, provider: 'demo', generation: 5, remoteSessionId: 'rs-5' } as const;
+      const previous = { turnId: 'om_previous', caller, recordedAtMs: 10 };
+      const proof = (turnId: string) => ({
+        version: 1 as const, turnId, workerGeneration: 7, committedAt: '2026-10-05T00:01:00.000Z',
+      });
+      const active = { turnId: message().messageId, caller, userPrompt: 'new task' };
+      try {
+        await admitDurableLarkSession({
+          facade,
+          message: { ...message(), eventId: 'im.message.receive_v1:cli_test:om_previous', messageId: 'om_previous' },
+          session: session({ backendType: 'remote-runner', remoteBackendState: remote, activeTurnOwners: [previous] }),
+        });
+        const local = session({
+          backendType: 'remote-runner', remoteBackendState: { ...remote, generation: 2, remoteSessionId: 'rs-2' },
+          activeTurnOwners: [{ ...previous, turnId: 'om_stale' }],
+          durablePrimaryInputCommits: [proof('om_stale')],
+        });
+        const dispatch = createDurableLarkCanonicalDispatch({
+          facade, store,
+          handle: async (msg, context) => {
+            const ds = { session: local, larkAppId: msg.larkAppId, activeInteractiveTurn: active } as DaemonSession;
+            if (path !== 'no-proof') {
+              local.durablePrimaryInputCommits = appendDurablePrimaryInputCommit(
+                local.durablePrimaryInputCommits!, proof(msg.messageId), 64,
+              ).history;
+            }
+            expect(rememberRemoteActiveTurnOwner(ds, msg.messageId, 20)).toBe(true);
+            if (path === 'checkpoint') await context.checkpointPreAdmissionSession(local);
+            return { kind: 'admitted', session: local };
+          },
+        });
+        const submit = () => dispatch(message(), { claim: claim(), signal: new AbortController().signal });
+        expect((await submit()).kind).toBe('committed');
+        const saved = await read();
+        expect(saved.remoteBackendState).toEqual(remote);
+        if (path === 'no-proof') {
+          expect(saved.activeTurnOwners).toEqual([previous]);
+          return;
+        }
+        expect(saved.durablePrimaryInputCommits).toContainEqual(proof(active.turnId));
+        expect(saved.activeTurnOwners).toEqual([previous, { ...active, recordedAtMs: 20 }]);
+        const restored = { session: saved, larkAppId: 'cli_test' } as DaemonSession;
+        expect(restoreRemoteActiveTurnOwner(restored, active.turnId)).toBe(true);
+        expect(restored.activeInteractiveTurn).toEqual(active);
+
+        // The worker settles while an old owner still has the first admission snapshot.
+        expect(settleRemoteActiveTurnOwner(restored, { turnId: active.turnId, status: 'completed' })).toBe(true);
+        expect((await commitDurableLarkRemoteSnapshot({ facade, session: saved })).kind).toBe('committed');
+        expect((await submit()).kind).toBe('committed');
+        expect((await read()).activeTurnOwners).toEqual([previous]);
+      } finally {
+        await facade.stop();
+        await store.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('retains a pre-admission checkpoint when the task still needs an Inbox retry', async () => {
     const { store, records } = fakeStore();
     const facade = createDurableSessionFacade({ store, ownerId: 'canonical-checkpoint' });

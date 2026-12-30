@@ -26,6 +26,8 @@ export function tryDurableTakeover(
   return admit();
 }
 
+const REMOTE_ACTIVE_TURN_OWNER_LIMIT = 16;
+
 /** Persist only host-authenticated authority for a provider-committed turn.
  * The recovered-turn gate additionally requires the exact current commit proof,
  * so this record alone never authorizes execution. */
@@ -46,8 +48,26 @@ export function rememberRemoteActiveTurnOwner(
   ds.session.activeTurnOwners = [
     ...(ds.session.activeTurnOwners ?? []).filter(owner => owner.turnId !== active.turnId),
     entry,
-  ].slice(-16);
+  ].slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
   return true;
+}
+
+/**
+ * A stale remote snapshot can still carry a new provider commit for the
+ * exact input being admitted. Import only that input's owner, never the old
+ * ledger. Replaying a proof must not restore an owner retired at terminal.
+ */
+export function ownersWithNewProviderCommit(
+  current: Session, next: Session, turnId?: string,
+): Session['activeTurnOwners'] {
+  const saved = current.activeTurnOwners;
+  if (!turnId || saved?.some(owner => owner.turnId === turnId)
+    || current.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)
+    || !next.durablePrimaryInputCommits?.some(proof => proof.turnId === turnId)) return saved;
+  const owner = next.activeTurnOwners?.find(entry => entry.turnId === turnId);
+  if (!owner || !current.larkAppId || owner.caller?.requestLarkAppId !== current.larkAppId
+    || (owner.controller && owner.controller.requestLarkAppId !== current.larkAppId)) return saved;
+  return [...(saved ?? []), owner].slice(-REMOTE_ACTIVE_TURN_OWNER_LIMIT);
 }
 
 /** Restore authority only for the exact provider-owned turn being recovered.
