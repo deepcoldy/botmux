@@ -1,6 +1,7 @@
 // A background task often settles after the turn that launched it has ended (a
 // scheduled turn never retains its authority). The isolated hook then has no
 // capability to present, and refusing it loses the completion notice for good.
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,7 @@ import { BackgroundTurnAuthorityHold } from '../src/core/background-turn-authori
 import * as attestation from '../src/core/current-actor-attestation.js';
 import { resetOriginAuthRefusalLogCache, setIpcAuthSecret, startIpcServer } from '../src/core/dashboard-ipc-server.js';
 import { readProcStart } from '../src/core/loopback-peer-process.js';
+import { noteManagedTurnPublication } from '../src/core/managed-turn-epoch.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { NATIVE_WAKE_CLAIM_RETRY_MS, NATIVE_WAKE_SYNC_WAIT_MS } from '../src/services/claude-native-wake.js';
 import { fingerprintPromptText, prefixOf, writePromptContext } from '../src/services/prompt-context-store.js';
@@ -42,7 +44,9 @@ beforeEach(async () => {
   ds = {
     session: { sessionId: SID, status: 'active', cliId: 'claude-code' },
     chatId: 'oc_wake', larkAppId: 'cli_wake', workerGeneration: 1, managedTurnOrigin: undefined,
-    localProcessAttestation: { workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
+    localProcessAttestation: {
+      workerGeneration: 1, cliPid: process.pid, cliProcStart: start, nativeWakeOwnerlessFence: true,
+    },
     worker: Object.assign(worker, { pid: process.pid, connected: true, killed: false, send }),
   };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => (id === SID ? ds : undefined));
@@ -92,6 +96,12 @@ function memberOfSession(proven: boolean, duringLookup?: () => void): void {
   vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockImplementation(() => (proven ? ds : null));
 }
 
+function publishLiveTurn(turn = LIVE): void {
+  noteManagedTurnPublication(ds, turn);
+  ds.managedTurnOrigin = turn;
+}
+const newWakeRequestId = (): string => randomBytes(16).toString('hex');
+
 function installRealWorkerHandler(live = true) {
   const authority = new ActiveTurnAuthority();
   if (live) {
@@ -139,10 +149,8 @@ it('accepts a session that retains only its anonymous policy residue', async () 
 
 it('accepts the exact policy residue produced by an ownerless wake revocation', async () => {
   ds.managedTurnOrigin = { capability: 'c'.repeat(64), policyCapability: 'session-policy' };
-  ds.managedTurnOriginContractOrder = { workerGeneration: 1, highestSequence: 1, publications: new Map() };
   memberOfSession(true);
   send.mockImplementation((message: any) => {
-    ds.managedTurnOriginContractOrder.highestSequence = 2;
     ds.managedTurnOrigin = { capability: 'd'.repeat(64), policyCapability: 'session-policy' };
     worker.emit('message', {
       type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked',
@@ -151,15 +159,16 @@ it('accepts the exact policy residue produced by an ownerless wake revocation', 
   expect(await claim()).toEqual({ status: 200, body: { ok: true } });
 });
 
-it('rejects a revoked ownerless wake with an unrelated callerless residue', async () => {
+it('accepts ordinary ACK completion after an anonymous capability rotation with no live turn', async () => {
+  ds.managedTurnOrigin = { capability: 'c'.repeat(64), policyCapability: 'session-policy' };
   memberOfSession(true);
   send.mockImplementation((message: any) => {
     ds.managedTurnOrigin = { capability: 'z'.repeat(64), policyCapability: 'session-policy' };
     worker.emit('message', {
-      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked',
+      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
     });
   });
-  expect(await claim()).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(await claim()).toEqual({ status: 200, body: { ok: true } });
 });
 
 it('refuses a caller outside the session process tree', async () => {
@@ -168,23 +177,31 @@ it('refuses a caller outside the session process tree', async () => {
   expect(send).not.toHaveBeenCalled();
 });
 
+it('refuses ownerless admission before send when the worker has not advertised its fence', async () => {
+  delete ds.localProcessAttestation.nativeWakeOwnerlessFence;
+  memberOfSession(true);
+  expect(await claim()).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unavailable' } });
+  expect(attestation.resolveLoopbackPeerProcesses).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
 it('never accepts process membership in place of a live turn capability', async () => {
-  ds.managedTurnOrigin = LIVE;
+  publishLiveTurn();
   memberOfSession(true);
   expect((await claim()).status).toBe(403);
   expect(send).not.toHaveBeenCalled();
 });
 
 it('refuses when a turn goes live during the peer lookup', async () => {
-  memberOfSession(true, () => { ds.managedTurnOrigin = LIVE; });
-  expect((await claim()).status).toBe(403);
+  memberOfSession(true, () => { publishLiveTurn(); });
+  expect(await claim()).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
   expect(send).not.toHaveBeenCalled();
 });
 
 it('refuses when a turn goes live during the worker round trip', async () => {
   memberOfSession(true);
   send.mockImplementation((message: any) => {
-    ds.managedTurnOrigin = LIVE;
+    publishLiveTurn();
     worker.emit('message', {
       type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'revoked',
     });
@@ -220,7 +237,7 @@ it('rejects an ownerless-live-ownerless ABA through the worker fence, not a late
   memberOfSession(true);
   const real = installRealWorkerHandler();
   send.mockImplementation((message: any) => {
-    ds.managedTurnOrigin = LIVE;
+    publishLiveTurn();
     void real.handleMessage(message);
     ds.managedTurnOrigin = undefined;
   });
@@ -235,16 +252,18 @@ it('rechecks a queued ownerless wake before its actual send', async () => {
   const real = installRealWorkerHandler(false);
   send.mockImplementation(() => undefined); // Hold the first ACK so the second wake queues.
   const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
-  const firstPending = claim(true, { requestId: '1'.repeat(32), deadlineAt });
+  const firstRequestId = newWakeRequestId();
+  const secondRequestId = newWakeRequestId();
+  const firstPending = claim(true, { requestId: firstRequestId, deadlineAt });
   await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-  const secondPending = claim(true, { requestId: '2'.repeat(32), deadlineAt });
+  const secondPending = claim(true, { requestId: secondRequestId, deadlineAt });
   await vi.waitFor(() => expect(attestation.attestSessionProcessLoopbackPeer).toHaveBeenCalledTimes(2));
   await new Promise(resolve => setTimeout(resolve, 0));
   real.authority.reserve({ turnId: LIVE.turnId });
   real.authority.markStarted({ turnId: LIVE.turnId });
-  ds.managedTurnOrigin = LIVE;
+  publishLiveTurn();
   worker.emit('message', {
-    type: 'prompt_submitted_processed', requestId: '1'.repeat(32), disposition: 'ordinary',
+    type: 'prompt_submitted_processed', requestId: firstRequestId, disposition: 'ordinary',
   });
   const [first, second] = await Promise.all([firstPending, secondPending]);
   expect(first).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
@@ -253,20 +272,48 @@ it('rechecks a queued ownerless wake before its actual send', async () => {
   expect(nativeEpisodes(real.wire)).toEqual([]);
 });
 
+it('rejects a queued ABA even when no contract-order metadata exists', async () => {
+  memberOfSession(true);
+  let holdFirst = true;
+  send.mockImplementation((message: any) => {
+    if (holdFirst) { holdFirst = false; return; }
+    worker.emit('message', {
+      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
+    });
+  });
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const firstRequestId = newWakeRequestId();
+  const secondRequestId = newWakeRequestId();
+  const firstPending = claim(true, { requestId: firstRequestId, deadlineAt });
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  const secondPending = claim(true, { requestId: secondRequestId, deadlineAt });
+  await vi.waitFor(() => expect(attestation.attestSessionProcessLoopbackPeer).toHaveBeenCalledTimes(2));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  publishLiveTurn();
+  ds.managedTurnOrigin = undefined;
+  worker.emit('message', {
+    type: 'prompt_submitted_processed', requestId: firstRequestId, disposition: 'ordinary',
+  });
+  const [first, second] = await Promise.all([firstPending, secondPending]);
+  expect(first).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(second).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 it('keeps ownerless admission on the attempt when a retry uses the new capability', async () => {
   memberOfSession(true);
   vi.useFakeTimers();
   let announceSend!: () => void;
   const firstSent = new Promise<void>(resolve => { announceSend = resolve; });
   send.mockImplementation(() => { announceSend(); });
-  const requestId = '9'.repeat(32);
+  const requestId = newWakeRequestId();
   const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
   const firstPending = claim(true, { requestId, deadlineAt });
   await firstSent;
   await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
   expect(await firstPending).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
 
-  ds.managedTurnOrigin = LIVE;
+  publishLiveTurn();
   worker.emit('message', {
     type: 'prompt_submitted_processed', requestId, disposition: 'revoked',
   });
@@ -280,28 +327,38 @@ it('rejects a live-turn retry even while the ownerless attempt is still unconfir
   let announceSend!: () => void;
   const firstSent = new Promise<void>(resolve => { announceSend = resolve; });
   send.mockImplementation(() => { announceSend(); });
-  const requestId = '8'.repeat(32);
+  const requestId = newWakeRequestId();
   const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
   const firstPending = claim(true, { requestId, deadlineAt });
   await firstSent;
   expect(await firstPending).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
 
-  ds.managedTurnOrigin = LIVE;
+  publishLiveTurn();
   const retry = await claim(true, { requestId, deadlineAt, origin: LIVE });
   expect(retry).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
   expect(send).toHaveBeenCalledTimes(1);
 });
 
-it('rejects an ordinary ACK after the authenticated owner order changes', async () => {
-  ds.managedTurnOriginContractOrder = { workerGeneration: 1, highestSequence: 1, publications: new Map() };
-  memberOfSession(true);
-  send.mockImplementation((message: any) => {
-    ds.managedTurnOriginContractOrder.highestSequence = 2;
-    worker.emit('message', {
-      type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'ordinary',
-    });
+it('rejects an ownerless-live-ownerless ABA completed during peer lookup', async () => {
+  let releasePeer!: (value: any) => void;
+  let announceLookup!: () => void;
+  const peerPromise = new Promise<any>(resolve => { releasePeer = resolve; });
+  const lookup = new Promise<void>(resolve => { announceLookup = resolve; });
+  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementation(() => {
+    announceLookup();
+    return peerPromise;
   });
-  expect(await claim()).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockImplementation(() => ds);
+  const requestId = newWakeRequestId();
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const pending = claim(true, { requestId, deadlineAt });
+  await lookup;
+  publishLiveTurn();
+  ds.managedTurnOrigin = undefined;
+  releasePeer({ ok: true, peer: { pid: 4242 } });
+  const response = await pending;
+  expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(send).not.toHaveBeenCalled();
 });
 
 it('returns a retryable peer refusal instead of creating an expired attempt after a slow proof', async () => {
@@ -312,12 +369,12 @@ it('returns a retryable peer refusal instead of creating an expired attempt afte
     now.mockReturnValue(deadlineAt + 600);
     return { ok: true, peer: { pid: 4242 } } as any;
   });
-  const response = await claim(true, { requestId: 'a'.repeat(32), deadlineAt });
-  expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_peer_unconfirmed' } });
+  const response = await claim(true, { requestId: newWakeRequestId(), deadlineAt });
+  expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
   expect(send).not.toHaveBeenCalled();
 });
 
-it('times out a queued peer proof at the hook deadline without a terminal attempt', async () => {
+it('times out one peer wait inside the sync window and admits the same wake on retry', async () => {
   memberOfSession(true);
   vi.useFakeTimers();
   let announceLookup!: () => void;
@@ -326,12 +383,17 @@ it('times out a queued peer proof at the hook deadline without a terminal attemp
     announceLookup();
     return new Promise<any>(() => undefined);
   });
+  const requestId = newWakeRequestId();
   const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
-  const pending = claim(true, { requestId: 'b'.repeat(32), deadlineAt });
+  const firstPending = claim(true, { requestId, deadlineAt });
   await lookup;
-  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_CLAIM_RETRY_MS);
-  expect(await pending).toMatchObject({ status: 503, body: { error: 'native_wake_peer_unconfirmed' } });
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
+  expect(await firstPending).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
   expect(send).not.toHaveBeenCalled();
+
+  vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: true, peer: { pid: 4242 } } as any);
+  expect(await claim(true, { requestId, deadlineAt })).toEqual({ status: 200, body: { ok: true } });
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it('does not let a replacement worker inherit the peer proof', async () => {

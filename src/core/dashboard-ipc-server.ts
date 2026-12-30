@@ -357,6 +357,7 @@ import {
   type CurrentTurnPeerAttestationInput,
   type LoopbackPeerResolution,
 } from './current-actor-attestation.js';
+import { managedTurnEpochValue } from './managed-turn-epoch.js';
 import {
   PROTECTED_LOOPBACK_ATTESTATION_HEADER,
   verifyProtectedLoopbackProxyAttestation,
@@ -4884,9 +4885,9 @@ interface NativeWakeAttemptIdentity {
   /** Exact admission path, shared by every retry of this attempt. Never derive
    * this again from a later HTTP request's authentication. */
   ownerlessAdmission: boolean;
-  /** Authenticated origin sequence at admission, when the worker provides one.
-   * It fences an ownerless → live → ownerless ABA before the actual send. */
-  ownerlessOriginOrder?: { workerGeneration: number; highestSequence: number };
+  /** Daemon-local turn-bearing execution epoch captured before the request's
+   * first await. Anonymous rotations/revokes never change this value. */
+  ownerlessTurnEpoch: number;
   /** Canonical hook payload. `at` is deliberately excluded because each HTTP
    * retry gets a fresh receive timestamp. */
   fingerprint: string;
@@ -4933,31 +4934,19 @@ function isCurrentNativeWakeWorker(attempt: NativeWakeAttempt): boolean {
     && !worker.killed && worker.connected === true;
 }
 
-function snapshotOwnerlessOriginOrder(
-  ds: DaemonSession,
-): NativeWakeAttemptIdentity['ownerlessOriginOrder'] {
-  const order = ds.managedTurnOriginContractOrder;
-  return order && order.workerGeneration === ds.workerGeneration
-    ? { workerGeneration: order.workerGeneration, highestSequence: order.highestSequence }
-    : undefined;
-}
-
 function ownerlessNativeWakeHasLiveTurn(attempt: NativeWakeAttempt): boolean {
   return attempt.ownerlessAdmission && !!attempt.session.managedTurnOrigin?.turnId;
 }
 
-function ownerlessNativeWakeOrderChanged(attempt: NativeWakeAttempt): boolean {
-  if (!attempt.ownerlessAdmission || !attempt.ownerlessOriginOrder) return false;
-  const before = attempt.ownerlessOriginOrder;
-  const current = attempt.session.managedTurnOriginContractOrder;
-  return current?.workerGeneration !== before.workerGeneration
-    || current.highestSequence !== before.highestSequence;
+function ownerlessNativeWakeEpochChanged(attempt: NativeWakeAttempt): boolean {
+  return attempt.ownerlessAdmission
+    && managedTurnEpochValue(attempt.session) !== attempt.ownerlessTurnEpoch;
 }
 
 /** A queued ownerless wake must not inherit a turn that appeared after its
  * admission. The worker repeats this fence with its own authority snapshot. */
 function ownerlessNativeWakeSendBlocked(attempt: NativeWakeAttempt): boolean {
-  return ownerlessNativeWakeHasLiveTurn(attempt) || ownerlessNativeWakeOrderChanged(attempt);
+  return ownerlessNativeWakeHasLiveTurn(attempt) || ownerlessNativeWakeEpochChanged(attempt);
 }
 
 /** Send one background wake to its original worker exactly once and wait for
@@ -5090,6 +5079,7 @@ function nativeWakeTaskIds(input: unknown): string[] | undefined {
 type OwnerlessNativeWakeProof =
   | { state: 'proven'; worker: NonNullable<DaemonSession['worker']>; generation: DaemonSession['workerGeneration'] }
   | { state: 'refused' }
+  | { state: 'owner_changed' }
   | { state: 'unconfirmed' };
 
 /** A finished turn takes its capability with it, so an isolated hook has no
@@ -5098,18 +5088,20 @@ type OwnerlessNativeWakeProof =
  * caller runs inside this session's attested process tree, and let the worker
  * account for the wake. This grants nothing beyond the native-wake branch. */
 async function ownerlessNativeWakeProven(
-  req: IncomingMessage, ds: DaemonSession, sessionId: string, deadlineAt: number,
+  req: IncomingMessage, ds: DaemonSession, sessionId: string, deadlineAt: number, admissionEpoch: number,
 ): Promise<OwnerlessNativeWakeProof> {
   const remainingMs = deadlineAt - Date.now();
   if (remainingMs <= 0) return { state: 'unconfirmed' };
+  if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
+  const waitMs = Math.min(remainingMs, NATIVE_WAKE_SYNC_WAIT_MS);
   let peerResolveDetail: string | undefined;
   let proofRefusal: string | undefined;
   let window: ReturnType<typeof setTimeout> | undefined;
   try {
     const peer = await Promise.race([
       // Keep the shared scan's own budget: coalesced current-actor requests must
-      // not inherit this hook's shorter deadline. This outer wait is the native
-      // wake's absolute admission budget, including queueing behind a live pass.
+      // not inherit this hook's shorter deadline. This outer wait is one
+      // synchronous admission window inside the hook's absolute retry deadline.
       resolveLoopbackPeerProcesses({
         remoteAddress: req.socket.remoteAddress,
         remotePort: req.socket.remotePort,
@@ -5117,13 +5109,17 @@ async function ownerlessNativeWakeProven(
         onRefusal: detail => { peerResolveDetail = detail; },
       }),
       new Promise<'deadline'>(resolve => {
-        window = setTimeout(() => resolve('deadline'), remainingMs);
+        window = setTimeout(() => resolve('deadline'), waitMs);
         window.unref?.();
       }),
     ]);
     // Never create an already-expired terminal attempt after a slow proof. The
     // hook can retry this side-effect-free admission while its budget remains.
     if (peer === 'deadline' || Date.now() >= deadlineAt) return { state: 'unconfirmed' };
+    // The epoch was captured before the request's first await. A complete
+    // ownerless → live → ownerless ABA is still a successor, even when the
+    // final origin and any optional contract metadata look ownerless again.
+    if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
     const member = peer.ok ? attestSessionProcessLoopbackPeer({
       sessionId, peer: peer.peer, findSession: findActiveBySessionId,
       onRefusal: reason => { proofRefusal = reason; },
@@ -5207,8 +5203,10 @@ const CODEX_SUBMISSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-
  * fail-open。原生唤醒必须等其 worker 处理，且从不领取 IM envelope。
  */
 ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, params) => {
-  // Stamp the hook before async processing and the worker round trip.
+  // Stamp the hook and its successor epoch before any async processing.
   const at = Date.now();
+  const requestDs = findActiveBySessionId(params.sessionId);
+  const requestTurnEpoch = managedTurnEpochValue(requestDs);
   const body = await readJsonBody<{
     fingerprint?: unknown;
     prefix?: unknown;
@@ -5257,12 +5255,21 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     || (hasNativeWakeDeadlineAt && clientDeadlineAt === undefined)
     || !prefix?.startsWith('<task-notification>') || ds?.session.cliId !== 'claude-code');
   // Do not spend a host-wide process scan on malformed unauthenticated input.
-  const ownerlessProof = nativeWakeRequested && !invalidNativeWake && fingerprintValid
-    && !isTrustedHostIpcRequest(req) && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId
-    ? await ownerlessNativeWakeProven(req, ds, params.sessionId, clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS)
+  const ownerlessCandidate = nativeWakeRequested && !invalidNativeWake && fingerprintValid
+    && !isTrustedHostIpcRequest(req) && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId;
+  // Unknown fields are ignored by old workers. Without an explicit fence
+  // capability, fail before send rather than reopening the original authority bug.
+  if (ownerlessCandidate && (ds !== requestDs || ds.localProcessAttestation?.nativeWakeOwnerlessFence !== true)) {
+    return blockedNativeWake('native_wake_worker_unavailable');
+  }
+  const ownerlessProof = ownerlessCandidate && ds
+    ? await ownerlessNativeWakeProven(req, ds, params.sessionId, clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, requestTurnEpoch)
     : null;
   if (ownerlessProof?.state === 'unconfirmed') {
-    return blockedNativeWake('native_wake_peer_unconfirmed');
+    return blockedNativeWake('native_wake_worker_unconfirmed');
+  }
+  if (ownerlessProof?.state === 'owner_changed') {
+    return blockedNativeWake('native_wake_owner_changed');
   }
   const ownerlessAdmission = ownerlessProof?.state === 'proven' ? ownerlessProof : null;
   if (!ownerlessAdmission) {
@@ -5323,7 +5330,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         owner,
         ownerSnapshot: owner ? { ...owner } : undefined,
         ownerlessAdmission: ownerlessAdmission !== null,
-        ownerlessOriginOrder: ownerlessAdmission ? snapshotOwnerlessOriginOrder(ds) : undefined,
+        ownerlessTurnEpoch: requestTurnEpoch,
         ...payloadIdentity,
         // A legacy hook has no retry after its first 503. All of its work
         // expires after that response window instead of running after exit 2.
@@ -5377,15 +5384,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         && current.policyCapability === attemptOwnerSnapshot.policyCapability;
     };
     const oldOriginIsLive = (): boolean => !!attemptOwner?.turnId && exactOriginIsLive();
-    // An ownerless wake may legitimately end with the exact anonymous residue
-    // produced by its own revocation, never with an arbitrary successor state.
-    const ownerlessRevocationIsLive = (): boolean => exactOriginIsLive()
-      || isPolicyOnlyRevocationResidue(attemptDs.managedTurnOrigin, attemptOwnerSnapshot);
+    // Anonymous residue and capability rotation are not successor turns. For an
+    // ownerless attempt, only a live turn or a changed turn-bearing epoch is an
+    // authority change; exact residue object identity is not required.
+    const ownerlessAuthorityStable = (): boolean => !ownerlessNativeWakeHasLiveTurn(attempt)
+      && !ownerlessNativeWakeEpochChanged(attempt);
+    const ordinaryOriginIsLive = (): boolean => attempt.ownerlessAdmission
+      ? ownerlessAuthorityStable() : exactOriginIsLive();
     if (disposition === 'stale'
       || (disposition === 'retained' && !oldOriginIsLive())
-      || (disposition === 'ordinary' && !exactOriginIsLive())
-      || (attempt.ownerlessAdmission && disposition === 'ordinary' && ownerlessNativeWakeOrderChanged(attempt))
-      || (attempt.ownerlessAdmission && disposition === 'revoked' && !ownerlessRevocationIsLive())) {
+      || (disposition === 'ordinary' && !ordinaryOriginIsLive())
+      || (attempt.ownerlessAdmission && disposition === 'revoked' && !ownerlessAuthorityStable())) {
       return blockedNativeWake('native_wake_owner_changed');
     }
     if (disposition === 'revoked' && attemptOwner?.turnId) {

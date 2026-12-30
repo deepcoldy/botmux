@@ -3950,6 +3950,9 @@ export type WorkerToDaemonBase =
       /** Monotonic per-worker CLI spawn counter. Late attestations from an
        * older spawn are rejected by the daemon handler. */
       cliSpawnGeneration?: number;
+      /** This worker fences ownerless native wakes against its own live
+       * authority before any readiness, hold or direct-submit side effect. */
+      nativeWakeOwnerlessFence?: true;
       /** Positive local evidence for the relay created by this exact spawn. */
       nativeStatusRelayWitness?: NativeStatusRelayWitness;
       /** Per-spawn statusline generation token injected as BOTMUX_STATUSLINE_GEN

@@ -254,6 +254,9 @@ export interface DaemonSession {
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
+    /** This exact worker generation rejects ownerless native wakes before any
+     * readiness/hold/direct-submit side effect when its own authority is live. */
+    nativeWakeOwnerlessFence?: true;
   };
   /** Per-worker-generation HMAC key for the protected local-service proxy.
    * It exists only in daemon/worker memory and crosses only their private IPC. */
@@ -1651,6 +1654,9 @@ export interface DaemonSession {
      * these old descendants; the long-lived CLI root itself is the exception. */
     preexistingProcessIdentities?: string[];
   };
+  /** Daemon-local successor epoch, advanced only by a distinct turn-bearing
+   * execution publication. Anonymous rotations/revokes do not change it. */
+  managedTurnEpoch?: import('./managed-turn-epoch.js').ManagedTurnEpoch;
   /** Bounded per-worker-generation tombstone set of revoked managed-origin
    *  capabilities. Prevents an async-delayed `managed_turn_origin` from
    *  reinstalling a capability whose `managed_turn_origin_revoked` already

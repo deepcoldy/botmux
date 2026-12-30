@@ -29,10 +29,9 @@ import {
 //
 // 普通 prompt context 查找保持 fail-open。已识别的原生唤醒如果无法确认 worker
 // 完成归因，则阻断这次唤醒，避免在旧授权归属未确定时继续执行。
-/** These refusals mean "ask again": neither the worker nor the peer proof has
- * settled this wake yet, and no attempt-side effect was confirmed. Every other
- * code stays a single attempt. */
-const NATIVE_WAKE_RETRYABLE_ERRORS = ['native_wake_worker_unconfirmed', 'native_wake_peer_unconfirmed'] as const;
+/** The one refusal that means "ask again": the daemon's worker is alive and has
+ * not acknowledged this wake yet. Every other code stays a single attempt. */
+const NATIVE_WAKE_RETRYABLE_ERRORS = ['native_wake_worker_unconfirmed'] as const;
 
 export async function runUserPromptHook(): Promise<void> {
   // 5s 自限时读 stdin（见 readStdinWithTimeout）。
