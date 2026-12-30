@@ -108,9 +108,10 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * Ownership is established from the live topic panel, not the probe root
  * (whose messages Feishu virtualizes away):
  *  1. collect visible topic composers (hidden stale composers ignored);
- *  2. pair each composer with the top 「话题」 header and keep the uniquely
- *     deepest shared panel (this separates a native side panel from the
- *     background main conversation, which shares main-area geometry);
+ *  2. pair each composer with the top 「话题」 header and keep the deepest
+ *     shared panel (this separates a native side panel from the background
+ *     main conversation, which shares main-area geometry); sibling panels at
+ *     the same depth are resolved by the lowest composer, equal bottoms fail;
  *  3. only accept visible `/status` echoes inside that panel.
  * If the header/panel cannot be established (or no panel echo is mounted),
  * return '' and fail closed; there is deliberately no global echo fallback
@@ -182,11 +183,14 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
     if (titles.indexOf(titleEl) === -1) titles.push(titleEl);
   }
 
-  // Match each visible composer with each title, then keep the uniquely deepest
-  // shared panel. A background topic can retain a visible composer at the same
-  // bottom edge as the current right-side topic; rejecting that tie before title
+  // Match each visible composer with each title, then keep the deepest shared
+  // panel. A background topic can retain a visible composer at the same bottom
+  // edge as the current right-side topic; rejecting that tie before title
   // matching hides every valid reply. The background composer's LCA is the outer
   // shared main area, while the current composer's LCA is the deeper topic panel.
+  // If sibling panels tie at the same depth (each carries its own 「话题」
+  // header), the lowest composer identifies the active surface; equal bottoms
+  // and multiple composers inside one panel remain fail closed.
   const matches = [];
   for (const titleEl of titles) {
     for (const candidateComposer of composers) {
@@ -204,9 +208,37 @@ const STATUS_TOPIC_PANEL_TEXT = `((tag) => {
   if (matches.length === 0) return '';
   const deepest = Math.max(...matches.map((match) => match.depth));
   const best = matches.filter((match) => match.depth === deepest);
-  if (best.length !== 1) return '';
-  const titlePanel = best[0].panel;
-  const composer = best[0].composer;
+
+  const byPanel = new Map();
+  for (const match of best) {
+    const list = byPanel.get(match.panel);
+    if (list) {
+      if (!list.some((item) => item.composer === match.composer)) list.push(match);
+    } else {
+      byPanel.set(match.panel, [match]);
+    }
+  }
+
+  const panelGroups = [...byPanel.values()];
+  if (panelGroups.some((list) => list.length !== 1)) return '';
+
+  let titlePanel = null;
+  let composer = null;
+  if (panelGroups.length === 1) {
+    titlePanel = panelGroups[0][0].panel;
+    composer = panelGroups[0][0].composer;
+  } else {
+    // Sibling panels at equal depth each carry their own 「话题」 header;
+    // the active surface has the lowest composer, equal bottoms stay closed.
+    const ranked = panelGroups
+      .map((list) => list[0])
+      .sort((a, b) => b.composer.getBoundingClientRect().bottom
+        - a.composer.getBoundingClientRect().bottom);
+    if (ranked[0].composer.getBoundingClientRect().bottom
+      - ranked[1].composer.getBoundingClientRect().bottom < 4) return '';
+    titlePanel = ranked[0].panel;
+    composer = ranked[0].composer;
+  }
 
   const echoWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const echoes = [];
