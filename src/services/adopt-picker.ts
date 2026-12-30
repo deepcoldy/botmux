@@ -27,6 +27,8 @@ import {
 import { discoverAdoptableZellijSessions } from '../core/zellij-adopt-discovery.js';
 import { discoverAdoptableOrcaSessions } from '../core/orca-adopt-discovery.js';
 import { codexHome } from './codex-paths.js';
+import { findCodexRolloutSetByPid } from './codex-transcript.js';
+import { processOpenFilesDenial } from '../utils/process-open-files.js';
 import { enrichAdoptLiveSessions } from './adopt-live-enrich.js';
 
 export type LiveAdoptableSession = AdoptableSession | ZellijAdoptableSession | OrcaAdoptableSession;
@@ -66,10 +68,43 @@ export interface AdoptCandidates {
   liveSessionIds: Set<string>;
 }
 
-/** Build the live-pane exclusion set for disk-resume discovery. Shared by the
- *  initial collection and any later ID-precise re-query so the two cannot drift. */
+/** Result of building the live-pane exclusion set. */
+export interface LiveExclusionSet {
+  ids: Set<string>;
+  /** A Codex pane pid's open rollout table could not be proven readable
+   *  (fd enumeration unavailable or denied). An exact-ID resume must fail
+   *  closed rather than import a session that may still be live. */
+  codexEnumerationFailed: boolean;
+}
+
+/** Build the live-pane exclusion set for disk-resume discovery.
+ *
+ *  Codex exclusion is membership-based over EVERY rollout fd held by each
+ *  pane pid — top-level, internal/subagent, and ambiguous multi-top-level
+ *  tables alike — so it never depends on selecting a single top-level id
+ *  (which is undefined precisely in those ambiguous cases). Other CLIs use
+ *  their reported `sessionId`. Shared by the initial collection and any later
+ *  ID-precise re-query so the two cannot drift. */
+export function collectLiveExclusionSet(sessions: readonly LiveAdoptableSession[]): LiveExclusionSet {
+  const ids = new Set<string>();
+  let codexEnumerationFailed = false;
+  for (const session of sessions) {
+    if (session.sessionId) ids.add(session.sessionId);
+    if (session.cliId !== 'codex' || typeof session.cliPid !== 'number') continue;
+    const rolloutIds = findCodexRolloutSetByPid(session.cliPid);
+    if (rolloutIds === undefined || processOpenFilesDenial(session.cliPid)) {
+      codexEnumerationFailed = true;
+      continue;
+    }
+    for (const id of rolloutIds) ids.add(id);
+  }
+  return { ids, codexEnumerationFailed };
+}
+
+/** Back-compat id-only view; use {@link collectLiveExclusionSet} for targeted
+ *  lookups that must fail closed when Codex fd enumeration is unreadable. */
 export function collectLiveSessionIds(sessions: readonly LiveAdoptableSession[]): Set<string> {
-  return new Set(sessions.flatMap(s => (s.sessionId ? [s.sessionId] : [])));
+  return collectLiveExclusionSet(sessions).ids;
 }
 
 /** Enumerate this bot CLI's currently live adoptable panes (tmux/herdr,
@@ -141,7 +176,8 @@ export async function collectAdoptCandidates(
   // A session running in a pane is offered above as a live entry; don't list
   // its transcript again as history (resuming it would start a second CLI on
   // the same session). Excluded inside the adapter, before the resume cap.
-  const liveSessionIds = collectLiveSessionIds(sessions);
+  const liveExclusion = collectLiveExclusionSet(sessions);
+  const liveSessionIds = liveExclusion.ids;
   // Names for the live herdr entries are looked up alongside the history scan,
   // not after it, and on the final list (owned panes already excluded) so tab
   // counts match the card. It never rejects and never outlasts its budget.
@@ -150,7 +186,11 @@ export async function collectAdoptCandidates(
   // Resume needs the bot's own CLI binary, so only offer it when known.
   const resumable = botCliId
     ? options.targetId !== undefined
-      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
+      // Cannot prove the target is not live when a Codex fd table is unreadable:
+      // fail closed and let the caller reply not-found instead of duplicating.
+      ? liveExclusion.codexEnumerationFailed
+        ? []
+        : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
       : options.botEnv
         ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
         : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)

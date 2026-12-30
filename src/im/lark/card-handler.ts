@@ -5125,7 +5125,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const botCfg = getBot(ds.larkAppId).config;
-    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, collectLiveAdoptableSessions, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
+    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, collectLiveExclusionSet, collectLiveAdoptableSessions, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
 
     const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfg, ds.session);
     const historySource = codexAdoptHistorySource(botCfg, ds);
@@ -5154,17 +5154,26 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       let liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
         : undefined;
+      let liveEnumerationFailed = false;
       if (exactSupported && !snapshot && cliSessionId !== undefined) {
         const liveSessions = await collectLiveAdoptableSessions(
           botCfg.cliId, botCfg.cliRuntime?.executable, activeSessions,
         );
-        liveSessionIds = collectLiveSessionIds(liveSessions);
+        const exclusion = collectLiveExclusionSet(liveSessions);
+        liveSessionIds = exclusion.ids;
+        liveEnumerationFailed = exclusion.codexEnumerationFailed;
       }
       if (
         ds.session !== sourceSession || ds.session.status !== 'active'
         || activeSessions.get(sKey) !== ds || isSessionTransferring(ds)
       ) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
+      }
+      if (liveEnumerationFailed) {
+        // Cannot prove the target is not live (unreadable Codex fd table).
+        // Keep the card for retry instead of resume-importing a duplicate.
+        await pickerReply(t('cmd.adopt.live_check_unavailable', undefined, localeForBot(ds.larkAppId)));
+        return;
       }
       const resumable = cliSessionId === undefined ? [] : await discoverResumableSessionsForBot(
         botCfg.cliId, botCfg.cliPathOverride, activeSessions, ADOPT_RESUME_LIMIT, liveSessionIds, adoptBotEnv,

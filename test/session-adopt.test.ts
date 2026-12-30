@@ -11,7 +11,7 @@
  * Run:  pnpm vitest run test/session-adopt.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, openSync, closeSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -740,29 +740,25 @@ describe('Adopt card actions', () => {
       });
     });
 
-    it('rechecks live panes after the confirm snapshot expires before resume import', async () => {
+    async function setupExpiredConfirm(id: string, cliPid: number) {
       const { ds, deps } = setup(desktopHome);
-      const id = '019ebfca-4b59-7131-a924-000000000078';
       const day = join(desktopHome, 'sessions', '2026', '12', '29');
       mkdirSync(day, { recursive: true });
-      const file = join(day, `rollout-live-${id}.jsonl`);
+      const file = join(day, `rollout-2026-12-29T10-00-00-${id}.jsonl`);
       writeFileSync(file, [
         { type: 'session_meta', payload: { id, cwd: desktopHome } },
         { type: 'event_msg', payload: { type: 'user_message', message: 'external task live check' } },
       ].map(row => JSON.stringify(row)).join('\n') + '\n');
       utimesSync(file, 1_750_000_000, 1_750_000_000);
       const button = await confirmButton(deps, id);
-
-      // Cache expiry / daemon restart: the rendered live-id set is gone.
       const { clearAdoptCandidates } = await import('../src/services/adopt-picker.js');
       clearAdoptCandidates(await cacheKey(deps));
-
       const discovery = await import('../src/core/session-discovery.js');
       vi.mocked(discovery.discoverAdoptableSessions).mockImplementationOnce(() => [{
         source: 'tmux',
         sessionId: id,
         tmuxTarget: 'probe:0.0',
-        cliPid: 4242,
+        cliPid,
         cwd: desktopHome,
         paneCols: 80,
         paneRows: 24,
@@ -770,13 +766,37 @@ describe('Adopt card actions', () => {
         title: 'live probe',
         cliId: 'codex',
       }] as any);
+      return { ds, deps, button, file };
+    }
 
-      await handleCardAction(button, deps, APP_ID);
+    it('rechecks live panes after the confirm snapshot expires before resume import', async () => {
+      const id = '019ebfca-4b59-7131-a924-000000000078';
+      const { ds, deps, button, file } = await setupExpiredConfirm(id, process.pid);
+      const fd = openSync(file, 'r');
+      try {
+        await handleCardAction(button, deps, APP_ID);
+      } finally {
+        closeSync(fd);
+      }
 
-      // A same-id pane is live: do not resume-import a second CLI on it.
+      // A same-id pane is live (resolved through real open fds): do not resume-import.
       expect(forkWorker).not.toHaveBeenCalled();
       expect(ds.session.cliSessionId).toBeUndefined();
       expect(deps.sessionReply.mock.calls.at(-1)?.[1]).toMatch(/已被占用|already in use/i);
+    });
+
+    it('stops confirm and keeps the card when a live Codex fd table cannot be enumerated', async () => {
+      const id = '019ebfca-4b59-7131-a924-000000000079';
+      const { ds, deps, button } = await setupExpiredConfirm(id, 99_999_999);
+      vi.mocked(deleteMessage).mockClear();
+      await handleCardAction(button, deps, APP_ID);
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.session.cliSessionId).toBeUndefined();
+      expect(deps.sessionReply.mock.calls.at(-1)?.[1])
+        .toMatch(/暂时无法确认|Unable to verify/i);
+      // The stale card is retained so the user can retry after re-running /adopt.
+      expect(deleteMessage).not.toHaveBeenCalled();
     });
 
     it.each([false, true])('does not relabel an in-flight scan after clearing the override (callback=%s)', async callback => {

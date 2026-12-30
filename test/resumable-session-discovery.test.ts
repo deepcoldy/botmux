@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { findCodexRolloutByPid, readCodexLiveSessionId } from '../src/services/codex-transcript.js';
-import { collectLiveSessionIds } from '../src/services/adopt-picker.js';
+import { collectLiveExclusionSet } from '../src/services/adopt-picker.js';
 import {
   discoverClaudeFamilySessions,
   discoverRolloutSessions,
@@ -678,26 +678,73 @@ describe('discoverRolloutSessions (codex / traex)', () => {
         .toBeUndefined();
     });
 
-    it('excludes a live top-level id resolved from open fds even with a subagent rollout open', async () => {
-      const parentName = name(targetId);
-      const subagentName = name(otherId);
-      const parentPath = join(sessionsRoot, dir, parentName);
-      writeRollout(dir, parentName, records(targetId));
-      writeRollout(dir, subagentName, records(otherId, 'review helper', { source: { subagent: 'review' } }));
-      const fds = [openSync(parentPath, 'r'), openSync(join(sessionsRoot, dir, subagentName), 'r')];
+    async function openLiveCodexPid(files: Array<{ name: string; lines?: unknown[]; raw?: string }>) {
+      const fds: number[] = [];
+      for (const file of files) {
+        const path = join(sessionsRoot, dir, file.name);
+        if (file.raw !== undefined) writeFileSync(path, file.raw);
+        else writeRollout(dir, file.name, file.lines ?? records(targetId));
+        fds.push(openSync(path, 'r'));
+      }
+      return fds;
+    }
+
+    it('excludes a live pid through its full rollout set even with a subagent rollout open', async () => {
+      const fds = await openLiveCodexPid([
+        { name: name(targetId), lines: records(targetId) },
+        { name: name(otherId), lines: records(otherId, 'review helper', { source: { subagent: 'review' } }) },
+      ]);
       try {
-        // The filename-only pid resolver treats the two open rollouts as ambiguous.
         expect(findCodexRolloutByPid(process.pid)).toBeUndefined();
-        // The header-verifying resolver classifies the helper rollout and keeps the top-level id.
-        const liveId = readCodexLiveSessionId(process.pid);
-        expect(liveId).toBe(targetId);
-        // Without live exclusion the exact query still reaches the transcript.
+        expect(readCodexLiveSessionId(process.pid)).toBe(targetId);
         expect(await lookup()).toHaveLength(1);
-        const liveIds = collectLiveSessionIds([{ sessionId: liveId } as any]);
-        expect(await lookup(targetId, liveIds)).toEqual([]);
+        const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: process.pid } as any]);
+        expect(exclusion.codexEnumerationFailed).toBe(false);
+        expect(exclusion.ids.has(targetId)).toBe(true);
+        expect(await lookup(targetId, exclusion.ids)).toEqual([]);
       } finally {
         for (const fd of fds) closeSync(fd);
       }
+    });
+
+    it('excludes every id when two top-level rollouts make single-id resolution ambiguous', async () => {
+      const fds = await openLiveCodexPid([
+        { name: name(targetId), lines: records(targetId) },
+        { name: name(otherId), lines: records(otherId, 'second user task') },
+      ]);
+      try {
+        // Selecting one top-level id is intentionally impossible here.
+        expect(readCodexLiveSessionId(process.pid)).toBeUndefined();
+        const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: process.pid } as any]);
+        expect(exclusion.ids.has(targetId)).toBe(true);
+        expect(exclusion.ids.has(otherId)).toBe(true);
+        expect(await lookup(targetId, exclusion.ids)).toEqual([]);
+      } finally {
+        for (const fd of fds) closeSync(fd);
+      }
+    });
+
+    it('keeps exclusion membership for an unverified in-flight rollout header', async () => {
+      const thirdId = '019ebfca-4b59-7131-a924-440904afaff3';
+      const fds = await openLiveCodexPid([
+        { name: name(targetId), lines: records(targetId) },
+        { name: name(thirdId), raw: '{"type":"session_meta"' },
+      ]);
+      try {
+        // The incomplete header fails closed for identity selection...
+        expect(readCodexLiveSessionId(process.pid)).toBeUndefined();
+        const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: process.pid } as any]);
+        // ...but filename/fd membership still excludes the open target rollout.
+        expect(exclusion.ids.has(targetId)).toBe(true);
+        expect(await lookup(targetId, exclusion.ids)).toEqual([]);
+      } finally {
+        for (const fd of fds) closeSync(fd);
+      }
+    });
+
+    it('marks enumeration failed when a Codex pid fd table cannot be read', () => {
+      const exclusion = collectLiveExclusionSet([{ cliId: 'codex', cliPid: 99_999_999 } as any]);
+      expect(exclusion.codexEnumerationFailed).toBe(true);
     });
 
     it('does not let an equal-mtime external copy bypass a same-id rejection', async () => {
