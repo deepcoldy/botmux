@@ -212,6 +212,15 @@ function projectSlardarRunState(stdout: Buffer, query: { threadId: string; reque
     const envelope = JSON.parse(stdout.toString('utf8'));
     const data = envelope?.data;
     if (envelope?.status === 'success' && data?.thread_id === query.threadId && Array.isArray(data.messages)) {
+      // bytedcli swallows a state-fetch failure into messages: [] while the
+      // parallel run list still reports a latest run. A run is created from a
+      // human message, so an empty message list alongside a non-null run_id
+      // means message state is unproven. Never project that as a successful
+      // empty receipt: a caller that treats "no receipt" as "not sent" could
+      // create a duplicate write.
+      if (data.messages.length === 0 && typeof data.run_id === 'string' && data.run_id) {
+        throw new BytedcliBrokerError('upstream_failed');
+      }
       const runIds = new Set<string>();
       const suffix = query.requestId && `\nCAT_FOLLOW_UP_ID=${query.requestId}`;
       let latestHumanRun: unknown;

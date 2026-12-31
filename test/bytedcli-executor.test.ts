@@ -467,6 +467,41 @@ describe('bounded host business execution', () => {
     expect(s.dispatches).toHaveLength(1);
     expect(s.audit.at(-1)).toMatchObject({ dispatched: true, outcome: 'rejected', errorCode: 'upstream_failed' });
   });
+  it('fails closed when native chat state is unavailable but runs report a latest run', async () => {
+    // bytedcli 0.199.0 swallows chatGetState errors into messages: [] while the
+    // parallel chatGetRuns still returns the latest run.
+    for (const argv of [
+      ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123',
+        '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae'],
+      ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123', '--run-id', 'accepted-run'],
+    ]) {
+      const s = isolated({ run: () => ({
+        stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+          thread_id: 'thread-123', run_id: 'accepted-run', status: 'success', result: null, messages: [],
+        } })),
+        stderr: Buffer.from('private stderr'), exitCode: 0,
+      }) });
+      const result = parseBytedcliExecResponse(await s.executor.execute(s.request(parseBytedcliOperation(argv))));
+      expect(result).toMatchObject({ outcome: 'rejected', errorCode: 'upstream_failed',
+        stdoutBase64: '', stderrBase64: '' });
+      expect(s.dispatches).toHaveLength(1);
+    }
+  });
+  it('still returns empty receipts for a thread with no runs', async () => {
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+        thread_id: 'thread-123', run_id: null, status: null, result: null, messages: [],
+      } })),
+      stderr: Buffer.alloc(0), exitCode: 0,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']);
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'completed', stderrBase64: '' });
+    expect(JSON.parse(Buffer.from(result.stdoutBase64, 'base64').toString())).toEqual({
+      status: 'success', data: { thread_id: 'thread-123', follow_up_receipts: [] }, error: null,
+    });
+  });
   it('only returns a requested CAT answer when the run and message state agree', async () => {
     const query = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
       '--thread-id', 'thread-123', '--run-id', 'matching-run']);
