@@ -493,6 +493,7 @@ beforeEach(() => {
   // leak one scenario's group shape into the next.
   mockGetChatInfo.mockReset().mockResolvedValue({ userCount: 3, botCount: 1 });
   mockIsChatManager.mockReset().mockResolvedValue(false);
+  __resetEventClaimsForTest();
 });
 
 describe('im.message.receive_v1 — board topic observation', () => {
