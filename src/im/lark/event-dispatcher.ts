@@ -84,6 +84,8 @@ import * as larkClient from './client.js';
 import type { SubtopicMentionlessHandoff } from '../../services/subtopic-mentionless-handoff.js';
 import { listChats, type ChatBrief } from '../../services/groups-store.js';
 import { classifyLarkError, extractLarkErrorShape } from './error-classify.js';
+import { isAbortCancellationError } from './message-list-recovery.js';
+import { LarkCallTimeoutError } from './lark-get.js';
 import { LARK_CODE_MESSAGE_BEING_SENT, LARK_CODE_MESSAGE_INTERNAL_ERROR } from './lark-errors.js';
 import { ListenerCircuitBreaker } from '../../services/listener-circuit-breaker.js';
 import { messageListenerTaskAnchor } from '../../core/message-listener-silence.js';
@@ -8204,6 +8206,77 @@ function orderChatIdsFromCursor(larkAppId: string, chatIds: string[]): string[] 
   return [...chatIds.slice(start), ...chatIds.slice(0, start)];
 }
 
+const MESSAGE_LISTENER_POLL_TRANSIENT_RETRY_DELAY_MS = 250;
+let messageListenerPollTransientRetryDelayMs = MESSAGE_LISTENER_POLL_TRANSIENT_RETRY_DELAY_MS;
+
+export function __setMessageListenerPollTransientRetryDelayMsForTest(delayMs?: number): void {
+  messageListenerPollTransientRetryDelayMs = delayMs ?? MESSAGE_LISTENER_POLL_TRANSIENT_RETRY_DELAY_MS;
+}
+
+const TRANSIENT_LISTENER_POLL_TRANSPORT_CODES = new Set([
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ERR_SOCKET_CLOSED',
+  'UND_ERR_SOCKET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+]);
+
+const TRANSIENT_LISTENER_POLL_TRANSPORT_RE =
+  /\b(?:ECONNRESET|ECONNABORTED|EPIPE|ERR_SOCKET_CLOSED|UND_ERR_SOCKET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH)\b|socket hang up|socket disconnected|connection reset/i;
+
+/**
+ * 仅对底层瞬时传输断链（如 idle keep-alive 连接被对端 reset：`ECONNRESET` / `EPIPE` /
+ * `socket hang up`）放行一次轻量重试。
+ * 显式排除：
+ * - 调用方 abort / 超时（`AbortError`、`LarkCallTimeoutError`）——不叠加整拍请求超时；
+ * - 任意 HTTP 4xx（含 400/401/403/404/429）或飞书业务码（含频控/权限错误）——不放大限流或重试永久拒绝。
+ */
+export function isTransientListenerPollTransportError(err: unknown, signal?: AbortSignal): boolean {
+  if (isAbortCancellationError(err, signal)) return false;
+  if (err instanceof LarkCallTimeoutError) return false;
+  const shape = extractLarkErrorShape(err);
+  if (shape.larkCode !== undefined) return false;
+  if (shape.httpStatus !== undefined && shape.httpStatus >= 400 && shape.httpStatus < 500) return false;
+
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  for (let depth = 0; cur && typeof cur === 'object' && depth < 8 && !seen.has(cur); depth++) {
+    seen.add(cur);
+    if (isAbortCancellationError(cur) || cur instanceof LarkCallTimeoutError) return false;
+    const rec = cur as { code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof rec.code === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_CODES.has(rec.code.trim().toUpperCase())) {
+      return true;
+    }
+    if (typeof rec.message === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(rec.message)) {
+      return true;
+    }
+    cur = rec.cause;
+  }
+  if (typeof err === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(err)) return true;
+  return false;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function pollMessageListenersOnce(
   larkAppId: string,
   handlers: EventHandlers,
@@ -8264,22 +8337,32 @@ async function pollMessageListenersOnce(
     }
     if (progress) progress.currentChatId = chatId;
     let messages: any[];
+    const pollChatOnce = () => runWithAbortDeadline(
+      requestSignal => listChatMessagesUntil(larkAppId, chatId, {
+        pageSize: MESSAGE_LISTENER_BACKFILL_PAGE_SIZE,
+        timeoutMs: MESSAGE_LISTENER_CHAT_REQUEST_TIMEOUT_MS,
+        signal: requestSignal,
+        stopAfter: (message, seenCount) => {
+          const createdAt = messageCreateTimeMs(message);
+          return seenCount >= MESSAGE_LISTENER_BACKFILL_SCAN_LIMIT ||
+            (Number.isFinite(createdAt) && (createdAt as number) < cutoff);
+        },
+      }),
+      MESSAGE_LISTENER_CHAT_REQUEST_TIMEOUT_MS,
+      `poll chat ${chatId.substring(0, 12)}`,
+      signal,
+    );
     try {
-      messages = await runWithAbortDeadline(
-        requestSignal => listChatMessagesUntil(larkAppId, chatId, {
-          pageSize: MESSAGE_LISTENER_BACKFILL_PAGE_SIZE,
-          timeoutMs: MESSAGE_LISTENER_CHAT_REQUEST_TIMEOUT_MS,
-          signal: requestSignal,
-          stopAfter: (message, seenCount) => {
-            const createdAt = messageCreateTimeMs(message);
-            return seenCount >= MESSAGE_LISTENER_BACKFILL_SCAN_LIMIT ||
-              (Number.isFinite(createdAt) && (createdAt as number) < cutoff);
-          },
-        }),
-        MESSAGE_LISTENER_CHAT_REQUEST_TIMEOUT_MS,
-        `poll chat ${chatId.substring(0, 12)}`,
-        signal,
-      );
+      try {
+        messages = await pollChatOnce();
+      } catch (firstErr) {
+        if (signal?.aborted || !isTransientListenerPollTransportError(firstErr, signal)) {
+          throw firstErr;
+        }
+        const ok = await sleepAbortable(messageListenerPollTransientRetryDelayMs, signal);
+        if (!ok || signal?.aborted) return;
+        messages = await pollChatOnce();
+      }
       // 走到这里说明该群本拍可达（即使返回 0 条新消息）：若之前在慢探测熔断，
       // 判定 bot 已被重新拉回/权限恢复，自动回岗。
       listenerChatSucceeded(larkAppId, chatId);
