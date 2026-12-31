@@ -21059,7 +21059,11 @@ async function cmdSend(
     // own chat/topic: notify the daemon once AFTER all attachments have landed
     // so the active CoT bubble closes cleanly above the files and lazily
     // restarts below them if the agent keeps working. Strictly best-effort.
-    if (effectiveResponseKind !== 'final' && !replyingToFollowedThread && targetChatId === s.chatId) {
+    // Deferred schedule runs keep their local deferred-topic sidecar with no
+    // daemon round-trip (and their turns are silent CoT turns), so they must
+    // not emit this call.
+    if (effectiveResponseKind !== 'final' && !replyingToFollowedThread
+      && targetChatId === s.chatId && !s.deferredScheduleRun) {
       const cotRotatePort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
       if (cotRotatePort) {
         const cotRotateReason = (files.length + videoAttachments.length) > 0 ? 'multi_file_send' : 'mid_turn_send';
