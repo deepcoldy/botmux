@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -28,6 +29,27 @@ const tempDirs: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('worker source selection', () => {
+  it('honors a cwd selected after harness import, including the import.meta rewrite', () => {
+    const root = mkdtempSync(join(tmpdir(), 'worker-source-root-'));
+    tempDirs.push(root);
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src/worker.ts'), `
+      function mutationMarker() { throw new Error('MUTATION_ROOT_WAS_READ'); }
+      function sourceUrl() { return import.meta.url; }
+    `);
+    const previous = process.cwd();
+    try {
+      process.chdir(root);
+      expect(loadWorkerFunction('mutationMarker', {})).toThrow('MUTATION_ROOT_WAS_READ');
+      const expected = pathToFileURL(join(process.cwd(), 'src/worker.ts')).href;
+      expect(loadWorkerFunction<() => string>('sourceUrl', {})()).toBe(expected);
+    } finally {
+      process.chdir(previous);
+    }
+  });
 });
 
 describe('native work during initial prompt admission', () => {

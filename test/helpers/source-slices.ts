@@ -60,11 +60,6 @@ function load(path: string): LoadedModule {
   return loaded;
 }
 
-/** The module's text and AST. Read once per process: src does not change under a run. */
-export function sourceModule(path: string): SourceModule {
-  return load(path);
-}
-
 /**
  * The JavaScript `compile` produces for `key` of the module at `path`.
  *

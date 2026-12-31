@@ -350,13 +350,17 @@ const INERT_LEGACY_AGENT_ACK_PAIRER = { observe: () => [] as Array<{ taskId: str
 /** The worker's away-summary focus controller, doing nothing unless a test supplies its own. */
 const INERT_AWAY_SUMMARY_FOCUS = { request() {}, noteSuggestion() {}, beforeDaemonMessage() {}, noteRecap() {}, noteCliTurnStarted() {}, restore() {}, reset() {}, isBlurred: false, isActive: false };
 
-const WORKER_SOURCE = join(process.cwd(), 'src/worker.ts');
-
-function transpiledWorkerFunction(name: string): string {
-  return compiledSlice(WORKER_SOURCE, `function:${name}`, module => compileWorkerFunction(name, module.ast));
+// Some mutation suites chdir after their static imports. Resolve at first use,
+// not module import, and key the compiled slice by that actual source path.
+function workerSourcePath(): string {
+  return join(process.cwd(), 'src/worker.ts');
 }
 
-function compileWorkerFunction(name: string, source: ts.SourceFile): string {
+function transpiledWorkerFunction(name: string): string {
+  return compiledSlice(workerSourcePath(), `function:${name}`, module => compileWorkerFunction(name, module.ast, module.path));
+}
+
+function compileWorkerFunction(name: string, source: ts.SourceFile, sourcePath: string): string {
   const ts = typescript();
   let declaration = source.statements.find((statement): statement is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name);
@@ -383,7 +387,7 @@ function compileWorkerFunction(name: string, source: ts.SourceFile): string {
     const visit: ts.Visitor = child => {
       if (ts.isPropertyAccessExpression(child) && ts.isMetaProperty(child.expression)
         && child.expression.keywordToken === ts.SyntaxKind.ImportKeyword && child.name.text === 'url') {
-        return context.factory.createStringLiteral(pathToFileURL(WORKER_SOURCE).href);
+        return context.factory.createStringLiteral(pathToFileURL(sourcePath).href);
       }
       return ts.visitEachChild(child, visit, context);
     };
@@ -1199,7 +1203,7 @@ function compileWorkerMessageCase(name: string, source: ts.SourceFile): string {
 
 /** Execute one real IPC case without starting the worker's process listeners. */
 export function loadWorkerMessageHandler(name: string, scope: Record<string, unknown>): (message: unknown) => Promise<void> {
-  const code = compiledSlice(WORKER_SOURCE, `message:${name}`, module => compileWorkerMessageCase(name, module.ast));
+  const code = compiledSlice(workerSourcePath(), `message:${name}`, module => compileWorkerMessageCase(name, module.ast));
   const proxy = new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => {

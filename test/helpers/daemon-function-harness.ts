@@ -2,13 +2,15 @@ import { join } from 'node:path';
 import type ts from 'typescript';
 import { compiledSlice, typescript } from './source-slices.js';
 
-const DAEMON_SOURCE = join(process.cwd(), 'src/daemon.ts');
+function daemonSourcePath(): string {
+  return join(process.cwd(), 'src/daemon.ts');
+}
 
 function transpiledDaemonFunction(
   name: string,
   until?: { needle: string; returnSource: string },
 ): string {
-  return compiledSlice(DAEMON_SOURCE, `function:${JSON.stringify([name, until?.needle, until?.returnSource])}`,
+  return compiledSlice(daemonSourcePath(), `function:${JSON.stringify([name, until?.needle, until?.returnSource])}`,
     module => compileDaemonFunction(name, until, module.ast));
 }
 

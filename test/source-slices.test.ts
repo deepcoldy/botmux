@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { compiledSlice, sourceModule } from './helpers/source-slices.js';
+import { compiledSlice } from './helpers/source-slices.js';
 
 let root: string;
 let shared: string;
@@ -45,7 +45,6 @@ describe('compiled source slices', () => {
       expect(module.text).toBe(readFileSync(path, 'utf8'));
       return module.ast.statements.map(statement => (statement as { name?: { text: string } }).name?.text).join();
     })).toBe('first,second');
-    expect(sourceModule(path).ast).toBe(sourceModule(path).ast);
   });
 
   it('does not remember a compile that threw', () => {
