@@ -41366,6 +41366,17 @@ async function handleTrustedCodexAppMarker(
       rejectCodexAppControlMarker('invalid signed state');
       return false;
     }
+    // Progress only. A signed busy state names the surviving reply owner,
+    // including a steered group. Never synthesize a native input/start event.
+    if (control && state.busy && state.tracksTurn !== false && typeof payload.activeReplyTurnId === 'string'
+      && lastInitConfig?.codexAppRecoveredDispatches?.length) {
+      const owner = codexAppTurnDispatchQueue.findByTurnId(payload.activeReplyTurnId);
+      if (owner?.recovered && owner.dispatchId) {
+        send({ type: 'codex_app_progress_binding', dispatchId: owner.dispatchId, turnId: owner.turnId,
+          dispatchAttempt: owner.dispatchAttempt,
+          ...(typeof payload.activeStartedAtMs === 'number' ? { startedAtMs: payload.activeStartedAtMs } : {}) });
+      }
+    }
     // Old surviving runners omit this signed capability, so the worker
     // does not send a control record they cannot parse.
     const sideThreadId = payload.sideQuestionThreadId;

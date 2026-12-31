@@ -4252,6 +4252,7 @@ export function reactivateClosedSession(
   next.lastMessageAt = new Date().toISOString();
   next.codexAppDispatchLedger = undefined;
   next.codexAppGenerationCommits = undefined;
+  next.codexAppCotCompletions = undefined;
   next.queued = undefined;
   next.queuedPrompt = undefined;
   next.queuedCodexAppText = undefined;
