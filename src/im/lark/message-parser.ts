@@ -1156,21 +1156,38 @@ export function stripBotMentions(
   if (selfNames.size === 0) return content;
   // 同名既指本 bot 又指他人：渲染文本无法区分归属，保守保留，绝不误删/误切。
   const ambiguousNames = new Set([...selfNames].filter(name => otherNames.has(name)));
-  // 长名字优先，否则 "@Claude" 会先吃掉 "@Claude分身" / "@ClaudeHelper" 的前半截，
+  // 表格单元格会把名字中的 `|`、`\`、换行转义成 Markdown 表格形式；匹配时同时
+  // 接受原名和表格转义名，避免表格里的本 bot mention 绕过身份剥离。
+  const formToName = new Map<string, string>();
+  const ambiguousForms = new Set<string>();
+  const candidates: Array<{ form: string; name: string }> = [];
+  for (const name of new Set([...selfNames, ...otherNames])) {
+    for (const form of new Set([name, escapeCardTableCellText(name)])) {
+      const existingName = formToName.get(form);
+      if (existingName !== undefined && existingName !== name) ambiguousForms.add(form);
+      formToName.set(form, name);
+      candidates.push({ form, name });
+    }
+  }
+  // 长名优先，否则 "@Claude" 会先吃掉 "@Claude分身" / "@ClaudeHelper" 的前半截，
   // 留下孤儿（与 stripLeadingMentions 里同一条教训）。候选含他人全名，才能在
   // "@BotHelper" 处先命中更长的他人名字而不是本 bot 的 "@Bot" 前缀。
-  const alternation = [...new Set([...selfNames, ...otherNames])]
-    .sort((a, b) => b.length - a.length)
-    .map(escapeRegExp)
+  candidates.sort((a, b) => b.form.length - a.form.length);
+  const alternation = candidates
+    .map(candidate => escapeRegExp(candidate.form))
     .join('|');
   // 名字用捕获组（第 2 组），回调据此判断命中的到底是哪个全名。连同紧贴的**行内**
   // 空白一起吃掉，只在 @ 两侧都有空白时补回一个空格：句中的 "干活 @bot 继续" 不粘连，
   // 行首/行尾的 @ 不留下孤零零的空格。换行与正文缩进一个字符都不动。
   const pattern = new RegExp(`([^\\S\\r\\n]*)@(${alternation})([^\\S\\r\\n]*)`, 'g');
   return content
-    .replace(pattern, (match, before: string, name: string, after: string) => {
-      // 命中的是他人 mention，或同名歧义无法归属 → 整段原样保留（含已消费的空白）。
-      if (!selfNames.has(name) || ambiguousNames.has(name)) return match;
+    .replace(pattern, (match, before: string, matchedForm: string, after: string) => {
+      const name = formToName.get(matchedForm) ?? matchedForm;
+      // 命中的是他人 mention、同名歧义无法归属，或不同名字的转义形式发生碰撞时，
+      // 整段原样保留（含已消费的空白）。
+      if (!selfNames.has(name) || ambiguousNames.has(name) || ambiguousForms.has(matchedForm)) {
+        return match;
+      }
       return before && after ? ' ' : '';
     })
     .trim();
@@ -1548,7 +1565,7 @@ export function resolveMentions(
 
       // Pass 1: Exact matches & explicit naming
       // Matches by explicit mention_key, ID against mentionList, @all, known names / local bot registry, or explicit inner text / name attribute.
-      let exactIdMatchCount = 0;
+      let exactMatchCount = 0;
 
       for (const tag of tagMatches) {
         if (tag.id.toLowerCase() === 'all') {
@@ -1563,6 +1580,10 @@ export function resolveMentions(
             const name = keyed.name.trim();
             tag.mentionName = name;
             tag.resolved = `@${formatMentionName(name, tag.start)}`;
+            // A named mention_key is an explicit structured binding, same
+            // fail-closed evidence as an exact ID match. A nameless keyed slot
+            // only consumes a position and must not disable cross-app fallback.
+            exactMatchCount++;
             continue;
           }
           const namelessKeyed = slotByKey.get(tag.mentionKey);
@@ -1579,7 +1600,7 @@ export function resolveMentions(
             const name = exact.name.trim();
             tag.mentionName = name;
             tag.resolved = `@${formatMentionName(name, tag.start)}`;
-            exactIdMatchCount++;
+            exactMatchCount++;
             continue;
           }
         }
@@ -1610,10 +1631,13 @@ export function resolveMentions(
       }
 
       // Pass 2: Positional fallback for remaining unresolved tags
-      // ONLY in cross-app forwarding scenarios where NO tag had an exact ID match.
-      // When exactIdMatchCount > 0, the message and mentions share the same ID namespace,
-      // so any unmatched tag ID must not steal an unclaimed mention.
-      if (exactIdMatchCount === 0) {
+      // ONLY in cross-app forwarding scenarios where no tag had an explicit
+      // ID or named mention_key match.
+      // When any tag has an explicit match (ID or named mention_key), Lark's
+      // IDs are in the same namespace and any unmatched tag must not steal an
+      // unclaimed mention. Nameless keyed slots only reserve position and do
+      // not provide that evidence.
+      if (exactMatchCount === 0) {
         // Propagate resolved names across duplicate tag IDs if any sibling resolved
         for (const tag of tagMatches) {
           if (tag.resolved === undefined && !tag.boundNamelessSlot && tag.id) {
