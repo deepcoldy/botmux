@@ -34,6 +34,10 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   navigateToMessenger: async () => {},
   openChat: async () => {},
   sendMessage: async () => {},
+  openThreadForMessage: vi.fn(async () => {}),
+  openNativeTopicForMessage: vi.fn(async () => {}),
+  clickDirectStartIfPresent: vi.fn(async () => {}),
+  waitForCodexSideResponse: vi.fn(async () => {}),
   waitForStreamingCard: async () => {},
   scrollThreadToBottom: async () => {},
   waitForModelTextReply: async () => {},
@@ -60,6 +64,7 @@ vi.mock('@midscene/web/playwright', () => ({
 
 import { runFeishuScenario } from './e2e-browser/midscene-suite.js';
 import { closeAllFeishuLanes } from './e2e-browser/feishu-session.js';
+import * as helperMocks from './e2e-browser/helpers.js';
 
 function rig() {
   const context = {
@@ -95,6 +100,8 @@ beforeEach(() => {
   fake.launch.mockReset();
   fake.agents.length = 0;
   fake.closeStarted = false;
+  vi.mocked(helperMocks.openThreadForMessage).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.openNativeTopicForMessage).mockReset().mockResolvedValue(undefined);
   rig();
 });
 
@@ -110,5 +117,16 @@ describe('bot-test-factory afterAll cumulative budget', () => {
     // 20+85+25+25+26 = 181s: past the old 180s default, inside the current one.
     await vi.advanceTimersByTimeAsync(181_001);
     await expect(done).resolves.toBeUndefined();
+  });
+});
+
+describe('bot-test-factory Codex topic recovery', () => {
+  it('opens the exact native root when the virtualized topic list stays stale', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(new Error('topic entry missing'));
+    const done = runFeishuScenario('bot-codex-basic');
+    await vi.waitFor(() => expect(fake.closeStarted).toBe(true), { interval: 1 });
+    await vi.advanceTimersByTimeAsync(181_001);
+    await expect(done).resolves.toBeUndefined();
+    expect(helperMocks.openNativeTopicForMessage).toHaveBeenCalledOnce();
   });
 });
