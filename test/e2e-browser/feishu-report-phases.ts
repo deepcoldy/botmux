@@ -10,7 +10,6 @@ import {
   closeSession,
   expectedReplyMarker,
   openChat,
-  openThreadForMessage,
   scrollThreadToBottom,
   sendMessage,
   showStreamingOutput,
@@ -25,6 +24,7 @@ import {
 } from './helpers.js';
 import { publishPageVideo } from './e2e-video.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
+import { openTopicWithNativeFallback } from './topic-opening.js';
 import { MOCK_CODEX_REPLY_PREFIX } from '../helpers/mock-llm-server/marker-extractor.js';
 
 export const FEISHU_PHASE_SCENARIOS = [
@@ -220,7 +220,8 @@ export async function openAndSend(ctx: FeishuPhaseContext): Promise<{ summary: s
     await openChat(page, agent, meta.botName);
     await sendMessage(agent, msg, page);
     if (meta.kind === 'codex') {
-      await openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page });
+      // core-codex.yaml runs through this phased node, not the bot factory.
+      await openTopicWithNativeFallback(agent, page, msg);
       await clickDirectStartIfPresent(agent, page, { expectMs: 90_000 });
     }
   });
