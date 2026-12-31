@@ -5952,9 +5952,6 @@ async function prepareSubstituteModeAdmission(
       }
       if (nativeGroup) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        const ownerWithoutPrefix = ownerMatchesTarget
-          && source?.prefixedRequest !== true
-          && !externalNativePrefixAllowed;
         const nativeGroupRejected = evidence.chatType !== 'group'
             || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
             || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
@@ -5962,7 +5959,10 @@ async function prepareSubstituteModeAdmission(
             || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
             || evidence.sender.senderType !== 'user'
             || ownerIdentityConflict
-            || ownerWithoutPrefix;
+            // Every native-group sender, not only the owner, needs frozen proof
+            // of an explicit prefix. A relaxed live preference or trusted sender
+            // cannot revive a stale/replayed bare turn while it waits in queue.
+            || (source?.prefixedRequest !== true && !externalNativePrefixAllowed);
         if (nativeGroupRejected) {
           return 'personal_native_group_changed';
         }

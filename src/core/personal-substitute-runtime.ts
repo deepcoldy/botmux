@@ -558,6 +558,14 @@ export function evaluatePersonalSubstituteGate(
   if (input.chatType === 'group' && input.bridge?.nativeGroup && input.bridge.forwarded) {
     return denied('chat_not_allowed');
   }
+  // Only Bot WebSocket intake proves that the target Bot is in the group. Native
+  // polling and generic plugin bridges cannot make that proof, so their group
+  // turns always need a currently valid prefix with a non-empty prompt. Neither
+  // groupRequirePrefix=false nor trustedSenderOpenIds can relax this boundary;
+  // an explicitly empty prefix list therefore fails closed.
+  if (input.chatType === 'group' && input.bridge && !configuredPrefix?.text) {
+    return denied('prefix_required');
+  }
   // Native P2P observes ordinary owner/colleague conversations. Only an
   // authenticated plugin question can be exempt from the explicit prefix.
   if ((selfChat || humanDm || nativeOwnerDm) && !bare && !configuredPrefix?.text) return denied('prefix_required');

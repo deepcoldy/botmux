@@ -206,10 +206,19 @@ function assertOwnerSendEnabled(
         throw new SubstituteOwnerSendError('reply_target_mismatch');
       }
     }
-    // External native groups are read-only and require the live allowExternal
+    const bridgeGroup = !!bridge && source?.chatType === 'group';
+    // External bridge groups are read-only and require the live allowExternal
     // grant on every send/grant boundary; a revoked policy must stop final POST.
-    if (nativeGroup && source?.external === true && personal.allowExternal !== true) {
+    if (bridgeGroup && source?.external === true && personal.allowExternal !== true) {
       throw new SubstituteOwnerSendError('external_disabled');
+    }
+    const externalBridgePrefixAllowed = bridgeGroup && source?.externalPrefixedRequest === true
+      && source.external === true && personal.allowExternal === true;
+    // Replayed or stale bridge-group turns must not escape at the last provider
+    // boundary. Only ingress-frozen explicit-prefix proof authorizes the send;
+    // external groups additionally need the live external-chat grant above.
+    if (bridgeGroup && source?.prefixedRequest !== true && !externalBridgePrefixAllowed) {
+      throw new SubstituteOwnerSendError('inbound_changed');
     }
     if (input.ownerPolicy.transport === 'platform') {
       if (!evaluateNativeOwnerSendGate(liveNativeOwnerSendBotConfig(input.bot), 'personal_substitute_platform').allowed) {

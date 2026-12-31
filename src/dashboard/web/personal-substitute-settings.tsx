@@ -604,8 +604,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (!p || draft.allowExternal) return true;
     return (requested.dmScope === 'all_internal_human' && p.dmScope !== requested.dmScope)
       || (requested.groupScope === 'all_internal' && p.groupScope !== requested.groupScope)
-      || (p.triggerPrefixes.length > 0 && ((!requested.groupRequirePrefix && requested.groupScope !== 'disabled')
-        || (!requested.dmRequirePrefix && candidate.enableDm)
+      || (p.triggerPrefixes.length > 0 && ((!requested.dmRequirePrefix && candidate.enableDm)
         || requested.triggerPrefixes.some(prefix => !p.triggerPrefixes.includes(prefix))));
   };
   const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
@@ -1759,7 +1758,11 @@ export function PersonalSubstituteSettingsEditor(props: {
             title={tr('settings.personalSubstituteGroupPrefix')}
             checked={groupPrefixEffective}
             disabled={controlsDisabled || !hasGroupTriggerPrefixes}
-            description={hasGroupTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
+            description={!groupPrefixEffective
+              ? tr(hasGroupTriggerPrefixes
+                ? 'settings.personalSubstituteGroupPrefixOptionalHelp'
+                : 'settings.personalSubstituteGroupPrefixEmptyHelp')
+              : undefined}
             dataAction="personal-substitute-group-prefix"
             onChange={groupRequirePrefix => patch({ groupRequirePrefix })}
           />

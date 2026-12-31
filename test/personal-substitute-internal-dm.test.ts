@@ -261,7 +261,7 @@ it.each(['card', 'post', 'legacy', 'text'] as const)('sanitizes the provider-vis
 it('freezes the format and reaction source for matched prefixes and verified bare requests separately', async () => {
   const handler = vi.fn();
   const current = mode({ replyFormat: 'card', triggerPrefixes: ['ask', '/ai', '助手'],
-    groupRequirePrefix: false });
+    groupRequirePrefix: false, dmRequirePrefix: false });
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, ownsSession: () => false,
     resolveMode: () => current,
     handleNewTopic: handler, handleThreadReply: handler });
@@ -270,6 +270,11 @@ it('freezes the format and reaction source for matched prefixes and verified bar
   expect(handler).not.toHaveBeenCalled();
   for (const prefix of ['AsK', '/ai', '助手', 'asking', '']) {
     await deliver({ ...message(false, false), text: '@Owner ' + prefix + ' question' }, context);
+  }
+  // Bare plugin groups are rejected above; verified internal DMs retain the
+  // separate unprefixed evidence path and its frozen reaction source.
+  for (const m of [message(false), message(true)]) {
+    await deliver({ ...m, text: 'question' }, { ...context, hasSelfChat: true });
   }
   expect(handler).toHaveBeenCalledTimes(5);
   for (const [, ctx] of handler.mock.calls.slice(0, 3)) {
@@ -283,7 +288,7 @@ it('freezes the format and reaction source for matched prefixes and verified bar
   }
 });
 
-it('keeps identity and echo checks for bare questions', async () => {
+it('keeps identity and echo checks for bare DM questions', async () => {
   const handler = vi.fn();
   const current = mode({ requireMention: false, triggerPrefixes: [], ownerSendSignature: 'AI reply' });
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => current,
@@ -309,20 +314,20 @@ it('keeps identity and echo checks for bare questions', async () => {
   await deliver(dm(), { ...context, effectivePolicy: { ...context.effectivePolicy, allowChatIds: undefined } as never });
   await deliver(group(), { ...context, self: undefined });
   expect(handler).not.toHaveBeenCalled();
-  for (const m of [group(), dm(), dm(true)]) {
+  for (const m of [dm(), dm(true)]) {
     await deliver(m, context);
     await deliver(m, context);
   }
-  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.sessionLane)).toEqual(['read-only', 'read-only', 'owner']);
+  expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.sessionLane)).toEqual(['read-only', 'owner']);
   for (const ownerSendSignature of ['', '{{model}}']) {
     current.personalSubstitute.ownerSendSignature = ownerSendSignature;
     await deliver(dm(true), context);
   }
-  expect(handler).toHaveBeenCalledTimes(3);
+  expect(handler).toHaveBeenCalledTimes(2);
 });
 
 it.each(['native-first', 'plugin-first'])('admits a bare internal question exactly once with %s delivery', async order => {
-  for (const scene of ['peer', 'self', 'group']) {
+  for (const scene of ['peer', 'self']) {
     const current = mode({ inboundTransport: 'auto', dmRequirePrefix: false, groupRequirePrefix: false });
     const handle = vi.fn();
     const deliver = createPersonalSubstituteInboundDelivery({
@@ -349,6 +354,23 @@ it.each(['native-first', 'plugin-first'])('admits a bare internal question exact
     expect(handle.mock.calls[0][1].substituteTrigger.personalEvidence.bridge)
       .toMatchObject({ unprefixedRequest: true, reactionPluginId: 'reader' });
   }
+});
+
+it.each(['native-first', 'plugin-first'])('rejects a bare bridge-group question with %s delivery', async order => {
+  const current = mode({ inboundTransport: 'auto', dmRequirePrefix: false, groupRequirePrefix: false });
+  const handle = vi.fn();
+  const deliver = createPersonalSubstituteInboundDelivery({
+    larkAppId: app, resolveMode: () => current, ownsSession: () => false,
+    handleNewTopic: handle, handleThreadReply: handle,
+    admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger() },
+  });
+  const question = { ...message(false, false), text: '@Owner question' };
+  const plugin = () => deliver(question, { pluginId: 'reader', self: owner, hasSelfChat: true,
+    effectivePolicy: inboundPolicy(current.personalSubstitute) });
+  const native = () => deliver(question, { nativeGroup: true, self: owner });
+  if (order === 'native-first') { await native(); await plugin(); }
+  else { await plugin(); await native(); }
+  expect(handle).not.toHaveBeenCalled();
 });
 
 it('isolates new native DM threads, carries the exact peer into the queue and drops wrong-direction messages', async () => {

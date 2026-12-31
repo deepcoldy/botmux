@@ -1329,6 +1329,13 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(dmInput.props.disabled).toBe(false);
     expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
 
+    // Relaxing the Bot-WS preference exposes the native-group fail-closed hint;
+    // restoring the requirement hides it again without changing the saved shape.
+    act(() => groupInput.props.onChange({ currentTarget: { checked: false } }));
+    expect(groupInput.parent.findAllByType('small')).toHaveLength(1);
+    act(() => groupInput.props.onChange({ currentTarget: { checked: true } }));
+    expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
+
     await act(async () => save.props.onClick());
     expect(onSave.mock.calls[1][0]).toMatchObject({
       groupTriggerPrefixes: ['/ai'], dmTriggerPrefixes: ['/ai'],

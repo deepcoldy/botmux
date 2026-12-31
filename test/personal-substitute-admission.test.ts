@@ -15,7 +15,7 @@ import {
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
-import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
+import { planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
 import {
   personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pActive,
@@ -29,6 +29,7 @@ import {
   personalSubstituteSessionLaneForReadOnly,
 } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
+import { isNativeTopicId } from '../src/core/native-topic-id.js';
 import {
   createPersonalSubstituteInboundDelivery,
   PersonalSubstituteMessageDedupLedger,
@@ -90,6 +91,7 @@ async function admit(
     personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
+    isNativeTopicId,
     resolveNativePersonalSubstituteSenderOpenId,
     personalSubstituteNativeGroupActive,
     personalSubstituteNativeP2pActive,
@@ -411,7 +413,7 @@ describe('personal substitute admission source freeze', () => {
     }
   });
 
-  it('freezes an authorized bare topic reply only while its live scene and plugin evidence still match', async () => {
+  it('rejects a frozen bare bridge-group reply even while its plugin evidence still matches', async () => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
       readOnlyTools: true, groupTriggerPrefixes: [] };
     const current = mode(true, settings);
@@ -429,12 +431,9 @@ describe('personal substitute admission source freeze', () => {
     const changed = await admit(structuredClone(trigger), () => ++reads === 1 ? current
       : mode(true, { ...settings, groupTriggerPrefixes: ['query'] }), opts);
     expect(changed.rejection).toBe('personal_gate_prefix_required');
-    const accepted = await admit(trigger, current, opts);
-    expect(accepted.rejection).toBeUndefined();
-    expect(accepted.trigger.ownerPolicy?.personalBridge?.source).toMatchObject({
-      unprefixedRequest: true, reactionPluginId: 'reader', replyTarget: target,
-    });
-    expect(personalFinalFormat(accepted.trigger.ownerPolicy)).toBe('card');
+    const rejected = await admit(trigger, current, opts);
+    expect(rejected.rejection).toBe('personal_gate_prefix_required');
+    expect(rejected.trigger.replyAsOwner).not.toBe(true);
   });
 
   it.each([
@@ -455,8 +454,9 @@ describe('personal substitute admission source freeze', () => {
     const tightened = mode(true, { ...settings, groupTriggerPrefixes: ['query'] });
     const result = await admit(structuredClone(trigger), tightened, opts);
     expect(result.rejection).toBe('personal_gate_prefix_required');
-    // The same frozen evidence is accepted while the scene still allows bare asks.
-    expect((await admit(trigger, current, opts)).rejection).toBeUndefined();
+    // Trusted senders cannot reopen the same frozen bare group evidence while
+    // the scene still has an empty prefix list either.
+    expect((await admit(trigger, current, opts)).rejection).toBe('personal_gate_prefix_required');
   });
 
   it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {
@@ -827,9 +827,62 @@ describe('native group owner self-trigger revalidation', () => {
     expect(result.rejection).toBe('personal_gate_sender_ignored');
   });
 
-  it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
-    const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
-    expect(result.rejection).toBeUndefined();
+  it('requires frozen prefix proof for colleague native-group turns too', async () => {
+    const accepted = await admit(
+      nativeGroupTrigger(colleague, { prefixedRequest: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(accepted.rejection).toBeUndefined();
+
+    const bare = await admit(
+      nativeGroupTrigger(colleague),
+      mode(true, { ...settings, groupRequirePrefix: false }),
+      bridgeInbound,
+    );
+    expect(bare.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('keeps requireMention=false prefix-only native openings and thread follow-ups valid', async () => {
+    const current = mode(true, { ...settings, requireMention: false, inboundTransport: undefined });
+    const triggers: SubstituteTrigger[] = [];
+    const capture = vi.fn(async (_data: unknown, ctx: any) => {
+      ctx.ingressAdmission.admitted = true;
+      triggers.push(ctx.substituteTrigger);
+    });
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a', resolveMode: () => current,
+      ownsSession: anchor => anchor === 'om_root',
+      handleNewTopic: capture, handleThreadReply: capture,
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW,
+        isKnownOwnerEcho: () => false, isDirectBotMention: () => false,
+      },
+    });
+    const base = {
+      chatId: 'oc_chat', providerChatId: 'oc_chat', openChatId: 'oc_chat',
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      sender: colleague, mentions: [], hasAttachments: false, createdAtMs: NOW,
+    };
+    await delivery({
+      ...base, eventId: 'prefix-only-open', providerMessageId: 'om_prefix_only_open',
+      openMessageId: 'om_prefix_only_open', text: '/bot answer',
+    }, { nativeGroup: true, self: { openId: 'ou_owner_a' } });
+    await delivery({
+      ...base, eventId: 'prefix-only-followup', providerMessageId: 'om_prefix_only_followup',
+      openMessageId: 'om_prefix_only_followup', chatMode: 'topic', threadId: 'omt_topic',
+      rootMessageId: 'om_root', parentMessageId: 'om_parent', text: '/bot follow up', createdAtMs: NOW + 1,
+    }, { nativeGroup: true, self: { openId: 'ou_owner_a' } });
+
+    expect(triggers).toHaveLength(2);
+    for (const trigger of triggers) {
+      // Prefix evidence and mention evidence are independent: the live gate
+      // already enforced requireMention before this frozen turn was constructed.
+      expect(trigger.personalEvidence?.targetMentioned).toBe(false);
+      expect(trigger.personalEvidence?.bridge?.prefixedRequest).toBe(true);
+      const result = await admit(trigger, current, bridgeInbound);
+      expect(result.rejection).toBeUndefined();
+    }
   });
 
   it('covers a secondary owner alias when prefix policy drifts', async () => {
@@ -850,7 +903,7 @@ describe('native group owner self-trigger revalidation', () => {
       }),
       bridgeInbound,
     );
-    expect(result.rejection).toBe('personal_policy_changed');
+    expect(result.rejection).toBe('personal_gate_prefix_required');
   });
 
   it('accepts explicitly allowed external native-group prefix evidence read-only', async () => {

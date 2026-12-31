@@ -128,6 +128,110 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(platform.post).not.toHaveBeenCalled();
   });
 
+  it('rejects generic bridge groups without proof or with only legacy bare evidence', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const personal = {
+      ...GLOBAL.personalSubstitute,
+      inboundTransport: 'plugin' as const,
+      enableDm: false,
+      allowExternal: false,
+      triggerPrefixes: [] as string[],
+      groupRequirePrefix: false,
+      targets: [owner],
+    };
+    const platform = platformDeps();
+    const variants = [
+      {},
+      {
+        unprefixedRequest: true as const,
+        reactionPluginId: 'generic_bridge',
+        replyTarget: { mode: 'quote' as const, rootMessageId: 'om_legacy_1' },
+      },
+    ];
+    for (const [index, extra] of variants.entries()) {
+      const messageId = `om_legacy_${index}`;
+      const source = {
+        chatId: 'oc_group', chatType: 'group' as const, chatMode: 'group' as const,
+        messageId, senderOpenId: 'ou_guest', internal: true as const, ...extra,
+      };
+      await expect(sendSubstituteOwnerFinal({
+        ...BASE,
+        target: { mode: 'quote' as const, rootMessageId: messageId },
+        global: { personalSubstitute: personal },
+        ownerPolicy: {
+          ...POLICY,
+          personalOwner: owner,
+          personalBridge: { providerChatId: 'oc_group', source },
+        },
+        platform,
+      })).rejects.toMatchObject({ code: 'inbound_changed' });
+    }
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    expect(platform.post).not.toHaveBeenCalled();
+  });
+
+  it('requires native-group prefix proof before grant and POST', async () => {
+    const platform = platformDeps();
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const personal = {
+      ...GLOBAL.personalSubstitute,
+      targets: [owner],
+    };
+    const source = {
+      chatId: 'oc_group', chatType: 'group' as const, chatMode: 'group' as const,
+      messageId: 'om_native', rootMessageId: 'om_native', senderOpenId: 'ou_guest',
+      internal: true as const, nativeGroup: true as const, prefixedRequest: true as const,
+    };
+    const ownerPolicy = {
+      ...POLICY,
+      personalOwner: owner,
+      personalBridge: { providerChatId: 'oc_group', source },
+    };
+    const input = {
+      ...BASE,
+      target: { mode: 'quote' as const, rootMessageId: 'om_native' },
+      global: { personalSubstitute: personal },
+      ownerPolicy,
+      platform,
+    };
+    const { prefixedRequest: _proof, ...withoutProof } = source;
+    await expect(sendSubstituteOwnerFinal({
+      ...input,
+      ownerPolicy: {
+        ...ownerPolicy,
+        personalBridge: { providerChatId: 'oc_group', source: withoutProof },
+      },
+    })).rejects.toMatchObject({ code: 'inbound_changed' });
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    expect(platform.post).not.toHaveBeenCalled();
+
+    await expect(sendSubstituteOwnerFinal(input)).resolves.toMatchObject({ messageId: 'om_platform' });
+    expect(platform.requestGrant).toHaveBeenCalledOnce();
+    expect(platform.post).toHaveBeenCalledOnce();
+
+    const { internal: _internal, ...externalBase } = withoutProof;
+    await expect(sendSubstituteOwnerFinal({
+      ...input,
+      target: { mode: 'quote' as const, rootMessageId: 'om_external_native' },
+      global: { personalSubstitute: { ...personal, allowExternal: true } },
+      ownerPolicy: {
+        ...ownerPolicy,
+        personalBridge: {
+          providerChatId: 'oc_group',
+          source: {
+            ...externalBase,
+            messageId: 'om_external_native',
+            rootMessageId: 'om_external_native',
+            external: true,
+            externalPrefixedRequest: true,
+          },
+        },
+      },
+    })).resolves.toMatchObject({ messageId: 'om_platform' });
+    expect(platform.requestGrant).toHaveBeenCalledTimes(2);
+    expect(platform.post).toHaveBeenCalledTimes(2);
+  });
+
   it('revalidates an owner self chat before grant and POST, including policy revocation and receipt aliases', async () => {
     const gateway = forbiddenGateway();
     const platform = platformDeps(vi.fn(async () => ({
@@ -186,6 +290,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
         target: chatType === 'p2p' ? { mode: 'plain' as const, chatId } : { mode: 'thread' as const, rootMessageId: 'om_root' },
         ownerPolicy: { ...POLICY, personalOwner: owner, personalBridge: { providerChatId: chatId,
           source: { chatId, chatType, messageId: 'om_inbound', rootMessageId: 'om_root', senderOpenId,
+            ...(chatType === 'group' ? { prefixedRequest: true as const } : {}),
             ...(proof.self ? { ownerSelfChat: true as const } : {}),
             ...(proof.internal ? { internal: true as const } : {}),
             ...(proof.peer ? { p2pPeer: {

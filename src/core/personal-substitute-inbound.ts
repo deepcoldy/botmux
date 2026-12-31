@@ -636,12 +636,18 @@ export function admitPersonalSubstituteInboundMessage(input: {
       return { ok: false, reason: 'ordinary_bot_mention', gate };
     }
     if (!gate.ok) {
-      // Native polling can observe the same bare message before the plugin.
-      // A missing prefix on that copy must not consume the plugin's only try.
-      if ((input.nativeP2p || input.nativeGroup) && gate.reason === 'prefix_required'
+      // Native P2P can observe the same bare DM before the plugin, whose
+      // authenticated bare-DM exception may still admit it. A native-group
+      // prefix rejection releases the in-memory lease too: only Bot WS has
+      // membership proof and may legitimately admit the same authored message
+      // under its relaxed group policy. The native poller persists its own
+      // settlement immediately, while generic bridge groups hit the same gate
+      // and cannot turn this release into execution.
+      if ((input.nativeGroup && gate.reason === 'prefix_required')
+          || (input.nativeP2p && gate.reason === 'prefix_required'
           && mode.personalSubstitute.transport === 'platform' && !mode.personalSubstitute.allowExternal
           && personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) === 'plugin'
-          && !requiresPersonalSubstitutePrefix(mode.personalSubstitute, message.chatType)) {
+          && !requiresPersonalSubstitutePrefix(mode.personalSubstitute, message.chatType))) {
         claim.release();
       } else {
         claim.complete('ignored');
@@ -942,26 +948,24 @@ export function createPersonalSubstituteInboundDelivery(
       const deliveryTargetMentioned = mentionsBridgeTarget(
         mode, message, directBotMention, unprefixedRequest,
       );
-      const internalPrefixedRequest = mode.personalSubstitute.transport === 'platform'
+      const internalPrefixedRequest = (mode.personalSubstitute.transport === 'platform' || message.chatType === 'group')
         && admission.gate.explicitPrefix && !!prefix?.text
         && message.isExternal === false
         && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
-        && (!nativeGroup || deliveryTargetMentioned)
         && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
-      const externalNativePrefixedRequest = nativeGroup === true
+      const externalGroupPrefixedRequest = message.chatType === 'group'
         && message.isExternal === true
         && mode.personalSubstitute.allowExternal === true
         && admission.gate.explicitPrefix && !!prefix?.text
         && !message.forwarded && !message.hasAttachments
-        && message.sender.senderType === 'user'
-        && deliveryTargetMentioned;
+        && message.sender.senderType === 'user';
       const prefixedRequest = internalPrefixedRequest
         || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true
           && admission.gate.explicitPrefix && !!prefix?.text
           && !message.forwarded && !message.hasAttachments
           && message.sender.senderType === 'user')
-        || externalNativePrefixedRequest;
+        || externalGroupPrefixedRequest;
       const verifiedRequest = prefixedRequest || unprefixedRequest;
       const reactionPluginId = verifiedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
@@ -1025,7 +1029,7 @@ export function createPersonalSubstituteInboundDelivery(
           bridge: {
             ...bridgeGateEvidence(message, gateText),
             ...(prefixedRequest ? { prefixedRequest: true as const } : {}),
-            ...(externalNativePrefixedRequest ? { externalPrefixedRequest: true as const } : {}),
+            ...(externalGroupPrefixedRequest ? { externalPrefixedRequest: true as const } : {}),
             ...(unprefixedRequest ? { unprefixedRequest: true as const } : {}),
             ...(reactionPluginId ? { reactionPluginId } : {}),
             ...(message.chatName ? { chatName: message.chatName } : {}),

@@ -338,6 +338,8 @@ export interface SubstituteOwnerTurnPolicy {
       replyTarget?: FrozenSessionReplyTarget;
       /** Only directly authored, authenticated questions with a configured prefix. */
       prefixedRequest?: true;
+      /** External bridge-group prefix evidence; valid only with live allowExternal. */
+      externalPrefixedRequest?: true;
       /** Authenticated plugin request explicitly permitted without a prefix. */
       unprefixedRequest?: true;
       /** Native private-Bot intake remains independent from the owner-send transport. */
@@ -2442,7 +2444,7 @@ export interface PersonalSubstituteTurnEvidence {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
     prefixedRequest?: true;
-    /** External native-group prefix evidence; external turns stay read-only. */
+    /** External bridge-group prefix evidence; external turns stay read-only. */
     externalPrefixedRequest?: true;
     unprefixedRequest?: true;
     selfMentionAfterPrefix?: string;
