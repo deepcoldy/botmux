@@ -551,11 +551,11 @@ export function evaluatePersonalSubstituteGate(
       }
     } else if (!input.targetMentioned || !input.bridge.leadingMention) return denied('mention_required');
   }
-  // Native group polling never has a synchronized plugin route, so the
-  // all-internal-group evidence block below does not run for it. A forwarded
-  // or merged message must not be executed as an authored request on this leg
-  // either; the poller maps upper_message_id to bridge.forwarded.
-  if (input.chatType === 'group' && input.bridge?.nativeGroup && input.bridge.forwarded) {
+  // Every bridge group must be an authored, directly executable text request.
+  // Prefix-proof generation excludes forwarded and attachment-bearing input;
+  // reject both here for native and generic groups alike instead of starting a
+  // model turn whose answer cannot pass the final owner-send proof boundary.
+  if (input.chatType === 'group' && input.bridge && (input.bridge.forwarded || input.hasAttachments)) {
     return denied('chat_not_allowed');
   }
   // Only Bot WebSocket intake proves that the target Bot is in the group. Native

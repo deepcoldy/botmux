@@ -5940,7 +5940,9 @@ async function prepareSubstituteModeAdmission(
   // Freeze the ingress source before any await or trigger mutation. A legacy
   // hand-off must never be reinterpreted as a personal turn without evidence.
   const personalSource = trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
+  let legacyBridgeGroupPrefixProof: { external: boolean } | undefined;
   const validateCurrent = (mode: ReturnType<typeof resolveEffectiveSubstituteMode>): string | undefined => {
+    legacyBridgeGroupPrefixProof = undefined;
     const personalCurrent = mode?.personalSubstitute !== undefined;
     if (personalSource !== personalCurrent) return 'personal_policy_changed';
     if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
@@ -6063,6 +6065,18 @@ async function prepareSubstituteModeAdmission(
           && !decision.explicitPrefix) {
         return 'personal_policy_changed';
       }
+      // Legacy generic bridge groups could lack proof even after a valid gate:
+      // plugin transport never froze it, and external platform proof covered
+      // only nativeGroup. Recover just the non-native shape whose complete
+      // current gate and authored-request evidence still pass.
+      if (personalBridgeInbound === true && !nativeDirect && evidence.chatType === 'group'
+          && source?.prefixedRequest !== true && source?.replyPlan
+          && decision.explicitPrefix && !decision.ownerBang && !!decision.promptText?.trim()
+          && evidence.sender.senderType === 'user' && !evidence.hasAttachments && !source.forwarded
+          && (source.external === false
+            || (source.external === true && mode.personalSubstitute.allowExternal === true))) {
+        legacyBridgeGroupPrefixProof = { external: source.external === true };
+      }
     }
     if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
       && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true
@@ -6094,6 +6108,16 @@ async function prepareSubstituteModeAdmission(
   const mode = waitedForTrust ? resolveEffectiveSubstituteMode(larkAppId) : initialMode;
   const rejection = validateCurrent(mode);
   if (rejection) return rejection;
+  // Mutate legacy evidence only after the last await and the final full gate.
+  // The ordinary source-freezing block below then persists exactly the same
+  // proof shape as a newly admitted generic bridge-group turn.
+  if (legacyBridgeGroupPrefixProof && trigger.personalEvidence?.bridge) {
+    trigger.personalEvidence.bridge = {
+      ...trigger.personalEvidence.bridge,
+      prefixedRequest: true,
+      ...(legacyBridgeGroupPrefixProof.external ? { externalPrefixedRequest: true as const } : {}),
+    };
+  }
   const requestedSessionLane = trigger.sessionLane;
   delete trigger.readOnly;
   delete trigger.guestGuard;

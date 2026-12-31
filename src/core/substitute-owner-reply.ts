@@ -142,6 +142,7 @@ function liveNativeOwnerSendBotConfig(bot: SubstituteOwnerFinalInput['bot']): { 
 function assertOwnerSendEnabled(
   input: SubstituteOwnerFinalInput,
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>,
+  options: { receiptRecovery?: boolean } = {},
 ): void {
   const personal = applyGuestToolPolicyToPersonalSubstitute(global.personalSubstitute, input.bot);
   if (input.ownerPolicy?.personalBridge?.source?.ownerSelfChat
@@ -217,7 +218,11 @@ function assertOwnerSendEnabled(
     // Replayed or stale bridge-group turns must not escape at the last provider
     // boundary. Only ingress-frozen explicit-prefix proof authorizes the send;
     // external groups additionally need the live external-chat grant above.
-    if (bridgeGroup && source?.prefixedRequest !== true && !externalBridgePrefixAllowed) {
+    // A persisted journal row predating this field must reach its recovery or
+    // uncertainty settlement. Those branches never issue a new grant or POST;
+    // every new delivery still needs frozen explicit-prefix proof.
+    if (!options.receiptRecovery && bridgeGroup
+        && source?.prefixedRequest !== true && !externalBridgePrefixAllowed) {
       throw new SubstituteOwnerSendError('inbound_changed');
     }
     if (input.ownerPolicy.transport === 'platform') {
@@ -383,7 +388,6 @@ export function reconcileNativeThreadReceipt(
 export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<SubstituteOwnerFinalReceipt> {
   const source = input.ownerPolicy?.personalBridge?.source;
   const phase = input.phase ?? 'final';
-  assertOwnerSendEnabled(input, input.global);
   // outputControl.effect is already the sole receipt authority for guarded worker
   // outputs. Writing a second personal receipt here would leave two commit points
   // whose recovery cannot be joined atomically. Guest sends without effectHooks
@@ -395,28 +399,31 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     ? outputDeliveryJournal(config.session.dataDir, input.bot.larkAppId) : undefined;
   const target = JSON.stringify(input.target.mode === 'plain'
     ? ['plain', input.target.chatId] : [input.target.mode, input.target.rootMessageId]);
+  // The worker's publication UUID and a guest task ID are replaceable. The
+  // authenticated source + phase identify one provider effect and preserve the
+  // exact UUID used by legacy versions that wrote both journals.
+  const phaseId = (kind: PersonalDeliveryPhase) => personalOwnerDeliveryRequestId(input.bot.larkAppId,
+    input.ownerPolicy?.personalOwner?.unionId ?? '', input.chatId, source?.messageId ?? '', kind);
+  const requestId = source && journaledSource ? phaseId(phase) : undefined;
+  if (requestId) input = { ...input, clientRequestId: requestId };
+  const prior = requestId ? journal?.personalDelivery(requestId) : undefined;
+  const receiptRecovery = prior !== undefined;
+  assertOwnerSendEnabled(input, input.global, { receiptRecovery });
   const uncertain = (reason: string) => {
     const failure = new SubstituteOwnerSendError(reason);
     failure.uncertain = true;
     logger.error(`[personal-substitute] phase=${phase} delivery=uncertain code=${reason}`);
     return failure;
   };
-  if (source && journaledSource) {
-    // The worker's publication UUID and a guest task ID are replaceable.
-    // The authenticated source + phase identify a single provider effect. Keep
-    // this identity even when output_effects is authoritative: legacy versions
-    // wrote both journals, so recovery must reproduce their exact provider UUID.
-    const phaseId = (kind: PersonalDeliveryPhase) => personalOwnerDeliveryRequestId(input.bot.larkAppId,
-      input.ownerPolicy?.personalOwner?.unionId ?? '', input.chatId, source.messageId, kind);
-    const requestId = phaseId(phase);
-    input = { ...input, clientRequestId: requestId };
-    const prior = journal?.personalDelivery(requestId);
+  if (source && journaledSource && requestId) {
     if (prior) {
       if (prior.state === 'attempting') journal?.uncertainPersonalDelivery(requestId, 'interrupted_post');
       if (prior.state !== 'delivered' || !prior.messageId) throw uncertain(prior.reason || 'interrupted_post');
       if (prior.target !== target) throw new SubstituteOwnerSendError('reply_target_mismatch');
       input.assertCurrent?.();
-      assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
+      // This branch returns an existing provider receipt and can never issue a
+      // new POST. Keep every live gate except the newly introduced proof field.
+      assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global, { receiptRecovery: true });
       const receipt = {
         messageId: prior.messageId,
         ...nativeThreadReceiptFields(input, prior.openMessageId, undefined, false),

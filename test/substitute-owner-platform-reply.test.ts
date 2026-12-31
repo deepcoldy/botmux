@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js';
+import { personalOwnerDeliveryRequestId, sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js';
+import { config } from '../src/config.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
@@ -230,6 +231,126 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     })).resolves.toMatchObject({ messageId: 'om_platform' });
     expect(platform.requestGrant).toHaveBeenCalledTimes(2);
     expect(platform.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers a confirmed pre-upgrade group receipt through both live gates without another POST', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const personal = { ...GLOBAL.personalSubstitute, targets: [owner] };
+    const global = { ...GLOBAL, personalSubstitute: personal };
+    const makeSource = (messageId: string) => ({
+      chatId: 'oc_group', chatType: 'group' as const, chatMode: 'group' as const,
+      messageId, rootMessageId: messageId, senderOpenId: 'ou_guest',
+      internal: true as const, nativeGroup: true as const,
+    });
+    const source = makeSource('om_legacy_confirmed');
+    const target = { mode: 'quote' as const, rootMessageId: source.messageId };
+    const requestId = personalOwnerDeliveryRequestId(
+      BOT.larkAppId, owner.unionId, 'oc_group', source.messageId, 'final',
+    );
+    const mismatchSource = makeSource('om_legacy_target_mismatch');
+    const mismatchRequestId = personalOwnerDeliveryRequestId(
+      BOT.larkAppId, owner.unionId, 'oc_group', mismatchSource.messageId, 'final',
+    );
+    const journal = new OutputDeliveryJournal(config.session.dataDir, BOT.larkAppId);
+    try {
+      expect(journal.beginPersonalDelivery(
+        requestId, 'oc_group', 'final', JSON.stringify(['quote', source.messageId]),
+      )).toBe(true);
+      journal.confirmPersonalDelivery(requestId, 'om_already_delivered', 'om_already_delivered_open');
+      expect(journal.beginPersonalDelivery(
+        mismatchRequestId, 'oc_group', 'final', JSON.stringify(['quote', 'om_different_target']),
+      )).toBe(true);
+      journal.confirmPersonalDelivery(mismatchRequestId, 'om_other_delivered');
+    } finally {
+      journal.close();
+    }
+
+    const platform = platformDeps();
+    const assertCurrent = vi.fn();
+    const readLiveGlobal = vi.fn(() => global);
+    const input = {
+      ...BASE, global, target, ownerPolicy: {
+        ...POLICY, personalOwner: owner,
+        personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source },
+      }, platform, assertCurrent, readLiveGlobal,
+    };
+    await expect(sendSubstituteOwnerFinal(input)).resolves.toEqual({ messageId: 'om_already_delivered' });
+    expect(assertCurrent).toHaveBeenCalledOnce();
+    expect(readLiveGlobal).toHaveBeenCalledOnce();
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    expect(platform.post).not.toHaveBeenCalled();
+
+    // The receipt exception is not a target or provider-send bypass.
+    await expect(sendSubstituteOwnerFinal({
+      ...input,
+      target: { mode: 'quote', rootMessageId: mismatchSource.messageId },
+      ownerPolicy: {
+        ...input.ownerPolicy,
+        personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source: mismatchSource },
+      },
+    })).rejects.toMatchObject({ code: 'reply_target_mismatch' });
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    expect(platform.post).not.toHaveBeenCalled();
+  });
+
+  it('settles a pre-upgrade in-flight receipt as uncertain before adopting a late old POST', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const global = { ...GLOBAL, personalSubstitute: { ...GLOBAL.personalSubstitute, targets: [owner] } };
+    const source = {
+      chatId: 'oc_group', chatType: 'group' as const, chatMode: 'group' as const,
+      messageId: 'om_legacy_in_flight', rootMessageId: 'om_legacy_in_flight',
+      senderOpenId: 'ou_guest', internal: true as const, nativeGroup: true as const,
+    };
+    const requestId = personalOwnerDeliveryRequestId(
+      BOT.larkAppId, owner.unionId, 'oc_group', source.messageId, 'final',
+    );
+    const journal = new OutputDeliveryJournal(config.session.dataDir, BOT.larkAppId);
+    try {
+      expect(journal.beginPersonalDelivery(
+        requestId, 'oc_group', 'final', JSON.stringify(['quote', source.messageId]),
+      )).toBe(true);
+    } finally {
+      journal.close();
+    }
+
+    const platform = platformDeps();
+    const assertCurrent = vi.fn();
+    const input = {
+      ...BASE, global,
+      target: { mode: 'quote' as const, rootMessageId: source.messageId },
+      ownerPolicy: {
+        ...POLICY, personalOwner: owner,
+        personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source },
+      }, platform, assertCurrent, readLiveGlobal: () => global,
+    };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({
+        code: 'interrupted_post', uncertain: true,
+      });
+      const durable = new OutputDeliveryJournal(config.session.dataDir, BOT.larkAppId);
+      try {
+        expect(durable.personalDelivery(requestId)).toMatchObject({
+          state: 'uncertain', reason: 'interrupted_post',
+        });
+      } finally {
+        durable.close();
+      }
+      expect(platform.requestGrant).not.toHaveBeenCalled();
+      expect(platform.post).not.toHaveBeenCalled();
+    }
+
+    // The old process may still commit its in-flight provider result. Recovery
+    // adopts exactly that receipt without granting or posting in the new process.
+    const late = new OutputDeliveryJournal(config.session.dataDir, BOT.larkAppId);
+    try {
+      late.confirmPersonalDelivery(requestId, 'om_old_post_committed');
+    } finally {
+      late.close();
+    }
+    await expect(sendSubstituteOwnerFinal(input)).resolves.toEqual({ messageId: 'om_old_post_committed' });
+    expect(assertCurrent).toHaveBeenCalledOnce();
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    expect(platform.post).not.toHaveBeenCalled();
   });
 
   it('revalidates an owner self chat before grant and POST, including policy revocation and receipt aliases', async () => {

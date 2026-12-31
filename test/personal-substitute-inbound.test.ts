@@ -188,6 +188,26 @@ describe('owner questions received by the unified plugin', () => {
     expect(bridge.externalPrefixedRequest).toBe(isExternal ? true : undefined);
   });
 
+  it.each([{ forwarded: true }, { hasAttachments: true }])(
+    'rejects non-authored plugin group input before delivery: %o', async patch => {
+      const current = mode({
+        transport: 'plugin', inboundTransport: 'plugin', requireMention: false,
+        groupRequirePrefix: false, triggerPrefixes: ['ask'],
+      });
+      const handle = vi.fn();
+      const delivery = createPersonalSubstituteInboundDelivery({
+        larkAppId: 'cli_target', resolveMode: () => current, ownsSession: () => false,
+        handleNewTopic: handle, handleThreadReply: handle,
+        admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW },
+      });
+      await delivery(message({
+        sender: { openId: 'ou_guest', senderType: 'user', isSelf: false },
+        mentions: [], text: 'ask question', isExternal: false, ...patch,
+      }), { pluginId: 'reader', self: { openId: 'ou_owner' } });
+      expect(handle).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(['group', 'topic'] as const)('admits an unlisted internal %s only for an owner or a genuine mentioned question', chatMode => {
     const discovered = { ...policy, allowExternal: false, enableDm: true };
     const chat = { chatId: 'oc_new', providerChatId: 'oc_new', openChatId: 'oc_new', chatMode, rootMessageId: 'om_root' };
