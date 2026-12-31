@@ -48,6 +48,40 @@ const scopeUnavailable = new Set<string>();
 const dirty = new Set<string>();
 let flushTimer: NodeJS.Timeout | null = null;
 
+/**
+ * Bounded negative cache for deterministic Contact API display-profile errors
+ * (e.g. 41050 user outside app contact visibility range, 41012 no such user,
+ * 40001 invalid param, 99992361 cross-app open_id). Without this cache,
+ * `resolveSender()` re-queries `contact/v3/users/:open_id` on every single
+ * message because `contactResolvedAt` stays unset — flooding Feishu with
+ * doomed HTTP 400 calls. Transient/network/rate-limit errors are never cached.
+ */
+const CONTACT_NEGATIVE_CACHE_TTL_MS = 10 * 60_000;
+const CONTACT_NEGATIVE_CACHE_MAX = 2_000;
+const contactNegativeProfiles = new Map<string, number>();
+const contactAttemptTokens = new Map<string, number>();
+let contactAttemptSeq = 0;
+
+export const __testOnly_contactNegativeCacheSize = (): number => contactNegativeProfiles.size;
+
+function rememberContactNegative(key: string, attemptToken: number): void {
+  if (contactAttemptTokens.get(key) !== attemptToken) return;
+  if (contactNegativeProfiles.size >= CONTACT_NEGATIVE_CACHE_MAX) {
+    const oldest = contactNegativeProfiles.keys().next().value;
+    if (oldest !== undefined) contactNegativeProfiles.delete(oldest);
+  }
+  contactNegativeProfiles.set(key, Date.now());
+}
+
+function tripSenderScopeBreaker(larkAppId: string, key: string, attemptToken: number): void {
+  if (contactAttemptTokens.get(key) !== attemptToken) return;
+  if (scopeUnavailable.has(larkAppId)) return;
+  scopeUnavailable.add(larkAppId);
+  logger.warn(
+    `[identity] [${larkAppId}] contact:user.base:readonly 未开通，sender name 解析将降级到 open_id (code=99991672)`,
+  );
+}
+
 const FLUSH_DEBOUNCE_MS = 2_000;
 
 /** Per-step display-identity budget; strict owner verification has its own cutoff. */
@@ -253,9 +287,17 @@ async function ensureContactProfile(larkAppId: string, openId: string): Promise<
   if (scopeUnavailable.has(larkAppId)) return;
 
   const key = `${larkAppId}:${openId}`;
+  const negativeAt = contactNegativeProfiles.get(key);
+  if (negativeAt !== undefined) {
+    if (Date.now() - negativeAt < CONTACT_NEGATIVE_CACHE_TTL_MS) return;
+    contactNegativeProfiles.delete(key);
+  }
+
   let pending = inflight.get(key);
   if (!pending) {
-    pending = fetchUserProfile(larkAppId, openId);
+    const attemptToken = ++contactAttemptSeq;
+    contactAttemptTokens.set(key, attemptToken);
+    pending = fetchUserProfile(larkAppId, openId, key, attemptToken);
     inflight.set(key, pending);
     // Identity-guarded cleanup. A request that times out is evicted by the
     // catch below; if its underlying fetch later settles, we must NOT clobber
@@ -287,13 +329,21 @@ async function ensureContactProfile(larkAppId: string, openId: string): Promise<
   }
 }
 
-async function fetchUserProfile(larkAppId: string, openId: string): Promise<void> {
+async function fetchUserProfile(
+  larkAppId: string,
+  openId: string,
+  negativeKey: string,
+  attemptToken: number,
+): Promise<void> {
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
       user_id_type: 'open_id',
     });
     if (res?.code === 0) {
+      if (contactAttemptTokens.get(negativeKey) === attemptToken) {
+        contactNegativeProfiles.delete(negativeKey);
+      }
       const rawName: unknown = res.data?.user?.name;
       const rawEmail: unknown = res.data?.user?.email;
       const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined;
@@ -315,18 +365,24 @@ async function fetchUserProfile(larkAppId: string, openId: string): Promise<void
     }
     // 99991672 = app身份缺权限 (contact:user.base:readonly 没开)
     if (res?.code === LARK_CODE_APP_SCOPE_MISSING) {
-      if (!scopeUnavailable.has(larkAppId)) {
-        scopeUnavailable.add(larkAppId);
-        logger.warn(
-          `[identity] [${larkAppId}] contact:user.base:readonly 未开通，sender name 解析将降级到 open_id (code=99991672)`,
-        );
-      }
+      tripSenderScopeBreaker(larkAppId, negativeKey, attemptToken);
       return;
+    }
+    if (classifyContactErrorCode(res?.code)) {
+      rememberContactNegative(negativeKey, attemptToken);
     }
     logger.debug(
       `[identity] contact.user.get(${openId.substring(0, 12)}) code=${res?.code} msg=${res?.msg ?? ''}`,
     );
   } catch (err: any) {
+    const code = getLarkErrorCode(err);
+    if (code === LARK_CODE_APP_SCOPE_MISSING) {
+      tripSenderScopeBreaker(larkAppId, negativeKey, attemptToken);
+      return;
+    }
+    if (classifyContactErrorCode(code)) {
+      rememberContactNegative(negativeKey, attemptToken);
+    }
     logger.debug(
       `[identity] contact.user.get(${openId.substring(0, 12)}) failed: ${err?.message ?? err}`,
     );
