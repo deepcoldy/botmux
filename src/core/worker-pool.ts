@@ -336,6 +336,7 @@ import {
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
 import { streamingCardSession } from './session-history-link.js';
+import { ownerDmCardTerminalUrlFor } from './owner-dm-terminal-url.js';
 import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from './closed-session-card.js';
 import { cardMessageTitle, groupJoinCardTitleClaimsWork, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { resolveEffectiveMessageListener } from '../services/message-listener.js';
@@ -4103,7 +4104,7 @@ function scheduleLocalCliOpenReadinessPatch(ds: DaemonSession): void {
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
     sessionAnchorId(ds),
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
@@ -4168,7 +4169,7 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
     sessionAnchorId(ds),
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
@@ -4835,7 +4836,7 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
     sessionAnchorId(ds),
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg, getCliDisplayName(effectiveCliId)),
     ds.lastScreenContent ?? '',
     status,
@@ -5023,7 +5024,7 @@ export function refreshStreamingCardUsage(
     // run for a port=0 backend (ZMX reports ready without a Web Terminal), a raw
     // URL would render a fake `:undefined`/backend-less link. Mirror every other
     // card path — empty string when there is no real terminal.
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     renderStatus,
@@ -5129,7 +5130,7 @@ export function scheduleRiffAccessUrlPatch(ds: DaemonSession): void {
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
     sessionAnchorId(ds),
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
@@ -5170,7 +5171,7 @@ function scheduleRemoteCardRefresh(ds: DaemonSession): void {
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
     sessionAnchorId(ds),
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
@@ -8845,7 +8846,7 @@ function scheduleUsageLimitCardPatch(ds: DaemonSession): void {
 
   const bot = getBot(ds.larkAppId);
   const effectiveCliId = sessionCliId(ds, bot.config);
-  const readUrl = liveReadableTerminalUrlFor(ds);
+  const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
   const turnTitle = streamingCardTitleFor(ds, bot.config);
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
@@ -12014,7 +12015,7 @@ function reconcilePostedStartingCard(
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
     sessionAnchorId(ds),
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status,
@@ -12567,7 +12568,7 @@ async function postTurnStartingStatusCard(
   const cardJson = buildStreamingCard(
     streamingCardSession(ds),
     displayAnchorAtPost,
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
     streamingCardTitleFor(ds, botCfg),
     '',
     status,
@@ -12750,7 +12751,7 @@ export async function postFreshStreamingCard(
   if (!retainsLarkStreamingCardTransport(ds)) return false;
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
-  const readUrl = liveReadableTerminalUrlFor(ds);
+  const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
   const title = streamingCardTitleFor(ds, botCfg);
   const status = ds.lastScreenStatus === undefined && trackedVisibleCardStatus(ds) === undefined
     && !startingCardHealthStalledStatus(ds) && !ds.usageLimit
@@ -21587,7 +21588,7 @@ export function buildStreamingCardJson(
   return buildStreamingCard(
     streamingCardSession(ds, options),
     sessionAnchorId(ds),
-    liveReadableTerminalUrlFor(ds),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds), options),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status ?? effectiveCardRenderStatus(ds),
@@ -39440,7 +39441,7 @@ function setupWorkerHandlers(
           if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
           throw error;
         }
-        const readOnlyUrl = liveReadableTerminalUrlFor(ds);
+        const readOnlyUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         if (readOnlyUrl) {
           logger.info(`[${t}] Worker ready, terminal at ${readOnlyUrl.replace(/\?.*$/, '?viewToken=[redacted]')}`);
         } else {
@@ -42605,7 +42606,7 @@ function setupWorkerHandlers(
         // supersedes the 2s post-terminal fallback timer.
         cancelPostTerminalStatusSettle(ds);
 
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = streamingCardTitleFor(ds, botCfg);
         const mode: DisplayMode = ds.displayMode ?? 'hidden';
 
@@ -43176,7 +43177,7 @@ function setupWorkerHandlers(
           if (!limitRepaint) break;
         }
         if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || isStreamingCardParkedOrPending(ds) || !workerHasInitialized(ds)) break;
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = streamingCardTitleFor(ds, botCfg);
         const cardJson = buildStreamingCard(
           streamingCardSession(ds),
@@ -44107,7 +44108,7 @@ function setupWorkerHandlers(
           // forever. Backends without a Web Terminal pass an empty read URL;
           // the card keeps snapshot/manage controls and omits terminal links.
           if (!suppressExitUi && ds.streamCardId && workerHasInitialized(ds)) {
-            const readUrl = keepDiagnosticWorker ? liveReadableTerminalUrlFor(ds) : '';
+            const readUrl = keepDiagnosticWorker ? ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)) : '';
             const turnTitle = streamingCardTitleFor(ds, botCfg);
             const frozenCard = buildStreamingCard(
               streamingCardSession(ds), sessionAnchorId(ds), readUrl, turnTitle,

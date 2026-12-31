@@ -1814,9 +1814,11 @@ export function buildStreamingCard(
   const hidden = new Set(hiddenButtons);
 
   if (terminalUrl && !hidden.has('terminal')) {
-    primaryActions.push(ownerDm
-      ? callbackButton(t('card.btn.terminal', undefined, locale), 'primary', { action: 'get_write_link', ...actionBase })
-      : urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
+    // Owner-DM cards use the same one-click URL button as group cards. For
+    // personal-substitute turns the URL is the token-free platform SSO deep
+    // link (see ownerDmCardTerminalUrlFor); the front proxy proves the owner
+    // union identity, so no get_write_link round-trip card is needed.
+    primaryActions.push(urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
   }
   if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
     const { token, count } = usage.executionDetails;
@@ -1889,8 +1891,13 @@ export function buildStreamingCard(
     'get_write_link', 'stop_turn', 'close', 'toggle_display', 'export_text',
     'refresh_screenshot', 'toggle_keys_panel', 'pin_more_actions',
   ]);
+  // URL buttons carry no callback `value.action`; they must pass the owner-DM
+  // allowlist (the direct terminal link is the primary safe entry).
+  const ownerDmActionAllowed = (button: any): boolean =>
+    (!button?.value?.action && (!!button?.multi_url || !!button?.url))
+    || ownerDmAllowedActions.has(button?.value?.action);
   const visiblePrimaryActions = ownerDm
-    ? primaryActions.filter(button => ownerDmAllowedActions.has(button.value?.action))
+    ? primaryActions.filter(ownerDmActionAllowed)
     : primaryActions;
   if (foldedLayout && visiblePrimaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: visiblePrimaryActions });
   // The Advisor note (latest `/advisor` result, shown while no picker choice
@@ -1958,7 +1965,10 @@ export function buildStreamingCard(
   }
   const localBtn = cliId ? localCliButton(effectiveCliId, actionBase, locale, localCliReady, runtimeDisplayName) : undefined;
   if (localBtn) morePanelButtons.push(localBtn);
-  if (!ownerDm && terminalUrl && !hidden.has('writeLink')) {
+  if (terminalUrl && !hidden.has('writeLink')) {
+    // Owner-DM cards keep the same explicit 「获取操作链接」 entry in the more
+    // panel as group cards; the primary terminal button itself is a direct URL.
+    // The callback stays for historical cards and as an explicit link request.
     morePanelButtons.push(callbackButton(
       t('card.btn.get_write_link', undefined, locale),
       'default',
@@ -2011,7 +2021,7 @@ export function buildStreamingCard(
   const advisorControl = !ownerDm && !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   const pinNotice = modelPinText(usage?.modelPin);
   const visibleMorePanelButtons = ownerDm
-    ? morePanelButtons.filter(button => ownerDmAllowedActions.has(button.value?.action))
+    ? morePanelButtons.filter(ownerDmActionAllowed)
     : morePanelButtons;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
@@ -2223,6 +2233,10 @@ export function buildStreamingCard(
   //    事实源，新增远端 CLI 自动跟随）。weighted columns pin the keys into a
   //    fixed grid: the old `action` rows stacked every key full-width on narrow
   //    cards, which is what made the card a long vertical strip.
+  // Owner-DM cards keep this grid outside the generic action allowlist: it is
+  // the content of the allowlisted toggle_keys_panel, and every key carries the
+  // personal_substitute_owner_dm marker; the handler's global owner gate
+  // re-proves operator/nonce before term_action.
   const mkKey = (label: string, key: string) => ({
     ...callbackButton(label, 'default', { action: 'term_action', ...actionBase, key }),
     ...(foldedLayout ? { width: 'fill' as const } : {}),
@@ -2285,7 +2299,9 @@ export function buildStreamingCard(
   if (pinNotice && usage?.modelPin) {
     const target = foldedMorePanelElements ?? elements;
     target.push({ tag: 'div', text: { tag: 'plain_text', content: pinNotice } });
-    if (!adoptMode) {
+    if (!adoptMode && !ownerDm) {
+      // Model pinning is a model control outside the owner-DM allowlist; the
+      // owner card keeps the informational pin notice but not the unpin action.
       const unpin = callbackButton('解除话题固定', 'default', {
         action: 'session_model_unpin', ...actionBase, expected_pin_set_at: usage.modelPin.setAt,
       });

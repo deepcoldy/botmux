@@ -143,11 +143,30 @@ async function remoteOwnerFixture(protocol: 'http' | 'upgrade', invalidProof = f
 }
 
 describe('personal-substitute owner-DM terminal links', () => {
-  it('never serializes bearer capabilities or route-changing controls into the owner card', () => {
+  function collectButtons(node: unknown, out: any[] = []): any[] {
+    if (!node || typeof node !== 'object') return out;
+    if ((node as any).tag === 'button') out.push(node);
+    for (const value of Object.values(node as Record<string, unknown>)) {
+      if (Array.isArray(value)) value.forEach(child => collectButtons(child, out));
+      else if (value && typeof value === 'object') collectButtons(value, out);
+    }
+    return out;
+  }
+
+  function primaryActionRow(card: string): any[] {
+    const parsed = JSON.parse(card);
+    const row = parsed.elements.find((element: any) =>
+      element.tag === 'action' && Array.isArray(element.actions)
+      && element.actions.some((button: any) => button.type === 'primary' && button.multi_url));
+    return row?.actions ?? [];
+  }
+
+  it('renders the terminal entry as a direct URL button and keeps write capabilities out', () => {
+    const tokenlessSsoUrl = 'https://t-m1.example.com/s/sess-owner?twinTurn=om_personal_turn';
     const card = buildStreamingCard(
       { sessionId: 'sess-owner', personalSubstituteOwnerDm: { chatType: 'p2p', senderName: 'Example Sender' } },
       'om_root',
-      'https://terminal.example/?viewToken=read-secret',
+      tokenlessSsoUrl,
       'Owner task',
       '',
       'working',
@@ -161,18 +180,111 @@ describe('personal-substitute owner-DM terminal links', () => {
       undefined,
       'https://terminal.example/?token=write-secret',
     );
-    expect(card).not.toContain('terminal.example');
-    expect(card).not.toContain('read-secret');
+    const buttons = collectButtons(JSON.parse(card));
+    const terminalButton = buttons.find(button => button.multi_url);
+    expect(terminalButton, 'a direct URL terminal button must exist').toBeDefined();
+    expect(terminalButton.multi_url.url).toBe(tokenlessSsoUrl);
+    expect(terminalButton.value).toBeUndefined();
+    // The primary action row leads with the direct terminal URL button.
+    const primary = primaryActionRow(card);
+    expect(primary[0].multi_url?.url).toBe(tokenlessSsoUrl);
+    expect(primary[0].value).toBeUndefined();
+    // The explicit write-link callback survives only in the more-actions panel.
+    const writeLinkButtons = buttons.filter(button => button.value?.action === 'get_write_link');
+    expect(writeLinkButtons).toHaveLength(1);
+    expect(primary.some((button: any) => button.value?.action === 'get_write_link')).toBe(false);
+    // No bearer capability from the suppressed writable URL may be serialized.
     expect(card).not.toContain('write-secret');
-    expect(card).not.toContain('multi_url');
+    expect(card).not.toContain('read-secret');
+    expect(card).not.toContain('viewToken');
+    expect(card).not.toContain('token=');
     for (const action of ['restart', 'compact_session', 'run_card_command', 'session_model_pick', 'set_reasoning_effort']) {
       expect(card).not.toContain(`"action":"${action}"`);
     }
-    expect(card.match(/"action":"get_write_link"/g)).toHaveLength(1);
     expect(card).toContain('"action":"stop_turn"');
     expect(card).toContain('"action":"close"');
     expect(card).toContain('"action":"toggle_display"');
     expect(card).toContain('"action":"toggle_keys_panel"');
+  });
+
+  it('keeps the direct terminal URL button across key-panel and classic-layout re-renders', () => {
+    const tokenlessSsoUrl = 'https://t-m1.example.com/s/sess-owner?twinTurn=om_personal_turn';
+    const base = {
+      session: { sessionId: 'sess-owner', personalSubstituteOwnerDm: { chatType: 'p2p', senderName: 'Example Sender' } },
+      rootId: 'om_root',
+      title: 'Owner task',
+      status: 'working' as const,
+      locale: 'en' as const,
+      writableTerminalUrl: 'https://terminal.example/?token=write-secret',
+    };
+    for (const extra of [
+      { keysPanelOpen: true, foldedLayout: true },
+      { keysPanelOpen: false, foldedLayout: false },
+    ]) {
+      const card = buildStreamingCard(
+        base.session,
+        base.rootId,
+        tokenlessSsoUrl,
+        base.title,
+        '',
+        base.status,
+        'claude-code',
+        'screenshot',
+        'owner-nonce',
+        'img_example',
+        false,
+        false,
+        base.locale,
+        undefined,
+        base.writableTerminalUrl,
+        false, // localCliReady
+        undefined, // usage
+        undefined, // runtimeDisplayName
+        undefined, // serviceTierBadge
+        undefined, // silentIdle
+        undefined, // dshRuntime
+        [], // hiddenButtons
+        false, // screenshotUnavailable
+        undefined, // substituteControl
+        extra.keysPanelOpen,
+        undefined, // codexAppStopTarget
+        extra.foldedLayout,
+      );
+      const buttons = collectButtons(JSON.parse(card));
+      const terminalButtons = buttons.filter(button => button.multi_url);
+      expect(terminalButtons, `layout ${JSON.stringify(extra)}`).toHaveLength(1);
+      expect(terminalButtons[0].multi_url.url).toBe(tokenlessSsoUrl);
+      expect(terminalButtons[0].value).toBeUndefined();
+      // Terminal stays the first button in both folded and classic layouts.
+      expect(buttons[0].multi_url?.url).toBe(tokenlessSsoUrl);
+      expect(buttons[0].value).toBeUndefined();
+      expect(buttons.filter(button => button.value?.action === 'get_write_link')).toHaveLength(1);
+    }
+  });
+
+  it('keeps the model-pin notice but omits the unpin control from owner-DM cards', () => {
+    const card = buildStreamingCard(
+      { sessionId: 'sess-owner', personalSubstituteOwnerDm: { chatType: 'p2p', senderName: 'Example Sender' } },
+      'om_root',
+      'https://t-m1.example.com/s/sess-owner?twinTurn=om_personal_turn',
+      'Owner task',
+      '',
+      'working',
+      'claude-code',
+      'hidden',
+      'owner-nonce',
+      undefined,
+      false,
+      false,
+      'en',
+      undefined,
+      undefined,
+      false,
+      { modelPin: { model: 'opus', source: 'topic', setAt: 1 } } as any,
+    );
+    const buttons = collectButtons(JSON.parse(card));
+    expect(buttons.some(button => button.value?.action === 'session_model_unpin')).toBe(false);
+    expect(card).toContain('📌');
   });
 
   it('allows only the frozen owner union and fail-closes every forwarded or ambiguous request', async () => {

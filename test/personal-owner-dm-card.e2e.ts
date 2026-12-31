@@ -107,6 +107,23 @@ describe('personal-substitute owner-DM card visual evidence', () => {
       expect(text).not.toContain('terminal.example');
       expect(text).not.toContain('重启');
       expect(text).not.toContain('压缩');
+      // The primary terminal control is a direct URL button (no callback),
+      // while the suppressed writable URL never reaches the card.
+      const workingButtons: any[] = [];
+      const collect = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        if ((node as any).tag === 'button') workingButtons.push(node);
+        for (const value of Object.values(node as Record<string, unknown>)) {
+          if (Array.isArray(value)) value.forEach(collect);
+          else if (value && typeof value === 'object') collect(value);
+        }
+      };
+      collect(cards[0]!.card.elements);
+      const terminalButton = workingButtons.find(button => button.multi_url);
+      expect(terminalButton?.multi_url?.url).toBe('https://terminal.example/readonly');
+      expect(terminalButton?.value).toBeUndefined();
+      expect(workingButtons[0]?.multi_url?.url).toBe('https://terminal.example/readonly');
+      expect(JSON.stringify(cards[0]!.card)).not.toContain('write-secret');
       expect(errors).toEqual([]);
 
       const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;

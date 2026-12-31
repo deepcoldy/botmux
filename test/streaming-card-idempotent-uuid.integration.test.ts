@@ -56,6 +56,8 @@ import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { writePersonalSubstituteConfig } from '../src/global-config.js';
+import { resetTerminalProxy, setTerminalProxyPort } from '../src/core/terminal-url.js';
+import { clearPlatformBinding, writePlatformBinding } from '../src/platform/binding.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { activeSessionKey, sessionAnchorId, type DaemonSession } from '../src/core/types.js';
 import type { SubstituteOwnerTurnPolicy } from '../src/types.js';
@@ -428,6 +430,8 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     sessionStore.init(APP, { owner: false });
     config.session.dataDir = oldDataDir;
     rmSync(home, { recursive: true, force: true });
+    resetTerminalProxy();
+    clearPlatformBinding();
     vi.unstubAllEnvs();
     __testOnly_resetLarkGate();
   });
@@ -460,6 +464,58 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(terminalPatch.messageId).toBe(cardId);
     expect(terminalPatch.content).toContain('已以本人身份回复');
     expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it('keeps the token-free SSO terminal URL on the owner card across post and patch renders', async () => {
+    enablePersonalCards();
+    setTerminalProxyPort(9123);
+    writePlatformBinding({
+      platformUrl: 'https://platform.example',
+      machineId: 'machine-1',
+      machineToken: 'test-token',
+    });
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'om_personal_sso';
+    armPersonalTurn(ds, 'native-p2p', turnId);
+    ds.session.replyTargets![turnId]!.substituteOwnerPolicy!.personalOwner!.unionId = 'on_owner_union';
+
+    const terminalState = (content: string) => {
+      const buttons: any[] = [];
+      const walk = (node: any): void => {
+        if (!node || typeof node !== 'object') return;
+        if (node.tag === 'button') buttons.push(node);
+        for (const value of Object.values(node)) {
+          if (Array.isArray(value)) value.forEach(walk);
+          else if (value && typeof value === 'object') walk(value);
+        }
+      };
+      walk(JSON.parse(content));
+      const direct = buttons.filter(button => button.multi_url);
+      expect(direct).toHaveLength(1);
+      expect(direct[0].value).toBeUndefined();
+      const href: string = direct[0].multi_url.url;
+      const next = new URL(href).searchParams.get('next')!;
+      return { href, next, firstButton: buttons[0] };
+    };
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    const created = terminalState(sim.wireAttempts.at(-1)!.content);
+    expect(created.next).toBe(`/s/${ds.session.sessionId}?twinTurn=${turnId}`);
+    expect(created.href).not.toContain('viewToken');
+    expect(created.href).not.toContain('token=');
+    expect(created.firstButton.multi_url?.url).toBe(created.href);
+
+    // A later delivery-settlement PATCH re-renders the same detached card via
+    // the frozen policy path and must not fall back to a get_write_link callback.
+    const cardId = ds.streamCardId!;
+    ds.lastScreenStatus = 'idle';
+    markPersonalSubstituteOwnerDmDelivery(ds, turnId, 'delivered');
+    await flush();
+    const patch = sim.patches.filter(entry => entry.messageId === cardId).at(-1)!;
+    const patched = terminalState(patch.content);
+    expect(patched.next).toBe(`/s/${ds.session.sessionId}?twinTurn=${turnId}`);
+    expect(patched.href).not.toContain('viewToken');
+    expect(patched.firstButton.multi_url?.url).toBe(patched.href);
   });
 
   it('closes the owner card with a concise final delivery failure', async () => {

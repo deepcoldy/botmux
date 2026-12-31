@@ -39,6 +39,7 @@ import { installCredentialRecovery } from './core/credential-recovery.js';
 import { codexAppAdmissionPolicy, codexAppSteerFields, computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { isDutyTurn } from './utils/duty-turn.js';
 import { streamingCardSession } from './core/session-history-link.js';
+import { ownerDmCardTerminalUrlFor } from './core/owner-dm-terminal-url.js';
 import { settleGroupJoinStatusForTerminal } from './core/group-join-status-card.js';
 import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
@@ -9967,7 +9968,10 @@ export function beginNewTurn(ds: DaemonSession, title: string, turnId: string, o
   const previousStatus = ds.lastScreenStatus === 'limited' && previousUsageLimit ? 'limited' : 'idle';
   const alreadyParked = !!ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce;
   if (ds.streamCardId && workerHasInitialized(ds) && !alreadyParked) {
-    const readUrl = readableTerminalUrlFor(ds);
+    // Session-level URL (proxy/persisted port) intentionally differs from the
+    // live-worker variant used by runtime patches; the owner-DM SSO branch is
+    // owner-union authenticated and needs no live worker.
+    const readUrl = ownerDmCardTerminalUrlFor(ds, readableTerminalUrlFor(ds));
     const dsBotCfg = getBot(ds.larkAppId).config;
     const effectiveCliId = ds.session.cliId ?? dsBotCfg.cliId;
     const runtimeDisplayName = sessionConfiguredRuntimeDisplayName(ds.session, dsBotCfg.cliRuntime);
