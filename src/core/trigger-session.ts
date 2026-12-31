@@ -3636,6 +3636,15 @@ async function dispatchSessionTurn(
         asyncTriggerStore.recordFailedStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'dispatch_unknown');
         terminalDurable = true;
       } catch (e) {
+        const pending = newDs.asyncTriggerResults?.get(triggerId);
+        if (pending?.status === 'pending' && pending.hostMemoryRejectedAt === undefined) {
+          // Let trigger-result and same-key retries repair the durable terminal
+          // after storage recovers instead of relying on the attempting lease to
+          // invent a failed outcome. This shares the existing deferred-launch
+          // settlement path, including completed-wins and no-replay behavior.
+          delete pending.awaitingWorkerAdmission;
+          pending.deferredLaunchFailedAt ??= Date.now();
+        }
         logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — terminal stays pending for retry/reconcile: ${(e as Error).message}`);
       }
       // Retaining the session for followers does not retain the withdrawn
@@ -3650,7 +3659,7 @@ async function dispatchSessionTurn(
       }
       if (!terminalDurable) {
         return {
-          ok: false, errorCode: 'trigger_failed',
+          ok: false, triggerId, errorCode: 'trigger_failed',
           error: `dispatch failed and terminal outcome could not be persisted: ${(err as Error).message}`,
           target: { kind: 'turn', sessionId: session.sessionId, chatId },
           ...(idempotencyKey ? { idempotencyKey } : {}),

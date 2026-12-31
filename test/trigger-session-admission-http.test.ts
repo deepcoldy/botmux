@@ -442,56 +442,73 @@ it('session replacement cannot reuse stale preparation authority for a sibling t
   });
 });
 
-it('settles an unkeyed async missing-directory refusal to a durable failed result while retaining the session', async () => {
-  const { post, poll } = await startFixture();
-  vi.spyOn(workerPool, 'forkWorker').mockImplementationOnce(() => {
-    throw new MissingWorkingDirError(root!);
-  });
-  const first = await post();
-  const sessionId = first.body.target.sessionId as string;
-  const triggerId = first.body.triggerId as string;
-  expect(first.body).toMatchObject({ ok: false, state: 'failed', errorCode: 'no_output' });
+it.each([false, true].flatMap(keyed => [false, true].map(strictWriteFails => ({ keyed, strictWriteFails }))))(
+  'fresh async missing-directory terminal is durable (keyed=$keyed, strictWriteFails=$strictWriteFails)',
+  async ({ keyed, strictWriteFails }) => {
+    const { post, poll } = await startFixture();
+    const spawn = vi.fn(() => { throw new Error('missing-directory setup reached the worker spawner'); });
+    workerPool.__testOnly_setWorkerSpawner(spawn);
+    const createSession = vi.spyOn(sessionStore, 'createSession');
+    const writeFailure = strictWriteFails
+      ? vi.spyOn(asyncTriggerStore, 'recordFailedStrict').mockImplementation(() => { throw new Error('strict result store unavailable'); })
+      : undefined;
+    const dataRoot = root!;
+    root = join(dataRoot, 'deleted-working-directory');
+    try {
+      const key = keyed ? 'missing-directory-terminal-key' : undefined;
+      const opened = await post(key);
+      const sessionId = opened.body.target.sessionId as string;
+      const triggerId = opened.body.triggerId as string;
+      expect(triggerId).toEqual(expect.any(String));
+      expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+      expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status)
+        .toBe(strictWriteFails ? 'pending' : 'failed');
 
-  expect(await poll(sessionId, triggerId)).toMatchObject({
-    status: 200,
-    body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' },
-  });
-  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
-    status: 'failed', reason: 'dispatch_unknown',
-  });
-  expect(workerPool.findActiveBySessionId(sessionId)?.session.status).toBe('active');
-});
+      if (strictWriteFails) {
+        expect(opened).toMatchObject({ status: 500, body: { ok: false, errorCode: 'trigger_failed', triggerId } });
+        expect(opened.body.state).toBeUndefined();
+        const pollDuringFault = await poll(sessionId, triggerId);
+        expect(pollDuringFault).toMatchObject({
+          status: 500,
+          body: { ok: false, errorCode: 'trigger_failed', triggerId },
+        });
+        expect(pollDuringFault.body.state).toBeUndefined();
+        if (keyed) {
+          const retryDuringFault = await post(key);
+          expect(retryDuringFault).toMatchObject({
+            status: 500,
+            body: { ok: false, errorCode: 'trigger_failed', triggerId, idempotent: true },
+          });
+          expect(retryDuringFault.body.state).toBeUndefined();
+        }
+        writeFailure.mockRestore();
+      } else {
+        expect(opened).toMatchObject({ status: 200, body: { ok: false, state: 'failed', errorCode: 'no_output', triggerId } });
+      }
 
-it('returns a retryable failure when an async missing-directory terminal write fails', async () => {
-  const { post, poll } = await startFixture();
-  vi.spyOn(workerPool, 'forkWorker').mockImplementationOnce(() => {
-    throw new MissingWorkingDirError(root!);
-  });
-  const terminalWrite = vi.spyOn(asyncTriggerStore, 'recordFailedStrict').mockImplementation(() => {
-    throw new Error('fixture terminal write failed');
-  });
-  const first = await post('keyed-missing-dir-terminal-store-failure');
-  const sessionId = first.body.target.sessionId as string;
-  expect(first).toMatchObject({ status: 500, body: { ok: false, errorCode: 'trigger_failed' } });
-  expect(first.body.state).toBeUndefined();
-  const pending = asyncTriggerStore.lookup(sessionId, first.body.triggerId);
-  const triggerId = pending!.triggerId;
-  expect(pending!.result.status).toBe('pending');
-
-  terminalWrite.mockRestore();
-  const retry = await post('keyed-missing-dir-terminal-store-failure');
-  expect(retry.body).toMatchObject({ ok: false, state: 'failed', errorCode: 'no_output', idempotent: true });
-  expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result).toMatchObject({
-    status: 'failed', reason: 'dispatch_unknown',
-  });
-  expect(await poll(sessionId, triggerId)).toMatchObject({
-    status: 200,
-    body: { ok: true, state: 'failed', triggerId, errorCode: 'no_output' },
-  });
-});
+      // Recovery must settle the SAME trigger without dispatching another turn.
+      expect(await poll(sessionId, triggerId)).toMatchObject({
+        status: 200,
+        body: { ok: true, state: 'failed', errorCode: 'no_output', triggerId },
+      });
+      expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('failed');
+      if (keyed) {
+        expect(await post(key)).toMatchObject({
+          status: 200,
+          body: { ok: false, state: 'failed', errorCode: 'no_output', triggerId, idempotent: true },
+        });
+      }
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      root = dataRoot;
+      writeFailure?.mockRestore();
+    }
+  },
+);
 
 it('reuses a late completed result when a keyed terminal convergence is retried', async () => {
-  const { post } = await startFixture();
+  const { post, poll } = await startFixture();
   vi.spyOn(workerPool, 'forkWorker').mockImplementationOnce(() => {
     throw new MissingWorkingDirError(root!);
   });
@@ -499,13 +516,17 @@ it('reuses a late completed result when a keyed terminal convergence is retried'
     throw new Error('fixture terminal write failed');
   });
   const first = await post('keyed-missing-dir-late-completion');
+  const sessionId = first.body.target.sessionId as string;
+  const triggerId = first.body.triggerId as string;
   expect(first.body.state).toBeUndefined();
   terminalWrite.mockRestore();
-  vi.spyOn(asyncTriggerStore, 'recordFailedStrict').mockReturnValueOnce('already_completed');
+  asyncTriggerStore.recordCompleted(sessionId, triggerId, 'LATE_COMPLETED', Date.now(), app);
 
   const retry = await post('keyed-missing-dir-late-completion');
   expect(retry.body).toMatchObject({ ok: true, action: 'queued', idempotent: true });
-  expect(retry.body.state).toBeUndefined();
+  expect((await poll(sessionId, triggerId)).body).toMatchObject({
+    ok: true, state: 'completed', output: { content: 'LATE_COMPLETED' },
+  });
 });
 
 it('converges a dormant follow-up turn when marginal re-entry spawn throws without disturbing an earlier completed turn', async () => {
