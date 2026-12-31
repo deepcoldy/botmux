@@ -178,7 +178,11 @@ interface CotRecoveryIdentity {
   targetKey: string;
 }
 
-interface CotRecoveryBinding extends CotRecoveryIdentity { turnId: string }
+interface CotRecoveryBinding extends CotRecoveryIdentity { turnId: string; turnKey?: string }
+
+function cotCliId(ds: Pick<DaemonSession, 'session' | 'larkAppId'>) {
+  return ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
+}
 
 /** Persistent, non-isolated Antigravity and Codex sessions retain their native
  * task across worker replacement. Other CLI/backend lifecycles stay unchanged. */
@@ -188,7 +192,7 @@ export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkApp
     const cfg = getBot(ds.larkAppId).config;
     const sandbox = ds.session.sandbox ?? ds.initConfig?.sandbox ?? cfg.sandbox;
     return ds.session.status === 'active'
-      && ['antigravity', 'codex'].includes(ds.session.cliId ?? cfg.cliId)
+      && ['antigravity', 'codex', 'codex-app'].includes(cotCliId(ds))
       && (ds.session.backendType === 'tmux' || ds.session.backendType === 'hc')
       && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
       && typeof ds.session.cliSessionId === 'string' && !!ds.session.cliSessionId
@@ -199,9 +203,16 @@ export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkApp
 
 export function cotRecoveryMatches(
   ds: Pick<DaemonSession, 'session' | 'larkAppId'> & Partial<Pick<DaemonSession, 'initConfig' | 'chatId'>>,
-  binding: CotRecoveryIdentity,
+  binding: CotRecoveryIdentity & { turnKey?: string },
 ): boolean {
-  return canResumeCotMessage(ds) && recoveryIdentityMatches(ds, binding);
+  if (!canResumeCotMessage(ds) || !recoveryIdentityMatches(ds, binding)) return false;
+  // A native thread can outlive many App dispatches. Only an unfinished
+  // reservation for this exact attempt can keep its bubble open at boot.
+  if (cotCliId(ds) === 'codex-app') {
+    return ds.session.codexAppDispatchLedger?.some(entry =>
+      entry.state === 'prepared' && turnKeyOf(entry) === binding.turnKey) === true;
+  }
+  return true;
 }
 
 function recoveryIdentityMatches(
@@ -382,7 +393,7 @@ function cotCreateIntents(ds: DaemonSession): Array<{ path: string; rec: any }> 
       try {
         const path = join(cotOrphanDir(), file);
         const rec = JSON.parse(readFileSync(path, 'utf8'));
-        if (rec.version !== 2 || !rec.createPending || !cotRecoveryMatches(ds, rec)
+        if (rec.version !== 2 || !rec.createPending || !recoveryIdentityMatches(ds, rec)
           || typeof rec.turnKey !== 'string' || rec.turnKey.lastIndexOf('|') <= 0) continue;
         intents.push({ path, rec: { ...rec, turnId: rec.turnKey.slice(0, rec.turnKey.lastIndexOf('|')) } });
       } catch { /* never consume an uncertain intent */ }
@@ -400,8 +411,8 @@ function cotKeyPrecedes(priorKey: string, binding: { turnId: string; dispatchAtt
     && Number.isSafeInteger(Number(suffix)) && binding.dispatchAttempt > Number(suffix);
 }
 
-/** Read only exact host-owned recovery records; callers choose whether they
- * resume a binding or retire its display after a proven successor starts. */
+/** Match ownership independently of the live dispatch: a real final can
+ * arrive after ledger pop. Only resume requires a still-prepared attempt. */
 function cotRecoveryMarkers(ds: DaemonSession): any[] {
   const candidates: any[] = [];
   try {
@@ -411,7 +422,7 @@ function cotRecoveryMarkers(ds: DaemonSession): any[] {
         const rec = JSON.parse(readFileSync(join(cotOrphanDir(), file), 'utf8'));
         if (rec.version !== 2 || !rec.resumable || rec.finishStatus
           || rec.larkAppId !== ds.larkAppId || rec.sessionId !== ds.session.sessionId || rec.chatId !== ds.chatId
-          || !cotRecoveryMatches(ds, rec)
+          || !recoveryIdentityMatches(ds, rec)
           || typeof rec.cotId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(rec.cotId)
           || typeof rec.messageId !== 'string' || !rec.messageId
           || typeof rec.turnId !== 'string' || !rec.turnId || typeof rec.turnKey !== 'string'
@@ -537,7 +548,7 @@ export function resumeCotMessage(ds: DaemonSession, binding?: { turnId: string; 
   if (!canResumeCotMessage(ds)) return false;
   if (current?.pumping) { current.resumeRequested = true; return false; }
   const candidates = cotRecoveryMarkers(ds).filter(rec =>
-    (!binding || rec.turnKey === turnKeyOf(binding))
+    cotRecoveryMatches(ds, rec) && (!binding || rec.turnKey === turnKeyOf(binding))
     && (!ds.currentTurnId || rec.turnId === ds.currentTurnId));
   if (candidates.length !== 1) return false;
   const rec = candidates[0];
@@ -638,7 +649,7 @@ export async function sweepOrphanCotMessages(
       if (!f.endsWith('.json')) continue;
       const rec = JSON.parse(readFileSync(p, 'utf8')) as {
         larkAppId?: string; cotId?: string; messageId?: string; version?: number;
-        resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; finishStatus?: string;
+        resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; turnKey?: string; finishStatus?: string;
         createPending?: boolean; nativeSessionId?: string; targetKey?: string;
         prologueStarted?: boolean; lastReasoningId?: string; reasoningOpenId?: string | null;
         lastEventTimestamp?: unknown; noticeSent?: boolean;
@@ -650,7 +661,7 @@ export async function sweepOrphanCotMessages(
         if (rec.version === 2 && rec.resumable && !rec.finishStatus && rec.sessionId && rec.chatId && rec.turnId
           && rec.nativeSessionId && rec.targetKey
           && canResume?.({ larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
-            turnId: rec.turnId, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey })) continue;
+            turnId: rec.turnId, turnKey: rec.turnKey, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey })) continue;
         const c = getBotClient(rec.larkAppId);
         if (rec.finishStatus !== 'done' && rec.noticeSent !== true) {
           // Annotate BEFORE terminating. Order is forced by the API, not a
@@ -2185,6 +2196,10 @@ function publishThinkingUpdate(
     resumeCotMessage(ds);
     state = states.get(ds);
   }
+  // On silent App restart a missing checkpoint can mean the old worker
+  // already posted (or completed) the bubble. Never guess by posting again.
+  if (!explicit && ds.suppressRecoveryCard && state?.turnKey !== key
+    && cotCliId(ds) === 'codex-app') return false;
   if (state?.turnKey !== key && retiredKeys.get(ds)?.includes(key)) return true;
   if (state?.recovery && !recoveryIdentityMatches(ds, state.recovery)) {
     if (!state.cotId || state.turnKey === key) return false;
@@ -2341,7 +2356,7 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
   // by the shutdown-vs-finalize race test). The pump also clears the orphan
   // marker, so nothing is left spinning — leave it alone.
   if (state.finishStatus) return;
-  if (state.recovery && cotRecoveryMatches(ds, state.recovery)) {
+  if (state.recovery && cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey })) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);
     return;
@@ -2394,7 +2409,7 @@ export function abortCotMessage(ds: DaemonSession): void {
   const state = states.get(ds);
   if (!state || state.settled) return;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
-  if (!state.finishStatus && state.recovery && cotRecoveryMatches(ds, state.recovery)) {
+  if (!state.finishStatus && state.recovery && cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey })) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);
     return;

@@ -4383,6 +4383,7 @@ export type WorkerToDaemonBase =
   | { type: 'codex_commentary'; turnId: string; dispatchAttempt?: number; text: string }
   /** Redacted execution observation for the notice clock and live card. */
   | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage; toolActivity?: import('./services/task-progress-activity.js').ToolActivity }
+  | { type: 'codex_app_progress_binding'; dispatchId: string; turnId: string; dispatchAttempt?: number; startedAtMs?: number }
   | { type: 'codex_app_activity'; turnId: string; dispatchAttempt?: number; event: 'progress' | 'disconnected' | 'reconnected' }
   /** Incremental model thinking (CoT) attributed to an active Lark turn.
    * `entries` is the FULL cumulative list so far (not a delta) — each entry

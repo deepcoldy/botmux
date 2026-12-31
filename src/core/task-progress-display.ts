@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isClaudeFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import type { DaemonSession } from './types.js';
-import { executionDisplayTurnId, sessionExecutionSource } from './session-execution-activity.js';
+import { displayExecution, executionDisplayTurnId, sessionExecutionSource } from './session-execution-activity.js';
 import { turnStartedAt } from './turn-outcome.js';
 import { lookupTurnNativeTurnId } from './turn-native-anchor.js';
 import { effectiveBotDisplayName, getBot, getBotBrand } from '../bot-registry.js';
@@ -93,8 +93,8 @@ export function codexPlanStart(ds: DaemonSession, cliId: string | undefined,
   if ((key && (key.turnId !== turnId || key.dispatchAttempt !== attempt))
     || (source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
     || ds.lastScreenStatusFromSuppressedFrame || ds.session.hiddenThinkingTurns?.includes(turnId)) return null;
-  const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
-  return execution && execution.workerGeneration === ds.workerGeneration ? execution.startedAtMs : null;
+  const execution = displayExecution(ds, turnId, attempt);
+  return execution && execution.workerGeneration === ds.workerGeneration ? execution.startedAtMs ?? null : null;
 }
 
 /** Plan boundary for an authored card (Ask / `botmux send`), which only knows
@@ -119,7 +119,7 @@ function currentTurnDispatchAttempt(ds: DaemonSession, turnId: string): number |
 
 function currentTurnExecutionEntry(ds: DaemonSession, turnId: string) {
   const attempt = currentTurnDispatchAttempt(ds, turnId);
-  return ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
+  return displayExecution(ds, turnId, attempt);
 }
 
 /** Exact native USER_INPUT proof for this turn/attempt, not merely an execution clock. */

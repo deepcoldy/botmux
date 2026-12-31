@@ -3707,12 +3707,19 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       scope.codexAppGenerationCommits = [{ generation: control.bootstrap.identity.generation,
         committedThrough: control.committedThrough }];
       scope.codexAppRecoveredDispatches = [head];
+      scope.lastInitConfig.codexAppRecoveredDispatches = [head];
+      const binding: any[] = [];
+      scope.send = (msg: any) => { if (msg.type === 'codex_app_progress_binding') binding.push(msg); };
+      scope.codexAppTurnDispatchQueue.findByTurnId = (id: string) => id === head.turnId ? { ...head, recovered: true } : undefined;
       scope.codexAppTurnDispatchQueue.recoveredPrefix = () => [head];
       await control.restartEndpoint();
       await waitForNative(() => !!scope.restored);
       expect(scope.restored).toMatchObject({ turnId: 'om_warm_recovery',
         trustedCaller: { requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_original', senderType: 'user' } });
       expect(control.states.at(-1)).toMatchObject({ busy: true, activeReplyTurnId: 'om_warm_recovery' });
+      expect(binding.at(-1)).toMatchObject({ turnId: head.turnId, dispatchId: head.dispatchId,
+        startedAtMs: expect.any(Number) });
+      expect(readRequests(logPath).filter(request => request.method === 'turn/start')).toHaveLength(4);
       scope.codexAppTurnDispatchQueue.recoveredPrefix = () => [];
       writeFileSync(finishGate, 'ready');
       await waitForNative(() => control.finals.length === 4);
