@@ -8237,24 +8237,37 @@ const TRANSIENT_LISTENER_POLL_TRANSPORT_RE =
  */
 export function isTransientListenerPollTransportError(err: unknown, signal?: AbortSignal): boolean {
   if (isAbortCancellationError(err, signal)) return false;
-  if (err instanceof LarkCallTimeoutError) return false;
-  const shape = extractLarkErrorShape(err);
-  if (shape.larkCode !== undefined) return false;
-  if (shape.httpStatus !== undefined && shape.httpStatus >= 400 && shape.httpStatus < 500) return false;
 
   const seen = new Set<unknown>();
+  const chain: unknown[] = [];
   let cur: unknown = err;
   for (let depth = 0; cur && typeof cur === 'object' && depth < 8 && !seen.has(cur); depth++) {
     seen.add(cur);
-    if (isAbortCancellationError(cur) || cur instanceof LarkCallTimeoutError) return false;
-    const rec = cur as { code?: unknown; message?: unknown; cause?: unknown };
+    chain.push(cur);
+    cur = (cur as { cause?: unknown }).cause;
+  }
+
+  // Denial/timeout signals anywhere in a wrapped chain win over a transport
+  // token on an outer layer. The call path currently receives direct SDK/axios
+  // errors, but the cause walk below is intentionally defensive.
+  const denialNodes = err && typeof err === 'object' ? chain : [err];
+  for (const node of denialNodes) {
+    if (isAbortCancellationError(node) || node instanceof LarkCallTimeoutError) return false;
+    const shape = extractLarkErrorShape(node);
+    if (shape.larkCode !== undefined) return false;
+    if (shape.httpStatus !== undefined && shape.httpStatus >= 400 && shape.httpStatus < 500) {
+      return false;
+    }
+  }
+
+  for (const node of chain) {
+    const rec = node as { code?: unknown; message?: unknown };
     if (typeof rec.code === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_CODES.has(rec.code.trim().toUpperCase())) {
       return true;
     }
     if (typeof rec.message === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(rec.message)) {
       return true;
     }
-    cur = rec.cause;
   }
   if (typeof err === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(err)) return true;
   return false;

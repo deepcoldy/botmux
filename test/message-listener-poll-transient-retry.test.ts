@@ -72,22 +72,56 @@ describe('message-listener poll transient transport retry', () => {
 
     const timeoutErr = new LarkCallTimeoutError('poll chat', 15_000);
     expect(isTransientListenerPollTransportError(timeoutErr)).toBe(false);
+    const timeoutWithTransportCode = Object.assign(
+      new LarkCallTimeoutError('poll chat', 15_000),
+      { code: 'ECONNRESET' },
+    );
+    expect(isTransientListenerPollTransportError(timeoutWithTransportCode)).toBe(false);
 
     const http403 = Object.assign(new Error('Request failed with status code 403'), {
       response: { status: 403, data: { code: 230002, msg: 'bot not in chat' } },
     });
     expect(isTransientListenerPollTransportError(http403)).toBe(false);
+    const http403WithTransportCode = Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+      response: { status: 403 },
+    });
+    expect(isTransientListenerPollTransportError(http403WithTransportCode)).toBe(false);
 
     const http429 = Object.assign(new Error('rate limited'), {
       response: { status: 429, data: { code: 99991400, msg: 'frequency limit' } },
     });
     expect(isTransientListenerPollTransportError(http429)).toBe(false);
+
+    const businessCodeWithTransportMessage = Object.assign(
+      new Error('read ECONNRESET (code: 230002)'),
+      { code: 230002 },
+    );
+    expect(isTransientListenerPollTransportError(businessCodeWithTransportMessage)).toBe(false);
+
+    const wrappedPermissionCause = new Error('read ECONNRESET', {
+      cause: Object.assign(new Error('Request failed with status code 403'), {
+        response: { status: 403, data: { code: 230002, msg: 'bot not in chat' } },
+      }),
+    });
+    expect(isTransientListenerPollTransportError(wrappedPermissionCause)).toBe(false);
   });
 
   it('retries once on transient ECONNRESET and succeeds without tripping failure handling', async () => {
     listChatMessagesUntilMock
       .mockRejectedValueOnce(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))
       .mockResolvedValueOnce([]);
+
+    await __pollMessageListenersOnceForTest('cli_listener_retry', {} as any, Date.now());
+
+    expect(listChatMessagesUntilMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries only once when the second attempt also fails transiently', async () => {
+    const transientErr = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    listChatMessagesUntilMock
+      .mockRejectedValueOnce(transientErr)
+      .mockRejectedValueOnce(transientErr);
 
     await __pollMessageListenersOnceForTest('cli_listener_retry', {} as any, Date.now());
 
