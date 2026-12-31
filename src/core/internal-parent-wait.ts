@@ -86,6 +86,10 @@ function validateRequest(request: InternalWaitRequest): void {
     request.execution.nativeSessionId, request.execution.nativeTurnId, request.execution.runtimeBindingId].every(x => typeof x === 'string' && x.trim())
     || !Number.isSafeInteger(request.planRevision) || request.planRevision < 1 || !Number.isSafeInteger(request.execution.workerGeneration) || request.execution.workerGeneration < 0) throw new Error('invalid internal wait authority');
 }
+/** How old a directory stamp must be before "same stamp" proves "no change".
+ * Kernels stamp files with a clock that advances once per tick (1-10 ms), and
+ * some filesystems keep whole (or even) seconds only. */
+const STAMP_SETTLE_MS = 100, WHOLE_SECOND_STAMP_SETTLE_MS = 2_050;
 /** One fsynced record owns both deferred delivery and the exact stopped executor.
  * No `final` receipt is fabricated. The original obligation lasts until an actual
  * provider delivery receipt is recorded, including after a wake was accepted. */
@@ -477,9 +481,17 @@ export class InternalParentWaitStore {
   // Atomic file publication changes the directory's metadata across processes.
   // Safety-critical predicates cannot rely on a five-minute watchdog. Capture
   // the stamp before scanning so a concurrent publication forces another pass.
-  private directoryRevision(): string {
+  // A publication right after the scan can land in the same timestamp step and
+  // leave the stamp unchanged, so a stamp that recent proves nothing: return
+  // undefined, and strong reads keep scanning until the directory has settled.
+  // A stamp further in the future (the clock was set back) is safe to compare:
+  // the next publication is stamped with the current, different time.
+  private directoryRevision(): string | undefined {
+    const now = Date.now();
     try {
       const stat = statSync(this.directory, {bigint:true});
+      const changedAt = Number((stat.ctimeNs > stat.mtimeNs ? stat.ctimeNs : stat.mtimeNs) / 1_000_000n);
+      if (Math.abs(now - changedAt) < (changedAt % 1_000 ? STAMP_SETTLE_MS : WHOLE_SECOND_STAMP_SETTLE_MS)) return undefined;
       return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs].join(':');
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return 'absent'; }
   }
@@ -490,6 +502,11 @@ export class InternalParentWaitStore {
   sessionWaiting(larkAppId: string, sessionId: string): boolean {
     return this.listActive(undefined, true).some(r => r.turn.larkAppId === larkAppId && r.turn.sessionId === sessionId
       && ['stopping', 'waiting', 'wake_pending', 'issuing'].includes(r.phase) && this.isCurrentWakeOwner(r.turn));
+  }
+  /** For unattended background work (title polling, keep-alives): hold off while
+   * the records cannot be read, instead of throwing out of a daemon timer. */
+  sessionMayBeWaiting(larkAppId: string, sessionId: string): boolean {
+    try { return this.sessionWaiting(larkAppId, sessionId); } catch { return true; }
   }
 }
 

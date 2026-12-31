@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
+import { PEER_SCAN_BUDGET_MS } from './loopback-peer-budget.js';
 
 import {
   darwinReadProcessStartIdentity,
@@ -118,9 +119,7 @@ function peerSocketInodes(
  *  - fail closed past {@link PEER_SCAN_BUDGET_MS}.
  */
 export const PEER_SCAN_SLICE_MS = 4;
-/** Bounded work allowance for multi-million-fd hosts; still well inside the
- * identity route's 40s client deadline. Expiry always refuses the request. */
-export const PEER_SCAN_BUDGET_MS = 15_000;
+export { PEER_SCAN_BUDGET_MS };
 
 interface PeerScanJob {
   needle: string;

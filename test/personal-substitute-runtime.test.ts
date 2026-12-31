@@ -266,6 +266,30 @@ describe('personal substitute trigger gate', () => {
     expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
   });
 
+  it('requires an effective prefix in native groups despite relaxed or trusted policies', () => {
+    const nativeBridge = { nativeGroup: true, external: false, chatMode: 'group' } as const;
+    const relaxed = {
+      transport: 'platform', inboundTransport: undefined,
+      groupRequirePrefix: false, triggerPrefixes: ['/bot'],
+    } as const;
+    for (const patch of [
+      {},
+      { trustedSenderOpenIds: ['ou_sender'] },
+      { groupTriggerPrefixes: [] },
+    ]) {
+      expect(gate({
+        mode: mode({ ...relaxed, ...patch }), bridge: nativeBridge, text: 'hello',
+      })).toMatchObject({ ok: false, reason: 'prefix_required' });
+    }
+    expect(gate({ mode: mode(relaxed), bridge: nativeBridge, text: '/bot' }).reason).toBe('prefix_required');
+    expect(gate({ mode: mode(relaxed), bridge: nativeBridge, text: '/bot hello' }))
+      .toMatchObject({ ok: true, promptText: 'hello', explicitPrefix: true });
+    // The same colleague message remains eligible without a prefix only when
+    // Bot WS supplies the membership proof by arriving without bridge evidence.
+    expect(gate({ mode: mode(relaxed), text: 'hello' }))
+      .toMatchObject({ ok: true, promptText: 'hello', explicitPrefix: false });
+  });
+
   it('accepts a native-group userId alias in all-internal group scope', () => {
     const result = gate({
       mode: mode({

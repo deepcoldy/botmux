@@ -1,16 +1,40 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('./e2e-browser/helpers.js', async (original) => ({
+  ...(await original<typeof import('./e2e-browser/helpers.js')>()),
+  openThreadForMessage: vi.fn(async () => {}),
+  openNativeTopicForMessage: vi.fn(async () => {}),
+}));
+
 import { openTopicForConversation } from './e2e-browser/feishu-conversation.e2e.js';
+import * as helperMocks from './e2e-browser/helpers.js';
 
 const agent = {} as any;
 const page = {} as any;
 const msg = 'e2e-cmd-1798557486323 RECALL_FIRST_MARKER probe';
 
 describe('conversation topic opening recovery', () => {
+  beforeEach(() => {
+    vi.mocked(helperMocks.openThreadForMessage).mockReset().mockResolvedValue(undefined);
+    vi.mocked(helperMocks.openNativeTopicForMessage).mockReset().mockResolvedValue(undefined);
+  });
+
+  it('keeps panel-only native semantics on the production default path', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(new Error(
+      'openThreadForMessage: couldn\'t find topic entry containing "e2e-cmd-1798557486323" within 120000ms',
+    ));
+    const aiWaitFor = vi.fn(async () => undefined);
+
+    await expect(openTopicForConversation({ aiWaitFor } as any, page, msg)).resolves.toBeUndefined();
+    expect(helperMocks.openNativeTopicForMessage).toHaveBeenCalledOnce();
+    expect(aiWaitFor).not.toHaveBeenCalled();
+  });
+
   it('opens the visible root message when the virtualized list cannot open the topic', async () => {
     const events: string[] = [];
     const openFromList = vi.fn(async () => {
       events.push('list');
-      throw new Error('topic entry did not appear');
+      throw new Error('openThreadForMessage: couldn\'t find topic entry within the shared deadline');
     });
     const openNative = vi.fn(async () => { events.push('native'); });
 
@@ -29,7 +53,7 @@ describe('conversation topic opening recovery', () => {
   });
 
   it('keeps both failures instead of accepting an unopened topic', async () => {
-    const listError = new Error('list missing');
+    const listError = new Error('openThreadForMessage: topic entry missing');
     const nativeError = new Error('root toolbar missing');
     const result = await openTopicForConversation(agent, page, msg, {
       openFromList: async () => { throw listError; },

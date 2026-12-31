@@ -610,6 +610,21 @@ describe('Linux /proc/net/unix and /proc/<pid>/stat parsing hardening', () => {
     ].join('\n');
     expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs(validRowPlusGarbage))).toBeNull();
 
+    // Sockets waiting for accept, or being closed, have inode 0. They belong to
+    // any process on the host and say nothing about our listener.
+    const withInodelessSockets = [
+      'Num       RefCount Protocol Flags    Type St Inode Path',
+      'ffff8ede9d711540: 00000003 00000000 00000000 0001 02     0 /tmp/u/tmux-1001/botmux',
+      'ffff8ece1276bb80: 00000002 00000000 00000000 0000 04     0',
+      '00000000: 00000002 00000000 00010000 0001 01 120 /tmp/u/tmux-1001/botmux',
+    ];
+    const owner = { '/proc/202/fd/4': 'socket:[120]' };
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs(withInodelessSockets.join('\n'), owner))).toEqual([202]);
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs(withInodelessSockets.slice(0, 3).join('\n')))).toEqual([]);
+    // A listener always has an inode, so a listening row without one is corrupt.
+    const listenerWithoutInode = '00000000: 00000002 00000000 00010000 0001 01 0 /tmp/u/tmux-1001/botmux';
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs([...withInodelessSockets, listenerWithoutInode].join('\n'), owner))).toBeNull();
+
     // Valid header with zero rows is a legitimate cold start ([]).
     expect(linuxListeningServerPids(
       '/tmp/u/tmux-1001/botmux',

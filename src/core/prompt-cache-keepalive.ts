@@ -117,8 +117,22 @@ export function runPromptCacheKeepaliveSweep(
   const now = date.getTime();
   const minuteOfDay = date.getHours() * 60 + date.getMinutes();
   let sent = 0;
+  // A corrupt wait record makes the directory scan throw before the process-local
+  // index is installed. Without sharing that failure across this sweep, every
+  // session would re-run the same synchronous readdir/parse for its own check.
+  // Skip the rest of this round after the first failure; the next timer retries.
+  let waitRecordsUnreadable = false;
   for (const ds of sessions) {
-    if (new InternalParentWaitStore(opts.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) continue;
+    if (waitRecordsUnreadable) continue;
+    let waiting: boolean;
+    try {
+      waiting = new InternalParentWaitStore(opts.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId);
+    } catch (error) {
+      waitRecordsUnreadable = true;
+      opts.log(`[prompt-cache] internal wait records unreadable this round; skipping keep-alive: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    if (waiting) continue;
     if (promptCacheKeepaliveIneligibility(ds)) continue;
     const sessionId = ds.session.sessionId;
     const verdict = decidePromptCacheKeepalive(policy, {

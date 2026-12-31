@@ -1132,7 +1132,7 @@ import {
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
 import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
-import { setOpeningFollowerHandOver } from './core/opening-route.js';
+import { releaseFailedOpeningOnInput, setOpeningFollowerHandOver, trackOpeningRoute, type FailedOpeningRelease } from './core/opening-route.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -5940,7 +5940,9 @@ async function prepareSubstituteModeAdmission(
   // Freeze the ingress source before any await or trigger mutation. A legacy
   // hand-off must never be reinterpreted as a personal turn without evidence.
   const personalSource = trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
+  let legacyBridgeGroupPrefixProof: { external: boolean } | undefined;
   const validateCurrent = (mode: ReturnType<typeof resolveEffectiveSubstituteMode>): string | undefined => {
+    legacyBridgeGroupPrefixProof = undefined;
     const personalCurrent = mode?.personalSubstitute !== undefined;
     if (personalSource !== personalCurrent) return 'personal_policy_changed';
     if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
@@ -5994,9 +5996,6 @@ async function prepareSubstituteModeAdmission(
       }
       if (nativeGroup) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        const ownerWithoutPrefix = ownerMatchesTarget
-          && source?.prefixedRequest !== true
-          && !externalNativePrefixAllowed;
         const nativeGroupRejected = evidence.chatType !== 'group'
             || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
             || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
@@ -6004,7 +6003,10 @@ async function prepareSubstituteModeAdmission(
             || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
             || evidence.sender.senderType !== 'user'
             || ownerIdentityConflict
-            || ownerWithoutPrefix;
+            // Every native-group sender, not only the owner, needs frozen proof
+            // of an explicit prefix. A relaxed live preference or trusted sender
+            // cannot revive a stale/replayed bare turn while it waits in queue.
+            || (source?.prefixedRequest !== true && !externalNativePrefixAllowed);
         if (nativeGroupRejected) {
           return 'personal_native_group_changed';
         }
@@ -6063,6 +6065,18 @@ async function prepareSubstituteModeAdmission(
           && !decision.explicitPrefix) {
         return 'personal_policy_changed';
       }
+      // Legacy generic bridge groups could lack proof even after a valid gate:
+      // plugin transport never froze it, and external platform proof covered
+      // only nativeGroup. Recover just the non-native shape whose complete
+      // current gate and authored-request evidence still pass.
+      if (personalBridgeInbound === true && !nativeDirect && evidence.chatType === 'group'
+          && source?.prefixedRequest !== true && source?.replyPlan
+          && decision.explicitPrefix && !decision.ownerBang && !!decision.promptText?.trim()
+          && evidence.sender.senderType === 'user' && !evidence.hasAttachments && !source.forwarded
+          && (source.external === false
+            || (source.external === true && mode.personalSubstitute.allowExternal === true))) {
+        legacyBridgeGroupPrefixProof = { external: source.external === true };
+      }
     }
     if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
       && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true
@@ -6094,6 +6108,16 @@ async function prepareSubstituteModeAdmission(
   const mode = waitedForTrust ? resolveEffectiveSubstituteMode(larkAppId) : initialMode;
   const rejection = validateCurrent(mode);
   if (rejection) return rejection;
+  // Mutate legacy evidence only after the last await and the final full gate.
+  // The ordinary source-freezing block below then persists exactly the same
+  // proof shape as a newly admitted generic bridge-group turn.
+  if (legacyBridgeGroupPrefixProof && trigger.personalEvidence?.bridge) {
+    trigger.personalEvidence.bridge = {
+      ...trigger.personalEvidence.bridge,
+      prefixedRequest: true,
+      ...(legacyBridgeGroupPrefixProof.external ? { externalPrefixedRequest: true as const } : {}),
+    };
+  }
   const requestedSessionLane = trigger.sessionLane;
   delete trigger.readOnly;
   delete trigger.guestGuard;
@@ -32056,8 +32080,8 @@ export const __testOnly_forkReservedInitialRawSession = forkReservedInitialRawSe
 
 /** Fork an ordinary opening turn and release its route reservation. There is
  * deliberately no await between the final buffered-input snapshot, fork, and
- * release: a later handler either buffers before this block or observes the
- * live worker after it. */
+ * release: while the start is deferred a later handler still buffers behind
+ * the opening, until the final admission hands the route to the worker. */
 function forkReservedInitialSession(
   ds: DaemonSession,
   availableBots: AvailableBot[],
@@ -32118,8 +32142,9 @@ function forkReservedInitialSession(
       if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
     });
   }
+  const openingRoute = trackOpeningRoute(ds);
   try {
-    accepted = forkWorker(ds, input, turnId ? {
+    accepted = openingRoute.fork(options => forkWorker(ds, input, turnId ? {
       turnId,
       trustedCaller,
       ...(ds.session.xpiSharedCwdAdmissionGroupId
@@ -32143,7 +32168,7 @@ function forkReservedInitialSession(
             },
           }
         : {}),
-    } : false, admissionOpts);
+    } : false, options), admissionOpts);
   } catch (error) {
     if (turnId) rollbackXpiSharedCwdAdmission(ds, admission, turnId);
     throw error;
@@ -32191,27 +32216,11 @@ function forkReservedInitialSession(
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
   }
   ds.pendingTurnId = undefined;
-  // A no-project pendingRepo fallback enters forkWorker with `session.queued`
-  // still set. forkWorker materializes the exact opening as a tokened
-  // activation journal before returning; keep the route gate until the
-  // adapter-level ACK so a live-worker follower cannot bypass its FIFO tail.
-  const waitsForQueuedAck = ds.session.queuedActivationPending === true;
-  ds.initialStartPending = waitsForQueuedAck
-    || (ds.session.queuedActivationTail?.length ?? 0) > 0
-    || hasPendingSessionTurns(ds.session.sessionId);
+  // A pendingRepo opening with an activation token still waits for its
+  // adapter ACK. Other openings hand off on final admission, never on a
+  // provisional true from forkWorker.
   clearInitialStartBuffers(ds);
-  if (!waitsForQueuedAck && ds.initialStartPending) {
-    // A follower may still be building its prompt behind this opening. The
-    // release is queued behind it, so the handoff sees every admitted entry.
-    void releaseQueuedActivationReservation(ds).then(released => {
-      if (!released) scheduleQueuedActivationTailReleaseRetry(ds);
-    }, err => {
-      logger.error(
-        `[${ds.session.sessionId.slice(0, 8)}] Failed to release the opening route after fork: `
-        + `${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
-  }
+  openingRoute.release();
   return true;
 }
 
@@ -40983,6 +40992,7 @@ async function handleThreadReplyAdmittedInner(
   let initialStartClaimWaitsForQueuedAck = false;
   let retainInitialStartClaim = false;
   let reforkTurn: ReturnType<typeof noteReforkTurnStarted> | undefined;
+  let failedOpeningRelease: FailedOpeningRelease | undefined;
   // The opening marker has a separate one-shot lifetime from the route gate.
   // Keep its lease until an actual worker/durable queue accepts the turn; the
   // outer finally below covers builder/ack failures and every silent early return.
@@ -40993,7 +41003,31 @@ async function handleThreadReplyAdmittedInner(
     releaseInitialUserTurn(ds);
     initialUserTurnClaimed = false;
   };
+  let failedOpeningAdmissionPending = false;
+  const observeFailedOpeningFork = (options: ForkWorkerOptions): ((accepted: boolean) => void) => {
+    let admission: WorkerForkAdmission | undefined;
+    observeForkAdmission(options, value => {
+      admission = value;
+      if (value === 'rejected') failedOpeningRelease?.rollback();
+      else if (value === 'accepted') failedOpeningRelease?.commit();
+      else {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    });
+    return accepted => {
+      if (!accepted) {
+        failedOpeningRelease?.rollback();
+        return;
+      }
+      if (admission === undefined) {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    };
+  };
   const tryAcquireInitialStartClaim = (): void => {
+    if (ds) failedOpeningRelease ??= releaseFailedOpeningOnInput(ds);
     if (initialStartClaimToken
       || !ds
       || (ds.worker && !ds.worker.killed)
@@ -41972,7 +42006,10 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = (ctx.nativeP2pSubstituteInbound || ctx.nativeGroupSubstituteInbound) ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
+      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+      settleFailedOpeningFork(forkAccepted);
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
@@ -42586,6 +42623,7 @@ async function handleThreadReplyAdmittedInner(
       ds.pendingRawInputForkAccepted = undefined;
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, parsed.messageId);
       const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
       let rawForkOwned = false;
       let rawForkTerminalAccepted = false;
       let rawForkTerminalRejected = false;
@@ -42618,6 +42656,7 @@ async function handleThreadReplyAdmittedInner(
               }
             : {}),
         }, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+        settleFailedOpeningFork(rawReforkAccepted);
         reforkTurn?.markForkReturned(rawReforkAccepted);
         primaryAdmission?.markForkReturned();
         await primaryAdmission?.waitIfMarginal();
@@ -43069,6 +43108,7 @@ async function handleThreadReplyAdmittedInner(
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }
         const forkOptions = primaryAdmission?.options ?? {};
+        const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
         observeForkAdmission(forkOptions, admission => reforkTurn?.onForkAdmission(admission));
         reforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, wrappedInput, {
           // See `hadPriorCliInput` above — an opening on a CLI that never took any
@@ -43111,6 +43151,7 @@ async function handleThreadReplyAdmittedInner(
             xpiAdmissionAcquired = false;
           },
         });
+        settleFailedOpeningFork(reforkAccepted);
         reforkTurn?.markForkReturned(reforkAccepted);
       }
       primaryAdmission?.markForkReturned();
@@ -43210,6 +43251,8 @@ async function handleThreadReplyAdmittedInner(
     if (ownsInitialStartClaim() && !retainInitialStartClaim) {
       clearInitialStartClaim(ds!, initialStartClaimToken);
     }
+    if (ctx.ingressAdmission?.admitted && !failedOpeningAdmissionPending) failedOpeningRelease?.commit();
+    failedOpeningRelease?.settle();
   }
 }
 

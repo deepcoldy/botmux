@@ -83,3 +83,4 @@ export const netConnect = vi.fn(() => fakeStream());
 export const applyClientDefaults = vi.fn();
 export const setPlatformTeams = vi.fn();
 export const removePlatformBinding = vi.fn();
+export const setPlatformSubdomainSeparator = vi.fn();

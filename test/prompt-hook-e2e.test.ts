@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -47,7 +47,8 @@ import {
 } from '../src/adapters/hook-installer.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
-import { CLAUDE_NATIVE_WAKE_MARKER } from '../src/services/claude-native-wake.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, NATIVE_WAKE_ATTEMPT_WINDOW_MS, NATIVE_WAKE_CLAIM_RETRY_MS } from '../src/services/claude-native-wake.js';
+import { PEER_SCAN_BUDGET_MS } from '../src/core/loopback-peer-budget.js';
 import { prepareCliPluginGeneration } from '../src/core/plugins/cli-generation.js';
 import { installLocalSkill } from '../src/services/skill-registry-store.js';
 import { createLinkRefRuntime } from '../src/services/link-ref-runtime.js';
@@ -506,7 +507,10 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
   });
 
-  it.each(PROMPT_HOOK_ENTRIES)('retries an unconfirmed native wake with the same request id via $name', async ({ entry }) => {
+  it.each([
+    ...PROMPT_HOOK_ENTRIES.map(hook => ({ ...hook, isolated: false })),
+    { name: 'isolated CLI without a live turn', entry: CLI_ENTRY, isolated: true },
+  ])('retries an unconfirmed native wake with the same request id via $name', async ({ entry, isolated }) => {
     const sessionId = 'e2e-native-retry-request-id';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
     const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
@@ -529,8 +533,11 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     try {
+      const relayDir = isolated ? join(rootDir, 'empty-relay') : undefined;
+      if (relayDir) mkdirSync(relayDir);
+      const started = Date.now();
       const result = await runUserPromptHook({
-        homeDir, dataDir, sessionId,
+        homeDir, dataDir, sessionId, relayDir,
         ipcPort: (server.address() as { port: number }).port,
         prompt, promptId, nativeWakePromptId: promptId, entry,
       });
@@ -543,10 +550,63 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       const firstDeadlineAt = requests[0]?.nativeWakeDeadlineAt;
       expect(Number.isSafeInteger(firstDeadlineAt)).toBe(true);
       expect(requests[1]?.nativeWakeDeadlineAt).toBe(firstDeadlineAt);
+      if (isolated) {
+        expect(Number(firstDeadlineAt) - started).toBeGreaterThan(PEER_SCAN_BUDGET_MS + NATIVE_WAKE_ATTEMPT_WINDOW_MS);
+      } else {
+        expect(Number(firstDeadlineAt)).toBeLessThanOrEqual(Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS);
+      }
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+  });
+
+  it('retries a native wake after origin_unproven when the live capability appears late', async () => {
+    const sessionId = 'e2e-native-late-capability';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    // The hook picks the long peer-scan deadline while this relay is empty.
+    // The real server writes the live-turn capability into it during the first
+    // (403 origin_unproven) request, so the retry re-reads the credential but
+    // still carries the frozen long deadline.
+    const relayDir = join(rootDir, 'late-relay');
+    mkdirSync(relayDir, { recursive: true });
+    const capability = 'a'.repeat(64);
+    const worker = new EventEmitter();
+    const send = vi.fn((message: { nativeWake?: { requestId: string } }) => {
+      if (message.nativeWake) {
+        worker.emit('message', {
+          type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'retained',
+        });
+      }
+    });
+    const ds = {
+      session: { sessionId, status: 'active', cliId: 'claude-code' },
+      managedTurnOrigin: { turnId: 'om_live', capability },
+      workerGeneration: 1,
+      worker: Object.assign(worker, { connected: true, killed: false, send }),
+    } as unknown as DaemonSession;
+    let capabilityPublished = false;
+    vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation((id: string) => {
+      if (id === sessionId && !capabilityPublished) {
+        capabilityPublished = true;
+        const capabilityPath = join(relayDir, '.botmux-origin-capability.json');
+        writeFileSync(capabilityPath, JSON.stringify({
+          sessionId, capability, turnId: 'om_live',
+        }), { mode: 0o600 });
+        chmodSync(capabilityPath, 0o600);
+      }
+      return id === sessionId ? ds : undefined;
+    });
+    const result = await runUserPromptHook({
+      homeDir, dataDir, sessionId, relayDir,
+      ipcPort: handle!.port, prompt, promptId, nativeWakePromptId: promptId,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(capabilityPublished).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0].nativeWake).toMatchObject({ turnId: 'om_live' });
   });
 
   it.each(PROMPT_HOOK_ENTRIES)('retries a lost native-wake response with the same identity via $name', async ({ entry }) => {

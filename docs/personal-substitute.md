@@ -78,7 +78,7 @@
 平台发送通道下，启用全局分身与群聊、且未显式固定 `inboundTransport: "plugin"` 时，原生群聊链路自动生效，不需要再选择一种“群聊模式”：
 
 - 目标 Bot 已在群：由实时 WebSocket 接收。`PersonalSubstituteNativeGroupMembership` 以权威 Bot 群名单和 WebSocket 进退群事件维护成员状态。
-- 目标 Bot 不在群：由私有 Bot 使用机主用户态令牌增量读取群消息。Bot 后续入群/退群会切换接收路径，跨入口共用 `PersonalSubstituteMessageDedupLedger`，不会因路径交叠重复回复。
+- 目标 Bot 不在群：由私有 Bot 使用机主用户态令牌增量读取群消息。Bot 后续入群/退群会切换接收路径，跨入口共用 `PersonalSubstituteMessageDedupLedger`，不会因路径交叠重复回复。**无 Bot 群始终必须带有效触发前缀且前缀后有正文**；`groupRequirePrefix: false`、`trustedSenderOpenIds` 均不能豁免，前缀列表显式留空时直接不触发。由合法带前缀消息开启的话题，其后续追问也必须逐条带有效前缀，裸消息不会开启新会话或续投。无法证明目标 Bot 在群内的插件桥接群聊遵循同一边界；只有 Bot WebSocket 入站可按下方开关免前缀。
 - 下方「私有 Bot 群聊读取权限」的一键增量授权共请求 4 项零审批权限：`im:chat:read`、`im:message.p2p_msg:get_as_user`、`im:message.group_msg:get_as_user`、`im:message.reactions:write_only`，**不申请** `im:message.send_as_user`；最终回复仍复用中心平台的本人发送授权。缺少读取授权时不启动相应轮询，缺少发送授权时投递 fail-closed。
 - 「自动跟随主人进新群」已收进「高级选项」。它只增加 Bot 实时接收的覆盖范围，不是无 Bot 群轮询的前置条件。
 
@@ -87,6 +87,7 @@
 | 场景 | 浅色 | 深色 |
 | --- | --- | --- |
 | AI 分身主面板（四段紧凑布局） | ![AI 分身主面板（浅色）](./screenshots/ai-twin-main-light.png) | ![AI 分身主面板（深色）](./screenshots/ai-twin-main-dark.png) |
+| 空前缀时的群聊规则提示 | ![空前缀群聊规则（浅色）](./assets/personal-substitute-group-prefix/empty-prefixes-light.png) | ![空前缀群聊规则（深色）](./assets/personal-substitute-group-prefix/empty-prefixes-dark.png) |
 | 高级设置（代答对象、人员过滤、回复方式与提示词） | ![高级设置（浅色）](./screenshots/ai-twin-advanced-light.png) | ![高级设置（深色）](./screenshots/ai-twin-advanced-dark.png) |
 | 不支持 send_as_user 时的群内代答引导 | ![群内代答回落引导（浅色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-light.png) | ![群内代答回落引导（深色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-dark.png) |
 | 单 Bot 群内代答与旧配置迁移提示 | ![单 Bot 群内代答（浅色）](./assets/ai-twin-config-ia/bot-group-auto-reply-light.png) | ![单 Bot 群内代答（深色）](./assets/ai-twin-config-ia/bot-group-auto-reply-dark.png) |
@@ -179,17 +180,17 @@
 
 交给模型的正文为 `这个问题怎么回答？`，不包含 `/ai`。前缀按完整首 token 匹配，`/ai` 不会匹配 `/aix` 或 `/ai-pause`。剥离只发生在模型输入车道；`/ai /stop` 不会变成管理命令。
 
-插件收件并由平台回复时，在范围内的内部群里，绑定本人可以直接发送 `/ai 问题`。Bot WebSocket 会为插件提问让路，显式 @Bot 仍按 Bot 消息处理。开放所有内部群时，其他成员默认须在开头真实 @本人并带完整前缀。免前缀提问仍须在内部群开头真实 @本人。旧插件仅匹配共有前缀，按场景独立改词和免前缀收件需要支持[新策略字段](plugin-im-user-bridge.md)的插件。
+插件收件并由平台回复时，在范围内的内部群里，绑定本人可以直接发送 `/ai 问题`。Bot WebSocket 会为插件提问让路，显式 @Bot 仍按 Bot 消息处理。开放所有内部群时，其他成员默认须在开头真实 @本人并带完整前缀。**无 Bot 群与插件桥接群聊始终需要有效前缀**；免前缀群聊只适用于目标 Bot 已在群内的 Bot WebSocket 入站，仍须满足 `requireMention` 等条件。旧插件仅匹配共有前缀，按场景独立改词和私聊免前缀收件需要支持[新策略字段](plugin-im-user-bridge.md)的插件。
 
 平台代发在发出请求前按来源消息和投递阶段记账。重放成功投递时复用已存回执。超时、断连、服务端错误或进程中断导致结果不明时，先核对原会话，系统不会自动二发或更换通道。可选的用户状态表情由私有 Bot 以本人令牌维护，只撤回本轮持有精确回执 ID 的处理中表情，确认终稿送达后才按配置标记完成表情（默认 `DONE`，显式 `""` 关闭）。
 
 - `requireMention`：群聊是否必须 @本人，默认 `true`。设为 `false` 后可由前缀单独触发。
-- `triggerPrefixes` 默认使用 `['/ai', '!ai']`，支持逗号或空格分隔，不得与内置命令或 `/substitute` 冲突。显式保存 `[]` 会停用对应的强制前缀开关，重新填入后恢复原偏好。省略时保留默认前缀。
-- `groupTriggerPrefixes` / `dmTriggerPrefixes`：分别覆盖群聊与私聊的独立前缀列表；显式 `[]` 只放宽对应场景。未填写拆分字段的旧配置逐场景回退到 `triggerPrefixes`，行为不变。
-- `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
+- `triggerPrefixes` 默认使用 `['/ai', '!ai']`，支持逗号或空格分隔，不得与内置命令或 `/substitute` 冲突。显式保存 `[]` 会停用对应场景的可选强制前缀开关；无 Bot 群和插件桥接群聊则直接不触发。省略时保留默认前缀。
+- `groupTriggerPrefixes` / `dmTriggerPrefixes`：分别覆盖群聊与私聊的独立前缀列表；显式 `[]` 只放宽允许免前缀的场景，不会放开无 Bot 群或插件桥接群聊。未填写拆分字段的旧配置逐场景回退到 `triggerPrefixes`，行为不变。
+- `groupRequirePrefix`：Bot 所在群是否必须有前缀，默认 `true`。关闭后，Bot WebSocket 群聊可在满足 `requireMention` 等条件时免前缀；无 Bot 群与无法证明 Bot 在群内的插件桥接群聊不受此开关影响，始终要求有效前缀。
 - `dmRequirePrefix` 默认开启。原生私聊始终需要有效前缀，清空列表也不会取消此要求。插件收件、平台回复时，清空私聊前缀或关闭强制开关，允许内部同事在提供匹配的 `p2pPeer` 身份证明后直接提问。本人发给同事的普通消息不能据此触发。自聊还要求插件已绑定自聊 ID、允许本人提问，两端使用相同的固定单行签名。普通笔记也可能触发，斜杠开头的自聊文本和签名回显不会触发。
-- 插件免前缀提问仅限内部会话，须关闭 `allowExternal`。缺少同步策略、身份不符、转发或带附件的消息均不受理。发送人与访客只读规则仍生效。
-- `trustedSenderOpenIds` 允许 Bot WebSocket 路径放宽普通前缀限制，仍受提及要求、权限、只读和外部会话限制。插件收件、平台回复时不能绕过场景强制前缀。
+- 插件免前缀提问仅限内部私聊，须关闭 `allowExternal`；插件群聊一律要求有效前缀。缺少同步策略、身份不符、转发或带附件的消息均不受理。发送人与访客只读规则仍生效。
+- `trustedSenderOpenIds` 只允许 Bot WebSocket 路径放宽普通前缀限制，仍受提及要求、权限、只读和外部会话限制。无 Bot 群、插件桥接群聊及原生私聊均不能用它绕过强制前缀。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。
 - `ignoreMentionsBetweenTargets`：抑制配置对象之间的互触发。
 
