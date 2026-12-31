@@ -6,11 +6,11 @@ import {
   testMessage,
   sendMessage,
   openChat,
-  openThreadForMessage,
   clickDirectStartIfPresent,
   scrollThreadToBottom,
   waitForCodexSideResponse,
 } from './helpers.js';
+import { openTopicWithNativeFallback } from './topic-opening.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
 
 export function registerMidsceneSuites(): void {
@@ -36,7 +36,7 @@ export function registerMidsceneSuites(): void {
       const msg = `${testMessage('codex-marker', { plain: true })} 请在最终回复中原样包含 ${marker}`;
 
       await sendMessage(agent, msg, page);
-      await openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page });
+      await openTopicWithNativeFallback(agent, page, msg);
       await clickDirectStartIfPresent(agent, page, { expectMs: 90_000 });
 
       await scrollThreadToBottom(agent);
