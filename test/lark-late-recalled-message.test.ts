@@ -2124,6 +2124,110 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     });
   });
 
+  it('enqueues durable recall cleanup when a live update is later replayed as a duplicate with recall proof', async () => {
+    const chatId = 'oc_live_then_duplicate_recall';
+    const messageId = 'om_live_then_duplicate_recall';
+    const appId = 'cli_live_then_duplicate_recall';
+    const enqueued: any[] = [];
+    const persisted: string[] = [];
+    const live: string[] = [];
+    let updateCalls = 0;
+    setSessionHistoryLiveObserver(ev => {
+      if (ev.kind === 'recall') live.push(ev.messageId);
+    });
+    const bot = createBot({
+      appId,
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => {
+          enqueued.push(input);
+          if (input.eventType === 'lark.im.message.updated_v1') {
+            updateCalls += 1;
+            return { kind: updateCalls === 1 ? 'inserted' : 'duplicate' };
+          }
+          return { kind: 'inserted' };
+        },
+        readPrimaryUpdatedPartitionKey: async () => `lark-message-routing:${appId}:${chatId}`,
+        persistPrimaryGroupContextRecall: async r => { persisted.push(r.messageId); },
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    ingestGroupContextEvent(appId, groupEvent(messageId, chatId, 'original', sentAgo(5_000)));
+    messageBehaviors.set(behaviorKey(appId, messageId), {
+      kind: 'item',
+      item: {
+        message_id: messageId, chat_id: chatId, deleted: false, msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'alive edit' }) }, mentions: [],
+        sender: { id: USER_OPEN_ID, id_type: 'open_id', sender_type: 'user' },
+      },
+    });
+    const rawUpdate = { header: { event_id: 'evt_live_then_duplicate_recall' }, message: { message_id: messageId } };
+    await bot.update(rawUpdate);
+    expect(enqueued).toHaveLength(1);
+    await bot.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: enqueued[0].eventId,
+      eventType: enqueued[0].eventType,
+      partitionKey: enqueued[0].partitionKey,
+      messageId,
+      data: enqueued[0].data,
+    }, {
+      claim: { event: { createdAt: Date.now() } }, claimToken: 'tok_live_before_duplicate',
+      signal: new AbortController().signal, isLeaseCurrent: () => true,
+    } as any);
+
+    messageBehaviors.set(behaviorKey(appId, messageId), {
+      kind: 'httpError', status: 400, code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn',
+    });
+    await bot.update(rawUpdate);
+
+    expect(enqueued).toHaveLength(3);
+    expect(enqueued[2]).toMatchObject({
+      eventId: `im.message.recalled_v1:${appId}:update-fallback:${messageId}`,
+      eventType: 'lark.im.message.recalled_v1',
+      partitionKey: `lark-message-routing:${appId}:${chatId}`,
+      data: { message_id: messageId, chat_id: chatId },
+    });
+    expect(enqueued[2].data.recall_time).toBeUndefined();
+    expect(live).toEqual([messageId]);
+    const result = await bot.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: enqueued[2].eventId,
+      eventType: enqueued[2].eventType,
+      partitionKey: enqueued[2].partitionKey,
+      messageId,
+      data: enqueued[2].data,
+    }, {
+      claim: { event: { createdAt: Date.now() } }, claimToken: 'tok_duplicate_recall_cleanup',
+      signal: new AbortController().signal, isLeaseCurrent: () => true,
+    } as any);
+    expect(result).toEqual({ kind: 'ignored', reason: 'durable primary group-context recall committed' });
+    expect(persisted).toEqual([messageId]);
+    expect(getGroupContextMessage(appId, chatId, messageId)).toMatchObject({ deleted: true });
+  });
+
+  it('reuses a fulfilled first detail lookup when deferred ordering later completes', async () => {
+    const chatId = 'oc_deferred_reuse_fulfilled_detail';
+    const messageId = 'om_deferred_reuse_fulfilled_detail';
+    const enqueued: any[] = [];
+    const bot = createBot({
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => { enqueued.push(input); return { kind: 'inserted' }; },
+        resolvePrimaryUpdatedOrdering: async (_data, options) => options?.deferrable
+          ? { reason: 'receive-row-missing' }
+          : { orderingKey: 'om_deferred_reuse_root' },
+      },
+    });
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'item',
+      item: { message_id: messageId, chat_id: chatId, deleted: false, msg_type: 'text', body: { content: '{}' }, mentions: [] },
+    });
+
+    await bot.update({ header: { event_id: 'evt_deferred_reuse_fulfilled' }, message: { message_id: messageId } });
+
+    expect(enqueued).toHaveLength(1);
+    expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(1);
+  });
+
   it('rejects a chatless primary recall when cached message ownership is ambiguous', async () => {
     const receiveChatId = 'oc_chatless_primary_ambiguous_receive';
     const messageId = 'om_chatless_primary_ambiguous';

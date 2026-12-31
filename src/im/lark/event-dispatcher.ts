@@ -15830,12 +15830,17 @@ export function createLarkEventDispatcherRuntime(
         void ingressAnchor.catch(() => undefined);
         const ordering = runtimeOptions.resolvePrimaryUpdatedOrdering?.(data, { deferrable: true })
           .catch(() => undefined);
+        let recalledEdit: {
+          partitionKey: string;
+          data: any;
+          authoritativeRecall?: true;
+        } | undefined;
         const editInput = async (
           orderingKey: string | undefined,
           anchor: Promise<PrimaryUpdatedIngressAnchor> = ingressAnchor,
         ) => {
           const resolved = await anchor;
-          return {
+          const input = {
             eventId: eventKey,
             eventType: 'lark.im.message.updated_v1' as const,
             partitionKey: resolved.partitionKey,
@@ -15843,6 +15848,34 @@ export function createLarkEventDispatcherRuntime(
             ...(orderingKey ? { orderingKey } : {}),
             ...(resolved.authoritativeRecall ? { authoritativeRecall: true as const } : {}),
           };
+          recalledEdit = input;
+          return input;
+        };
+        const enqueueRecallFallbackOnDuplicate = async (outcome: unknown): Promise<void> => {
+          if (!recalledEdit?.authoritativeRecall
+              || (outcome as { kind?: unknown } | null)?.kind !== 'duplicate') return;
+          const chatId = chatIdFromPrimaryPartition(larkAppId, recalledEdit.partitionKey);
+          const messageId = eventMessage?.message_id;
+          if (!chatId || typeof messageId !== 'string' || !messageId.startsWith('om_')) {
+            throw new Error('durable primary recall fallback lacks verified chat/message identity');
+          }
+          const enqueue = runtimeOptions.enqueuePrimary;
+          if (!enqueue) throw new Error('durable primary enqueue is not configured');
+          // Dedup preserves the canonical update and cannot merge newly observed
+          // recall proof into it. A separate deterministic recall row still commits
+          // cleanup when that update was already consumed as live (or is still queued).
+          await enqueue({
+            eventId: `im.message.recalled_v1:${larkAppId}:update-fallback:${messageId}`,
+            eventType: 'lark.im.message.recalled_v1',
+            partitionKey: recalledEdit.partitionKey,
+            data: {
+              ...recalledEdit.data,
+              message_id: messageId,
+              chat_id: chatId,
+              // Omit recall_time: the consumer stamps it, keeping replay payloads stable.
+            },
+          });
+          observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId, chatId });
         };
         return enqueuePrimaryInArrivalOrder(async () => {
           const resolved = ordering ? await ordering : undefined;
@@ -15854,16 +15887,20 @@ export function createLarkEventDispatcherRuntime(
           }
           return editInput(resolved?.orderingKey);
         }).then(async outcome => {
-          if (outcome !== DEFERRED_PRIMARY_ENQUEUE) return;
+          if (outcome !== DEFERRED_PRIMARY_ENQUEUE) {
+            await enqueueRecallFallbackOnDuplicate(outcome);
+            return;
+          }
           const waited = await runtimeOptions.resolvePrimaryUpdatedOrdering?.(data, { waitForReceiveRow: true })
             .catch(() => undefined);
           const enqueue = runtimeOptions.enqueuePrimary;
           if (!enqueue) throw new Error('durable primary enqueue is not configured');
-          // The first partition read may already have failed before this wait.
-          // Retry both detail and partition recovery so a late receive row can release it.
-          const refreshedAnchor = newIngressAnchor();
-          void refreshedAnchor.catch(() => undefined);
-          await enqueue(await editInput(waited?.orderingKey, refreshedAnchor));
+          // Reuse a fulfilled first lookup. Only a rejected anchor needs fresh
+          // detail + partition recovery after the deferred receive-row wait.
+          const deferredAnchor = ingressAnchor.catch(() => newIngressAnchor());
+          void deferredAnchor.catch(() => undefined);
+          const deferredOutcome = await enqueue(await editInput(waited?.orderingKey, deferredAnchor));
+          await enqueueRecallFallbackOnDuplicate(deferredOutcome);
         });
       }
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, eventMessage);
