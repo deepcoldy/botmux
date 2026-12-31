@@ -281,6 +281,30 @@ describe('outbound.submit gate on automatically forwarded text', () => {
     expect(sentBodies(reply).join('\n')).not.toContain('hunter2');
   }, 20_000);
 
+  it('keeps and records a saved denial when the hook config breaks before the resend', async () => {
+    gate(`reply({ decision: 'deny' });`);
+    const msg = finalMsg();
+    const sink = { kind: 'im' as const, chatId: 'oc_chat', chatType: 'group' as const,
+      context: { target: { mode: 'thread' as const, rootMessageId: 'om_root' } } } as any;
+    const first = new OutputDeliveryJournal(dataDir, 'cli_test');
+    let alive = true;
+    pool(vi.fn(async () => { alive = false; throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }); }) as any);
+    await deliverDirect(makeDs(), msg, 't', first, sink, () => alive);
+    first.close();
+    expect(hookCalls()).toHaveLength(1);
+    writeFileSync(join(dataDir, 'hooks.json'), '{ broken');
+
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 60_000);
+    const second = new OutputDeliveryJournal(dataDir, 'cli_test');
+    const reply = pool();
+    const ds = makeDs();
+    expect((await deliverDirect(ds, msg, 't', second, sink, () => true)).owned).toBe(true);
+    second.close();
+    expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
+    expect(turnFinalText(ds, msg.turnId, dataDir)).toBe(NOTICE);
+  }, 20_000);
+
   it('keeps the first verdict after a daemon restart', async () => {
     gate(`reply(n === 0 ? { decision: 'deny' } : { decision: 'allow' });`);
     const msg = finalMsg();

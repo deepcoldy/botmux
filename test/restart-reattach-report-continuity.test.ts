@@ -1265,10 +1265,11 @@ describe('historical follow-up reply delivery', () => {
     });
     expect(effects).toEqual(['deliver', 'ack']);
   });
-  function realHistoricalReplyHarness(overrides: Record<string, unknown> = {}) {
+  function realHistoricalReplyHarness(overrides: Record<string, unknown> = {},
+    session: Record<string, unknown> = { sessionId: 's', status: 'active', cliId: 'claude-code' }) {
     const effects: string[] = [];
     const deliveryReceipts: unknown[] = [];
-    const ds: any = { larkAppId: 'a', chatId: 'oc_c', adoptedFrom: {}, session: { sessionId: 's', status: 'active', cliId: 'claude-code' } };
+    const ds: any = { larkAppId: 'a', chatId: 'oc_c', adoptedFrom: {}, session };
     const worker: any = { connected: true, killed: false, send: (msg: unknown) => {
       deliveryReceipts.push(msg);
       effects.push('worker-delivery-receipt');
@@ -1339,15 +1340,17 @@ describe('historical follow-up reply delivery', () => {
   });
 
   it.each([
-    ['posts a retired worker\'s reply once a host check allowed it', false, false],
-    ['keeps a reply replayable when its session changed hands during a host check', true, true],
-  ])('%s', async (_label, ownedAtStart, dropped) => {
+    ['posts a retired worker\'s reply once a host check allowed it', false, 'active', false],
+    ['drops a retired worker\'s reply when the session closes during a host check', false, 'closed', true],
+    ['keeps a reply replayable when its session changed hands during a host check', true, 'active', true],
+  ])('%s', async (_label, ownedAtStart, status, dropped) => {
     let owned = ownedAtStart;
+    const session = { sessionId: 's', status: 'active', cliId: 'claude-code' };
     const { effects, handle, message } = realHistoricalReplyHarness({
       ownsLifecycleMutation: () => owned,
-      checkOutboundText: async () => { await Promise.resolve(); owned = false; return { text: 'checked', blocked: false }; },
+      checkOutboundText: async () => { await Promise.resolve(); owned = false; session.status = status; return { text: 'checked', blocked: false }; },
       scopedReply: async () => { effects.push('post'); return 'om_reply'; },
-    });
+    }, session);
     if (dropped) await expect(handle(message)).rejects.toThrow();
     else await handle(message);
     expect(effects.includes('post')).toBe(!dropped);

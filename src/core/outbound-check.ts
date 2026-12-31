@@ -17,7 +17,10 @@ export interface CheckedText {
 /** Journal slot of the verdict; its content is the text that was actually posted. */
 export const OUTBOUND_CHECK_TRANSPORT = 'outbound-check';
 
-/** Returns undefined, without touching anything, when no hook matches this output. */
+/**
+ * Returns undefined when no hook matches this output and no verdict was saved for
+ * it. A saved one holds even if the config is gone or broken by the next attempt.
+ */
 export function checkOutboundText(
   ds: DaemonSession,
   turnId: string,
@@ -30,9 +33,9 @@ export function checkOutboundText(
   const body: OutboundGateBody = {
     outputKind, content: text, larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, chatId: ds.chatId, turnId,
   };
-  if (!hasOutboundHook(body)) return undefined;
+  let saved = journal?.readTransport?.(OUTBOUND_CHECK_TRANSPORT);
+  if (!saved && !hasOutboundHook(body)) return undefined;
   return (async () => {
-    let saved = journal?.readTransport?.(OUTBOUND_CHECK_TRANSPORT);
     if (!saved) {
       const decision = await evaluateOutboundGate(body);
       const checked: CheckedText = decision.allowed ? { text: decision.content, blocked: false }

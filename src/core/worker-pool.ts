@@ -48548,15 +48548,17 @@ function setupWorkerHandlers(
         const checking = checkOutboundText(ds, msg.turnId, 'follow_up', text);
         if (checking) {
           // A retired worker's late reply never owned the session; only a change
-          // during the wait means this reply would now go to the wrong place.
+          // during the wait means this reply no longer belongs where it would go.
           const owned = ownsLifecycleMutation();
+          const open = ds.session.status !== 'closed';
           const home = `${ds.chatId}:${sessionAnchorId(ds)}`;
           // Graceful shutdown waits for this reply from here on. Release only after
           // the synchronous code below has registered the delivery itself.
           const finishCheck = msg.progress && !backgroundProgress ? undefined : beginFinalOutputDelivery(ds, msg.turnId);
           try { text = (await checking).text; }
           finally { if (finishCheck) queueMicrotask(finishCheck); }
-          if ((owned && !ownsLifecycleMutation()) || `${ds.chatId}:${sessionAnchorId(ds)}` !== home) {
+          if ((owned && !ownsLifecycleMutation()) || (open && ds.session.status === 'closed')
+            || `${ds.chatId}:${sessionAnchorId(ds)}` !== home) {
             if (!finishCheck) break;
             throw new Error('Follow-up reply delivery did not complete');
           }

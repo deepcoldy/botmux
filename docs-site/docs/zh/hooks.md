@@ -325,6 +325,7 @@ stdout 必须整段是一个 JSON 对象：
 | 思考过程（CoT）、动态单卡和状态卡里的进展 | 模型在答完之前写的话会实时显示。可设 `cotEnabled: false`、`replyCardMode: "legacy"`（默认）、`followUpReply: false`（默认） |
 | `/btw` 的回答、接管会话时带出的上一轮对话、从终端同步来的提问原文 | 不检查 |
 | 通过 HTTP 触发的轮次 | 结果返回给调用方，不进聊天 |
+| 单轮结果接口（[`turnResults`](/turn-results)，默认关） | 本机程序带签名读取，不进聊天；返回的是模型原文，被拦下或替换的那一轮也一样 |
 | 会议（VC）接收会话 | 内容来自会议里的外部人员，按约定不交给任何 hook，`sync` 和 `async` 都不会触发，回复照常发出 |
 
 源码仓库的 `examples/hooks/outbound-gate.sh` 可以直接拿来改。

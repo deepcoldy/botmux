@@ -325,6 +325,7 @@ Notes:
 | Thinking process (CoT), and progress inside the unified card or the status card | Text the model writes before it finishes is shown live. Use `cotEnabled: false`, `replyCardMode: "legacy"` (default), and `followUpReply: false` (default) |
 | `/btw` answers, the previous exchange shown when adopting a session, and prompts mirrored from the terminal | Not checked |
 | Turns triggered over HTTP | The result goes back to the caller, not to a chat |
+| The turn result endpoint ([`turnResults`](/en/turn-results), off by default) | Read by signed programs on the same machine, not posted to a chat. It returns the model's original text, even for a turn that was withheld or replaced |
 | Meeting (VC) receiver sessions | Their content comes from outside meeting participants and is never handed to hooks, `sync` or `async`. Replies are sent as usual |
 
 `examples/hooks/outbound-gate.sh` in the source repo is a good starting point.
