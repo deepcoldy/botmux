@@ -190,8 +190,14 @@ describe('Part 1: deduplicate <at> when mentionedOpenId === answererOpenId', () 
       answererOpenId: 'ou_alice_4835',
     });
     const json = buildAskCard(distinctMention);
+    const parsed = JSON.parse(json);
+    const topMention = parsed.body.elements[0];
+    const footer = parsed.body.elements.at(-1);
     expect(json.match(/<at id=ou_bob_4835><\/at>/g)).toHaveLength(1);
-    expect(json.match(/<at id=ou_alice_4835><\/at>/g)).toHaveLength(1);
+    expect(topMention.content).toBe('<at id=ou_bob_4835></at>');
+    for (const view of [footer.content, footer.i18n_content.zh_cn, footer.i18n_content.en_us]) {
+      expect(view.match(/<at id=ou_alice_4835><\/at>/g)).toHaveLength(1);
+    }
     expect(json).not.toContain("<person id='ou_alice_4835'");
   });
 

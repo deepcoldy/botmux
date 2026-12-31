@@ -240,13 +240,18 @@ describe('settled card shell', () => {
   const plainTimeout: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
 
   const tag = (text: string, color: string) => [{ tag: 'text_tag', text: { tag: 'plain_text', content: text }, color }];
+  const i18nTag = (key: string, color: string) => ({
+    zh_cn: tag(t(key, undefined, 'zh'), color),
+    en_us: tag(t(key, undefined, 'en'), color),
+  });
   const invalidated = (reason: string, failureCode?: any): AskResult =>
     ({ kind: 'invalidated', reason, ...(failureCode ? { failureCode } : {}), selected: null, by: null, comment: null, timedOut: false });
 
   it('answered: the title stays, green with an 「已答」 tag, and the buttons become 「✓ option」', () => {
     const card = render(ask({ title: '[待确认] 范围', template: 'orange', layout: 'row' }), answered);
     expect(card.header).toMatchObject({ template: 'green', title: { content: '[待确认] 范围' },
-      text_tag_list: tag(t('card.ask.header.tag_answered'), 'green') });
+      i18n_text_tag_list: i18nTag('card.ask.header.tag_answered', 'green') });
+    expect(card.header).not.toHaveProperty('text_tag_list');
     expect(buttons(card)).toHaveLength(0);
     expect(all(card).some(n => n.tag === 'markdown' && n.content === '✓ 平销7天+查配置')).toBe(true);
   });
@@ -269,18 +274,27 @@ describe('settled card shell', () => {
   it('timeout with the default applied: title unchanged, neutral tag, 「⏱ option」 where an answer goes, then the not-chosen note', () => {
     const card = render(ask({ title: '[待确认] 范围', layout: 'row', timeoutDefaultKey: 'a' }), defaulted);
     expect(card.header).toMatchObject({ template: 'grey', title: { content: '[待确认] 范围' },
-      text_tag_list: tag(t('card.ask.header.tag_timed_out_default'), 'neutral') });
+      i18n_text_tag_list: i18nTag('card.ask.header.tag_timed_out_default', 'neutral') });
+    expect(card.header).not.toHaveProperty('text_tag_list');
     const els = card.body.elements;
-    expect(els.at(-2)).toEqual({ tag: 'markdown', content: `⏱ 最近7天+查配置 <text_tag color='green'>${t('card.ask.recommended')}</text_tag>` });
+    expect(els.at(-2)).toEqual({
+      tag: 'markdown',
+      content: `⏱ 最近7天+查配置 <text_tag color='green'>${t('card.ask.recommended', undefined, 'zh')}</text_tag>`,
+      i18n_content: {
+        zh_cn: `⏱ 最近7天+查配置 <text_tag color='green'>${t('card.ask.recommended', undefined, 'zh')}</text_tag>`,
+        en_us: `⏱ 最近7天+查配置 <text_tag color='green'>${t('card.ask.recommended', undefined, 'en')}</text_tag>`,
+      },
+    });
     expect(els.at(-1)).toMatchObject({ text_size: 'notation', content: `<font color='grey'>${t('card.ask.shell.timed_out_default')}</font>` });
     expect(buttons(card)).toHaveLength(0);
   });
 
   it('a plain timeout: grey 「已超时」 tag with a title, today\'s wording without one', () => {
     expect(render(ask({ title: '题' }), plainTimeout).header).toMatchObject({ title: { content: '题' },
-      text_tag_list: tag(t('card.ask.header.timed_out'), 'neutral') });
+      i18n_text_tag_list: i18nTag('card.ask.header.timed_out', 'neutral') });
     expect(render(ask(), plainTimeout).header.title.content).toBe(t('card.ask.header.timed_out'));
     expect(render(ask(), plainTimeout).header).not.toHaveProperty('text_tag_list');
+    expect(render(ask(), plainTimeout).header).not.toHaveProperty('i18n_text_tag_list');
     expect(render(ask({ timeoutDefaultKey: 'a' }), plainTimeout).body.elements.at(-1).content).not.toContain(t('card.ask.footer.talk_members'));
   });
 
@@ -290,7 +304,7 @@ describe('settled card shell', () => {
     ['any other reason', invalidated('internal: dispatcher reset 0x1f'), 'card.ask.shell.invalidated'],
   ])('invalidated (%s): grey 「已失效」 tag, no result line, only the reason in plain words', (_name, result, key) => {
     const card = render(ask({ title: '题', layout: 'row' }), result);
-    expect(card.header).toMatchObject({ title: { content: '题' }, text_tag_list: tag(t('card.ask.header.invalidated'), 'neutral') });
+    expect(card.header).toMatchObject({ title: { content: '题' }, i18n_text_tag_list: i18nTag('card.ask.header.invalidated', 'neutral') });
     const json = JSON.stringify(card);
     expect(json).not.toContain('claimant_gone');
     expect(json).not.toContain('0x1f');
@@ -307,9 +321,11 @@ describe('settled card shell', () => {
   it('--timeout-default without --title: the default header title gets the 「按默认处理」 tag', () => {
     const card = render(ask({ timeoutDefaultKey: 'a' }), defaulted);
     expect(card.header).toMatchObject({ template: 'grey', title: { content: t('card.ask.header.timed_out') },
-      text_tag_list: tag(t('card.ask.header.tag_timed_out_default'), 'neutral') });
+      i18n_text_tag_list: i18nTag('card.ask.header.tag_timed_out_default', 'neutral') });
+    expect(card.header).not.toHaveProperty('text_tag_list');
     // A plain timeout of the same card has no tag.
     expect(render(ask({ timeoutDefaultKey: 'a' }), plainTimeout).header).not.toHaveProperty('text_tag_list');
+    expect(render(ask({ timeoutDefaultKey: 'a' }), plainTimeout).header).not.toHaveProperty('i18n_text_tag_list');
   });
 });
 
