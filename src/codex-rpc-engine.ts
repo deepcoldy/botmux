@@ -105,10 +105,6 @@ const APP_SERVER_LAUNCH_ATTEMPTS = 3;
 const PORT_IN_USE_RE = /address (?:already )?in use|EADDRINUSE/i;
 /** Bound on draining the exited app-server's stderr before classifying it. */
 const APP_SERVER_STDERR_DRAIN_MS = 500;
-/** How long an answering port may stay unproven before it is trusted anyway: a
- *  CLI whose startup banner never reaches us must still engage. codex/traex that
- *  lose the port exit within a second or so, well inside this window. */
-const APP_SERVER_PORT_PROOF_MS = 5_000;
 
 class AppServerPortTakenError extends Error {}
 
@@ -273,8 +269,8 @@ export interface CodexRpcEngineDependencies {
   /** Test seam: choose the listen port to reproduce a port claimed by another
    *  process between the free-port probe and the app-server's own bind. */
   findPort?(): Promise<number>;
-  /** Test seam: shorten APP_SERVER_PORT_PROOF_MS. */
-  portProofMs?: number;
+  /** Test seam: shorten the wait for the own-child listening banner. */
+  readyTimeoutMs?: number;
   /** Test seam: replace group signalling to simulate a verified group that
    *  survives its bounded SIGKILL cleanup (an ordinary process cannot). */
   killProcessGroup?(pid: number, signal: NodeJS.Signals): void;
@@ -650,7 +646,7 @@ export class CodexRpcEngine {
     });
     this.writeMarker();
     try {
-      await this.waitReady(15_000, launch);
+      await this.waitReady(this.dependencies.readyTimeoutMs ?? 15_000, launch);
       this.launching = undefined;
     } catch (error) {
       const exit = launch.exit;
@@ -1294,13 +1290,15 @@ export class CodexRpcEngine {
 
   // ---- internals -----------------------------------------------------------
 
-  /** Resolve once /readyz answers 200 on a port our own child bound. A 200 alone
-   *  proves nothing: another session's app-server on a claimed port answers it,
-   *  and would then accept this session's prompts. */
+  /** Resolve only once OUR child's own stderr announced that it bound the port.
+   *  A /readyz 200 alone proves nothing: another session's app-server may own a
+   *  claimed port while our child is still starting (or its banner is swallowed),
+   *  and connecting to it would send this session's prompts into the other
+   *  session. Without the banner we keep polling until the child exits, the
+   *  deadline expires, or the engine is stopped; start() then fails and the
+   *  worker falls back to paste input. */
   private waitReady(timeoutMs: number, launch: AppServerLaunch): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    const proofMs = this.dependencies.portProofMs ?? APP_SERVER_PORT_PROOF_MS;
-    let answeredAt: number | undefined;
     return new Promise<void>((resolve, reject) => {
       const startupStoppedError = (): Error | undefined => {
         if (this.closed) return new Error('engine closed during startup');
@@ -1322,11 +1320,9 @@ export class CodexRpcEngine {
               return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
             }
             if (launch.bound) return resolve();
-            answeredAt ??= Date.now();
-            if (Date.now() - answeredAt >= proofMs) {
-              this.log(`[codex-rpc] app-server printed no listening address; trusting port ${this.port}`);
-              return resolve();
-            }
+            // No ownership proof yet. A 200 from a foreign app-server is not a
+            // reason to connect; keep polling for our own banner until exit or
+            // the deadline (which fails closed into the paste fallback).
             return retry(50);
           }
           retry();

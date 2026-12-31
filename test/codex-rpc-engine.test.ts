@@ -6,6 +6,7 @@ import { createServer, type Server } from 'node:http';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { WebSocketServer } from 'ws';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexRpcEngine } from '../src/codex-rpc-engine.js';
@@ -1129,6 +1130,31 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
       await new Promise<void>(resolve => { holder.listen(0, '127.0.0.1', resolve); });
       return { port: (holder.address() as AddressInfo).port, upgrades: () => upgrades };
     }
+    /** A foreign app-server: answers /readyz 200, accepts the WS upgrade and
+     *  records every JSON-RPC method it receives. */
+    async function foreignAppServer(): Promise<{ port: number; rpc: string[]; upgrades: () => number }> {
+      const rpc: string[] = [];
+      let upgrades = 0;
+      const holder = createServer((_req, res) => { res.writeHead(200); res.end('{}'); });
+      const wss = new WebSocketServer({ server: holder });
+      wss.on('connection', ws => {
+        upgrades += 1;
+        ws.on('message', data => {
+          const msg = JSON.parse(data.toString()) as { id?: number; method?: string };
+          rpc.push(String(msg.method ?? msg.id ?? '?'));
+          if (msg.method === 'initialize') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+          } else if (msg.method === 'thread/start') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'foreign-thread' } } }));
+          } else if (msg.method === 'turn/start') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'foreign-turn' } } }));
+          }
+        });
+      });
+      holders.push(holder);
+      await new Promise<void>(resolve => { holder.listen(0, '127.0.0.1', resolve); });
+      return { port: (holder.address() as AddressInfo).port, rpc, upgrades: () => upgrades };
+    }
     /** First launch runs `script` instead of the app-server; later ones are real. */
     function firstLaunch(script: string) {
       return vi.fn((command: string, args: string[], options: SpawnOptions): ChildProcess =>
@@ -1167,6 +1193,30 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
       expect(spawnProcess).toHaveBeenCalledTimes(2);
       expect(foreign.upgrades()).toBe(0);
       await engine.stopAndWait();
+    }, 20_000);
+
+    it('never connects to a foreign app-server while our own launcher stays silent', async () => {
+      // The launcher is alive but never prints the banner (slow start or a
+      // wrapper that swallows stderr). A foreign app-server already answers
+      // /readyz 200 on the claimed port. Trusting the 200 after a time window
+      // would open the cross-session input channel; startup must fail closed.
+      const foreign = await foreignAppServer();
+      const spawnProcess = vi.fn((): ChildProcess => Object.assign(new EventEmitter(), {
+        // Above the host PID limit: dead, so stop() never signals a real group.
+        pid: 2_147_483_000,
+        stderr: new PassThrough(),
+        unref: () => {},
+      }) as unknown as ChildProcess);
+      const engine = makeEngine({ sessionId: 'port-claimed-silent-launcher' }, {
+        spawnProcess,
+        findPort: async () => foreign.port,
+        readyTimeoutMs: 300,
+      });
+      await expect(engine.start()).rejects.toThrow(/app-server not ready in 300ms/);
+      expect(spawnProcess).toHaveBeenCalledOnce();
+      expect(foreign.upgrades()).toBe(0);
+      expect(foreign.rpc).toEqual([]);
+      await engine.stop();
     }, 20_000);
 
     it('waits for a reason that arrives after the process has exited', async () => {
@@ -1225,11 +1275,14 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
     }, 20_000);
   });
 
-  it('still engages a CLI whose listening address never reaches stderr', async () => {
+  it('fails closed when the listening banner never reaches stderr', async () => {
+    // The real child bound the port and answers /readyz, but its banner is
+    // swallowed. Without the ownership proof the engine must not connect:
+    // the same 200 could come from a foreign app-server. Startup times out and
+    // the worker falls back to paste input.
     const engine = makeEngine({ sessionId: 'no-banner', env: { ...process.env, FAKE_NO_BANNER: '1' } },
-      { spawnProcess: spawn, portProofMs: 300 });
-    await engine.start();
-    expect(await engine.startThread()).toBe('thread-fake-1');
+      { spawnProcess: spawn, readyTimeoutMs: 300 });
+    await expect(engine.start()).rejects.toThrow(/app-server not ready in 300ms/);
     await engine.stopAndWait();
   }, 20_000);
 
