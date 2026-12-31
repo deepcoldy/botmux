@@ -40979,6 +40979,29 @@ async function handleThreadReplyAdmittedInner(
     releaseInitialUserTurn(ds);
     initialUserTurnClaimed = false;
   };
+  let failedOpeningAdmissionPending = false;
+  const observeFailedOpeningFork = (options: ForkWorkerOptions): ((accepted: boolean) => void) => {
+    let admission: WorkerForkAdmission | undefined;
+    observeForkAdmission(options, value => {
+      admission = value;
+      if (value === 'rejected') failedOpeningRelease?.rollback();
+      else if (value === 'accepted') failedOpeningRelease?.commit();
+      else {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    });
+    return accepted => {
+      if (!accepted) {
+        failedOpeningRelease?.rollback();
+        return;
+      }
+      if (admission === undefined) {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    };
+  };
   const tryAcquireInitialStartClaim = (): void => {
     if (ds) failedOpeningRelease ??= releaseFailedOpeningOnInput(ds);
     if (initialStartClaimToken
@@ -41959,7 +41982,10 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = (ctx.nativeP2pSubstituteInbound || ctx.nativeGroupSubstituteInbound) ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
+      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+      settleFailedOpeningFork(forkAccepted);
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
@@ -42573,6 +42599,7 @@ async function handleThreadReplyAdmittedInner(
       ds.pendingRawInputForkAccepted = undefined;
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, parsed.messageId);
       const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
       let rawForkOwned = false;
       let rawForkTerminalAccepted = false;
       let rawForkTerminalRejected = false;
@@ -42605,6 +42632,7 @@ async function handleThreadReplyAdmittedInner(
               }
             : {}),
         }, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+        settleFailedOpeningFork(rawReforkAccepted);
         reforkTurn?.markForkReturned(rawReforkAccepted);
         primaryAdmission?.markForkReturned();
         await primaryAdmission?.waitIfMarginal();
@@ -43056,6 +43084,7 @@ async function handleThreadReplyAdmittedInner(
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }
         const forkOptions = primaryAdmission?.options ?? {};
+        const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
         observeForkAdmission(forkOptions, admission => reforkTurn?.onForkAdmission(admission));
         reforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, wrappedInput, {
           // See `hadPriorCliInput` above — an opening on a CLI that never took any
@@ -43098,6 +43127,7 @@ async function handleThreadReplyAdmittedInner(
             xpiAdmissionAcquired = false;
           },
         });
+        settleFailedOpeningFork(reforkAccepted);
         reforkTurn?.markForkReturned(reforkAccepted);
       }
       primaryAdmission?.markForkReturned();
@@ -43197,7 +43227,7 @@ async function handleThreadReplyAdmittedInner(
     if (ownsInitialStartClaim() && !retainInitialStartClaim) {
       clearInitialStartClaim(ds!, initialStartClaimToken);
     }
-    if (ctx.ingressAdmission?.admitted) failedOpeningRelease?.commit();
+    if (ctx.ingressAdmission?.admitted && !failedOpeningAdmissionPending) failedOpeningRelease?.commit();
     failedOpeningRelease?.settle();
   }
 }

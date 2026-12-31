@@ -505,6 +505,43 @@ describe('messages that arrive before a new session has forked its opening', () 
     expect(ds.initialStartPending).toBe(true);
   });
 
+  it('restores a failed opening when a deferred Lark replacement is rejected after returning', async () => {
+    const opening = trigger();
+    await reserved.promise;
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('original launch failure'); });
+    mayFork.resolve();
+    await expect(opening).rejects.toThrow('original launch failure');
+    const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+    expect(ds.pendingPrompt).toContain('OPENING');
+
+    const unfreeze = freezeDevice();
+    mocks.spawnWorker.mockImplementation(() => { throw new Error('late deferred spawn failure'); });
+    await say('om_deferred_replacement', 'RECOVERY');
+    expect(received).toEqual([]);
+    unfreeze();
+    await settle();
+    expect(ds.pendingPrompt).toContain('OPENING');
+    expect(ds.initialStartPending).toBe(true);
+  });
+
+  it('commits a failed opening only after its deferred replacement is accepted', async () => {
+    const opening = trigger();
+    await reserved.promise;
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('original launch failure'); });
+    mayFork.resolve();
+    await expect(opening).rejects.toThrow('original launch failure');
+    const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+    expect(ds.pendingPrompt).toContain('OPENING');
+
+    const unfreeze = freezeDevice();
+    await say('om_deferred_success', 'RECOVERY');
+    expect(received).toEqual([]);
+    unfreeze();
+    await vi.waitFor(() => expect(received.find(message => message.type === 'init')?.turnId).toBe('om_deferred_success'));
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.initialStartPending).toBe(false);
+  });
+
   const sharedOpenings: Array<[string, () => Promise<unknown>]> = [
     ['fire-and-forget', () => trigger(undefined, { presentation: { topicMessage: 'SHARED_OPENING' } })],
     ['asyncReturnSessionId', () => trigger({ asyncReturnSessionId: true }, { presentation: { topicMessage: 'SHARED_OPENING' } })],

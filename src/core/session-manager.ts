@@ -8530,7 +8530,8 @@ export async function executeScheduledTask(
           const accepted = forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId }, {
             onAdmission(value) {
               if (value === 'rejected') failedOpeningRelease?.rollback();
-              else failedOpeningRelease?.commit();
+              else if (value === 'accepted') failedOpeningRelease?.commit();
+              else failedOpeningRelease?.defer();
             },
           });
           if (accepted) {

@@ -2349,7 +2349,8 @@ async function dispatchSessionTurn(
       observeForkAdmission(options, admission => {
         turn.onForkAdmission(admission);
         if (admission === 'rejected') release?.rollback();
-        else release?.commit();
+        else if (admission === 'accepted') release?.commit();
+        else release?.defer();
       });
       try {
         const accepted = forkWorker(target, payload, init, options);
