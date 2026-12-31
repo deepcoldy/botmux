@@ -8,7 +8,7 @@ import { waitFleetOnline } from '../src/core/fleet-runtime.js';
 import { freshProc, type FleetState } from '../src/core/fleet-supervisor-policy.js';
 import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
 import { readFleetDurableProcessIdentity } from '../src/utils/process-identity.js';
-import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
+import { fleetProcessIdentityRuntime, readFleetProcessCommandLine } from '../src/core/fleet-process-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
 const fault = vi.hoisted(() => ({
@@ -186,9 +186,12 @@ describe('fleet orphan retirement with a failed durable write', () => {
     };
     const sup = new FleetSupervisor({ statePath, distDir, cwd: root, daemonEnv: {}, log: () => {} });
     try {
+      // bun 的 spawn 在子进程 exec 完成前就返回，此时 /proc/<pid>/cmdline 为空。这一行没有
+      // processStart，只能靠命令行认人；读到空值会被当成 pid 复用，不发 SIGTERM（#5084）。
+      const commandReady = () => readFleetProcessCommandLine(orphan.pid!)?.includes(script) === true;
       const deadline = Date.now() + 3000;
-      while (!pidAlive(orphan.pid!) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
-      expect(pidAlive(orphan.pid!)).toBe(true);
+      while (!commandReady() && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+      expect(commandReady()).toBe(true);
       writeFleetState(statePath, {
         supervisorPid: 999_999, supervisorStartedAt: 'prior',
         procs: [freshProc(name, '', orphan.pid!, 'T')],

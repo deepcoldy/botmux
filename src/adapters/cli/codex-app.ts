@@ -55,7 +55,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, substituteReadOnly, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
+    buildArgs({ sessionId, substituteReadOnly, guestGuard, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
@@ -79,6 +79,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       }
       if (quietResume) args.push('--strict-resume');
       if (disableCliBypass) args.push('--disable-cli-bypass');
+      if (guestGuard) args.push('--guest-guard');
       pushOpt(args, '--cwd', workingDir);
       // The runner renders these into the app's <identity> (runnerIdentityArgs).
       args.push(...runnerIdentityArgs(botName, botOpenId, larkAppId));
@@ -107,6 +108,8 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       // thread's persisted effort and must not probe at all.
       if (allowCodexReasoningCatalog === false) args.push('--codex-reasoning-catalog', 'off');
       pushOpt(args, '--service-tier', serviceTier);
+      // The browser runs in this runner, where the tool hook never sees it.
+      if (guestGuard) return args;
       pushOpt(args, '--browser-family', codexBrowser?.family);
       pushOpt(args, '--browser-plugin-root', codexBrowser?.pluginRoot);
       if (codexBrowser?.extensions?.length) pushOpt(args, '--browser-extensions', JSON.stringify(codexBrowser.extensions));

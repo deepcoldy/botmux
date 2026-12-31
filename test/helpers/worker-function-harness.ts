@@ -126,6 +126,7 @@ import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js'
 import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn, isolationPanePolicyDigestSet } from '../../src/adapters/cli/read-isolation.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
+import { withoutReplySecrets } from '../../src/core/guest-guard/secret-redaction.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
 import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
@@ -174,7 +175,7 @@ import {
 } from '../../src/adapters/cli/atomcode.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
-import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
+import { CODEX_MODEL_POLICY_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
 import { CodexAppEngineRootWaitCancelled } from '../../src/services/codex-app-engine-identity.js';
 import { antigravitySupersededHostDeferIndex, attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, parseTrailingBridgeNeedsInput, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
@@ -874,6 +875,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
     if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
+    if (key === 'withoutReplySecrets') return withoutReplySecrets;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // Runtime-plugin lifecycle predicates/helpers are module imports invisible to
     // the AST-extracted spawnCliBody; wire the real pure implementations (and
@@ -1118,6 +1120,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'isModelRemovalAbort') return isModelRemovalAbort;
     if (key === 'shouldInterruptRemovedModel') return shouldInterruptRemovedModel;
     if (key === 'modelRemovalReceiptKey') return modelRemovalReceiptKey;
+    if (key === 'CODEX_MODEL_POLICY_ERROR_CODE') return CODEX_MODEL_POLICY_ERROR_CODE;
     if (key === 'CODEX_MODEL_UNAVAILABLE_ERROR_CODE') return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
     // PR #4845's Codex App 429 classification references the rate-limit code
     // inside the extracted marker; the control line's cancel path also evaluates

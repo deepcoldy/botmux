@@ -10,6 +10,7 @@ import {
   wireRejectionMayHaveCommitted,
 } from '../../src/im/lark/outbound-cancel.js';
 import { guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply } from '../../src/im/lark/reply-footer-home.js';
+import { withoutMessageSecrets, withoutNodeSecrets, withoutReplySecrets } from '../../src/core/guest-guard/secret-redaction.js';
 
 /** Isomorphic twin of client.ts's module-private `protectedFinalReceipt`.
  * A sliced function loses sibling declarations, so reply/send slices resolve
@@ -105,6 +106,12 @@ const HARNESS_MODULE_IMPORTS: Record<string, unknown> = {
   guardReplyFooterSessionName,
   noteReplyFooterHomeMessage,
   noteReplyFooterHomeReply,
+  // PR #7046 redacts outbound text in sliced client send/update functions.
+  // The harness bot-registry mock does not register the visitor-policy resolver,
+  // so these real helpers remain inert unless a test wires the resolver.
+  withoutMessageSecrets,
+  withoutNodeSecrets,
+  withoutReplySecrets,
 };
 
 /** Execute a real client function without starting its module dependencies.

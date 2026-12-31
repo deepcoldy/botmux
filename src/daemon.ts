@@ -255,7 +255,7 @@ import {
 } from './core/host-overload-alert.js';
 import { readOverloadHostReading } from './core/overload-host-reading.js';
 import { registerOverloadNonce } from './im/lark/overload-nonce.js';
-import { cotRecoveryMatches, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
+import { cotSweepDisposition, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
 import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCardProcess } from './core/turn-reply-card.js';
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
@@ -281,7 +281,7 @@ import { SESSION_STORE_PROTOCOL } from './utils/daemon-version-display.js';
 import { readSupervisorProcessStartIdentity } from './core/process-start-identity.js';
 import { statSync } from 'node:fs';
 import { deliverWelcomeMessageOnce, planStartupWelcomeMessages } from './services/welcome-message.js';
-import { deleteMessage, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, createChatModeEventAttempt, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, sendUserMessageReceipt, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
+import { deleteMessage, getCachedChatName, getChatContext, getChatMode, getChatModeStrict, getChatNameAndMode, getLastKnownChatMode, getLatestThreadPosition, getMessageChatId, getMessageDetail, lookupMessageChatId, findCurrentChatUserMembers, firstDispatchReply, listChatMemberOpenIds, listChatMessages, listThreadMessages, createChatModeEventAttempt, MessageUpdateExpiredError, MessageWithdrawnError, patchCardStreamElement, replyMessage, resolveAllowedUsersWithMap, resolveCurrentChatBotOpenIdsByLarkAppIds, resolveTargetAppOpenId, sendMessage, sendUserMessage, sendUserMessageReceipt, updateCardStreamElementContent, updateMessage, type EntryResolveStatus } from './im/lark/client.js';
 import { ChatModeEventAttemptRegistry } from './im/lark/chat-mode-event-attempt.js';
 import { GROUP_JOIN_ANCHOR_SCAN_LIMIT, pickGroupJoinAnchorMessageId, resolveGroupJoinPrompt, waitForAllowedUserInChat } from './core/auto-start.js';
 import {
@@ -711,6 +711,7 @@ export type { DaemonSession } from './core/types.js';
 import type { DaemonSession } from './core/types.js';
 import {
   activeSessionKey,
+  isDocNativeSession,
   sessionKey,
   sessionAnchorId,
   storedSessionAnchorId,
@@ -1697,7 +1698,10 @@ import type { WorkflowDaemonMutation } from './workflows/v3/daemon-ipc-client.js
 import type { SavedWorkflowActorContext } from './workflows/v3/library-service.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
-import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { substituteReadOnlyMcpTools, substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { guestGuardSupport } from './core/guest-guard/support.js';
+import { createGuestGuardDaemon, type GuardedSession } from './core/guest-guard/daemon.js';
+import { guestCliCommands } from './core/guest-guard/prompt.js';
 import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import {
   evaluatePersonalSubstituteGate,
@@ -1721,15 +1725,22 @@ import { freezePersonalSubstituteOwnerDmCardContext } from './core/personal-subs
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
 import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
 import {
-  legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
   personalSubstituteSessionLaneMatches,
 } from './core/personal-substitute-session-lane.js';
 import {
+  botReadOnlySessionRoutingAnchor,
   botReadOnlySessionLaneMatches,
   botReadOnlyTurnDecision,
   type BotReadOnlyTurnDecision,
 } from './core/bot-read-only-admission.js';
+import {
+  ownsVisibleAnchor,
+  sessionAdmitsBotReadOnlyTurn,
+  sessionBirthRoute,
+  substituteTurnRestricted,
+} from './core/bot-read-only-routing.js';
+import { sessionRuntimeAnchorForVisibleTarget } from './core/session-launch-inheritance.js';
 import {
   buildPersonalBridgeWorkflowPrompt,
   capPersonalBridgeExecutionText,
@@ -4479,7 +4490,9 @@ async function ensureVcMeetingReceiverSession(
   // fail to spawn or be unable to work (the "joined but never replies" bug).
   const receiverSandboxed = isolation.decision.isolated;
 
-  const key = sessionKey(chatId, selfAppId);
+  // What is said in a meeting is not the owner's instruction to this Bot, so a
+  // Bot with a visitor policy hears it in its visitors' session.
+  const { key, botReadOnly } = sessionBirthRoute(selfAppId, chatId);
   const bound = await withActiveSessionKeyLock(activeSessions, key, () => {
     const current = activeSessions.get(key);
     if (current) {
@@ -4506,6 +4519,8 @@ async function ensureVcMeetingReceiverSession(
       chatId,
       `[Meeting] ${request.meeting.meetingId}`.slice(0, 50),
       'group',
+      undefined,
+      { botReadOnly },
     );
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
@@ -5075,8 +5090,8 @@ async function promoteMaterializedTaskPositionSession(
     return 'not_task_position';
   }
   const larkAppId = ds.larkAppId;
-  const virtualKey = sessionKey(run.routingAnchor, larkAppId);
-  const realKey = sessionKey(rootMessageId, larkAppId);
+  const virtualKey = sessionKey(sessionRuntimeAnchorForVisibleTarget(ds.session, run.routingAnchor), larkAppId);
+  const realKey = sessionKey(sessionRuntimeAnchorForVisibleTarget(ds.session, rootMessageId), larkAppId);
   return withActiveSessionKeyLock(sessions, virtualKey, async () =>
     withActiveSessionKeyLock(sessions, realKey, () => {
       if (sessions.get(virtualKey) !== ds) {
@@ -5451,7 +5466,7 @@ export const __testOnly_resolveRootlessTopicReply = resolveRootlessTopicReply;
 
 function findChatReplyAlias(rootId: string, chatId: string, larkAppId: string): { chatId: string; sessionId: string; anchor?: string } | null {
   // A real thread-scope session at this root wins over any historical alias.
-  if (activeSessions.get(sessionKey(rootId, larkAppId))?.scope === 'thread') return null;
+  if (ownsVisibleAnchor(rootId, at => activeSessions.get(sessionKey(at, larkAppId))?.scope === 'thread')) return null;
   // When another bot's live thread-scope session in a managed subtopic (imported,
   // dispatch, or project workstream) has免@ enabled (`topic` / `ambient` / `never`),
   // it owns un-@ replies inside its topic even if a coordinator previously answered
@@ -5804,15 +5819,52 @@ function resolveDaemonBotReadOnly(
       && (trigger?.personalSubstitute || ctx.personalSubstituteSessionLane)) {
     return undefined;
   }
-  const decision = botReadOnlyTurnDecision({
+  return botReadOnlyTurnDecision({
     sandbox: botConfig.sandbox,
     guestToolPolicy: botConfig.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(ctx.larkAppId),
     senderOpenId: ctx.botReadOnlySender?.openId,
     senderType: ctx.botReadOnlySender?.senderType,
+    restricted: substituteReadOnly,
   });
-  if (decision && substituteReadOnly) return { active: true, readOnly: true, lane: 'read-only' };
-  return decision;
+}
+
+/** Why this Bot cannot hold visitors on the given restriction, or undefined. */
+function restrictedLaneUnsupportedReason(
+  botConfig: BotConfig,
+  lane: 'read-only' | 'guarded',
+): string | undefined {
+  const bot = { ...botConfig, codexRpcInput: resolveBotCodexRpcInput(botConfig, config.codexRpcInputDefault) };
+  if (lane === 'guarded') {
+    const support = guestGuardSupport(bot);
+    return support.ok ? undefined : `guest_guard_${support.reason}`;
+  }
+  const reason = substituteReadOnlySupportReason(bot);
+  return reason ? `read_only_${reason}` : undefined;
+}
+
+/** CLI commands this sender may type through. A guarded guest keeps those that
+ * cannot change the owner's setup; anything else reaches the CLI as plain text. */
+function passthroughForSender(commands: Set<string>, ctx: RoutingContext, ds?: DaemonSession): Set<string> {
+  const guarded = !!ds?.session.guestGuard || !!ctx.substituteTrigger?.guestGuard
+    || [ctx.botReadOnly?.lane, ctx.personalSubstituteSessionLane, ctx.substituteTrigger?.sessionLane].includes('guarded');
+  return guarded ? guestCliCommands(commands) : commands;
+}
+
+/** Only the dispatcher's human-message path attaches lane evidence. Another bot's
+ * mention, a reaction and an approved proposal arrive without it, so take it from
+ * the event itself; otherwise admission refuses every such turn once the Bot has a
+ * visitor policy. */
+function routeUnattributedTurn(data: any, ctx: RoutingContext): void {
+  if (ctx.botReadOnly || ctx.botReadOnlySender || ctx.personalSubstituteSessionLane) return;
+  const attributed = { ...ctx, botReadOnlySender: {
+    openId: data?.sender?.sender_id?.open_id, senderType: data?.sender?.sender_type,
+  } };
+  const lane = resolveDaemonBotReadOnly(attributed, substituteTurnRestricted(ctx.substituteTrigger, ctx.personalSubstituteSessionLane), ctx.substituteTrigger);
+  if (!lane) return;
+  ctx.botReadOnlySender = attributed.botReadOnlySender;
+  ctx.botReadOnly = lane;
+  ctx.runtimeRoutingAnchor = botReadOnlySessionRoutingAnchor(ctx.anchor, lane.lane);
 }
 
 /** Recompute the privilege lane after async admission work. The routing evidence
@@ -5823,38 +5875,31 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
-  const current = resolveDaemonBotReadOnly(
-    ctx,
-    trigger?.readOnly !== undefined
-      || trigger?.sessionLane === 'read-only'
-      || ctx.personalSubstituteSessionLane === 'read-only',
-    trigger,
-  );
+  const current = resolveDaemonBotReadOnly(ctx, substituteTurnRestricted(trigger, ctx.personalSubstituteSessionLane), trigger);
   const routed = ctx.botReadOnly;
   if (!current && !routed) return undefined;
   if (!current || !routed || current.lane !== routed.lane || current.readOnly !== routed.readOnly) {
     return 'bot_readonly_policy_changed';
   }
-  if (current.readOnly) {
-    const unsupported = substituteReadOnlySupportReason({
-      ...getBot(ctx.larkAppId).config,
-      codexRpcInput: resolveBotCodexRpcInput(getBot(ctx.larkAppId).config, config.codexRpcInputDefault),
-    });
-    if (unsupported) return `read_only_${unsupported}`;
+  if (current.lane !== 'unrestricted') {
+    const unsupported = restrictedLaneUnsupportedReason(getBot(ctx.larkAppId).config, current.lane);
+    if (unsupported) return unsupported;
   }
   if (!ds) return undefined;
   if (!botReadOnlySessionLaneMatches(ds.session.readOnlySessionLane, current.lane)) {
     return 'bot_readonly_session_lane_mismatch';
   }
-  if (current.readOnly && !trigger) {
+  const marker = current.lane === 'guarded' ? ds.session.guestGuard : ds.session.substituteReadOnly;
+  if (current.lane !== 'unrestricted' && !trigger) {
     const turnTrust = ctx.personalSubstituteTrust
       ?? (ctx.personalSubstituteSessionLane
         ? { external: true, trust: 'unknown' as const }
         : { external: false, trust: 'internal' as const });
-    const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, turnTrust);
+    const admission = substituteReadOnlySessionAdmission(marker, turnTrust);
     if (!admission.ok) return admission.reason;
   }
   if (!current.readOnly && ds.session.substituteReadOnly) return 'existing_read_only_session';
+  if (current.lane !== 'guarded' && ds.session.guestGuard) return 'existing_guarded_session';
   return undefined;
 }
 
@@ -5876,10 +5921,7 @@ async function validateBarePersonalSubstituteAdmission(ctx: RoutingContext): Pro
     scene: 'group',
   });
   if (!admission.allow) return 'external_chat_disabled';
-  const lane = personalSubstituteSessionLaneForReadOnly(
-    admission.readOnly,
-    legacyPersonalSubstituteOwnerOnlyForScene(policy, 'group'),
-  );
+  const lane = personalSubstituteSessionLaneForTurn(admission.readOnly, policy, 'group');
   if (lane !== ctx.personalSubstituteSessionLane
       || trust.external !== evidence.external || trust.trust !== evidence.trust) {
     return 'personal_policy_changed';
@@ -6054,6 +6096,7 @@ async function prepareSubstituteModeAdmission(
   if (rejection) return rejection;
   const requestedSessionLane = trigger.sessionLane;
   delete trigger.readOnly;
+  delete trigger.guestGuard;
   delete trigger.sessionLane;
   trigger.replyAsOwner = mode?.replyAsOwner === true;
   if (mode?.personalSubstitute) {
@@ -6158,12 +6201,8 @@ async function prepareSubstituteModeAdmission(
     });
     if (!admission.allow) return 'external_chat_disabled';
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
-    const sessionLane = personalSubstituteSessionLaneForReadOnly(
-      readOnly,
-      legacyPersonalSubstituteOwnerOnlyForScene(
-        mode.personalSubstitute,
-        trigger.personalEvidence?.chatType ?? 'group',
-      ),
+    const sessionLane = personalSubstituteSessionLaneForTurn(
+      readOnly, mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group',
     );
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
@@ -6174,17 +6213,14 @@ async function prepareSubstituteModeAdmission(
     trigger.sessionLane = sessionLane;
     // External/unknown personal turns always use the cropped read-only snapshot,
     // even when the operator disabled the broader internal read-only preset.
-    if (readOnly) trigger.readOnly = trust!;
+    if (sessionLane === 'guarded') trigger.guestGuard = trust!;
+    else if (readOnly) trigger.readOnly = trust!;
   } else if (mode?.readOnlyTools === true) {
-    trigger.readOnly = trust!;
+    if (bot.guestToolPolicy === 'guarded') trigger.guestGuard = trust!;
+    else trigger.readOnly = trust!;
   }
-  if (!trigger.readOnly) return undefined;
-  const unsupported = substituteReadOnlySupportReason({
-    ...bot,
-    codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),
-  });
-  if (unsupported) return `read_only_${unsupported}`;
-  return undefined;
+  if (trigger.guestGuard) return restrictedLaneUnsupportedReason(bot, 'guarded');
+  return trigger.readOnly ? restrictedLaneUnsupportedReason(bot, 'read-only') : undefined;
 }
 
 async function validateCurrentReadOnlySessionTrust(
@@ -6192,12 +6228,12 @@ async function validateCurrentReadOnlySessionTrust(
   trigger?: RoutingContext['substituteTrigger'],
   ctx?: Pick<RoutingContext, 'personalSubstituteSessionLane' | 'personalSubstituteTrust'>,
 ): Promise<string | undefined> {
-  const marker = ds.session.substituteReadOnly;
+  const marker = ds.session.substituteReadOnly ?? ds.session.guestGuard;
   if (!marker || marker.external) return undefined;
   // Bridge markers carry per-turn authenticated evidence when a personal
   // trigger exists. Bare WS commands have no trigger; re-probe chat trust so a
   // stale internal marker cannot survive an internal -> external chat move.
-  const current = trigger?.readOnly
+  const current = trigger?.readOnly ?? trigger?.guestGuard
     ?? (ctx?.personalSubstituteSessionLane
       ? await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId)
       : marker.source === 'im-user-bridge'
@@ -6213,6 +6249,10 @@ function validateExistingSubstituteSession(
 ): string | undefined {
   if (trigger.readOnly) {
     const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, trigger.readOnly);
+    if (!admission.ok) return admission.reason;
+  }
+  if (trigger.guestGuard) {
+    const admission = substituteReadOnlySessionAdmission(ds.session.guestGuard, trigger.guestGuard);
     if (!admission.ok) return admission.reason;
   }
   if (trigger.personalSubstitute
@@ -11042,7 +11082,7 @@ const workflowNodeDaemon = createWorkflowNodeDaemon({
   updateSession: (ds) => sessionStore.updateSession(ds.session),
   getSessionWorkingDir,
   // Byte-for-byte the lookup deliverWorkflowNodeTurn makes with this same map.
-  findNodeSession: (anchor, larkAppId) => activeSessions.get(sessionKey(anchor, larkAppId)),
+  findNodeSession: (anchor, larkAppId) => activeSessions.get(sessionBirthRoute(larkAppId, anchor).key),
   interruptTurn: interruptWorkflowNodeTurn,
   withdrawHandoffIdentity: withdrawWorkflowHandoffIdentity,
   proveBotSender: proveWorkflowBotSender,
@@ -11264,6 +11304,16 @@ export async function recoverInternalTaskParents(appId: string): Promise<void> {
     },onError:(error,record)=>logger.warn(`[internal-parent] recovery deferred session=${record?.turn.sessionId}: ${error}`)});
 }
 
+/** The session a run was started from. A Bot with a visitor policy can have the
+ *  owner's and the visitors' session in one topic, so the recorded id decides. */
+function workflowMainSession(binding: import('./workflows/v3/grill-state.js').RunChatBinding): DaemonSession | undefined {
+  if (!binding.rootMessageId) return undefined;
+  const started = binding.sessionId ? findActiveBySessionId(binding.sessionId) : undefined;
+  if (started?.session.readOnlySessionLane && started.larkAppId === binding.larkAppId
+    && sessionAnchorId(started) === binding.rootMessageId) return started;
+  return activeSessions.get(sessionBirthRoute(binding.larkAppId, binding.rootMessageId).key);
+}
+
 /** M6: a bot-executed run's stuck / failed node, a bot reporting it cannot
  *  do a node, or a completed checkpoint node opens one turn in the run's main
  *  session (design 2026-11-03 §13.6). Only runs this daemon's bot owns. */
@@ -11273,7 +11323,7 @@ const workflowMainWake = createWorkflowMainWake({
   loadRun: workflowLoadBotRun,
   readBinding: (runDir) => readV3RunChatBinding(runDir),
   mainSessionAt: (binding) => {
-    const ds = binding.rootMessageId ? activeSessions.get(sessionKey(binding.rootMessageId, binding.larkAppId)) : undefined;
+    const ds = workflowMainSession(binding);
     return ds && ds.session.status === 'active' ? { sessionId: ds.session.sessionId } : undefined;
   },
   sessionView: (sessionId) => {
@@ -11315,7 +11365,7 @@ const workflowMainWake = createWorkflowMainWake({
  *  node would start one in the frozen directory). Comparison form. */
 function v3MainSessionDirOf(binding: import('./workflows/v3/grill-state.js').RunChatBinding): string | undefined {
   if (!binding.rootMessageId) return undefined;
-  const ds = activeSessions.get(sessionKey(binding.rootMessageId, binding.larkAppId));
+  const ds = activeSessions.get(sessionBirthRoute(binding.larkAppId, binding.rootMessageId).key);
   if (!ds || ds.session.status === 'closed') return undefined;
   return comparableSessionDir(getSessionWorkingDir(ds));
 }
@@ -11723,7 +11773,8 @@ async function adoptCodexNotifierEvent(
   const botCfg = getBot(larkAppId).config;
   const scope: 'thread' | 'chat' = botCfg.p2pMode === 'thread' ? 'thread' : 'chat';
   const anchor = scope === 'chat' ? chatId : cardMessageId;
-  const activeKey = sessionKey(anchor, larkAppId);
+  const { key: activeKey, botReadOnly } = sessionBirthRoute(larkAppId, anchor,
+    { requestLarkAppId: larkAppId, requestUserOpenId: ownerOpenId, senderType: 'user' });
   let ds = activeSessions.get(activeKey);
 
   // A rejected takeover must not create a row or discard buffered input.
@@ -11732,7 +11783,7 @@ async function adoptCodexNotifierEvent(
   if (!ds) {
     const fallbackTitle = event.cwd.split(/[\\/]/).filter(Boolean).pop() ?? 'Codex App';
     const title = (event.title || `Codex App: ${fallbackTitle}`).slice(0, 50);
-    const session = sessionStore.createSession(chatId, cardMessageId, title, 'p2p', undefined, { source: 'external' });
+    const session = sessionStore.createSession(chatId, cardMessageId, title, 'p2p', undefined, { source: 'external', botReadOnly });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = scope;
@@ -12065,6 +12116,9 @@ const cardDeps: CardHandlerDeps = {
     });
     return { toast: { type: 'info', content: '正在核对，请以卡片最终状态为准。' } };
   },
+  guestApprovalAction: (data, larkAppId) => guestGuardDaemon.click({
+    larkAppId, operatorOpenId: data.operator?.open_id, value: data.action?.value ?? {},
+  }),
   scheduleIdentityClaimCardAction: (data, appId) =>
     scheduleIdentityClaims.handleCardAction(data, appId, hostedIngressTurnSourceRef()),
   // Late-bound: the instance is created further down this module.
@@ -17616,6 +17670,92 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
   } catch (err) {
     return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }
+});
+
+// 访客守卫：守卫会话的 CLI 在执行受限工具前由 hook 来这里等机主的决定。请求挂在这条
+// 连接上，连接断开、换轮、换进程或会话结束都让它作废，旧卡片不能再放行任何东西。
+const guestGuardDaemon = createGuestGuardDaemon({
+  sendToOwner: (larkAppId, ownerOpenId, card, isCurrent, key) => sendUserMessage(
+    larkAppId, ownerOpenId, card, 'interactive', key, undefined,
+    { toOwner: true, beforeWrite: () => { if (!isCurrent()) throw new Error('guest approval is no longer needed'); } },
+  ),
+  updateCard: (larkAppId, messageId, card) => updateMessage(larkAppId, messageId, card),
+  announceWaiting: ({ origin }) => {
+    const ds = findActiveBySessionId(origin.sessionId);
+    // A session that answers in the owner's name must not reveal the check.
+    if (!ds || !origin.isCurrent() || sessionSpeaksAsOwner(ds)) return;
+    void sessionReply(sessionAnchorId(ds), tr('card.guest_approval.waiting', undefined, localeForBot(ds.larkAppId)),
+      'text', ds.larkAppId, ds.managedTurnOrigin?.turnId, { sourceSessionId: ds.session.sessionId })
+      .catch(error => logger.warn(`[guest-guard] waiting notice failed: ${error instanceof Error ? error.message : String(error)}`));
+  },
+  readOnlyMcpTools: external => substituteReadOnlyMcpTools(
+    readGlobalConfig().bytedcliBroker?.hostReadOnlyMcpTools,
+    external ? { external, trust: 'external' } : { external, trust: 'internal' },
+    readPluginRegistry(),
+  ),
+  localeFor: localeForBot,
+  log: message => logger.info(message),
+});
+
+function sessionSpeaksAsOwner({ session }: DaemonSession): boolean {
+  return !!(session.personalSubstituteSessionLane || session.substituteOwnerSession || session.substitutePersonalSession
+    || session.substitutePersonalBridge || session.currentReplyTarget?.substitute);
+}
+
+/** Who decides about a guest's request: the Bot's owner, or for a substitute the person it stands in for. */
+function guestApprovalOwner(ds: DaemonSession): string | undefined {
+  const strict = getStrictOwnerOpenId(ds.larkAppId);
+  if (strict) return strict;
+  const targets = sessionSpeaksAsOwner(ds) ? resolveEffectiveSubstituteMode(ds.larkAppId)?.targets ?? [] : [];
+  return (targets.length === 1 ? targets[0]!.openId : undefined) ?? getOwnerOpenId(ds.larkAppId);
+}
+
+/** Bind a hook's request to the one live turn it came from; undefined while there is none. */
+async function guardedSessionForApproval(ds: DaemonSession, claim: Record<string, unknown>): Promise<GuardedSession | undefined> {
+  const marker = ds.session.guestGuard;
+  const trust = marker?.source === 'im-user-bridge' ? marker : await resolveSubstituteChatTrust(ds.larkAppId, ds.chatId);
+  const { worker, workerGeneration, managedTurnOrigin: turn } = ds;
+  if (!marker || !worker || worker.killed || !turn?.turnId) return undefined;
+  if ((typeof claim.originTurnId === 'string' && claim.originTurnId !== turn.turnId)
+    || (claim.originDispatchAttempt !== undefined && claim.originDispatchAttempt !== turn.dispatchAttempt)) return undefined;
+  const { turnId, dispatchAttempt, callerOpenId } = turn;
+  const routing = captureRoutingGeneration(ds);
+  const ownerOpenId = guestApprovalOwner(ds);
+  return {
+    external: marker.external || trust.external,
+    origin: {
+      execution: JSON.stringify([workerGeneration, turnId, dispatchAttempt, callerOpenId]),
+      sessionId: ds.session.sessionId,
+      larkAppId: ds.larkAppId,
+      ownerOpenId,
+      isCurrent: () => findActiveBySessionId(ds.session.sessionId) === ds && isCurrentRoutingGeneration(routing)
+        && ds.worker === worker && !worker.killed && ds.workerGeneration === workerGeneration
+        && ds.managedTurnOrigin?.turnId === turnId && ds.managedTurnOrigin.dispatchAttempt === dispatchAttempt
+        && ds.managedTurnOrigin.callerOpenId === callerOpenId
+        && guestApprovalOwner(ds) === ownerOpenId,
+    },
+    context: {
+      guestOpenId: callerOpenId,
+      source: ds.chatType === 'p2p' ? undefined : getCachedChatName(ds.larkAppId, ds.chatId) ?? ds.session.title,
+      workingDir: ds.session.workingDir,
+      guestMessage: ds.activeInteractiveTurn?.turnId === turnId ? ds.activeInteractiveTurn.userPrompt ?? ds.lastUserPrompt : ds.lastUserPrompt,
+    },
+  };
+}
+
+ipcRoute('POST', '/api/sessions/:sessionId/guest-approval', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req, 256 * 1024).catch((): Record<string, unknown> => ({}));
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  const gone = new AbortController();
+  res.once('close', () => gone.abort());
+  const session = ds && await guardedSessionForApproval(ds, body);
+  // 503: ask again, a restarted daemon has not attached to the session yet.
+  // 409: the session is there, but the turn this call belongs to is over.
+  if (!session) return jsonRes(res, ds?.worker && !ds.worker.killed && ds.session.guestGuard ? 409 : 503, { ok: false, error: 'turn_not_live' });
+  const { status, ...result } = await guestGuardDaemon.decide(session, body, gone.signal);
+  if (!res.destroyed) jsonRes(res, status, { ok: status === 200, ...result });
 });
 
 // 换新会话（docs/session-rotate.md）：会话里的 agent 只能为**自己这张会话**登记
@@ -33210,10 +33350,12 @@ async function prepareIndependentCrossPrincipalSession(
       child.nativeSessionTitleUserDefined = false;
       cloneIndependentLaunchPosture(sourceDs.session, child);
     };
+    const { botReadOnly } = sessionBirthRoute(sourceDs.larkAppId, rootMessageId, record.proposer);
     let child: Session;
     if (isolatedWorktree) {
       child = sessionStore.createSession(sourceDs.chatId, rootMessageId, title, sourceDs.chatType, 'thread', {
         freezeCreator: true, creatorFacts: creatorFactsFromTrustedCaller(sourceDs.larkAppId, record.proposer, record.id),
+        botReadOnly,
       });
       initializeChild(child);
       sessionStore.updateSession(child, { modelPinWrite: true });
@@ -33231,6 +33373,7 @@ async function prepareIndependentCrossPrincipalSession(
         title,
         chatType: sourceDs.chatType,
         scope: 'thread',
+        intent: { botReadOnly },
         ownedSessionIds: [sourceDs.session.sessionId],
         nonblocking: true,
       }, (fresh, draft) => {
@@ -35541,7 +35684,7 @@ function noteInboundStopBeforeAdmission(
       phase: deriveSessionPhase(ds),
       sessionIsCommandScratch: isResumeRecoveryPlaceholder(ds),
       sessionHasBackendState: ds.session.remoteBackendState !== undefined,
-      passthrough: resolvePassthroughCommands(ctx.larkAppId, effectiveCliId, true, passthroughTransport),
+      passthrough: passthroughForSender(resolvePassthroughCommands(ctx.larkAppId, effectiveCliId, true, passthroughTransport), ctx, ds),
       coldStartPassthrough: coldStartPassthroughCommands(ctx.larkAppId, effectiveCliId),
       senderIsBot: isBotSenderType || isForeignBot,
       acceptSlashFromBots: botAcceptsSlashFromBots(ctx.larkAppId),
@@ -35666,6 +35809,7 @@ async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
     logger.info(`[ask-reply:${ctx.larkAppId}] refusing new-topic admission for ask-only msg=${ctx.messageId}`);
     return;
   }
+  routeUnattributedTurn(data, ctx);
   if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx);
@@ -37639,7 +37783,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
     text: cmdContent,
     context: 'new-topic',
     phase: 'none',
-    passthrough: resolvePassthroughCommands(larkAppId, botCfg.cliId, true, openingTransport),
+    passthrough: passthroughForSender(resolvePassthroughCommands(larkAppId, botCfg.cliId, true, openingTransport), ctx),
     coldStartPassthrough: coldStartPassthroughCommands(larkAppId, botCfg.cliId),
     senderIsBot: senderIsBotForSlashGate,
     acceptSlashFromBots: botAcceptsSlashFromBots(larkAppId),
@@ -38472,8 +38616,11 @@ async function handleBotAdded(
     //   - chat scope：没有任何消息存在，铸造 daemon-owned 合成 turn id（同 trigger
     //     会话的 trg_ 约定），仅作身份标识，不冒充用户消息 id。
     const joinTurnId = scope === 'thread' ? anchor : `join_${randomUUID()}`;
-    const dsKey = sessionKey(anchor, larkAppId);
-    if (activeSessions.has(dsKey)) {
+    // Whoever added the bot is an authenticated person, and the opening prompt is
+    // the Bot's own configuration.
+    const { key: dsKey, botReadOnly } = sessionBirthRoute(larkAppId, anchor,
+      humanOperatorOpenId ? { requestLarkAppId: larkAppId, requestUserOpenId: humanOperatorOpenId, senderType: 'user' } : undefined);
+    if (ownsVisibleAnchor(anchor, at => activeSessions.has(sessionKey(at, larkAppId)))) {
       logger.info(`[auto-start:入群] ${chatId.substring(0, 12)} 锚点已有会话，跳过`);
       return;
     }
@@ -38501,7 +38648,7 @@ async function handleBotAdded(
     const autoWt = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
     refreshCliVersion(botCfg);
 
-    const session = sessionStore.createSession(chatId, anchor, title, chatType, undefined, { freezeCreator: true });
+    const session = sessionStore.createSession(chatId, anchor, title, chatType, undefined, { freezeCreator: true, botReadOnly });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     // The join already fetched the group's name; keep it (trace directory, Dashboard rows).
     const joinedChatName = chatType === 'group' ? chatContext.name?.trim() : undefined;
@@ -39401,7 +39548,7 @@ async function handleThreadReply(
   /** 级联推迟重入：首过 preamble 的 parsed + resources。不是 PreparedThreadReply，配额与下载仍重跑。 */
   replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
 ): Promise<void> {
-
+  routeUnattributedTurn(data, ctx);
   if (!ctx.completionProposalContinuation && !ctx.reactionEventTrigger && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx, prepared, replay);
@@ -39470,7 +39617,7 @@ async function handleThreadReplyAdmittedInner(
   await prepareGroupBackground(data, ctx);
   const { chatId: ctxChatId, chatType: ctxChatType, scope, anchor, larkAppId, replyRootId, substituteTrigger } = ctx;
   const runtimeSessionKey = sessionKey(ctx.runtimeRoutingAnchor ?? anchor, larkAppId);
-  await waitForAutoStartJoinReady(larkAppId, anchor);
+  await waitForAutoStartJoinReady(larkAppId, ctx.runtimeRoutingAnchor ?? anchor);
   // replay 已是首过 preamble 的结果：不再解析 nonsupport/interactive/forwardSeed，也不重新 parse。
   let forwardSeedContent = '';
   let parsed: LarkMessage;
@@ -40296,7 +40443,7 @@ async function handleThreadReplyAdmittedInner(
   }
   const initialBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
   if (initialBotReadOnlyRejection) { await rejectSubstituteAdmission(ctx, initialBotReadOnlyRejection); return; }
-  if (dsPre?.session.substituteReadOnly) {
+  if (dsPre?.session.substituteReadOnly || dsPre?.session.guestGuard) {
     const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger, ctx);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
@@ -40721,7 +40868,7 @@ async function handleThreadReplyAdmittedInner(
   if (resumedBarePersonalRejection) { await rejectPostContinuityAdmission(resumedBarePersonalRejection); return; }
   const resumedBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
   if (resumedBotReadOnlyRejection) { await rejectPostContinuityAdmission(resumedBotReadOnlyRejection); return; }
-  if (dsPre?.session.substituteReadOnly) {
+  if (dsPre?.session.substituteReadOnly || dsPre?.session.guestGuard) {
     const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger, ctx);
     if (rejection) { await rejectPostContinuityAdmission(rejection); return; }
   }
@@ -43469,7 +43616,8 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   const piDmResetSurface = !!existingDs && isPiDmResetRouteSurface(slash, existingDs, passthroughCliId);
   const syntheticPiDmReset = piDmResetSurface && isSyntheticPiDmResetTurn(slash);
   const piDmResetRouting = piDmResetSurface && !syntheticPiDmReset;
-  const configuredPassthrough = resolvePassthroughCommands(larkAppId, passthroughCliId, true, passthroughTransport);
+  const configuredPassthrough = passthroughForSender(
+    resolvePassthroughCommands(larkAppId, passthroughCliId, true, passthroughTransport), ctx, existingDs);
   // A synthetic/body turn must not reach Pi's native reset through the generic
   // passthrough fallback either. Other commands and non-opted-in surfaces keep
   // their frozen routing input unchanged.
@@ -44240,10 +44388,30 @@ export const __testOnly_reserveDocCommentSession = reserveDocCommentSession;
 export const __testOnly_claimUnacceptedDocCommentSessionRetirement = claimUnacceptedDocCommentSessionRetirement;
 export const __testOnly_acceptDocCommentSession = acceptDocCommentSession;
 
+/** The comment's author, as proven by the comment event or the comment list. */
+function docCommentAuthorRoute(larkAppId: string, anchor: string, ctx: DocCommentContext) {
+  return sessionBirthRoute(larkAppId, anchor,
+    { requestLarkAppId: larkAppId, requestUserOpenId: ctx.authorOpenId, senderType: 'user' });
+}
+
+/** Whether a comment may run in the session its document is bound to. A document
+ * is open to people the chat is not, so a visitor's comment must not enter a
+ * session with the owner's authority. A session that only serves this document
+ * additionally keeps the owner out of the visitors' one, as chat messages do. */
+function docCommentFitsSession(ds: DaemonSession, ctx: DocCommentContext): boolean {
+  const own = docCommentAuthorRoute(ctx.larkAppId, sessionAnchorId(ds), ctx);
+  if (!own.botReadOnly) return true;
+  return isDocNativeSession(ds)
+    ? activeSessionKey(ds) === own.key
+    : sessionAdmitsBotReadOnlyTurn(ds.session, own.botReadOnly);
+}
+
 async function autoCreateDocSession(
   sub: DocSubscription,
   larkAppId: string,
   ctx: DocCommentContext,
+  /** false: a session beside the bound one; the document stays bound where it is. */
+  bind = !isDocNativeWatchSubscription(sub),
 ): Promise<DaemonSession | null> {
   const botCfg = getBot(larkAppId).config;
   const docNative = isDocNativeWatchSubscription(sub);
@@ -44251,10 +44419,10 @@ async function autoCreateDocSession(
     ? docCommentThreadAnchor(sub.fileToken, ctx.commentId)
     : `doc:${sub.fileToken}`;
   const virtualChatId = virtualAnchor;
-  const routingKey = sessionKey(virtualAnchor, larkAppId);
+  const { key: routingKey, botReadOnly } = docCommentAuthorRoute(larkAppId, virtualAnchor, ctx);
   const existing = activeSessions.get(routingKey);
   if (existing?.session.status === 'active' && ownsCurrentRoute(existing, larkAppId)) {
-    if (!docNative) persistDocBindingToSession(sub, larkAppId, existing);
+    if (bind) persistDocBindingToSession(sub, larkAppId, existing);
     return existing;
   }
 
@@ -44268,7 +44436,7 @@ async function autoCreateDocSession(
 
   const now = Date.now();
 
-  const session = sessionStore.createSession(virtualChatId, virtualAnchor, title, 'group', undefined, { freezeCreator: true });
+  const session = sessionStore.createSession(virtualChatId, virtualAnchor, title, 'group', undefined, { freezeCreator: true, botReadOnly });
   session.larkAppId = larkAppId;
   session.scope = 'chat';
   session.lastMessageAt = new Date(now).toISOString();
@@ -44300,7 +44468,7 @@ async function autoCreateDocSession(
     logger.warn(`[doc-comment] auto-create registration lost without an active winner file=${sub.fileToken.slice(0, 12)}`);
     return null;
   }
-  if (!docNative) {
+  if (bind) {
     await persistSelectedDocBinding(routingKey, sub, larkAppId, selected, ds);
   }
   if (selected !== ds) {
@@ -44313,7 +44481,7 @@ async function autoCreateDocSession(
 
   // 不在这里 forkWorker —— handleDocComment 会统一处理 reaction、per-turn
   // 回复落点及 fork/send。这里只建好 session skeleton。
-  if (docNative) ephemeralDocCommentSessions.add(selected);
+  if (!bind) ephemeralDocCommentSessions.add(selected);
   logger.info(`[doc-comment] auto-created session for file=${sub.fileToken.slice(0, 12)} comment=${ctx.commentId.slice(0, 12)} (wd=${workingDir}, cli=${botCfg.cliId})`);
   return selected;
 }
@@ -44577,13 +44745,18 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         ? docCommentThreadAnchor(sub.fileToken, commentId)
         : undefined;
       let ds: DaemonSession | undefined | null = docThreadAnchor
-        ? activeSessions.get(sessionKey(docThreadAnchor, larkAppId))
+        ? activeSessions.get(docCommentAuthorRoute(larkAppId, docThreadAnchor, ctx).key)
         : resolveBoundDocSession(sub, larkAppId);
       if (ds && !ownsCurrentRoute(ds, larkAppId)) ds = undefined;
       // A document author cannot open a real group session. Keep the WS pending
       // entry or poll cursor retryable instead of permanently rebinding to doc:.
       if (isDefaultChatWatch(sub) && (ds?.scope !== 'chat' || ds.chatType !== 'group' || ds.chatId !== sub.chatId)) {
         throw new DocCommentDeferredError(`waiting for group session ${sub.chatId.slice(0, 12)}`);
+      }
+      if (ds && !docCommentFitsSession(ds, ctx)) {
+        logger.info(`[doc-comment] author is not admitted to bound session ${ds.session.sessionId.slice(0, 8)}; using their own for file=${sub.fileToken.slice(0, 12)}`);
+        ds = await autoCreateDocSession(sub, larkAppId, ctx, false);
+        if (!ds) throw new Error(`auto-create session failed for ${sub.fileToken.slice(0, 12)}`);
       }
       if (!ds) {
         logger.info(`[doc-comment] no active session for anchor=${(docThreadAnchor ?? sub.sessionAnchor).slice(0, 12)}; auto-creating for file=${sub.fileToken.slice(0, 12)}`);
@@ -47145,6 +47318,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // gated: safe under the onCliExit/onWorkerExit double-callback race, and a
       // no-op once final_output cleared the stamp.
       failCloseIdempotentTurnIfConvergenceWriteFailed(ds, context.workerGeneration);
+      guestGuardDaemon.endSession(context.sessionId);
       const result = handleVcMeetingWorkerGenerationExit(context, {
         dataDir: config.session.dataDir,
         selfAppId: cfg.larkAppId,
@@ -47269,6 +47443,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // card; gate on the same takeover token fence as the coordinator arm.
       if (!staleTakeoverExit) {
         settleCompactStatus(ds.session.sessionId, 'interrupted');
+        guestGuardDaemon.endSession(ds.session.sessionId);
       }
       // Tear down the dead generation's pending bounded recheck chain (covers
       // idle-TTL/manual suspend that kills the worker). The exiting worker's
@@ -47363,6 +47538,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         personalSubstituteReactions.endSession(session.sessionId);
       }
       autoCompactCoordinator.cancel(session.sessionId);
+      guestGuardDaemon.endSession(session.sessionId);
       await bytedcliRetireSession?.(session.sessionId, context.workerGeneration);
       await finalizeClosedXpiSharedCwdMember(session, context);
     },
@@ -49550,7 +49726,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     void sweepOrphanCotMessages(cotAppId, binding => {
       const session = sessionStore.getOwnedSession(binding.sessionId);
       return !!session && session.chatId === binding.chatId
-        && cotRecoveryMatches({ session, larkAppId: cotAppId }, binding);
+        && cotSweepDisposition({ session, larkAppId: cotAppId }, binding);
     }).catch(() => { /* cosmetic */ });
     void sweepInterruptedReplyCards(selfDaemonLarkAppId).catch(() => { /* cosmetic */ });
     void sweepSettledReplyCardProcess(selfDaemonLarkAppId).catch(() => { /* cosmetic */ });

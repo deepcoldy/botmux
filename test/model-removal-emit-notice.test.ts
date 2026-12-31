@@ -9,7 +9,18 @@ import {
   shouldSuppressStructuredFallback,
 } from '../src/services/bridge-fallback-gate.js';
 import { modelRemovalReceiptKey, type ModelRemovalInterruptReceipt } from '../src/core/model-removal-interrupt.js';
+import { t } from '../src/i18n/index.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+it.each(['zh', 'en'] as const)('guides a compliance-blocked user to switch models in %s without exposing the provider response', locale => {
+  const render = loadWorkerFunction<(code: string, summary: string) => string>('failedBridgeFailureText', {
+    t: (key: string) => t(key, undefined, locale),
+  });
+  const notice = render('codex_model_policy_rejected', 'private example-alpha');
+  expect(notice).toContain('/models');
+  expect(notice).toContain(locale === 'zh' ? '隐私合规' : 'Privacy');
+  expect(notice).not.toContain('example-alpha');
+});
 
 // Drives the REAL emitReadyCodexTurns (extracted via the worker-function
 // harness) with a matching model-removal receipt. Pins the contract that the

@@ -72,7 +72,8 @@ import { botAutoWorktreeEnabled, maybeCreateDefaultWorktree } from '../services/
 import { currentDeviceIsolationFreezeLease } from './device-isolation-activation.js';
 import * as messageQueue from '../services/message-queue.js';
 import type { DaemonSession } from './types.js';
-import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSession } from './types.js';
+import { activeSessionKey, larkTransportEnabled, isHttpVirtualSession } from './types.js';
+import { sessionBirthRoute } from './bot-read-only-routing.js';
 import type { TriggerErrorCode, TriggerRequest, TriggerResponse, WebhookWorkingDirAuthority } from '../services/trigger-types.js';
 import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
@@ -1979,7 +1980,6 @@ async function dispatchSessionTurn(
       return { ok: false, errorCode: rootTarget.errorCode, error: rootTarget.error };
     }
     chatId = rootTarget.chatId;
-    if (!internal?.messageListenerRun) ds = deps.activeSessions.get(sessionKey(rootMessageId, larkAppId));
   }
 
   if (!chatId) {
@@ -2032,6 +2032,16 @@ async function dispatchSessionTurn(
     runAsPerson = await resolveSender(larkAppId, admitted.openId, 'user').catch(() => undefined)
       ?? { openId: admitted.openId, type: 'user' as const };
   }
+  // Only an instruction from a person the host vouches for counts as that
+  // person's turn; an external event is a visitor's, whatever identity it uses.
+  const turnPerson = hostInstructionOnly
+    ? (ownerOpenId ? { openId: ownerOpenId, type: 'user' as const } : runAsPerson ?? dashboardOperator?.sender)
+    : undefined;
+  const turnRoute = (at: string) => sessionBirthRoute(larkAppId, at,
+    { requestLarkAppId: larkAppId, requestUserOpenId: turnPerson?.openId, senderType: turnPerson?.type });
+  if (rootMessageId && !req.target.sessionId && !internal?.messageListenerRun) {
+    ds = deps.activeSessions.get(turnRoute(rootMessageId).key);
+  }
 
   // Mirror the inbound @ routing: a 普通群 in `new-topic` mode forks a fresh
   // session per top-level event, so an external event must NOT fold into the
@@ -2071,7 +2081,7 @@ async function dispatchSessionTurn(
   if (!ds && !req.target.sessionId && !rootMessageId && !httpVirtual
       && !opensExplicitTopic
       && (regularGroupMode !== 'new-topic' || topicMessage === null)) {
-    ds = deps.activeSessions.get(sessionKey(chatId, larkAppId));
+    ds = deps.activeSessions.get(turnRoute(chatId).key);
   }
 
   const templateConflict = (session: DaemonSession['session']): TriggerResponse | undefined => {
@@ -2919,7 +2929,7 @@ async function dispatchSessionTurn(
   // the owner must be re-read at the commit point.  Publish a reservation
   // before any post-registration await so resume can never pass its final
   // check and then have this trigger overwrite it.
-  const key = sessionKey(anchor, larkAppId);
+  const { key, botReadOnly } = turnRoute(anchor);
   const claimOwner = () => withActiveSessionKeyLock(deps.activeSessions, key, async () => {
     const current = deps.activeSessions.get(key);
     if (current) return { kind: 'existing' as const, ds: current };
@@ -2952,7 +2962,7 @@ async function dispatchSessionTurn(
       ? req.options.model.trim()
       : undefined;
     const session = sessionStore.createSession(chatId, anchor, triggerTitle(req), 'group', undefined, {
-      source: 'http', messageListenerRun: internal?.messageListenerRun,
+      source: 'http', messageListenerRun: internal?.messageListenerRun, botReadOnly,
       ...(internal?.messageListenerExecution ? { messageListenerExecution: { ...internal.messageListenerExecution, turnId: triggerId } } : {}),
       ...(envDigest ? { triggerEnvDigest: envDigest } : {}),
       cliLaunchSnapshot, entryAgentModel: triggerModelOverride,

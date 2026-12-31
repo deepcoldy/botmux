@@ -160,6 +160,7 @@ import {
   storedRuntimeSessionAnchorId,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
+import { sessionBirthRoute, type SessionBirthCaller } from './bot-read-only-routing.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
 import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy.js';
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
@@ -202,7 +203,7 @@ import { hookEnvelopeFits } from './hook-envelope-budget.js';
 import { listRelatedTopicsByTag } from '../services/topic-search/query.js';
 import { normalizeTopicTagPath } from '../services/topic-search/index-store.js';
 import { readTopicSessions } from '../services/topic-search/sources.js';
-import { CLAUDE_STRIPPED_INVISIBLE_RE } from '../services/claude-transcript.js';
+import { startsWithCliComposerPrefix } from './cli-composer-prefix.js';
 import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { restoreCodexCleanupArchive } from '../services/codex-cleanup-archive.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
@@ -3557,17 +3558,6 @@ const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'h
  *     `<BOT_HOME>/users/<owner>/claude/settings.json`）；
  *  7. （在调用点）存在权威 `turnId` 且 envelope 未超该 CLI 的上限（hook-envelope-budget.ts）。
  */
-/** Whether `text` begins with Claude Code's composer Bash-mode (`!`) or native
- *  slash-command (`/`) prefix once Claude-stripped invisible characters and
- *  leading whitespace are removed. Hook mode strips `<user_message>`, so any
- *  turn matching this predicate MUST fall back to inline `<user_message>` to
- *  prevent untrusted IM text from executing interactive `!` shell commands or
- *  native `/exit`/`/config`/`/clear` commands directly in the composer. */
-function startsWithCliComposerPrefix(text: string): boolean {
-  const trimmed = text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, '').trimStart();
-  return trimmed.startsWith('!') || trimmed.startsWith('/');
-}
-
 type EnvelopeInjectionCfg = {
   promptInjection?: PromptInjection;
   cliId?: CliId;
@@ -7662,6 +7652,9 @@ export async function executeScheduledTask(
   const routeForFire = () => scheduleRoute(larkAppId, task.id, task.name + '\n' + effectivePrompt);
   const incompatible = (target?: DaemonSession) =>
     !privateDelivery && !!target && usesRoutedConversation(larkAppId, routeForFire(), target);
+  // The authenticated creator decides whose session at an anchor this fire uses.
+  const scheduledTrustedCaller = trustedCallerForScheduledTask(task, larkAppId);
+  const fireRoute = (at: string) => sessionBirthRoute(larkAppId, at, scheduledTrustedCaller);
 
   // --follow-active: keep the last landing point while a human holds it open;
   // otherwise re-target to where a human spoke most recently (persisting the
@@ -7687,7 +7680,7 @@ export async function executeScheduledTask(
       // A routed human topic is not an eligible landing point. Filter before
       // resolution so the next fire keeps a bot-only isolated topic.
       listCandidates: chatId => [...sessionStore.findActiveThreadSessionsByChat(chatId)].filter(candidate =>
-        !incompatible(activeSessions.get(sessionKey(candidate.rootMessageId, larkAppId)))),
+        !incompatible(activeSessions.get(fireRoute(candidate.rootMessageId).key))),
     });
 
   const larkClient = await import('../im/lark/client.js');
@@ -7758,9 +7751,9 @@ export async function executeScheduledTask(
     : resolveScheduledTaskExecutionPosition(task);
   // Keep scheduled work out of a manually selected group provider.
   const isolateSchedule = requestedPosition === 'top-level'
-    ? separateSchedule(larkAppId, task.chatId, routeForFire(), activeSessions.get(sessionKey(task.chatId, larkAppId)))
+    ? separateSchedule(larkAppId, task.chatId, routeForFire(), activeSessions.get(fireRoute(task.chatId).key))
     : requestedPosition === 'topic' && !!task.rootMessageId
-      && incompatible(activeSessions.get(sessionKey(task.rootMessageId, larkAppId)));
+      && incompatible(activeSessions.get(fireRoute(task.rootMessageId).key));
   const executionPosition = !privateDelivery && isolateSchedule ? 'new-topic' : requestedPosition;
   const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive,
     executionPosition === 'new-topic' && isolateSchedule ? { ...task, executionPosition } : task);
@@ -7956,7 +7949,6 @@ export async function executeScheduledTask(
       });
     }
   }
-  const scheduledTrustedCaller = trustedCallerForScheduledTask(task, larkAppId);
   const rawTopicTitle = task.topicTitle?.trim();
   const createsOwnTopic = executionPosition === 'new-topic' || executionPosition === 'task';
   const hasDynamicTopicTitle = !!rawTopicTitle
@@ -8007,7 +7999,7 @@ export async function executeScheduledTask(
 
   if (privateDelivery) {
     anchor = privateScheduleExecutionAnchor(task.id, executionPosition, scheduledTurnId);
-    isContinuation = executionPosition !== 'new-topic' && !!activeSessions.get(sessionKey(anchor, larkAppId));
+    isContinuation = executionPosition !== 'new-topic' && !!activeSessions.get(fireRoute(anchor).key);
   } else if (executionPosition === 'new-topic') {
     if (silent) {
       anchor = `schedule-run:${task.id}:${scheduledTurnId.slice(scheduledTurnId.lastIndexOf(':') + 1)}`;
@@ -8054,7 +8046,7 @@ export async function executeScheduledTask(
       // hidden session. The visible Lark root stays deferred until the first
       // botmux send; no seed message and no banner are posted.
       anchor = `schedule-task:${task.id}`;
-      isContinuation = !!activeSessions.get(sessionKey(anchor, larkAppId));
+      isContinuation = !!activeSessions.get(fireRoute(anchor).key);
     } else {
       // Two rootless snapshots admitted near-simultaneously (e.g. two run-now
       // clicks) must not each send a seed: distinct om_ anchors take different
@@ -8066,7 +8058,7 @@ export async function executeScheduledTask(
       // helper, so no lock-order inversion is possible.
       const firstFire = await withActiveSessionKeyLock(
         activeSessions,
-        sessionKey(`schedule-task:${task.id}`, larkAppId),
+        fireRoute(`schedule-task:${task.id}`).key,
         async () => {
           // Authority, not schedules.json: a sandboxed agent can write a root
           // into the projection and steer this fire into a topic of its choosing.
@@ -8120,7 +8112,7 @@ export async function executeScheduledTask(
       : resolveRegularGroupMode(larkAppId, task.chatId);
     // Keep banners required as real topic roots. Flat chats need no seed.
     const needsTopicRoot = chatMode === 'topic' || regularGroupMode === 'new-topic';
-    if ((silent || !needsTopicRoot) && busyOwner(activeSessions.get(sessionKey(task.chatId, larkAppId)))) {
+    if ((silent || !needsTopicRoot) && busyOwner(activeSessions.get(fireRoute(task.chatId).key))) {
       return 'deferred';
     }
     let topLevelTriggerId: string | undefined;
@@ -8169,13 +8161,13 @@ export async function executeScheduledTask(
       isContinuation = false;
     } else {
       anchor = task.chatId;
-      isContinuation = !!activeSessions.get(sessionKey(anchor, larkAppId));
+      isContinuation = !!activeSessions.get(fireRoute(anchor).key);
       if (topLevelTriggerId && chatMode === 'group' && regularGroupMode === 'shared') {
         sharedTopicRootId = topLevelTriggerId;
       }
     }
   } else {
-    if (task.rootMessageId && busyOwner(activeSessions.get(sessionKey(task.rootMessageId, larkAppId)))) {
+    if (task.rootMessageId && busyOwner(activeSessions.get(fireRoute(task.rootMessageId).key))) {
       return 'deferred';
     }
     // Without a banner there is no reply API call to enforce the stop policy.
@@ -8276,7 +8268,7 @@ export async function executeScheduledTask(
     ? `${buildSilentScheduleHint(task.name, localeForBot(larkAppId))}\n\n${effectivePrompt}`
     : effectivePrompt;
 
-  const key = sessionKey(anchor, larkAppId);
+  const { key, botReadOnly } = fireRoute(anchor);
   const freezeScheduledReplyTarget = (selected: DaemonSession): void => {
     // Receipt-only host delivery requires an exact frozen target for EVERY
     // scheduled turn, not only a shared-chat banner. Thread scope resolves the
@@ -8590,7 +8582,7 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
+    const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', botReadOnly, creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -8923,7 +8915,6 @@ export async function deliverOwnerBatchTurn(
       : undefined;
 
   refreshCliVersion(bot.config);
-  const key = sessionKey(anchor, larkAppId);
   if (input.resumeClosedSessionId
     && ![...activeSessions.values()].some(ds => ds.session.sessionId === input.resumeClosedSessionId)) {
     const resumed = await resumeSession(input.resumeClosedSessionId, activeSessions);
@@ -8931,9 +8922,16 @@ export async function deliverOwnerBatchTurn(
       throw new Error(`superagent adopt resume failed (${resumed.error})${resumed.activeSessionId ? `: occupied by ${resumed.activeSessionId}` : ''}`);
     }
   }
+  const requiredSessionId = input.expectedSessionId ?? input.resumeClosedSessionId;
+  // A turn addressed to one exact session keeps that session's own slot; any
+  // other turn goes where the caller's next message would.
+  const required = requiredSessionId === undefined ? undefined
+    : [...activeSessions.values()].find(ds => ds.session.sessionId === requiredSessionId
+      && ds.larkAppId === larkAppId && sessionAnchorId(ds) === anchor);
+  const birth = sessionBirthRoute(larkAppId, anchor, trustedCaller);
+  const key = required ? activeSessionKey(required) : birth.key;
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
-    const requiredSessionId = input.expectedSessionId ?? input.resumeClosedSessionId;
     if (requiredSessionId && existing?.session.sessionId !== requiredSessionId) {
       throw new Error('self_continue_session_changed');
     }
@@ -9056,6 +9054,7 @@ export async function deliverOwnerBatchTurn(
     const sharedTopicRootId = sharedRootFor(await postBanner());
     const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, chatType, undefined, {
       source: 'ordinary-feishu', creatorFacts: creatorFactsFromTrustedCaller(larkAppId, trustedCaller, turnId),
+      botReadOnly: birth.botReadOnly,
     });
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -9182,7 +9181,8 @@ export async function deliverWorkflowNodeTurn(
   const { larkAppId, chatId, handoffMessageId: turnId } = input;
   const anchor = input.publishRoot;
   refreshCliVersion(bot.config);
-  const key = sessionKey(anchor, larkAppId);
+  // A node turn carries no proven sender, so it is a visitor's turn.
+  const { key, botReadOnly } = sessionBirthRoute(larkAppId, anchor);
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
     if (existing) {
@@ -9230,7 +9230,7 @@ export async function deliverWorkflowNodeTurn(
       }
     }
 
-    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, 'group', undefined, { source: 'ordinary-feishu' });
+    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, 'group', undefined, { source: 'ordinary-feishu', botReadOnly });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = 'thread';
@@ -9323,7 +9323,7 @@ export async function launchInternalTaskSession(input: InternalTaskSessionLaunch
   const blocked = (reason: string): InternalTaskSessionLaunchResult => ({ sessionId: input.sessionId, state: 'blocked', reason });
   if ((input.requiresOriginalUser && input.deployment !== 'local') || (input.deployment === 'local' && !input.prepareAuthority)) return blocked('original_user_authority_unavailable');
   if (!input.workingDir || !isAbsolute(input.workingDir) || !existsSync(input.workingDir) || !statSync(input.workingDir).isDirectory()) return blocked('internal_working_directory_unavailable');
-  const key = sessionKey(input.rootMessageId, input.larkAppId), turnId = input.binding.eventId;
+  const { key } = sessionBirthRoute(input.larkAppId, input.rootMessageId), turnId = input.binding.eventId;
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
     if (existing && existing.session.sessionId !== input.sessionId) return blocked('internal_topic_already_owned');
@@ -9628,6 +9628,8 @@ export interface SpawnDashboardSessionArgs {
   ownerUnionId?: string;
   /** 原始发起者；foreign-bot 无 owner 时仍保留给 report / 审计。 */
   creatorOpenId?: string;
+  /** 已认证的发起人，决定会话按机主还是按访客起。`ownerOpenId` 是分配出来的归属，不算证据；缺省按访客。 */
+  caller?: SessionBirthCaller;
 }
 
 /** 在新建的飞书群里为某个 bot 拉起一条 chat-scope 会话（dashboard「创建会话」用）。
@@ -9651,7 +9653,7 @@ export async function spawnDashboardSession(
   // chat-scope：锚点就是 chatId。先挡掉「同群同 bot 已有真会话」的撞键（会被
   // Map.set 覆盖而泄漏 worker）。queued 占位 / 纯 scratch 不算冲突。
   const anchor = chatId;
-  const key = sessionKey(anchor, larkAppId);
+  const { key, botReadOnly } = sessionBirthRoute(larkAppId, anchor, args.caller);
   const existing = activeSessions.get(key);
   if (existing && (existing.worker || existing.session.queued || existing.pendingRepo
     || existing.initialStartPending || existing.worktreeCreating || isRelayableRealSession(existing)
@@ -9720,7 +9722,7 @@ export async function spawnDashboardSession(
     }
 
     const resolvedTitle = args.title || deriveSessionTitleFromContent(content);
-    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group', undefined, { freezeCreator: true });
+    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group', undefined, { freezeCreator: true, botReadOnly });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = 'chat';
@@ -9889,10 +9891,10 @@ export async function createHeadlessSession(
   const headlessId = newHeadlessId();
   const chatId = headlessChatId(headlessId);
   const title = args.title?.trim() || 'Headless session';
-  const key = sessionKey(chatId, larkAppId);
+  const { key, botReadOnly } = sessionBirthRoute(larkAppId, chatId);
   const registered = await withActiveSessionKeyLock(activeSessions, key, () => {
     if (activeSessions.has(key)) return undefined;
-    const session = sessionStore.createSession(chatId, chatId, title, 'group', undefined, { freezeCreator: true });
+    const session = sessionStore.createSession(chatId, chatId, title, 'group', undefined, { freezeCreator: true, botReadOnly });
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;

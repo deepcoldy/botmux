@@ -121,6 +121,12 @@ describe('self-continue delivery target', () => {
     expect(resolveSelfContinueDeliveryTarget(p2p)).toEqual({ ok: true, chatId: 'oc_p2p' });
   });
 
+  it.each(['unrestricted', 'guarded', 'read-only'] as const)('keeps the visible anchor of a session in the %s lane', readOnlySessionLane => {
+    const ds = makeDs({ sessionExtra: { readOnlySessionLane } });
+    expect(activeSessionKey(ds)).not.toBe(sessionKey('om_root', 'app'));
+    expect(resolveSelfContinueDeliveryTarget(ds)).toEqual({ ok: true, chatId: 'oc_group', threadRootId: 'om_root' });
+  });
+
   it('fails closed for principal-lane and deferred-schedule runtime anchors', () => {
     const lane = makeDs({
       scope: 'chat', runtimeRoutingAnchor: 'principal-lane:lane-b',

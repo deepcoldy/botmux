@@ -10,6 +10,7 @@ export const mocks = {
   isTeamBot: vi.fn(() => false),
   evaluateTalk: vi.fn(() => ({ allowed: true, reason: 'allowedUser' })),
   grantBlocked: vi.fn(() => false),
+  guestToolPolicy: undefined as 'guarded' | 'readonly' | undefined,
   secretPaths: [] as string[],
   assistantSpawn: { kind: 'off' } as { kind: 'off' } | { kind: 'unclaimed' } | { kind: 'owner'; openId: string; workDir: string },
   multiUserGroupsOff: false,
