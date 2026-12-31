@@ -158,6 +158,36 @@ describe('message-listener poll transient transport retry', () => {
     expect(isTransientListenerPollTransportError(
       new Error('request failed', { cause: 'socket hang up' }),
     )).toBe(true);
+
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET; connect ETIMEDOUT'),
+    )).toBe(false);
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET', { cause: new Error('connect ETIMEDOUT') }),
+    )).toBe(false);
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET; ECONNABORTED'),
+    )).toBe(false);
+    expect(isTransientListenerPollTransportError(
+      new Error('request failed', { cause: 'socket hang up; timeout of 15000ms exceeded' }),
+    )).toBe(false);
+
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET', { cause: 'Failed to list messages (code: 230002)' }),
+    )).toBe(false);
+
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET; HTTP/1.1 403 Forbidden'),
+    )).toBe(false);
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET; HTTP/2 429 Too Many Requests'),
+    )).toBe(false);
+
+    expect(() => isTransientListenerPollTransportError(
+      new Error('read ECONNRESET', {
+        cause: new AggregateError(Array.from({ length: 200_000 }, () => 'transport failure'), 'batch'),
+      }),
+    )).not.toThrow();
   });
 
   it('retries once on transient ECONNRESET and succeeds without tripping failure handling', async () => {

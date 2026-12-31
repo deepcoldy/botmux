@@ -86,7 +86,7 @@ import { listChats, type ChatBrief } from '../../services/groups-store.js';
 import { classifyLarkError, extractLarkErrorShape } from './error-classify.js';
 import { isAbortCancellationError } from './message-list-recovery.js';
 import { LarkCallTimeoutError } from './lark-get.js';
-import { LARK_CODE_MESSAGE_BEING_SENT, LARK_CODE_MESSAGE_INTERNAL_ERROR } from './lark-errors.js';
+import { LARK_CODE_MESSAGE_BEING_SENT, LARK_CODE_MESSAGE_INTERNAL_ERROR, larkCodeFromMessage } from './lark-errors.js';
 import { ListenerCircuitBreaker } from '../../services/listener-circuit-breaker.js';
 import { messageListenerTaskAnchor } from '../../core/message-listener-silence.js';
 import { logger } from '../../utils/logger.js';
@@ -8227,8 +8227,11 @@ const TRANSIENT_LISTENER_POLL_TRANSPORT_RE =
   /\b(?:ECONNRESET|EPIPE|ERR_SOCKET_CLOSED|UND_ERR_SOCKET|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH)\b|socket hang up|socket disconnected|connection reset/i;
 
 const LISTENER_POLL_TIMEOUT_CODES = new Set(['ECONNABORTED', 'ETIMEDOUT']);
-const LISTENER_POLL_TIMEOUT_RE = /timeout of \d+ms exceeded|\btimed?\s*out\b|\btimeout\b/i;
-const LISTENER_POLL_HTTP_4XX_MESSAGE_RE = /(?:status code\s*:?\s*|\bHTTP\s+)(4\d{2})\b/i;
+const LISTENER_POLL_TIMEOUT_RE =
+  /\b(?:ECONNABORTED|ETIMEDOUT)\b|timeout of \d+ms exceeded|\btimed?\s*out\b|\btimeout\b/i;
+const LISTENER_POLL_HTTP_4XX_MESSAGE_RE =
+  /(?:status code\s*:?\s*|\bHTTP(?:\/\d(?:\.\d+)?[A-Za-z]*)?\s+)(4\d{2})\b/i;
+const LISTENER_POLL_ABORT_TEXT_RE = /\b(?:AbortError|CanceledError|ERR_CANCELED|ABORT_ERR)\b/;
 const LISTENER_POLL_ERROR_GRAPH_LIMIT = 64;
 
 interface ListenerPollErrorGraph {
@@ -8259,7 +8262,17 @@ function collectListenerPollErrorGraph(err: unknown): ListenerPollErrorGraph {
     if (typeof node !== 'object') continue;
     const record = node as { cause?: unknown; errors?: unknown };
     if (record.cause !== undefined) queue.push(record.cause);
-    if (Array.isArray(record.errors)) queue.push(...record.errors);
+    if (Array.isArray(record.errors)) {
+      // Avoid spreading a very large AggregateError.errors array into call
+      // arguments; only enqueue a bounded prefix and mark the graph incomplete.
+      for (const error of record.errors) {
+        if (queue.length >= LISTENER_POLL_ERROR_GRAPH_LIMIT) {
+          truncated = true;
+          break;
+        }
+        queue.push(error);
+      }
+    }
   }
 
   return { nodes, truncated };
@@ -8267,6 +8280,7 @@ function collectListenerPollErrorGraph(err: unknown): ListenerPollErrorGraph {
 
 function isListenerPollTimeoutError(node: unknown): boolean {
   if (node instanceof LarkCallTimeoutError) return true;
+  if (typeof node === 'string') return LISTENER_POLL_TIMEOUT_RE.test(node);
   if (!node || typeof node !== 'object') return false;
   const record = node as { name?: unknown; code?: unknown; message?: unknown };
   if (record.name === 'TimeoutError' || record.name === 'LarkCallTimeoutError') return true;
@@ -8301,10 +8315,12 @@ export function isTransientListenerPollTransportError(err: unknown, signal?: Abo
 
     const shape = extractLarkErrorShape(node);
     if (shape.larkCode !== undefined) return false;
+    if (larkCodeFromMessage(shape.message) !== undefined) return false;
     if (shape.httpStatus !== undefined && shape.httpStatus >= 400 && shape.httpStatus < 500) {
       return false;
     }
     if (listenerPollMessageHasHttp4xx(shape.message)) return false;
+    if (LISTENER_POLL_ABORT_TEXT_RE.test(shape.message)) return false;
   }
 
   let hasTransportSignal = false;
