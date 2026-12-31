@@ -1084,8 +1084,8 @@ describe('BotOnboardingManager.runManual end-to-end failure classification and r
     const snap = mgr.get(job.id)!;
     expect(snap.status).toBe('failed');
     expect(snap.error).toBe('unexpected_error');
+    expect(snap.message).toBeUndefined();
     expect(JSON.stringify(snap)).not.toContain('bastion.ops.myfirm');
-    expect(snap.message).toContain('未预期错误');
   });
 });
 
