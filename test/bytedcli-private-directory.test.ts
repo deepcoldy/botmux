@@ -410,6 +410,27 @@ describe('pending creation markers on filesystems that strip mkdir sticky bits',
     expect(after.mode & 0o7777).toBe(0o700);
     expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
   });
+
+  it('creates and finalizes a new pending directory under a setgid parent (inherited 02500)', () => {
+    const base = root(), parent = join(base, 'setgid-parent'), leaf = join(parent, 'private');
+    mkdirSync(parent, { mode: 0o733 });
+    chmodSync(parent, 0o2733);
+    expect(() => ensureBytedcliPrivateDirectory(leaf)).not.toThrow();
+    expect(lstatSync(leaf).mode & 0o7777).toBe(0o700);
+  });
+
+  it('finalizes a legacy 03700 pending directory inherited under a setgid parent in place', () => {
+    const base = root(), parent = join(base, 'setgid-parent'), leaf = join(parent, 'private');
+    mkdirSync(parent, { mode: 0o733 });
+    chmodSync(parent, 0o2733);
+    mkdirSync(leaf, { mode: 0o700 });
+    chmodSync(leaf, 0o3700); // #7079 marker plus the setgid bit inherited from its parent.
+    const before = lstatSync(leaf);
+    expect(() => ensureBytedcliPrivateDirectory(leaf)).not.toThrow();
+    const after = lstatSync(leaf);
+    expect(after.mode & 0o7777).toBe(0o700);
+    expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
+  });
 });
 
 describe('private directory safety remains fail closed', () => {

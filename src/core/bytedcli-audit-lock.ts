@@ -14,11 +14,22 @@ function isOwnedPrivateDirectory(stat: Stats | undefined): stat is Stats {
 // creation and is re-barriered as well.
 const PENDING_DIRECTORY_MODE = 0o500;
 function isPendingDirectory(stat: Stats): boolean {
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) {
+    return false;
+  }
   const mode = stat.mode & 0o7777;
-  // 01700 is the legacy marker from the previous release; it is already durable
-  // on Linux and must still be re-barriered and finalized after an upgrade.
-  return stat.isDirectory() && !stat.isSymbolicLink() && (mode === PENDING_DIRECTORY_MODE || mode === 0o1700)
-    && (!process.getuid || stat.uid === process.getuid());
+  // mkdir inherits S_ISGID (and potentially other special bits) from a setgid
+  // parent, so match on the permission bits rather than the exact mode. The new
+  // encoding is private owner r-x with no owner-write and no sticky bit.
+  const isNewPending = (mode & 0o077) === 0
+    && (mode & 0o700) === PENDING_DIRECTORY_MODE
+    && (mode & 0o1000) === 0;
+  // 01700 is the legacy marker from the #7079/master builds; it is already
+  // durable on Linux and must still be re-barriered and finalized after an
+  // upgrade. It may likewise carry an inherited setgid bit (03700).
+  const isLegacyPending = (mode & 0o077) === 0
+    && (mode & 0o1700) === 0o1700;
+  return isNewPending || isLegacyPending;
 }
 
 /** A write+execute parent may contain an entry created by an earlier call that
