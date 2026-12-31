@@ -241,6 +241,19 @@ function escapeInline(text: string): string {
 }
 
 /**
+ * 来源群名等用户可控文本会进入卡片 Markdown 的链接标签与 `<font>` 上下文。
+ * `escapeInline` 只处理换行/竖线，群名仍可含 `](https://…)` 闭合链接标签或
+ * `<at>` 标签，替换掉真实的来源链接目标或注入 mention；这里补转义结构字符。
+ */
+function escapeCardInline(text: string): string {
+  return escapeInline(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/[\\[\]]/g, ch => `\\${ch}`);
+}
+
+/**
  * 渲染注入给「全局 Router 会话」的轻量控制面上下文（Inline vs Spill）。
  * 仅展示最近活跃 Ticket 摘要表与路由命令；详情按需通过 `botmux superagent show <T-N>` 拉取。
  */
@@ -597,9 +610,10 @@ export function buildSuperAgentSeedCard(input: {
     '展开完整任务说明',
   );
   const readableOriginName = input.originChatName?.trim();
+  const safeOriginName = readableOriginName ? escapeCardInline(readableOriginName) : '';
   const originLink = /^oc_[A-Za-z0-9_-]{1,128}$/.test(input.originChatId)
-    ? `来源：[🔗 ${escapeInline(readableOriginName || '打开来源会话')}](${chatAppLink(input.originChatId, brand)})`
-    : (readableOriginName ? `<font color='grey'>来源：${escapeInline(readableOriginName)}</font>` : '');
+    ? `来源：[🔗 ${safeOriginName || '打开来源会话'}](${chatAppLink(input.originChatId, brand)})`
+    : (safeOriginName ? `<font color='grey'>来源：${safeOriginName}</font>` : '');
   const footerParts = [
     ...(originLink ? [originLink] : []),
     `<font color='grey'>Super-Agent 子任务</font>`,

@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import MarkdownIt from 'markdown-it';
 import { SUPERAGENT_LIMITS, truncateMarkdown, type SuperAgentConfig, type SuperAgentDiscoverableSession } from '../src/core/superagent/model.js';
 import { SuperAgentStore, superAgentDbPath } from '../src/core/superagent/store.js';
 import type { SuperAgentInboundMessage } from '../src/core/superagent/router.js';
@@ -6178,6 +6179,71 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
       expect(mirrorPanel).toBeDefined();
       expect(mirrorPanel?.expanded).toBe(false);
       expect(mirrorPanel?.elements?.[0]?.content).toContain('**补充要求**');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('来源群名含 Markdown 链接或 <at> 标签字符时转义，不能替换真实来源链接或注入 mention', async () => {
+    const h = setupHarness();
+    h.setChatName('oc_global_hub', 'x](https://evil.example/phish) <at id=ou_attacker></at>');
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '群名注入转义', brief: '简短任务说明' },
+        { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group', ownerOpenId: 'ou_owner' },
+      );
+      const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool');
+      const card = JSON.parse(seedEntry!.cardJson) as {
+        body: { elements: Array<{ tag: string; content?: string }> };
+      };
+      const footer = card.body.elements.at(-1);
+      const content = footer?.content ?? '';
+      expect(content).not.toContain('<at id=');
+      expect(content).toContain('\\]');
+      expect(content).toContain('&lt;at id=');
+      // 解析后的真实链接目标只能是来源会话 applink；恶意群名里的 URL 不得成为链接。
+      const rendered = new MarkdownIt().render(content);
+      const hrefs = [...rendered.matchAll(/href="([^"]+)"/g)].map(match => match[1]);
+      expect(hrefs).toEqual([
+        'https://applink.feishu.cn/client/chat/open?openChatId=oc_global_hub',
+      ]);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('正文超过 30KB 线长时在发卡前实际拟合截断，折叠面板与追投卡同样满足预算', async () => {
+    const h = setupHarness();
+    const hugeBrief = '逐项核对构建缓存与回归用例。'.repeat(1600);
+    expect(Buffer.byteLength(hugeBrief, 'utf8')).toBeGreaterThan(TURN_REPLY_CARD_MAX_BYTES);
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '超大正文预算', brief: hugeBrief },
+        { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool')!;
+      expect(turnReplyCardRequestBytes(seedEntry.cardJson, 'oc_worker_pool')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const seedCard = JSON.parse(seedEntry.cardJson) as {
+        body: { elements: Array<{ tag: string; expanded?: boolean; elements?: Array<{ content?: string }> }> };
+      };
+      const seedPanel = seedCard.body.elements.find(el => el.tag === 'collapsible_panel');
+      expect(seedPanel).toBeDefined();
+      expect(seedPanel?.elements?.[0]?.content.length).toBeGreaterThan(400);
+
+      const hugeFollowup = '补充：请逐项确认缓存命中率与回归差异。'.repeat(1600);
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: hugeFollowup },
+        { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      const mirrorEntry = h.repliedCards.find(r => r.targetMessageId === String(routed.threadRoot) && r.cardJson.includes('Router 追投'));
+      expect(mirrorEntry).toBeDefined();
+      expect(turnReplyCardRequestBytes(mirrorEntry!.cardJson, 'oc_worker_pool')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const mirrorCard = JSON.parse(mirrorEntry!.cardJson) as {
+        body: { elements: Array<{ tag: string; expanded?: boolean; elements?: Array<{ content?: string }> }> };
+      };
+      const mirrorPanel = mirrorCard.body.elements.find(el => el.tag === 'collapsible_panel');
+      expect(mirrorPanel).toBeDefined();
+      expect(mirrorPanel?.elements?.[0]?.content.length).toBeGreaterThan(400);
     } finally {
       h.service.close();
     }
