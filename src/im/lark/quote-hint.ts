@@ -66,11 +66,16 @@ export function buildNativeP2pQuoteHint(
   anchor: string,
   chatId: string,
   raw: unknown,
+  nativeQuotedMessageId?: unknown,
 ): string {
   const parentOnly = visibleQuotedMessageId(parsed, scope, anchor);
-  const quotedId = parsed.parentId ? parentOnly : visibleQuotedMessageId(
+  const routedQuoteId = parsed.parentId ? parentOnly : visibleQuotedMessageId(
     { ...parsed, parentId: parsed.rootId }, scope, anchor,
   );
+  if (nativeQuotedMessageId !== undefined && (typeof nativeQuotedMessageId !== 'string'
+      || !/^om_[\w-]{1,157}$/.test(nativeQuotedMessageId)
+      || (routedQuoteId !== undefined && routedQuoteId !== nativeQuotedMessageId))) return '';
+  const quotedId = routedQuoteId ?? nativeQuotedMessageId;
   if (!quotedId || !raw || typeof raw !== 'object' || Array.isArray(raw)) return '';
   const summary = raw as Record<string, unknown>;
   if (summary.messageId !== quotedId || summary.chatId !== chatId

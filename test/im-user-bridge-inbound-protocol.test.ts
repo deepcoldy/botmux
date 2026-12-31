@@ -179,10 +179,12 @@ describe('generic imUserBridge inbound protocol', () => {
   it('drops host-only quote summaries from generic plugin wire', () => {
     const parsed = parseImUserBridgeInboundMessage({
       ...inboundMessage,
+      nativeQuotedMessageId: 'om_root',
       quotedMessage: {
         messageId: 'om_root', chatId: 'oc_other', text: 'forged cross-chat context', senderOpenId: 'ou_attacker',
       },
     });
+    expect(parsed.nativeQuotedMessageId).toBeUndefined();
     expect(parsed.quotedMessage).toBeUndefined();
     expect(JSON.stringify(parsed)).not.toContain('forged cross-chat context');
   });

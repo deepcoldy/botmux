@@ -82,6 +82,18 @@ describe('buildNativeP2pQuoteHint', () => {
     expect(buildNativeP2pQuoteHint(parsed, 'chat', 'oc_direct', 'oc_direct', value)).toBe('');
   });
 
+  it('uses the preserved visible quote after topic-root routing normalization', () => {
+    const root = { rootId: 'om_topic_root', messageId: 'om_topic_root' };
+    const hint = buildNativeP2pQuoteHint(
+      root, 'thread', 'om_topic_root', 'oc_direct', summary, 'om_quoted',
+    );
+    expect(hint).toContain('message_id="om_quoted"');
+    expect(hint).toContain('Read &lt;status&gt;');
+    expect(buildNativeP2pQuoteHint(
+      root, 'thread', 'om_topic_root', 'oc_direct', summary, 'om_other',
+    )).toBe('');
+  });
+
   it('does not treat a thread root parent as a visible quote', () => {
     expect(buildNativeP2pQuoteHint(
       { parentId: 'om_root', messageId: 'om_request' }, 'thread', 'om_root', 'oc_direct',

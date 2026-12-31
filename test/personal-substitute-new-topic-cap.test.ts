@@ -29,7 +29,7 @@ const mode = composeEffectiveSubstituteMode('cli_target', {
   transport: 'platform', inboundTransport: 'auto', enableDm: true,
 } as any) as any;
 
-async function admittedEvent(text: string, eventId: string, quote?: { text?: string }) {
+async function admittedEvent(text: string, eventId: string, quote?: { text?: string; topicRoot?: boolean }) {
   let captured: { data: any; ctx: any } | undefined;
   const deliver = createPersonalSubstituteInboundDelivery({
     larkAppId: 'cli_target', resolveMode: () => mode, ownsSession: () => false,
@@ -50,7 +50,10 @@ async function admittedEvent(text: string, eventId: string, quote?: { text?: str
     sender: { userId: 'owner-user', openId: 'ou_owner', senderType: 'user', isSelf: true },
     mentions: [], text, hasAttachments: false, createdAtMs: NOW,
     ...(quote ? {
-      parentMessageId: `om_quote_${eventId}`,
+      nativeQuotedMessageId: `om_quote_${eventId}`,
+      ...(quote.topicRoot ? {
+        rootMessageId: `om_${eventId}`, threadId: `omt_${eventId}`, nativeTopicRoot: true as const,
+      } : { parentMessageId: `om_quote_${eventId}` }),
       ...(quote.text !== undefined ? { quotedMessage: {
         messageId: `om_quote_${eventId}`, chatId: 'oc_direct', text: quote.text, senderOpenId: 'ou_peer',
       } } : {}),
@@ -152,7 +155,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   localeForBot: () => 'zh-CN',
 });
 
-async function runCase(text: string, eventId: string, bridge = true, quote?: { text?: string }) {
+async function runCase(text: string, eventId: string, bridge = true, quote?: { text?: string; topicRoot?: boolean }) {
   const { data, ctx } = await admittedEvent(text, eventId, quote);
   ctx.personalBridgeInbound = bridge;
   const result = await runNewTopic(data, ctx);
@@ -183,6 +186,16 @@ describe('personal bridge new-topic final model payload cap', () => {
     expect(missing.result.promptContent).toContain('answer without context');
     expect(missing.result.promptContent).not.toContain('botmux quoted');
     expect(missing.result.promptContent).not.toContain('<quoted_message');
+  });
+
+  it('keeps the original timeline quote after the native request becomes a topic root', async () => {
+    const quoted = await runCase('/botmux inspect the root quote', 'native-root-quote', true, {
+      text: 'timeline <quote> & context', topicRoot: true,
+    });
+    expect(quoted.result.promptContent).toContain('message_id="om_quote_native-root-quote"');
+    expect(quoted.result.promptContent).toContain('timeline &lt;quote&gt; &amp; context');
+    expect(quoted.result.promptContent).toContain('inspect the root quote');
+    expect(quoted.result.promptContent).not.toContain('botmux quoted');
   });
 
   it.each(['/t', '/tw'])('caps %s execution text without changing the full command lane', async (command) => {

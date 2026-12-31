@@ -36904,7 +36904,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const codexAppQuoteContext = lookupPolicy === 'strict' || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : ctx.nativeP2pSubstituteInbound === true
-      ? buildNativeP2pQuoteHint(parsed, scope, anchor, chatId, data?.__personalSubstituteQuotedMessage)
+      ? buildNativeP2pQuoteHint(
+        parsed, scope, anchor, chatId, data?.__personalSubstituteQuotedMessage,
+        data?.__personalSubstituteQuotedMessageId,
+      )
       : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId), lookupPolicy === 'on-demand');
   const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
@@ -39817,6 +39820,7 @@ async function handleThreadReplyAdmittedInner(
         crossChatOrigin?.followedRootMessageId ?? anchor,
         ctx.chatId,
         data?.__personalSubstituteQuotedMessage,
+        data?.__personalSubstituteQuotedMessageId,
       )
       : buildQuoteHint(
         parsed,

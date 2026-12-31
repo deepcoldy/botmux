@@ -2246,6 +2246,7 @@ describe('native P2P shared admission', () => {
     await deliver(ownerColleagueMessage('om_owner_colleague_plain', 'ordinary owner conversation'), context);
     const request = ownerColleagueMessage('om_owner_colleague_request', '/ai inspect read-only status');
     request.parentMessageId = 'om_colleague_context';
+    request.nativeQuotedMessageId = 'om_colleague_context';
     request.quotedMessage = {
       messageId: 'om_colleague_context', chatId: 'oc_direct', text: 'quoted colleague context', senderOpenId: 'ou_peer',
     };
@@ -2255,6 +2256,7 @@ describe('native P2P shared admission', () => {
     const [event, ctx] = handleNewTopic.mock.calls[0];
     expect(event).toMatchObject({
       message: { parent_id: 'om_colleague_context' },
+      __personalSubstituteQuotedMessageId: 'om_colleague_context',
       __personalSubstituteQuotedMessage: {
         messageId: 'om_colleague_context', chatId: 'oc_direct', text: 'quoted colleague context',
       },
@@ -2503,14 +2505,20 @@ describe('native DM quoted-message context', () => {
     store: PersonalSubstituteNativeP2pStore,
     get: NonNullable<PersonalSubstituteNativeP2pPollerOptions['get']>,
     deliver: (message: ImUserBridgeInboundMessage) => Promise<void>,
+    patch: Record<string, unknown> = {},
+    delays: number[] = [],
   ) {
     const done = deferred<void>();
     const poller = new PersonalSubstituteNativeP2pPoller({
       ...optionsFor(store, get, deliver),
-      sleep: (_, signal) => new Promise(resolve => {
-        done.resolve();
-        signal.addEventListener('abort', () => resolve(false), { once: true });
-      }),
+      ...patch,
+      sleep: (ms, signal) => {
+        delays.push(ms);
+        return new Promise(resolve => {
+          done.resolve();
+          signal.addEventListener('abort', () => resolve(false), { once: true });
+        });
+      },
     });
     poller.start();
     try { await done.promise; } finally { await poller.stop(); }
@@ -2640,6 +2648,182 @@ describe('native DM quoted-message context', () => {
     expect(deliver.mock.calls[1][0].quotedMessage).toMatchObject({
       messageId: 'om_parent_second', chatId: 'oc_direct', text: 'quoted om_parent_second',
     });
+  });
+  it('does not spend quote reads on external rows while preserving their policy settlement', async () => {
+    const requests = Array.from({ length: 50 }, (_, index) => ({
+      ...rawMessage(`om_external_quote_${index}`, NOW + index + 1, `/ai ${index}`),
+      parent_id: `om_external_old_${index}`, root_id: `om_external_old_${index}`,
+    }));
+    const store = storeAtBaseline();
+    const detailReads: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) return ok([{ ...directChat, external: true }]);
+      const detailId = url.pathname.match(/\/messages\/(om_external_old_\d+)$/)?.[1];
+      if (detailId) {
+        detailReads.push(detailId);
+        return ok([{ ...rawMessage(detailId, NOW - 10, 'external quoted body'), chat_id: 'oc_direct' }]);
+      }
+      return ok(requests);
+    });
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => nativeMode(), ownsSession: () => false,
+      handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    await round(store, get, async message => {
+      await deliver(message, { nativeP2p: true, self: OWNER, ownerOutboundEcho: false });
+    });
+
+    expect(handleNewTopic).not.toHaveBeenCalled();
+    expect(detailReads).toEqual([]);
+    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')).toMatchObject({ watermarkMs: NOW + 50 });
+    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_external_quote_49')).toBe(true);
+  });
+
+  it('keeps ordinary owner speech on the admission path without resolving its quote', async () => {
+    const ordinary = {
+      ...rawMessage('om_ordinary_quoted_owner', NOW + 1, 'ordinary owner conversation', OWNER.openId),
+      parent_id: 'om_ordinary_old', root_id: 'om_ordinary_old',
+    };
+    const store = storeAtBaseline();
+    const deliver = vi.fn(async () => {});
+    const detailReads: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      if (url.pathname.endsWith('/messages/om_ordinary_old')) {
+        detailReads.push('om_ordinary_old');
+        return ok([rawMessage('om_ordinary_old', NOW - 10, 'ordinary quoted body')]);
+      }
+      return ok([ordinary]);
+    });
+
+    await round(store, get, deliver);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0][0]).toMatchObject({
+      openMessageId: 'om_ordinary_quoted_owner', nativeQuotedMessageId: 'om_ordinary_old',
+    });
+    expect(deliver.mock.calls[0][0].quotedMessage).toBeUndefined();
+    expect(detailReads).toEqual([]);
+  });
+
+  it('shares one exact-quote budget across chats and degrades only the summary', async () => {
+    const chatIds = ['oc_direct', 'oc_second'];
+    const requests = chatIds.flatMap((chatId, chatIndex) => Array.from({ length: 3 }, (_, index) => ({
+      ...rawMessage(`om_budget_${chatIndex}_${index}`, NOW + chatIndex * 3 + index + 1, `/ai ${chatIndex}:${index}`),
+      chat_id: chatId, parent_id: `om_budget_old_${chatIndex}_${index}`,
+    })));
+    const store = storeAtBaseline();
+    const deliver = vi.fn(async () => {});
+    const detailReads: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return ok(chatIds.map(chatId => ({ ...directChat, chat_id: chatId })));
+      }
+      const detailId = url.pathname.match(/\/messages\/(om_budget_old_\d+_\d+)$/)?.[1];
+      if (detailId) {
+        detailReads.push(detailId);
+        const chatId = chatIds[Number(detailId.split('_').at(-2))]!;
+        return ok([{ ...rawMessage(detailId, NOW - 10, `quoted ${detailId}`), chat_id: chatId }]);
+      }
+      const chatId = url.searchParams.get('container_id');
+      return ok(requests.filter(request => request.chat_id === chatId));
+    });
+
+    await round(store, get, deliver, { quoteDetailReadLimit: 2 });
+    expect(detailReads).toEqual(['om_budget_old_0_0', 'om_budget_old_0_1']);
+    expect(deliver).toHaveBeenCalledTimes(6);
+    expect(deliver.mock.calls.map(call => call[0].quotedMessage?.messageId)).toEqual([
+      'om_budget_old_0_0', 'om_budget_old_0_1', undefined, undefined, undefined, undefined,
+    ]);
+    for (const call of deliver.mock.calls) {
+      expect(call[0].nativeQuotedMessageId).toMatch(/^om_budget_old_/);
+    }
+  });
+
+  it.each([
+    { label: 'network failure', status: 0, code: 0 },
+    { label: 'provider failure', status: 500, code: 0 },
+  ])('settles the current request and backs off before later rows on $label', async ({ status }) => {
+    const first = {
+      ...rawMessage('om_failure_quote_first', NOW + 1, '/ai first'),
+      parent_id: 'om_failure_parent_first',
+    };
+    const second = {
+      ...rawMessage('om_failure_quote_second', NOW + 2, '/ai second'),
+      parent_id: 'om_failure_parent_second',
+    };
+    const store = storeAtBaseline();
+    const deliver = vi.fn(async () => {});
+    const detailReads: string[] = [];
+    const delays: number[] = [];
+    let injectFailure = true;
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      const detailId = url.pathname.match(/\/messages\/(om_failure_parent_(?:first|second))$/)?.[1];
+      if (detailId) {
+        detailReads.push(detailId);
+        if (detailId === 'om_failure_parent_first' && injectFailure) {
+          if (status === 0) throw Object.assign(new Error('socket timeout'), { code: 'ETIMEDOUT' });
+          return { status, json: { code: 0, data: {} } };
+        }
+        return ok([rawMessage(detailId, NOW - 10, `quoted ${detailId}`)]);
+      }
+      return ok([first, second]);
+    });
+
+    await round(store, get, deliver, { random: () => 0 }, delays);
+    expect(detailReads).toEqual(['om_failure_parent_first']);
+    expect(deliver.mock.calls.map(call => call[0].openMessageId)).toEqual(['om_failure_quote_first']);
+    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_failure_quote_first')).toBe(true);
+    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_failure_quote_second')).toBe(false);
+
+    injectFailure = false;
+    await round(store, get, deliver, { random: () => 0 }, delays);
+    expect(detailReads).toEqual(['om_failure_parent_first', 'om_failure_parent_second']);
+    expect(deliver.mock.calls.map(call => call[0].openMessageId)).toEqual([
+      'om_failure_quote_first', 'om_failure_quote_second',
+    ]);
+    expect(deliver.mock.calls[1][0].quotedMessage).toMatchObject({ messageId: 'om_failure_parent_second' });
+    expect(delays).toHaveLength(2);
+    expect(delays[0]!).toBeLessThan(delays[1]!);
+  });
+
+  it('preserves a visible timeline quote after the request becomes a topic root', async () => {
+    const root = {
+      ...rawMessage('om_timeline_quote_root', NOW + 1, '/ai inspect', OWNER.openId),
+      root_id: 'om_old_visible_quote', parent_id: 'om_old_visible_quote',
+      thread_id: 'omt_timeline_quote', thread_message_position: '-1',
+    };
+    const store = storeAtBaseline();
+    const deliver = vi.fn(async () => {});
+    const detailReads: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      if (url.pathname.endsWith('/messages/om_old_visible_quote')) {
+        detailReads.push('om_old_visible_quote');
+        return ok([rawMessage('om_old_visible_quote', NOW - 10, 'visible quoted body')]);
+      }
+      if (url.searchParams.get('container_id_type') === 'thread') return ok([]);
+      return ok([root]);
+    });
+
+    await round(store, get, deliver);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0][0]).toMatchObject({
+      openMessageId: 'om_timeline_quote_root', rootMessageId: 'om_timeline_quote_root',
+      nativeQuotedMessageId: 'om_old_visible_quote',
+      quotedMessage: {
+        messageId: 'om_old_visible_quote', chatId: 'oc_direct', text: 'visible quoted body',
+      },
+    });
+    expect(deliver.mock.calls[0][0].parentMessageId).toBeUndefined();
+    expect(detailReads).toEqual(['om_old_visible_quote']);
   });
 });
 

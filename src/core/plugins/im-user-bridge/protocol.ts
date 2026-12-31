@@ -595,6 +595,9 @@ export interface ImUserBridgeInboundMessage {
   isExternal: boolean;
   rootMessageId?: string;
   parentMessageId?: string;
+  /** Host-only visible quote ID preserved before native topic-root routing
+   * normalization. Generic plugin wire deliberately drops this field. */
+  nativeQuotedMessageId?: string;
   /** Internal native user-token, same-chat quote summary. Generic plugin wire
    * deliberately drops this field; only the host poller may attach it. */
   quotedMessage?: ImUserBridgeQuotedMessageContext;

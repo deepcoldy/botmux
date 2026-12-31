@@ -759,6 +759,9 @@ export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundM
       }),
     },
     __personalSubstituteInbound: true,
+    ...(message.nativeQuotedMessageId ? {
+      __personalSubstituteQuotedMessageId: message.nativeQuotedMessageId,
+    } : {}),
     ...(message.quotedMessage ? {
       __personalSubstituteQuotedMessage: { ...message.quotedMessage },
     } : {}),
