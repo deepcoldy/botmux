@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error Runner module is plain JavaScript.
-import { createLaneController, parseAllowedCpus } from '../scripts/bun-test-lanes.mjs';
+import { constrainCpuTimes, createLaneController, parseAllowedCpus, readCgroupCpuQuota } from '../scripts/bun-test-lanes.mjs';
 
 /** Watch a machine whose idle share per 500ms poll is scripted; returns the open lanes after each poll. */
 async function openLanes(idlePerPoll: number[], options: { extraLanes?: number } = {}): Promise<number[]> {
@@ -82,6 +82,54 @@ describe('admission', () => {
 
     await expect(watching).resolves.toBeUndefined();
     await expect(admission).resolves.toBe(false);
+  });
+});
+
+describe('cgroup CPU quota', () => {
+  it('reads the tightest v2 ancestor quota', () => {
+    const files: Record<string, string> = {
+      '/cgroup/work/cpu.max': 'max 100000\n',
+      '/cgroup/cpu.max': '200000 100000\n',
+    };
+    const read = (path: string) => {
+      if (!(path in files)) throw new Error(`missing ${path}`);
+      return files[path]!;
+    };
+    expect(readCgroupCpuQuota('0::/work\n', read, '/cgroup')).toBe(2);
+  });
+
+  it('reads a fractional v1 quota through the combined-controller mount', () => {
+    const files: Record<string, string> = {
+      '/cgroup/cpu,cpuacct/work/cpu.cfs_quota_us': '50000\n',
+      '/cgroup/cpu,cpuacct/work/cpu.cfs_period_us': '100000\n',
+      '/cgroup/cpu,cpuacct/cpu.cfs_quota_us': '-1\n',
+      '/cgroup/cpu,cpuacct/cpu.cfs_period_us': '100000\n',
+    };
+    const read = (path: string) => {
+      if (!(path in files)) throw new Error(`missing ${path}`);
+      return files[path]!;
+    };
+    expect(readCgroupCpuQuota('5:cpu,cpuacct:/work\n', read, '/cgroup')).toBe(0.5);
+  });
+
+  it('fails closed when Linux cannot establish a quota', () => {
+    expect(readCgroupCpuQuota('5:cpu,cpuacct:/work\n', () => { throw new Error('unreadable'); }, '/cgroup')).toBeUndefined();
+    expect(constrainCpuTimes({ idle: 64_000, total: 64_000, cpus: 64 }, undefined)).toEqual({ idle: 0, total: 64_000 });
+  });
+
+  it('does not open lanes when a two-core quota is full on an idle 64-core host', async () => {
+    // Two busy CPUs leave 62 idle host cores, but no CPU remains inside the
+    // quota. Half that load leaves exactly one usable core of idle time.
+    expect(constrainCpuTimes({ idle: 63_000, total: 64_000, cpus: 64 }, 2)).toEqual({ idle: 1_000, total: 2_000 });
+    let tick = 0;
+    const seen: number[] = [];
+    const controller = createLaneController({
+      extraLanes: 6, openAt: 0.25, closeAt: 0.05, windowMs: 3_000, pollMs: 500,
+      read: () => constrainCpuTimes({ idle: tick * 62_000, total: tick * 64_000, cpus: 64 }, 2),
+      sleep: async () => { seen.push(controller.open); tick += 1; },
+    });
+    await controller.watch(() => tick < 30);
+    expect(seen).toEqual(Array(30).fill(0));
   });
 });
 

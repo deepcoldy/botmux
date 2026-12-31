@@ -21,7 +21,9 @@ Node/Vitest；分片只发生在 selector 计算出的完整 Bun 文件集合上
 假 CLI，CPU 并没有用满，所以 runner 另有最多 6 条额外通道，由 `scripts/bun-test-lanes.mjs`
 按实测空闲率开关：连续一个窗口（3 秒）空闲率达到开启线才多开一条，低于关闭线就收回一条，
 收回的通道跑完手上的文件后不再取新文件。机器跑满时不会开额外通道，行为与固定并发相同。
-只统计本进程可用的 CPU，所以绑核的 self-hosted runner 也按自己的核判断。
+只统计本进程可用的 CPU，所以绑核的 self-hosted runner 也按自己的核判断。Linux 还会读取 cgroup
+v1/v2 当前及父级的 CPU quota，宿主上的其它空闲核不会冒充容器内的余量；quota 无法确定时不开
+额外通道。
 
 serial-after 文件仍在并行阶段全部结束后才开始，默认一次一个；只有机器大半空闲时才允许最多
 3 个重叠，门槛高于并行阶段。显式设置 `BOTMUX_BUN_TEST_CONCURRENCY` 时按该数字执行，不开

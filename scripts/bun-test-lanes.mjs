@@ -14,6 +14,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { cpus } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 
 /** CPU indexes this process may run on (Linux affinity), or undefined for all of them. */
 export function parseAllowedCpus(status) {
@@ -28,18 +29,114 @@ export function parseAllowedCpus(status) {
   return allowed;
 }
 
+/**
+ * Translate host-wide idle time into the CPUs available under a cgroup quota.
+ *
+ * A two-core container on an idle 64-core host still sees 62/64 idle CPUs when
+ * its two cores are fully throttled. Subtract the idle time belonging to CPUs
+ * outside the quota before calculating a share. `null` means unlimited;
+ * `undefined` means the quota cannot be established and fails closed.
+ */
+export function constrainCpuTimes({ idle, total, cpus: visible }, quota) {
+  if (quota === undefined || visible <= 0) return { idle: 0, total };
+  if (quota === null || quota >= visible) return { idle, total };
+  if (!Number.isFinite(quota) || quota <= 0) return { idle: 0, total };
+  const constrainedTotal = total * quota / visible;
+  // At most (visible - quota) cores' worth of idle time can be attributed to
+  // capacity outside the quota. Clamp foreign/host load to zero usable idle.
+  const constrainedIdle = Math.max(0, idle - (total - constrainedTotal));
+  return { idle: Math.min(constrainedIdle, constrainedTotal), total: constrainedTotal };
+}
+
+/** Parse one quota/period pair: null is unlimited, undefined is malformed. */
+function parseCpuQuota(quota, period) {
+  const rawQuota = String(quota).trim();
+  const rawPeriod = String(period).trim();
+  if (rawQuota === 'max' || rawQuota === '-1') return null;
+  const value = Number(rawQuota);
+  const duration = Number(rawPeriod);
+  if (!Number.isFinite(value) || !Number.isFinite(duration) || value <= 0 || duration <= 0) return undefined;
+  return value / duration;
+}
+
+function cgroupAncestry(root, path) {
+  const base = resolve(root);
+  const parts = String(path).split('/').filter(Boolean);
+  if (parts.some(part => part === '.' || part === '..')) throw new Error('invalid cgroup path');
+  const result = [];
+  let current = resolve(base, ...parts);
+  for (;;) {
+    result.push(current);
+    if (current === base) return result;
+    current = dirname(current);
+  }
+}
+
+function readQuotaAncestry(root, path, readAt) {
+  let effective = null;
+  for (const directory of cgroupAncestry(root, path)) {
+    const quota = readAt(directory);
+    if (quota === undefined) return undefined;
+    if (quota !== null && (effective === null || quota < effective)) effective = quota;
+  }
+  return effective;
+}
+
+/**
+ * Read the tightest v1/v2 quota on the process's cgroup ancestry.
+ * The reader is injectable so the kernel parser is tested with exact fixtures.
+ */
+export function readCgroupCpuQuota(cgroupText, read, root = '/sys/fs/cgroup') {
+  const entries = String(cgroupText).split('\n').map(line => /^(\d+):([^:]*):(.*)$/.exec(line)).filter(Boolean);
+  const v2 = entries.find(match => match[1] === '0' && match[2] === '');
+  if (v2) {
+    try {
+      return readQuotaAncestry(root, v2[3], directory => {
+        const fields = read(join(directory, 'cpu.max')).trim().split(/\s+/);
+        return fields.length === 2 ? parseCpuQuota(fields[0], fields[1]) : undefined;
+      });
+    } catch { return undefined; }
+  }
+  const v1 = entries.find(match => match[2].split(',').includes('cpu'));
+  if (!v1) return undefined;
+  // Both spellings occur in the wild; one is commonly a symlink to the other.
+  for (const controller of ['cpu', 'cpu,cpuacct']) {
+    try {
+      return readQuotaAncestry(join(root, controller), v1[3], directory => {
+        const quota = read(join(directory, 'cpu.cfs_quota_us'));
+        const period = read(join(directory, 'cpu.cfs_period_us'));
+        return parseCpuQuota(quota, period);
+      });
+    } catch { /* try the other conventional v1 mount */ }
+  }
+  return undefined;
+}
+
+function readCpuQuota() {
+  return readCgroupCpuQuota(
+    readFileSync('/proc/self/cgroup', 'utf8'),
+    path => readFileSync(path, 'utf8'),
+  );
+}
+
 /** Cumulative idle and total CPU time of the CPUs this process may use. */
 function readCpuTimes() {
   let allowed;
   try { allowed = parseAllowedCpus(readFileSync('/proc/self/status', 'utf8')); } catch { /* not Linux */ }
   let idle = 0;
   let total = 0;
+  let visible = 0;
   cpus().forEach(({ times }, index) => {
     if (allowed && !allowed.has(index)) return;
+    visible += 1;
     idle += times.idle;
     for (const value of Object.values(times)) total += value;
   });
-  return { idle, total };
+  let quota = null;
+  if (process.platform === 'linux') {
+    try { quota = readCpuQuota(); } catch { quota = undefined; }
+  }
+  return constrainCpuTimes({ idle, total, cpus: visible }, quota);
 }
 
 const pause = ms => new Promise(done => { setTimeout(done, ms); });
