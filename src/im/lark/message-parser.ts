@@ -505,8 +505,8 @@ export function unwrapUserDslContent(rawContent: string): string | null {
     const outer = JSON.parse(rawContent);
     if (typeof outer?.user_dsl !== 'string') return null;
     const inner = JSON.parse(outer.user_dsl);
-    if (!inner || typeof inner !== 'object') return null;
-    if (!inner.body && !inner.elements && !inner.header) return null;
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null;
+    if (!inner.body && !inner.elements && !inner.header && !inner.i18n_elements && !inner.i18n_header) return null;
     return JSON.stringify(inner);
   } catch {
     return null;
@@ -1299,13 +1299,39 @@ function isBroadcastMentionEntry(m: any): boolean {
   return false;
 }
 
+interface TextSpan {
+  start: number;
+  end: number;
+}
+
+interface CardMentionLayout {
+  protectedSpans: readonly TextSpan[];
+  tableMentionSpans: readonly TextSpan[];
+}
+
+function isOffsetInSpans(offset: number, spans: readonly TextSpan[]): boolean {
+  if (offset < 0 || spans.length === 0) return false;
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const span = spans[mid]!;
+    if (offset < span.start) hi = mid - 1;
+    else if (offset >= span.end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
 function withProtectedSpansMasked(
   text: string,
   extraStrings: readonly string[],
-  transform: (masked: string) => string,
+  transform: (masked: string, maskedTableMentionSpans: readonly TextSpan[]) => string,
+  cardLayout?: CardMentionLayout,
 ): string {
-  const spans = findProtectedMentionSpans(text);
-  if (spans.length === 0) return transform(text);
+  const spans = cardLayout ? cardLayout.protectedSpans : findProtectedMentionSpans(text);
+  const tableSpans = cardLayout?.tableMentionSpans ?? [];
+  if (spans.length === 0) return transform(text, tableSpans);
 
   let prefix = '\uE000BMPROT';
   while (text.includes(prefix) || extraStrings.some(s => s.includes(prefix))) {
@@ -1313,18 +1339,41 @@ function withProtectedSpansMasked(
   }
   const tokens: Array<{ token: string; literal: string }> = [];
   const chunks: string[] = [];
+  const maskedTableSpans: TextSpan[] = [];
+  let tableIdx = 0;
+  let maskedLen = 0;
+  const projectUnmaskedSlice = (sliceStart: number, sliceEnd: number) => {
+    const shift = maskedLen - sliceStart;
+    while (tableIdx < tableSpans.length && tableSpans[tableIdx]!.end <= sliceStart) {
+      tableIdx++;
+    }
+    for (let i = tableIdx; i < tableSpans.length; i++) {
+      const t = tableSpans[i]!;
+      if (t.start >= sliceEnd) break;
+      const ovStart = Math.max(t.start, sliceStart);
+      const ovEnd = Math.min(t.end, sliceEnd);
+      if (ovStart < ovEnd) {
+        maskedTableSpans.push({ start: ovStart + shift, end: ovEnd + shift });
+      }
+      if (t.end <= sliceEnd) tableIdx = i + 1;
+    }
+    maskedLen += sliceEnd - sliceStart;
+  };
   let cursor = 0;
   for (let idx = 0; idx < spans.length; idx++) {
     const span = spans[idx]!;
     const literal = text.slice(span.start, span.end);
     const token = `${prefix}${idx}\uE001`;
     tokens.push({ token, literal });
+    projectUnmaskedSlice(cursor, span.start);
     chunks.push(text.slice(cursor, span.start), token);
+    maskedLen += token.length;
     cursor = span.end;
   }
+  projectUnmaskedSlice(cursor, text.length);
   chunks.push(text.slice(cursor));
 
-  let resolved = transform(chunks.join(''));
+  let resolved = transform(chunks.join(''), maskedTableSpans);
   for (const { token, literal } of tokens) {
     resolved = resolved.split(token).join(literal);
   }
@@ -1336,6 +1385,7 @@ export function resolveMentions(
   mentions?: Array<any>,
   onMentionName?: (name: string) => void,
   options?: MentionNameResolutionOptions,
+  cardLayout?: CardMentionLayout,
 ): string {
   if (!text) return '';
 
@@ -1354,7 +1404,7 @@ export function resolveMentions(
     ...(options?.mentionNames ? [...options.mentionNames.values()] : []),
   ];
 
-  return withProtectedSpansMasked(text, knownNamesForCollision, (source) => {
+  return withProtectedSpansMasked(text, knownNamesForCollision, (source, maskedTableSpans) => {
     const consumed = new Set<any>();
 
     const byKey = new Map<string, typeof mentionList[number]>();
@@ -1380,19 +1430,39 @@ export function resolveMentions(
       ...byKey.keys(),
       ...collectNumericPrefixedMentionKeys(enrichedMentions),
     ]);
-    const renderKeys = (raw: string) => {
+    const formatMentionName = (rawName: string, offset: number): string =>
+      isOffsetInSpans(offset, maskedTableSpans) ? escapeCardTableCellText(rawName) : rawName;
+    const canCollapseEmptyMentionSpace = (startOffset: number, endOffset: number): boolean => {
+      if (startOffset < 0 || !isOffsetInSpans(startOffset, maskedTableSpans)) return true;
+      // Inside a table cell, only collapse spaces inside the cell text itself;
+      // never consume the `| ` / ` |` delimiter padding around an empty cell.
+      return isOffsetInSpans(startOffset - 1, maskedTableSpans) && isOffsetInSpans(endOffset, maskedTableSpans);
+    };
+    const mentionKeyClaimedKeys = new Set<string>();
+    const renderKeys = (raw: string, baseOffset = -1) => {
       const spans: string[] = [];
       let cursor = 0;
       for (const match of raw.matchAll(keys)) {
         const key = match[0];
+        if (mentionKeyClaimedKeys.has(key)) {
+          spans.push(raw.slice(cursor, match.index), key);
+          cursor = match.index + key.length;
+          continue;
+        }
         const member = byKey.get(key);
         spans.push(raw.slice(cursor, match.index));
         cursor = match.index + key.length;
         if (member) {
-          spans.push(`@${member.name.trim()}`);
+          const name = member.name.trim();
+          const rendered = baseOffset >= 0 ? formatMentionName(name, baseOffset + match.index) : name;
+          spans.push(`@${rendered}`);
           onMentionName?.(member.name);
         }
-        else if (raw[match.index - 1] === ' ' && raw[cursor] === ' ') cursor++;
+        else if (
+          raw[match.index - 1] === ' '
+          && raw[cursor] === ' '
+          && (baseOffset < 0 || canCollapseEmptyMentionSpace(baseOffset + match.index, baseOffset + cursor))
+        ) cursor++;
       }
       return spans.join('') + raw.slice(cursor);
     };
@@ -1403,37 +1473,29 @@ export function resolveMentions(
     let result: string;
     if (AT_TAG_RE.test(source)) {
       AT_TAG_RE.lastIndex = 0;
-      // Only explicit keys actually present in the source claim entries before
-      // cross-app tags fall back to the remaining structured mentions. Consume
-      // the slot regardless of whether its name could be resolved.
-      const consumedSourceKeys: Array<{ index: number; slotIndex: number }> = [];
-      for (const keyMatch of source.matchAll(keys)) {
-        const key = keyMatch[0];
-        // Consume the entry rendering actually used (the first named entry) so
-        // a duplicate key with a nameless first slot cannot leave the named
-        // entry for positional fallback and render the mention twice. Fall back
-        // to the raw slot for nameless-only keys.
-        const consumedSlot = byKey.get(key) ?? slotByKey.get(key);
-        if (consumedSlot) {
-          consumed.add(consumedSlot);
-          consumedSourceKeys.push({
-            index: keyMatch.index ?? 0,
-            slotIndex: positionalSlots.indexOf(consumedSlot),
-          });
-        }
-      }
 
       interface TagMatch {
         fullMatch: string;
         start: number;
         end: number;
         id: string;
+        mentionKey: string;
         nameAttr: string;
         innerText: string;
         resolved?: string;
+        mentionName?: string;
+        fromSourceText?: boolean;
+        boundNamelessSlot?: boolean;
       }
 
-      const tagMatches: TagMatch[] = [];
+      const rawTagMatches: Array<{
+        fullMatch: string;
+        start: number;
+        end: number;
+        attrs: string;
+        body: string | undefined;
+        mentionKey: string;
+      }> = [];
 
       let match: RegExpExecArray | null;
       while ((match = AT_TAG_RE.exec(source)) !== null) {
@@ -1442,20 +1504,50 @@ export function resolveMentions(
         const end = start + fullMatch.length;
         const attrs = match[1] || '';
         const body = match[2];
-
-        const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
-        const id = idMatch ? renderKeys(idMatch[1]) : '';
-
-        const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
-        const nameAttr = nameMatch ? renderKeys(nameMatch[1]).trim() : '';
-
-        const innerText = renderKeys(body ?? '').trim();
-
-        tagMatches.push({ fullMatch, start, end, id, nameAttr, innerText });
+        const mentionKeyMatch = attrs.match(/\bmention_key=["']?([^"'\s>]+)["']?/i);
+        const mentionKey = mentionKeyMatch ? mentionKeyMatch[1]! : '';
+        if (mentionKey && (byKey.has(mentionKey) || slotByKey.has(mentionKey))) {
+          mentionKeyClaimedKeys.add(mentionKey);
+        }
+        rawTagMatches.push({ fullMatch, start, end, attrs, body, mentionKey });
       }
 
+      // Only explicit keys not already owned by an explicit <at mention_key=...>
+      // claim slots before cross-app tags fall back to remaining structured mentions.
+      const consumedSourceKeys: Array<{ index: number; slotIndex: number }> = [];
+      for (const keyMatch of source.matchAll(keys)) {
+        const key = keyMatch[0];
+        const index = keyMatch.index ?? 0;
+        if (mentionKeyClaimedKeys.has(key)) continue;
+        // Consume the entry rendering actually used (the first named entry) so
+        // a duplicate key with a nameless first slot cannot leave the named
+        // entry for positional fallback and render the mention twice. Fall back
+        // to the raw slot for nameless-only keys.
+        const consumedSlot = byKey.get(key) ?? slotByKey.get(key);
+        if (consumedSlot) {
+          consumed.add(consumedSlot);
+          consumedSourceKeys.push({
+            index,
+            slotIndex: positionalSlots.indexOf(consumedSlot),
+          });
+        }
+      }
+
+      const tagMatches: TagMatch[] = rawTagMatches.map(({ fullMatch, start, end, attrs, body, mentionKey }) => {
+        const idMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
+        const id = idMatch ? renderKeys(idMatch[1]!) : '';
+
+        const nameMatch = attrs.match(/\bname=["']([^"']+)["']?/i);
+        const nameAttr = nameMatch ? renderKeys(nameMatch[1]!, start).trim() : '';
+
+        const bodyOffset = body !== undefined ? start + fullMatch.indexOf('>') + 1 : start;
+        const innerText = renderKeys(body ?? '', bodyOffset).trim();
+
+        return { fullMatch, start, end, id, mentionKey, nameAttr, innerText };
+      });
+
       // Pass 1: Exact matches & explicit naming
-      // Matches by ID against mentionList, @all, known names / local bot registry, or explicit inner text / name attribute.
+      // Matches by explicit mention_key, ID against mentionList, @all, known names / local bot registry, or explicit inner text / name attribute.
       let exactIdMatchCount = 0;
 
       for (const tag of tagMatches) {
@@ -1464,23 +1556,45 @@ export function resolveMentions(
           continue;
         }
 
+        if (tag.mentionKey) {
+          const keyed = byKey.get(tag.mentionKey);
+          if (keyed) {
+            consumed.add(keyed);
+            const name = keyed.name.trim();
+            tag.mentionName = name;
+            tag.resolved = `@${formatMentionName(name, tag.start)}`;
+            continue;
+          }
+          const namelessKeyed = slotByKey.get(tag.mentionKey);
+          if (namelessKeyed) {
+            consumed.add(namelessKeyed);
+            tag.boundNamelessSlot = true;
+          }
+        }
+
         if (tag.id) {
           const exact = mentionList.find(m => matchesMentionId(m, tag.id));
           if (exact) {
             consumed.add(exact);
-            tag.resolved = `@${exact.name.trim()}`;
+            const name = exact.name.trim();
+            tag.mentionName = name;
+            tag.resolved = `@${formatMentionName(name, tag.start)}`;
             exactIdMatchCount++;
             continue;
           }
         }
 
         if (tag.innerText && !/<at\b/i.test(tag.innerText)) {
+          tag.mentionName = tag.innerText;
           tag.resolved = `@${tag.innerText}`;
+          tag.fromSourceText = true;
           continue;
         }
 
         if (tag.nameAttr) {
+          tag.mentionName = tag.nameAttr;
           tag.resolved = `@${tag.nameAttr}`;
+          tag.fromSourceText = true;
           continue;
         }
 
@@ -1488,7 +1602,8 @@ export function resolveMentions(
           const knownName = (options?.enableLocalFill !== false ? options?.mentionNames?.get(tag.id)?.trim() : undefined)
             || lookupBotDisplayName(tag.id, options?.larkAppId);
           if (knownName) {
-            tag.resolved = `@${knownName}`;
+            tag.mentionName = knownName;
+            tag.resolved = `@${formatMentionName(knownName, tag.start)}`;
             continue;
           }
         }
@@ -1501,15 +1616,24 @@ export function resolveMentions(
       if (exactIdMatchCount === 0) {
         // Propagate resolved names across duplicate tag IDs if any sibling resolved
         for (const tag of tagMatches) {
-          if (tag.resolved === undefined && tag.id) {
+          if (tag.resolved === undefined && !tag.boundNamelessSlot && tag.id) {
             const sibling = tagMatches.find(t => t !== tag && t.id === tag.id && t.resolved !== undefined);
             if (sibling) {
-              tag.resolved = sibling.resolved;
+              if (sibling.fromSourceText) {
+                tag.resolved = sibling.resolved;
+                tag.mentionName = sibling.mentionName;
+                tag.fromSourceText = true;
+              } else if (sibling.mentionName) {
+                tag.mentionName = sibling.mentionName;
+                tag.resolved = `@${formatMentionName(sibling.mentionName, tag.start)}`;
+              } else {
+                tag.resolved = sibling.resolved;
+              }
             }
           }
         }
 
-        const remainingTags = tagMatches.filter(t => t.resolved === undefined);
+        const remainingTags = tagMatches.filter(t => t.resolved === undefined && !t.boundNamelessSlot);
         const remainingSlots = positionalSlots.filter(m => !consumed.has(m));
 
         // In cross-app scenarios, Lark delivers mentions in the same document order as the tags.
@@ -1518,19 +1642,23 @@ export function resolveMentions(
         if (remainingTags.length > 0 && remainingSlots.length > 0) {
           if (remainingTags.length === remainingSlots.length) {
             for (let i = 0; i < remainingTags.length; i++) {
-              const tag = remainingTags[i];
+              const tag = remainingTags[i]!;
               const m = remainingSlots[i];
               consumed.add(m);
               if (typeof m?.name === 'string' && m.name.trim()) {
-                tag.resolved = `@${m.name.trim()}`;
+                const name = m.name.trim();
+                tag.mentionName = name;
+                tag.resolved = `@${formatMentionName(name, tag.start)}`;
               }
             }
           } else if (remainingTags.length === 1 && remainingSlots.length >= 1) {
-            const tag = remainingTags[0];
+            const tag = remainingTags[0]!;
             const m = remainingSlots[0];
             consumed.add(m);
             if (typeof m?.name === 'string' && m.name.trim()) {
-              tag.resolved = `@${m.name.trim()}`;
+              const name = m.name.trim();
+              tag.mentionName = name;
+              tag.resolved = `@${formatMentionName(name, tag.start)}`;
             }
           } else if (remainingTags.length > remainingSlots.length && remainingSlots.length === 1) {
             // More unresolved tags than remaining slots: only bind a lone
@@ -1550,7 +1678,9 @@ export function resolveMentions(
             );
             if (hasPrecedingAnchor && typeof m?.name === 'string' && m.name.trim()) {
               consumed.add(m);
-              firstTag.resolved = `@${m.name.trim()}`;
+              const name = m.name.trim();
+              firstTag.mentionName = name;
+              firstTag.resolved = `@${formatMentionName(name, firstTag.start)}`;
             }
           }
         }
@@ -1560,26 +1690,46 @@ export function resolveMentions(
       // of mention must not be interpreted as keys or markup in a later pass.
       const chunks: string[] = [];
       let cursor = 0;
-      const renderText = (raw: string) => renderKeys(mentions === undefined ? raw : raw.replace(/<\/at>/gi, ''));
+      const renderText = (raw: string, baseOffset: number) => {
+        if (mentions === undefined || !/<\/at>/i.test(raw)) return renderKeys(raw, baseOffset);
+        const pieces: string[] = [];
+        let segStart = 0;
+        for (const closeMatch of raw.matchAll(/<\/at>/gi)) {
+          const closeIndex = closeMatch.index ?? 0;
+          if (closeIndex > segStart) {
+            pieces.push(renderKeys(raw.slice(segStart, closeIndex), baseOffset + segStart));
+          }
+          segStart = closeIndex + closeMatch[0].length;
+        }
+        if (segStart < raw.length) {
+          pieces.push(renderKeys(raw.slice(segStart), baseOffset + segStart));
+        }
+        return pieces.join('');
+      };
       for (const tag of tagMatches) {
-        chunks.push(renderText(source.slice(cursor, tag.start)));
-        const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch) : '');
+        chunks.push(renderText(source.slice(cursor, tag.start), cursor));
+        const replacement = tag.resolved ?? (mentions === undefined ? renderKeys(tag.fullMatch, tag.start) : '');
         if (tag.resolved?.startsWith('@')) {
-          const renderedName = tag.resolved.slice(1).trim();
+          const renderedName = (tag.mentionName ?? tag.resolved.slice(1)).trim();
           if (renderedName) onMentionName?.(renderedName);
         }
         chunks.push(replacement);
         cursor = tag.end;
-        if (!replacement && source[tag.start - 1] === ' ' && source[cursor] === ' ') cursor++;
+        if (
+          !replacement
+          && source[tag.start - 1] === ' '
+          && source[cursor] === ' '
+          && canCollapseEmptyMentionSpace(tag.start, cursor)
+        ) cursor++;
       }
-      chunks.push(renderText(source.slice(cursor)));
+      chunks.push(renderText(source.slice(cursor), cursor));
       result = chunks.join('');
     } else {
-      result = renderKeys(source);
+      result = renderKeys(source, 0);
     }
 
     return result.trim();
-  });
+  }, cardLayout);
 }
 
 function normalizeFenceLanguage(lang: unknown): string {
@@ -2419,7 +2569,7 @@ export function extractCardContent(
   if (rendered !== undefined) return resolveCardMentions(rendered, mentions, onMentionName, mentionOptions);
 
   try {
-    const card = JSON.parse(rawContent);
+    let card = JSON.parse(rawContent);
 
     // Pre-resolved merged text injected by resolveMergedCardContent (the
     // A+B union for complex cards). Return it verbatim so the merge flows
@@ -2432,11 +2582,16 @@ export function extractCardContent(
         for (const value of card[RESOLVED_MENTION_NAMES_KEY]) {
           if (typeof value !== 'string' || !value.trim()) continue;
           const name = value.trim();
-          if (mergedText.includes(`@${name}`)) onMentionName?.(name);
+          if (hasRenderedMentionName(mergedText, name)) onMentionName?.(name);
         }
       }
       if (card[RESOLVED_MENTIONS_APPLIED_KEY] === true) return mergedText;
       return resolveCardMentions(mergedText, mentions, onMentionName, mentionOptions);
+    }
+
+    if (typeof card.user_dsl === 'string') {
+      const unwrapped = unwrapUserDslContent(rawContent);
+      if (unwrapped !== null) card = JSON.parse(unwrapped);
     }
 
     // Template-based card — no inline content to extract
@@ -2444,7 +2599,7 @@ export function extractCardContent(
       return '[卡片 (模板)]';
     }
 
-    const parts: string[] = [];
+    const parts: CardPart[] = [];
 
     // --- Format A: Lark API simplified format ---
     // { title: "...", elements: [[{tag,text}, ...], ...] }
@@ -2588,28 +2743,38 @@ export function extractCardContent(
     // Stable legacy markers may occur inside a multiline element, so remove
     // only their exact line. Marker-less footer-shaped text is deliberately
     // preserved: an arbitrary custom brand is indistinguishable from user data.
-    let visibleParts = parts
-      .map(part => part
+    let visibleParts: CardPart[] = [];
+    for (const part of parts) {
+      if (typeof part !== 'string') {
+        visibleParts.push(part);
+        continue;
+      }
+      const stripped = part
         .split('\n')
         .filter(line => !isSignedFormatBFooterLine(line))
-        .join('\n'))
-      .filter(part => !!part.trim());
+        .join('\n');
+      if (stripped.trim()) visibleParts.push(stripped);
+    }
     // Marker-less legacy compatibility is intentionally tail-only. Old
     // botmux footers were always last; applying this heuristic in the middle
     // of a foreign card would turn a footer-shaped body note into data loss.
     if (visibleParts.length > 0) {
       const lastIndex = visibleParts.length - 1;
-      const lines = visibleParts[lastIndex].split('\n');
-      let lastLine = lines.length - 1;
-      while (lastLine >= 0 && !lines[lastLine].trim()) lastLine--;
-      if (lastLine >= 0 && isLegacyFormatBFooterLine(lines[lastLine])) {
-        lines.splice(lastLine, 1);
-        visibleParts[lastIndex] = lines.join('\n');
-        visibleParts = visibleParts.filter(part => !!part.trim());
+      const tail = visibleParts[lastIndex];
+      if (typeof tail === 'string') {
+        const lines = tail.split('\n');
+        let lastLine = lines.length - 1;
+        while (lastLine >= 0 && !lines[lastLine]!.trim()) lastLine--;
+        if (lastLine >= 0 && isLegacyFormatBFooterLine(lines[lastLine]!)) {
+          lines.splice(lastLine, 1);
+          const updated = lines.join('\n');
+          if (updated.trim()) visibleParts[lastIndex] = updated;
+          else visibleParts.pop();
+        }
       }
     }
-    const cleaned = visibleParts.join('\n');
-    return resolveCardMentions(cleaned || '[卡片]', mentions, onMentionName, mentionOptions);
+    const { text: cleaned, cardLayout } = assembleCardParts(visibleParts);
+    return resolveCardMentions(cleaned || '[卡片]', mentions, onMentionName, mentionOptions, cardLayout);
   } catch {
     return '[卡片]';
   }
@@ -2872,7 +3037,7 @@ export async function resolveMergedCardContent(
   // names are retained only when A is the actual selected source; never lend a
   // discarded A mention to literal text that survived from B (or vice versa).
   const selectedNames = textB.trim() && !isPureCardUpgradeFallback(textB) ? namesB : namesA;
-  const renderedMentionNames = selectedNames.filter(name => merged.includes(`@${name.trim()}`));
+  const renderedMentionNames = selectedNames.filter(name => hasRenderedMentionName(merged, name.trim()));
   // Carry the structured card JSON (B preferred) alongside the merged text so
   // resource extraction (image_key/file_key) keeps working — extractResources
   // walks elements/body, extractCardContent short-circuits on the text key.
@@ -2914,17 +3079,6 @@ export async function resolveEventCard(
     return;
   }
   unwrapUserDsl(data);
-}
-
-/** First non-empty string among the candidates. Deliberately NOT `??` — Lark
- *  payloads carry empty-string placeholders (e.g. multi_url: {url: '', pc_url:
- *  'https://…'}) which nullish coalescing would return, swallowing the valid
- *  platform URL behind it. */
-function firstNonEmptyString(...candidates: unknown[]): string | undefined {
-  for (const c of candidates) {
-    if (typeof c === 'string' && c) return c;
-  }
-  return undefined;
 }
 
 /** botmux's own card control buttons (🔊 语音总结 / 关闭会话 / 重启 / 配置 …) are
@@ -3389,8 +3543,19 @@ function resolveCardMentions(
   mentions?: Array<any>,
   onMentionName?: (name: string) => void,
   options?: MentionNameResolutionOptions,
+  cardLayout?: CardMentionLayout,
 ): string {
-  return resolveMentions(text, mentions, onMentionName, options);
+  return resolveMentions(text, mentions, onMentionName, options, cardLayout);
+}
+
+/** First non-empty string, finite number, or boolean scalar text value. */
+function firstScalarText(...candidates: unknown[]): string | undefined {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c) return c;
+    if (typeof c === 'number' && Number.isFinite(c)) return String(c);
+    if (typeof c === 'boolean') return String(c);
+  }
+  return undefined;
 }
 
 /** Fold an image's alt text into its placeholder: `[图片 2]` + alt →
@@ -3407,9 +3572,9 @@ function withImgAlt(label: string, alt: string): string {
  *  this normalizer so quoted/history/live parsing does not depend on send shape. */
 function nestedCardText(value: unknown, depth = 0): string | undefined {
   if (depth > 20) return undefined;
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-    return String(value);
-  }
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : undefined;
+  if (typeof value === 'boolean') return String(value);
   if (Array.isArray(value)) {
     const parts: string[] = [];
     for (const item of value) {
@@ -3429,12 +3594,18 @@ function nestedCardText(value: unknown, depth = 0): string | undefined {
   const record = value as Record<string, any>;
   if (record.tag === 'br') return '\n';
 
+  if (record.tag === 'at' && typeof record.user_name === 'string' && record.user_name.trim()) {
+    return `@${record.user_name.trim()}`;
+  }
+
   if (record.tag === 'a' || record.tag === 'link') {
-    const label = firstNonEmptyString(
+    const label = firstScalarText(
       record.text?.content,
       record.content,
       record.property?.content,
-      typeof record.text === 'string' ? record.text : undefined,
+      typeof record.text === 'string' || typeof record.text === 'number' || typeof record.text === 'boolean'
+        ? record.text
+        : undefined,
       firstLocalizedValue(record.i18n),
       firstLocalizedValue(record.text?.i18n),
     ) ?? nestedCardText(record.property?.elements ?? record.elements, depth + 1) ?? '';
@@ -3452,15 +3623,17 @@ function nestedCardText(value: unknown, depth = 0): string | undefined {
     return items.length > 0 ? items.join('\n') : undefined;
   }
 
-  const direct = firstNonEmptyString(
+  const direct = firstScalarText(
     record.text?.content,
     record.content,
     record.property?.content,
-    typeof record.text === 'string' ? record.text : undefined,
+    typeof record.text === 'string' || typeof record.text === 'number' || typeof record.text === 'boolean'
+      ? record.text
+      : undefined,
     firstLocalizedValue(record.i18n),
     firstLocalizedValue(record.text?.i18n),
   );
-  if (direct) return direct;
+  if (direct !== undefined) return direct;
 
   // CardKit may expose both a rendered `elements` tree and markdown metadata.
   // Prefer the rendered tree and only fall back to metadata to avoid repeating
@@ -3512,43 +3685,229 @@ export function cardLinkUrl(value: unknown): string | undefined {
   return firstValidCardLinkUrl(link.url, link.pc_url, link.android_url, link.ios_url);
 }
 
-/** Newlines become `<br>` so a single value cannot split the reconstructed
- *  table into extra rows. */
-function cardTableCellText(value: unknown): string {
-  const text = nestedCardText(value);
-  return unwrapSidebarAppLinksInMarkdown(stripTrailingGroupContextCardPurposeMarker(text ?? ''))
+/** Lark displays at most 50 columns in a native Schema 2.0 table widget. */
+const MAX_CARD_TABLE_COLUMNS = 50;
+
+interface ExtractedTableCell {
+  text: string;
+  allowMentions: boolean;
+}
+
+interface ExtractedTablePart {
+  kind: 'table';
+  headers: string[];
+  rows: ExtractedTableCell[][];
+}
+
+type CardPart = string | ExtractedTablePart;
+
+/** Escape pipes, backslashes, and newlines so a single cell value (or a
+ *  resolved mention display name inside one) cannot split columns or rows. */
+function escapeCardTableCellText(text: string): string {
+  return text
     .replace(/\r\n?/g, '\n')
     .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
     .replace(/\n/g, '<br>');
 }
 
-/** Reconstruct an original schema-v2 native table as readable pipe Markdown.
- *  `botmux send` deliberately emits native tables because Lark's markdown
- *  widget cannot draw a grid; history/quoted/cross-bot reads must still retain
- *  those facts instead of silently dropping the whole component. */
-function extractTableMarkdown(el: any): string | null {
-  if (!Array.isArray(el?.columns) || el.columns.length === 0) return null;
-  const columns = el.columns.map((column: any, index: number) => ({
-    key: typeof column?.name === 'string' && column.name ? column.name : `c${index}`,
-    label: cardTableCellText(column?.display_name) || `列 ${index + 1}`,
-  }));
-  const lines = [
-    `| ${columns.map((column: any) => column.label).join(' | ')} |`,
-    `| ${columns.map(() => '---').join(' | ')} |`,
-  ];
-  for (const row of Array.isArray(el.rows) ? el.rows : []) {
-    const cells = columns.map((column: any, index: number) => {
+function hasRenderedMentionName(text: string, name: string): boolean {
+  if (!name) return false;
+  return text.includes(`@${name}`) || text.includes(`@${escapeCardTableCellText(name)}`);
+}
+
+function formatCardTableText(raw: string): string {
+  const visible = unwrapSidebarAppLinksInMarkdown(stripTrailingGroupContextCardPurposeMarker(raw)).trim();
+  return visible ? escapeCardTableCellText(visible) : '';
+}
+
+function extractCardTableOptionLabel(option: unknown): string {
+  if (typeof option === 'string') return formatCardTableText(option);
+  if (typeof option === 'number') return Number.isFinite(option) ? formatCardTableText(String(option)) : '';
+  if (typeof option === 'boolean') return formatCardTableText(String(option));
+  if (!option || typeof option !== 'object' || Array.isArray(option)) return '';
+  const record = option as Record<string, unknown>;
+  if (Object.hasOwn(record, 'text')) {
+    const text = nestedCardText(record.text);
+    return text !== undefined ? formatCardTableText(text) : '';
+  }
+  if (record.tag === 'plain_text' || record.tag === 'text_tag') {
+    const text = nestedCardText(record);
+    return text !== undefined ? formatCardTableText(text) : '';
+  }
+  return '';
+}
+
+function isCardKitMarkdownNode(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, any>;
+  return record.tag === 'markdown' || record.tag === 'lark_md' || record.property?.originTag === 'lark_md';
+}
+
+/** Format a native table cell value according to its declared column type. */
+function cardTableCellText(value: unknown, dataType?: string): string {
+  if (value === null || value === undefined) return '';
+  if (dataType === 'options') {
+    if (Array.isArray(value)) {
+      return value
+        .map(extractCardTableOptionLabel)
+        .filter(Boolean)
+        .join(', ');
+    }
+    if (typeof value === 'object') {
+      return extractCardTableOptionLabel(value);
+    }
+    if (typeof value === 'number' && !Number.isFinite(value)) return '';
+    return formatCardTableText(String(value));
+  }
+  const text = nestedCardText(value);
+  return text !== undefined ? formatCardTableText(text) : '';
+}
+
+/** Reconstruct an original schema-v2 native table in declared column order,
+ *  preserving empty slots, zero/boolean values, and option labels while
+ *  omitting `persons` columns (raw account IDs), repeated/malformed columns,
+ *  and rows with no visible values. */
+function extractTableMarkdown(el: any): ExtractedTablePart | null {
+  if (!Array.isArray(el?.columns) || el.columns.length === 0 || !Array.isArray(el?.rows)) return null;
+  const hasArrayRow = el.rows.some(Array.isArray);
+  const seenNames = new Set<string>();
+  const columns: Array<{ key?: string; sourceIndex: number; dataType: string; label: string }> = [];
+  for (let sourceIndex = 0; sourceIndex < Math.min(el.columns.length, MAX_CARD_TABLE_COLUMNS); sourceIndex++) {
+    const column = el.columns[sourceIndex];
+    if (!column || typeof column !== 'object' || Array.isArray(column)) continue;
+    const dataType = typeof column.data_type === 'string' ? column.data_type.trim().toLowerCase() : '';
+    // Person columns carry raw account IDs (`ou_*`/user_id), whereas the card displays names.
+    if (dataType === 'persons') continue;
+    const name = typeof column.name === 'string' ? column.name : '';
+    if (name) {
+      if (seenNames.has(name)) continue;
+      seenNames.add(name);
+    } else if (!hasArrayRow) {
+      continue;
+    }
+    const label = cardTableCellText(column.display_name) || `列 ${columns.length + 1}`;
+    columns.push({ ...(name ? { key: name } : {}), sourceIndex, dataType, label });
+  }
+  if (columns.length === 0) return null;
+
+  const rows: ExtractedTableCell[][] = [];
+  for (const row of el.rows) {
+    if (!row || typeof row !== 'object') continue;
+    const cells: ExtractedTableCell[] = columns.map(column => {
       const value = Array.isArray(row)
-        ? row[index]
-        : row && typeof row === 'object'
+        ? row[column.sourceIndex]
+        : column.key && Object.hasOwn(row, column.key)
           ? row[column.key]
           : undefined;
-      return cardTableCellText(value);
+      const allowMentions = column.dataType === 'lark_md'
+        || column.dataType === 'markdown'
+        || (!column.dataType && isCardKitMarkdownNode(value));
+      return {
+        text: cardTableCellText(value, column.dataType),
+        allowMentions,
+      };
     });
-    lines.push(`| ${cells.join(' | ')} |`);
+    if (cells.some(cell => cell.text.length > 0)) {
+      rows.push(cells);
+    }
   }
-  return lines.join('\n');
+  if (rows.length === 0) return null;
+  return { kind: 'table', headers: columns.map(column => column.label), rows };
+}
+
+function cardPartPlainText(part: CardPart): string {
+  if (typeof part === 'string') return part;
+  return [
+    `| ${part.headers.join(' | ')} |`,
+    `| ${part.headers.map(() => '---').join(' | ')} |`,
+    ...part.rows.map(row => `| ${row.map(cell => cell.text).join(' | ')} |`),
+  ].join('\n');
+}
+
+function assembleCardParts(visibleParts: readonly CardPart[]): { text: string; cardLayout?: CardMentionLayout } {
+  if (visibleParts.length === 0) return { text: '' };
+  const hasTable = visibleParts.some(part => typeof part !== 'string');
+  if (!hasTable) {
+    return { text: (visibleParts as string[]).join('\n') };
+  }
+
+  const chunks: string[] = [];
+  const protectedSpans: TextSpan[] = [];
+  const tableMentionSpans: TextSpan[] = [];
+  let offset = 0;
+  let proseBuffer: string[] = [];
+
+  const appendNewline = () => {
+    if (chunks.length > 0) {
+      chunks.push('\n');
+      offset += 1;
+    }
+  };
+
+  const flushProse = () => {
+    if (proseBuffer.length === 0) return;
+    appendNewline();
+    const segment = proseBuffer.join('\n');
+    const segStart = offset;
+    for (const span of findProtectedMentionSpans(segment)) {
+      protectedSpans.push({ start: segStart + span.start, end: segStart + span.end });
+    }
+    chunks.push(segment);
+    offset += segment.length;
+    proseBuffer = [];
+  };
+
+  for (const part of visibleParts) {
+    if (typeof part === 'string') {
+      proseBuffer.push(part);
+      continue;
+    }
+    flushProse();
+    appendNewline();
+    const headerLine = `| ${part.headers.join(' | ')} |`;
+    protectedSpans.push({ start: offset, end: offset + headerLine.length });
+    chunks.push(headerLine);
+    offset += headerLine.length;
+
+    const sepLine = `\n| ${part.headers.map(() => '---').join(' | ')} |`;
+    chunks.push(sepLine);
+    offset += sepLine.length;
+
+    for (const row of part.rows) {
+      chunks.push('\n| ');
+      offset += 3;
+      for (let i = 0; i < row.length; i++) {
+        if (i > 0) {
+          chunks.push(' | ');
+          offset += 3;
+        }
+        const cell = row[i]!;
+        const cellStart = offset;
+        const cellEnd = cellStart + cell.text.length;
+        if (cell.text.length > 0) {
+          if (cell.allowMentions) {
+            tableMentionSpans.push({ start: cellStart, end: cellEnd });
+            for (const span of findProtectedMentionSpans(cell.text)) {
+              protectedSpans.push({ start: cellStart + span.start, end: cellStart + span.end });
+            }
+          } else {
+            protectedSpans.push({ start: cellStart, end: cellEnd });
+          }
+          chunks.push(cell.text);
+          offset = cellEnd;
+        }
+      }
+      chunks.push(' |');
+      offset += 2;
+    }
+  }
+  flushProse();
+
+  return {
+    text: chunks.join(''),
+    cardLayout: { protectedSpans, tableMentionSpans },
+  };
 }
 
 type ResourcePusher = (resources: MessageResource[], r: MessageResource) => void;
@@ -3558,6 +3917,7 @@ function extractElementImages(el: any, resources: MessageResource[], pushIfNew: 
   if (!el || typeof el !== 'object') return;
 
   const tag = el.tag;
+  if (tag === 'table') return;
   const key = el.image_key ?? el.img_key;
   if ((tag === 'img' || tag === 'image') && key) {
     pushIfNew(resources, { type: 'image', key, name: `${key}.jpg` });
@@ -3588,7 +3948,7 @@ function extractElementImages(el: any, resources: MessageResource[], pushIfNew: 
   // column_set / column — recurse into nested elements
   if (Array.isArray(el.columns)) {
     for (const col of el.columns) {
-      if (Array.isArray(col.elements)) {
+      if (col && typeof col === 'object' && Array.isArray(col.elements)) {
         for (const child of col.elements) extractElementImages(child, resources, pushIfNew);
       }
     }
@@ -3599,7 +3959,7 @@ function extractElementImages(el: any, resources: MessageResource[], pushIfNew: 
 }
 
 /** Recursively extract readable text from an original-format card element. */
-function extractElementText(el: any, parts: string[], imgLabel: (key: string) => string): void {
+function extractElementText(el: any, parts: CardPart[], imgLabel: (key: string) => string): void {
   if (!el || typeof el !== 'object') return;
 
   const tag = el.tag;
@@ -3639,14 +3999,14 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // `open_url` navigation behavior without duplicating an exact URL already
   // rendered inside the container or leaking `callback` payloads.
   if (tag === 'interactive_container') {
-    const childParts: string[] = [];
+    const childParts: CardPart[] = [];
     if (Array.isArray(el.elements)) {
       for (const child of el.elements) extractElementText(child, childParts, imgLabel);
     }
     if (childParts.length > 0) parts.push(...childParts);
     const url = openUrlFromBehaviors(el.behaviors);
     if (url) {
-      const childText = childParts.join('\n');
+      const childText = childParts.map(cardPartPlainText).join('\n');
       const childUrls = new Set(findHttpUrlSpansForMentionMask(childText).map(s => childText.slice(s.start, s.end)));
       if (!childUrls.has(url)) parts.push(`[链接: ${url}]`);
     }
@@ -3672,6 +4032,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   if (tag === 'table') {
     const table = extractTableMarkdown(el);
     if (table) parts.push(table);
+    return;
   }
 
   // div.fields[] — v2 cards put most body text in a fields array of lark_md
@@ -3761,7 +4122,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // column_set / column — recurse into nested elements
   if (Array.isArray(el.columns)) {
     for (const col of el.columns) {
-      if (Array.isArray(col.elements)) {
+      if (col && typeof col === 'object' && Array.isArray(col.elements)) {
         for (const child of col.elements) extractElementText(child, parts, imgLabel);
       }
     }
