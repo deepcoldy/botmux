@@ -10000,9 +10000,27 @@ export function rememberPublishedStreamingCardIdentity(
     }
     ownerDmCardPublications.delete(ds);
   } else if (ds.session.ownerDmStreamCard?.messageId !== messageId) {
-    // A fresh ordinary publication or a different restored card is not an
-    // owner-DM settlement target. Never infer this from the current turn alone.
-    ds.session.ownerDmStreamCard = undefined;
+    const previous = ds.session.ownerDmStreamCard;
+    let clearPrevious = true;
+    if (previous) {
+      const entry = ds.session.replyTargets?.[previous.turnId];
+      const publication = entry?.ownerDmCardPublication;
+      if (!entry || (publication && publication.messageId !== previous.messageId)) {
+        // Without an exact compatible per-turn recipient, retain the current
+        // proof as an orphan fence. Recall will only withdraw the private card;
+        // a successful withdrawal releases this proof below.
+        clearPrevious = false;
+      } else if (publication?.withdrawn !== true) {
+        // Current-only records from an upgrade become durable per-turn proof
+        // before an ordinary publication is allowed to clear the current pin.
+        entry.ownerDmCardPublication = {
+          messageId: previous.messageId,
+          ownerOpenId: previous.ownerOpenId,
+          nonce: previous.nonce,
+        };
+      }
+    }
+    if (clearPrevious) ds.session.ownerDmStreamCard = undefined;
   }
   ds.lastPublishedStreamingCardIdentity = {
     messageId, nonce: ds.streamCardNonce,
@@ -51591,6 +51609,9 @@ function acknowledgePersonalOwnerDmDelivery(ds: DaemonSession, delivery: Persona
 /** A withdrawn/expired card has no visible terminal state left to settle. Mark
  * its per-turn publication tombstone and release the durable pin atomically. */
 function retireWithdrawnOwnerDmCard(ds: DaemonSession, messageId: string): void {
+  const currentPublication = ds.session.ownerDmStreamCard?.messageId === messageId
+    ? ds.session.ownerDmStreamCard
+    : undefined;
   const changes: Array<{
     entry: import('../types.js').ReplyTargetEntry;
     publication: import('../types.js').ReplyTargetEntry['ownerDmCardPublication'];
@@ -51612,9 +51633,11 @@ function retireWithdrawnOwnerDmCard(ds: DaemonSession, messageId: string): void 
     }
     if (settlement?.cardId === messageId) entry.ownerDmCardSettlement = undefined;
   }
-  if (changes.length === 0) return;
+  if (currentPublication) ds.session.ownerDmStreamCard = undefined;
+  if (!currentPublication && changes.length === 0) return;
   try { sessionStore.updateSession(ds.session); }
   catch (error) {
+    if (currentPublication) ds.session.ownerDmStreamCard = currentPublication;
     for (const { entry, publication, settlement } of changes) {
       entry.ownerDmCardPublication = publication;
       entry.ownerDmCardSettlement = settlement;

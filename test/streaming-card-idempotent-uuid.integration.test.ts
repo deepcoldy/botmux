@@ -431,6 +431,7 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     sessionStore.__testOnly_setBeforeRowPersist(undefined);
     for (const ds of activeSessionsCreated) {
       clearTimeout(ds.groupJoinStatusCard?.retryTimer);
@@ -577,21 +578,38 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.wireAttempts.filter(attempt => attempt.destination === OWNER)).toHaveLength(1);
   });
 
-  it.each(['publication', 'settlement'] as const)(
-    'skips ordinary repaint for a retained owner-DM %s after an owner change',
-    async proofKind => {
+  it.each([
+    { proof: 'publication', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'settlement', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'current-only', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: false, persistFails: false, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: false, persistFails: true, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: false, persistFails: false, earlyPersistFails: true },
+  ] as const)(
+    'skips ordinary repaint for a retained owner-DM $proof after an owner change (deleteFails=$deleteFails, persistFails=$persistFails, earlyPersistFails=$earlyPersistFails)',
+    async ({ proof, deleteFails, persistFails, earlyPersistFails }) => {
+      let restoreUpdateSession: (() => void) | undefined;
+      if (earlyPersistFails) {
+        const spy = vi.spyOn(sessionStore, 'updateSession');
+        restoreUpdateSession = () => spy.mockRestore();
+      }
       enablePersonalCards();
       const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
-      const oldTurn = `om_old_owner_with_${proofKind}`;
+      const oldTurn = `om_old_owner_with_${proof}_${deleteFails}`;
       armPersonalTurn(ds, 'native-group', oldTurn);
       beginNewTurn(ds, 'OLD OWNER TITLE', oldTurn);
       await flush();
       const oldCard = ds.streamCardId!;
       expect(sim.byId.get(oldCard)?.destination).toBe(OWNER);
-      if (proofKind === 'settlement') {
-        const entry = ds.session.replyTargets![oldTurn]!;
-        entry.ownerDmCardPublication = undefined;
-        entry.ownerDmCardSettlement = { status: 'delivered', cardId: oldCard, ownerOpenId: OWNER };
+      const oldEntry = ds.session.replyTargets![oldTurn]!;
+      if (proof === 'settlement') {
+        oldEntry.ownerDmCardPublication = undefined;
+        oldEntry.ownerDmCardSettlement = { status: 'delivered', cardId: oldCard, ownerOpenId: OWNER };
+      } else if (proof === 'current-only') {
+        oldEntry.ownerDmCardPublication = undefined;
+      } else if (proof === 'orphaned-current') {
+        delete ds.session.replyTargets![oldTurn];
       }
       const oldContent = sim.byId.get(oldCard)!.content;
       const oldPatchCount = sim.patches.filter(patch => patch.messageId === oldCard).length;
@@ -603,13 +621,26 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
         transport: 'platform',
         targets: [{ openId: replacementOwner }],
       });
-      const newTurn = `om_new_group_with_old_${proofKind}`;
+      const newTurn = `om_new_group_with_old_${proof}_${deleteFails}`;
       armPersonalTurn(ds, 'bot-present-group', newTurn);
       ds.session.replyTargets![newTurn]!.substituteOwnerPolicy!.personalOwner = { openId: replacementOwner };
       ds.session.nativeGroupSubstitute = true;
-      mocks.delete.mockImplementation(async () => { throw new Error('delete unavailable'); });
+      if (deleteFails) mocks.delete.mockImplementation(async () => { throw new Error('delete unavailable'); });
+      else if (persistFails) mocks.delete.mockImplementation((req: any) => {
+        sessionStore.__testOnly_setBeforeRowPersist(sessionId => {
+          if (sessionId === ds.session.sessionId) throw new Error('injected orphan proof persist failure');
+        });
+        return sim.handleDelete(req.path.message_id);
+      });
+      else if (earlyPersistFails) mocks.delete.mockImplementation((req: any) => {
+        vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => {
+          throw new Error('injected pre-persist update failure');
+        });
+        return sim.handleDelete(req.path.message_id);
+      });
       beginNewTurn(ds, 'NEW GROUP TITLE — PRIVATE TO CURRENT TURN', newTurn);
       await flush();
+      restoreUpdateSession?.();
 
       const newCard = ds.streamCardId!;
       expect(newCard).not.toBe(oldCard);
@@ -617,6 +648,27 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
       expect(sim.byId.get(oldCard)?.destination).toBe(OWNER);
       expect(sim.byId.get(oldCard)?.content).toBe(oldContent);
       expect(sim.patches.filter(patch => patch.messageId === oldCard)).toHaveLength(oldPatchCount);
+      const persisted = sessionStore.getSessionFresh(ds.session.sessionId)!;
+      if (proof === 'current-only') {
+        expect(persisted.replyTargets?.[oldTurn]?.ownerDmCardPublication).toMatchObject({
+          messageId: oldCard, ownerOpenId: OWNER,
+        });
+      }
+      if (proof === 'orphaned-current') {
+        if (deleteFails) {
+          expect(persisted.ownerDmStreamCard).toMatchObject({
+            messageId: oldCard, turnId: oldTurn, ownerOpenId: OWNER,
+          });
+        } else {
+          expect(sim.byId.get(oldCard)?.deleted).toBe(true);
+          if (persistFails || earlyPersistFails) {
+            expect(ds.session.ownerDmStreamCard).toMatchObject({ messageId: oldCard, turnId: oldTurn });
+            expect(persisted.ownerDmStreamCard).toMatchObject({ messageId: oldCard, turnId: oldTurn });
+          } else {
+            expect(persisted.ownerDmStreamCard).toBeUndefined();
+          }
+        }
+      }
     },
   );
 
