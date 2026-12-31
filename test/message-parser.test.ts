@@ -4351,6 +4351,21 @@ describe('resolveMentions & card <at id=...> tags', () => {
       .toBe('说 @Alice 好');
   });
 
+  it('keeps positional fallback for unkeyed tags in cross-app keyed/unkeyed cards', () => {
+    const mentions = [
+      { key: '@_user_1', name: 'Alice', openId: 'ou_receiver_A' },
+      { key: '@_user_2', name: 'Bob', openId: 'ou_receiver_B' },
+    ];
+    expect(resolveMentions(
+      '<at id=ou_sender_A mention_key=@_user_1></at> 和 <at id=ou_sender_B></at>',
+      mentions,
+    )).toBe('@Alice 和 @Bob');
+    expect(resolveMentions(
+      '<at id=ou_sender_A></at> 和 <at id=ou_sender_B mention_key=@_user_2></at>',
+      mentions,
+    )).toBe('@Alice 和 @Bob');
+  });
+
   it('strips bare <at id=ou_xxx></at> tags in interactive events when mentions key is missing (undefined) (P2-2)', () => {
     const card = {
       schema: '2.0',

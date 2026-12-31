@@ -1565,7 +1565,7 @@ export function resolveMentions(
 
       // Pass 1: Exact matches & explicit naming
       // Matches by explicit mention_key, ID against mentionList, @all, known names / local bot registry, or explicit inner text / name attribute.
-      let exactMatchCount = 0;
+      let exactIdMatchCount = 0;
 
       for (const tag of tagMatches) {
         if (tag.id.toLowerCase() === 'all') {
@@ -1580,10 +1580,12 @@ export function resolveMentions(
             const name = keyed.name.trim();
             tag.mentionName = name;
             tag.resolved = `@${formatMentionName(name, tag.start)}`;
-            // A named mention_key is an explicit structured binding, same
-            // fail-closed evidence as an exact ID match. A nameless keyed slot
-            // only consumes a position and must not disable cross-app fallback.
-            exactMatchCount++;
+            // A named mention_key keeps its rendering priority, but it is not
+            // evidence that unkeyed tags share the same ID namespace in a
+            // cross-app card. Only an exact ID match closes positional fallback.
+            if (tag.id && mentionList.some(m => matchesMentionId(m, tag.id))) {
+              exactIdMatchCount++;
+            }
             continue;
           }
           const namelessKeyed = slotByKey.get(tag.mentionKey);
@@ -1600,7 +1602,7 @@ export function resolveMentions(
             const name = exact.name.trim();
             tag.mentionName = name;
             tag.resolved = `@${formatMentionName(name, tag.start)}`;
-            exactMatchCount++;
+            exactIdMatchCount++;
             continue;
           }
         }
@@ -1631,13 +1633,13 @@ export function resolveMentions(
       }
 
       // Pass 2: Positional fallback for remaining unresolved tags
-      // ONLY in cross-app forwarding scenarios where no tag had an explicit
-      // ID or named mention_key match.
-      // When any tag has an explicit match (ID or named mention_key), Lark's
-      // IDs are in the same namespace and any unmatched tag must not steal an
-      // unclaimed mention. Nameless keyed slots only reserve position and do
-      // not provide that evidence.
-      if (exactMatchCount === 0) {
+      // ONLY in cross-app forwarding scenarios where no tag had an exact ID
+      // match. A mention_key match alone does not prove the ID namespace.
+      // When an exact ID match exists, the message and mentions share the same
+      // ID namespace, so any unmatched tag ID must not steal an unclaimed
+      // mention. Nameless keyed slots only reserve position and do not provide
+      // that evidence.
+      if (exactIdMatchCount === 0) {
         // Propagate resolved names across duplicate tag IDs if any sibling resolved
         for (const tag of tagMatches) {
           if (tag.resolved === undefined && !tag.boundNamelessSlot && tag.id) {
