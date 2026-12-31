@@ -21,6 +21,7 @@ import { extractMentionIdentities, mentionAppId, messageMentionsBot } from './me
 import { buildGrantResultCard } from './card-builder.js';
 import { isHumanOpenId, replyMessage } from './client.js';
 import { addChatGrant, chatQuotaKey } from '../../services/grant-store.js';
+import { isPlatformTeamMember } from '../../services/platform-team-store.js';
 import type { GrantTx } from '../../services/grant-state.js';
 import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { localeForBot } from '../../i18n/index.js';
@@ -144,9 +145,10 @@ export async function applyDelegatedGrants(
   if (!delegator) return [];
 
   // 被点名者不是发送方，不把任意 mention 的 union 当作 bot sender。
-  // 仅用同主人 / 团队互信跳过授权；仅确认是 Bot 时才允许按团队群判断。
+  // 成员身份只用于跳过多余的授权，不能让真人凭 union 走 Bot 专属的团队群放行。
   const alreadyTrusted = (tgt: typeof mentioned[number]) => tgt.identities.some(({ unionId, appId }) => {
     if (!unionId && !appId) return false;
+    if (!appId && unionId && isPlatformTeamMember(config.session.dataDir, larkAppId, unionId)) return true;
     if (trustedSameOwnerBotKind(larkAppId, unionId)) return true;
     return isTrustedTeamBotSender(config.session.dataDir, larkAppId, appId ? chatId : undefined, unionId, appId);
   });
@@ -173,10 +175,12 @@ export async function applyDelegatedGrants(
       const beforeWrite = (tx: GrantTx) => {
         // 前一个目标落库或等待写锁期间，团队名册可能已经更新。
         if (alreadyTrusted(tgt)) throw new Error('delegation_already_trusted');
-        if (delegator !== 'federatedSameOwnerBot') return;
+        // 所有委托来源都按当前资格复核。锁内不再调用可能清理过期授权的
+        // evaluateTalk，直接核对最新黑名单，并从本次写事务判断已有额度。
+        const blocked = getBot(larkAppId).resolvedBlockedUsers;
         if (resolveGrantDelegator(larkAppId, opts) !== delegator
-          || [...senders].some(id => getBot(larkAppId).resolvedBlockedUsers.includes(id))
-          || evaluateTalk(larkAppId, chatId, tgt.openId).reason === 'blocked') throw new Error('delegation_revoked');
+          || [...senders].some(id => blocked.includes(id))
+          || blocked.includes(tgt.openId)) throw new Error('delegation_revoked');
         const existingExpiry = tx.expiryGet(chatQuotaKey(chatId, tgt.openId));
         if (tx.chatHas(chatId, tgt.openId) && (existingExpiry === undefined || existingExpiry > Date.now())) {
           throw new Error('delegation_already_granted');
