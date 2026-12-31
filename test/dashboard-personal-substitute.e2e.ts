@@ -561,10 +561,10 @@ describe('AI Twin settings visual evidence', () => {
     }
   });
 
-  it.each(['light', 'dark'] as const)('renders off/readonly configured-policy summaries with contrast in %s theme', async theme => {
+  it.each(['light', 'dark'] as const)('renders configured-policy summaries with contrast in %s theme', async theme => {
     const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
     if (output) mkdirSync(output, { recursive: true });
-    for (const policy of ['off', 'readonly'] as const) {
+    for (const policy of ['off', 'guarded', 'readonly'] as const) {
       const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
       const errors: string[] = [];
       page.on('pageerror', error => errors.push(error.message));
@@ -576,8 +576,11 @@ describe('AI Twin settings visual evidence', () => {
         await summary.waitFor({ state: 'visible' });
         expect(await summary.getAttribute('data-policy')).toBe(policy);
         expect(await summary.getAttribute('data-policy-source')).toBe('configured');
-        expect(await summary.textContent()).toContain(zh[policy === 'off'
-          ? 'settings.personalSubstituteGuestPolicyOff' : 'settings.personalSubstituteGuestPolicyReadonly']);
+        expect(await summary.textContent()).toContain(zh[{
+          off: 'settings.personalSubstituteGuestPolicyOff',
+          guarded: 'settings.personalSubstituteGuestPolicyGuarded',
+          readonly: 'settings.personalSubstituteGuestPolicyReadonly',
+        }[policy]]);
         const audit = await summary.evaluate(element => {
           const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
           const luminance = (rgb: number[]) => rgb.map(value => {

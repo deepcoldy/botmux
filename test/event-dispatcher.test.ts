@@ -12360,9 +12360,11 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       await flushEventWork();
 
       expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
-      // The first callback is decideRouting's visible-anchor probe. The second
-      // is the post-lane ownership decision that must not wait for final dispatch.
-      expect(handlers.isSessionOwner.mock.calls[1]?.[0]).toBe(expected);
+      // decideRouting first probes the visible anchor and its Bot lanes. The next
+      // callback is the post-lane ownership decision that must not wait for final dispatch.
+      const probes = handlers.isSessionOwner.mock.calls.map(call => call[0] as string)
+        .filter(anchor => anchor !== rootId && !anchor.startsWith(`${rootId}::bot-readonly:`));
+      expect(probes[0]).toBe(expected);
       expect(handlers.handleThreadReply.mock.calls[0][1].botReadOnlySender).toMatchObject({
         openId: OWNER, senderType: 'user',
       });

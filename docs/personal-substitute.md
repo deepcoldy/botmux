@@ -52,14 +52,15 @@
 
 ## 访客工具权限
 
-目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」只提供两档：**关闭（不限制）**与**只读工具**。AI 分身页只展示目标 Bot 的生效策略、只读支持状态和跳转入口，不另设一套工具权限开关。
+目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」提供三档：**关闭（不限制）**、**按需审批**与**只读工具**，普通 Bot 和 AI 分身共用，完整说明见[访客工具权限](./guest-tool-policy.md)。AI 分身页只展示目标 Bot 的生效策略、只读支持状态和跳转入口，不另设一套工具权限开关。
 
 - **关闭（不限制）**：已核验的内部访客可使用普通工具权限。将只读改为关闭、启用不受限的分身目标，或把该策略切换到另一个 Bot，都必须显式确认。
-- **只读工具**：复用既有六类硬只读约束、独立会话冻结准入与 output-delivery-journal 幂等发送。只有具备认证身份的内部 owner 本人可以豁免；显示名、转发、引用和正文不能证明本人身份。**机主在同事单聊中用显式前缀触发的回合不适用这个豁免**：回复对同事可见，无论访客工具策略如何都强制进入只读车道。支持范围见[本人身份代答与只读工具](./substitute-owner-read-only.md)。
+- **按需审批**：只读操作直接执行，其余操作先私聊机主审批。外部会话或内外部属性未知时，`gh`、飞书查询、公网网页和已登记的 MCP 工具也需要审批。对外仍以机主身份回复，不会在群里提示正在等待审批。
+- **只读工具**：复用既有六类硬只读约束、独立会话冻结准入与 output-delivery-journal 幂等发送。只有具备认证身份的内部 owner 本人可以豁免；显示名、转发、引用和正文不能证明本人身份。**机主在同事单聊中用显式前缀触发的回合不适用这个豁免**：回复对同事可见，因此按访客处理——目标 Bot 选了按需审批时逐项审批，否则（包括“关闭”）强制进入只读车道。支持范围见[本人身份代答与只读工具](./substitute-owner-read-only.md)。
 
 省略 Bot 的 `guestToolPolicy` 时，旧全局 `tieredAccessEnabled: true`、旧版默认私聊分权规则，以及缺省/true 的 `readOnlyTools` 都按只读生效，绝不静默降级为“关闭”。读取旧 `bots.json` 中的 `guestToolPolicy: "tiered"` 也会 fail-closed 归一化为 `readonly`，不会导致启动失败；新 API 写入该旧值会被明确拒绝。旧全局键在下次保存全局配置时移除；Bot 或全局旧分权配置的唯一 owner 约束统一以 `legacyUniqueOwnerRequired` 兼容标记保留，只用于收紧 owner 豁免，不会启用审批流程。显式保存 Bot 策略后，`guestToolPolicy` 成为唯一权威。
 
-`enableDm` 只控制是否接收真人私聊，不改变工具权限。开启私聊会扩大分身受众，即使访客仍为只读，也需要显式确认。外部群、外部联系人或内外部属性未知的回合始终使用裁剪后的硬只读边界；`allowExternal=false` 时则直接拒绝。
+`enableDm` 只控制是否接收真人私聊，不改变工具权限。开启私聊会扩大分身受众，即使访客仍为只读，也需要显式确认。外部群、外部联系人或内外部属性未知的回合始终受限：目标 Bot 选了按需审批时逐项审批，否则使用裁剪后的硬只读边界；`allowExternal=false` 时则直接拒绝。
 
 ## 场景与回复方式
 
@@ -199,12 +200,12 @@
 - `personalSubstitute.ownerSendSignature` 决定全局个人分身的代答签名。未配置该字段时，使用内置签名「本条消息由AI回答」。在 Dashboard 清空并保存（或显式设置为 `""`）后，代答不附加签名。填写自定义签名后，代答使用该签名。全局个人分身不会继承 `steward.ownerSendSignature`。
   - 使用插件收件、平台回复且允许免前缀私聊时，需要保留不含变量的固定单行签名，以便识别自聊中的代答。
   - 签名模板按回合冻结，变量按该回合回复快照渲染；正文末尾已有相同签名时不会重复追加。带本人代答署名的桥接消息不会再次触发自替身，也不会被记作本人主动发言；成功投递的桥接消息 ID 还会作为有界持久证据记录，因此后续修改签名也不会让旧答案重新触发。若独立证据写入失败，当前进程会先保留内存围栏，恢复时还会只读复用 output-delivery-journal 中已投递回执，不重发消息。
-- `guestToolPolicy`：目标 Bot 只支持 `off | readonly` 两档。`readonly` 复用既有六类硬只读约束、owner 豁免、独立会话冻结准入与 output-delivery-journal 幂等发送。只读能力支持范围见 [本人身份代答与只读工具](./substitute-owner-read-only.md)。普通历史会话不会被回溯降格为个人替身会话；旧 `personalSubstitute.readOnlyTools` 与旧分权标记仅在 Bot 字段缺失时提供 fail-closed 兼容兜底。
+- `guestToolPolicy`：目标 Bot 支持 `off | guarded | readonly` 三档，见[访客工具权限](./guest-tool-policy.md)。`readonly` 复用既有六类硬只读约束、owner 豁免、独立会话冻结准入与 output-delivery-journal 幂等发送。只读能力支持范围见 [本人身份代答与只读工具](./substitute-owner-read-only.md)。普通历史会话不会被回溯降格为个人替身会话；旧 `personalSubstitute.readOnlyTools` 与旧分权标记仅在 Bot 字段缺失时提供 fail-closed 兼容兜底。
 
 ## 外部会话
 
 - `allowExternal=false`（默认）：外部群、外部联系人或无法确认 `external === false` 的会话直接静默，不触发个人替身。
-- `allowExternal=true` 允许外部会话，并强制使用裁剪后的只读工具。即使 Bot 选择“关闭”，外部会话或状态未知的 AI 分身回合仍硬只读；owner 身份也不能豁免这一边界。
+- `allowExternal=true` 允许外部会话，并强制限制工具：目标 Bot 选了按需审批时逐项审批，否则使用裁剪后的只读工具。即使 Bot 选择“关闭”，外部会话或状态未知的 AI 分身回合仍硬只读；owner 身份也不能豁免这一边界。
 
 ## 兼容与配置热生效
 

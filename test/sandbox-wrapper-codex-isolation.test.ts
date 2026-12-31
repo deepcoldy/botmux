@@ -21,6 +21,7 @@ import * as childEnvMod from '../src/utils/child-env.js';
 import * as managedOrigin from '../src/core/managed-origin-capability.js';
 import { buildEffectiveChildEnv } from '../src/adapters/backend/mojo-types.js';
 import { botInjectedEnv } from '../src/core/env-policy.js';
+import { GUEST_TOOL_POLICY_ENV } from '../src/core/guest-guard/visitor-policy-switch.js';
 import { createClaudeCodeAdapter, claudeJsonlPathForSession } from '../src/adapters/cli/claude-code.js';
 import { attentionSendSupported } from '../src/core/attention-send-capability.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
@@ -81,6 +82,8 @@ function buildSpawnScope(opts: {
     ...readIso,
     ...childEnvMod,
     ...managedOrigin,
+    GUEST_TOOL_POLICY_ENV,
+    resolveEffectiveGuestToolPolicy: () => 'off',
     process: { ...process, env },
     dirname,
     join,

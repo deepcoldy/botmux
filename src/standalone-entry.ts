@@ -25,6 +25,9 @@ if (directCoreOnly) {
   // statusline 每条 assistant 消息都会被 Claude 调一次：跳过 cli.js 整张模块图的求值，
   // 只跑叶子模块（与 Node/Bun 源码态的 statusline-entry.js 同一实现）。
   await (await import('./services/statusline-command.js')).runStatusline();
+} else if (process.argv[2] === 'guest-guard') {
+  // Runs before every tool call of a guarded session: load only the policy.
+  await (await import('./services/guest-guard-command.js')).runGuestGuardCommand(process.argv.slice(3));
 } else if (
   process.argv[2] === 'hook'
   && (
