@@ -236,6 +236,7 @@ import {
   formatLarkSetupFailureFeedback,
   isDeterministicBotCapabilityFailure,
   sanitizeLarkSetupText,
+  sanitizeLarkStructuredDetail,
 } from './setup/lark-setup-feedback.js';
 import { offersWecomSetupSource, offersDingtalkSetupSource, type SetupSourceEntry } from './setup/platform-entry.js';
 import type { WecomSetupMode } from './cli/wecom/setup-wizard.js';
@@ -1863,7 +1864,10 @@ function formatSetupCheckFailureMessage(
       apiCode: failure.apiCode,
       detail: kind === 'network'
         ? undefined
-        : (failure.detail ? sanitizeLarkSetupText(failure.detail, secrets) : undefined),
+        : sanitizeLarkStructuredDetail(failure.detail, {
+            apiCode: failure.apiCode,
+            httpStatus: failure.httpStatus,
+          }),
       networkSubtype: failure.networkSubtype,
       httpStatus: failure.httpStatus,
       posixCode: failure.posixCode,

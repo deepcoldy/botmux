@@ -41,6 +41,7 @@ import {
   manualOnboardingErrorCodeForKind,
   sanitizeLarkNetworkDetail,
   sanitizeLarkSetupText,
+  sanitizeLarkStructuredDetail,
   type LarkNetworkFailureSubtype,
 } from '../setup/lark-setup-feedback.js';
 import { resolveCloneAppName, resolveSetupAppName } from '../setup/app-name.js';
@@ -401,7 +402,7 @@ type ProbeBotCapabilityFn = (
   appId: string,
   appSecret: string,
   brand: 'feishu' | 'lark',
-  opts: { tenantAccessToken: string },
+  opts: { tenantAccessToken: string; signal?: AbortSignal },
 ) => Promise<ManualBotCapabilityProbeResult>;
 type AutomateOpenPlatformFn = (opts: OpenPlatformAutomationOptions) => Promise<OpenPlatformAutomationResult>;
 type VerifyCriticalScopesFn = (
@@ -2132,34 +2133,33 @@ export class BotOnboardingManager {
           posixCode,
           budgetMs: failure.budgetMs,
         })
-      : (typeof failure.detail === 'string' && failure.detail.trim()
-        ? sanitizeLarkSetupText(failure.detail, secrets)
-        : undefined);
-    const message = isNetwork
-      ? formatLarkSetupFailureFeedback({
-          kind: 'network',
-          brand,
-          networkSubtype,
+      : sanitizeLarkStructuredDetail(failure.detail, {
+          apiCode: failure.apiCode,
           httpStatus,
-          posixCode,
-          budgetMs: failure.budgetMs,
-        }, 'zh')
-      : ((typeof failure.message === 'string' && failure.message.trim()
-          ? sanitizeLarkSetupText(failure.message, secrets)
-          : '')
-        || formatLarkSetupFailureFeedback({
+        });
+    const useFormattedStructuredMessage = isNetwork
+      || failure.apiCode !== undefined
+      || failure.nonJsonResponse === true
+      || !failure.message?.trim();
+    const message = useFormattedStructuredMessage
+      ? formatLarkSetupFailureFeedback({
           kind: failure.error === 'invalid_credentials'
             || failure.error === 'bot_feature_disabled'
             || failure.error === 'platform_policy'
             || failure.error === 'api_refused'
+            || failure.error === 'network'
             ? failure.error
             : 'unknown',
           brand,
           apiCode: failure.apiCode,
           detail: sanitizedDetail,
+          networkSubtype,
           httpStatus,
+          posixCode,
+          budgetMs: failure.budgetMs,
           nonJsonResponse: failure.nonJsonResponse,
-        }, 'zh'));
+        }, 'zh')
+      : sanitizeLarkSetupText(failure.message!, secrets);
     logger.warn(
       `[bot-onboarding] manual setup failed (${appId}, brand=${brand}, step=${step}, error=${mappedError}`
         + `${failure.apiCode !== undefined ? `, code=${failure.apiCode}` : ''}`
@@ -2225,7 +2225,7 @@ export class BotOnboardingManager {
    *   silently overwriting an existing bot).
    * - `appSecret` never enters job snapshots, logs, pending files, or error messages.
    */
-  private async runManual(id: string, input: BotOnboardingInput): Promise<void> {
+  private async runManual(id: string, input: BotOnboardingInput, signal?: AbortSignal): Promise<void> {
     this.patch(id, { registrationMode: 'manual' });
     assertBotsJsonValidOrAbsent(this.opts.botsJsonPath);
     if (input.cloneSourceAppId) {
@@ -2345,7 +2345,10 @@ export class BotOnboardingManager {
       const probeSecrets = tokenForProbe ? [tokenForProbe] : [];
       let botProbe: ManualBotCapabilityProbeResult | undefined;
       try {
-        botProbe = await probeFn(appId, appSecret, brand, { tenantAccessToken: tokenForProbe ?? '' });
+        botProbe = await probeFn(appId, appSecret, brand, {
+          tenantAccessToken: tokenForProbe ?? '',
+          ...(signal ? { signal } : {}),
+        });
       } catch (err) {
         if (this.isCancelled(id)) return;
         if (isNetworkLikeError(err)) {
@@ -2367,6 +2370,7 @@ export class BotOnboardingManager {
         }
         logger.warn(`[bot-onboarding] manual bot-info probe inconclusive (${appId}, brand=${brand})`);
       }
+      if (this.isCancelled(id)) return;
       if (botProbe && !botProbe.ok) {
         if (isDeterministicBotCapabilityFailure(botProbe.error)) {
           this.patchManualValidationFailure(
@@ -2388,9 +2392,10 @@ export class BotOnboardingManager {
               posixCode: botProbe.posixCode,
               budgetMs: botProbe.budgetMs,
             })
-          : (typeof botProbe.detail === 'string' && botProbe.detail.trim()
-            ? sanitizeLarkSetupText(botProbe.detail, [appSecret, ...probeSecrets])
-            : undefined);
+          : sanitizeLarkStructuredDetail(botProbe.detail, {
+              apiCode: botProbe.apiCode,
+              httpStatus: botProbe.httpStatus,
+            });
         botCapabilityWarning = {
           error: manualOnboardingErrorCodeForKind(botProbe.error),
           ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),
@@ -2472,7 +2477,7 @@ export class BotOnboardingManager {
       return;
     }
     if (input.registrationMode === 'manual') {
-      await this.runManual(id, input);
+      await this.runManual(id, input, signal);
       return;
     }
     assertBotsJsonValidOrAbsent(this.opts.botsJsonPath);

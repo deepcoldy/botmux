@@ -112,45 +112,66 @@ describe('sanitizeLarkSetupText & network classification', () => {
     expect(cleaned).toContain('([REDACTED])');
   });
 
-  it('redacts bare hostnames, portless IPv4, single-label hosts, and IPv6 addresses while keeping benign text intact', () => {
+  it('redacts unambiguous IPv6, IPv4, host:port, proxy KV, infra-labeled domains, and POSIX target hosts while preserving benign diagnostic words, filenames, and version numbers', () => {
     const raw =
-      'connect proxy.corp.invalid failed; bare 10.20.30.40 and 2001:db8::1 and [::1]:8080 '
+      'bare 10.20.30.40 and 2001:db8::1 and [::1]:8080 '
       + 'and [fe80::1%eth0]:3128 and ::ffff:10.20.30.40 and 2001:0db8:85a3:0000:0000:8a2e:0370:7334 '
-      + 'and corp-proxy:3128 and via squid failed; proxy_host=egress01; host=localhost.';
+      + 'and corp-proxy:3128 and proxy.corp.invalid:8080; proxy_host=egress01; getaddrinfo ENOTFOUND gw.acme.company.';
     const cleaned = sanitizeLarkSetupText(raw);
     for (const leaked of [
-      'proxy.corp.invalid',
       '10.20.30.40',
       '2001:db8::1',
       '::1',
       'fe80::1',
       '2001:0db8:85a3',
       'corp-proxy',
-      'squid',
+      'proxy.corp.invalid',
       'egress01',
-      'localhost',
+      'gw.acme.company',
     ]) {
       expect(cleaned, `must redact ${leaked}`).not.toContain(leaked);
     }
     expect(cleaned).toContain('[REDACTED_HOST]');
     expect(cleaned).toContain('[REDACTED_ADDR]');
 
-    const trailing = sanitizeLarkSetupText(
-      'Failed reaching proxy.corp.invalid. Cannot reach 10.20.30.40. 2001:db8::1: refused. via corp-proxy.',
-    );
-    expect(trailing).not.toContain('proxy.corp.invalid');
-    expect(trailing).not.toContain('10.20.30.40');
-    expect(trailing).not.toContain('2001:db8::1');
-    expect(trailing).not.toContain('corp-proxy');
-
-    const benign = 'Access denied due to platform policy. Error at 12:34:56 (code:10019) for a-very-long-app-name missing im:message.group_msg';
-    expect(sanitizeLarkSetupText(benign)).toBe(benign);
-
     const unknownTldProxy = sanitizeLarkSetupText('refused by proxy.corp.foobar');
     expect(unknownTldProxy).not.toContain('proxy.corp.foobar');
     expect(unknownTldProxy).toContain('[REDACTED_HOST]');
-    expect(sanitizeLarkSetupText('operation timed out')).toBe('operation timed out');
-    expect(sanitizeLarkSetupText('Contact admin via email')).toBe('Contact admin via email');
+
+    const benignSamples = [
+      'Access denied due to platform policy. Error at 12:34:56 (code:10019) for a-very-long-app-name missing im:message.group_msg',
+      'operation timed out',
+      'Contact admin via email',
+      'Please contact admin via portal for assistance.',
+      'Cannot resolve permissions in bots.json or config.yaml.',
+      'Check README.md, package.json, index.ts, or app.config.',
+      'Client version 1.2.3.4 or v2.1.0 failed during connect check.',
+      'Gateway timeout while reading settings.app or manifest.dev.',
+      'Contact admin.team or check bot.dev settings.',
+      'Proxy failed: connect retry required; check via settings.',
+    ];
+    for (const benign of benignSamples) {
+      expect(sanitizeLarkSetupText(benign), `must preserve: ${benign}`).toBe(benign);
+    }
+  });
+
+  it('never echoes untrusted upstream msg or unlisted internal domains from API failure bodies', () => {
+    for (const [code, expectedKind] of [
+      [10003, 'invalid_credentials'],
+      [11205, 'bot_feature_disabled'],
+      [21001, 'platform_policy'],
+      [10019, 'api_refused'],
+    ] as const) {
+      const classified = classifyLarkApiFailureBody(
+        { code, msg: 'blocked by gw.acme.company, squid.dc1.myorg, and bastion.ops.myfirm' },
+        { brand: 'feishu', httpStatus: 200 },
+      );
+      expect(classified.kind).toBe(expectedKind);
+      expect(classified.detail).toBe(`code=${code}`);
+      expect(JSON.stringify(classified)).not.toContain('gw.acme.company');
+      expect(JSON.stringify(classified)).not.toContain('squid.dc1.myorg');
+      expect(JSON.stringify(classified)).not.toContain('bastion.ops.myfirm');
+    }
   });
 
   it('allowlists only known machine-readable hosted proxy error codes and rejects single-label hostnames', () => {
@@ -279,10 +300,10 @@ describe('validateCredentials & probeManualBotCapability diagnostics', () => {
     if (!refused.ok) {
       expect(refused.error).toBe('api_refused');
       expect(refused.apiCode).toBe(10019);
-      expect(refused.detail).toContain('a-very-long-app-name');
-      expect(refused.detail).toContain('10019');
+      expect(refused.detail).toBe('code=10019');
       expect(refused.detail).not.toContain(SYNTHETIC_SECRET);
       expect(refused.detail).not.toContain(SYNTHETIC_TOKEN);
+      expect(refused.message).toContain('code=10019');
       expect(refused.message).not.toContain(SYNTHETIC_SECRET);
       expect(refused.message).not.toContain(SYNTHETIC_TOKEN);
     }
@@ -964,6 +985,48 @@ describe('BotOnboardingManager.runManual end-to-end failure classification and r
     }
   });
 
+  it('stops cleanly when cancelled mid-bot-capability-probe without triggering detectUnusableOwners or overwriting cancellation', async () => {
+    for (const lateResult of [
+      { ok: true as const },
+      { ok: false as const, error: 'bot_feature_disabled' as const, apiCode: 11205, detail: 'code=11205', message: 'bot disabled' },
+      { ok: false as const, error: 'network' as const, networkSubtype: 'gateway' as const, httpStatus: 502, detail: 'HTTP 502', message: 'gateway' },
+    ]) {
+      let resolveProbe: ((value: typeof lateResult) => void) | undefined;
+      let signalAborted = false;
+      const detectUnusableOwners = vi.fn(async () => []);
+      const startBotLive = vi.fn(async () => ({ ok: true }));
+      const mgr = new BotOnboardingManager({
+        botsJsonPath,
+        validateCredentials: async () => ({ ok: true, tenantAccessToken: SYNTHETIC_TOKEN, tokenExpiresIn: 7200 }),
+        probeBotCapability: (_appId, _secret, _brand, opts) => new Promise(res => {
+          opts.signal?.addEventListener('abort', () => { signalAborted = true; });
+          resolveProbe = res;
+        }),
+        detectUnusableOwners,
+        startBotLive,
+      });
+      const job = mgr.start({
+        registrationMode: 'manual',
+        brand: 'feishu',
+        appId: 'cli_cancelprobe',
+        appSecret: SYNTHETIC_SECRET,
+        allowedUsers: ['owner@example.com'],
+        cliId: 'claude-code',
+        workingDir: tmpDir,
+      });
+      while (!resolveProbe) await new Promise(r => setTimeout(r, 5));
+      mgr.cancel(job.id);
+      resolveProbe!(lateResult);
+      await job.done;
+
+      expect(signalAborted).toBe(true);
+      expect(detectUnusableOwners).not.toHaveBeenCalled();
+      expect(startBotLive).not.toHaveBeenCalled();
+      expect(mgr.get(job.id)).toMatchObject({ status: 'failed', error: 'cancelled' });
+      expect(existsSync(botsJsonPath)).toBe(false);
+    }
+  });
+
   it('catches unexpected local exceptions from credential check without leaking secret or proxy URL', async () => {
     const mgr = new BotOnboardingManager({
       botsJsonPath,
@@ -1065,7 +1128,7 @@ describe('Dashboard BotOnboardingDialog manual failure UI (zh & en)', () => {
       );
       expect(manualFailureDescription(unknownManualJob)).not.toBe(t('botOnboarding.createFailedDescription'));
 
-      // API refusal includes sanitized detail
+      // API refusal displays only safe structured code, never untrusted raw text
       const refusedJob = {
         id: 'm3',
         status: 'failed' as const,
@@ -1073,9 +1136,97 @@ describe('Dashboard BotOnboardingDialog manual failure UI (zh & en)', () => {
         brand: 'feishu' as const,
         error: MANUAL_LARK_SETUP_ERRORS.apiRefused,
         apiCode: 10019,
-        errorDetail: 'app disabled (code=10019)',
+        errorDetail: 'blocked by gw.acme.company',
       };
-      expect(manualFailureDescription(refusedJob)).toContain('app disabled (code=10019)');
+      expect(manualFailureDescription(refusedJob)).toContain('code=10019');
+      expect(manualFailureDescription(refusedJob)).not.toContain('gw.acme.company');
+
+      // Completed warning with safe detail (even without apiCode) still shows code, while untrusted detail is suppressed
+      const warningSafe = manualFailureDescription({
+        id: 'm4',
+        status: 'completed' as const,
+        brand: 'feishu' as const,
+        error: MANUAL_LARK_SETUP_ERRORS.apiRefused,
+        errorDetail: 'code=10019',
+      });
+      expect(warningSafe).toContain('code=10019');
+      const warningUntrusted = manualFailureDescription({
+        id: 'm5',
+        status: 'completed' as const,
+        brand: 'feishu' as const,
+        error: MANUAL_LARK_SETUP_ERRORS.apiRefused,
+        errorDetail: 'blocked by gw.acme.company',
+      });
+      expect(warningUntrusted).not.toContain('gw.acme.company');
+    }
+  });
+
+  it('renders safe structured api_refused warning on completed manual onboarding page without leaking untrusted text', async () => {
+    for (const locale of ['zh', 'en'] as const) {
+      ui.t = createDashboardTranslator(locale);
+      vi.stubGlobal('window', {
+        setTimeout: (fn: () => void, ms?: number) => setTimeout(fn, ms),
+        clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+        setInterval: (fn: () => void, ms?: number) => setInterval(fn, ms),
+        clearInterval: (id: ReturnType<typeof setInterval>) => clearInterval(id),
+        dispatchEvent: vi.fn(),
+        location: { hash: '' },
+      });
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        if (url === '/api/cli-options') {
+          return new Response(JSON.stringify({
+            options: [{ id: 'codex', label: 'Codex', modelChoices: [] }],
+            ttadkModelSuggestions: [],
+            webSession: { status: 'scan_required' },
+          }), { status: 200 });
+        }
+        if (url.startsWith('/api/cli-options/')) {
+          return new Response(JSON.stringify({ status: 'available', models: [] }), { status: 200 });
+        }
+        if (url === '/api/bot-onboarding/start') {
+          return new Response(JSON.stringify({
+            job: {
+              id: 'job-manual-warn-refused',
+              status: 'completed',
+              registrationMode: 'manual',
+              brand: 'feishu',
+              appId: 'cli_uiwarn1',
+              liveStarted: true,
+              botCapabilityWarning: {
+                error: MANUAL_LARK_SETUP_ERRORS.apiRefused,
+                detail: 'code=10019',
+              },
+            },
+          }), { status: 202 });
+        }
+        throw new Error(`unexpected url: ${url}`);
+      }));
+
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(BotOnboardingDialog, { open: true, onClose: () => undefined }));
+      });
+      await flush();
+
+      const connMenu = renderer!.root.findByProps({ id: 'ob-connection' });
+      await act(async () => connMenu.props.onChange('manual'));
+      await flush();
+      await act(async () => {
+        renderer!.root.findByProps({ id: 'ob-app-id' }).props.onChange({ currentTarget: { value: 'cli_uiwarn1' } });
+        renderer!.root.findByProps({ id: 'ob-app-secret' }).props.onChange({ currentTarget: { value: SYNTHETIC_SECRET } });
+        renderer!.root.findByProps({ id: 'ob-manual-owner' }).props.onChange({ currentTarget: { value: 'owner@example.com' } });
+      });
+      await flush();
+      await act(async () => {
+        renderer!.root.findByProps({ id: 'onboarding-form' }).props.onSubmit({ preventDefault() {} });
+      });
+      await flush();
+
+      const fullText = textOf(renderer!.root);
+      expect(fullText, locale).toContain(t('botOnboarding.manualProbeWarning'));
+      expect(fullText, locale).toContain('code=10019');
+      expect(fullText, locale).not.toContain(t('botOnboarding.manualFailedDescGeneric', { service: t('botOnboarding.serviceFeishu') }));
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
     }
   });
 
@@ -1160,12 +1311,17 @@ describe('Dashboard BotOnboardingDialog manual failure UI (zh & en)', () => {
 
 describe('CLI scripted manual setup end-to-end against loopback fake Feishu OpenAPI', () => {
   it('classifies 11205 bot-disabled, 21001 platform policy, and 502 gateway errors without writing bots.json or leaking secret', async () => {
-    let scenario: 'ok' | 'bot_disabled' | 'policy' | 'gateway502' | 'probe_gateway' = 'bot_disabled';
+    let scenario: 'ok' | 'bot_disabled' | 'policy' | 'gateway502' | 'refused_unlisted_domain' | 'probe_gateway' = 'bot_disabled';
     const server = createServer((req, res) => {
       if (req.method === 'POST' && req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
         if (scenario === 'policy') {
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ code: 21001, msg: `Access denied due to platform policy (${SYNTHETIC_SECRET})` }));
+          return;
+        }
+        if (scenario === 'refused_unlisted_domain') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 10019, msg: 'blocked by gw.acme.company and squid.dc1.myorg' }));
           return;
         }
         if (scenario === 'gateway502') {
@@ -1249,6 +1405,16 @@ describe('CLI scripted manual setup end-to-end against loopback fake Feishu Open
       expect(outPolicy).toMatchObject({ ok: false, errorCode: 'platform_policy', apiCode: 21001 });
       expect(rPolicy.stdout).not.toContain(SYNTHETIC_SECRET);
       expect(existsSync(rPolicy.botsPath)).toBe(false);
+
+      scenario = 'refused_unlisted_domain';
+      const rUnlisted = await runCliAdd('cli_cliref1');
+      expect(rUnlisted.status).toBe(1);
+      const outUnlisted = JSON.parse(rUnlisted.stdout);
+      expect(outUnlisted).toMatchObject({ ok: false, errorCode: 'api_refused', apiCode: 10019 });
+      expect(rUnlisted.stdout).toContain('code=10019');
+      expect(rUnlisted.stdout).not.toContain('gw.acme.company');
+      expect(rUnlisted.stdout).not.toContain('squid.dc1.myorg');
+      expect(existsSync(rUnlisted.botsPath)).toBe(false);
 
       scenario = 'gateway502';
       const rGateway = await runCliAdd('cli_cligw1');

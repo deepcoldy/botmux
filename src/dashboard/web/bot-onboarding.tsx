@@ -10,6 +10,8 @@ import type { WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-
 import { cliAvailabilityStatus, useCliAvailability } from './cli-availability.js';
 import {
   MANUAL_LARK_SETUP_ERRORS,
+  sanitizeLarkNetworkDetail,
+  sanitizeLarkStructuredDetail,
   type LarkNetworkFailureSubtype,
 } from '../../setup/lark-setup-feedback.js';
 // DingTalk setup/identify is provided by the official plugin UI and host CLI.
@@ -325,8 +327,10 @@ export function manualFailureDescription(job: OnboardingJob): string {
     case MANUAL_LARK_SETUP_ERRORS.platformPolicy:
       return t('botOnboarding.manualFailedDescPlatformPolicy', { service });
     case MANUAL_LARK_SETUP_ERRORS.apiRefused: {
-      const detail = job.errorDetail
-        ?? (job.apiCode !== undefined ? `code=${job.apiCode}` : undefined);
+      const detail = sanitizeLarkStructuredDetail(job.errorDetail, {
+        apiCode: job.apiCode,
+        httpStatus: job.httpStatus,
+      });
       return detail
         ? t('botOnboarding.manualFailedDescApiRefused', { service, detail })
         : t('botOnboarding.manualFailedDescGeneric', { service });
@@ -342,7 +346,10 @@ export function manualFailureDescription(job: OnboardingJob): string {
         case 'dns':
           return t('botOnboarding.manualFailedDescNetworkDns', { service });
         case 'gateway': {
-          const detail = job.errorDetail ?? (job.httpStatus !== undefined ? `HTTP ${job.httpStatus}` : 'HTTP 5xx');
+          const detail = sanitizeLarkNetworkDetail(job.errorDetail, {
+            networkSubtype: 'gateway',
+            httpStatus: job.httpStatus,
+          }) ?? 'HTTP 5xx';
           return t('botOnboarding.manualFailedDescNetworkGateway', { service, detail });
         }
         default:
@@ -907,6 +914,7 @@ function OnboardingJobView(props: {
                 ...job,
                 ...job.botCapabilityWarning,
                 error: job.botCapabilityWarning.error,
+                errorDetail: job.botCapabilityWarning.detail,
               })}
             </p>
           ) : null}
