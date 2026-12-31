@@ -3352,7 +3352,7 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
         }
       }
     } else if (!nativeSessionId && lastInitConfig?.cliId === 'grok' && typeof findGrokSessionByPid === 'function') {
-      nativeSessionId = findGrokSessionByPid(childPid)?.sessionId;
+      nativeSessionId = findGrokSessionByPid(childPid, lastInitConfig?.workingDir)?.sessionId;
     } else if (!nativeSessionId && lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput
       && (observedBackend as { isReattach?: boolean } | null)?.isReattach === true
       && typeof nativeSessionForkPending === 'function' && !nativeSessionForkPending()) {
@@ -18922,7 +18922,8 @@ function scanRestartInterruption(path: string, family: 'claude' | 'structured'):
   restartInterruptionScanBeforeMs = undefined;
   let work: InterruptedWork;
   try {
-    const from = transcriptTailOffset(path);
+    const spec = bridgeSpecFor(lastInitConfig?.cliId);
+    const from = spec?.baselineExisting?.(path)?.newOffset ?? transcriptTailOffset(path);
     if (family === 'claude') {
       work = claudeInterruptedWork(drainTranscript(path, from).events, beforeMs, {
         ...(previousCliEndedAtMs !== undefined ? { processEndedAtMs: previousCliEndedAtMs } : {}),
@@ -18931,7 +18932,6 @@ function scanRestartInterruption(path: string, family: 'claude' | 'structured'):
       // without being seen must not borrow it.
       previousCliEndedAtMs = undefined;
     } else {
-      const spec = bridgeSpecFor(lastInitConfig?.cliId);
       // Cursor's transcript has no per-record timestamps: nothing in it can be
       // placed before or after the restart.
       if (!spec || structuredBridgeIs('cursor')) return;
@@ -28474,9 +28474,14 @@ function codexBridgeStartTimer(): void {
           } else {
             codexBridgeAttach(path, mode, piPendingSessionOffset ?? 0);
           }
-          piPendingSessionFile = undefined;
-          piPendingSessionAttachMode = undefined;
-          piPendingSessionOffset = undefined;
+          // Clear the pending Pi/generic attach hints only after a real attach.
+          // A deferred unified baseline re-saves baseline-existing; clearing it
+          // unconditionally here would make the NEXT late retry fresh-empty.
+          if (codexBridgeBaselineDone) {
+            piPendingSessionFile = undefined;
+            piPendingSessionAttachMode = undefined;
+            piPendingSessionOffset = undefined;
+          }
         } else if (!path) {
           maybeBindUnprovenCodexSession();
         }
@@ -28760,6 +28765,27 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   if (structuredBridgeIs('antigravity') && mode === 'baseline-existing') {
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
   }
+  const nativeBaseline = () => structuredBridgeIs('grok')
+    ? bridgeSpecFor(lastInitConfig?.cliId)?.baselineExisting?.(rolloutPath)
+    : undefined;
+  const deferNativeRecovery = (error: unknown): void => {
+    // A torn unified snapshot is retryable evidence of NOTHING. Keep the journal
+    // untouched and leave the bridge pending so the poller retries the SAME
+    // resume/recovery attach after the host finishes its write.
+    const nativeId = grokSessionIdFromPath(rolloutPath);
+    codexBridgeRolloutPath = undefined;
+    codexBridgeBaselineDone = false;
+    // A recovery failure must not consume the one-shot recovery gate: the same
+    // unconsumed journal has to be planned again on the next late attach.
+    structuredBridgeRecoveryAttempted = false;
+    codexBridgePendingTail = '';
+    codexBridgePendingSessionId = nativeId;
+    // Late-attach otherwise defaults to fresh-empty, which would replay the
+    // resumed conversation instead of retrying its journal-aware baseline.
+    if (mode === 'baseline-existing') piPendingSessionAttachMode = 'baseline-existing';
+    codexBridgeStartTimer();
+    log(`Unified Grok baseline/recovery unavailable; will retry (${nativeId ?? 'unknown'}): ${error instanceof Error ? error.message : String(error)}`);
+  };
   codexBridgeRolloutPath = rolloutPath;
   // The transcript path already names the chat. Start the thinking reader
   // here: a reattached Cursor session otherwise waits for the next write,
@@ -29049,6 +29075,11 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       structuredBridgeRecoveryAttempted = true;
       log(`Codex bridge baselined (doubao two-file): ${rolloutPath} (trajectoryOffset=${traj.newOffset}, assignmentOffset=${assignmentOffset})`);
     } else {
+    // Cache one successful native snapshot for planning AND commit. In
+    // particular, a failed read must never fall through to skipRecovery() and
+    // sample a newer baseline that skips the journaled turn.
+    let nativeCursor: ReturnType<typeof nativeBaseline>;
+    try { nativeCursor = nativeBaseline(); } catch (error) { deferNativeRecovery(error); return; }
     const preRestartBeforeMs = restartInterruptionScanBeforeMs;
     if (!lastInitConfig?.adoptMode) scanRestartInterruption(rolloutPath, 'structured');
     const journalPath = structuredBridgeJournalPath() ?? codexAdoptJournalPath();
@@ -29092,7 +29123,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     if (journalPath) structuredBridgeRecoveryAttempted = true;
     if (recoveryEntries.length > 0 && journalPath) {
       let rolloutSize = Number.NaN;
-      try { rolloutSize = statSync(rolloutPath).size; } catch { /* plan fails closed below */ }
+      try { rolloutSize = nativeCursor?.newOffset ?? statSync(rolloutPath).size; } catch { /* plan fails closed below */ }
       const offsets = recoveryEntries.map(entry => entry.offsetAtMark);
       const maxPersistedOffset = Math.max(...offsets);
       const canReanchorShrunkTranscript = persistedAntigravityCursor?.transcriptCursorComplete === true
@@ -29106,7 +29137,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
         ? { kind: 'recover', fromOffset: maxPersistedOffset, recoveryBytes: 0 }
         : planBridgeTurnRecovery(recoveryEntries, rolloutSize);
       const skipRecovery = (reason: string): void => {
-        const cursor = baselineJsonlCursor(rolloutPath);
+        const cursor = nativeCursor ?? baselineJsonlCursor(rolloutPath);
         codexBridgeOffset = cursor.newOffset;
         codexBridgePendingTail = cursor.pendingTail;
         codexBridgeBaselineDone = true;
@@ -29247,6 +29278,9 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           log(`Structured bridge baseline-existing recovered: ${rolloutPath} (history=${history.length}, live=${live.length}, cutoff=${cutoff}, offset=${codexBridgeOffset})`);
           if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
         } catch (error) {
+          // A native drain/queue failure after a valid baseline is also
+          // retryable. Never turn it into a fresh EOF skip of the same journal.
+          if (nativeCursor) { deferNativeRecovery(error); return; }
           skipRecovery(`drain-failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -29254,6 +29288,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       // Cursor (zero-prompt resume) needs the footer-aware baseline for the
       // same reason as the skip-tail branch above.
       const cursor = (structuredBridgeIs('cursor') ? baselineCursorTranscript(rolloutPath) : undefined)
+        ?? nativeCursor
         ?? baselineJsonlCursor(rolloutPath);
       codexBridgeOffset = cursor.newOffset;
       codexBridgePendingTail = cursor.pendingTail;
@@ -30527,7 +30562,7 @@ function maybeFollowGrokSessionRotationViaPid(): void {
     ?? backend.getChildPid?.()
     ?? codexAdoptPendingPid;
   if (!pid) return;
-  const observed = findGrokSessionByPid(pid);
+  const observed = findGrokSessionByPid(pid, lastInitConfig?.workingDir);
   if (!observed) return;
   const currentSid = grokSessionIdFromPath(codexBridgeRolloutPath);
   if (currentSid?.toLowerCase() === observed.sessionId.toLowerCase()) return;
@@ -31208,7 +31243,10 @@ function codexBridgeIngest(opts: {
   try {
     rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
   } catch (error) {
-    if (structuredBridgeIs('antigravity')) {
+    if (structuredBridgeIs('antigravity') || structuredBridgeIs('grok')) {
+      // Grok unified also carries announced-user state across an unfinished
+      // turn. If queue ingestion fails, replay must see the user again rather
+      // than committing a cosmetic dedup mark without its state transition.
       codexBridgeOffset = previousBridgeOffset;
       codexBridgePendingTail = previousBridgePendingTail;
       structuredBridgeDriverState = previousStructuredDriverState;
