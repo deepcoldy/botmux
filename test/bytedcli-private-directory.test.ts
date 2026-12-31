@@ -106,12 +106,12 @@ describe('private directories below traverse-only ancestors', () => {
     expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, openDirectory)).toThrow(code);
   });
 
-  it.each([
-    { mode: 0o311, label: '0311', code: 'EACCES' }, { mode: 0o311, label: '0311', code: 'EPERM' },
-    { mode: 0o333, label: '0333', code: 'EACCES' }, { mode: 0o333, label: '0333', code: 'EPERM' },
-  ])('keeps the parent barrier strict for a caller-writable $label direct parent ($code)', ({ mode, code }) => {
-    const { ownedHome } = traverseOnlyLayout();
-    chmodSync(ownedHome, mode);
+  // Fault injection needs the parent really openable before the child exists,
+  // otherwise an unprivileged runner hits real EACCES first. 0755 is still
+  // non-private and caller-writable; real 0311/0333 are covered below.
+  it.each(['EACCES', 'EPERM'])('keeps the parent barrier strict for a caller-writable non-private direct parent (%s)', code => {
+    const { ownedHome } = traverseOnlyLayout(0o755);
+    chmodSync(ownedHome, 0o755);
     traverseOnlyDirectories.push(ownedHome);
     const created = join(ownedHome, 'new-private'), leaf = join(created, 'leaf');
     let nestedChecked = false;
@@ -132,6 +132,17 @@ describe('private directories below traverse-only ancestors', () => {
     // but caller-writable parent may still own that incomplete creation barrier.
     expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, openDirectory)).toThrow(code);
   });
+
+  it.skipIf(!process.getuid || process.getuid() === 0)(
+    'fails closed on a real caller-writable unreadable 0311/0333 direct parent', () => {
+      for (const mode of [0o311, 0o333]) {
+        const { ownedHome } = traverseOnlyLayout();
+        chmodSync(ownedHome, mode);
+        traverseOnlyDirectories.push(ownedHome);
+        expect(() => ensureBytedcliPrivateDirectory(join(ownedHome, 'new-private', 'leaf')))
+          .toThrow(/EACCES|EPERM/);
+      }
+    });
 
   it.each(['EACCES', 'EPERM'])('retains the pending parent barrier after permissions are revoked (%s)', code => {
     const { ownedHome } = traverseOnlyLayout();
@@ -193,7 +204,7 @@ describe('private directories below traverse-only ancestors', () => {
   });
 
   it('still propagates fsync errors from an ancestor that could be opened', () => {
-    const { shared, ownedHome } = traverseOnlyLayout(), leaf = join(ownedHome, 'private');
+    const { shared, ownedHome } = traverseOnlyLayout(0o755), leaf = join(ownedHome, 'private');
     const descriptors = new Map<number, string>();
     const openDirectory: typeof openSync = (path, flags, mode) => {
       const fd = openSync(path, flags, mode);
