@@ -26,19 +26,33 @@ export interface OpeningRoute {
   fork(start: (options: ForkWorkerOptions) => boolean, options?: ForkWorkerOptions): boolean;
   /** The fork call has returned or thrown: stop holding the route for it. */
   release(): void;
+  /** Resolve a synchronous fork exception. A failure before the fork (e.g.
+   * a refused write-ahead) must leave the retry owner untouched. */
+  failFork(terminal?: boolean): void;
+  readonly forkThrew: boolean;
 }
 
 // A second start on the same row supersedes any outstanding async observer.
-const openingOwners = new WeakMap<DaemonSession, symbol>();
+interface OpeningOwner { releaseOnNextInput?: () => void }
+const openingOwners = new WeakMap<DaemonSession, OpeningOwner>();
+
+/** Preserve an uncontested pre-accept reservation for its explicit retry.
+ * A later, independent input cannot be parked behind a nonexistent worker. */
+export function releaseFailedOpeningOnInput(ds: DaemonSession): void {
+  if (ds.initialStartPending && !ds.pendingRepo && !ds.initialStartClaimToken
+    && !ds.session.queued && !ds.session.queuedActivationPending && !ds.pendingRawInput
+    && (!ds.worker || ds.worker.killed)) openingOwners.get(ds)?.releaseOnNextInput?.();
+}
 
 export function trackOpeningRoute(ds: DaemonSession): OpeningRoute {
   const session = ds.session;
-  const owner = Symbol();
+  const owner: OpeningOwner = {};
   openingOwners.set(ds, owner);
   const ownsRoute = () => ds.session === session && session.status === 'active'
     && openingOwners.get(ds) === owner;
   let admission: WorkerForkAdmission | undefined;
   let forked = false;
+  let forkThrew = false;
   let released = false;
 
   /** `forkWorker` also returns true for a start that has not happened yet. It
@@ -68,6 +82,12 @@ export function trackOpeningRoute(ds: DaemonSession): OpeningRoute {
     if (ds.initialStartPending && !waitsForAck) handOverFollowers?.(ds);
   };
 
+  const release = () => {
+    if (released || !ownsRoute()) return;
+    released = true;
+    settle();
+  };
+
   return {
     fork(start, options = {}) {
       observeForkAdmission(options, value => {
@@ -78,15 +98,30 @@ export function trackOpeningRoute(ds: DaemonSession): OpeningRoute {
       try {
         forked = start(options);
       } catch (error) {
+        forkThrew = true;
         admission = 'rejected';
         throw error;
       }
       return forked;
     },
-    release() {
-      if (released || !ownsRoute()) return;
-      released = true;
-      settle();
+    get forkThrew() { return forkThrew; },
+    failFork(terminal = false) {
+      if (!forkThrew || released || !ownsRoute()) return;
+      const prompt = ds.pendingPrompt;
+      const enqueuedAt = ds.pendingPromptEnqueuedAt;
+      const finish = () => {
+        if (!ownsRoute() || released || ds.pendingPrompt !== prompt || ds.pendingPromptEnqueuedAt !== enqueuedAt) return;
+        ds.pendingPrompt = undefined;
+        ds.pendingPromptEnqueuedAt = undefined;
+        ds.pendingCodexAppText = undefined;
+        ds.pendingCodexAppApplicationContext = undefined;
+        ds.pendingCodexAppMessageContext = undefined;
+        ds.scheduledStagedInput = undefined;
+        release();
+      };
+      if (terminal || hasFollowers() || session.queuedActivationPending || (ds.worker && !ds.worker.killed)) finish();
+      else owner.releaseOnNextInput = finish;
     },
+    release,
   };
 }

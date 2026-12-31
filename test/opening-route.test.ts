@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
+import { releaseFailedOpeningOnInput, setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ForkWorkerOptions } from '../src/core/worker-pool.js';
 
@@ -69,6 +69,35 @@ describe('trackOpeningRoute', () => {
     else expect(fork()).toBe(outcome === 'accepted');
     route.release();
     expect(handOver).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a pre-fork interruption and any later reservation alone', () => {
+    const ds = openingSession();
+    ds.pendingPrompt = 'original';
+    const first = trackOpeningRoute(ds);
+    first.failFork(true);
+    releaseFailedOpeningOnInput(ds);
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toBe('original');
+    expect(() => first.fork(() => { throw new Error('spawn failed'); })).toThrow();
+    first.failFork();
+    const current = startingOpening(ds);
+    releaseFailedOpeningOnInput(ds);
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toBe('original');
+    current.onAdmission!('accepted');
+    expect(ds.initialStartPending).toBe(false);
+  });
+
+  it('keeps a tokened head in charge on synchronous failure', () => {
+    const ds = openingSession();
+    const route = trackOpeningRoute(ds);
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationTail = [follower];
+    expect(() => route.fork(() => { throw new Error('spawn failed'); })).toThrow();
+    route.failFork(true);
+    expect(ds.initialStartPending).toBe(true);
+    expect(handOver).not.toHaveBeenCalled();
   });
 
   it('opens a route it held for a follower that never reached the tail', () => {

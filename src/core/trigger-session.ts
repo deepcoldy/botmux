@@ -53,7 +53,7 @@ import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
-import { trackOpeningRoute } from './opening-route.js';
+import { releaseFailedOpeningOnInput, trackOpeningRoute } from './opening-route.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -2165,6 +2165,7 @@ async function dispatchSessionTurn(
           error: `active session ownership changed before dispatch: ${target.session.sessionId}`,
         };
       }
+      releaseFailedOpeningOnInput(target);
       const live = !!target.worker && !target.worker.killed;
       // A named co-manager turn is a named-person input too: it must hit the
       // same pre-dispatch rejection while activation is pending instead of
@@ -3299,6 +3300,11 @@ async function dispatchSessionTurn(
   rememberInput(newDs, prompt, promptInput);
 
   const openingRoute = trackOpeningRoute(newDs);
+  const settleFailedFork = async (err: unknown) => {
+    if (!openingRoute.forkThrew) return;
+    const { isTerminalMissingWorkingDirError } = await import('./working-dir-recovery.js');
+    openingRoute.failFork(isTerminalMissingWorkingDirError(err));
+  };
   const releaseInitialReservation = (): void => {
     newDs.pendingPrompt = undefined;
     newDs.pendingPromptEnqueuedAt = undefined;
@@ -3377,6 +3383,7 @@ async function dispatchSessionTurn(
 
   if (req.options?.waitForFinalOutput) {
     let waitDispatchThrew = false;
+    let waitForkError: unknown;
     const waitResult = await waitForSessionFinalOutput(
       newDs,
       triggerId,
@@ -3399,6 +3406,7 @@ async function dispatchSessionTurn(
           releaseInitialReservation();
         } catch (err) {
           waitDispatchThrew = true;
+          waitForkError = err;
           throw err;
         }
       },
@@ -3408,6 +3416,7 @@ async function dispatchSessionTurn(
     if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
       await abortUnstartedNewSharedSession();
     }
+    if (waitDispatchThrew) await settleFailedFork(waitForkError);
     return waitResult;
   }
 
@@ -3578,7 +3587,17 @@ async function dispatchSessionTurn(
         }
       }
       withdrawSharedTopicSeed();
-      try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
+      if (!idempotencyKey && !httpVirtual && openingRoute.forkThrew && hasAdmittedFollowers()) {
+        // This is a shared chat now. Settle just the failed async request,
+        // preserving the independently admitted human turns on this session.
+        const pending = newDs.asyncTriggerResults?.get(triggerId);
+        if (pending?.status === 'pending') pending.deferredLaunchFailedAt = Date.now();
+        const result = settleAsyncDeferredLaunchFailure(newDs, triggerId);
+        openingRoute.failFork(true);
+        if (result) return asyncAdmissionPostResponse(result);
+      } else {
+        try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
+      }
       if (idempotencyKey && !terminalDurable) {
         return {
           ok: false, errorCode: 'trigger_failed',
@@ -3628,6 +3647,7 @@ async function dispatchSessionTurn(
     if (sharedTopicRootId || rollbackNewSharedReplyState) {
       await abortUnstartedNewSharedSession();
     }
+    await settleFailedFork(err);
     throw err;
   }
 

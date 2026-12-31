@@ -109,6 +109,7 @@ import {
   releaseDeviceIsolationFreeze,
   resetDeviceIsolationActivationForTest,
 } from '../src/core/device-isolation-activation.js';
+import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import { executeScheduledTask } from '../src/core/session-manager.js';
 import { __testOnly_resetSessionTurnQueues } from '../src/core/session-turn-queue.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
@@ -314,13 +315,14 @@ describe('messages that arrive before a new session has forked its opening', () 
     internal?: Parameters<typeof triggerSessionTurn>[2],
   ) => triggerSessionTurn({ ...triggerRequest(options), ...extra }, { larkAppId: APP, activeSessions }, internal);
 
-  const runScheduledTask = () => executeScheduledTask({
+  const runScheduledTask = (runtime: Parameters<typeof executeScheduledTask>[4] = {}) => executeScheduledTask({
     id: 'task_1', name: 'nightly', prompt: 'OPENING', enabled: true,
     schedule: '0 0 * * *', parsed: { kind: 'cron', expr: '0 0 * * *', display: 'nightly' },
     larkAppId: APP, chatId: CHAT, chatType: 'group', scope: 'chat', workingDir: '/tmp',
     createdAt: new Date().toISOString(),
   } as unknown as ScheduledTask, activeSessions, () => {}, undefined, {
     onBeforeDispatch: async () => { await holdBeforeFork(); },
+    ...runtime,
   });
 
   /** Every way a trigger or a scheduled task forks the opening of its own session. */
@@ -442,12 +444,83 @@ describe('messages that arrive before a new session has forked its opening', () 
   async function expectFollowersRecover(ds: DaemonSession) {
     expect(received).toEqual([]);
     await say('om_later', 'LATER');
-    await settle();
+    await settleDeferredFollowers(ds, 1);
     expect(received.find(message => message.type === 'init').turnId).toBe('om_in_window');
     expect(deliveredTurns()).toEqual(['om_later']);
     expect(ds.session.queuedActivationTail).toBeUndefined();
     expect(ds.initialStartPending).toBe(false);
   }
+
+  it.each([['HTTP trigger', () => trigger()], ['scheduled task', runScheduledTask]] as const)(
+    '%s: an uncontested failed reservation does not trap the next inbound turn', async (_name, startOpening) => {
+      mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('fixture launch failure'); });
+      mayFork.resolve();
+      await expect(startOpening()).rejects.toThrow('fixture launch failure');
+      const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+      expect(ds.initialStartPending).toBe(true);
+      expect(ds.pendingPrompt).toContain('OPENING');
+      await say('om_after_failure', 'RECOVER');
+      await vi.waitFor(() => expect(received.find(m => m.type === 'init')?.turnId).toBe('om_after_failure'));
+      expect(ds.pendingPrompt).toBeUndefined();
+      expect(ds.session.queuedActivationTail).toBeUndefined();
+    },
+  );
+
+  it.each(openings)('%s: a synchronous fork failure preserves follower FIFO without replaying the opening', async (_name, startOpening) => {
+    const { ds, opening } = await openWithFollower(startOpening);
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('fixture launch failure'); });
+    mayFork.resolve();
+    const result = await opening.catch(error => error);
+    expect(result instanceof Error || (result as { ok?: boolean })?.ok === false).toBe(true);
+    await vi.waitFor(() => {
+      expect(ds.session.queuedActivationTurnId).toBe('om_in_window');
+      expect(ds.initialStartPending).toBe(false);
+    });
+    await expectFollowersRecover(ds);
+  });
+
+  it.each([['HTTP trigger', () => trigger()], ['scheduled task', runScheduledTask]] as const)(
+    '%s: a missing directory cannot put a later message ahead of the waiting follower', async (_name, startOpening) => {
+      const { ds, opening } = await openWithFollower(startOpening);
+      const missing = mocks.dataDir + '/missing-directory';
+      initWorkerPool({
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getSessionWorkingDir: () => missing,
+        getActiveCount: () => 1, closeSession: vi.fn(), onQueuedActivationSubmitted,
+      } as any);
+      mayFork.resolve();
+      await expect(opening).rejects.toBeInstanceOf(MissingWorkingDirError);
+      initWorkerPool({
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getSessionWorkingDir: () => '/tmp',
+        getActiveCount: () => 1, closeSession: vi.fn(), onQueuedActivationSubmitted,
+      } as any);
+      await expectFollowersRecover(ds);
+    },
+  );
+
+  it('releases followers only after the same staged run really starts', async () => {
+    const runtime = { runId: 'retry-run', turnId: 'schedule:task_1:retry' };
+    const { ds, opening } = await openWithFollower(() => runScheduledTask({
+      ...runtime,
+      onBeforeDispatch: async () => { await holdBeforeFork(); throw new Error('admission interrupted'); },
+    }));
+    mayFork.resolve();
+    await expect(opening).rejects.toThrow('admission interrupted');
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toContain('OPENING');
+    expect(mocks.spawnWorker).not.toHaveBeenCalled();
+    const unfreeze = freezeDevice();
+    await runScheduledTask(runtime);
+    expect(await runScheduledTask(runtime)).toBe('deferred');
+    await say('om_during_retry', 'DURING_RETRY');
+    expect(mocks.spawnWorker).not.toHaveBeenCalled();
+    unfreeze();
+    await settleDeferredFollowers(ds, 2);
+    expect(received.find(m => m.type === 'init').turnId).toBe(runtime.turnId);
+    expect(deliveredTurns()).toEqual(['om_in_window', 'om_during_retry']);
+    expect(mocks.spawnWorker).toHaveBeenCalledTimes(1);
+  });
 
   it.each(openings)('%s: an opening whose egress DNS fails leaves its followers recoverable, in order', async (_name, startOpening) => {
     const { ds, opening } = await openWithFollower(startOpening);

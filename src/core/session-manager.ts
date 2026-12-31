@@ -62,7 +62,7 @@ import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
-import { trackOpeningRoute } from './opening-route.js';
+import { releaseFailedOpeningOnInput, trackOpeningRoute } from './opening-route.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -7876,6 +7876,12 @@ export async function executeScheduledTask(
             `scheduled staged session ${staged.session.sessionId} lost its active registration`,
           );
         }
+        // A true-but-deferred start still holds the route, but already handed
+        // over its prompt. Do not replace its callback or fork the turn again.
+        if (!staged.initialStartPending || staged.session.scheduledRun?.runId !== runtime.runId
+          || staged.session.scheduledRun?.turnId !== scheduledTurnId
+          || (staged.scheduledStagedInput && staged.pendingPrompt === undefined)
+          || staged.session.queuedActivationPending) return 'deferred';
         try {
           await runtime.prepareTurnIdentity?.(staged, scheduledTurnId);
         } catch (err) {
@@ -7891,6 +7897,7 @@ export async function executeScheduledTask(
         // restores progress feedback (and an automatic retry keeps it hidden).
         applyProgressPolicy(staged.session);
         sessionStore.updateSession(staged.session);
+        const openingRoute = trackOpeningRoute(staged);
         try {
           if (!(await persistDispatch(staged))) {
             if (activeSessions.get(stagedKey) === staged) activeSessions.delete(stagedKey);
@@ -7930,14 +7937,17 @@ export async function executeScheduledTask(
           };
           const stagedPrompt = staged.scheduledStagedInput ?? rebuildStagedInput();
           refreshCliVersion(bot.config);
-          forkWorker(staged, stagedPrompt, scheduledTurnId);
+          if (openingRoute.fork(options => forkWorker(staged, stagedPrompt, scheduledTurnId, options))) {
+            noteTurnDispatched(staged, scheduledTurnId);
+          }
         } catch (err) {
           if (silent) disarmSilentScheduledTurn(staged, scheduledTurnId);
+          openingRoute.failFork(true);
           throw err;
         }
-        staged.initialStartPending = false;
         staged.pendingPrompt = undefined;
         staged.pendingPromptEnqueuedAt = undefined;
+        openingRoute.release();
         logger.info(
           `[scheduler] Task "${task.name}" (${task.id}) resumed staged session `
           + `${staged.session.sessionId} after refused admission`,
@@ -8322,6 +8332,7 @@ export async function executeScheduledTask(
       }
     }
     if (existing) {
+      releaseFailedOpeningOnInput(existing);
       const reservedState = existing.pendingRepo
         ? 'pending_repo'
         : existing.pendingRepoCommitInFlight
@@ -8706,7 +8717,13 @@ export async function executeScheduledTask(
       if (openingRoute.fork(options => forkWorker(ds, prompt, scheduledTurnId, options))) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
-      await releaseStartRefusedForMissingDir(ds, err);
+      // The scheduler treats an exception after dispatch admission as a
+      // terminal run failure. A pre-dispatch error still belongs to the same
+      // run's staged retry. Never replay the failed prompt as a follower.
+      if (openingRoute.forkThrew) {
+        const { isTerminalMissingWorkingDirError } = await import('./working-dir-recovery.js');
+        openingRoute.failFork(!!runtime?.runId || isTerminalMissingWorkingDirError(err));
+      }
       throw err;
     }
     ds.pendingPrompt = undefined;
