@@ -5,6 +5,11 @@ export interface InboundTrustedCallerInput {
   senderOpenId?: string;
   senderUnionId?: string;
   senderIsBot?: boolean;
+  /** Feishu-stamped bot sender app_id. Callers must not fill this from
+   * cross-ref, bot configuration, or the receiving app's own id. */
+  senderAppId?: string;
+  /** Exact operate narrowing supplied by the ingress route. */
+  daemonCommandOperate?: TrustedCaller['daemonCommandOperate'];
   /** Exact signed inbound Lark message that opened the turn. */
   messageId?: string;
   /** Skip the Bot-token message GET used to repair a missing union_id.
@@ -81,5 +86,9 @@ export async function trustedCallerFromInbound(
     ...(input.senderIsBot === undefined
       ? {}
       : { senderType: input.senderIsBot ? 'bot' as const : 'user' as const }),
+    ...(input.senderIsBot === true && input.senderAppId ? { senderAppId: input.senderAppId } : {}),
+    ...(input.daemonCommandOperate
+      ? { daemonCommandOperate: { ...input.daemonCommandOperate } }
+      : {}),
   };
 }

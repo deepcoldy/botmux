@@ -216,7 +216,7 @@ import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-sto
 import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, canRunDaemonCommand, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, botCanRunDaemonCommand, canRunDaemonCommand, canTalk, humanCanRunDaemonCommand, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import { liveTraexHomeForDaemonSession } from './dashboard-rows.js';
@@ -5453,21 +5453,36 @@ export async function handleCommand(
           }
           if (ds.session.executionCapacity?.phase === 'reconciliation_required') {
             const larkStampedBot = message.senderType === 'app' || message.senderType === 'bot';
-            const botSender = larkStampedBot || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId);
+            const botSender = scheduleOperateContext?.botSender
+              ?? (larkStampedBot || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId));
+            const actorOpenId = scheduleOperateContext?.openId ?? message.senderId;
+            const trustedUnion = scheduleOperateContext
+              ? scheduleOperateContext.trustUnionId
+              : botSender ? message.senderUnionId : undefined;
+            const senderAppId = scheduleOperateContext
+              ? scheduleOperateContext.trustAppId
+              : larkStampedBot ? message.senderAppId : undefined;
             let canClose = true;
             try {
-              canClose = canRunDaemonCommand(
-                ds.larkAppId,
-                ds.chatId,
-                message.senderId,
-                message.senderUnionId,
-                '/close',
-                message.senderUnionId,
-                ds.chatType,
-                botSender,
-                larkStampedBot,
-                larkStampedBot ? message.senderAppId : undefined,
-              );
+              canClose = botSender
+                ? botCanRunDaemonCommand({
+                    larkAppId: ds.larkAppId,
+                    chatId: ds.chatId,
+                    senderOpenId: actorOpenId,
+                    senderUnionId: trustedUnion,
+                    cmd: '/close',
+                    chatType: ds.chatType,
+                    senderAppId,
+                    larkStampedBotSender: larkStampedBot,
+                  })
+                : humanCanRunDaemonCommand(
+                    ds.larkAppId,
+                    ds.chatId,
+                    actorOpenId ?? '',
+                    message.senderUnionId,
+                    '/close',
+                    ds.chatType,
+                  );
             } catch {
               canClose = true;
             }

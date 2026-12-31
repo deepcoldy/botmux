@@ -130,7 +130,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
-import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot, canRunDaemonCommand, humanCanRunDaemonCommand } from '../im/lark/event-dispatcher.js';
+import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot, botCanRunDaemonCommand, humanCanRunDaemonCommand } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
@@ -616,7 +616,7 @@ import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, botAcceptsSlashFromBots, type CostDisplayMode } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { canImportCodexAdoptHistory } from '../services/codex-adopt-history.js';
@@ -28676,10 +28676,18 @@ function canRequesterCloseSession(
     ?? opts.replyContext?.requesterUnionId
     ?? (senderOpenId && senderOpenId === ds.session.ownerOpenId ? ds.session.ownerUnionId : undefined);
   const botSender = opts.trustedCaller?.senderType === 'bot' || opts.replyContext?.requesterIsBot === true;
+  const senderAppId = opts.trustedCaller?.senderAppId ?? opts.replyContext?.requesterAppId;
+  const operate = opts.trustedCaller?.daemonCommandOperate;
+  const operateBotSender = botSender && (operate
+    ? operate.botSender
+    // Legacy records cannot lend a raw cross-ref union to bot operate. A stamped
+    // appId is independent bot evidence; without it, fail back to member/human auth.
+    : senderAppId !== undefined);
   try {
-    // 真人与 daemon 统一闸同口径：humanCanRunDaemonCommand 先过 restrictGrantCommands
-    // 的 grant 限制闸，再把 union 作为 memberUnionId 喂 canTalk 的 teamMember 腿。
-    if (!botSender) {
+    // Bot slash 的总开关与 operate 收窄是两个独立维度：new-topic 的 cross-ref
+    // peer 要走真人/memberUnion 腿，但仍不能把被关掉的 bot /close 当可执行命令。
+    if (botSender && !botAcceptsSlashFromBots(ds.larkAppId)) return false;
+    if (!operateBotSender) {
       return humanCanRunDaemonCommand(
         ds.larkAppId,
         ds.chatId,
@@ -28689,18 +28697,16 @@ function canRequesterCloseSession(
         ds.chatType,
       );
     }
-    return canRunDaemonCommand(
-      ds.larkAppId,
-      ds.chatId,
+    return botCanRunDaemonCommand({
+      larkAppId: ds.larkAppId,
+      chatId: ds.chatId,
       senderOpenId,
-      senderUnionId,
-      '/close',
-      senderUnionId,
-      ds.chatType,
-      true,
-      true,
-      opts.replyContext?.requesterAppId,
-    );
+      senderUnionId: operate ? operate.trustUnionId : senderUnionId,
+      cmd: '/close',
+      chatType: ds.chatType,
+      senderAppId,
+      larkStampedBotSender: senderAppId !== undefined,
+    });
   } catch {
     return true;
   }

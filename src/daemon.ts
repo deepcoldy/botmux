@@ -664,13 +664,19 @@ async function trustedCallerForInboundTurn(
   senderUnionId?: string,
   senderIsBot?: boolean,
   messageId?: string,
-  options?: { skipMessageUnionRepair?: boolean },
+  options?: {
+    skipMessageUnionRepair?: boolean;
+    senderAppId?: string;
+    daemonCommandOperate?: TrustedCaller['daemonCommandOperate'];
+  },
 ): Promise<TrustedCaller | undefined> {
   const caller = await trustedCallerFromInbound({
     larkAppId,
     senderOpenId,
     senderUnionId,
     senderIsBot,
+    senderAppId: options?.senderAppId,
+    daemonCommandOperate: options?.daemonCommandOperate,
     messageId,
     skipMessageUnionRepair: options?.skipMessageUnionRepair,
   }, {
@@ -1852,7 +1858,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, ensureBotOpenId, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, botCanRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, ensureBotOpenId, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent, type BotMenuExecutionInput, type BotMenuPrivateChat, type BotMenuRuntime } from './im/lark/bot-menu.js';
 import { buildReactionRoutingContext, buildReactionSyntheticMessage, handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
@@ -10215,6 +10221,7 @@ async function submitQueuedMessage(
   ds: DaemonSession, message: LarkMessage, text: string,
   replyTarget?: import('./types.js').FrozenSessionReplyTarget,
   skipMessageUnionRepair = false,
+  daemonCommandOperate?: TrustedCaller['daemonCommandOperate'],
 ): Promise<boolean> {
   const worker = ds.worker;
   const generation = ds.session.workerGeneration;
@@ -10288,7 +10295,7 @@ async function submitQueuedMessage(
     message.senderUnionId,
     senderIsBot,
     message.messageId,
-    { skipMessageUnionRepair },
+    { skipMessageUnionRepair, senderAppId: message.senderAppId, daemonCommandOperate },
   );
   if (!isCurrent()) { rollbackReplyContext(); return false; }
   // The awaits above (sender lookup, turn receipt, trusted-caller resolution)
@@ -10425,10 +10432,15 @@ function commandDepsForInvocation(input: {
       },
     } : {}),
     invocationReplyTarget: replyTarget,
-    submitQueuedMessage: (ds, message, text, target) => submitQueuedMessage(
-      ds, message, text, target,
-      input.nativeP2pSubstituteInbound === true && message.messageId === input.messageId,
-    ),
+    submitQueuedMessage: (ds, message, text, target) => {
+      const larkStampedBot = message.senderType === 'app' || message.senderType === 'bot';
+      const botSender = input.context === 'new-topic' ? larkStampedBot : input.senderIsBot;
+      return submitQueuedMessage(
+        ds, message, text, target,
+        input.nativeP2pSubstituteInbound === true && message.messageId === input.messageId,
+        { botSender, trustUnionId: botSender ? message.senderUnionId : undefined },
+      );
+    },
     revalidateReadOnly: input.revalidateReadOnly,
     deliverCliCommand: (ds, command, message) => {
       // Same refusal as a routed passthrough: a raw command must not overtake
@@ -31563,6 +31575,23 @@ function principalLaneCapacityNoticeDeliveryKey(sessionId: string, turnId: strin
   return JSON.stringify([sessionId, turnId]);
 }
 
+/** Recover stamped app evidence for a legacy caller only from the exact turn's
+ * frozen reply context. Never combine one principal's open/union identity with
+ * another turn's appId: every identity field must match before using it. */
+function principalLaneCallerAppId(
+  session: Session,
+  turnId: string,
+  caller: TrustedCaller | undefined,
+): string | undefined {
+  if (caller?.senderType !== 'bot') return undefined;
+  if (caller.senderAppId) return caller.senderAppId;
+  const frozen = session.turnReplyContexts?.[turnId];
+  if (!frozen?.requesterAppId || frozen.requesterIsBot !== true) return undefined;
+  if (!caller.requestUserOpenId || caller.requestUserOpenId !== frozen.requesterOpenId) return undefined;
+  if (caller.requestUserUnionId !== frozen.requesterUnionId) return undefined;
+  return frozen.requesterAppId;
+}
+
 async function notifyPrincipalLaneCapacityRejection(
   larkAppId: string,
   notice: PrincipalLaneCapacityRejectionStartupNotice,
@@ -31600,19 +31629,27 @@ async function notifyPrincipalLaneCapacityRejection(
     const callerOpenId = caller?.requestUserOpenId ?? session.ownerOpenId;
     const callerUnionId = caller?.requestUserUnionId
       ?? (callerOpenId && callerOpenId === session.ownerOpenId ? session.ownerUnionId : undefined);
+    const callerAppId = principalLaneCallerAppId(session, notice.turnId, caller);
+    const operate = caller?.daemonCommandOperate;
+    const botSender = caller?.senderType === 'bot';
+    const operateBotSender = botSender && (operate
+      ? operate.botSender
+      : callerAppId !== undefined);
     let canClose = true;
     try {
-      if (caller?.senderType === 'bot') {
-        canClose = canRunDaemonCommand(
-          noticeAppId,
-          session.chatId,
-          callerOpenId,
-          callerUnionId,
-          '/close',
-          undefined,
-          session.chatType,
-          true,
-        );
+      if (botSender && !botAcceptsSlashFromBots(noticeAppId)) {
+        canClose = false;
+      } else if (operateBotSender) {
+        canClose = botCanRunDaemonCommand({
+          larkAppId: noticeAppId,
+          chatId: session.chatId,
+          senderOpenId: callerOpenId,
+          senderUnionId: operate ? operate.trustUnionId : callerUnionId,
+          cmd: '/close',
+          chatType: session.chatType,
+          senderAppId: callerAppId,
+          larkStampedBotSender: callerAppId !== undefined,
+        });
       } else if (grantCommandRestriction(
         noticeAppId, session.chatId, callerOpenId ?? '', session.chatType, false,
       ).blocked) {
@@ -36767,13 +36804,19 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // senderOpenId 已在上方（force-topic grant 限制前）声明；这里只补 master 新增的 senderUnionId。
   const senderUnionId: string | undefined = data.sender?.sender_id?.union_id;
+  const teamTrustUnionId: string | undefined = isBotSenderType ? senderUnionId : undefined;
+  const teamTrustAppId: string | undefined = isBotSenderType ? data.sender?.sender_id?.app_id : undefined;
   const inboundTrustedCaller = await trustedCallerForInboundTurn(
     larkAppId,
     senderOpenId,
     senderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBotSender),
     parsed.messageId,
-    { skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true) },
+    {
+      skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true),
+      senderAppId: teamTrustAppId,
+      daemonCommandOperate: { botSender: isBotSenderType, trustUnionId: teamTrustUnionId },
+    },
   );
   const trustedCaller = messageListener && inboundTrustedCaller
     ? { ...inboundTrustedCaller, observedByListener: true as const } : inboundTrustedCaller;
@@ -36792,10 +36835,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 飞书盖章的 bot 发送方。既锁 union 信任腿（下面的 teamTrustUnionId），也决定
   // talk 复查走哪个谓词（evaluateBotTalk vs evaluateTalk）——两者必须同源，见
   // enforceMessageQuotaForCliInput 的 botSender 说明。
-  const teamTrustUnionId: string | undefined = isBotSenderType ? senderUnionId : undefined;
   // external roster 不能只凭手填 union 放行：只把飞书盖章的 app_id 与 bot-locked union
   // 一起交给授权层做配对。cross-ref 推断的 bot 不补造这份证据；真人路径恒 undefined。
-  const teamTrustAppId: string | undefined = isBotSenderType ? data.sender?.sender_id?.app_id : undefined;
   // A bot-sent new topic (e.g. a message-listener match on a third-party alert
   // bot's card) must NOT make that bot the session owner: daemon-generated
   // footers --mention-back the owner, so a bot owner means we @ the alert bot
@@ -40131,7 +40172,14 @@ async function handleThreadReplyAdmittedInner(
     threadSenderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBot),
     parsed.messageId,
-    { skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true) },
+    {
+      skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true),
+      senderAppId: threadTeamTrustAppId,
+      daemonCommandOperate: {
+        botSender: isBotSenderType || isForeignBot,
+        trustUnionId: threadTeamTrustUnionId,
+      },
+    },
   );
   // Follow routing deliberately exempts a followed cross-chat thread from the
   // ordinary talk gate (only an explicit block is rejected upstream). That is
