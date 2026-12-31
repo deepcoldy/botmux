@@ -47,6 +47,7 @@ import {
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { modelPinText } from '../../core/model-pin.js';
+import { isPersonalOwnerDmSsoTerminalUrl } from '../../core/owner-dm-terminal-url.js';
 import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, SCHEDULED_TIMER_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import { limitModelOptions } from '../../core/model-value-pattern.js';
@@ -1812,9 +1813,14 @@ export function buildStreamingCard(
   //    dozen full-width buttons stacked into one long vertical strip.
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
+  const ownerDmDirectSso = !!ownerDm && isPersonalOwnerDmSsoTerminalUrl(terminalUrl);
 
   if (terminalUrl && !hidden.has('terminal')) {
-    primaryActions.push(ownerDm
+    // Only a structurally valid token-free SSO link may bypass the owner-DM
+    // callback boundary. This keeps bearer URLs safe even if a future caller
+    // bypasses ownerDmCardTerminalUrlFor; production non-SSO cards hide the
+    // entry entirely because that helper returns an empty terminalUrl.
+    primaryActions.push(ownerDm && !ownerDmDirectSso
       ? callbackButton(t('card.btn.terminal', undefined, locale), 'primary', { action: 'get_write_link', ...actionBase })
       : urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
   }
@@ -1889,8 +1895,13 @@ export function buildStreamingCard(
     'get_write_link', 'stop_turn', 'close', 'toggle_display', 'export_text',
     'refresh_screenshot', 'toggle_keys_panel', 'pin_more_actions',
   ]);
+  // URL buttons carry no callback `value.action`; they must pass the owner-DM
+  // allowlist (the direct terminal link is the primary safe entry).
+  const ownerDmActionAllowed = (button: any): boolean =>
+    (!button?.value?.action && (!!button?.multi_url || !!button?.url))
+    || ownerDmAllowedActions.has(button?.value?.action);
   const visiblePrimaryActions = ownerDm
-    ? primaryActions.filter(button => ownerDmAllowedActions.has(button.value?.action))
+    ? primaryActions.filter(ownerDmActionAllowed)
     : primaryActions;
   if (foldedLayout && visiblePrimaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: visiblePrimaryActions });
   // The Advisor note (latest `/advisor` result, shown while no picker choice
@@ -1958,7 +1969,10 @@ export function buildStreamingCard(
   }
   const localBtn = cliId ? localCliButton(effectiveCliId, actionBase, locale, localCliReady, runtimeDisplayName) : undefined;
   if (localBtn) morePanelButtons.push(localBtn);
-  if (!ownerDm && terminalUrl && !hidden.has('writeLink')) {
+  if (terminalUrl && !hidden.has('writeLink') && (!ownerDm || ownerDmDirectSso)) {
+    // The explicit owner-DM link request is useful only when the callback can
+    // issue SSO. Non-SSO owner cards hide it rather than exposing a control
+    // that deterministically replies "terminal not ready".
     morePanelButtons.push(callbackButton(
       t('card.btn.get_write_link', undefined, locale),
       'default',
@@ -2011,7 +2025,7 @@ export function buildStreamingCard(
   const advisorControl = !ownerDm && !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   const pinNotice = modelPinText(usage?.modelPin);
   const visibleMorePanelButtons = ownerDm
-    ? morePanelButtons.filter(button => ownerDmAllowedActions.has(button.value?.action))
+    ? morePanelButtons.filter(ownerDmActionAllowed)
     : morePanelButtons;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
@@ -2223,6 +2237,10 @@ export function buildStreamingCard(
   //    事实源，新增远端 CLI 自动跟随）。weighted columns pin the keys into a
   //    fixed grid: the old `action` rows stacked every key full-width on narrow
   //    cards, which is what made the card a long vertical strip.
+  // Owner-DM cards keep this grid outside the generic action allowlist: it is
+  // the content of the allowlisted toggle_keys_panel, and every key carries the
+  // personal_substitute_owner_dm marker; the handler's global owner gate
+  // re-proves operator/nonce before term_action.
   const mkKey = (label: string, key: string) => ({
     ...callbackButton(label, 'default', { action: 'term_action', ...actionBase, key }),
     ...(foldedLayout ? { width: 'fill' as const } : {}),
@@ -2285,7 +2303,9 @@ export function buildStreamingCard(
   if (pinNotice && usage?.modelPin) {
     const target = foldedMorePanelElements ?? elements;
     target.push({ tag: 'div', text: { tag: 'plain_text', content: pinNotice } });
-    if (!adoptMode) {
+    if (!adoptMode && !ownerDm) {
+      // Model pinning is a model control outside the owner-DM allowlist; the
+      // owner card keeps the informational pin notice but not the unpin action.
       const unpin = callbackButton('解除话题固定', 'default', {
         action: 'session_model_unpin', ...actionBase, expected_pin_set_at: usage.modelPin.setAt,
       });
