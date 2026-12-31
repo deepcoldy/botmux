@@ -7390,10 +7390,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const native = nativeSessionWebLink(ds);
       if (authorizedPersonalOwnerDmAction) {
         const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
-        // Strict SSO-only resolver: unlike the render helper this legacy
-        // callback must distinguish "no SSO URL" and fall through to the
-        // private write-link card path below.
-        const ssoUrl = personalOwnerDmSsoTerminalUrl(ds, turnId);
+        // Strict SSO-only resolver: this legacy callback cannot fall back to a
+        // bearer URL. It also needs the same session-level route witness as a
+        // frozen card; otherwise reply "not ready" instead of issuing a link to
+        // the proxy's NOT FOUND page. New owner-DM cards hide this entry when
+        // either SSO or readiness is unavailable.
+        const ssoUrl = readableTerminalUrlFor(ds)
+          ? personalOwnerDmSsoTerminalUrl(ds, turnId)
+          : undefined;
         if (ssoUrl) {
           const cardJson = JSON.stringify({
             config: { wide_screen_mode: true, update_multi: true },

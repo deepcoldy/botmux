@@ -207,6 +207,35 @@ describe('personal-substitute owner-DM terminal links', () => {
     expect(card).toContain('"action":"toggle_keys_panel"');
   });
 
+  it('never serializes a non-SSO bearer fallback or the new dead link control', () => {
+    const card = buildStreamingCard(
+      { sessionId: 'sess-owner', personalSubstituteOwnerDm: { chatType: 'p2p', senderName: 'Example Sender' } },
+      'om_root',
+      'https://terminal.example/s/sess-owner?viewToken=read-secret',
+      'Owner task',
+      '',
+      'working',
+      'claude-code',
+      'screenshot',
+      'owner-nonce',
+      'img_example',
+      false,
+      false,
+      'en',
+      undefined,
+      'https://terminal.example/?token=write-secret',
+    );
+    expect(card).not.toContain('read-secret');
+    expect(card).not.toContain('write-secret');
+    const buttons = collectButtons(JSON.parse(card));
+    expect(buttons.filter(button => button.multi_url)).toHaveLength(0);
+    // Defense at the builder boundary retains only the historical authenticated
+    // primary callback; the newly added more-panel control stays hidden.
+    const callbacks = buttons.filter(button => button.value?.action === 'get_write_link');
+    expect(callbacks).toHaveLength(1);
+    expect(callbacks[0].type).toBe('primary');
+  });
+
   it('keeps the direct terminal URL button across key-panel and classic-layout re-renders', () => {
     const tokenlessSsoUrl = 'https://t-m1.example.com/s/sess-owner?twinTurn=om_personal_turn';
     const base = {

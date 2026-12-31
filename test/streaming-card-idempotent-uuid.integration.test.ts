@@ -478,6 +478,10 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     const turnId = 'om_personal_sso';
     armPersonalTurn(ds, 'native-p2p', turnId);
     ds.session.replyTargets![turnId]!.substituteOwnerPolicy!.personalOwner!.unionId = 'on_owner_union';
+    // Live direct entry requires an actual worker and port, not merely SSO.
+    ds.worker = { killed: false } as DaemonSession['worker'];
+    ds.workerPort = 9124;
+    ds.session.webPort = 9124;
 
     const terminalState = (content: string) => {
       const buttons: any[] = [];
@@ -506,8 +510,12 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(created.firstButton.multi_url?.url).toBe(created.href);
 
     // A later delivery-settlement PATCH re-renders the same detached card via
-    // the frozen policy path and must not fall back to a get_write_link callback.
+    // the frozen policy path. The live worker is gone, but the persisted webPort
+    // is a session-level recovery witness and keeps the token-free SSO entry.
     const cardId = ds.streamCardId!;
+    ds.worker = undefined;
+    ds.workerPort = undefined;
+    ds.session.webPort = 9124;
     ds.lastScreenStatus = 'idle';
     markPersonalSubstituteOwnerDmDelivery(ds, turnId, 'delivered');
     await flush();
@@ -516,6 +524,40 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(patched.next).toBe(`/s/${ds.session.sessionId}?twinTurn=${turnId}`);
     expect(patched.href).not.toContain('viewToken');
     expect(patched.firstButton.multi_url?.url).toBe(patched.href);
+  });
+
+  it('withholds owner terminal controls until a live or recoverable route exists', async () => {
+    enablePersonalCards();
+    setTerminalProxyPort(9123);
+    writePlatformBinding({
+      platformUrl: 'https://platform.example',
+      machineId: 'machine-1',
+      machineToken: 'test-token',
+    });
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'om_personal_not_ready';
+    armPersonalTurn(ds, 'native-p2p', turnId);
+    ds.session.replyTargets![turnId]!.substituteOwnerPolicy!.personalOwner!.unionId = 'on_owner_union';
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    const notReady = sim.wireAttempts.at(-1)!.content;
+    expect(notReady).not.toContain('"multi_url"');
+    expect(notReady).not.toContain('get_write_link');
+    expect(notReady).not.toContain('viewToken');
+
+    // No live worker is required for a detached card only when the session has
+    // a persisted recovery port; an empty route still suppresses the entry.
+    const frozenWithoutRoute = buildStreamingCardJson(ds, 'idle', undefined, {
+      turnId, existingOwnerDmCard: true,
+    });
+    expect(frozenWithoutRoute).not.toContain('"multi_url"');
+    ds.session.webPort = 9124;
+    const frozenRecoverable = buildStreamingCardJson(ds, 'idle', undefined, {
+      turnId, existingOwnerDmCard: true,
+    });
+    expect(frozenRecoverable).toContain('twinTurn');
+    expect(frozenRecoverable).toContain('"multi_url"');
+    expect(frozenRecoverable).not.toContain('viewToken');
   });
 
   it('closes the owner card with a concise final delivery failure', async () => {

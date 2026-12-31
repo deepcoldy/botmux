@@ -17,6 +17,8 @@ function readFileSyncText(url: URL): string {
   return readFileSync(url, 'utf8');
 }
 
+const OWNER_SSO_URL = 'https://t-m1.example.com/s/sess-owner?twinTurn=om_personal_turn';
+
 function ownerCard(status: StreamStatus, delivery?: { status: 'delivered' | 'failed'; reason?: string }): HistoryCardData {
   const raw = JSON.parse(buildStreamingCard(
     {
@@ -27,7 +29,7 @@ function ownerCard(status: StreamStatus, delivery?: { status: 'delivered' | 'fai
       },
     },
     'oc_example_group',
-    'https://terminal.example/readonly',
+    OWNER_SSO_URL,
     'Example AI Twin',
     '',
     status,
@@ -120,9 +122,9 @@ describe('personal-substitute owner-DM card visual evidence', () => {
       };
       collect(cards[0]!.card.elements);
       const terminalButton = workingButtons.find(button => button.multi_url);
-      expect(terminalButton?.multi_url?.url).toBe('https://terminal.example/readonly');
+      expect(terminalButton?.multi_url?.url).toBe(OWNER_SSO_URL);
       expect(terminalButton?.value).toBeUndefined();
-      expect(workingButtons[0]?.multi_url?.url).toBe('https://terminal.example/readonly');
+      expect(workingButtons[0]?.multi_url?.url).toBe(OWNER_SSO_URL);
       expect(JSON.stringify(cards[0]!.card)).not.toContain('write-secret');
       expect(errors).toEqual([]);
 

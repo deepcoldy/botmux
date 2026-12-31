@@ -42,6 +42,7 @@ vi.mock('../src/core/native-session-web.js', () => ({
 }));
 
 import {
+  isPersonalOwnerDmSsoTerminalUrl,
   ownerDmCardTerminalUrlFor,
   personalOwnerDmSsoTerminalUrl,
   resolveStreamingCardTurnId,
@@ -94,6 +95,29 @@ describe('ownerDmCardTerminalUrlFor', () => {
     expect(url).not.toContain('read-secret');
   });
 
+  it.each([false, true])('requires a live or recoverable route before issuing SSO (frozen=%s)', frozen => {
+    const ds = armOwnerDs();
+    expect(ownerDmCardTerminalUrlFor(ds, '', { existingOwnerDmCard: frozen })).toBe('');
+    expect(loginUrlCalls).toEqual([]);
+  });
+
+  it('accepts only the token-free direct and platform-login SSO shapes', () => {
+    const direct = `https://t-m1.example.com/s/${SESSION_ID}?twinTurn=${TURN}`;
+    const login = `https://platform.example/open/machine-1?next=${encodeURIComponent(`/s/${SESSION_ID}?twinTurn=${TURN}`)}`;
+    expect(isPersonalOwnerDmSsoTerminalUrl(direct)).toBe(true);
+    expect(isPersonalOwnerDmSsoTerminalUrl(login)).toBe(true);
+    for (const rejected of [
+      `${direct}&viewToken=read-secret`,
+      `${direct}&token=write-secret`,
+      `${direct}&twinTurn=${TURN}`,
+      `https://native.example/session/${SESSION_ID}`,
+      `https://platform.example/open/machine-1?next=${encodeURIComponent('https://elsewhere.example/s/sess?twinTurn=turn')}`,
+      `https://platform.example/open/machine-1?next=${encodeURIComponent(`/s/${SESSION_ID}?twinTurn=${TURN}&viewToken=read-secret`)}`,
+    ]) {
+      expect(isPersonalOwnerDmSsoTerminalUrl(rejected), rejected).toBe(false);
+    }
+  });
+
   it('resolves the turn from pending/display target/current with explicit override priority', () => {
     const ds = armOwnerDs({
       currentTurnId: 'om_current',
@@ -110,30 +134,30 @@ describe('ownerDmCardTerminalUrlFor', () => {
     expect(ownerDmCardTerminalUrlFor(ds, 'https://fallback.example')).toBe('https://fallback.example');
   });
 
-  it('falls back to the ordinary card URL when the platform entry is inactive', () => {
+  it('suppresses the owner terminal entry when the platform entry is inactive', () => {
     platformActive.value = false;
     const fallback = 'https://terminal.example/s/sess-owner?viewToken=read-secret';
-    expect(ownerDmCardTerminalUrlFor(armOwnerDs(), fallback)).toBe(fallback);
+    expect(ownerDmCardTerminalUrlFor(armOwnerDs(), fallback)).toBe('');
     expect(personalOwnerDmSsoTerminalUrl(armOwnerDs())).toBeUndefined();
   });
 
-  it('falls back without a frozen union identity', () => {
+  it('suppresses the bearer fallback without a frozen union identity', () => {
     const ds = armOwnerDs();
     delete ds.session.replyTargets![TURN].substituteOwnerPolicy!.personalOwner!.unionId;
     const fallback = 'https://terminal.example/s/sess-owner?viewToken=read-secret';
-    expect(ownerDmCardTerminalUrlFor(ds, fallback)).toBe(fallback);
+    expect(ownerDmCardTerminalUrlFor(ds, fallback)).toBe('');
   });
 
-  it('falls back for riff access URLs and native session-web adapters', async () => {
+  it('suppresses owner entries for riff access URLs and native session-web adapters', async () => {
     const fallback = 'https://terminal.example/s/sess-owner?viewToken=read-secret';
     expect(ownerDmCardTerminalUrlFor(armOwnerDs({ riffAccessUrl: 'https://riff.example/sandbox' }), fallback))
-      .toBe(fallback);
+      .toBe('');
 
     vi.mocked(nativeSessionWebLink).mockReturnValue({ ok: true, url: 'https://native.example/session' });
-    expect(ownerDmCardTerminalUrlFor(armOwnerDs(), fallback)).toBe(fallback);
+    expect(ownerDmCardTerminalUrlFor(armOwnerDs(), fallback)).toBe('');
   });
 
-  it('falls back for backends without a web terminal', () => {
+  it('suppresses terminal entry for backends without a web terminal', () => {
     const ds = armOwnerDs({
       session: {
         sessionId: SESSION_ID,
@@ -149,6 +173,7 @@ describe('ownerDmCardTerminalUrlFor', () => {
       },
     } as Partial<DaemonSession>);
     expect(personalOwnerDmSsoTerminalUrl(ds)).toBeUndefined();
+    expect(ownerDmCardTerminalUrlFor(ds, 'https://terminal.example/s/sess-owner?viewToken=read-secret')).toBe('');
   });
 
   it('does not issue the owner SSO link for a non-personal policy even with a residual unionId', () => {

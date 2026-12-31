@@ -61,13 +61,44 @@ export function personalOwnerDmSsoTerminalUrl(
   return loginUrl;
 }
 
+/** Defense at the card serialization boundary: an owner-DM URL button is safe
+ * only for the exact token-free SSO shapes emitted above. In particular, a
+ * `twinTurn` parameter must never make a URL carrying view/write credentials
+ * eligible for direct rendering. */
+export function isPersonalOwnerDmSsoTerminalUrl(value: string): boolean {
+  const hasCapability = (params: URLSearchParams): boolean =>
+    Array.from(params.keys()).some(key => ['token', 'viewtoken'].includes(key.toLowerCase()));
+  try {
+    const outer = new URL(value);
+    if (!['http:', 'https:'].includes(outer.protocol) || outer.username || outer.password
+      || hasCapability(outer.searchParams)) return false;
+    const nextValues = outer.searchParams.getAll('next');
+    if (nextValues.length > 1) return false;
+    if (nextValues.length === 1) {
+      if (!/^\/open\/[^/]+$/.test(outer.pathname)) return false;
+      const next = nextValues[0]!;
+      if (!next.startsWith('/s/')) return false;
+      const terminal = new URL(next, outer);
+      return /^\/s\/[^/]+\/?$/.test(terminal.pathname)
+        && terminal.searchParams.getAll('twinTurn').length === 1
+        && !!terminal.searchParams.get('twinTurn')
+        && !hasCapability(terminal.searchParams);
+    }
+    return /^\/s\/[^/]+\/?$/.test(outer.pathname)
+      && outer.searchParams.getAll('twinTurn').length === 1
+      && !!outer.searchParams.get('twinTurn');
+  } catch {
+    return false;
+  }
+}
+
 /** Terminal button URL for a streaming progress card.
  *
- * Owner-DM cards whose turn carries a frozen personal-owner union get the
- * one-click token-free platform SSO link (the platform front door upgrades the
- * owner to write after SSO). Every other case — group/thread cards, non-platform
- * deployments, missing union identity — uses the same live readable URL the
- * ordinary streaming card passes as `fallbackUrl`. */
+ * Non-owner cards retain their ordinary fallback. Owner-DM cards are stricter:
+ * the fallback is only a readiness/recoverability witness, never something to
+ * serialize. A non-empty live or session-level fallback plus a valid token-free
+ * SSO URL produces the direct link; every other owner case hides the entry so
+ * view/write bearer capabilities cannot leak through a forwarded card. */
 export function ownerDmCardTerminalUrlFor(
   ds: DaemonSession,
   fallbackUrl: string,
@@ -77,9 +108,7 @@ export function ownerDmCardTerminalUrlFor(
   const owner = options.existingOwnerDmCard
     ? personalSubstituteOwnerDmFrozenCard(ds, turnId)
     : personalSubstituteOwnerDmTarget(ds, turnId);
-  if (owner) {
-    const ssoUrl = personalOwnerDmSsoTerminalUrl(ds, turnId);
-    if (ssoUrl) return ssoUrl;
-  }
-  return fallbackUrl;
+  if (!owner) return fallbackUrl;
+  if (!fallbackUrl) return '';
+  return personalOwnerDmSsoTerminalUrl(ds, turnId) ?? '';
 }

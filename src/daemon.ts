@@ -9968,9 +9968,8 @@ export function beginNewTurn(ds: DaemonSession, title: string, turnId: string, o
   const previousStatus = ds.lastScreenStatus === 'limited' && previousUsageLimit ? 'limited' : 'idle';
   const alreadyParked = !!ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce;
   if (ds.streamCardId && workerHasInitialized(ds) && !alreadyParked) {
-    // Session-level URL (proxy/persisted port) intentionally differs from the
-    // live-worker variant used by runtime patches; the owner-DM SSO branch is
-    // owner-union authenticated and needs no live worker.
+    // Session-level URL (proxy/persisted port, worker may have exited) is also
+    // the owner-DM recovery witness: no fallback route means no terminal entry.
     const readUrl = ownerDmCardTerminalUrlFor(ds, readableTerminalUrlFor(ds));
     const dsBotCfg = getBot(ds.larkAppId).config;
     const effectiveCliId = ds.session.cliId ?? dsBotCfg.cliId;

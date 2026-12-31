@@ -47,6 +47,7 @@ import {
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { modelPinText } from '../../core/model-pin.js';
+import { isPersonalOwnerDmSsoTerminalUrl } from '../../core/owner-dm-terminal-url.js';
 import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, SCHEDULED_TIMER_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import { limitModelOptions } from '../../core/model-value-pattern.js';
@@ -1812,13 +1813,16 @@ export function buildStreamingCard(
   //    dozen full-width buttons stacked into one long vertical strip.
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
+  const ownerDmDirectSso = !!ownerDm && isPersonalOwnerDmSsoTerminalUrl(terminalUrl);
 
   if (terminalUrl && !hidden.has('terminal')) {
-    // Owner-DM cards use the same one-click URL button as group cards. For
-    // personal-substitute turns the URL is the token-free platform SSO deep
-    // link (see ownerDmCardTerminalUrlFor); the front proxy proves the owner
-    // union identity, so no get_write_link round-trip card is needed.
-    primaryActions.push(urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
+    // Only a structurally valid token-free SSO link may bypass the owner-DM
+    // callback boundary. This keeps bearer URLs safe even if a future caller
+    // bypasses ownerDmCardTerminalUrlFor; production non-SSO cards hide the
+    // entry entirely because that helper returns an empty terminalUrl.
+    primaryActions.push(ownerDm && !ownerDmDirectSso
+      ? callbackButton(t('card.btn.terminal', undefined, locale), 'primary', { action: 'get_write_link', ...actionBase })
+      : urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
   }
   if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
     const { token, count } = usage.executionDetails;
@@ -1965,10 +1969,10 @@ export function buildStreamingCard(
   }
   const localBtn = cliId ? localCliButton(effectiveCliId, actionBase, locale, localCliReady, runtimeDisplayName) : undefined;
   if (localBtn) morePanelButtons.push(localBtn);
-  if (terminalUrl && !hidden.has('writeLink')) {
-    // Owner-DM cards keep the same explicit 「获取操作链接」 entry in the more
-    // panel as group cards; the primary terminal button itself is a direct URL.
-    // The callback stays for historical cards and as an explicit link request.
+  if (terminalUrl && !hidden.has('writeLink') && (!ownerDm || ownerDmDirectSso)) {
+    // The explicit owner-DM link request is useful only when the callback can
+    // issue SSO. Non-SSO owner cards hide it rather than exposing a control
+    // that deterministically replies "terminal not ready".
     morePanelButtons.push(callbackButton(
       t('card.btn.get_write_link', undefined, locale),
       'default',

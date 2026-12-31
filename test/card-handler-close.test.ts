@@ -128,7 +128,7 @@ vi.mock('../src/core/terminal-url.js', async importOriginal => ({
 }));
 vi.mock('../src/core/dashboard-url.js', async importOriginal => ({
   ...await importOriginal(),
-  buildPlatformDashboardLoginUrl: vi.fn((next: string) => `https://platform.example/open?next=${encodeURIComponent(next)}`),
+  buildPlatformDashboardLoginUrl: vi.fn((next: string) => `https://platform.example/open/machine-1?next=${encodeURIComponent(next)}`),
 }));
 
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
@@ -183,7 +183,7 @@ import {
   updateMessage,
 } from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
-import { sendWorkerSessionInput } from '../src/core/worker-pool.js';
+import { readableTerminalUrlFor, sendWorkerSessionInput } from '../src/core/worker-pool.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { createSessionRotation } from '../src/core/session-rotate.js';
@@ -998,6 +998,21 @@ describe('personal substitute owner-DM streaming card actions', () => {
       personalSubstitute: { enabled: true, targetBotAppId: LARK_APP_ID, targets: [{ openId: ADMIN }] },
     };
     await expect(beforeWrite()).rejects.toThrow('authorization changed');
+  });
+
+  it('does not issue an SSO link from a historical card without a recovery route', async () => {
+    vi.mocked(readableTerminalUrlFor).mockReturnValueOnce('');
+    const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
+      ds.workerPort = 9123;
+      ds.workerToken = 'fixture-write-token';
+    });
+    const result = await allowed.result;
+    expect(result).toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    const cardJson = vi.mocked(sendUserMessage).mock.calls[0][2];
+    expect(cardJson).not.toContain('twinTurn');
+    expect(cardJson).not.toContain('multi_url');
+    expect(cardJson).not.toContain('fixture-write-token');
   });
 
   it('keeps exported terminal text in the owner DM instead of the source chat', async () => {

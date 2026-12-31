@@ -336,7 +336,7 @@ import {
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
 import { streamingCardSession } from './session-history-link.js';
-import { ownerDmCardTerminalUrlFor } from './owner-dm-terminal-url.js';
+import { isPersonalOwnerDmSsoTerminalUrl, ownerDmCardTerminalUrlFor } from './owner-dm-terminal-url.js';
 import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from './closed-session-card.js';
 import { cardMessageTitle, groupJoinCardTitleClaimsWork, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { resolveEffectiveMessageListener } from '../services/message-listener.js';
@@ -21585,10 +21585,16 @@ export function buildStreamingCardJson(
 ): string {
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
+  // A detached settlement may outlive its worker. Only the session-level URL
+  // can witness a persisted proxy/webPort recovery route; live renders retain
+  // the stricter current-worker readiness check.
+  const terminalFallbackUrl = options?.existingOwnerDmCard
+    ? readableTerminalUrlFor(ds)
+    : liveReadableTerminalUrlFor(ds);
   return buildStreamingCard(
     streamingCardSession(ds, options),
     sessionAnchorId(ds),
-    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds), options),
+    ownerDmCardTerminalUrlFor(ds, terminalFallbackUrl, options),
     streamingCardTitleFor(ds, botCfg),
     ds.lastScreenContent ?? '',
     status ?? effectiveCardRenderStatus(ds),
@@ -39443,7 +39449,10 @@ function setupWorkerHandlers(
         }
         const readOnlyUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         if (readOnlyUrl) {
-          logger.info(`[${t}] Worker ready, terminal at ${readOnlyUrl.replace(/\?.*$/, '?viewToken=[redacted]')}`);
+          const redactedQuery = isPersonalOwnerDmSsoTerminalUrl(readOnlyUrl)
+            ? '?[redacted]'
+            : '?viewToken=[redacted]';
+          logger.info(`[${t}] Worker ready, terminal at ${readOnlyUrl.replace(/\?.*$/, redactedQuery)}`);
         } else {
           logger.info(`[${t}] Worker ready (Web Terminal unavailable for this backend)`);
         }
