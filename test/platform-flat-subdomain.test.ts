@@ -48,6 +48,30 @@ describe('platform flat machine subdomain URL derivation', () => {
     })).toBe('https://m-feedfacefeedface.example.com');
   });
 
+  it.each([
+    { platformUrl: 'https://example.co.uk', nested: 'https://m-feedfacefeedface.example.co.uk' },
+    { platformUrl: 'https://foo.github.io', nested: 'https://m-feedfacefeedface.foo.github.io' },
+  ])('falls back to nested URLs when the platform host is itself registrable: $platformUrl', ({ platformUrl, nested }) => {
+    expect(normalizePlatformSubdomainSeparator('-', platformUrl)).toBeUndefined();
+    expect(platformMachineBaseUrlForBinding({
+      platformUrl,
+      machineId: 'feedfacefeedface',
+      subdomainSeparator: '-',
+    })).toBe(nested);
+  });
+
+  it.each([
+    { platformUrl: 'https://botmux.example.co.uk', expected: 'https://m-feedfacefeedface-botmux.example.co.uk' },
+    { platformUrl: 'https://botmux.foo.github.io', expected: 'https://m-feedfacefeedface-botmux.foo.github.io' },
+  ])('allows flat siblings below a registrable domain: $platformUrl', ({ platformUrl, expected }) => {
+    expect(normalizePlatformSubdomainSeparator('-', platformUrl)).toBe('-');
+    expect(platformMachineBaseUrlForBinding({
+      platformUrl,
+      machineId: 'feedfacefeedface',
+      subdomainSeparator: '-',
+    })).toBe(expected);
+  });
+
   it('rejects flat labels exceeding the 63-octet DNS limit', () => {
     const longHost = `https://${'a'.repeat(50)}.internal.example.com`;
     expect(platformMachineBaseUrlForBinding({

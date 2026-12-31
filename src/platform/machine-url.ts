@@ -1,3 +1,5 @@
+import { getDomain } from 'tldts';
+
 export type PlatformSubdomainSeparator = '.' | '-';
 
 export interface PlatformMachineAddress {
@@ -8,12 +10,18 @@ export interface PlatformMachineAddress {
 }
 
 function isFlatSubdomainEligibleHostname(hostname: string): boolean {
-  if (!hostname || hostname.toLowerCase() === 'localhost') return false;
+  const normalized = hostname.toLowerCase().replace(/\.$/, '');
+  if (!normalized || normalized === 'localhost') return false;
   // IPv6 literals or IPv4 addresses cannot host flat sibling DNS labels.
-  if (hostname.includes(':') || /^[0-9.]+$/.test(hostname)) return false;
-  // Require at least 3 DNS labels (e.g. botmux.example.com) so m-<id>-<host>
-  // stays inside the parent zone (*.example.com) instead of minting an apex.
-  return hostname.split('.').filter(Boolean).length >= 3;
+  if (normalized.includes(':') || /^[0-9.]+$/.test(normalized)) return false;
+  // Flat mode replaces the platform host's first label with m-/t-<id>-<label>.
+  // It is safe only when that first label is below the registrable domain.
+  // Counting labels is insufficient: example.co.uk and foo.github.io are both
+  // registrable themselves, so a flat sibling would escape the owner's zone.
+  const registrableDomain = getDomain(normalized, { allowPrivateDomains: true });
+  return registrableDomain !== null
+    && normalized !== registrableDomain
+    && normalized.endsWith(`.${registrableDomain}`);
 }
 
 export function normalizePlatformSubdomainSeparator(
@@ -52,6 +60,18 @@ export function platformMachineAuthorityForBinding(
     return authority;
   } catch {
     return null;
+  }
+}
+
+/** Exact nested/flat bases previously persisted for cleanup, bypassing current minting eligibility. */
+export function platformHistoricalMachineBaseUrlsForBinding(binding: PlatformMachineAddress): string[] {
+  try {
+    const url = new URL(binding.platformUrl);
+    const machineId = binding.machineId.trim();
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || !url.host || !machineId) return [];
+    return ['.', '-'].map(separator => `${url.protocol}//m-${machineId}${separator}${url.host}`);
+  } catch {
+    return [];
   }
 }
 

@@ -15,6 +15,7 @@ import {
 import { clearPlatformClientDefaults, clearPlatformClientDefaultsForRebind } from './client-defaults.js';
 import {
   normalizePlatformSubdomainSeparator,
+  platformHistoricalMachineBaseUrlsForBinding,
   platformMachineAuthorityForBinding,
   platformMachineBaseUrlForBinding,
   platformTerminalBaseUrlForBinding,
@@ -117,6 +118,10 @@ export const PLATFORM_BINDING_GENERATION_PATH = join(homedir(), '.botmux', 'plat
 export const PLATFORM_BINDING_MAX_BYTES = 256 * 1024;
 /** Durable record of remote-unbound deletes whose local persistence kept failing. */
 export const PLATFORM_PENDING_REMOVALS_PATH = join(homedir(), '.botmux', 'platform-pending-removals.json');
+/** Write-ahead revision whose derived OAuth redirect URLs still need remote reconciliation. */
+export const PLATFORM_OAUTH_REDIRECT_REPAIR_PENDING_PATH = join(homedir(), '.botmux', 'platform-oauth-redirect-repair-pending');
+/** Exact removed identities whose saved OAuth base still needs a config cleanup retry. */
+export const PLATFORM_PENDING_OAUTH_CLEANUP_PATH = join(homedir(), '.botmux', 'platform-pending-oauth-cleanup.json');
 /** Durable per-platform pending machineId allocated before network bind requests. */
 export const PLATFORM_PENDING_MACHINE_ID_PATH = join(homedir(), '.botmux', 'platform-pending-machine-id.json');
 
@@ -522,6 +527,11 @@ export function writePlatformBinding(binding: PlatformBinding): void {
     primary: normalized.platformUrl,
     bindings: [normalized],
   });
+  const previousSeparator = previous?.platformUrl === normalized.platformUrl
+    ? previous.subdomainSeparator : undefined;
+  if (previousSeparator !== normalized.subdomainSeparator) {
+    writeSecureHostFileSync(PLATFORM_OAUTH_REDIRECT_REPAIR_PENDING_PATH, `${nextRevision}\n`);
+  }
   // 先推进旧平台代际墓碑，再提交新身份叶子，消除跨平台缓存污染的中断窗口。
   writeBindingGeneration(normalized.bindingGeneration);
   writeRevision(nextRevision);
@@ -621,6 +631,12 @@ export function upsertPlatformBinding(
     if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
     const nextRevision = state.revision + 1;
     const data = serializeCommit({ revision: nextRevision, metadataRevision: state.metadataRevision, primary, bindings });
+    if (existing?.subdomainSeparator !== next.subdomainSeparator) {
+      // Bind/rebind uses the same write-ahead repair generation as ACK updates.
+      // Its existing best-effort repair may run now, but a crash/failure leaves
+      // enough durable evidence for the next ordinary ACK to retry.
+      writeSecureHostFileSync(PLATFORM_OAUTH_REDIRECT_REPAIR_PENDING_PATH, `${nextRevision}\n`);
+    }
     writeBindingGeneration(bindingGeneration);
     writeRevision(nextRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
@@ -867,6 +883,8 @@ export function clearPlatformBinding(): void {
   } catch {
     try { unlinkSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH); } catch { /* ignore */ }
   }
+  try { unlinkSecureHostFileSync(PLATFORM_OAUTH_REDIRECT_REPAIR_PENDING_PATH); } catch { /* ignore */ }
+  try { unlinkSecureHostFileSync(PLATFORM_PENDING_OAUTH_CLEANUP_PATH); } catch { /* ignore */ }
   clearPlatformClientDefaults();
 }
 
@@ -993,39 +1011,131 @@ export function setPlatformCompanionOrigins(
   });
 }
 
+export interface PlatformSubdomainSeparatorUpdateResult {
+  /** Effective value on the active origin after this call. */
+  separator: PlatformSubdomainSeparator | undefined;
+  /** Whether at least one binding row changed in this committed call. */
+  changed: boolean;
+  /** Durable redirect-repair generation visible after this call; zero means none. */
+  repairRevision: number;
+  /** Exact rows changed by this call; stale/replaced aliases are never included. */
+  updatedPlatformUrls: string[];
+}
+
+function readPlatformOAuthRedirectRepairRevision(): number {
+  const raw = readSecureHostFileSync(PLATFORM_OAUTH_REDIRECT_REPAIR_PENDING_PATH);
+  if (raw === null) return 0;
+  const revision = Number(raw.trim());
+  if (!Number.isSafeInteger(revision) || revision < 1) {
+    throw new Error('平台 OAuth 回调对账代际文件损坏');
+  }
+  return revision;
+}
+
 /**
- * Persist the server-advertised machine subdomain separator ("-" for flat
- * sibling subdomains, or undefined for default ".") without altering identity.
+ * Clear only the repair generation that actually completed. A separator change
+ * landing while the remote repair was running writes a newer revision and must
+ * remain pending. Binding -> pending-file lock order matches the setter.
+ */
+export function clearPlatformOAuthRedirectRepairThrough(throughRevision: number): number {
+  if (!Number.isSafeInteger(throughRevision) || throughRevision < 0) {
+    throw new Error('平台 OAuth 回调对账代际无效');
+  }
+  return withLockedBindingState(() => {
+    const pending = readPlatformOAuthRedirectRepairRevision();
+    if (pending === 0 || pending > throughRevision) return pending;
+    unlinkSecureHostFileSync(PLATFORM_OAUTH_REDIRECT_REPAIR_PENDING_PATH);
+    return 0;
+  });
+}
+
+/**
+ * Persist the server-advertised separator on the active origin, optionally
+ * propagating an explicit capability-bearing value to its verified aliases.
+ * Every propagated row must still match the exact identity captured when the
+ * control connection started and its current reciprocal relationship.
+ *
+ * A changed value writes the redirect-repair revision BEFORE the binding
+ * revision and leaf. A crash can therefore cause an extra idempotent repair,
+ * never a committed URL change with no durable repair request.
  */
 export function setPlatformSubdomainSeparator(
   separator: unknown,
   platformUrl: string,
   expected: { machineId?: string; machineToken?: string; bindingGeneration?: number } = {},
-): PlatformSubdomainSeparator | undefined {
+  representedBindings?: readonly PlatformBinding[],
+): PlatformSubdomainSeparatorUpdateResult {
   const normalized = normalizePersistedPlatformUrl(platformUrl);
   return withLockedBindingState((state, parent) => {
+    const pendingRepairRevision = readPlatformOAuthRedirectRepairRevision();
     const index = state.bindings.findIndex(binding => binding.platformUrl === normalized);
-    if (index < 0) return undefined;
-    const current = state.bindings[index]!;
-    if ((expected.machineId !== undefined && current.machineId !== expected.machineId)
-      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)
+    if (index < 0) {
+      return { separator: undefined, changed: false, repairRevision: pendingRepairRevision, updatedPlatformUrls: [] };
+    }
+    const active = state.bindings[index]!;
+    if ((expected.machineId !== undefined && active.machineId !== expected.machineId)
+      || (expected.machineToken !== undefined && active.machineToken !== expected.machineToken)
       || (expected.bindingGeneration !== undefined
-        && (current.bindingGeneration ?? 0) !== expected.bindingGeneration)) return current.subdomainSeparator;
-    const nextSeparator = normalizePlatformSubdomainSeparator(separator, current.platformUrl);
-    if (current.subdomainSeparator === nextSeparator) return nextSeparator;
-    const bindings = [...state.bindings];
-    const updated: PlatformBinding = { ...current };
-    if (nextSeparator) updated.subdomainSeparator = nextSeparator;
-    else delete updated.subdomainSeparator;
-    bindings[index] = updated;
+        && (active.bindingGeneration ?? 0) !== expected.bindingGeneration)) {
+      return {
+        separator: active.subdomainSeparator,
+        changed: false,
+        repairRevision: pendingRepairRevision,
+        updatedPlatformUrls: [],
+      };
+    }
+
+    // Always process the active row first. The optional group is only a set of
+    // expected identities; current disk state must still prove reciprocity.
+    const targets = [active, ...(representedBindings ?? []).filter(binding => binding.platformUrl !== active.platformUrl)];
+    const seen = new Set<string>();
+    const updates = new Map<string, PlatformBinding>();
+    let activeSeparator = active.subdomainSeparator;
+    for (const target of targets) {
+      if (seen.has(target.platformUrl)) continue;
+      seen.add(target.platformUrl);
+      const current = state.bindings.find(binding => binding.platformUrl === target.platformUrl);
+      if (!current
+        || current.machineId !== target.machineId
+        || current.machineToken !== target.machineToken
+        || (current.bindingGeneration ?? 0) !== (target.bindingGeneration ?? 0)
+        || (current.platformUrl !== active.platformUrl && !isReciprocalSameMachineAlias(active, current))) {
+        continue;
+      }
+      const nextSeparator = normalizePlatformSubdomainSeparator(separator, current.platformUrl);
+      if (current.platformUrl === active.platformUrl) activeSeparator = nextSeparator;
+      if (current.subdomainSeparator === nextSeparator) continue;
+      const updated: PlatformBinding = { ...current };
+      if (nextSeparator) updated.subdomainSeparator = nextSeparator;
+      else delete updated.subdomainSeparator;
+      updates.set(current.platformUrl, updated);
+    }
+
+    if (updates.size === 0) {
+      return {
+        separator: activeSeparator,
+        changed: false,
+        repairRevision: pendingRepairRevision,
+        updatedPlatformUrls: [],
+      };
+    }
+    const bindings = state.bindings.map(binding => updates.get(binding.platformUrl) ?? binding);
     const primary = primaryOf(state)?.platformUrl ?? null;
     const nextRevision = state.revision + 1;
     const nextMetadataRevision = state.metadataRevision + 1;
     const data = serializeCommit({ revision: nextRevision, metadataRevision: nextMetadataRevision, primary, bindings });
+    // Write-ahead: if any later write fails, the next ACK still exposes this
+    // durable repair request instead of silently losing the OAuth follow-up.
+    writeSecureHostFileSync(PLATFORM_OAUTH_REDIRECT_REPAIR_PENDING_PATH, `${nextRevision}\n`);
     writeRevision(nextRevision);
     writeMetadataRevision(nextMetadataRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
-    return nextSeparator;
+    return {
+      separator: activeSeparator,
+      changed: true,
+      repairRevision: nextRevision,
+      updatedPlatformUrls: [...updates.keys()],
+    };
   });
 }
 
@@ -1529,6 +1639,90 @@ export function clearPendingPlatformMachineId(
   }));
 }
 
+export interface PendingPlatformOAuthCleanup {
+  platformUrl: string;
+  machineId: string;
+  configuredBase: string;
+}
+
+function parsePendingOAuthCleanup(raw: string | null): PendingPlatformOAuthCleanup[] {
+  if (raw === null) return [];
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error('平台 OAuth 回调清理记录损坏'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || (value as { version?: unknown }).version !== 1
+    || !Array.isArray((value as { items?: unknown }).items)) {
+    throw new Error('平台 OAuth 回调清理记录损坏');
+  }
+  const result: PendingPlatformOAuthCleanup[] = [];
+  const seen = new Set<string>();
+  for (const entry of (value as { items: unknown[] }).items) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('平台 OAuth 回调清理记录损坏');
+    const item = entry as Record<string, unknown>;
+    if (typeof item.platformUrl !== 'string' || typeof item.machineId !== 'string'
+      || !item.machineId.trim() || typeof item.configuredBase !== 'string') {
+      throw new Error('平台 OAuth 回调清理记录损坏');
+    }
+    const configuredBase = item.configuredBase.trim().replace(/\/+$/, '');
+    try {
+      const callback = new URL(configuredBase);
+      if ((callback.protocol !== 'https:' && callback.protocol !== 'http:')
+        || callback.username || callback.password || callback.pathname !== '/'
+        || callback.search || callback.hash) throw new Error('invalid');
+    } catch {
+      throw new Error('平台 OAuth 回调清理记录损坏');
+    }
+    const normalized: PendingPlatformOAuthCleanup = {
+      platformUrl: normalizePersistedPlatformUrl(item.platformUrl),
+      machineId: item.machineId.trim(),
+      configuredBase,
+    };
+    const key = JSON.stringify(normalized);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+function serializePendingOAuthCleanup(items: readonly PendingPlatformOAuthCleanup[]): string {
+  const data = `${JSON.stringify({ version: 1, items }, null, 2)}\n`;
+  if (Buffer.byteLength(data, 'utf8') > PLATFORM_BINDING_MAX_BYTES) {
+    throw new Error('平台 OAuth 回调清理记录超过存储上限');
+  }
+  return data;
+}
+
+export function readPendingPlatformOAuthCleanup(): PendingPlatformOAuthCleanup[] {
+  return withLockedBindingState(() => parsePendingOAuthCleanup(
+    readSecureHostFileSync(PLATFORM_PENDING_OAUTH_CLEANUP_PATH, PLATFORM_BINDING_MAX_BYTES),
+  ));
+}
+
+/** Remove only the exact saved-base cleanup(s) whose config write succeeded. */
+export function clearPendingPlatformOAuthCleanup(configuredBase: string, platformUrl?: string): void {
+  const normalizedBase = configuredBase.trim().replace(/\/+$/, '');
+  const normalizedUrl = platformUrl === undefined ? undefined : normalizePersistedPlatformUrl(platformUrl);
+  withLockedBindingState(() => {
+    const before = parsePendingOAuthCleanup(
+      readSecureHostFileSync(PLATFORM_PENDING_OAUTH_CLEANUP_PATH, PLATFORM_BINDING_MAX_BYTES),
+    );
+    const remaining = before.filter(item => item.configuredBase !== normalizedBase
+      || (normalizedUrl !== undefined && item.platformUrl !== normalizedUrl));
+    if (remaining.length === before.length) return;
+    if (remaining.length === 0) {
+      unlinkSecureHostFileSync(PLATFORM_PENDING_OAUTH_CLEANUP_PATH);
+      return;
+    }
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_OAUTH_CLEANUP_PATH,
+      serializePendingOAuthCleanup(remaining),
+      PLATFORM_BINDING_MAX_BYTES,
+    );
+  });
+}
+
 export type PlatformUnbindScope =
   | { mode: 'all' }
   | { mode: 'url'; url: string }
@@ -1581,7 +1775,7 @@ function inspectPendingForUnbind(normalizedUrl: string | undefined): {
  * `sole` preserves the multi-platform guard under the lock: >1 bindings yields
  * `multiple` without mutating; 1 removes that binding; 0 clears orphan pending.
  */
-export function unbindPlatformAtomic(scope: PlatformUnbindScope): PlatformUnbindOutcome {
+export function unbindPlatformAtomic(scope: PlatformUnbindScope, oauthRedirectBase?: string): PlatformUnbindOutcome {
   let requestedUrl: string | undefined;
   if (scope.mode === 'url') requestedUrl = normalizePersistedPlatformUrl(scope.url);
 
@@ -1604,6 +1798,32 @@ export function unbindPlatformAtomic(scope: PlatformUnbindScope): PlatformUnbind
       ? []
       : state.bindings.filter(binding => binding.platformUrl !== normalizedUrl);
     const hasBinding = removed.length > 0;
+
+    const configuredBase = oauthRedirectBase?.trim().replace(/\/+$/, '');
+    if (configuredBase) {
+      const pendingOAuth = parsePendingOAuthCleanup(
+        readSecureHostFileSync(PLATFORM_PENDING_OAUTH_CLEANUP_PATH, PLATFORM_BINDING_MAX_BYTES),
+      );
+      const byKey = new Map(pendingOAuth.map(item => [JSON.stringify(item), item] as const));
+      for (const binding of removed) {
+        if (!platformHistoricalMachineBaseUrlsForBinding(binding).includes(configuredBase)) continue;
+        const item: PendingPlatformOAuthCleanup = {
+          platformUrl: binding.platformUrl,
+          machineId: binding.machineId,
+          configuredBase,
+        };
+        byKey.set(JSON.stringify(item), item);
+      }
+      if (byKey.size !== pendingOAuth.length) {
+        // Exact identity/base write-ahead happens before the generation tombstone
+        // and any delete, so even a crash before mergeGlobalConfig stays retryable.
+        writeSecureHostFileSync(
+          PLATFORM_PENDING_OAUTH_CLEANUP_PATH,
+          serializePendingOAuthCleanup([...byKey.values()]),
+          PLATFORM_BINDING_MAX_BYTES,
+        );
+      }
+    }
 
     const pendingScopeUrl = removeAll ? undefined : normalizedUrl;
     const pending = inspectPendingForUnbind(pendingScopeUrl);

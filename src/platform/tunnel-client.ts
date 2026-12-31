@@ -109,6 +109,8 @@ export interface TunnelClientOptions {
   representedBindings?: readonly PlatformBinding[];
   /** Reconcile immediately after an authenticated ACK changes durable pair membership. */
   onRepresentedBindingsChanged?: () => void;
+  /** Durable generation whose derived OAuth redirect URLs still need remote reconciliation. */
+  onOAuthRedirectRepairRequired?: (revision: number) => void;
   /** 实际绑定的 dashboard 端口（探测后可能与配置不同） */
   getDashboardPort: () => number;
   /** 当前 dashboard token（会轮转，每次读最新） */
@@ -579,16 +581,35 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           }, msg.hostedLarkIdentityKey, msg.hostedTurnProofKey);
         }
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
-        // 平台仅在扁平模式下发 "-"；默认 "." 时省略字段。省略同样是权威值，
-        // 需清除历史 "-"，否则平台回切 "." 或降级后客户端仍拼扁平子域。
+        // Attribute the ACK to the socket that actually carried it. The selector
+        // may already have failed over to a companion while this control is live.
+        const activeBinding = representedBindings.find(binding => binding.platformUrl === controlOrigin);
         try {
-          setPlatformSubdomainSeparator(msg.subdomainSeparator, opts.binding.platformUrl, {
-            machineId: opts.binding.machineId,
-            machineToken: opts.binding.machineToken,
-            bindingGeneration: opts.binding.bindingGeneration ?? 0,
-          });
-        } catch {
-          opts.log('机器子域分隔符落盘失败，运行期保持现有配置');
+          if (!activeBinding) {
+            opts.log('活动平台入口不在已验证绑定集合，机器子域分隔符保持现有配置');
+          } else {
+            // An explicit field proves separator negotiation capability, so its
+            // value may propagate across the verified reciprocal group. An old
+            // server omits the field: clear only the origin that sent this ACK,
+            // never a newer companion whose flat setting may still be required.
+            const expected = {
+              machineId: activeBinding.machineId,
+              machineToken: activeBinding.machineToken,
+              bindingGeneration: activeBinding.bindingGeneration ?? 0,
+            };
+            const result = Object.hasOwn(msg, 'subdomainSeparator')
+              ? setPlatformSubdomainSeparator(msg.subdomainSeparator, activeBinding.platformUrl, expected, representedBindings)
+              : setPlatformSubdomainSeparator(msg.subdomainSeparator, activeBinding.platformUrl, expected);
+            if (result && result.repairRevision > 0) {
+              const repairRevision = result.repairRevision;
+              queueMicrotask(() => {
+                try { opts.onOAuthRedirectRepairRequired?.(repairRevision); }
+                catch (error) { opts.log('OAuth 回调对账调度失败', { err: String(error) }); }
+              });
+            }
+          }
+        } catch (error) {
+          opts.log('机器子域分隔符落盘失败，运行期保持现有配置', { err: String(error) });
         }
         if (msg.tunnelBaseUrl !== undefined) {
           const activeOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;

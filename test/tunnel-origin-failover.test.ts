@@ -322,6 +322,89 @@ describe('platform tunnel companion failover', () => {
     }
   });
 
+  it('propagates an explicit separator through the reciprocal group on the shared control', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-owner', companionOrigins: [WEB],
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-alias', companionOrigins: [TUNNEL],
+    });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const alias = readPlatformBindingByUrl(WEB)!;
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], { log: () => {} });
+    const { handle } = startTunnel(selector, vi.fn(), [owner, alias]);
+    try {
+      const control = FakeSocket.instances[0]!;
+      control.readyState = 1;
+      control.emit('open');
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE, subdomainSeparator: '-' }));
+      expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBe('-');
+      expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBe('-');
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it('clears only the active legacy alias when its ACK omits the separator', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-owner', companionOrigins: [WEB], subdomainSeparator: '-',
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-alias', companionOrigins: [TUNNEL], subdomainSeparator: '-',
+    });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const alias = readPlatformBindingByUrl(WEB)!;
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe: async () => ({ ok: true, reason: 'verified' }),
+      log: () => {},
+    });
+    await selector.noteTransportFailure(TUNNEL, 'ECONNRESET');
+    const { handle } = startTunnel(selector, vi.fn(), [owner, alias]);
+    try {
+      const control = FakeSocket.instances[0]!;
+      expect(new URL(control.url).origin).toBe(WEB.replace('https://', 'wss://'));
+      control.readyState = 1;
+      control.emit('open');
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+      expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBe('-');
+      expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBeUndefined();
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it('attributes a delayed legacy ACK to its socket origin after a selector failover', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-owner', companionOrigins: [WEB], subdomainSeparator: '-',
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-alias', companionOrigins: [TUNNEL], subdomainSeparator: '-',
+    });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const alias = readPlatformBindingByUrl(WEB)!;
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe: async () => ({ ok: true, reason: 'verified' }),
+      log: () => {},
+    });
+    const { handle } = startTunnel(selector, vi.fn(), [owner, alias]);
+    try {
+      const control = FakeSocket.instances[0]!;
+      control.readyState = 1;
+      control.emit('open');
+      await selector.noteTransportFailure(TUNNEL, 'WS_DATA_HANDSHAKE_HTTP_503');
+      expect(selector.activeOrigin()).toBe(WEB);
+
+      // The old TUNNEL socket is still live. Its delayed ACK must not clear WEB.
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+      expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBeUndefined();
+      expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBe('-');
+    } finally {
+      handle.stop();
+    }
+  });
+
   it('ignores local bridge teardown for failover but still counts a remote 1006', async () => {
     const server = createServer();
     server.listen(0, '127.0.0.1');
