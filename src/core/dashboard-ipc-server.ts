@@ -5252,7 +5252,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const at = Date.now();
   const requestDs = findNativeWakeSession(params.sessionId);
   const requestTurnEpoch = managedTurnEpochValue(requestDs);
-  const requestWorker = requestDs?.worker;
+  const requestWorker = requestDs?.worker ?? null;
   const requestGeneration = requestDs?.workerGeneration;
   const body = await readJsonBody<{
     fingerprint?: unknown;
