@@ -119,8 +119,7 @@ import { getBotUnionId, recordBotUnionIdSafely, recordBotUnionIdFromMentions } f
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import { trustsFederatedSameOwnerBot } from '../../services/federated-bot-trust.js';
 import { isStewardSilentJoin } from '../../services/steward-auto-join.js';
-import { docWatchRoute, getDocSubscription, putDocSubscription, removeDocSubscription, listAllDocSubscriptions, recordDocWatchActivity, setDocTitle, settleDocAutoSubscription, settleDocCommentWsDelivery, type DocSubscription, type DocWatchOutcome } from '../../services/doc-subs-store.js';
-import { isDefaultChatWatch } from '../../core/doc-comment-routing.js';
+import { docWatchRoute, getDocSubscription, putDocSubscription, listAllDocSubscriptions, recordDocWatchActivity, setDocTitle, settleDocAutoSubscription, settleDocCommentWsDelivery, type DocSubscription, type DocWatchOutcome } from '../../services/doc-subs-store.js';
 import { wasPendingReviewNotified, markPendingReviewNotified } from '../../services/under-review-notify-store.js';
 import { clearRequiredScopeNotice, recordRequiredScopeNoticeDelivered, requiredScopeNoticeKey, wasRequiredScopeNoticeDelivered } from '../../services/required-scope-notice-store.js';
 import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
@@ -9640,7 +9639,6 @@ async function processCommentEvent(
   //    注意：auto-sub 先创建占位，但如果后续审计硬门失败会回滚（非 owner 触发
   //    且通知 owner 失败时不允许留下订阅记录）。
   let sub = getDocSubscription(config.session.dataDir, larkAppId, fileToken);
-  let autoCreatedSub = false;
   if (!sub) {
     const operatorOpenId = parsed.operatorOpenId;
     const botCfg = getBot(larkAppId).config;
@@ -9659,11 +9657,12 @@ async function processCommentEvent(
       autoCreated: true,
       autoCreatedBy: operatorOpenId,
       autoCreatedAt: Date.now(),
+      // Both doc-native and default-chat watches can be re-registered while
+      // this event is waiting for the comment or the owner notification.
+      autoSubRollbackId: randomUUID(),
     };
-    if (isDefaultChatWatch(autoSub)) autoSub.autoSubRollbackId = randomUUID();
     putDocSubscription(config.session.dataDir, larkAppId, autoSub);
     sub = autoSub;
-    autoCreatedSub = true;
     logger.info(`[doc-comment] auto-subscribed file=${fileToken.slice(0, 12)} by @mention (mention-only${mappedDir ? `, wd=${mappedDir}` : ''}, anchor=${sub.sessionAnchor.slice(0, 12)}, requester=${operatorOpenId?.slice(0, 12) || '?'})`);
   }
 
@@ -9681,7 +9680,8 @@ async function processCommentEvent(
   const revision = sub.autoSubRollbackId;
   pruneIdleConfirmedAutoSubReaders(larkAppId, fileToken, revision);
   if (!revision) {
-    return run(() => { if (autoCreatedSub) removeDocSubscription(config.session.dataDir, larkAppId, fileToken); }, confirmAutoSub);
+    // Confirmed, manually saved and legacy registrations are never provisional.
+    return run(() => {}, () => {});
   }
 
   // A second event can still be fetching the comment or notifying the owner.

@@ -636,12 +636,15 @@ const concurrency = hasOwnConcurrency
   ? envConcurrency
   : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
 // Lanes on top of `concurrency`, open only while the CPUs are measurably idle
-// (bun-test-lanes.mjs). An explicit concurrency is an exact number: no extra lanes.
-const EXTRA_LANES = { extraLanes: hasOwnConcurrency ? 0 : 6, openAt: 0.25, closeAt: 0.07 };
+// (bun-test-lanes.mjs). Opt-in: enabled everywhere, they made shards fail far more often
+// in assorted timing-sensitive files, on 8-CPU slots (6 of 15) and on 16-CPU ones alike.
+// An explicit concurrency is an exact number: no extra lanes.
+const extraLanes = !hasOwnConcurrency && process.env.BOTMUX_BUN_TEST_EXTRA_LANES === '1';
+const EXTRA_LANES = { extraLanes: extraLanes ? 6 : 0, openAt: 0.25, closeAt: 0.07 };
 // The serial-after files used 0.38 of a CPU on average, one at a time, for a quarter of
 // every shard. What broke them was a herd of cold starts on a saturated runner: they may
 // overlap each other, but only while well over half of the machine is idle.
-const SERIAL_AFTER_EXTRA_LANES = { extraLanes: hasOwnConcurrency ? 0 : 2, openAt: 0.6, closeAt: 0.3 };
+const SERIAL_AFTER_EXTRA_LANES = { extraLanes: extraLanes ? 2 : 0, openAt: 0.6, closeAt: 0.3 };
 
 let targetSelectionSkipped = [];
 let runnable;
