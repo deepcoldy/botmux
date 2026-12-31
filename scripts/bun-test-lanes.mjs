@@ -13,7 +13,7 @@
  * exactly the fixed one.
  */
 import { readFileSync } from 'node:fs';
-import { availableParallelism, cpus } from 'node:os';
+import { cpus } from 'node:os';
 
 /** CPU indexes this process may run on (Linux affinity), or undefined for all of them. */
 export function parseAllowedCpus(status) {
@@ -54,6 +54,7 @@ export function createLaneController({
   const polls = Math.max(1, Math.ceil(windowMs / pollMs));
   let open = 0;
   let samples = [];
+  let stopped = false;
 
   const observe = () => {
     samples.push(read());
@@ -74,18 +75,20 @@ export function createLaneController({
     /** Watch the CPUs for as long as `wanted()` says there is something left to start. */
     async watch(wanted) {
       if (extraLanes < 1) return;
-      while (wanted()) {
+      while (!stopped && wanted()) {
         observe();
         await sleep(pollMs);
       }
     },
-    /** True as soon as extra lane number `lane` may take a file, false when nothing is left. */
+    /** True as soon as extra lane number `lane` may take a file, false when stopped or nothing is left. */
     async admit(lane, wanted) {
-      while (wanted()) {
+      while (!stopped && wanted()) {
         if (lane < open) return true;
         await sleep(pollMs);
       }
       return false;
     },
+    /** Stop watching and release every blocked admission; safe to call more than once. */
+    stop() { stopped = true; },
   };
 }

@@ -1178,14 +1178,23 @@ async function worker(admit) {
 // from a bookkeeping bug, and swallowing the latter could let the process exit 0 with
 // an incomplete result set — trading a loud crash for a silent false green. Scratch
 // removal degrades locally (see removeScratch); everything else fails closed.
-function runLanes(lanes, extra) {
+async function runLanes(lanes, extra) {
   const queued = () => queue.length > 0;
   const controller = createLaneController(extra);
-  return Promise.allSettled([
-    ...Array.from({ length: lanes }, () => worker()),
+  const baseSettled = Promise.allSettled(Array.from({ length: lanes }, () => worker()));
+  const extraSettled = Promise.allSettled([
     ...Array.from({ length: extra.extraLanes }, (_, lane) => worker(() => controller.admit(lane, queued))),
     controller.watch(queued),
   ]);
+  // A base worker returns normally only when the queue is empty. Once all of
+  // them have settled, queued work therefore means they crashed; stop the
+  // watcher and pending admissions instead of waiting for a queue that no base
+  // worker remains to drain. Extra workers finish any file already in flight.
+  const [base, extras] = await Promise.all([
+    baseSettled.finally(() => controller.stop()),
+    extraSettled,
+  ]);
+  return [...base, ...extras];
 }
 const settled = await runLanes(concurrency, EXTRA_LANES);
 const workerErrors = settled.filter(r => r.status === 'rejected').map(r => r.reason);

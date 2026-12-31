@@ -457,6 +457,45 @@ test('serial', () => {
     expect(serialRuns).toBe(1);
   });
 
+  it('reports INCOMPLETE when every base worker crashes with work still queued', async () => {
+    const dir = fixture(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`test/p${i}.integration.test.ts`, passing])));
+    // Replace only the group executor with a rejecting test double. The real
+    // runner still owns the queue, lane controller, completeness ledger and exit.
+    copyFileSync(join(dir, 'scripts/bun-test-batch.mjs'), join(dir, 'scripts/bun-test-batch-real.mjs'));
+    writeFileSync(join(dir, 'scripts/bun-test-batch.mjs'), `
+      export {
+        allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit,
+        chunkBunTestFilesByDuration, parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize,
+      } from './bun-test-batch-real.mjs';
+      export async function runBunGroup() { throw new Error('probe worker crash'); }
+    `);
+
+    const output = join(dir, 'crashed.json');
+    const running = launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
+      BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: '',
+    });
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      const result = await Promise.race([
+        running.completed,
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('runner did not settle after every base worker crashed')), 10_000);
+        }),
+      ]);
+      expect(result.code, result.output).toBe(1);
+      expect(result.output).toContain('bun test: INCOMPLETE — 0/12 files ran');
+      expect(result.output).toContain('worker crashed: Error: probe worker crash');
+      const report = JSON.parse(readFileSync(output, 'utf8'));
+      expect(report.complete).toBe(false);
+      expect(report.plannedCount).toBe(12);
+      expect(report.files).toEqual([]);
+    } finally {
+      if (deadline) clearTimeout(deadline);
+      running.child.kill('SIGTERM');
+      await running.completed;
+    }
+  }, 20_000);
+
   it('runs every file once and keeps the serial-after boundary when extra lanes may open', async () => {
     // No explicit concurrency: the default lanes plus those the idle CPUs allow.
     const marker = (name: string) => `import { test } from 'bun:test';

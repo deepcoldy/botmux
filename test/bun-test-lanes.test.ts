@@ -65,6 +65,24 @@ describe('admission', () => {
     expect(first).toBe(true);
     expect(last).toBe(false);
   });
+
+  it('stop releases the watcher and blocked admissions even when work remains', async () => {
+    const sleepers: Array<() => void> = [];
+    const controller = createLaneController({
+      extraLanes: 1, openAt: 0.25, closeAt: 0.05,
+      read: () => ({ idle: 0, total: 0 }),
+      sleep: () => new Promise<void>(resolve => { sleepers.push(resolve); }),
+    });
+    const watching = controller.watch(() => true);
+    const admission = controller.admit(0, () => true);
+    expect(sleepers).toHaveLength(2);
+
+    controller.stop();
+    for (const wake of sleepers.splice(0)) wake();
+
+    await expect(watching).resolves.toBeUndefined();
+    await expect(admission).resolves.toBe(false);
+  });
 });
 
 describe('CPU affinity', () => {
