@@ -157,6 +157,8 @@ interface CotState {
   workerDisconnected?: boolean;
   /** A surviving native CLI owns the task; transport loss is not its terminal. */
   pausedForRestore?: boolean;
+  /** Exact final is between its visible write and durable settlement commit. */
+  finalSettlementInFlight?: number;
   /** Reasoning-node namespace already reserved by preceding worker segments. */
   nodeOffset?: number;
   reservedCount?: number;
@@ -205,14 +207,54 @@ export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkApp
 // cannot turn a committed success into an interruption. Never grants resume.
 export function stageAppCotCompletion(ds: DaemonSession, turn: { turnId: string; dispatchAttempt?: number }): void {
   const nativeSessionId = ds.session.cliSessionId;
-  if (!nativeSessionId || turn.dispatchAttempt === undefined || !canResumeCotMessage(ds)) return;
-  const receipt = { turnKey: turnKeyOf(turn), nativeSessionId, targetKey: cotTargetKey(ds.session) };
+  if (!nativeSessionId) return;
+  const turnKey = turnKeyOf(turn);
+  const current = states.get(ds);
+  const inMemoryRecovery = current?.turnKey === turnKey && current.recovery
+    && recoveryIdentityMatches(ds, current.recovery);
+  // A configuration change may revoke future resume while this exact final is
+  // committing. The existing recovery state/marker still proves display identity;
+  // completion only retires that display and never restores execution authority.
+  if (!inMemoryRecovery && !cotRecoveryMarkers(ds).some(rec => rec.turnKey === turnKey)
+    && !canResumeCotMessage(ds)) return;
+  const receipt = { turnKey, nativeSessionId, targetKey: cotTargetKey(ds.session) };
   ds.session.codexAppCotCompletions = [...(ds.session.codexAppCotCompletions ?? []), receipt].slice(-RECENT_COT_STATES_MAX);
 }
 
 function appCotCompleted(ds: Pick<DaemonSession, 'session' | 'larkAppId'>, key?: string): boolean {
   return !!key && !!ds.session.codexAppCotCompletions?.some(r => r.turnKey === key
     && r.nativeSessionId === ds.session.cliSessionId && r.targetKey === cotTargetKey(ds.session));
+}
+
+/** Consume a durable completion only after its session commit succeeds. An
+ * abort/shutdown may have paused the in-memory publisher before that commit. */
+function settleStagedAppCotCompletion(ds: DaemonSession, turn: { turnId: string; dispatchAttempt?: number }): void {
+  const turnKey = turnKeyOf(turn);
+  const state = states.get(ds);
+  if (!state?.pausedForRestore || state.turnKey !== turnKey || !state.recovery
+    || !recoveryIdentityMatches(ds, state.recovery) || !appCotCompleted(ds, turnKey)) return;
+  finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
+}
+
+/** Fence only the exact in-memory recovery state whose visible final is in
+ * flight. The counter is ephemeral; a process crash is already covered by the
+ * durable marker plus the atomically committed completion receipt. */
+export function trackAppCotFinalInFlight(ds: DaemonSession, turn: { turnId: string; dispatchAttempt?: number }): () => void {
+  const turnKey = turnKeyOf(turn);
+  const state = states.get(ds);
+  if (state?.turnKey !== turnKey || !state.recovery || !recoveryIdentityMatches(ds, state.recovery)) return () => {};
+  state.finalSettlementInFlight = (state.finalSettlementInFlight ?? 0) + 1;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = (state.finalSettlementInFlight ?? 1) - 1;
+    if (remaining > 0) state.finalSettlementInFlight = remaining;
+    else delete state.finalSettlementInFlight;
+    if (states.get(ds) !== state || remaining > 0 || !state.pausedForRestore) return;
+    if (appCotCompleted(ds, turnKey)) settleStagedAppCotCompletion(ds, turn);
+    else abortCotMessage(ds);
+  };
 }
 
 export function cotSweepDisposition(
@@ -2393,7 +2435,7 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
     finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
     return;
   }
-  if (state.recovery && cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey })) {
+  if (state.recovery && (state.finalSettlementInFlight || cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey }))) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);
     return;
@@ -2450,7 +2492,8 @@ export function abortCotMessage(ds: DaemonSession): void {
     finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
     return;
   }
-  if (!state.finishStatus && state.recovery && cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey })) {
+  if (!state.finishStatus && state.recovery
+    && (state.finalSettlementInFlight || cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey }))) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);
     return;

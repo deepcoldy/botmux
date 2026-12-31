@@ -117,6 +117,22 @@ describe('Codex App persistent progress', () => {
     expect(markers()).toEqual([]);
   });
 
+  it.each(['attemptless', 'resume-revoked'] as const)('commits legacy/revoked recovery success as done (%s)', async mode => {
+    const old = app();
+    if (mode === 'attemptless') old.session.codexAppDispatchLedger![0]!.dispatchAttempt = undefined;
+    const attempt = mode === 'attemptless' ? undefined : 2;
+    update(old, 'before', 'om_turn', attempt);
+    await settled(() => markers().includes('cot1.json'));
+    if (mode === 'resume-revoked') old.initConfig = { readIsolation: true };
+    old.session.codexAppDispatchLedger = [];
+    stageAppCotCompletion(old, { turnId: 'om_turn', dispatchAttempt: attempt });
+    expect(old.session.codexAppCotCompletions?.[0]?.turnKey).toBe(`om_turn|${attempt ?? ''}`);
+    abortCotMessage(old);
+    await settled(() => entities.get('cot1')?.status === 'done');
+    await settled(() => markers().length === 0);
+    expect(markers()).toEqual([]);
+  });
+
   it('retains committed success through a failed sweep and receipt eviction', async () => {
     const ds = app();
     update(ds, 'before', 'om_turn', 2);

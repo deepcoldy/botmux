@@ -616,6 +616,21 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.reply).not.toHaveBeenCalled();
   });
 
+  it('does not periodically repaint an unchanged old-runner card without a start clock', async () => {
+    const h = restoredApp('om_surviving');
+    h.bind({ startedAtMs: undefined });
+    h.note('still alive');
+    await advance(50);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    const before = JSON.stringify(vi.mocked(buildStreamingCard).mock.calls.at(-1));
+    const sessions = new Map([['session', h.ds]]);
+    expect(refreshElapsedCards(sessions, Date.now() + 30_000)).toBe(0);
+    expect(refreshElapsedCards(sessions, Date.now() + 60_000)).toBe(0);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(vi.mocked(buildStreamingCard).mock.calls.at(-1))).toBe(before);
+    expect(h.reply).not.toHaveBeenCalled();
+  });
+
   it('keeps silent recovery silent when there is no surviving App card or start timestamp', async () => {
     const h = restoredApp();
     h.bind({ startedAtMs: undefined });
