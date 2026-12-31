@@ -1,3 +1,4 @@
+import { isNativeTopicId } from './native-topic-id.js';
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import {
   beginPersonalCardPost,
@@ -98,7 +99,7 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
-  personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; reminder?: boolean; nativeP2p?: true; nativeGroup?: true };
+  personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; nativeP2p?: true; nativeGroup?: true };
   /** Pre-POST self-echo suppression for non-personalPost callers (e.g. native session-history owner send). */
   echo?: { chatIds?: readonly string[]; owner?: { openId?: string; unionId?: string }; required?: boolean };
   /** Configured signature; non-empty values add a final rich-post quote block. */
@@ -115,8 +116,6 @@ export interface OwnerPlatformSendInput {
   /** Whole-operation deadline, including lookups, grant and the provider POST. */
   totalTimeoutMs?: number;
   beforeGrant?(): void;
-  /** Optional tiered-access probe, after local size validation. */
-  checkCapabilities?(): Promise<void>;
   /** Optional post-platform-roster verification hook executed AFTER platform bot
    * mentions resolve and BEFORE beforeSend/POST. Throwing aborts with providerAttempted: false. */
   verifyBotMentions?(resolved: {
@@ -141,7 +140,7 @@ export interface OwnerPlatformSendDeps {
 }
 
 export type OwnerPlatformSendOutcome =
-  | { ok: true; messageId: string; openMessageId?: string; ownerAliasesRecorded?: true }
+  | { ok: true; threadId?: string; messageId: string; openMessageId?: string; ownerAliasesRecorded?: true }
   | { ok: false; code: string; providerAttempted: boolean; authorizeUrl?: string };
 
 /** Feishu bounds uuid to 50 bytes. Hashing also removes arbitrary caller text. */
@@ -789,7 +788,7 @@ async function sendOwnerTextViaPlatformInner(
   }
   const format = input.personalPost?.replyFormat;
   const rich = !input.plain && (format === 'card' || format === 'post');
-  const name = (rich && !mentions.length) || input.personalPost?.reminder ? getAllBots().find(b => b.config.larkAppId === input.bot.larkAppId)?.botName || 'bot' : undefined;
+  const name = rich && !mentions.length ? getAllBots().find(b => b.config.larkAppId === input.bot.larkAppId)?.botName || 'bot' : undefined;
   const contentParts = input.personalPost
     ? sanitizePersonalAnswer(input.text, input.ownerSendSignature,
       [input.owner?.openId, input.owner?.unionId, input.personalPost.senderOpenId].filter((id): id is string => !!id), name)
@@ -820,7 +819,6 @@ async function sendOwnerTextViaPlatformInner(
   const preflight = prepareRequest(mentions);
   if (!preflight.ok) return { ok: false, code: preflight.code, providerAttempted: false };
   const prepared = botMentions.length || needsSignatureBot ? undefined : preflight;
-  if (input.checkCapabilities) await input.checkCapabilities();
 
   // Identity lookups and authority revalidation live in the shared grant path,
   // which applies the exact scopes this request needs.
@@ -1004,7 +1002,7 @@ async function sendOwnerTextViaPlatformInner(
         if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
         try { outboxRollback = recordBody(request.body); }
         catch { return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false }; }
-      } else if (input.personalPost.reminder || input.personalPost.nativeP2p || input.personalPost.nativeGroup) {
+      } else if (input.personalPost.nativeP2p || input.personalPost.nativeGroup) {
         // A native poller can observe the provider message before its receipt
         // alias exists. Without the exact pre-POST body there is no safe way to
         // distinguish an answer from a new prompt, regardless of payload type.
@@ -1157,6 +1155,7 @@ async function sendOwnerTextViaPlatformInner(
     const openMessageId = data.open_message_id;
     const result = {
       ok: true as const, messageId: data.message_id,
+      ...(input.target.replyInThread && isNativeTopicId(data.thread_id) ? { threadId: data.thread_id } : {}),
       ...(typeof openMessageId === 'string' && /^om_[\w-]{1,251}$/.test(openMessageId) ? { openMessageId } : {}),
     };
     if (provenanceDataDir !== null && provenanceChats.length > 0) {

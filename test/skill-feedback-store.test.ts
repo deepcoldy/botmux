@@ -180,4 +180,43 @@ describe('SkillFeedbackStore', () => {
       .toThrow('feedback_callback_key_conflict');
     store.close();
   });
+
+  it('retains the footer chrome row tail when feedback is placed inline in botmux_reply_actions', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-feedback-'));
+    dirs.push(dataDir);
+    const store = await SkillFeedbackStore.open(dataDir);
+    const response = store.createResponse({ interactionId: 'int_inline', content: 'sensitive body' });
+    const inlineCard = {
+      schema: '2.0',
+      body: {
+        elements: [
+          { tag: 'markdown', content: 'sensitive body that must not be stored' },
+          { tag: 'hr' },
+          {
+            tag: 'column_set',
+            element_id: 'botmux_reply_actions',
+            flex_mode: 'stretch',
+            horizontal_spacing: 'small',
+            columns: [
+              { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', element_id: 'botmux_reply_footer', content: 'footer' }] },
+              { tag: 'column', width: 'auto', vertical_align: 'center', elements: [{ tag: 'column_set', element_id: 'botmux_feedback', columns: [] }] },
+            ],
+          },
+        ],
+      },
+    };
+    store.createDelivery({
+      responseId: response.responseId,
+      platform: 'lark',
+      platformAppId: 'app_inline',
+      platformMessageId: 'om_inline',
+      baseCard: inlineCard,
+    });
+    const stored = store.findDeliveryByPlatformMessage('lark', 'app_inline', 'om_inline');
+    expect(stored?.baseCard).toBeDefined();
+    expect(JSON.stringify(stored?.baseCard)).not.toContain('sensitive body');
+    expect((stored?.baseCard as any).body.elements).toHaveLength(1);
+    expect((stored?.baseCard as any).body.elements[0].element_id).toBe('botmux_reply_actions');
+    store.close();
+  });
 });

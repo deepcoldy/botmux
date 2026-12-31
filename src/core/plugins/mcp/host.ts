@@ -160,15 +160,12 @@ async function startSessionMcpGatewayHostLocked(
         readOnly: opts.readOnly,
         substituteSessionRead: opts.substituteSessionRead,
       });
-      let gatewayClose: Promise<void> | undefined;
-      const closeGateway = (): Promise<void> => {
-        gatewayClose ??= gateway.close()
-          .catch(reportError)
-          .finally(() => connectionClosers.delete(closeGateway));
-        return gatewayClose;
-      };
+      const closeGateway = (): Promise<void> => gateway.close().catch(reportError);
       connectionClosers.add(closeGateway);
-      socket.once('close', () => { void closeGateway(); });
+      socket.once('close', () => {
+        void gateway.closeAfterDetachedResults().catch(reportError)
+          .finally(() => connectionClosers.delete(closeGateway));
+      });
       await gateway.connect(new StdioServerTransport(socket, socket));
       socket.resume();
     })().catch((error) => {

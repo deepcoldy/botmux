@@ -1,14 +1,43 @@
 /** Cross-daemon completion of one Meego challenge: a late save failure must not
  * disappear when another process has already retired/replaced the challenge. */
+import './helpers/require-fenced-data-dir.js';
 import type { ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSyncTsEvalWithRepoImports, spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { meegoHomeFor } from '../src/services/bytedcli-home.js';
+import * as auth from '../src/services/meego-auth.js';
 
+const realSetTimeout = globalThis.setTimeout;
 const OPEN_ID = 'ou_cross_daemon_regression';
+
+const notificationRace = vi.hoisted(() => ({
+  lockPath: '',
+  generationPath: '',
+  onLockRelease: undefined as undefined | (() => void),
+  onGenerationRead: undefined as undefined | ((lockHeld: boolean) => void),
+}));
+
+vi.mock('node:fs', async importOriginal => {
+  const orig = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...orig,
+    readFileSync: (path: any, ...args: any[]) => {
+      try { return orig.readFileSync(path, ...args); }
+      finally {
+        if (String(path) === notificationRace.generationPath) {
+          notificationRace.onGenerationRead?.(orig.existsSync(notificationRace.lockPath));
+        }
+      }
+    },
+    unlinkSync: (path: any) => {
+      orig.unlinkSync(path);
+      if (String(path) === notificationRace.lockPath) notificationRace.onLockRelease?.();
+    },
+  };
+});
 
 function script(path: string, lines: string[]): void {
   writeFileSync(path, ['#!/bin/sh', ...lines, ''].join('\n'));
@@ -21,6 +50,12 @@ describe('Meego not-saved evidence across daemons', () => {
   const children = new Set<ChildProcess>();
 
   afterEach(() => {
+    notificationRace.lockPath = '';
+    notificationRace.generationPath = '';
+    notificationRace.onLockRelease = undefined;
+    notificationRace.onGenerationRead = undefined;
+    auth.stopAllMeegoPollers();
+    vi.useRealTimers();
     for (const child of children) child.kill('SIGKILL');
     children.clear();
     process.env.PATH = savedPath;
@@ -56,14 +91,35 @@ describe('Meego not-saved evidence across daemons', () => {
     return JSON.parse(stdout.trim().split('\n').at(-1)!);
   }
 
+  function requestInNewDaemonSync(retryNotSaved = false): { state: string; authUrl?: string } {
+    const child = spawnSyncTsEvalWithRepoImports(requestSource, {
+      env: { ...process.env, PROBE_RETRY: retryNotSaved ? '1' : '' }, encoding: 'utf8', timeout: 15_000,
+    });
+    if (child.error) throw child.error;
+    if (child.status !== 0) throw new Error(`daemon worker exited ${child.status}: ${child.stderr}\n${child.stdout}`);
+    return JSON.parse(String(child.stdout).trim().split('\n').at(-1)!);
+  }
+
   beforeEach(() => {
+    notificationRace.lockPath = '';
+    notificationRace.generationPath = '';
+    notificationRace.onLockRelease = undefined;
+    notificationRace.onGenerationRead = undefined;
     dir = mkdtempSync(join(tmpdir(), 'botmux-meego-cross-daemon-'));
     savedPath = process.env.PATH;
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     script(join(bin, 'bytedcli'), [
       'case "$3 $4" in',
-      '  "status ") printf \'%s\\n\' \'{"status":"success","data":{"official_meegle_cli_authenticated":false}}\' ;;',
+      '  "status ")',
+      '    authenticated=false',
+      '    if [ -f "$STUB_DIR/hold-status" ] && [ "$PROBE_RETRY" != 1 ]; then',
+      '      : > "$STUB_DIR/checking-status"',
+      '      i=0; while [ -f "$STUB_DIR/hold-status" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done',
+      '    fi',
+      '    if [ -f "$STUB_DIR/authorized" ] && [ -z "$BYTEDCLI_MEEGO_TENANT" ]; then authenticated=true; fi',
+      '    if [ -f "$STUB_DIR/consume-authorized" ]; then rm -f "$STUB_DIR/authorized"; fi',
+      '    printf \'{"status":"success","data":{"official_meegle_cli_authenticated":%s}}\\n\' "$authenticated" ;;',
       '  "login --begin")',
       '    if [ -f "$STUB_DIR/begins" ]; then n=$(($(wc -c < "$STUB_DIR/begins") + 1)); else n=1; fi',
       '    printf x >> "$STUB_DIR/begins"',
@@ -75,7 +131,13 @@ describe('Meego not-saved evidence across daemons', () => {
       // A daemon that starts too late finds this challenge already replaced and never polls it.
       '        i=0; while [ -f "$STUB_DIR/wait-for-late" ] && [ ! -d "$STUB_DIR/late-complete" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done',
       '        first_result=$(cat "$STUB_DIR/first-result")',
+      '        if [ -f "$STUB_DIR/hold-complete" ]; then',
+      '          : > "$STUB_DIR/checking-complete"',
+      '          i=0; while [ -f "$STUB_DIR/hold-complete" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done',
+      '        fi',
       '        case "$first_result" in',
+      '          pending) printf \'%s\\n\' \'{"status":"error","error":{"code":"MEEGO_LOGIN_TIMEOUT"}}\' ;;',
+      '          error) printf \'%s\\n\' \'{"status":"error","error":{"code":"NETWORK"}}\' ;;',
       '          success) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"success"}}\' ;;',
       '          expired) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"expired"}}\' ;;',
       '        esac',
@@ -185,6 +247,258 @@ describe('Meego not-saved evidence across daemons', () => {
     expect(next.authUrl).toBe(fresh.authUrl);
     expect(next.authUrl).toContain('code=2');
     expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(2);
+  });
+
+  async function waitForProvider(step: 'complete' | 'status'): Promise<void> {
+    const checking = join(dir, 'checking-' + step);
+    const deadline = performance.now() + 15_000;
+    while (!existsSync(checking) && performance.now() < deadline) {
+      await new Promise(resolve => realSetTimeout(resolve, 20));
+    }
+    expect(existsSync(checking)).toBe(true);
+  }
+
+  it.each([
+    ['success', 'unchanged'],
+    ['success', 'stopped'],
+    ['success', 'retried'],
+    ['pending', 'retried'],
+    ['error', 'retried'],
+  ])('only reports a current login after a delayed poll (%s, %s)', { timeout: 30_000 }, async (outcome, mode) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const step = outcome === 'success' ? 'status' : 'complete';
+    const hold = join(dir, 'hold-' + step);
+    const authorized = join(dir, 'authorized');
+    const events: string[] = [];
+    const off = auth.onMeegoLoginCompleted(id => events.push(id));
+    const offFailure = auth.onMeegoLoginNotSaved(() => events.push('not_saved'));
+    try {
+      expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      writeFileSync(join(dir, 'first-result'), outcome);
+      writeFileSync(join(dir, 'race'), '1');
+      writeFileSync(hold, '1');
+      await vi.advanceTimersToNextTimerAsync();
+      await waitForProvider(step);
+      expect(events).toEqual([]);
+      if (mode === 'stopped') auth.stopMeegoPollersForUser(OPEN_ID);
+      const failedAt = Date.now();
+      if (mode === 'retried') {
+        // Start a real retry in another process, then place its terminal
+        // record on this clock so we can check both ends of the hold.
+        expect((await requestInNewDaemon(true)).authUrl).toContain('code=2');
+        const home = meegoHomeFor(OPEN_ID);
+        const path = join(home, '.botmux-meego-challenge');
+        const { token, generation } = JSON.parse(readFileSync(path, 'utf8'));
+        rmSync(path);
+        writeFileSync(join(home, '.botmux-meego-not-saved'), JSON.stringify({ at: failedAt, token, generation }), { mode: 0o600 });
+        await vi.advanceTimersByTimeAsync(12_000);
+      }
+      writeFileSync(authorized, '1');
+      rmSync(hold);
+      // Requests for the same user serialize across tenants. The other tenant
+      // waits for the poll to finish without producing its own completion.
+      expect((await auth.requestMeegoLogin(OPEN_ID, 'dcar')).state).toBe('link');
+      rmSync(authorized);
+      expect(events).toEqual(mode === 'unchanged' ? [OPEN_ID] : []);
+      if (mode === 'retried') {
+        expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('not_saved');
+        vi.setSystemTime(failedAt + auth.MEEGO_NOT_SAVED_HOLD_MS);
+        expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      }
+    } finally {
+      off();
+      offFailure();
+      rmSync(hold, { force: true });
+    }
+  });
+
+  it('does not publish an old authorized result after a replacement login', { timeout: 30_000 }, async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    const generationPath = join(home, '.botmux-meego-retry-generation');
+    const hold = join(dir, 'hold-status');
+    const events: number[] = [];
+    const off = auth.onMeegoLoginCompleted(() => {
+      events.push(existsSync(generationPath)
+        ? JSON.parse(readFileSync(generationPath, 'utf8')).generation
+        : 0);
+    });
+    let retry: { state: string; authUrl?: string } | undefined;
+    try {
+      expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      writeFileSync(join(dir, 'first-result'), 'success');
+      writeFileSync(join(dir, 'race'), '1');
+      writeFileSync(join(dir, 'authorized'), '1');
+      // Consume the authorized answer so the retry sees a missing login and
+      // actually creates its replacement link instead of returning ready.
+      writeFileSync(join(dir, 'consume-authorized'), '1');
+      writeFileSync(hold, '1');
+      await vi.advanceTimersToNextTimerAsync();
+      await waitForProvider('status');
+      notificationRace.lockPath = `${challengePath}.lock`;
+      notificationRace.onLockRelease = () => {
+        notificationRace.onLockRelease = undefined;
+        // The real lock has been released. If notification is outside the
+        // critical section, this retry overtakes it; otherwise it follows it.
+        retry = requestInNewDaemonSync(true);
+      };
+      rmSync(hold);
+      await auth.requestMeegoLogin(OPEN_ID, 'dcar');
+      expect(retry?.state).toBe('link');
+      expect(retry?.authUrl).toContain('code=2');
+      expect(events).toEqual([0]);
+    } finally {
+      off();
+      rmSync(hold, { force: true });
+    }
+  });
+
+  it('does not publish an old not-saved result after a replacement login', { timeout: 30_000 }, async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    const generationPath = join(home, '.botmux-meego-retry-generation');
+    const hold = join(dir, 'hold-status');
+    const events: number[] = [];
+    const off = auth.onMeegoLoginNotSaved(() => {
+      events.push(JSON.parse(readFileSync(generationPath, 'utf8')).generation);
+    });
+    let retry: { state: string; authUrl?: string } | undefined;
+    try {
+      expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      writeFileSync(generationPath, JSON.stringify({ generation: 0 }), { mode: 0o600 });
+      writeFileSync(join(dir, 'first-result'), 'success');
+      writeFileSync(join(dir, 'race'), '1');
+      writeFileSync(hold, '1');
+      await vi.advanceTimersToNextTimerAsync();
+      await waitForProvider('status');
+      notificationRace.lockPath = `${challengePath}.lock`;
+      notificationRace.generationPath = generationPath;
+      notificationRace.onLockRelease = () => {
+        notificationRace.onLockRelease = undefined;
+        // This release belongs to rememberNotSaved. Arm only the final read so
+        // the child never waits on a lock held by an earlier critical section.
+        notificationRace.onGenerationRead = lockHeld => {
+          notificationRace.onGenerationRead = undefined;
+          if (lockHeld) {
+            // A correct implementation notifies before this release. Defer the
+            // real retry until then rather than deadlocking the held lock.
+            notificationRace.onLockRelease = () => {
+              notificationRace.onLockRelease = undefined;
+              retry = requestInNewDaemonSync(true);
+            };
+          } else {
+            // The vulnerable implementation has already released the lock:
+            // overtake its subsequent reportNotSaved with a real new generation.
+            retry = requestInNewDaemonSync(true);
+          }
+        };
+      };
+      rmSync(hold);
+      await auth.requestMeegoLogin(OPEN_ID, 'dcar');
+      expect(retry?.state).toBe('link');
+      expect(retry?.authUrl).toContain('code=2');
+      expect(events).toEqual([0]);
+    } finally {
+      off();
+      rmSync(hold, { force: true });
+    }
+  });
+
+  it.each(['unchanged', 'retried', 'stopped'])('rechecks a missing challenge while a sibling reads back the login (%s)', { timeout: 45_000 }, async mode => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const home = meegoHomeFor(OPEN_ID);
+    const hold = join(dir, 'hold-status');
+    const checking = join(dir, 'checking-status');
+    const events: string[] = [];
+    const off = auth.onMeegoLoginNotSaved(id => events.push(id));
+    try {
+      expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      writeFileSync(join(dir, 'first-result'), 'success');
+      writeFileSync(join(dir, 'race'), '1');
+      writeFileSync(hold, '1');
+      const sibling = requestInNewDaemon();
+      // The sibling has removed the challenge but cannot publish its result
+      // until the fake provider is released. Run the watcher inside that gap.
+      await waitForProvider('status');
+      expect(existsSync(join(home, '.botmux-meego-challenge'))).toBe(false);
+      expect(existsSync(join(home, '.botmux-meego-not-saved'))).toBe(false);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(events).toEqual([]);
+      rmSync(hold);
+      expect((await sibling).state).toBe('not_saved');
+      // The sibling uses the real clock, which can be ahead on loaded hosts.
+      const marker = JSON.parse(readFileSync(join(home, '.botmux-meego-not-saved'), 'utf8'));
+      vi.setSystemTime(Math.max(Date.now(), marker.at));
+      rmSync(checking);
+      writeFileSync(hold, '1');
+      await vi.advanceTimersToNextTimerAsync();
+      await waitForProvider('status');
+      expect(readFileSync(join(dir, 'begins'), 'utf8')).toBe('x');
+      expect(existsSync(join(dir, 'late-complete'))).toBe(false);
+      if (mode === 'retried') {
+        // A human retry during the watcher's own status call supersedes this result.
+        expect((await requestInNewDaemon(true)).authUrl).toContain('code=2');
+        const fresh = JSON.parse(readFileSync(join(home, '.botmux-meego-challenge'), 'utf8'));
+        vi.setSystemTime(Math.max(Date.now(), fresh.createdAt));
+      } else if (mode === 'stopped') {
+        auth.stopMeegoPollersForUser(OPEN_ID);
+      }
+      rmSync(hold);
+      // A foreground request for this user runs after the watcher, so its
+      // return is a barrier even when no notification is expected.
+      rmSync(join(dir, 'race'));
+      const next = await auth.requestMeegoLogin(OPEN_ID);
+      expect(next.state).toBe(mode === 'retried' ? 'link' : 'not_saved');
+      expect(events).toEqual(mode === 'unchanged' ? [OPEN_ID] : []);
+      expect(readFileSync(join(dir, 'begins'), 'utf8')).toBe(mode === 'retried' ? 'xx' : 'x');
+    } finally {
+      off();
+      rmSync(hold, { force: true });
+    }
+  });
+
+  it('does not reconcile a terminal record from a newer generation for an old poller', { timeout: 30_000 }, async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    const generationPath = join(home, '.botmux-meego-retry-generation');
+    const notSavedPath = join(home, '.botmux-meego-not-saved');
+    const hold = join(dir, 'hold-status');
+    const checking = join(dir, 'checking-status');
+    const events: string[] = [];
+    const off = auth.onMeegoLoginNotSaved(id => events.push(id));
+    const waitForFile = async (path: string, timeoutMs: number): Promise<boolean> => {
+      const deadline = performance.now() + timeoutMs;
+      while (!existsSync(path) && performance.now() < deadline) {
+        await new Promise(resolve => realSetTimeout(resolve, 20));
+      }
+      return existsSync(path);
+    };
+    try {
+      expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      const token = JSON.parse(readFileSync(challengePath, 'utf8')).token as string;
+      // A generation advance in another process can remove the challenge while a
+      // current-generation terminal record for this token is already durable.
+      writeFileSync(generationPath, JSON.stringify({ generation: 1 }), { mode: 0o600 });
+      rmSync(challengePath, { force: true });
+      writeFileSync(notSavedPath, JSON.stringify({ at: Date.now(), token, generation: 1 }), { mode: 0o600 });
+      writeFileSync(hold, '1');
+      await vi.advanceTimersByTimeAsync(3_000);
+      const reachedStatus = await waitForFile(checking, 3_000);
+      if (reachedStatus) {
+        rmSync(hold, { force: true });
+        const deadline = performance.now() + 5_000;
+        while (events.length === 0 && performance.now() < deadline) {
+          await new Promise(resolve => realSetTimeout(resolve, 20));
+        }
+      }
+      expect(events).toEqual([]);
+    } finally {
+      off();
+      rmSync(hold, { force: true });
+    }
   });
 
   it('reconciles a sibling daemon\'s terminal after the local challenge disappears', { timeout: 30_000 }, async () => {

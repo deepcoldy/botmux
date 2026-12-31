@@ -1341,7 +1341,7 @@ describe('a topic whose session a person rotated away (real route)', () => {
 
 describe('public conversation at the model boundary', () => {
   function enable() {
-    Object.assign(getBot(APP).config, { cliId: 'codex-app', env: { BOTMUX_PUBLIC_CONVERSATION: '1' } });
+    Object.assign(getBot(APP).config, { cliId: 'codex-app', codexAppPublicConversation: true });
     vi.spyOn(substituteRuntime, 'resolveEffectiveSubstituteMode').mockReturnValue({
       enabled: true, targets: [], personalSubstitute: { transport: 'platform' },
     } as any);
@@ -1384,7 +1384,7 @@ describe('public conversation at the model boundary', () => {
   it.each(['read', 'registration', 'revoked', 'read-timeout', 'registration-timeout'])('rechecks history when another owner wins (%s)', async timing => {
     const read = enable();
     const registerWinner = () => {
-      if (timing === 'revoked') getBot(APP).config.env = {};
+      if (timing === 'revoked') getBot(APP).config.codexAppPublicConversation = false;
       const session = { ...closedRow(), sessionId: 'winner', status: 'active', cliId: 'codex-app', closedAt: undefined };
       activeSessions.set(sessionKey(ROOT, APP), {
         session, worker: null, workerPort: null, workerToken: null, larkAppId: APP, chatId: CHAT,

@@ -564,6 +564,14 @@ export interface ImUserBridgeInboundMention extends ImUserBridgeInboundIdentity 
   isSelf?: boolean;
 }
 
+export interface ImUserBridgeQuotedMessageContext {
+  messageId: string;
+  chatId: string;
+  text: string;
+  senderOpenId?: string;
+  senderName?: string;
+}
+
 export interface ImUserBridgeInboundMessage {
   /** True for a relay/forward, irrespective of its rendered body. */
   forwarded?: boolean;
@@ -587,7 +595,16 @@ export interface ImUserBridgeInboundMessage {
   isExternal: boolean;
   rootMessageId?: string;
   parentMessageId?: string;
+  /** Host-only visible quote ID preserved before native topic-root routing
+   * normalization. Generic plugin wire deliberately drops this field. */
+  nativeQuotedMessageId?: string;
+  /** Internal native user-token, same-chat quote summary. Generic plugin wire
+   * deliberately drops this field; only the host poller may attach it. */
+  quotedMessage?: ImUserBridgeQuotedMessageContext;
   threadId?: string;
+  /** Internal native-poller proof that this message is the verified topic root.
+   * Generic bridge wire and Bot WS events never supply this marker. */
+  nativeTopicRoot?: true;
   sender: ImUserBridgeInboundSender;
   mentions: ImUserBridgeInboundMention[];
   text: string;
@@ -638,6 +655,23 @@ export interface ImUserBridgePluginErrorBody {
   ok: false;
   code: string;
   message: string;
+  retryAfterMs?: number;
+}
+
+export const PLUGIN_IM_USER_BRIDGE_MAX_RETRY_AFTER_MS = 300_000;
+
+export class ImUserBridgePollError extends Error {
+  readonly code: string;
+  readonly status?: number;
+  readonly retryAfterMs?: number;
+
+  constructor(code: string, options: { status?: number; retryAfterMs?: number } = {}) {
+    super(code);
+    this.name = 'ImUserBridgePollError';
+    this.code = code;
+    if (options.status !== undefined) this.status = options.status;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
+  }
 }
 
 const ATTACHMENT_NAME_UNSAFE_RE = /[\u0000-\u001f\u007f/\\:]/;
@@ -1277,6 +1311,42 @@ export function parseImUserBridgeReactResponse(raw: unknown, secrets: readonly s
   return { ok: true, reactionId: raw.reactionId };
 }
 
+function clampRetryAfterMs(ms: number): number {
+  return Math.min(PLUGIN_IM_USER_BRIDGE_MAX_RETRY_AFTER_MS, Math.max(0, Math.ceil(ms)));
+}
+
+/** Parse bounded retry delay (`0..300_000` ms) from error JSON `retryAfterMs`
+ * (preferred) or HTTP `Retry-After` header (delta-seconds or HTTP-date). */
+export function parseImUserBridgeRetryAfterMs(
+  rawBody: unknown,
+  retryAfterHeader?: string | null,
+  nowMs: number = Date.now(),
+): number | undefined {
+  if (isPlainObject(rawBody)) {
+    const rawDelay = rawBody.retryAfterMs;
+    if (typeof rawDelay === 'number' && Number.isFinite(rawDelay) && rawDelay >= 0) {
+      return clampRetryAfterMs(rawDelay);
+    }
+  }
+  if (typeof retryAfterHeader === 'string') {
+    const trimmed = retryAfterHeader.trim();
+    if (trimmed) {
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const seconds = Number(trimmed);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+          return clampRetryAfterMs(seconds * 1_000);
+        }
+      } else {
+        const targetMs = Date.parse(trimmed);
+        if (Number.isFinite(targetMs)) {
+          return clampRetryAfterMs(targetMs - nowMs);
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 export function parseImUserBridgeErrorBody(
   raw: unknown,
   fallbackCode: string,
@@ -1290,7 +1360,13 @@ export function parseImUserBridgeErrorBody(
       && sanitizeBridgeText(rawCode, 80, secretsToRedact) === rawCode;
     const code = codeSafe ? rawCode : fallbackCode;
     const message = sanitizeBridgeText(raw.message, 256, secretsToRedact) ?? fallbackMessage;
-    return { ok: false, code, message };
+    const retryAfterMs = parseImUserBridgeRetryAfterMs(raw);
+    return {
+      ok: false,
+      code,
+      message,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
   }
   return { ok: false, code: fallbackCode, message: fallbackMessage };
 }

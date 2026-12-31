@@ -200,7 +200,7 @@ All boolean fields must be real booleans: `"true"` or `1` is a 400.
 
 About `model` / `reasoningEffort`:
 
-- Only these CLIs honor them: Codex, Codex App, TraeX, Remote Runner, Grok, Claude Code, Kimi, ZCode. Other CLIs ignore both fields.
+- Only these CLIs honor them: Codex, Codex App, TraeX, Remote Runner, Grok, Claude Code, Kimi, ZCode, Antigravity. Other CLIs ignore both fields.
 - **Only for newly created sessions**: a turn appended to an existing session doesn't change the model.
 - `reasoningEffort` is checked against the CLI/model; a level that's clearly unsupported returns 400.
 - `model` only applies to this run and isn't saved on the session; after a daemon restart the bot's configured model is used. `reasoningEffort` is saved with the session.

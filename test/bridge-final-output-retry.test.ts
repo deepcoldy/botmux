@@ -632,6 +632,59 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(policy.ownerSendSignature).toContain('{{model}}');
   });
 
+  it.each(['delivered', 'failed'] as const)('uses the original personal reply turn for synthetic final output and closes a working card: %s', async outcome => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = ds.session.scope = 'chat';
+    ds.currentTurnId = 'turn-1';
+    ds.lastScreenStatus = 'working';
+    ds.streamCardId = 'om_owner_card';
+    ds.streamCardNonce = 'owner-nonce';
+    ds.session.ownerDmStreamCard = {
+      messageId: 'om_owner_card', turnId: 'turn-1', ownerOpenId: 'ou_owner', nonce: 'owner-nonce',
+    };
+    ds.session.replyTargets = {
+      'turn-1': {
+        rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true,
+        substituteOwnerPolicy: {
+          personal: true,
+          personalOwner: { openId: 'ou_owner' },
+          ownerDmCard: { chatType: 'group', chatName: 'Example Group', senderName: 'Example Sender', questionSummary: 'Private question' },
+        },
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    if (outcome === 'delivered') substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner' });
+    else substituteOwnerMocks.send.mockRejectedValue(new substituteOwnerMocks.SubstituteOwnerSendError('owner_not_authorized'));
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    updateMessageMock.mockClear();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+
+    deliver(ds, {
+      ...finalOutputMsg(),
+      turnId: 'late-recovery-synthetic',
+      replyTurnId: 'turn-1',
+      lastUuid: 'late-recovery-synthetic',
+    }, 'tag', 0);
+    await vi.runAllTimersAsync();
+
+    expect(updateMessageMock).toHaveBeenCalledWith('app_test', 'om_owner_card', '{}', expect.anything());
+    const calls = vi.mocked(buildStreamingCard).mock.calls;
+    expect(calls.at(-1)?.[5]).toBe('idle');
+    expect(calls.at(-1)?.[19]).toMatchObject({
+      ownerDelivery: {
+        status: outcome,
+        ...(outcome === 'failed' ? { reason: 'owner_not_authorized' } : {}),
+      },
+    });
+    expect(calls.at(-1)?.[0]).toMatchObject({
+      personalSubstituteOwnerDm: {
+        chatType: 'group', chatName: 'Example Group', senderName: 'Example Sender', questionSummary: 'Private question',
+      },
+    });
+    expect(ds.session.replyTargets['turn-1']!.ownerDmCardSettlement).toBeUndefined();
+  });
+
   it('applies the local-address outbound policy to substitute owner text', async () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
@@ -3435,6 +3488,24 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         baseCard: expect.objectContaining({ schema: '2.0' }),
       });
     });
+  });
+
+  it('degrades footer feedback through daemon final_output when capability checking fails', async () => {
+    const sessionReply = vi.fn(async () => 'om_footer_capability');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.session.ownerOpenId = 'ou_requester';
+    ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+    mkdirSync(join(config.session.dataDir, 'botmux-feedback.sqlite'));
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+
+    __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+    const card = JSON.parse(String(sessionReply.mock.calls[0][1]));
+    const feedback = card.body.elements.find((element: any) => element.element_id === 'botmux_feedback');
+    expect(feedback).toBeDefined();
+    expect(feedback.columns[0].elements[0].size).toBeUndefined();
   });
 
   it('uses the worker-start feedback policy snapshot after live config is disabled', async () => {

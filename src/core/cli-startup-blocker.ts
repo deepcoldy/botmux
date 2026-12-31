@@ -142,6 +142,19 @@ const RULES: readonly StartupBlockerRule[] = [
     all: [dialogLine('Select login method:'), dialogLine('Claude account with subscription')],
   },
   {
+    // Antigravity agy 1.6.6 (captured with expired credentials / network
+    // failure): the startup sign-in page shares "Select login method:" with
+    // Claude, so the CLI id plus agy's own title/options disambiguate it.
+    rule: 'antigravity-login',
+    kind: 'login',
+    cliIds: ['antigravity'],
+    all: [
+      /(?:Welcome to the Antigravity CLI\.|currently not signed in\.)/,
+      dialogLine('Select login method:'),
+      /^[ \t│┃]*(?:[❯›●○◉>][ \t]*)?(?:\d+[.)][ \t]*)?(?:Continue with Google|Use enterprise SSO)[ \t]*$/m,
+    ],
+  },
+  {
     // Codex 0.162 (binary strings).
     rule: 'codex-sign-in',
     kind: 'login',

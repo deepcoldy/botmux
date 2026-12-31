@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 import {
   DISPATCH_LAUNCH_ID_RE,
   parseDispatchLaunchAdmissionReceipt,
@@ -163,9 +164,18 @@ export function createDispatchLaunchAdmissionStore(input: {
       for (const path of [directory, defaultsDirectory, directDirectory].flatMap(dir => existsSync(dir)
         ? readdirSync(dir).sort().map(name => join(dir, name)) : [])) {
         if (!path.endsWith('.json')) continue;
-        const receipt = readReceipt(path);
-        if (!receipt) continue;
-        assertOwner(receipt);
+        let receipt: DispatchLaunchAdmissionReceiptV1 | undefined;
+        try {
+          receipt = readReceipt(path);
+          if (!receipt) continue;
+          assertOwner(receipt);
+        } catch (error) {
+          logger.warn(
+            `[dispatch-launch-admission] skipping corrupt/unreadable receipt ${path}: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
         if (receipt.state === 'authorized') receipts.push(receipt);
       }
       return receipts;

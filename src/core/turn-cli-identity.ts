@@ -164,6 +164,9 @@ export interface PublishTurnIdentityArgs {
    *  before each personal-identity write. If the publication becomes invalid,
    *  only snapshots still owned by this call are removed, never a newer write. */
   validateBeforeWrite?: () => boolean;
+  /** The turn itself was dropped before submission: write nothing at all, not
+   *  even a refusal, so a newer turn's snapshot stays as it is. */
+  abandoned?: () => boolean;
   /** Synchronous post-publication validation/persistence. `revoked=true` runs
    *  after this call's owner-scoped rollback and may report its own failure;
    *  otherwise a throw rolls back this call's snapshots and active-turn pin. */
@@ -229,6 +232,7 @@ function recordPublicationWrite(
 function publicationCanWrite(
   args: PublishTurnIdentityArgs & { publicationOwner?: PublicationOwner },
 ): boolean {
+  if (args.abandoned?.()) return false;
   const owner = args.publicationOwner;
   if (!owner || !args.turnId) return true;
   return activeTurnPublicationOwners.get(activeTurnOwnerKey(args.sessionDataDir, args.sessionId, args.turnId)) === owner.id;

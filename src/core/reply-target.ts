@@ -1,6 +1,6 @@
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import type { DaemonSession } from './types.js';
-import type { FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, ReplyTargetsPrunedRecord, Session, TurnParticipant } from '../types.js';
+import type { CodexAppDeliverySink, FrozenSessionReplyContext, FrozenSessionReplyTarget, LarkMention, ReplyTargetEntry, ReplyTargetsPrunedRecord, Session, TurnParticipant } from '../types.js';
 import { clearStreamingCardPostSlots } from './streaming-card-post-slot.js';
 
 /** Merge participants by open_id, keeping the richest label (a later entry can
@@ -327,13 +327,34 @@ export function normalizeBackgroundTaskPins(turnIds: unknown): string[] | undefi
  *  task the current worker still reports as running. All three replyTargets
  *  writers prune through this set. */
 export function replyTargetPinnedTurnIds(
-  ds: Pick<DaemonSession, 'session' | 'backgroundTaskPinnedTurnIds'> & {
+  ds: Pick<
+    DaemonSession,
+    'session' | 'backgroundTaskPinnedTurnIds' | 'acceptedInputTurns' | 'settledInputTurns'
+  > & {
     managedTurnOrigin?: { turnId?: string };
+    pendingAckReactions?: DaemonSession['pendingAckReactions'];
   },
 ): Set<string> {
   const pinned = cronPinnedTurnIds(ds.session.cronTaskReplyAnchors);
   for (const turnId of Object.keys(ds.session.scheduledWaitTurns ?? {})) pinned.add(turnId);
   for (const turnId of ds.backgroundTaskPinnedTurnIds ?? []) pinned.add(turnId);
+  // Live and just-settled input turns can still be asked for their destination
+  // by `thinking_superseded` / terminal settlement. Keep their routing records
+  // past the 32/256 count windows so destination checks never mistake a pruned
+  // topic anchor for a target-less chat-default trigger. Map keys are
+  // `turnId\0dispatchAttempt`; accepted entries also carry `.turnId`.
+  for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+    if (entry?.turnId) pinned.add(entry.turnId);
+  }
+  for (const key of ds.settledInputTurns?.keys() ?? []) {
+    pinned.add(key.split('\0', 1)[0]!);
+  }
+  for (const ack of ds.pendingAckReactions ?? []) pinned.add(ack.turnId ?? ack.messageId);
+  for (const [turnId, entry] of Object.entries(ds.session.replyTargets ?? {})) {
+    // An unsettled owner-DM close receipt is a live write, not history. ACK
+    // cleanup removes it from this pin set on the next ordinary prune.
+    if (entry.ownerDmCardSettlement) pinned.add(turnId);
+  }
   if (ds.managedTurnOrigin?.turnId) pinned.add(ds.managedTurnOrigin.turnId);
   return pinned;
 }
@@ -737,6 +758,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
   });
   const prior = pickTurnReplyTarget(ds.session, sourceTurnId);
   const context = frozenReplyContextForTurn(ds, sourceTurnId);
+  const pinned = replyTargetPinnedTurnIds(ds);
   ds.session.turnReplyContexts = { ...ds.session.turnReplyContexts,
     [turnId]: { target: structuredClone(context.target),
       ...(context.quoteTargetId ? { quoteTargetId: context.quoteTargetId } : {}) } };
@@ -755,7 +777,7 @@ export function inheritTurnReplyRouting(ds: DaemonSession, sourceTurnId: string 
     } : {}),
     updatedAt: new Date().toISOString(),
   } };
-  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
+  commitReplyTargetPrune(ds.session, targets, pinned);
   ds.session.replyTargets = targets;
   return () => { Object.assign(ds.session, previous); };
 }
@@ -847,13 +869,20 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; substituteReplyAsOwner?: boolean; substituteOwnerPolicy?: import('../types.js').SubstituteOwnerTurnPolicy; senderOpenId?: string; senderIsBot?: boolean; senderAppId?: string; senderUnionId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; deliverySink?: CodexAppDeliverySink; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
   // for THIS turn's Codex App dispatch (steer/queued/opening). Independent of the
   // mention-back participant record below; both are written per turn.
-  const planned = opts?.substituteOwnerPolicy?.personalBridge?.source?.replyTarget;
+  const source = opts?.substituteOwnerPolicy?.personalBridge?.source;
+  const planned = source?.replyTarget;
+  if (source?.nativeP2p && planned && ds.scope === 'chat') {
+    // Persist the same DM placement in the legacy fallback slots as in the
+    // exact turn context, independent of the group quote preference.
+    replyRootId = planned.mode === 'plain' ? undefined : planned.rootMessageId;
+    opts = { ...opts, quoteOnly: planned.mode === 'quote' };
+  }
   const exactTarget = planned ? { ...planned } : resolveInboundReplyTarget({
     scope: ds.scope,
     chatId: ds.chatId,
@@ -862,6 +891,7 @@ export function beginReplyTargetTurn(
     quoteOnly: opts?.quoteOnly,
   });
   const exactContexts = { ...(ds.session.turnReplyContexts ?? {}) };
+  const priorReplyContext = exactContexts[turnId];
   // Re-insertion keeps the newest turn at the end for deterministic bounding.
   delete exactContexts[turnId];
   const normalizedSenderOpenId = typeof opts?.senderOpenId === 'string' && opts.senderOpenId.trim()
@@ -898,8 +928,27 @@ export function beginReplyTargetTurn(
     && (!opts?.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
       || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew),
   );
+  const deliverySink: CodexAppDeliverySink = opts?.deliverySink
+    ?? (ds.pendingWaitPromises?.has(turnId)
+      ? 'http_wait'
+      : ds.asyncTriggerResults?.has(turnId)
+        ? 'http_async'
+        : ds.suppressedFinalOutputTurns?.has(turnId)
+          ? 'suppressed'
+          : 'lark');
   exactContexts[turnId] = {
     target: exactTarget,
+    deliverySink,
+    ...(priorReplyContext?.deliverySink === deliverySink
+      && priorReplyContext.deliverySinkAttempt !== undefined
+      ? { deliverySinkAttempt: priorReplyContext.deliverySinkAttempt }
+      : {}),
+    ...(priorReplyContext?.deliverySinkByAttempt
+      ? { deliverySinkByAttempt: structuredClone(priorReplyContext.deliverySinkByAttempt) }
+      : {}),
+    ...(priorReplyContext?.deliverySinkOrder
+      ? { deliverySinkOrder: [...priorReplyContext.deliverySinkOrder] }
+      : {}),
     ...(freezeRequesterIdentity
       ? {
           ...(normalizedSenderOpenId ? { requesterOpenId: normalizedSenderOpenId } : {}),
@@ -939,6 +988,7 @@ export function beginReplyTargetTurn(
     exactContexts[turnId],
     opts?.noAnswerRequired ? { noAnswerRequired: true } : undefined,
   );
+  const pinnedTurnIds = replyTargetPinnedTurnIds(ds);
   const overflow = Object.keys(exactContexts).length - TURN_REPLY_CONTEXTS_MAX;
   if (overflow > 0) {
     for (const staleTurnId of Object.keys(exactContexts).slice(0, overflow)) {
@@ -965,7 +1015,7 @@ export function beginReplyTargetTurn(
     ...(opts?.participantsIncomplete ? { participantsIncomplete: true } : {}),
     ...(opts?.crossChatOrigin ? { crossChatOrigin: opts.crossChatOrigin } : {}),
   };
-  commitReplyTargetPrune(ds.session, targets, replyTargetPinnedTurnIds(ds));
+  commitReplyTargetPrune(ds.session, targets, pinnedTurnIds);
   ds.session.replyTargets = targets;
 
   if (ds.scope !== 'chat' || (opts?.synthetic && !opts?.registerSharedTopic)) return;
@@ -1149,6 +1199,20 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
     for (const [turnId, context] of Object.entries(ds.session.turnReplyContexts)) {
       contexts[turnId] = {
         target,
+        ...(context.deliverySink
+          ? {
+              deliverySink: context.deliverySink,
+              ...(context.deliverySinkAttempt !== undefined
+                ? { deliverySinkAttempt: context.deliverySinkAttempt }
+                : {}),
+            }
+          : {}),
+        ...(context.deliverySinkByAttempt
+          ? { deliverySinkByAttempt: structuredClone(context.deliverySinkByAttempt) }
+          : {}),
+        ...(context.deliverySinkOrder
+          ? { deliverySinkOrder: [...context.deliverySinkOrder] }
+          : {}),
         ...(context.replyTargetSenderOpenId
           ? { replyTargetSenderOpenId: context.replyTargetSenderOpenId }
           : {}),

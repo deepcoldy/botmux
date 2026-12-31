@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { promises as fsp, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 });
 
 import * as registry from '../src/bot-registry.js';
+import { setDurableConfigCoordinator } from '../src/services/durable-config-mutation.js';
+import type { DurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
 import * as store from '../src/services/substitute-mode-store.js';
 import { migratePersonalSubstitute } from '../src/services/personal-substitute-migration.js';
 import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
@@ -316,6 +318,69 @@ describe('substitute-mode store', () => {
     reloaded.registry.loadBotConfigs().forEach(c => reloaded.registry.registerBot(c));
     expect(reloaded.registry.getBot('app_default').config.substituteMode)
       .toEqual({ enabled: true, disclosure: 'prefix', targets: legacy.targets });
+  });
+
+  it('revokes public history on the current bot even if it re-registers during the write', async () => {
+    writeConfig({ cliId: 'codex-app', codexAppPublicConversation: true });
+    const reload = () => registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    reload();
+    const rename = fsp.rename.bind(fsp);
+    const spy = vi.spyOn(fsp, 'rename').mockImplementationOnce(async (from, to) => {
+      reload();
+      return rename(from, to);
+    });
+    try {
+      const result = await store.updateBotSubstituteMode('app_default', { codexAppPublicConversation: false });
+      expect(result.ok).toBe(true);
+      expect(readConfig().codexAppPublicConversation).toBeUndefined();
+      expect(registry.getBot('app_default').config.codexAppPublicConversation).not.toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps public history revoked if coordination fails after the file commit', async () => {
+    writeConfig({ cliId: 'codex-app', codexAppPublicConversation: true });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    setDurableConfigCoordinator({
+      async run({ mutation, path }) {
+        await mutation(path);
+        throw new Error('post-commit failure');
+      },
+    } as DurableConfigCoordinator);
+    try {
+      await expect(store.updateBotSubstituteMode('app_default', { codexAppPublicConversation: false }))
+        .rejects.toThrow('post-commit failure');
+      expect(readConfig().codexAppPublicConversation).toBeUndefined();
+      expect(registry.getBot('app_default').config.codexAppPublicConversation).not.toBe(true);
+    } finally {
+      setDurableConfigCoordinator(undefined);
+    }
+  });
+
+  it('persists explicit public history consent per bot and preserves it across older saves', async () => {
+    writeConfig({ cliId: 'codex-app' });
+    const load = async () => {
+      const { registry } = await freshModules();
+      registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+      return registry.getBot('app_default').config;
+    };
+    const current = await load();
+    const save = (opts: object) => store.updateBotSubstituteMode('app_default', { enabled: false, targets: [], ...opts });
+    expect(current.codexAppPublicConversation).not.toBe(true);
+    expect((await save({ codexAppPublicConversation: 'true' })).ok).toBe(false);
+    expect(readConfig().codexAppPublicConversation).toBeUndefined();
+    expect((await save({ codexAppPublicConversation: true })).ok).toBe(true);
+    expect(current.codexAppPublicConversation).toBe(true);
+    await save({ substituteTopicSessions: true });
+    expect(readConfig().codexAppPublicConversation).toBe(true);
+    const reloaded = await load();
+    expect(reloaded.codexAppPublicConversation).toBe(true);
+    await save({ codexAppPublicConversation: false });
+    expect(reloaded.codexAppPublicConversation).not.toBe(true);
+    expect(readConfig().codexAppPublicConversation).toBeUndefined();
+    expect(readConfig().substituteTopicSessions).toBe(true);
+    expect((await load()).codexAppPublicConversation).not.toBe(true);
   });
 
   it('preserves substitute steer across older clients and clears it independently', async () => {

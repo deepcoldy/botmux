@@ -1213,14 +1213,16 @@ function gate(over: Partial<AutoCompactEligibilitySnapshot> = {}): AutoCompactEl
 }
 
 describe('idle auto-compact with long-running background tasks', () => {
-  it('a watcher shell running for hours does not hold it back; the threshold gate still waits for it', () => {
+  it('a watcher shell running for hours does not hold it back; neither does the threshold gate', () => {
     // A CI / release watcher launched with run_in_background: the main turn
     // ended, the worker reports backgroundTasks on every frame.
     const ds = makeDs('bg000001', { enabled: true });
     edge(ds, 'idle', T0);
     const watching = gate({ backgroundTaskCount: 2 });
     const h = harness({ blockers: () => autoCompactBlockers(watching) });
-    expect(isAutoCompactEligible(watching)).toBe(false);
+    // The threshold compact tolerates the same exclusion: /compact rewrites
+    // the conversation, the watcher keeps running in the CLI process.
+    expect(isAutoCompactEligible(watching)).toBe(true);
     expect(h.sweepAt([ds], T0 + 54 * MIN)).toBe(0);
     expect(h.sweepAt([ds], T0 + 55 * MIN)).toBe(1);
   });
@@ -1738,6 +1740,19 @@ describe('a session woken by a Lark message after an idle suspend', () => {
     const h = harness();
     expect(h.sweepAt([ds], r + 50_000 + 19 * MIN)).toBe(0);
     expect(h.sweepAt([ds], r + 50_000 + 20 * MIN)).toBe(1);
+  });
+
+  it('clears the previous turn owner-DM delivery so it cannot relabel the new card', () => {
+    const ds = suspended('c01d0007');
+    ds.personalOwnerDmDelivery = {
+      turnId: 'om_old_dm_turn',
+      status: 'delivered',
+      ownerOpenId: 'ou_owner',
+      cardId: 'om_old_dm_card',
+    };
+    noteReforkTurnStarted(ds, 'om_cold_resume', vi.fn(), T0 + 120 * MIN);
+    expect(ds.personalOwnerDmDelivery).toBeUndefined();
+    expect(ds.currentTurnId).toBe('om_cold_resume');
   });
 
   it('also when the daemon sees no idle between the CLI becoming ready and the turn', () => {

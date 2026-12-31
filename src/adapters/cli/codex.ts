@@ -626,8 +626,8 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
 
     /** Import path: scan the rollout files under `<CODEX_HOME>/sessions` for
      *  resumable sessions (session_meta carries the resume id + cwd). */
-    listResumableSessions({ limit, exclude }) {
-      return discoverRolloutSessions(join(dataHome(), 'sessions'), limit, exclude);
+    listResumableSessions({ limit, exclude, targetId }) {
+      return discoverRolloutSessions(join(dataHome(), 'sessions'), limit, exclude, { targetId });
     },
 
     writeInputDefersPreparation: true,

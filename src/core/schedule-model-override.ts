@@ -15,7 +15,40 @@
 import type { CliId } from '../adapters/cli/types.js';
 import { cliModelSupportsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import type { ScheduleReasoningEffort } from '../services/schedule-store.js';
+import type { GroupDefaultModels } from './group-default-models.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
+import { resolveGroupAwareDefaultModel } from './session-model.js';
+
+export interface ScheduleModelOverrideTarget {
+  chatId?: string;
+  scope: 'thread' | 'chat';
+  chatType: 'group' | 'p2p';
+  groupDefaultModelsSnapshot?: GroupDefaultModels | null;
+  /** Exact launch model resolved by the caller from the real session (group
+   *  defaults plus launch-time routes such as Codex defaultTasks). Present —
+   *  even when undefined — wins over the group-default lookup. */
+  launchModel?: string;
+}
+
+export type ScheduleModelOverrideBotConfig = {
+  cliId?: CliId;
+  model?: string;
+  groupDefaultModels?: Record<string, GroupDefaultModels>;
+};
+
+/** Default models that an effort-only override can actually launch with. A
+ * multi-chat task must be valid for EVERY independently-created target session. */
+export function resolveScheduleDefaultModels(
+  botCfg: ScheduleModelOverrideBotConfig | undefined,
+  targets?: readonly ScheduleModelOverrideTarget[],
+): Array<string | undefined> {
+  const effectiveTargets = targets?.length ? targets : [undefined];
+  return [...new Set(effectiveTargets.map(target => {
+    if (!target) return botCfg?.model;
+    if (Object.prototype.hasOwnProperty.call(target, 'launchModel')) return target.launchModel;
+    return resolveGroupAwareDefaultModel(botCfg, target, botCfg?.cliId, botCfg?.model);
+  }))];
+}
 
 export interface ScheduleModelOverride {
   /** Feeds DaemonSession.spawnModelOverride — absent means "bot's model". */
@@ -35,7 +68,8 @@ export interface ScheduleModelOverride {
  */
 export function resolveScheduleModelOverride(
   task: { model?: string; reasoningEffort?: ScheduleReasoningEffort },
-  botCfg: { cliId?: CliId; model?: string },
+  botCfg: ScheduleModelOverrideBotConfig,
+  targets?: readonly ScheduleModelOverrideTarget[],
 ): ScheduleModelOverride {
   const model = task.model?.trim() || undefined;
   const requestedEffort = task.reasoningEffort;
@@ -51,14 +85,18 @@ export function resolveScheduleModelOverride(
   }
 
   const warnings: string[] = [];
-  // Effort is validated against the model this run will actually use, which is
-  // the task's own model when it pinned one and the bot's otherwise.
-  const effectiveModel = model ?? botCfg.model;
+  // An explicit task model outranks every session default. Without one, use the
+  // same group/scope precedence as launch, and require every fan-out target to
+  // accept the effort instead of validating only the primary chat's model.
+  const effectiveModels = model ? [model] : resolveScheduleDefaultModels(botCfg, targets);
   let reasoningEffort = requestedEffort;
-  if (reasoningEffort
-      && !cliModelSupportsReasoningEffort(botCfg.cliId, effectiveModel, reasoningEffort)) {
+  const unsupportedModels = requestedEffort
+    ? effectiveModels.filter(candidate =>
+      !cliModelSupportsReasoningEffort(botCfg.cliId, candidate, requestedEffort))
+    : [];
+  if (reasoningEffort && unsupportedModels.length > 0) {
     warnings.push(
-      `model ${effectiveModel ?? '(CLI default)'} does not support reasoning effort `
+      `model ${unsupportedModels.map(candidate => candidate ?? '(CLI default)').join(' / ')} does not support reasoning effort `
       + `${reasoningEffort}; running without it`,
     );
     reasoningEffort = undefined;

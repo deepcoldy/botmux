@@ -14,6 +14,7 @@ import {
 } from '../../src/core/superseded-turn-origin.js';
 import { hasCompletedTurn, latestTurnOutcomeStatus } from '../../src/core/turn-outcome.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { finalDeliveryEvidence, settleSilentRecheck, silentRecheckSourceState, unresolvedFinalDeliveryEvidence } from '../../src/core/silent-recheck-state.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
 import { taskProgressDigest } from '../../src/services/session-task-progress.js';
@@ -35,6 +36,11 @@ import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
 import { getBotBrand } from '../../src/bot-registry.js';
 import { nativeP2pAdmissionWrite } from '../../src/core/personal-substitute-native-p2p-admission.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from '../../src/core/managed-turn-epoch.js';
 
 /**
  * Partial `vi.mock('../src/bot-registry.js')` factories omit getBotBrand;
@@ -83,6 +89,13 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
+  // Keep the external turn-id protocol local: importing the full recheck module
+  // would pull its ledger/drain graph into suites that only partially mock it.
+  if (!('silentRecheckTurnId' in scope)) scope.silentRecheckTurnId = (turnId: string) => `bmx-silent-recheck:${turnId}`;
+  if (!('silentRecheckSourceState' in scope)) scope.silentRecheckSourceState = silentRecheckSourceState;
+  if (!('finalDeliveryEvidence' in scope)) scope.finalDeliveryEvidence = finalDeliveryEvidence;
+  if (!('unresolvedFinalDeliveryEvidence' in scope)) scope.unresolvedFinalDeliveryEvidence = unresolvedFinalDeliveryEvidence;
+  if (!('settleSilentRecheck' in scope)) scope.settleSilentRecheck = settleSilentRecheck;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
   // Card/reply builders resolve the sending bot's Lark/Feishu platform brand via
   // getBotBrand (sidebar AppLink host). Sliced clauses cannot see the module
@@ -97,6 +110,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // must be injected here. Master's scheduled-run branches call these two.
   if (!('scheduledSessionRun' in scope)) scope.scheduledSessionRun = scheduledSessionRun;
   if (!('parseScheduledTurnId' in scope)) scope.parseScheduledTurnId = parseScheduledTurnId;
+  // managed_turn_origin publishes the daemon-local successor epoch through this
+  // module import; extracted clauses cannot see worker-pool's imports directly.
+  if (!('noteManagedTurnPublication' in scope)) scope.noteManagedTurnPublication = noteManagedTurnPublication;
+  if (!('beginManagedTurnOriginPending' in scope)) scope.beginManagedTurnOriginPending = beginManagedTurnOriginPending;
+  if (!('settleManagedTurnOriginPending' in scope)) scope.settleManagedTurnOriginPending = settleManagedTurnOriginPending;
   // The turn_terminal branch revokes a webhook turn's per-turn credential and
   // its Git pre-dispatch anchors (PR #4055); these module imports are not in
   // the sliced branch's scope and must be injected like the other free bindings.
@@ -341,13 +359,6 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
       endSession: () => {},
     };
   }
-  if (!('personalSubstituteReminders' in scope)) {
-    scope.personalSubstituteReminders = {
-      begin: () => {},
-      end: () => {},
-      endSession: () => {},
-    };
-  }
   if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
   if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
   if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;
@@ -356,7 +367,6 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.substituteOwnerDeliveryDecision = () => 'not_requested';
   }
   if (!('resolveEffectiveSubstituteMode' in scope)) scope.resolveEffectiveSubstituteMode = () => undefined;
-  if (!('isPersonalSubstituteChatPaused' in scope)) scope.isPersonalSubstituteChatPaused = () => false;
   if (!('substituteOwnerTextRequestExceedsLimit' in scope)) {
     scope.substituteOwnerTextRequestExceedsLimit = () => false;
   }

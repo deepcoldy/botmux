@@ -58,6 +58,10 @@ export async function updateBotSubstituteMode(
   const topicSessions = rec.substituteTopicSessions;
   const steer = rec.codexAppSubstituteSteer;
   const mixedSteer = rec.codexAppMixedSubstituteSteer;
+  const publicConversation = rec.codexAppPublicConversation;
+  if (publicConversation !== undefined && typeof publicConversation !== 'boolean') {
+    return { ok: false, reason: 'invalid_public_conversation' };
+  }
 
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
     // Legacy owner fields are read-only on the Dashboard route. Preserve the
@@ -86,12 +90,22 @@ export async function updateBotSubstituteMode(
     else if (steer === false) delete entry.codexAppSubstituteSteer;
     if (mixedSteer === true) entry.codexAppMixedSubstituteSteer = true;
     else if (mixedSteer === false) delete entry.codexAppMixedSubstituteSteer;
+    if (publicConversation === true) entry.codexAppPublicConversation = true;
+    else if (publicConversation === false) delete entry.codexAppPublicConversation;
     if (topicSessions !== undefined) {
       // 只持久化显式 true；false/其它值清掉，保持「等于默认值不写盘」。
       if (topicSessions === true) entry.substituteTopicSessions = true;
       else delete entry.substituteTopicSessions;
     }
     return { write: true, result: lockedNormalized ?? null };
+  }, {
+    // Publish consent at rename, in commit order. A re-registration during I/O
+    // may have replaced bot, and the coordinator can still fail after rename.
+    onCommitted: () => {
+      if (typeof publicConversation === 'boolean') {
+        getBot(larkAppId).config.codexAppPublicConversation = publicConversation;
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   bot.config.substituteMode = r.result ?? undefined;

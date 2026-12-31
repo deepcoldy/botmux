@@ -297,9 +297,9 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
   const options = (view: TestRenderer.ReactTestRenderer) => Object.fromEntries(
     READ_ONLY_TOOL_KEYS.map(key => [key, view.root.findByProps({ 'data-readonly-tool': key }).props.checked]),
   );
-  const policy = (mode: 'off' | 'readonly' | 'tiered', source: 'configured' | 'legacy-sandbox' = 'configured') => ({ mode, source });
+  const policy = (mode: 'off' | 'readonly', source: 'configured' | 'legacy-sandbox' = 'configured') => ({ mode, source });
 
-  it('renders exactly three policy choices and keeps readonly out of the file sandbox', async () => {
+  it('renders exactly two policy choices and keeps readonly out of the file sandbox', async () => {
     const sandbox = mount(React.createElement(SandboxSection, { bot: bot({ sandboxMode: 'off' }), patchBot: vi.fn() }));
     expect(sandbox.root.findAllByProps({ 'data-action': 'sandbox-mode-readonly' })).toHaveLength(0);
     expect(sandbox.root.findAll(node => String(node.props['data-action']).startsWith('sandbox-mode-'))).toHaveLength(3);
@@ -312,7 +312,7 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     const view = mount(React.createElement(GuestToolPolicySection, {
       bot: bot({ cliId: 'claude-code', sandboxMode: 'off', guestToolPolicy: policy('off') }), patchBot,
     }));
-    expect(view.root.findAll(node => String(node.props['data-action']).startsWith('guest-tool-policy-'))).toHaveLength(3);
+    expect(view.root.findAll(node => String(node.props['data-action']).startsWith('guest-tool-policy-'))).toHaveLength(2);
     await click(view, 'guest-tool-policy-readonly');
     expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toEqual({ mode: 'readonly', readOnlyTools: DEFAULT_READ_ONLY_TOOLS });
     expect(options(view)).toEqual(DEFAULT_READ_ONLY_TOOLS);
@@ -370,14 +370,12 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toEqual({ mode: 'off', confirmAccessExpansion: true });
   });
 
-  it('disables unsupported read-only and tiered launches without issuing a write', async () => {
+  it('disables unsupported read-only without issuing a write', async () => {
     const off = mount(React.createElement(GuestToolPolicySection, {
-      bot: bot({ cliId: 'opencode', sandboxMode: 'off', guestToolPolicy: policy('off'), guestLaunchSupported: false }), patchBot: vi.fn(),
+      bot: bot({ cliId: 'opencode', sandboxMode: 'off', guestToolPolicy: policy('off') }), patchBot: vi.fn(),
     }));
     expect(off.root.findByProps({ 'data-action': 'guest-tool-policy-readonly' }).props.disabled).toBe(true);
-    expect(off.root.findByProps({ 'data-action': 'guest-tool-policy-tiered' }).props.disabled).toBe(true);
     await click(off, 'guest-tool-policy-readonly');
-    await click(off, 'guest-tool-policy-tiered');
     expect(guestPolicyPuts()).toHaveLength(0);
 
     const selected = mount(React.createElement(GuestToolPolicySection, {
@@ -386,19 +384,9 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     for (const key of READ_ONLY_TOOL_KEYS) expect(selected.root.findByProps({ 'data-readonly-tool': key }).props.disabled).toBe(true);
   });
 
-  it('requires risk consent for tiered access and for replacing a file sandbox with readonly', async () => {
-    confirmMock.mockResolvedValue(false);
-    const tiered = mount(React.createElement(GuestToolPolicySection, {
-      bot: bot({ cliId: 'claude-code', sandboxMode: 'off', guestToolPolicy: policy('off'), guestLaunchSupported: true }), patchBot: vi.fn(),
-    }));
-    await click(tiered, 'guest-tool-policy-tiered');
-    expect(guestPolicyPuts()).toHaveLength(0);
+  it('requires risk consent before replacing a file sandbox with readonly', async () => {
     confirmMock.mockResolvedValue(true);
-    responder = () => ({ body: { ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: policy('tiered'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
-    await click(tiered, 'guest-tool-policy-tiered');
-    expect(JSON.parse(guestPolicyPuts().at(-1)!.body!)).toEqual({ mode: 'tiered', confirmAccessExpansion: true });
-
-    confirmMock.mockClear().mockResolvedValue(true);
+    responder = () => ({ body: { ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: policy('readonly'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
     const fileSandbox = mount(React.createElement(GuestToolPolicySection, {
       bot: bot({ cliId: 'claude-code', sandboxMode: 'oncall', sandbox: true, guestToolPolicy: policy('off') }), patchBot: vi.fn(),
     }));
@@ -421,17 +409,6 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toMatchObject({ mode: 'readonly', confirmAccessExpansion: true });
   });
 
-  it('requires confirmation when legacy DM-only tiered policy is explicitly saved', async () => {
-    confirmMock.mockResolvedValue(true);
-    responder = () => ({ body: { ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: policy('tiered'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
-    const view = mount(React.createElement(GuestToolPolicySection, {
-      bot: bot({ cliId: 'claude-code', sandboxMode: 'off', guestToolPolicy: policy('tiered', 'legacy-substitute') }),
-      patchBot: vi.fn(),
-    }));
-    await click(view, 'guest-tool-policy-tiered');
-    expect(confirmMock).toHaveBeenCalledOnce();
-    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toMatchObject({ mode: 'tiered', confirmAccessExpansion: true });
-  });
 });
 
 describe('readonly tools Dashboard payload', () => {
@@ -447,8 +424,8 @@ describe('readonly tools Dashboard payload', () => {
 
   it('projects the explicit policy on online and offline Bot rows and drops malformed values', () => {
     expect(botDefaultsPayload({ larkAppId: 'app_a' }, {
-      guestToolPolicy: { mode: 'tiered', source: 'configured' },
-    }).guestToolPolicy).toEqual({ mode: 'tiered', source: 'configured' });
+      guestToolPolicy: { mode: 'readonly', source: 'configured' },
+    }).guestToolPolicy).toEqual({ mode: 'readonly', source: 'configured' });
     expect(botDefaultsPayload({ larkAppId: 'app_a' }, sparseOverridesFromRawBotConfig({
       guestToolPolicy: 'off',
     })).guestToolPolicy).toEqual({ mode: 'off', source: 'configured' });
@@ -504,7 +481,24 @@ describe('CardBehaviorSection — dynamic single card under a sandbox', () => {
   const blocked = (view: TestRenderer.ReactTestRenderer) =>
     view.root.findAll(node => typeof node.type === 'string' && node.props['data-reply-card-sandbox-blocked'] !== undefined);
 
+  it('shows the forced fallback for the current config without changing the unified example', () => {
+    const view = render({ cliId: 'codex', sandboxMode: 'off', sandboxEnvForce: 'oncall', replyCardMode: 'unified' });
+    expect(blocked(view)).toHaveLength(1);
+    expect(view.root.findAllByProps({ children: t('botDefaults.replyCardUnifiedDescription') })).toHaveLength(0);
+    const example = view.root.findByProps({ 'data-card-example': '' });
+    expect(example.findByProps({ 'data-example-reply': 'new' })).toBeDefined();
+    act(() => example.findByType('select').props.onChange({ currentTarget: { value: 'unified' } }));
+    expect(example.findByProps({ 'data-example-reply': 'updated' })).toBeDefined();
+  });
+
+  it('still describes unified replies without a sandbox', () => {
+    const view = render({ cliId: 'codex', sandboxMode: 'off', replyCardMode: 'unified' });
+    expect(view.root.findAllByProps({ children: t('botDefaults.replyCardUnifiedDescription') })).toHaveLength(1);
+  });
+
   it.each([
+    [{ sandboxMode: 'off' as const, effectiveSandboxMode: 'scratch' as const }],
+    [{ sandboxMode: 'off' as const, sandboxEnvForce: 'oncall' as const, localSandboxApplies: false, effectiveSandboxMode: 'off' as const }],
     [{ sandboxMode: 'oncall' as const }],
     [{ sandboxMode: 'scratch' as const }],
     [{ sandbox: true }],
@@ -515,6 +509,7 @@ describe('CardBehaviorSection — dynamic single card under a sandbox', () => {
 
   it.each([
     [{ sandboxMode: 'off' as const }],
+    [{ sandboxMode: 'readonly' as const, effectiveSandboxMode: 'readonly' as const }],
     [{}],
   ])('%j shows nothing extra', (over) => {
     expect(blocked(render(over))).toHaveLength(0);

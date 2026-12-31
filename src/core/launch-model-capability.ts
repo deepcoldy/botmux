@@ -26,7 +26,7 @@ import type { CliId } from '../adapters/cli/types.js';
  * of gaining bot-level effort controls. Keep the established allowlist so enabling
  * a CLI's effort setting cannot activate previously ignored stored task intent. */
 const TASK_MODEL_OVERRIDE_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
-  'codex', 'codex-app', 'grok', 'traex', 'remote-runner', 'claude-code', 'kimi', 'zcode',
+  'codex', 'codex-app', 'grok', 'traex', 'remote-runner', 'claude-code', 'kimi', 'zcode', 'antigravity',
 ]);
 
 export function allowsTaskModelOverride(cliId: CliId | undefined): boolean {
@@ -37,7 +37,7 @@ export function allowsTaskModelOverride(cliId: CliId | undefined): boolean {
 export const LAUNCH_MODEL_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
   'claude-code', 'seed', 'relay', 'coco', 'codex', 'codex-app', 'cursor',
   'genius', 'opencode', 'mimocode', 'traex', 'pi', 'copilot', 'oh-my-pi', 'kimi', 'codem', 'grok',
-  'reasonix', 'dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'antigravity', 'remote-runner', 'doubao', 'nca', 'codebuddy', 'onlyloops', 'linbo',
+  'reasonix', 'dsh', 'dsh-web', 'minimax', 'atomcode', 'qodercli', 'antigravity', 'remote-runner', 'doubao', 'nca', 'codebuddy', 'onlyloops', 'linbo', 'arkloop',
   // PTY 之外：MojoBackend 把 botmux 解析出的 model 拼进 `mojo -p --model`。
   'mojo',
   // ZCode receives a validated session-specific provider config in worker.

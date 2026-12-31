@@ -27,7 +27,6 @@ import {
   getBotRoundGuardStore,
 } from '../src/services/bot-round-guard.js';
 import {
-  isPersonalSubstituteChatPaused,
   isPersonalSubstituteOwnerOutboundEcho,
   notePersonalSubstituteOwnerMessageAliases,
   notePersonalSubstituteOwnerOutbound,
@@ -613,7 +612,6 @@ describe('Review 6554750425 regressions (6 items)', () => {
     notePersonalSubstituteOwnerMessageAliases(appId, [chatId], ['om_succeeded_keep'], Date.now(), 'req_other_settled');
     // Unwritable outbox still fails closed before POST
     const outboxPath = join(dir, 'personal-substitute-state.json');
-    isPersonalSubstituteChatPaused(appId, chatId);
     rmSync(outboxPath, { force: true });
     mkdirSync(outboxPath, { recursive: true });
     const blockedUnwritable = await sendOwnerTextViaPrivateBot({

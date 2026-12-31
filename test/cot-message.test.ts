@@ -80,6 +80,18 @@ beforeEach(() => {
 
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 
+describe('native personal-substitute CoT boundary', () => {
+  it.each([
+    { scene: 'native P2P', chatType: 'p2p', session: { substitutePersonalBridge: true } },
+    { scene: 'native group', chatType: 'group', session: { nativeGroupSubstitute: true } },
+  ])('never issues Bot CreateCOT for $scene, even when forced', async ({ chatType, session }) => {
+    const ds = makeDs({ chatType, cotForced: true, session });
+    expect(handleCotThinkingUpdate(ds, upd([think('private native progress')]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
 describe('Codex App execution details on demand', () => {
   const main = () => makeDs({ workerGeneration: 1, streamCardId: 'om_card', streamCardNonce: 'nonce',
     currentTurnId: 'om_turn1', session: { status: 'active', cliId: 'codex-app' } });

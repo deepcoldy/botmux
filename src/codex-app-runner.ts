@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { isolatedAppConfirmed } from './services/constrained-invocation/guest-protocol.js';
+import { isolatedAppConfirmed } from './services/constrained-invocation/isolation.js';
 import { boundSteerKey, matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
@@ -45,11 +45,10 @@ import {
   parseTokenUsagePair,
 } from './services/codex-app-token-usage.js';
 import {
-  CODEX_BROWSER_DYNAMIC_TOOL,
   CodexBrowserBroker,
   type DynamicToolCallParams,
 } from './services/codex-browser-broker.js';
-import type { CodexBrowserFamily } from './core/codex-browser-config.js';
+import { parseBrowserExtensions, type BrowserExtensionConfig, type CodexBrowserFamily } from './core/codex-browser-config.js';
 import type { CodexServiceTier } from './services/codex-service-tier.js';
 import {
   isCodexReasoningEffort,
@@ -107,6 +106,7 @@ interface Args {
   browserFamily?: CodexBrowserFamily;
   browserAutoApproveOrigins?: boolean;
   browserPluginRoot?: string;
+  browserExtensions?: BrowserExtensionConfig[];
 }
 
 interface ActiveTurn {
@@ -365,6 +365,7 @@ function parseArgs(argv: string[]): Args {
       i++;
     }
     else if (key === '--browser-family' && (val === 'chrome' || val === 'edge')) { out.browserFamily = val; i++; }
+    else if (key === '--browser-extensions' && val !== undefined) { out.browserExtensions = parseBrowserExtensions(JSON.parse(val)); i++; }
     else if (key === '--browser-plugin-root' && val !== undefined) { out.browserPluginRoot = val; i++; }
     else if (key === '--browser-auto-approve-origins') { out.browserAutoApproveOrigins = true; }
   }
@@ -914,6 +915,7 @@ const browserBroker = args.browserFamily
   ? new CodexBrowserBroker({
       sessionId: args.sessionId,
       family: args.browserFamily,
+      extensions: args.browserExtensions,
       autoApproveOrigins: args.browserAutoApproveOrigins === true,
       codexBin: args.codexBin,
       ...(args.browserPluginRoot ? { pluginRoot: args.browserPluginRoot } : {}),
@@ -1204,6 +1206,20 @@ function publishTurnThinking(turn: ActiveTurn, method: string, params: JsonObjec
   if (!entries.length) return;
   const marker = prepareCodexAppCotMarker(replyTurnId, entries);
   if (marker) emitMarker('thinking', marker);
+}
+
+function flushTurnThinking(turn: ActiveTurn): void {
+  const entries = cotCollector.drain();
+  if (privateIntermediateOutput(turn)) return;
+  const replyTurnId = replyOwner(turn)?.replyTurnId;
+  if (!replyTurnId) return;
+  // Keep each marker within the wire entry limit even if a malformed stream
+  // left many unfinished items. The final reservation is still alive here, so
+  // the worker can resolve this exact reply owner before consuming the final.
+  for (const entry of entries) {
+    const marker = prepareCodexAppCotMarker(replyTurnId, [entry]);
+    if (marker) emitMarker('thinking', marker);
+  }
 }
 
 const userInputRequests = new Map<number | string, { turnId?: string; controller: AbortController }>();
@@ -2464,7 +2480,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
         // external runner so the desktop UI can render follow-up messages.
         ...(!forkPending ? { persistExtendedHistory: true } : {}),
         ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
-        ...(!forkPending && browserBroker ? { dynamicTools: [CODEX_BROWSER_DYNAMIC_TOOL] } : {}),
+        ...(!forkPending && browserBroker ? { dynamicTools: [browserBroker.dynamicTool] } : {}),
       }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, method) });
       const resumedThreadId = resumed.thread?.id;
       if (typeof resumedThreadId !== 'string' || !resumedThreadId.trim()) throw new Error('Missing thread identity');
@@ -2574,7 +2590,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
     // Keep Codex App's rich history in sync with turns created by this
     // external runner so the desktop UI can render follow-up messages.
     persistExtendedHistory: true,
-    ...(browserBroker ? { dynamicTools: [CODEX_BROWSER_DYNAMIC_TOOL] } : {}),
+    ...(browserBroker ? { dynamicTools: [browserBroker.dynamicTool] } : {}),
   }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
   const startedThreadId = String(started.thread.id);
   threadId = startedThreadId;
@@ -3175,6 +3191,11 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
  */
 function finalizeAcceptedGroup(turn: ActiveTurn): void {
   if (turn.phase === 'fenced') return;
+  // All ordinary/group/reconcile settlements converge here before their first
+  // final. Drain deferred public text while the old reply reservation still
+  // exists; a late item/completed in the preceding notification batch has
+  // already settled its stream, so it cannot be emitted twice.
+  flushTurnThinking(turn);
   const group = turn.accepted && turn.accepted.length > 0
     ? turn.accepted
     : [{ input: { content: '' }, receivedAtMs: turn.startedAtMs } as Dispatch];
@@ -3877,7 +3898,9 @@ async function shutdown(code: number): Promise<void> {
   cancelRunnerIdleSettle();
   if (controlReconnectTimer) clearTimeout(controlReconnectTimer);
   controlSocket?.destroy();
-  await browserBroker?.close().catch(() => {});
+  await browserBroker?.close().catch(error => {
+    console.error(`[codex-app] browser cleanup was not confirmed during shutdown: ${asError(error).message}`);
+  });
   client?.close();
   process.exit(code);
 }

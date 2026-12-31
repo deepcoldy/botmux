@@ -37,7 +37,7 @@ const nativeGroupReady = nativeP2pScenario
   ? fixtureParams.get('scenario') === 'native-ready'
   : platformScenario && platformReady;
 const guestPolicyParam = fixtureParams.get('policy');
-const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'readonly' || guestPolicyParam === 'tiered'
+const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'readonly'
   ? { mode: guestPolicyParam, source: 'configured' as const } : undefined;
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
@@ -59,9 +59,6 @@ const personalSubstitute = {
     : legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
   enableGroup: true,
   enableDm: true,
-  chatScope: 'all',
-  chats: ['oc_demo_engineering'],
-  excludedChats: ['oc_demo_external'],
   allowExternal: false,
   replyMode: 'quote',
   requireMention: true,
@@ -74,20 +71,10 @@ const personalSubstitute = {
   nativeP2pEnabled: false,
   nativeP2pReactionReceipts: true,
   nativeP2pReactionEmoji: 'Get',
-  keywords: ['请代答', '帮忙回复'],
+  nativeP2pDoneReactionEmoji: 'DONE',
   trustedSenderOpenIds: ['ou_demo_collaborator'],
   ignoredSenderOpenIds: ['ou_demo_muted'],
   ignoreMentionsBetweenTargets: true,
-  dutyMode: {
-    enabled: true,
-    until: Date.parse('2026-12-21T18:00:00+08:00'),
-    allowMentionWithoutPrefix: true,
-    allowDmWithoutPrefix: false,
-  },
-  ownerPresencePauseMinutes: 30,
-  explicitPrefixBypassesPresencePause: true,
-  pauseCommand: '/ai-pause',
-  resumeCommand: '/ai-resume',
   customPrompt: '仅回答已确认的事实；不确定时明确说明，不替本人作承诺。',
   readOnlyTools: true,
   defaultOwnerTarget: { unionId: 'on_demo_dashboard_owner', name: 'Dashboard 示例机主' },
@@ -98,7 +85,6 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario || modernScenario ? false : true,
     readOnlySupported: true,
-    guestLaunchSupported: true,
     ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
@@ -109,7 +95,6 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario || modernScenario ? false : true,
     readOnlySupported: true,
-    guestLaunchSupported: true,
     ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     defaultOwnerTarget: { openId: 'ou_demo_other_owner', name: '另一示例机主' },

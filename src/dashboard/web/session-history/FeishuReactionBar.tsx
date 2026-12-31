@@ -147,7 +147,7 @@ function applyCountDelta(
  * A single optimistic mutation. Pending patches render on top of the latest
  * authoritative list and are simply discarded on failure. Once accepted, the
  * exact server-confirmed view is held and further mutations stay locked until
- * a hydration snapshot crosses the operation's original count boundary.
+ * a hydration snapshot confirms the operation (see acceptedSnapshotCovers).
  */
 interface OverlayBase {
   emojiType: string;
@@ -185,9 +185,15 @@ function acceptedSnapshotCovers(
   authoritative: readonly HistoryReaction[],
   overlay: AcceptedOverlay,
 ): boolean {
-  const count = reactionCount(authoritative, overlay.emojiType);
-  // A single snapshot can predate the operation. Only a count crossing the
-  // original boundary proves that this accepted operation has been reconciled.
+  const reaction = authoritative.find(item => item.emojiType === overlay.emojiType);
+  // A peer can remove the same emoji while we add it, leaving the count
+  // unchanged. Our exact open_id confirms the add even then. Never match a
+  // synthetic bridge id or infer removal from a partial list of operators.
+  if (overlay.action === 'add' && overlay.operator.id.startsWith('ou_')
+    && reaction?.operators?.some(item => item.type === 'user' && item.id === overlay.operator.id)) {
+    return true;
+  }
+  const count = reaction?.count ?? 0;
   return overlay.action === 'add'
     ? count >= overlay.baseCount + 1
     : count <= Math.max(0, overlay.baseCount - 1);
@@ -244,7 +250,7 @@ export function FeishuReactionBar(props: {
     setAuthoritative(next);
     // A still-pending overlay survives hydration and is re-applied on top of
     // the newest authoritative list. An accepted overlay is cleared only by a
-    // snapshot that crosses its original count boundary; a stale snapshot keeps
+    // snapshot that covers the accepted action. A stale snapshot keeps
     // the exact server-accepted view and leaves the controls temporarily locked.
     const currentOverlay = overlayRef.current;
     if (currentOverlay?.phase === 'accepted' && acceptedSnapshotCovers(next, currentOverlay)) {
@@ -351,7 +357,7 @@ export function FeishuReactionBar(props: {
         updateOverlay(null);
       } else {
         // Preserve the exact accepted view while stale snapshots arrive. No
-        // further mutation starts until a snapshot crosses baseCount ± 1.
+        // further mutation starts until history confirms this operation.
         const accepted: AcceptedOverlay = {
           ...pendingOverlay,
           phase: 'accepted',

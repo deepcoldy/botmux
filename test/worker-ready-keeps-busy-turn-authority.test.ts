@@ -43,16 +43,24 @@ import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-f
 function harness(opts: {
   cliId?: string;
   backgroundAgents?: number;
+  durable?: boolean;
+  callerSource?: string;
   antigravityState?: AntigravityTranscriptState;
   onAntigravityDrain?: (state: AntigravityTranscriptState) => void;
   argvPromptBusy?: boolean;
   pendingMessages?: unknown[];
   queuedTypeAheadTurns?: unknown[];
 } = {}) {
-  const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
+  const caller = {
+    requestUserOpenId: 'owner',
+    requestLarkAppId: 'app',
+    senderType: 'user' as const,
+    ...(opts.callerSource ? { source: opts.callerSource } : {}),
+  };
   const authority = new ActiveTurnAuthority();
-  authority.reserve({ turnId: 'turn-a', caller });
-  authority.markStarted({ turnId: 'turn-a', caller });
+  const turnIdentity = { turnId: 'turn-a', caller, ...(opts.durable ? { dispatchAttempt: 1 } : {}) };
+  authority.reserve(turnIdentity);
+  authority.markStarted(turnIdentity);
   const cliId = opts.cliId ?? 'claude-code';
   const agyState: AntigravityTranscriptState = { ...(opts.antigravityState ?? {}) };
   const codexBridgeDrainAndMaybeEmit = vi.fn(() => {
@@ -336,11 +344,26 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.restartCarryRetireGeneration).toBeUndefined();
   });
 
-  it('keeps it while background agents of the turn are still running', () => {
+  it('reports idle but keeps the authority while a Claude background agent of the turn is still running', () => {
+    // A background agent is detached from the main conversation: the main
+    // turn is over and the session is idle/compactable while the agent runs,
+    // but the agent's completion wake still reports under this turn.
     const h = harness({ backgroundAgents: 1 });
     loadWorkerFunction('markPromptReady', h)();
-    expect(h.isPromptReady).toBe(false);
-    expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
+  });
+
+  it.each([
+    ['durable dispatch', { durable: true }],
+    ['scheduled non-IM source', { callerSource: 'schedule_creator' }],
+  ])('keeps the authority for a Claude background agent on a %s turn while still reporting idle', (_label, opts) => {
+    const h = harness({ backgroundAgents: 1, ...opts });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
     expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
     expect(h.activeTurnAuthority.snapshot()?.turnId).toBe('turn-a');
   });

@@ -111,7 +111,7 @@ it('does not substitute unrelated current group traffic for a withdrawn topic ro
 
 it('only admits opted-in internal platform turns and honors the group read policy', async () => {
   const api = fixtures();
-  const config = { env: { BOTMUX_PUBLIC_CONVERSATION: '1' } };
+  const config = { codexAppPublicConversation: true };
   const scope = {
     getBot: () => ({ config }),
     normalizeBrand: () => 'feishu',
@@ -136,9 +136,9 @@ it('only admits opted-in internal platform turns and honors the group read polic
   scope.getChatRoutingFacts.mockResolvedValueOnce({ mode: 'group', external: true });
   await run(event, personal, 'codex-app');
   expect(api.thread).not.toHaveBeenCalled();
-  config.env.BOTMUX_PUBLIC_CONVERSATION = '0';
+  config.codexAppPublicConversation = false;
   expect((await run(event, ctx, "codex-app")).body).toBe('');
-  config.env.BOTMUX_PUBLIC_CONVERSATION = '1';
+  config.codexAppPublicConversation = true;
   const direct = await run(event, ctx, 'codex-app');
   expect(direct.body).toContain('visible-answer');
   expect(await run(event, personal, 'codex-app')).toEqual(direct);

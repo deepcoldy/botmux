@@ -951,6 +951,47 @@ describe('silentTurnReceipt explicit-@ silent turn receipt switch', () => {
       gate.restore();
     }
   });
+  it('silentTurnRecheck keeps memory off when a delayed Dashboard on-write finishes after /botconfig off', async () => {
+    const f = fixture();
+    const app = 'cli_receipt_one';
+    const field = findConfigField('silentTurnRecheck')!;
+    const gate = holdFirstLockRelease();
+    try {
+      const oldWrite = updateBotCardPrefs(app, { silentTurnRecheck: true });
+      await vi.waitFor(() => expect(gate.armed()).toBe(true));
+      const newerWrite = await applyConfigField(app, field, false);
+      expect(newerWrite.ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('silentTurnRecheck');
+      gate.release();
+      await oldWrite;
+      expect(f.read()[0]).not.toHaveProperty('silentTurnRecheck');
+      expect(getBot(app).config.silentTurnRecheck).toBeUndefined();
+    } finally {
+      gate.release();
+      gate.restore();
+    }
+  });
+
+  it('silentTurnRecheck keeps memory off when a delayed /botconfig on-write finishes after Dashboard off', async () => {
+    const f = fixture();
+    const app = 'cli_receipt_one';
+    const field = findConfigField('silentTurnRecheck')!;
+    const gate = holdFirstLockRelease();
+    try {
+      const oldWrite = applyConfigField(app, field, true);
+      await vi.waitFor(() => expect(gate.armed()).toBe(true));
+      const newerWrite = await updateBotCardPrefs(app, { silentTurnRecheck: false });
+      expect(newerWrite.ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('silentTurnRecheck');
+      gate.release();
+      await oldWrite;
+      expect(f.read()[0]).not.toHaveProperty('silentTurnRecheck');
+      expect(getBot(app).config.silentTurnRecheck).toBeUndefined();
+    } finally {
+      gate.release();
+      gate.restore();
+    }
+  });
 });
 
 describe('reactionEventTrigger Dashboard preferences', () => {

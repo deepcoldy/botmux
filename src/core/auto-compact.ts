@@ -166,10 +166,38 @@ export function autoCompactBlockers(input: AutoCompactEligibilitySnapshot): Auto
   return AUTO_COMPACT_GATE.filter(([, blocks]) => blocks(input)).map(([name]) => name);
 }
 
+/**
+ * Fire-time exclusions an unattended maintenance turn does not wait for.
+ *
+ * `background_tasks`: a CI / release watcher shell, a Monitor or an earlier
+ * prompt's background agent lives in the CLI process, not in the conversation.
+ * `/compact` rewrites only the conversation; the tasks keep running and their
+ * `<task-notification>` is delivered into the compacted conversation as before
+ * (Claude Code's own context-limit compaction does exactly this routinely).
+ * Waiting for them only helps when they end within the few minutes before the
+ * compact fires, so a watcher that runs for hours kept the session from ever
+ * being compacted.
+ *
+ * The session must still be idle (`not_idle`): a session whose foreground turn
+ * is still running (the CLI reports working for it) is not compacted. Once the
+ * turn has ended its idle edge is published, and waiting background work no
+ * longer keeps the session non-idle. A human gate (`pending_ask`,
+ * `awaiting_authorization`) is never tolerated.
+ */
+export const AUTO_COMPACT_TOLERATED_BLOCKERS: ReadonlySet<AutoCompactBlocker> = new Set<AutoCompactBlocker>(['background_tasks']);
+
+/** The exclusions that actually hold an unattended compact back: the raw
+ *  projection minus the tolerated ones. */
+export function autoCompactBlockingBlockers(input: AutoCompactEligibilitySnapshot): AutoCompactBlocker[] {
+  return autoCompactBlockers(input).filter(blocker => !AUTO_COMPACT_TOLERATED_BLOCKERS.has(blocker));
+}
+
 /** Pure fire-time gate for daemon-initiated maintenance. Every field is
- * explicit so each exclusion remains independently testable. */
+ * explicit so each exclusion remains independently testable. The tolerated
+ * exclusions (see {@link AUTO_COMPACT_TOLERATED_BLOCKERS}) do not hold the
+ * compact back. */
 export function isAutoCompactEligible(input: AutoCompactEligibilitySnapshot): boolean {
-  return autoCompactBlockers(input).length === 0;
+  return autoCompactBlockingBlockers(input).length === 0;
 }
 
 /** Blockers that describe work still settling at the idle edge. Each clears on

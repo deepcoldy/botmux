@@ -128,6 +128,43 @@ describe('substitute intent config controls', () => {
     expect(payload).not.toHaveProperty('ownerSendSignature');
   });
 
+  it.each([false, true])('edits the public conversation switch independently of group auto-reply (initial %s)', async initial => {
+    stubPluginsPayload();
+    vi.mocked(sendJson).mockResolvedValue({ ok: true, status: 200, body: { ok: true, substituteMode: null } } as any);
+    await render({
+      ...baseBot, cliId: 'codex-app', substituteMode: null,
+      ...(initial ? { codexAppPublicConversation: true } : {}),
+    });
+    const control = renderer.root.findByProps({ 'data-action': 'toggle-public-conversation' });
+    expect(control.props.checked).toBe(initial);
+    await act(async () => control.props.onChange({ currentTarget: { checked: !initial } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick());
+    expect(sendJson).toHaveBeenCalledWith('PUT', '/api/bots/app_test/substitute-mode',
+      expect.objectContaining({ enabled: false, codexAppPublicConversation: !initial }));
+  });
+
+  it('omits unchanged consent when saving another setting after undoing an edit', async () => {
+    stubPluginsPayload();
+    vi.mocked(sendJson).mockResolvedValue({ ok: true, status: 200, body: { ok: true, substituteMode: null } } as any);
+    await render({ ...baseBot, cliId: 'codex-app', substituteMode: null, codexAppPublicConversation: true });
+    const toggle = async (action: string, checked: boolean) => {
+      await act(async () => renderer.root.findByProps({ 'data-action': action }).props.onChange({ currentTarget: { checked } }));
+    };
+    await toggle('toggle-public-conversation', false);
+    await toggle('toggle-public-conversation', true);
+    await toggle('toggle-substitute-topic-sessions', true);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick());
+    const payload = vi.mocked(sendJson).mock.calls.at(-1)?.[2];
+    expect(payload).toMatchObject({ substituteTopicSessions: true });
+    expect(payload).not.toHaveProperty('codexAppPublicConversation');
+  });
+
+  it('does not expose a public conversation switch on unsupported bots', async () => {
+    stubPluginsPayload();
+    await render({ ...baseBot, cliId: 'claude-code' });
+    expect(renderer.root.findAllByProps({ 'data-action': 'toggle-public-conversation' })).toHaveLength(0);
+  });
+
   it('shows a persisted classifier id even when the plugin list no longer contains it', async () => {
     stubPluginsPayload();
     vi.mocked(sendJson).mockResolvedValue({

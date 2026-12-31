@@ -5,6 +5,8 @@ import {
   ONCALL_AUTOMATION_FALLBACK_SECTION_ID,
   ONCALL_AUTOMATION_SECTION_IDS,
   codexArchiveSectionVisible,
+  configuredSandboxMode,
+  effectiveSandboxMode,
   findBotDefaultsSection,
   isOncallAutomationField,
   parseBotDefaultsTab,
@@ -24,6 +26,7 @@ import { botProfileTabs } from './providers/profile.js';
 import { providerOf } from './providers/registry.js';
 import type { BotProfileCapabilities, ProviderKind } from './providers/types.js';
 import { isRemoteCliId, resolvePairedBackendId } from '../../core/remote-cli-ids.js';
+import { sandboxIsActive } from '../../adapters/cli/sandbox-mode.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import type { TaskRoutingCostTier } from '../../core/task-routing/model.js';
 import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
@@ -240,14 +243,16 @@ export function positiveIntegerOrNull(raw: string): number | null | 'invalid' {
   const value = raw.trim();
   if (!value) return null;
   if (!/^[1-9]\d*$/.test(value)) return 'invalid';
-  return Number(value);
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : 'invalid';
 }
 
 export function nonNegativeInteger(raw: string, fallback: number): number | null {
   const value = raw.trim();
   if (value === '') return fallback;
   if (!/^(0|[1-9]\d*)$/.test(value)) return null;
-  return Number(value);
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : null;
 }
 
 export function brandStateLabel(brand: string | null, tr: TranslatorFn): string {
@@ -306,6 +311,9 @@ export function resolveBotDefaultsSectionVisibility(
     | 'wrapperCli'
     | 'cliRuntime'
     | 'effectiveSandboxMode'
+    | 'localSandboxApplies'
+    | 'sandboxEnvForce'
+    | 'readIsolation'
   >,
   caps: BotProfileCapabilities,
 ): BotDefaultsSectionVisibility {
@@ -314,7 +322,6 @@ export function resolveBotDefaultsSectionVisibility(
     caps.advancedOther && (!caps.supportedSections || caps.supportedSections.includes('compiled-wiki')),
   );
   const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
-  const effectiveSandboxMode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
   return {
     supportsOncall,
     supportsCompiledWiki,
@@ -327,7 +334,10 @@ export function resolveBotDefaultsSectionVisibility(
       && !(bot.cliId === 'antigravity' && bot.antigravityTransport === 'acp'),
     showSandbox: bot.cliId !== 'riff',
     showCodexAuth: bot.cliId === 'codex',
-    showSandboxPaths: bot.cliId !== 'riff' && effectiveSandboxMode === 'oncall',
+    // A forced allowlist needs an editor too. Keep a saved allowlist editable
+    // while temporarily overridden, without changing the mode selector.
+    showSandboxPaths: bot.cliId !== 'riff'
+      && (configuredSandboxMode(bot) === 'oncall' || effectiveSandboxMode(bot) === 'oncall'),
     showApprovalCompat: !bot.apiOnly && bot.brand !== 'lark',
     showBackend: Boolean(caps.backend && !isRemoteCliId(bot.cliId)),
     showWorkspaceAgents: providerOf(bot) === 'lark',
@@ -798,19 +808,22 @@ export function tiersToText(t: SandboxTiers): string {
 }
 
 /** Parse the copy-paste text form back into tiers. Tolerates `rw`/`readWrite`,
- *  `ro`/`readOnly`, `deny`/`-`; blank lines and `#` comments are ignored. */
-export function textToTiers(text: string): SandboxTiers {
+ *  `ro`/`readOnly`, `deny`/`-`; blank lines and `#` comments are ignored.
+ *  Reject the entire draft on a malformed line: skipping a deny rule can
+ *  expose a subtree of a writable directory. */
+export function textToTiers(text: string): SandboxTiers | { invalidLine: number } {
   const t = emptyTiers();
-  for (const raw of text.split('\n')) {
+  for (const [index, raw] of text.split('\n').entries()) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const m = /^(\S+)\s+(.+)$/.exec(line);
-    if (!m) continue;
+    if (!m) return { invalidLine: index + 1 };
     const tag = m[1].toLowerCase();
     const path = m[2].trim();
     if (tag === 'rw' || tag === 'readwrite' || tag === 'rw:') t.readWrite.push(path);
     else if (tag === 'ro' || tag === 'readonly' || tag === 'ro:') t.readOnly.push(path);
     else if (tag === 'deny' || tag === '-' || tag === 'deny:') t.deny.push(path);
+    else return { invalidLine: index + 1 };
   }
   return t;
 }
@@ -848,12 +861,13 @@ export function herdrSplitDirectionFromConfig(value: unknown): HerdrSplitDirecti
   return value === 'right' || value === 'down' ? value : '';
 }
 
-/** 动态单卡在沙盒会话里一律回落旧版（turn-reply-card 的 replyCardSandboxBlocked：卡片记录
- *  目录在沙盒白名单外）。这里按 bot 当前配置提示，口径同新会话冻结规则：oncall / scratch，
- *  或 legacy readIsolation。 */
-export function botSandboxBlocksReplyCard(bot: Pick<BotDefaultsRow, 'sandbox' | 'sandboxMode' | 'readIsolation'>): boolean {
-  const mode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
-  return mode === 'oncall' || mode === 'scratch' || bot.readIsolation === true;
+/** replyCardSandboxBlocked checks the new session's frozen settings and the
+ * daemon-wide force independently, even when the backend runs off-box. */
+export function botSandboxBlocksReplyCard(bot: Pick<BotDefaultsRow,
+  'sandbox' | 'sandboxMode' | 'readIsolation' | 'sandboxEnvForce' | 'effectiveSandboxMode'
+>): boolean {
+  return sandboxIsActive(configuredSandboxMode(bot)) || bot.readIsolation === true
+    || bot.sandboxEnvForce != null || sandboxIsActive(bot.effectiveSandboxMode ?? 'off');
 }
 
 /** 按 Bot 当前行的 CLI / 后端 / 沙盒实时判断（与 daemon 写入时的校验同一个函数），

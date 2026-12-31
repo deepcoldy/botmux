@@ -5,16 +5,37 @@ import ts from 'typescript';
 import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteOwnerSender,
+  personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
+  resolveNativePersonalSubstituteSenderOpenId,
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
 import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
-import { tieredForScene, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
-import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import {
+  personalSubstituteNativeGroupActive,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteNativeP2pOwnerTransport,
+  resolvePersonalSubstituteReactionConfig,
+  type PersonalSubstituteGlobalConfig,
+} from '../src/core/personal-substitute-config.js';
+import {
+  legacyPersonalSubstituteOwnerOnlyForScene,
+  personalSubstituteSessionLaneForReadOnly,
+} from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
+import {
+  createPersonalSubstituteInboundDelivery,
+  PersonalSubstituteMessageDedupLedger,
+} from '../src/core/personal-substitute-inbound.js';
+import { freezePersonalSubstituteOwnerDmCardContext } from '../src/core/personal-substitute-owner-dm-card.js';
+
+const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 
 // 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
 // 断言的是准入结果和 trigger 变异，不是实现文本。
@@ -33,6 +54,9 @@ function admissionSource(): string {
 }
 
 function mode(personal: boolean, patch: Partial<PersonalSubstituteGlobalConfig> = {}): EffectiveSubstituteMode | undefined {
+  const bot = patch.effectiveGuestToolPolicy
+    ? { larkAppId: 'cli_a', guestToolPolicy: patch.effectiveGuestToolPolicy }
+    : undefined;
   return composeEffectiveSubstituteMode('cli_a', {
     enabled: true,
     targets: [{ openId: 'ou_owner_a' }],
@@ -46,14 +70,13 @@ function mode(personal: boolean, patch: Partial<PersonalSubstituteGlobalConfig> 
     groupRequirePrefix: true,
     readOnlyTools: false,
     ...patch,
-  } : undefined);
+  } : undefined, bot);
 }
 
 async function admit(
   trigger: SubstituteTrigger,
   current: EffectiveSubstituteMode | undefined | (() => EffectiveSubstituteMode | undefined),
   options: {
-    paused?: () => boolean;
     chatId?: string;
     personalBridgeInbound?: true;
     trust?: () => Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>;
@@ -62,21 +85,29 @@ async function admit(
   const gate = vi.fn(evaluatePersonalSubstituteGate);
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
-    tieredForScene, planPersonalReplyForAdmission, samePersonalTarget,
+    resolvePersonalSubstituteReactionConfig, planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
+    personalSubstituteOwnerIdentityConflict,
+  personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
+    resolveNativePersonalSubstituteSenderOpenId,
+    personalSubstituteNativeGroupActive,
+    personalSubstituteNativeP2pActive,
+    personalSubstituteNativeP2pOwner,
+    personalSubstituteNativeP2pOwnerTransport,
     isPersonalSubstituteOwnerSender,
+    isPersonalSubstituteNativeOwnerColleagueDm,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
-    isPersonalSubstituteChatPaused: () => options.paused?.() ?? false,
     isSubstituteEnabledForChat: () => true,
-    personalSubstituteOwnerSpokeAt: () => undefined,
     supportsSubstituteDelivery: () => true,
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
+    legacyPersonalSubstituteOwnerOnlyForScene,
     personalSubstituteSessionLaneForReadOnly,
     substituteReadOnlySupportReason: () => undefined,
     resolveBotCodexRpcInput: () => false,
+    freezePersonalSubstituteOwnerDmCardContext,
     config: { codexRpcInputDefault: false },
   };
   const proxy = new Proxy(scope, {
@@ -110,7 +141,6 @@ function personalTrigger(
       messageId: 'om_source',
       sender,
       gateText: '/ai answer',
-      keywordText: '/ai answer',
     },
   };
 }
@@ -156,31 +186,6 @@ describe('personal substitute admission source freeze', () => {
     expect(result.gate).not.toHaveBeenCalled();
   });
 
-  it('revalidates a manual pause that arrives while trust lookup is waiting', async () => {
-    let paused = false;
-    const deferred = deferredTrust();
-    const pending = admit(personalTrigger(), mode(true), { paused: () => paused, trust: deferred.trust });
-    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
-    paused = true;
-    deferred.resolve({ external: false, trust: 'internal' });
-    const result = await pending;
-    expect(result.rejection).toBe('personal_gate_manual_pause');
-    expect(result.trigger.replyAsOwner).not.toBe(true);
-    expect(result.trigger.ownerPolicy).toBeUndefined();
-  });
-
-  it('revalidates a chat block that arrives while trust lookup is waiting', async () => {
-    let current = mode(true);
-    const deferred = deferredTrust();
-    const pending = admit(personalTrigger(), () => current, { trust: deferred.trust });
-    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
-    current = mode(true, { excludedChats: ['oc_chat'] });
-    deferred.resolve({ external: false, trust: 'internal' });
-    const result = await pending;
-    expect(result.rejection).toBe('personal_gate_chat_blocked');
-    expect(result.trigger.ownerPolicy).toBeUndefined();
-  });
-
   it('rejects a global disable that arrives while trust lookup is waiting', async () => {
     let current = mode(true);
     const deferred = deferredTrust();
@@ -215,10 +220,61 @@ describe('personal substitute admission source freeze', () => {
 
       const colleague = await admit(personalTrigger({ openId: 'ou_colleague', senderType: 'user' }), mode(true, { readOnlyTools }));
       expect(colleague.rejection).toBeUndefined();
-      expect(colleague.trigger.readOnly).toEqual(readOnlyTools
-        ? { external: false }
-        : undefined);
+      expect(colleague.trigger.readOnly).toEqual({ external: false });
     }
+
+    const unrestrictedGroup = await admit(
+      personalTrigger({ openId: 'ou_colleague', senderType: 'user' }),
+      mode(true, { readOnlyTools: false, enableDm: false }),
+    );
+    expect(unrestrictedGroup.rejection).toBeUndefined();
+    expect(unrestrictedGroup.trigger.readOnly).toBeUndefined();
+  });
+
+  it('forces the ownerBang command onto the read-only lane and freezes the policy flag', async () => {
+    const bang = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    bang.sessionLane = 'read-only';
+    bang.ownerPolicy = { personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner_a' } };
+    bang.personalEvidence = {
+      ...bang.personalEvidence!,
+      targetMentioned: false,
+      gateText: '!do something',
+      ownerBang: true,
+    };
+    const settings: Partial<PersonalSubstituteGlobalConfig> = {
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+    };
+    const result = await admit(bang, mode(true, settings));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('read-only');
+    expect(result.trigger.readOnly).toEqual({ external: false });
+    expect(result.trigger.ownerPolicy).toMatchObject({ ownerBang: true, transport: 'platform' });
+  });
+
+  it('revalidates the ownerBang flag against the live config after trust lookup', async () => {
+    const bang = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    bang.sessionLane = 'read-only';
+    bang.ownerPolicy = { personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner_a' } };
+    bang.personalEvidence = {
+      ...bang.personalEvidence!,
+      targetMentioned: false,
+      gateText: '!do something',
+      ownerBang: true,
+    };
+    const bangSettings: Partial<PersonalSubstituteGlobalConfig> = {
+      transport: 'platform', readOnlyTools: true, allowExternal: false,
+      enableDm: false, requireMention: true, ownerBangChats: ['all-internal'],
+    };
+    // Removing the bang scope keeps the ordinary no-mention path admissible,
+    // so the consistency guard (not a gate reason) is what must reject.
+    const relaxed: Partial<PersonalSubstituteGlobalConfig> = {
+      ...bangSettings, ownerBangChats: [], requireMention: false, groupRequirePrefix: false,
+    };
+    let calls = 0;
+    const result = await admit(bang, () =>
+      mode(true, ++calls === 1 ? bangSettings : relaxed));
+    expect(result.rejection).toBe('personal_policy_changed');
   });
 
   it('keeps external owner turns read-only and never trusts display-name evidence', async () => {
@@ -258,11 +314,27 @@ describe('personal substitute admission source freeze', () => {
     expect(changedTrust.trigger.readOnly).toBeUndefined();
   });
 
-  it('revalidates bound owner, authored text and allowlist when admitting a bridge owner question', async () => {
+  it('keeps a migrated tiered owner on the isolated owner lane and rejects an unrestricted downgrade', async () => {
+    const settings: Partial<PersonalSubstituteGlobalConfig> = {
+      readOnlyTools: true, legacyUniqueOwnerRequired: true, enableDm: false,
+    };
+    const owner = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    owner.sessionLane = 'owner';
+    const result = await admit(owner, mode(true, settings));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.readOnly).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('owner');
+
+    const downgraded = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    downgraded.sessionLane = 'unrestricted';
+    expect((await admit(downgraded, mode(true, settings))).rejection).toBe('personal_policy_changed');
+  });
+
+  it('revalidates bound owner and authored text when admitting a bridge owner question', async () => {
     const makeTrigger = () => {
       const trigger = personalTrigger({ senderType: 'user', openId: 'ou_owner_a', isSelf: true });
       trigger.ownerPolicy = { personal: true, transport: 'platform' };
-      trigger.sessionLane = 'owner';
+      trigger.sessionLane = 'unrestricted';
       trigger.personalEvidence = {
         ...trigger.personalEvidence!, gateText: 'ask answer', targetMentioned: false,
         bridge: { external: false, chatMode: 'topic', providerChatId: 'oc_chat', providerMessageId: 'om_source',
@@ -271,20 +343,23 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
-      chatScope: 'allowlist', chats: ['oc_chat'], ownerPresencePauseMinutes: 10,
+      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'],
     };
     const accepted = await admit(makeTrigger(), mode(true, settings));
     expect(accepted.rejection).toBeUndefined();
-    expect(accepted.trigger).toMatchObject({ sessionLane: 'owner', ownerPolicy: {
+    expect(accepted.trigger).toMatchObject({ sessionLane: 'unrestricted', ownerPolicy: {
       transport: 'platform', personalBridge: { source: { messageId: 'om_source', rootMessageId: 'om_original' } },
     } });
-    for (const evidence of [{ forwarded: true }, { external: true }, { leadingMention: true }]) {
+    for (const { evidence, expected } of [
+      { evidence: { forwarded: true }, expected: 'personal_gate_chat_not_allowed' },
+      { evidence: { external: true }, expected: 'personal_gate_chat_not_allowed' },
+      { evidence: { leadingMention: true }, expected: 'personal_gate_mention_required' },
+    ]) {
       const bad = makeTrigger();
       Object.assign(bad.personalEvidence!.bridge!, evidence);
-      expect((await admit(bad, mode(true, settings))).rejection).toBe('personal_gate_mention_required');
+      expect((await admit(bad, mode(true, settings))).rejection).toBe(expected);
     }
-    for (const edit of [{ targets: [{ openId: 'ou_changed' }] }, { chats: ['oc_other'] }, { triggerPrefixes: ['other'] }]) {
+    for (const edit of [{ targets: [{ openId: 'ou_changed' }] }, { triggerPrefixes: ['other'] }]) {
       let calls = 0;
       const changed = await admit(makeTrigger(), () => mode(true, ++calls === 1 ? settings : { ...settings, ...edit }));
       expect(changed.rejection).toBeDefined();
@@ -304,8 +379,7 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
-      chatScope: 'allowlist', chats: ['oc_chat', 'oc_colleague'], enableDm: true,
+      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], enableDm: true,
     };
     const opts = { personalBridgeInbound: true as const };
     expect((await admit(makeTrigger(), mode(true, settings))).rejection).toBe('personal_inbound_changed');
@@ -328,7 +402,7 @@ describe('personal substitute admission source freeze', () => {
       .toBe('personal_inbound_changed');
     delete bare.personalEvidence!.bridge!.replyPlan;
     expect((await admit(bare, mode(true, allowed), opts)).rejection).toBe('personal_inbound_changed');
-    for (const edit of [{ enableDm: false }, { chats: ['oc_colleague'] }, { triggerPrefixes: ['other'] },
+    for (const edit of [{ enableDm: false }, { triggerPrefixes: ['other'] },
       { targets: [{ openId: 'ou_changed' }] }]) {
       let calls = 0;
       const changed = await admit(makeTrigger(), () => mode(true, ++calls === 1 ? settings : { ...settings, ...edit }), opts);
@@ -339,12 +413,12 @@ describe('personal substitute admission source freeze', () => {
 
   it('freezes an authorized bare topic reply only while its live scene and plugin evidence still match', async () => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [] };
+      readOnlyTools: true, groupTriggerPrefixes: [] };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
     const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
-    Object.assign(trigger.personalEvidence!, { gateText: 'answer', keywordText: 'answer', bridge: {
+    Object.assign(trigger.personalEvidence!, { gateText: 'answer', bridge: {
       external: false, chatMode: 'topic', leadingMention: true, unprefixedRequest: true,
       reactionPluginId: 'reader', providerChatId: 'oc_chat', providerMessageId: 'om_source',
       rootMessageId: 'om_root', replyPlan: { target, anchor: 'om_root', scope: 'thread' },
@@ -365,15 +439,14 @@ describe('personal substitute admission source freeze', () => {
 
   it.each([
     ['trusted sender', { trustedSenderOpenIds: ['ou_sender'] }],
-    ['duty bypass', { dutyMode: { enabled: true, allowMentionWithoutPrefix: true } }],
   ])('does not let a %s grant a frozen bare request after prefixes are required again', async (_label, extra) => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
-      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [], ...extra };
+      readOnlyTools: true, groupTriggerPrefixes: [], ...extra };
     const current = mode(true, settings);
     const trigger = personalTrigger();
     trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
     const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
-    Object.assign(trigger.personalEvidence!, { gateText: 'answer', keywordText: 'answer', bridge: {
+    Object.assign(trigger.personalEvidence!, { gateText: 'answer', bridge: {
       external: false, chatMode: 'topic', leadingMention: true, unprefixedRequest: true,
       reactionPluginId: 'reader', providerChatId: 'oc_chat', providerMessageId: 'om_source',
       rootMessageId: 'om_root', replyPlan: { target, anchor: 'om_root', scope: 'thread' },
@@ -405,30 +478,6 @@ describe('personal substitute admission source freeze', () => {
       personal: true,
       personalBridge: { providerChatId: '70001', openChatId: 'oc_chat' },
     });
-  });
-
-  it('revalidates chat scopes with the preferred alias even when openChatId is absent', async () => {
-    for (const testCase of [
-      {
-        patch: { chatScope: 'allowlist' as const, chats: ['oc_chat'] },
-        expected: undefined,
-      },
-      {
-        patch: { chatScope: 'blocklist' as const, excludedChats: ['oc_chat'] },
-        expected: 'personal_gate_chat_blocked',
-      },
-    ]) {
-      const trigger = personalTrigger();
-      trigger.personalEvidence!.bridge = {
-        external: false,
-        chatMode: 'group',
-        providerMessageId: '80001',
-        providerChatId: '70001',
-        chatId: 'oc_chat',
-      };
-      const result = await admit(trigger, mode(true, testCase.patch), { chatId: '70001' });
-      expect(result.rejection).toBe(testCase.expected);
-    }
   });
 
   it('freezes the default plugin transport and authenticated owner identity', async () => {
@@ -473,5 +522,389 @@ describe('personal substitute admission source freeze', () => {
     expect(result.rejection).toBe('personal_owner_identity_required');
     expect(result.gate).not.toHaveBeenCalled();
     expect(result.trigger.replyAsOwner).not.toBe(true);
+  });
+});
+
+describe('native group owner self-trigger revalidation', () => {
+  const settings: Partial<PersonalSubstituteGlobalConfig> = {
+    transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['/bot'],
+    groupRequirePrefix: true, requireMention: true,
+  };
+
+  function nativeGroupTrigger(
+    sender: import('../src/types.js').PersonalSubstituteTurnEvidence['sender'],
+    bridge: Record<string, unknown> = {},
+  ): SubstituteTrigger {
+    const trigger = personalTrigger(sender);
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'group',
+      targetMentioned: true,
+      gateText: '/bot answer',
+      bridge: {
+        nativeGroup: true,
+        chatMode: 'group',
+        external: false,
+        openChatId: 'oc_chat',
+        providerChatId: 'oc_chat',
+        chatId: 'oc_chat',
+        ...bridge,
+      },
+    };
+    return trigger;
+  }
+
+  const owner = { senderType: 'user' as const, openId: 'ou_owner_a', isSelf: true };
+  const colleague = { senderType: 'user' as const, openId: 'ou_colleague', isSelf: false };
+  const bridgeInbound = { personalBridgeInbound: true as const };
+
+  it('accepts the owner self-trigger only with the ingress-verified explicit prefix', async () => {
+    const accepted = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(accepted.rejection).toBeUndefined();
+    expect(accepted.trigger.sessionLane).toBe('unrestricted');
+
+    const bare = await admit(nativeGroupTrigger(owner), mode(true, settings), bridgeInbound);
+    expect(bare.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('accepts a userId-only alias under multiple same-open_id targets with the native lane', async () => {
+    const sender = { senderType: 'user' as const, userId: 'owner-user', isSelf: false };
+    const result = await admit(
+      nativeGroupTrigger(sender, { prefixedRequest: true }),
+      mode(true, {
+        ...settings,
+        targets: [
+          { openId: 'ou_owner_a' },
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('unrestricted');
+  });
+
+  it('keeps generic plugin userId-only senders on the existing read-only lane', async () => {
+    const trigger = personalTrigger({
+      senderType: 'user' as const,
+      userId: 'owner-user',
+      isSelf: false,
+    });
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'group',
+      targetMentioned: true,
+      gateText: '/bot answer',
+      bridge: {
+        external: false,
+        internal: true,
+        chatMode: 'group',
+        providerChatId: 'oc_chat',
+        chatId: 'oc_chat',
+        prefixedRequest: true,
+      },
+    };
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        inboundTransport: 'plugin',
+        targets: [
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('read-only');
+  });
+
+  it('keeps native P2P owner lane consistent under same-open_id alias targets', async () => {
+    const current = mode(true, {
+      ...settings,
+      enableDm: true,
+      readOnlyTools: true,
+      targets: [
+        { openId: 'ou_owner_a' },
+        { openId: 'ou_owner_a', userId: 'owner-user' },
+      ],
+    });
+    const triggers: SubstituteTrigger[] = [];
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a',
+      resolveMode: () => current,
+      ownsSession: () => false,
+      handleNewTopic: vi.fn((_data: unknown, ctx: { substituteTrigger: SubstituteTrigger }) => {
+        triggers.push(ctx.substituteTrigger);
+      }),
+      handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(),
+        isKnownOwnerEcho: () => false,
+        isPaused: () => false,
+        ownerSpokeAt: () => undefined,
+        noteOwnerSpoke: vi.fn(),
+      },
+    });
+    const aliasMessage = {
+      eventId: 'native-p2p-alias',
+      providerMessageId: '83001',
+      openMessageId: 'om_native_p2p_alias',
+      chatId: 'oc_dm',
+      providerChatId: 'oc_dm',
+      openChatId: 'oc_dm',
+      chatType: 'p2p' as const,
+      chatMode: 'direct' as const,
+      isExternal: false,
+      sender: { userId: 'owner-user', senderType: 'user', isSelf: true },
+      ownerSelfChat: { chatId: 'oc_dm', peerOpenId: 'ou_owner_a' },
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_owner_a', isOwnerSelfChat: true, isExternal: false },
+      mentions: [],
+      text: '/bot answer',
+      hasAttachments: false,
+      createdAtMs: NOW,
+    };
+    await delivery(aliasMessage, { nativeP2p: true, self: { openId: 'ou_owner_a' } });
+
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]!.sessionLane).toBe('owner');
+    const result = await admit(triggers[0]!, current, {
+      chatId: 'oc_dm',
+      personalBridgeInbound: true,
+    });
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.sessionLane).toBe('owner');
+
+    // The alias recovery is anchored by both the canonical owner and provider
+    // peer. A different peer or a contradictory sender open_id must stay closed.
+    for (const [index, patch] of [
+      {
+        sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+        ownerSelfChat: undefined,
+        p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_colleague', isOwnerSelfChat: false, isExternal: false },
+      },
+      { sender: { userId: 'owner-user', openId: 'ou_other', senderType: 'user', isSelf: true } },
+      { sender: { userId: 'guest-user', senderType: 'user', isSelf: true } },
+    ].entries()) {
+      await delivery({
+        ...aliasMessage,
+        ...patch,
+        eventId: `native-p2p-alias-invalid-${index}`,
+        providerMessageId: `8310${index}`,
+        openMessageId: `om_native_p2p_alias_invalid_${index}`,
+        text: `/bot answer invalid ${index}`,
+        createdAtMs: NOW + index + 1,
+      }, { nativeP2p: true, self: { openId: 'ou_owner_a' } });
+    }
+    expect(triggers).toHaveLength(1);
+  });
+
+  it('keeps an owner-authored colleague DM read-only during daemon revalidation even when guests are unrestricted', async () => {
+    const trigger = personalTrigger(owner);
+    trigger.sessionLane = 'read-only';
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatId: 'oc_dm',
+        prefixedRequest: true,
+        p2pPeer: {
+          chatId: 'oc_dm', peerOpenId: 'ou_colleague', isOwnerSelfChat: false, isExternal: false,
+        },
+      },
+    };
+    const current = mode(true, {
+      ...settings,
+      enableDm: true,
+      readOnlyTools: false,
+      effectiveGuestToolPolicy: 'off',
+      dmRequirePrefix: false,
+    });
+    const result = await admit(trigger, current, { chatId: 'oc_dm', ...bridgeInbound });
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.readOnly).toMatchObject({ external: false });
+    expect(result.trigger.sessionLane).toBe('read-only');
+
+    const wrongLane = structuredClone(trigger);
+    wrongLane.sessionLane = 'unrestricted';
+    const drift = await admit(wrongLane, current, { chatId: 'oc_dm', ...bridgeInbound });
+    expect(drift.rejection).toBe('personal_policy_changed');
+  });
+
+  it('rejects a contradictory native P2P identity even when guests have full tools', async () => {
+    const current = mode(true, {
+      ...settings,
+      enableDm: true,
+      effectiveGuestToolPolicy: 'off',
+      targets: [
+        { openId: 'ou_owner_a', unionId: 'on_owner_a' },
+        { openId: 'ou_owner_a', userId: 'owner-user' },
+      ],
+    });
+    const trigger = personalTrigger({
+      openId: 'ou_other',
+      unionId: 'on_owner_a',
+      senderType: 'user',
+      isSelf: false,
+    });
+    trigger.sessionLane = 'owner';
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatId: 'oc_dm',
+        prefixedRequest: true,
+      },
+    };
+
+    const result = await admit(trigger, current, {
+      chatId: 'oc_dm',
+      personalBridgeInbound: true,
+    });
+    expect(result.rejection).toBe('personal_native_p2p_changed');
+  });
+
+  it('does not trust a stale self flag without a consistent native P2P target identity', async () => {
+    const current = mode(true, {
+      ...settings,
+      transport: 'plugin',
+      nativeP2pEnabled: true,
+      enableDm: true,
+      targets: [
+        { openId: 'ou_owner_a' },
+        { openId: 'ou_owner_a', userId: 'owner-user' },
+      ],
+    });
+    const trigger = personalTrigger({ senderType: 'user', isSelf: true });
+    trigger.sessionLane = 'owner';
+    trigger.ownerPolicy = { personal: true, transport: 'private-bot' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      keywordText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatId: 'oc_dm',
+        prefixedRequest: true,
+      },
+    };
+
+    const result = await admit(trigger, current, {
+      chatId: 'oc_dm',
+      personalBridgeInbound: true,
+    });
+    // Native peer proof is evaluated before lane drift: a stale self flag with
+    // no target-consistent provider peer is rejected at the identity gate.
+    expect(result.rejection).toBe('personal_gate_sender_ignored');
+  });
+
+  it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
+    const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
+    expect(result.rejection).toBeUndefined();
+  });
+
+  it('covers a secondary owner alias when prefix policy drifts', async () => {
+    const trigger = nativeGroupTrigger(
+      { senderType: 'user' as const, openId: 'ou_owner_a', userId: 'owner-user', isSelf: false },
+      { prefixedRequest: true },
+    );
+    const result = await admit(
+      trigger,
+      mode(true, {
+        ...settings,
+        groupRequirePrefix: false,
+        triggerPrefixes: ['/other'],
+        targets: [
+          { openId: 'ou_owner_a' },
+          { openId: 'ou_owner_a', userId: 'owner-user' },
+        ],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBe('personal_policy_changed');
+  });
+
+  it('accepts explicitly allowed external native-group prefix evidence read-only', async () => {
+    const trigger = nativeGroupTrigger(owner, {
+      external: true,
+      externalPrefixedRequest: true,
+    });
+    const result = await admit(
+      trigger,
+      mode(true, { ...settings, allowExternal: true }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBeUndefined();
+    expect(trigger.sessionLane).toBe('read-only');
+  });
+
+  it('rejects native group prefixed owner requests without a verified mention', async () => {
+    const trigger = nativeGroupTrigger(owner, { prefixedRequest: true });
+    trigger.personalEvidence!.targetMentioned = false;
+    const result = await admit(trigger, mode(true, settings), bridgeInbound);
+    expect(result.rejection).toBe('personal_gate_mention_required');
+  });
+
+  it('rejects a partially matching owner identity with a conflicting secondary ID', async () => {
+    const conflictOwner = {
+      senderType: 'user' as const,
+      openId: 'ou_owner_a',
+      userId: 'wrong-user',
+      isSelf: true,
+    };
+    const result = await admit(
+      nativeGroupTrigger(conflictOwner, { prefixedRequest: true }),
+      mode(true, {
+        ...settings,
+        targets: [{ openId: 'ou_owner_a', userId: 'owner-user' }],
+      }),
+      bridgeInbound,
+    );
+    expect(result.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('revalidates the explicit prefix against the live policy and rejects forwards', async () => {
+    const drifted = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true }),
+      mode(true, { ...settings, triggerPrefixes: ['/other'] }),
+      bridgeInbound,
+    );
+    expect(drifted.rejection).toBe('personal_gate_prefix_required');
+
+    const forwarded = await admit(
+      nativeGroupTrigger(owner, { prefixedRequest: true, forwarded: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(forwarded.rejection).toBe('personal_gate_chat_not_allowed');
   });
 });
