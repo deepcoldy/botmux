@@ -155,7 +155,13 @@ describe('obtainCredentials 的企业微信分区', () => {
 
     const creds = await obtainCredentials(rl);
 
-    expect(creds).toEqual({ ok: true, appId: 'cli_manual', appSecret: 'manual-secret', brand: 'feishu' });
+    expect(creds).toEqual({
+      ok: true,
+      appId: 'cli_manual',
+      appSecret: 'manual-secret',
+      brand: 'feishu',
+      manual: true,
+    });
     expect(stdout).toContain(menuLine(3, 'setup.credentials.manual', 'zh'));
     for (const key of ['setup.platform.source_wecom_section', 'setup.platform.source_wecom_qr', 'setup.platform.source_wecom_manual']) {
       expect(stdout).not.toContain(shippedText(key, 'zh'));

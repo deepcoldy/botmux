@@ -2795,6 +2795,7 @@ export const messages: Record<string, string> = {
   'setup.credentials.validating': 'Validating credentials (obtaining tenant_access_token)…',
   'setup.credentials.valid': '✅ Credentials valid (tenant_access_token obtained successfully)',
   'setup.credentials.invalid': '❌ Credential validation failed ({error}): {message}',
+  'setup.credentials.connect_failed': '❌ Connection check failed ({error}): {message}',
   'setup.credentials.retry_hint': '   bots.json not written. Please run botmux setup again.',
 
   'setup.cli.select_title': 'Select CLI Adapter',
