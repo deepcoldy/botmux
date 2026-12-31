@@ -31,6 +31,7 @@ import {
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import * as processIdentity from '../src/utils/process-identity.js';
+import { hasOnlyInFlightOpeningAdmission } from '../src/core/opening-route.js';
 import type { NativeStatusRelayWitness } from '../src/types.js';
 
 const app = 'local_admission_test';
@@ -100,6 +101,53 @@ function fakeWorker() {
     stdout: new EventEmitter(), stderr: new EventEmitter(), send: vi.fn(() => true), kill: vi.fn(() => true) });
   return child as unknown as ChildProcess;
 }
+
+it.each([
+  'retained_activation_head',
+  'buffered_followup',
+  'protected_ledger_control',
+] as const)('keeps an existing owner ahead of an in-flight HTTP sibling: %s', async kind => {
+  const { post } = await startFixture();
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const checkAdmission = vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+  let releaseReclaim!: () => void;
+  const reclaim = vi.spyOn(idleSweeper, 'reclaimIdleWorkersForAdmissionAfterTurnDrain')
+    .mockImplementation(() => new Promise(resolve => { releaseReclaim = () => resolve([]); }));
+  const opening = await post(`existing-owner-a-${kind}`);
+  const { sessionId } = opening.body.target;
+  await vi.waitFor(() => expect(reclaim).toHaveBeenCalledOnce());
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  if (kind === 'retained_activation_head') {
+    ds.session.queuedActivationInput = { content: 'RETAINED_HEAD' };
+    ds.session.queuedActivationTurnId = 'om_retained_head';
+    ds.session.queuedActivationToken = 'retained-token';
+  } else if (kind === 'buffered_followup') {
+    ds.pendingFollowUps = ['BUFFERED_FOLLOWER'];
+  } else {
+    ds.session.codexAppDispatchLedger = [{ state: 'accepted', dispatchId: 'd1', turnId: 't1' } as any];
+  }
+  const onlyInFlight = hasOnlyInFlightOpeningAdmission(ds);
+  let sibling: Awaited<ReturnType<typeof post>>;
+  let siblingSpawnCalls = 0;
+  try {
+    sibling = await post(`existing-owner-b-${kind}`, sessionId);
+    siblingSpawnCalls = spawn.mock.calls.length;
+    expect(sibling.body).toMatchObject({ ok: false, errorCode: 'session_not_runnable' });
+    expect(siblingSpawnCalls).toBe(0);
+    expect(onlyInFlight).toBe(kind === 'protected_ledger_control');
+  } finally {
+    const admissionCallsBeforeRelease = checkAdmission.mock.calls.length;
+    releaseReclaim();
+    // Drain the shared marginal episode even when an assertion regresses. The
+    // rejected sibling performs no check, but a bypassed sibling may already
+    // have contributed one, so compare against the count at this exact boundary.
+    await vi.waitFor(() => expect(checkAdmission.mock.calls.length)
+      .toBeGreaterThan(admissionCallsBeforeRelease), { timeout: 3500 });
+  }
+});
 
 it.each([
   ['negative membership', { code: 0, data: { is_in_chat: false } }, 403, 'bot_not_in_chat'],
