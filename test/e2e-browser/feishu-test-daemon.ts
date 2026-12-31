@@ -7,7 +7,7 @@ import {
   type OnlineDaemonInfo,
 } from '../../src/utils/daemon-discovery.js';
 import type { ChatModeBot } from './chat-mode-scenarios.js';
-import { botDisplayNames } from './helpers.js';
+import { botDisplayNames, messageTag } from './helpers.js';
 
 export interface FeishuTestDaemonDeps {
   daemons(): OnlineDaemonInfo[];
@@ -83,6 +83,57 @@ async function daemonJson(
     throw new Error(`${bot} daemon ${init.method ?? 'GET'} ${path} failed: HTTP ${response.status} ${body?.error ?? body?.reason ?? ''}`.trim());
   }
   return body;
+}
+
+/**
+ * Authenticated, daemon-persisted evidence for a probe's current thread.
+ * The initial unique tag resolves one active session and freezes its root id;
+ * later reads follow only the active replacement with that same root (the
+ * placeholder created by /status after /close), never another topic or a closed
+ * historical session. No browser layout, focus or UUID-newness heuristic is
+ * involved in proving which command/reply pair belongs to the probe.
+ */
+export async function threadHistoryReader(
+  bot: ChatModeBot,
+  rootMessage: string,
+  deps: FeishuTestDaemonDeps = defaultDeps,
+): Promise<() => Promise<string>> {
+  const tag = messageTag(rootMessage);
+  const listSessions = async (): Promise<any[]> => {
+    const body = await daemonJson(bot, '/api/sessions', {}, deps);
+    return Array.isArray(body.sessions) ? body.sessions : [];
+  };
+  const matches = (await listSessions()).filter((row) =>
+    [row.previewUserFullText, row.previewUserText, row.previewTaskTitle]
+      .some((value) => typeof value === 'string' && value.includes(tag)));
+  const active = matches.filter((row) => row.status === 'active');
+  if (active.length !== 1) {
+    throw new Error(`Expected one active session for probe ${tag}; ambiguous ownership (${active.length})`);
+  }
+  const rootMessageId = active[0].rootMessageId;
+  if (typeof rootMessageId !== 'string' || !/^om_[A-Za-z0-9_-]+$/.test(rootMessageId)) {
+    throw new Error(`Probe ${tag} has no valid root message identity`);
+  }
+
+  return async () => {
+    const rooted = (await listSessions()).filter((row) => row.rootMessageId === rootMessageId);
+    const current = rooted.filter((row) => row.status === 'active');
+    if (current.length !== 1) return '';
+    const sessionId = current[0].sessionId;
+    if (typeof sessionId !== 'string' || !sessionId) return '';
+    const body = await daemonJson(
+      bot,
+      `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=50&preload=1`,
+      {},
+      deps,
+    );
+    const messages: any[] = Array.isArray(body.messages) ? body.messages : [];
+    const texts = messages
+      .filter((message) => !message.deleted && typeof message.content === 'string')
+      .map((message) => message.content.replace(/\r\n?/g, '\n').trim())
+      .filter((content) => content.length > 0);
+    return texts.length > 0 ? `${texts.join('\n')}\n` : '';
+  };
 }
 
 export async function readDmModeViaDaemon(
