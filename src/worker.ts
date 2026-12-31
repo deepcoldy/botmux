@@ -20058,12 +20058,13 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // the reply card shows it verbatim. Stripping it from the bubble alone would
   // make the two messages of one turn contradict each other.
   const adoptMode = lastInitConfig?.adoptMode === true;
-  const kept = adoptMode
-    ? wellFormed
-    : wellFormed.flatMap(entry => {
-      const withoutSentinel = cotEntryWithoutSentinel(entry);
-      return withoutSentinel ? [withoutSentinel] : [];
-    });
+  const hideThinking = lastInitConfig?.cotShowThinking === false;
+  const kept = wellFormed.flatMap(entry => {
+    if (hideThinking && entry.kind === 'thinking') return [];
+    if (adoptMode) return [entry];
+    const withoutSentinel = cotEntryWithoutSentinel(entry);
+    return withoutSentinel ? [withoutSentinel] : [];
+  });
   const key = `${turn.turnId}|${turn.dispatchAttempt ?? ''}`;
   if (key !== thinkingTurnKey) {
     // Preserve the previous turn's trailing update before a steer/new turn
@@ -20095,6 +20096,9 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
 
 function appendThinkingEntries(kept: readonly CotEntry[]): void {
   if (!kept.length) return;
+  const capEllipsis: CotEntry = lastInitConfig?.cotShowThinking === false
+    ? { kind: 'text', text: '…' }
+    : { kind: 'thinking', text: '…' };
   // Once the timeline has ended with a「…」node it never reopens for text or
   // new tool calls. The sole exception is a zero-length completion marker for
   // an already-displayed tool call: its real result may arrive after the cap,
@@ -20105,7 +20109,7 @@ function appendThinkingEntries(kept: readonly CotEntry[]): void {
   }
   if (thinkingTotalChars >= THINKING_ACCUMULATED_CAP) {
     thinkingCapNoted = true;
-    thinkingEntries.push({ kind: 'thinking', text: '…' });
+    thinkingEntries.push(capEllipsis);
     completeCotToolResultsAfterCap(kept);
     scheduleThinkingEmit();
     return;
@@ -20124,7 +20128,7 @@ function appendThinkingEntries(kept: readonly CotEntry[]): void {
         thinkingTotalChars += cotEntryChars(head);
       }
       thinkingCapNoted = true;
-      thinkingEntries.push({ kind: 'thinking', text: '…' });
+      thinkingEntries.push(capEllipsis);
       break;
     }
     thinkingEntries.push(entry);
@@ -20159,7 +20163,7 @@ function cotCapEllipsisIsTerminal(): boolean {
   // Array.isArray also keeps extracted-function probes with a minimal cap-only
   // scope inert; the production global is always an array.
   const last = Array.isArray(thinkingEntries) ? thinkingEntries.at(-1) : undefined;
-  return thinkingCapNoted && last?.kind === 'thinking' && last.text === '…';
+  return thinkingCapNoted && (last?.kind === 'thinking' || last?.kind === 'text') && last.text === '…';
 }
 
 /** Preserve pairing for results observed after the cap without reopening the
@@ -41365,6 +41369,17 @@ async function handleTrustedCodexAppMarker(
     if (!state.accepted) {
       rejectCodexAppControlMarker('invalid signed state');
       return false;
+    }
+    // Progress only. A signed busy state names the surviving reply owner,
+    // including a steered group. Never synthesize a native input/start event.
+    if (control && state.busy && state.tracksTurn !== false && typeof payload.activeReplyTurnId === 'string'
+      && lastInitConfig?.codexAppRecoveredDispatches?.length) {
+      const owner = codexAppTurnDispatchQueue.findByTurnId(payload.activeReplyTurnId);
+      if (owner?.recovered && owner.dispatchId) {
+        send({ type: 'codex_app_progress_binding', dispatchId: owner.dispatchId, turnId: owner.turnId,
+          dispatchAttempt: owner.dispatchAttempt,
+          ...(typeof payload.activeStartedAtMs === 'number' ? { startedAtMs: payload.activeStartedAtMs } : {}) });
+      }
     }
     // Old surviving runners omit this signed capability, so the worker
     // does not send a control record they cannot parse.

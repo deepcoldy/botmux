@@ -1024,7 +1024,10 @@ function emitRunnerState(
   busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined || compactBlocksNativeTurn(),
   tracksTurn = activeTurn !== null,
 ): void {
-  const activeReplyTurnId = replyOwner(activeTurn)?.replyTurnId;
+  const owner = replyOwner(activeTurn);
+  const activeReplyTurnId = owner?.replyTurnId;
+  // Match the final marker's clock for a steered group.
+  const activeStartedAtMs = (activeTurn?.accepted?.length ?? 0) > 1 ? owner?.receivedAtMs : activeTurn?.startedAtMs;
   const appServerProcess = client?.executionIdentity;
   const token = busy && tracksTurn && queue.length === 0 ? upgradeSteerToken(activeTurn) : undefined;
   emitMarker('state', {
@@ -1037,7 +1040,7 @@ function emitRunnerState(
     emitsTerminalRateLimit: true,
     ...(token ? { upgradeSteerV1: token, upgradeSteerChallenge: controlChallenge } : {}),
     ...(runnerReady && threadId ? { sideQuestionThreadId: threadId, supportsCompact: !compactUncertain } : {}),
-    ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
+    ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId, activeStartedAtMs } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
     // This process owns tool execution. The outer runner owns reply routing;
     // the signed state must attest both sides of that process boundary.

@@ -19,8 +19,8 @@ import { join } from 'node:path';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import { getLarkConnectionHealth } from './transport/connection-health.js';
 import {
-  INGRESS_GAP_FLUSH_MS, INGRESS_GAP_THRESHOLD_MS, LARK_LAST_REPUSH_MS, capIngressGapWindow, classifyIngressGapMessages, planIngressGapWindow, quarantineIngressGapCheckpoint,
-  readIngressGapCheckpoint, restartOutageFrom, writeIngressGapCheckpoint, type IngressGapCheckpoint, type IngressGapDecision, type IngressGapScanAudit,
+  INGRESS_GAP_FAILURE_NARROW_THRESHOLD, INGRESS_GAP_FLUSH_MS, INGRESS_GAP_NARROW_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, LARK_LAST_REPUSH_MS, IngressGapRecoveryTimeoutError, capIngressGapWindow, classifyIngressGapMessages, isIngressGapWindowOverflowError, narrowIngressGapWindowOnFailure, planIngressGapWindow, primaryIngressRecoveryWatchdogStage, quarantineIngressGapCheckpoint,
+  readIngressGapCheckpoint, restartOutageFrom, writeIngressGapCheckpoint, type IngressGapCheckpoint, type IngressGapDecision, type IngressGapRecoveryActiveStage, type IngressGapScanAudit,
   type IngressGapVerdict, type IngressGapWindow,
 } from './ingress-gap-recovery.js';
 import {
@@ -6054,6 +6054,7 @@ function runWithAbortDeadline<T>(
   timeoutMs: number,
   label: string,
   parent?: AbortSignal,
+  makeTimeoutError?: (error: Error) => Error,
 ): Promise<T> {
   const controller = new AbortController();
   return new Promise<T>((resolve, reject) => {
@@ -6070,7 +6071,10 @@ function runWithAbortDeadline<T>(
       reject(err);
     });
     const onParentAbort = () => fail(new Error(`${label} aborted`));
-    const timer = setTimeout(() => fail(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    const timer = setTimeout(() => {
+      const error = new Error(`${label} timed out after ${timeoutMs}ms`);
+      fail(makeTimeoutError?.(error) ?? error);
+    }, timeoutMs);
     if (parent?.aborted) { onParentAbort(); return; }
     parent?.addEventListener('abort', onParentAbort, { once: true });
     let task: Promise<T>;
@@ -6624,12 +6628,14 @@ async function recoverDurablePrimaryIngressOnce(input: {
     ? uniqueChats.filter(chat => !input.skipChat!(chat.chatId))
     : uniqueChats;
   let nextChat = 0;
+  const activeStages = new Map<string, IngressGapRecoveryActiveStage>();
   let scanned = 0;
   let enqueued = 0;
   const skippedChatIds: string[] = [];
   const recoveredEventIds: string[] = [];
 
   const recoverChat = async (chat: ChatBrief, signal: AbortSignal): Promise<void> => {
+    activeStages.set(chat.chatId, 'scan');
     let stoppedAtCutoff = false;
     let stoppedAtLimit = false;
     let messages: any[];
@@ -6672,9 +6678,11 @@ async function recoverDurablePrimaryIngressOnce(input: {
         `[durable-primary:${input.larkAppId}] ingress recovery skipped chat ${chat.chatId.substring(0, 12)}: `
         + `Lark code ${code}`,
       );
+      activeStages.set(chat.chatId, 'postprocess');
       await input.onChatRecovered?.(chat.chatId, createHash('sha256').update('').digest('hex'));
       return;
     }
+    activeStages.set(chat.chatId, 'postprocess');
     if (stoppedAtLimit && !stoppedAtCutoff) {
       if (!input.onScanLimit) {
         throw new Error(
@@ -6786,12 +6794,18 @@ async function recoverDurablePrimaryIngressOnce(input: {
           } catch (error) {
             if (!input.onChatFailed || runSignal.aborted || isLarkFrequencyLimited(error)) throw error;
             input.onChatFailed(chat.chatId, error);
+          } finally {
+            activeStages.delete(chat.chatId);
           }
         }
       },
     );
     await Promise.all(workers);
-  }, primaryRecoveryRunTimeoutMs(pendingChats.length), 'primary ingress recovery', input.signal);
+  }, primaryRecoveryRunTimeoutMs(pendingChats.length), 'primary ingress recovery', input.signal,
+  error => new IngressGapRecoveryTimeoutError(
+    error.message,
+    primaryIngressRecoveryWatchdogStage(activeStages.values()),
+  ));
 
   recoveredEventIds.sort();
   return {
@@ -7395,6 +7409,7 @@ function startIngressGapTracker(input: {
   // 启动这一遍完整跑完之前一直有效：中途又断线也不能退回按阈值判断，否则短停机的缺口会被清掉。
   let startupPending = outageFrom !== undefined;
   let pendingWindow: IngressGapWindow | undefined;
+  let consecutiveOverflowFailures = 0;
   let run: AbortController | undefined;
   let retryTimer: NodeJS.Timeout | undefined;
   let closed = false;
@@ -7460,7 +7475,8 @@ function startIngressGapTracker(input: {
     logger.info(
       `[ingress-gap:${larkAppId}] backfill start since=${new Date(window.since).toISOString()} `
       + `until=${new Date(window.until).toISOString()} outageFrom=${new Date(window.outageFrom).toISOString()}`
-      + (window.capped ? ' capped=24h' : '') + (window.startup ? ' startup' : ''),
+      + (window.narrowed ? ' capped=narrowed-15m' : window.capped ? ' capped=24h' : '')
+      + (window.startup ? ' startup' : ''),
     );
     void (async () => {
       try {
@@ -7499,6 +7515,7 @@ function startIngressGapTracker(input: {
         liveSince = undefined;
         legacyEvidenceIncomplete = undefined;
         pendingWindow = undefined;
+        consecutiveOverflowFailures = 0;
         startupPending = false;
         doneChats.clear();
         checkpoint = { ...checkpoint, lastScan: audit };
@@ -7513,6 +7530,27 @@ function startIngressGapTracker(input: {
         const superseded = run !== controller || controller.signal.aborted || closed;
         controller.abort(error);
         if (superseded) return;
+        if (isIngressGapWindowOverflowError(error)) {
+          consecutiveOverflowFailures += 1;
+          if (consecutiveOverflowFailures >= INGRESS_GAP_FAILURE_NARROW_THRESHOLD && pendingWindow) {
+            const narrowed = narrowIngressGapWindowOnFailure(pendingWindow, Date.now(), INGRESS_GAP_NARROW_WINDOW_MS);
+            if (narrowed) {
+              pendingWindow = narrowed;
+              outageFrom = narrowed.outageFrom;
+              doneChats.clear();
+              consecutiveOverflowFailures = 0;
+              save();
+              logger.warn(
+                `[ingress-gap:${larkAppId}] narrowing backfill window to last `
+                + `${Math.round(INGRESS_GAP_NARROW_WINDOW_MS / 60_000)}m after `
+                + `${INGRESS_GAP_FAILURE_NARROW_THRESHOLD} consecutive timeout/scan-limit failures; `
+                + `new since=${new Date(narrowed.since).toISOString()}`,
+              );
+            }
+          }
+        } else {
+          consecutiveOverflowFailures = 0;
+        }
         logger.warn(
           `[ingress-gap:${larkAppId}] backfill failed; outage kept, retrying in ${INGRESS_GAP_RETRY_MS}ms: `
           + `${error instanceof Error ? error.message : String(error)}`,
@@ -7532,6 +7570,7 @@ function startIngressGapTracker(input: {
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = undefined;
     pendingWindow = undefined;
+    consecutiveOverflowFailures = 0;
     doneChats.clear();
     // A hosted data-plane outage starts when sustained dial failures began,
     // not at the last application message (which may be many hours earlier).
