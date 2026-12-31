@@ -220,7 +220,7 @@ describe('TraeX initial baseline across resumed PID discovery', () => {
         + event(now + 1000, { type: 'task_complete', turn_id: 'new', last_agent_message: 'New answer', completed_at: (now + 1000) / 1000 }));
       const scope: Record<string, any> = {
         lastInitConfig: { cliId: 'traex', adoptMode: false }, backend: {}, lastSpawnEffectiveResume: true,
-        structuredBridgeIs: (id: string) => id === 'traex', codexBridgeRolloutPath: undefined,
+        structuredBridgeIs: (id: string) => id === 'traex', bridgeSpecFor: () => undefined, codexBridgeRolloutPath: undefined,
         traexBridgePidProbeLastMs: 0, TRAEX_BRIDGE_PID_PROBE_INTERVAL_MS: 5000,
         currentTraexObservedPid: () => 10, traexSessionIdFromRolloutPath: () => 'owned',
         findTraexRolloutByPid: () => ({ path, cliSessionId: 'owned' }), noteTraexProcessFileSource: vi.fn(), persistCliSessionId: vi.fn(),
