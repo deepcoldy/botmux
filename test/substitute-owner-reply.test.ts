@@ -218,6 +218,103 @@ describe('substitute owner-identity final delivery', () => {
     expect(send.mock.calls[0][1].text).toBe('answer\n\n— frozen personal');
   });
 
+  it('rejects a native-group turn without frozen prefix proof before platform grant', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const requestGrant = vi.fn();
+    const post = vi.fn();
+    await expect(sendSubstituteOwnerFinal({
+      ...base,
+      bot: { ...bot, larkAppId: 'cli_target' },
+      global: {
+        plugins: [],
+        personalSubstitute: {
+          enabled: true, targetBotAppId: 'cli_target', transport: 'platform', targets: [owner],
+        },
+      },
+      ownerPolicy: {
+        personal: true,
+        transport: 'platform',
+        personalOwner: owner,
+        personalBridge: {
+          providerChatId: 'oc_chat',
+          source: {
+            chatType: 'group', chatMode: 'group', messageId: 'om_native',
+            internal: true, nativeGroup: true,
+          },
+        },
+      },
+      target: { mode: 'quote', rootMessageId: 'om_native' },
+      platform: { requestGrant, post },
+    })).rejects.toMatchObject({ code: 'inbound_changed' });
+    expect(requestGrant).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('rejects a legacy generic plugin group turn without prefix proof before gateway send', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const send = vi.fn();
+    await expect(sendSubstituteOwnerFinal({
+      ...base,
+      bot: { ...bot, larkAppId: 'cli_target' },
+      global: {
+        plugins: [],
+        personalSubstitute: {
+          enabled: true, targetBotAppId: 'cli_target', transport: 'plugin', targets: [owner],
+          groupRequirePrefix: false,
+        },
+      },
+      ownerPolicy: {
+        personal: true,
+        transport: 'plugin',
+        personalOwner: owner,
+        personalBridge: {
+          providerChatId: 'oc_chat',
+          source: { chatType: 'group', chatMode: 'group', messageId: 'om_legacy', internal: true },
+        },
+      },
+      target: { mode: 'quote', rootMessageId: 'om_legacy' },
+      gateway: gatewayWith(send),
+    })).rejects.toMatchObject({ code: 'inbound_changed' });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('enforces live external access for generic plugin groups with frozen prefix proof', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const send = vi.fn().mockResolvedValue({
+      ok: true, status: 200, pluginId: 'generic_lark_bridge',
+      result: { ok: true, platform: 'lark', messageId: 'om_external_owner' },
+    });
+    const personalSubstitute = {
+      enabled: true, targetBotAppId: 'cli_target', transport: 'plugin' as const,
+      targets: [owner], allowExternal: true,
+    };
+    const input = {
+      ...base,
+      bot: { ...bot, larkAppId: 'cli_target' },
+      global: { plugins: [], personalSubstitute },
+      ownerPolicy: {
+        personal: true as const, transport: 'plugin' as const, personalOwner: owner,
+        personalBridge: {
+          providerChatId: 'oc_chat',
+          source: {
+            chatType: 'group' as const, chatMode: 'group' as const, messageId: 'om_external',
+            external: true, prefixedRequest: true as const, externalPrefixedRequest: true as const,
+          },
+        },
+      },
+      target: { mode: 'quote' as const, rootMessageId: 'om_external' },
+      gateway: gatewayWith(send),
+    };
+    await expect(sendSubstituteOwnerFinal({
+      ...input,
+      global: { plugins: [], personalSubstitute: { ...personalSubstitute, allowExternal: false } },
+    })).rejects.toMatchObject({ code: 'external_disabled' });
+    expect(send).not.toHaveBeenCalled();
+
+    await expect(sendSubstituteOwnerFinal(input)).resolves.toMatchObject({ messageId: 'om_external_owner' });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it('uses the fixed personal default, never the steward signature, and preserves explicit empty', async () => {
     const send = vi.fn().mockResolvedValue({
       ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: '70001' },

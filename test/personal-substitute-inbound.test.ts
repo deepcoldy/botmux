@@ -8,7 +8,7 @@ import {
   personalSubstituteInboundLarkEvent,
   stripLeadingMentionNames,
 } from '../src/core/personal-substitute-inbound.js';
-import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
+import { composeEffectiveSubstituteMode, evaluatePersonalSubstituteGate, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { normalizePersonalSubstituteConfig } from '../src/core/personal-substitute-config.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { inboundPolicy, personalSubstituteInboundRoute, PlatformReadInboundSource, PluginInboundSource } from '../src/core/personal-substitute-inbound-source.js';
@@ -162,6 +162,51 @@ describe('owner questions received by the unified plugin', () => {
     expect(admit(ask({ text: '  AsK\n 查 ' }), { ...policy, inboundTransport: 'auto' }))
       .toMatchObject({ ok: true, promptText: '查', readOnly: false });
   });
+
+  it.each([
+    { label: 'internal plugin transport', transport: 'plugin' as const, isExternal: false },
+    { label: 'authorized external platform transport', transport: 'platform' as const, isExternal: true },
+  ])('freezes group prefix proof for $label', async ({ transport, isExternal }) => {
+    const current = mode({
+      transport, inboundTransport: 'plugin', requireMention: false,
+      allowExternal: isExternal, triggerPrefixes: ['ask'],
+    });
+    const handle = vi.fn();
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => current, ownsSession: () => false,
+      handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW },
+    });
+    await delivery(message({
+      sender: { openId: 'ou_guest', senderType: 'user', isSelf: false },
+      mentions: [], text: 'ask question', isExternal,
+    }), { pluginId: 'reader', self: { openId: 'ou_owner' } });
+    expect(handle).toHaveBeenCalledOnce();
+    const bridge = handle.mock.calls[0][1].substituteTrigger.personalEvidence.bridge;
+    expect(bridge.prefixedRequest).toBe(true);
+    expect(bridge.unprefixedRequest).toBeUndefined();
+    expect(bridge.externalPrefixedRequest).toBe(isExternal ? true : undefined);
+  });
+
+  it.each([{ forwarded: true }, { hasAttachments: true }])(
+    'rejects non-authored plugin group input before delivery: %o', async patch => {
+      const current = mode({
+        transport: 'plugin', inboundTransport: 'plugin', requireMention: false,
+        groupRequirePrefix: false, triggerPrefixes: ['ask'],
+      });
+      const handle = vi.fn();
+      const delivery = createPersonalSubstituteInboundDelivery({
+        larkAppId: 'cli_target', resolveMode: () => current, ownsSession: () => false,
+        handleNewTopic: handle, handleThreadReply: handle,
+        admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW },
+      });
+      await delivery(message({
+        sender: { openId: 'ou_guest', senderType: 'user', isSelf: false },
+        mentions: [], text: 'ask question', isExternal: false, ...patch,
+      }), { pluginId: 'reader', self: { openId: 'ou_owner' } });
+      expect(handle).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['group', 'topic'] as const)('admits an unlisted internal %s only for an owner or a genuine mentioned question', chatMode => {
     const discovered = { ...policy, allowExternal: false, enableDm: true };
@@ -359,6 +404,36 @@ describe('personal bridge admission without a Bot in chat', () => {
       messageId: 'om_trigger', senderId: 'ou_colleague', content: '@本人 /botmux hi',
     });
     expect(event.message.chat_id).toBe('oc_group');
+  });
+
+  it.each(['native-first', 'ws-first'] as const)('keeps exactly one legal Bot WS turn with %s delivery after a native prefix rejection', order => {
+    const dedup = new PersonalSubstituteMessageDedupLedger();
+    const bare = message({ text: '@本人 hello' });
+    const relaxed = { transport: 'platform' as const, inboundTransport: undefined, groupRequirePrefix: false };
+    const current = mode(relaxed);
+    const wsGate = evaluatePersonalSubstituteGate({
+      mode: current, chatType: 'group', chatId: 'oc_group', sender: bare.sender,
+      text: 'hello', targetMentioned: true, now: NOW,
+    });
+    expect(wsGate).toMatchObject({ ok: true, promptText: 'hello' });
+    const native = () => admit(bare, relaxed, { nativeGroup: true, dedup });
+    const wsClaim = () => dedup.claimWithLease({
+      larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group',
+      senderId: bare.sender.openId!, text: 'hello', createdAtMs: bare.createdAtMs,
+      eventId: bare.eventId, messageIds: [bare.openMessageId!, bare.providerMessageId!],
+    }, NOW);
+    if (order === 'native-first') {
+      expect(native()).toMatchObject({ ok: false, reason: 'prefix_required' });
+      const claim = wsClaim();
+      expect(claim).toMatchObject({ claimed: true, duplicatePending: false });
+      claim.complete('delivered');
+      expect(native()).toMatchObject({ ok: false, reason: 'duplicate' });
+    } else {
+      const claim = wsClaim();
+      expect(claim.claimed).toBe(true);
+      claim.complete('delivered');
+      expect(native()).toMatchObject({ ok: false, reason: 'duplicate' });
+    }
   });
 
   it('keeps native direct follow-ups chat-scoped and rejects relay and unverified input', async () => {
@@ -2016,14 +2091,14 @@ describe('inbound effective policy', () => {
       triggerPrefixes: ['/ai', '!ai'], groupRequirePrefix: true, dmRequirePrefix: true,
     });
     expect(inboundPolicy({ triggerPrefixes: [], dmRequirePrefix: true })).toMatchObject({
-      triggerPrefixes: [], groupRequirePrefix: false, dmRequirePrefix: false,
+      triggerPrefixes: [], groupRequirePrefix: true, dmRequirePrefix: false,
     });
     expect(inboundPolicy({ triggerPrefixes: ['old'], groupTriggerPrefixes: ['new'], dmRequirePrefix: false }))
       .toMatchObject({ triggerPrefixes: ['new', 'old'], groupTriggerPrefixes: ['new'], dmTriggerPrefixes: ['old'],
         groupRequirePrefix: true, dmRequirePrefix: false });
     expect(inboundPolicy({ triggerPrefixes: ['old'], groupTriggerPrefixes: [], dmTriggerPrefixes: ['dm'] }))
       .toMatchObject({ triggerPrefixes: ['dm'], groupTriggerPrefixes: [], dmTriggerPrefixes: ['dm'],
-        groupRequirePrefix: false, dmRequirePrefix: true });
+        groupRequirePrefix: true, dmRequirePrefix: true });
     expect(inboundPolicy({ enableDm: false, groupTriggerPrefixes: ['group'], dmTriggerPrefixes: ['dm'] }))
       .toMatchObject({ triggerPrefixes: ['group'] });
     expect(inboundPolicy({ enableGroup: false, dmTriggerPrefixes: [] }))
