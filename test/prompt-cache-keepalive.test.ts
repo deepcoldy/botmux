@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InternalParentWaitStore } from '../src/core/internal-parent-wait.js';
@@ -274,3 +274,23 @@ it('waiting internal parent suppresses real keepalive sweep for two hours and re
   expect(runPromptCacheKeepaliveSweep([next],{bot:{},dataDir:dir,send,log:()=>{},now:NOON})).toBe(0);
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
+
+it('one unreadable wait record scans the shared directory only once for the whole sweep', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'keepalive-corrupt-'));
+  try {
+    globalConfig.promptCache = { keepalive: { enabled: true } };
+    const records = join(dir, 'internal-parent-wait-v1');
+    mkdirSync(records, { recursive: true });
+    writeFileSync(join(records, `${'c'.repeat(64)}.json`), '{');
+    const sessions = Array.from({ length: 3 }, (_, i) => session({ larkAppId: 'app', session: { sessionId: `sweep-${i}` } }));
+    const listHot = vi.spyOn(InternalParentWaitStore.prototype, 'listHot');
+    const log = vi.fn();
+    expect(() => runPromptCacheKeepaliveSweep(sessions, { bot: {}, dataDir: dir, send: () => true, log, now: NOON })).not.toThrow();
+    expect(listHot).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0][0]).toContain('unreadable');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
