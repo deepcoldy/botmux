@@ -8656,7 +8656,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'cot-rotate' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -21053,6 +21053,20 @@ async function cmdSend(
         && (!scheduleRemoveSelfTaskId || scheduleSelfCleanup?.removed === true)
         && liveMarkerCtx?.markerPid) {
         advanceAfterPrimaryFinal(false);
+      }
+    }
+    // Mid-turn non-final send or multi-file distribution into the session's
+    // own chat/topic: notify the daemon once AFTER all attachments have landed
+    // so the active CoT bubble closes cleanly above the files and lazily
+    // restarts below them if the agent keeps working. Strictly best-effort.
+    if (effectiveResponseKind !== 'final' && !replyingToFollowedThread && targetChatId === s.chatId) {
+      const cotRotatePort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (cotRotatePort) {
+        const cotRotateReason = (files.length + videoAttachments.length) > 0 ? 'multi_file_send' : 'mid_turn_send';
+        await postSessionCliIpc(cotRotatePort, sid, 'cot-rotate', {
+          ...(markerTurnId ? { expectedTurnId: markerTurnId } : {}),
+          reason: cotRotateReason,
+        }, AbortSignal.timeout(1_000)).catch(() => { /* cosmetic only */ });
       }
     }
     for (const u of uncertainAttachments) {

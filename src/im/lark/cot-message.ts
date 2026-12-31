@@ -306,6 +306,84 @@ const RECENT_COT_STATES_MAX = 8;
 const earlyTerminals = new WeakMap<DaemonSession, Map<string, 'done' | 'interrupted'>>();
 const retiredKeys = new WeakMap<DaemonSession, string[]>();
 
+/** Pending lazy CoT restart after a same-topic interruption or mid-turn /
+ *  multi-file send pushed newer messages below the active CoT bubble.
+ *  A fresh bubble is created ONLY if genuine unseen visible entries arrive
+ *  after `sentCount` (skipping orphan `tool_result` entries whose matching
+ *  `tool_call` lived in the rotated bubble). */
+interface PendingCotRotation {
+  turnKey: string;
+  turnId: string;
+  sentCount: number;
+  nodeOffset: number;
+}
+const MAX_COT_INTERRUPT_ROTATIONS_PER_TURN = 6;
+const pendingCotRotations = new WeakMap<DaemonSession, PendingCotRotation>();
+const cotRotationCounts = new WeakMap<DaemonSession, Map<string, number>>();
+
+/**
+ * Gracefully close the active CoT bubble (status='done') and arm a lazy
+ * restart below the interrupting message or dispatched files.
+ *
+ * Strictly cosmetic and idempotent:
+ * - No-op if there is no live created bubble with pushed content (`sentCount > 0`),
+ *   or if the turn uses unified beforeReply ordering, or once the per-turn
+ *   rotation cap (`MAX_COT_INTERRUPT_ROTATIONS_PER_TURN`) is reached.
+ * - Multiple rapid messages / multi-file uploads coalesce automatically: the
+ *   first call closes bubble #1 and arms `pendingCotRotations`; subsequent
+ *   calls before any new CoT bubble opens are no-ops.
+ */
+export function rotateCotMessageForInterruption(
+  ds: DaemonSession,
+  opts?: {
+    turnId?: string;
+    reason?: 'same_topic_message' | 'mid_turn_send' | 'multi_file_send';
+  },
+): boolean {
+  const state = states.get(ds);
+  if (!state || state.settled || state.disabled || state.pausedForRestore || state.finishStatus) return false;
+  if (state.beforeReply) return false;
+  if (!state.cotId || state.sentCount <= 0) return false;
+  if (opts?.turnId && state.turnId !== opts.turnId) return false;
+  if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
+
+  let counts = cotRotationCounts.get(ds);
+  const used = counts?.get(state.turnKey) ?? 0;
+  if (used >= MAX_COT_INTERRUPT_ROTATIONS_PER_TURN) return false;
+  if (!counts) {
+    counts = new Map();
+    cotRotationCounts.set(ds, counts);
+  }
+  counts.set(state.turnKey, used + 1);
+  while (counts.size > RECENT_COT_STATES_MAX) {
+    const oldest = counts.keys().next().value;
+    if (oldest === undefined) break;
+    counts.delete(oldest);
+  }
+
+  const watermark = state.sentCount;
+  const nextOffset = (state.nodeOffset ?? 0) + Math.max(state.reservedCount ?? 0, state.sentCount);
+  pendingCotRotations.set(ds, {
+    turnKey: state.turnKey,
+    turnId: state.turnId,
+    sentCount: watermark,
+    nodeOffset: nextOffset,
+  });
+
+  state.finishStatus = 'done';
+  state.pendingEntries = undefined;
+  state.pausedForRestore = false;
+  recordCotOrphanMarker(ds, state);
+  states.delete(ds);
+  recentStates.get(ds)?.delete(state.turnKey);
+  logger.info(
+    `[cot] rotated cot=${state.cotId} turn=${state.turnId.substring(0, 24)} `
+    + `reason=${opts?.reason ?? 'same_topic_message'} watermark=${watermark}`,
+  );
+  void pump(ds, state);
+  return true;
+}
+
 function retireKey(ds: DaemonSession, key: string): void {
   const keys = retiredKeys.get(ds) ?? [];
   if (!keys.includes(key)) keys.push(key);
@@ -2298,12 +2376,40 @@ function publishThinkingUpdate(
   if (!state) {
     const showThinking = cotThinkingEnabled(ds);
     const stripSentinels = shouldStripCotSentinels(ds);
+    let initialSentCount = 0;
+    let initialNodeOffset: number | undefined;
+    const pendingRotation = pendingCotRotations.get(ds);
+    if (pendingRotation) {
+      if (pendingRotation.turnKey === key) {
+        if (msg.entries.length <= pendingRotation.sentCount) {
+          return true;
+        }
+        // Skip leading orphan `tool_result` entries whose matching `tool_call`
+        // belonged to the previous (rotated) bubble (e.g. the Bash tool_result
+        // of `botmux send --files ...` itself). Only open a fresh bubble once
+        // genuine new visible work arrives after the interruption / file send.
+        let startIdx = pendingRotation.sentCount;
+        while (startIdx < msg.entries.length && msg.entries[startIdx].kind === 'tool_result') {
+          startIdx += 1;
+        }
+        const unseen = msg.entries.slice(startIdx);
+        if (unseen.length === 0 || !hasVisibleCotEntries(unseen, showThinking, stripSentinels)) {
+          return true;
+        }
+        pendingCotRotations.delete(ds);
+        initialSentCount = startIdx;
+        initialNodeOffset = pendingRotation.nodeOffset;
+      } else {
+        // A newer turn replaced the pending rotation from an earlier turn.
+        pendingCotRotations.delete(ds);
+      }
+    }
     // Avoid creating an empty CoT bubble when a real thinking_update batch
     // carries only filtered-out entries (e.g. hidden `thinking` or sentinel-only
     // text). Empty-entry probes from `prepareCotMessageBeforeReply` in unified
     // mode still create the ordering barrier before the reply card so later
     // tool calls and narration are not permanently lost.
-    if (msg.entries.length > 0 && !hasVisibleCotEntries(msg.entries, showThinking, stripSentinels)) {
+    if (initialSentCount === 0 && msg.entries.length > 0 && !hasVisibleCotEntries(msg.entries, showThinking, stripSentinels)) {
       return false;
     }
     state = {
@@ -2311,7 +2417,8 @@ function publishThinkingUpdate(
       turnId: msg.turnId,
       disabled: false,
       settled: false,
-      sentCount: 0,
+      sentCount: initialSentCount,
+      ...(initialNodeOffset !== undefined ? { nodeOffset: initialNodeOffset } : {}),
       pumping: false,
       beforeReply: mode !== 'legacy',
       ...((explicit || mode !== 'legacy') && earlyTerminals.get(ds)?.has(key) ? { finishStatus: earlyTerminals.get(ds)!.get(key) } : {}),
@@ -2392,6 +2499,7 @@ export function handleCotThinkingSuperseded(
   if (msg.sessionId !== ds.session.sessionId) return false;
   const finishStatus = opts?.finishStatus ?? 'done';
   const key = turnKeyOf(msg);
+  if (pendingCotRotations.get(ds)?.turnKey === key) pendingCotRotations.delete(ds);
   retireKey(ds, key);
   const details = appDetails.get(ds);
   if (details && turnKeyOf(details.msg) === key) appDetails.delete(ds);
@@ -2424,6 +2532,7 @@ export function handleCotThinkingSuperseded(
  * annotate the same bubble twice.
  */
 export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<void> {
+  pendingCotRotations.delete(ds);
   const state = states.get(ds);
   if (!state || state.settled) return;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
@@ -2487,6 +2596,7 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
  * Idempotent; no-op when nothing is live.
  */
 export function abortCotMessage(ds: DaemonSession): void {
+  pendingCotRotations.delete(ds);
   const state = states.get(ds);
   if (!state || state.settled) return;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
@@ -2553,6 +2663,13 @@ export function finalizeCotMessage(
   while (terminals.size > RECENT_COT_STATES_MAX) terminals.delete(terminals.keys().next().value!);
   earlyTerminals.set(ds, terminals);
   if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
+  if (!state && pendingCotRotations.get(ds)?.turnKey === key) {
+    // Bubble #1 was already closed cleanly on rotation and no new visible
+    // entries arrived afterward — clear the pending restart without opening
+    // an empty trailing bubble.
+    pendingCotRotations.delete(ds);
+    return true;
+  }
   if (!state && canResumeCotMessage(ds)) {
     const candidates = cotRecoveryMarkers(ds).filter(rec => rec.turnKey === key);
     if (candidates.length === 1) {
