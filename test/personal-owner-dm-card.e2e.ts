@@ -17,6 +17,8 @@ function readFileSyncText(url: URL): string {
   return readFileSync(url, 'utf8');
 }
 
+const OWNER_SSO_URL = 'https://t-m1.example.com/s/sess-owner?twinTurn=om_personal_turn';
+
 function ownerCard(status: StreamStatus, delivery?: { status: 'delivered' | 'failed'; reason?: string }): HistoryCardData {
   const raw = JSON.parse(buildStreamingCard(
     {
@@ -27,7 +29,7 @@ function ownerCard(status: StreamStatus, delivery?: { status: 'delivered' | 'fai
       },
     },
     'oc_example_group',
-    'https://terminal.example/readonly',
+    OWNER_SSO_URL,
     'Example AI Twin',
     '',
     status,
@@ -107,6 +109,23 @@ describe('personal-substitute owner-DM card visual evidence', () => {
       expect(text).not.toContain('terminal.example');
       expect(text).not.toContain('重启');
       expect(text).not.toContain('压缩');
+      // The primary terminal control is a direct URL button (no callback),
+      // while the suppressed writable URL never reaches the card.
+      const workingButtons: any[] = [];
+      const collect = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        if ((node as any).tag === 'button') workingButtons.push(node);
+        for (const value of Object.values(node as Record<string, unknown>)) {
+          if (Array.isArray(value)) value.forEach(collect);
+          else if (value && typeof value === 'object') collect(value);
+        }
+      };
+      collect(cards[0]!.card.elements);
+      const terminalButton = workingButtons.find(button => button.multi_url);
+      expect(terminalButton?.multi_url?.url).toBe(OWNER_SSO_URL);
+      expect(terminalButton?.value).toBeUndefined();
+      expect(workingButtons[0]?.multi_url?.url).toBe(OWNER_SSO_URL);
+      expect(JSON.stringify(cards[0]!.card)).not.toContain('write-secret');
       expect(errors).toEqual([]);
 
       const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;

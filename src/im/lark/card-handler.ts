@@ -220,6 +220,7 @@ import { activeSessionKey, sessionKey, sessionAnchorId, runtimeSessionAnchorId, 
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
+import { ownerDmCardTerminalUrlFor, personalOwnerDmSsoTerminalUrl } from '../../core/owner-dm-terminal-url.js';
 import { nativeSessionWebLink } from '../../core/native-session-web.js';
 import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -6771,7 +6772,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
       let cardJson: string | undefined;
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const cardTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -7389,12 +7390,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const native = nativeSessionWebLink(ds);
       if (authorizedPersonalOwnerDmAction) {
         const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
-        const ssoUrl = !native && !ds.riffAccessUrl && sessionSupportsWebTerminal(ds)
-          && platformTerminalReadEntryActive() && turnId
-          && ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy?.personalOwner?.unionId
-          ? buildPlatformDashboardLoginUrl(
-              `/s/${encodeURIComponent(ds.session.sessionId)}?twinTurn=${encodeURIComponent(turnId)}`,
-            )
+        // Strict SSO-only resolver: this legacy callback cannot fall back to a
+        // bearer URL. It also needs the same session-level route witness as a
+        // frozen card; otherwise reply "not ready" instead of issuing a link to
+        // the proxy's NOT FOUND page. New owner-DM cards hide this entry when
+        // either SSO or readiness is unavailable.
+        const ssoUrl = readableTerminalUrlFor(ds)
+          ? personalOwnerDmSsoTerminalUrl(ds, turnId)
           : undefined;
         if (ssoUrl) {
           const cardJson = JSON.stringify({
@@ -7595,7 +7597,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         opts: { canReceiveFreshFrame: boolean; serviceTierBadge: string | undefined; idleLabel: ReturnType<typeof streamCardLabel> },
       ): { cardJson: string; unavailable: boolean } => {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -7905,7 +7907,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // fresh screenshot PATCH (~1s).
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -8108,7 +8110,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // 唯一差异是 status 参数传 'interrupted' 而非 ds.lastScreenStatus。
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -8710,7 +8712,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
