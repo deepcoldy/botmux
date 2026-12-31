@@ -13,12 +13,12 @@ function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200 });
 }
 
-function session(id: string, status: string, rootMessageId = 'om_root_history') {
+function session(id: string, status: string, rootMessageId = 'om_root_history', preview = ROOT) {
   return {
     sessionId: id,
     rootMessageId,
     status,
-    previewUserFullText: ROOT,
+    previewUserFullText: preview,
   };
 }
 
@@ -40,7 +40,10 @@ function depsWithSessions(sessions: any[], histories: Record<string, any[]>) {
 
 describe('authenticated status history evidence', () => {
   it('reads the exact active probe and follows only its same-root replacement', async () => {
-    const sessions = [session('closed-before', 'closed'), session(LIVE, 'active')];
+    // `/api/sessions` rows expose stream statuses, not the persisted
+    // `Session.status: active`: a live worker is `idle`/`working`, and the
+    // worker-less placeholder after /close is `dormant`.
+    const sessions = [session('closed-before', 'closed'), session(LIVE, 'idle')];
     const histories = {
       [LIVE]: [
         { messageId: 'om_deleted', content: `/status\nSession: ${STALE}`, deleted: true },
@@ -57,7 +60,7 @@ describe('authenticated status history evidence', () => {
     const read = await threadHistoryReader('Claude', ROOT, deps);
 
     await expect(read()).resolves.toBe(`/status\nSession: ${LIVE}\nStatus: 运行中\n`);
-    sessions.splice(0, sessions.length, session(LIVE, 'closed'), session(PLACEHOLDER, 'active'));
+    sessions.splice(0, sessions.length, session(LIVE, 'closed'), session(PLACEHOLDER, 'dormant'));
     await expect(read()).resolves.toBe(`/status\nSession: ${PLACEHOLDER}\nStatus: 等待中\n`);
     expect(paths.filter(path => path.includes('/history?'))).toEqual([
       `/api/sessions/${LIVE}/history?limit=50&preload=1`,
@@ -68,10 +71,40 @@ describe('authenticated status history evidence', () => {
     await expect(read()).resolves.toBe('');
   });
 
+  it('accepts every non-closed row status the daemon emits for a logical active session', async () => {
+    for (const status of ['working', 'idle', 'analyzing', 'limited', 'stalled', 'starting', 'interrupted', 'dormant']) {
+      const { deps } = depsWithSessions([session(LIVE, status)], {
+        [LIVE]: [{ messageId: 'om_reply', content: `Session: ${LIVE}` }],
+      });
+      const read = await threadHistoryReader('Claude', ROOT, deps);
+      await expect(read()).resolves.toContain(LIVE);
+    }
+  });
+
+  it('freezes the resolved root and never reads another active topic', async () => {
+    const otherRoot = 'om_other_topic_root';
+    const otherId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
+    const sessions = [
+      session(LIVE, 'idle'),
+      session(otherId, 'working', otherRoot, 'e2e-other-topic-9999 unrelated probe'),
+    ];
+    const histories = {
+      [LIVE]: [{ messageId: 'om_reply', content: `Session: ${LIVE}` }],
+      [otherId]: [{ messageId: 'om_other_reply', content: `Session: ${otherId}` }],
+    };
+    const { deps, paths } = depsWithSessions(sessions, histories);
+    const read = await threadHistoryReader('Claude', ROOT, deps);
+
+    await expect(read()).resolves.toBe(`Session: ${LIVE}\n`);
+    expect(paths.filter(path => path.includes('/history?'))).toEqual([
+      `/api/sessions/${LIVE}/history?limit=50&preload=1`,
+    ]);
+  });
+
   it('rejects ambiguous active ownership instead of choosing by recency', async () => {
     const { deps } = depsWithSessions([
-      session(LIVE, 'active'),
-      session(PLACEHOLDER, 'active'),
+      session(LIVE, 'working'),
+      session(PLACEHOLDER, 'dormant'),
     ], {});
     await expect(threadHistoryReader('Claude', ROOT, deps)).rejects.toThrow(/ambiguous/i);
   });

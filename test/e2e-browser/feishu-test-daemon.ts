@@ -86,6 +86,17 @@ async function daemonJson(
 }
 
 /**
+ * `/api/sessions` rows carry the runtime/stream status, not the persisted
+ * `Session.status`: a logically active session reports `working`/`idle`/…
+ * while its worker is resident and `dormant` when suspended or pre-created
+ * without a worker (the placeholder `/status` creates after `/close`). Only
+ * `closed` is terminal, matching the dashboard's own active-row predicate.
+ */
+function isActiveSessionRow(row: any): boolean {
+  return typeof row?.status === 'string' && row.status !== 'closed';
+}
+
+/**
  * Authenticated, daemon-persisted evidence for a probe's current thread.
  * The initial unique tag resolves one active session and freezes its root id;
  * later reads follow only the active replacement with that same root (the
@@ -106,7 +117,7 @@ export async function threadHistoryReader(
   const matches = (await listSessions()).filter((row) =>
     [row.previewUserFullText, row.previewUserText, row.previewTaskTitle]
       .some((value) => typeof value === 'string' && value.includes(tag)));
-  const active = matches.filter((row) => row.status === 'active');
+  const active = matches.filter(isActiveSessionRow);
   if (active.length !== 1) {
     throw new Error(`Expected one active session for probe ${tag}; ambiguous ownership (${active.length})`);
   }
@@ -117,7 +128,7 @@ export async function threadHistoryReader(
 
   return async () => {
     const rooted = (await listSessions()).filter((row) => row.rootMessageId === rootMessageId);
-    const current = rooted.filter((row) => row.status === 'active');
+    const current = rooted.filter(isActiveSessionRow);
     if (current.length !== 1) return '';
     const sessionId = current[0].sessionId;
     if (typeof sessionId !== 'string' || !sessionId) return '';
