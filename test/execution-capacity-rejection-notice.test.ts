@@ -357,4 +357,69 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     expect(guestStopReply).not.toContain('/close');
     expect(guestStopReply).toMatch(/管理员|administrator/i);
   });
+
+  it('does not suggest /close to a grant-only user blocked by restrictGrantCommands even when /close is downgraded', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      canTalkDaemonCommands: ['/close'],
+      restrictGrantCommands: true,
+      globalGrants: ['ou_grant_user'],
+      executionConcurrency: CONCURRENCY,
+    });
+    const ds = makeWorkerlessSession();
+    ds.session.ownerOpenId = 'ou_admin_only';
+    ds.session.lastCallerOpenId = 'ou_grant_user';
+    fenceSessionForReconciliation(ds);
+
+    const accepted = workerPool.forkWorker(ds, 'continue please', {
+      resume: true,
+      turnId: 'om_grant_turn_1',
+      trustedCaller: {
+        requestUserOpenId: 'ou_grant_user',
+        requestLarkAppId: APP_ID,
+        senderType: 'user',
+      },
+    });
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    const reply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
+    expect(reply).not.toContain('/close');
+    expect(reply).toMatch(/管理员|administrator/i);
+  });
+
+  it('keeps /close guidance for a grant-only user when /close is downgraded and grant restriction is off', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      canTalkDaemonCommands: ['/close'],
+      globalGrants: ['ou_grant_user'],
+      executionConcurrency: CONCURRENCY,
+    });
+    const ds = makeWorkerlessSession();
+    ds.session.ownerOpenId = 'ou_admin_only';
+    ds.session.lastCallerOpenId = 'ou_grant_user';
+    fenceSessionForReconciliation(ds);
+
+    const accepted = workerPool.forkWorker(ds, 'continue please', {
+      resume: true,
+      turnId: 'om_grant_turn_2',
+      trustedCaller: {
+        requestUserOpenId: 'ou_grant_user',
+        requestLarkAppId: APP_ID,
+        senderType: 'user',
+      },
+    });
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).toContain('/close');
+  });
 });

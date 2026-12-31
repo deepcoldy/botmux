@@ -25,7 +25,6 @@ import {
   executionCapacityRejectionNoticeKey,
   type ExecutionCapacityRejectedCallback,
 } from './execution-capacity-rejection.js';
-import { canRunDaemonCommand } from '../im/lark/event-dispatcher.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
@@ -131,7 +130,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
-import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot } from '../im/lark/event-dispatcher.js';
+import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot, canRunDaemonCommand, humanCanRunDaemonCommand } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
@@ -28674,18 +28673,33 @@ function canRequesterCloseSession(
     ?? ds.session.lastCallerOpenId
     ?? ds.session.ownerOpenId;
   const senderUnionId = opts.trustedCaller?.requestUserUnionId
+    ?? opts.replyContext?.requesterUnionId
     ?? (senderOpenId && senderOpenId === ds.session.ownerOpenId ? ds.session.ownerUnionId : undefined);
   const botSender = opts.trustedCaller?.senderType === 'bot' || opts.replyContext?.requesterIsBot === true;
   try {
+    // 真人与 daemon 统一闸同口径：humanCanRunDaemonCommand 先过 restrictGrantCommands
+    // 的 grant 限制闸，再把 union 作为 memberUnionId 喂 canTalk 的 teamMember 腿。
+    if (!botSender) {
+      return humanCanRunDaemonCommand(
+        ds.larkAppId,
+        ds.chatId,
+        senderOpenId ?? '',
+        senderUnionId,
+        '/close',
+        ds.chatType,
+      );
+    }
     return canRunDaemonCommand(
       ds.larkAppId,
       ds.chatId,
       senderOpenId,
       senderUnionId,
       '/close',
-      undefined,
+      senderUnionId,
       ds.chatType,
-      botSender,
+      true,
+      true,
+      opts.replyContext?.requesterAppId,
     );
   } catch {
     return true;

@@ -31602,16 +31602,34 @@ async function notifyPrincipalLaneCapacityRejection(
       ?? (callerOpenId && callerOpenId === session.ownerOpenId ? session.ownerUnionId : undefined);
     let canClose = true;
     try {
-      canClose = canRunDaemonCommand(
-        noticeAppId,
-        session.chatId,
-        callerOpenId,
-        callerUnionId,
-        '/close',
-        undefined,
-        session.chatType,
-        caller?.senderType === 'bot',
-      );
+      if (caller?.senderType === 'bot') {
+        canClose = canRunDaemonCommand(
+          noticeAppId,
+          session.chatId,
+          callerOpenId,
+          callerUnionId,
+          '/close',
+          undefined,
+          session.chatType,
+          true,
+        );
+      } else if (grantCommandRestriction(
+        noticeAppId, session.chatId, callerOpenId ?? '', session.chatType, false,
+      ).blocked) {
+        canClose = false;
+      } else {
+        canClose = canRunDaemonCommand(
+          noticeAppId,
+          session.chatId,
+          callerOpenId,
+          undefined,
+          '/close',
+          callerUnionId,
+          session.chatType,
+          false,
+          false,
+        );
+      }
     } catch {
       canClose = true;
     }

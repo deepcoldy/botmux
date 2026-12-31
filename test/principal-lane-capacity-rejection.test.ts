@@ -196,6 +196,56 @@ describe('principal-lane execution capacity rejection regression', () => {
     });
   });
 
+  it('guides a non-operator principal-lane caller to contact an admin instead of /close', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      executionConcurrency: CONCURRENCY,
+    });
+
+    const guest = makeSession();
+    guest.session.principalLaneQueuedTurns![0]!.caller = {
+      requestUserOpenId: 'ou_guest_user',
+      requestLarkAppId: APP_ID,
+      senderType: 'user',
+    } as any;
+    sessionStore.updateSession(guest.session);
+    fenceSessionForReconciliation(guest);
+
+    expect(drive(guest)).toBe(false);
+    await flushMicrotasks();
+    expect(imReplies()).toHaveLength(1);
+    const guestText = String(imReplies()[0]![2]);
+    expect(guestText).not.toContain('/close');
+    expect(guestText).toMatch(/管理员|administrator/i);
+  });
+
+  it('still gives the /close guidance to an operator principal-lane caller on a restricted bot', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      executionConcurrency: CONCURRENCY,
+    });
+
+    const admin = makeSession();
+    admin.session.principalLaneQueuedTurns![0]!.caller = {
+      requestUserOpenId: 'ou_admin_only',
+      requestLarkAppId: APP_ID,
+      senderType: 'user',
+    } as any;
+    sessionStore.updateSession(admin.session);
+    fenceSessionForReconciliation(admin);
+
+    expect(drive(admin)).toBe(false);
+    await flushMicrotasks();
+    expect(imReplies()).toHaveLength(1);
+    expect(String(imReplies()[0]![2])).toContain('/close');
+  });
+
   it('releases a permanent head and drives the durable follower without reusing its notice', async () => {
     const ds = makeSession();
     const head = ds.session.principalLaneQueuedTurns![0]!;
