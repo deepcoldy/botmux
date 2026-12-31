@@ -655,6 +655,7 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
 
 interface PollerHandle {
   token: string;
+  readonly generation: number;
   epoch: number;
   stopped: boolean;
   timer?: ReturnType<typeof setTimeout>;
@@ -711,10 +712,30 @@ function nextPollDelayMs(elapsedMs: number, consecutiveErrors: number): number {
   return Math.max(base, errorBackoff);
 }
 
+function finishBackgroundAuthorized(
+  openId: string, ctx: Ctx, poller: PollerHandle,
+): 'authorized' | 'superseded' {
+  // A single-bot logout stops this poller without revoking the shared store.
+  if (poller.stopped) return 'superseded';
+  // Check the generation, remove this generation's marker and publish in one
+  // critical section so another daemon's retry cannot overtake the notification.
+  const current = withChallengeLock(ctx, () => {
+    if (poller.generation !== readRetryGeneration(ctx)) return false;
+    forgetNotSavedUnlocked(ctx);
+    notifyListeners(completionListeners, openId, ctx.tenant);
+    return true;
+  });
+  if (!current) return 'superseded';
+  return 'authorized';
+}
+
 async function finishBackgroundNotSaved(
   openId: string, tenant: MeegoTenant | undefined, ctx: Ctx, token: string, generation: number, poller: PollerHandle,
   knownStatus?: 'authorized' | 'missing' | 'unavailable',
 ): Promise<'authorized' | 'missing' | 'unavailable' | 'superseded'> {
+  // A pending or failed poll can observe a newer retry's terminal record.
+  // Never let the old poller adopt that generation or refresh its hold.
+  if (generation !== poller.generation) return 'superseded';
   let remembered: NotSavedRecord | null;
   try { remembered = rememberNotSaved(ctx, token, generation); } catch { remembered = null; }
   if (!remembered && generation !== readRetryGeneration(ctx)) return 'superseded';
@@ -723,11 +744,17 @@ async function finishBackgroundNotSaved(
     try { rmSync(ctx.home, { recursive: true, force: true }); } catch { /* best effort */ }
     return 'superseded';
   }
-  // A single-bot logout can stop this poller without revoking the shared
-  // store. A retry on another daemon can also supersede our status call.
+  if (status === 'authorized') return finishBackgroundAuthorized(openId, ctx, poller);
+  if (status === 'missing') {
+    // Keep the final fence and terminal event in the same critical section:
+    // a cross-daemon retry may otherwise start a new generation in between.
+    return withChallengeLock(ctx, () => {
+      if (poller.stopped || generation !== readRetryGeneration(ctx)) return 'superseded' as const;
+      reportNotSaved(openId, tenant);
+      return status;
+    });
+  }
   if (poller.stopped || generation !== readRetryGeneration(ctx)) return 'superseded';
-  if (status === 'authorized') { forgetNotSaved(ctx); notifyListeners(completionListeners, openId, tenant); }
-  else if (status === 'missing') reportNotSaved(openId, tenant);
   return status;
 }
 
@@ -744,7 +771,9 @@ function ensureChallengePoller(
 ): void {
   const key = pollerKey(openId, tenant);
   const existing = activePollers.get(key);
-  if (existing && !existing.stopped && existing.token === challenge.token && existing.epoch === startEpoch) {
+  const generation = challenge.generation ?? 0;
+  if (existing && !existing.stopped && existing.token === challenge.token
+    && existing.epoch === startEpoch && existing.generation === generation) {
     return;
   }
   existing?.stop();
@@ -753,6 +782,7 @@ function ensureChallengePoller(
   let missingSince: number | undefined;
   const handle: PollerHandle = {
     token: challenge.token,
+    generation,
     epoch: startEpoch,
     stopped: false,
     stop() {
@@ -805,13 +835,13 @@ function ensureChallengePoller(
         // Read-only path: never recreate a deleted or revoked store directory.
         const ctx: Ctx = { home: meegoHomeFor(openId, startEpoch), tenant };
         const current = readChallenge(ctx, Date.now());
+        if (current && (current.generation ?? 0) !== generation) return 'stop' as const;
         if (!current || current.token !== challenge.token) {
           // Another daemon may have completed the terminal write between our
           // polls. Its in-process event is not visible here; reconcile the
           // durable token state before stopping this daemon's wait.
           const terminal = notSavedForToken(ctx, challenge.token) ?? interruptedEvidence(ctx, challenge.token);
           if (terminal) {
-            if ((terminal.generation ?? 0) !== (challenge.generation ?? 0)) return 'stop' as const;
             const status = await finishBackgroundNotSaved(
               openId, tenant, ctx, challenge.token, terminal.generation ?? 0, handle,
             );
@@ -820,7 +850,7 @@ function ensureChallengePoller(
           // A sibling removes the challenge before its asynchronous status
           // check can publish not_saved. Re-read only local evidence for this
           // generation, bounded by the interrupted-poll window and link TTL.
-          if (!current && readRetryGeneration(ctx) === (challenge.generation ?? 0)) {
+          if (!current && readRetryGeneration(ctx) === generation) {
             const now = Date.now();
             missingSince ??= now;
             if (now - missingSince < INTERRUPTED_POLL_MS) return 'continue' as const;
@@ -863,7 +893,7 @@ function ensureChallengePoller(
             );
             return afterTerminalStatus(terminalStatus);
           }
-          if (status === 'authorized') { forgetNotSaved(ctx); notifyListeners(completionListeners, openId, tenant); }
+          finishBackgroundAuthorized(openId, ctx, handle);
           return 'stop' as const;
         }
         if (outcome === 'gone') {

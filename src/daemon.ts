@@ -531,7 +531,7 @@ import { confirmNativeGroupContextTurn, confirmNativeGroupContextInput } from '.
 import { resolveInboundAudio } from './im/lark/audio-transcribe.js';
 import { expandMergeForward } from './im/lark/merge-forward.js';
 import { bindResourcesToMessage, composeForwardFollowupContent, mergeMessageMentions } from './im/lark/forward-followup-content.js';
-import { buildQuoteHint, quoteHintLookupAllowed } from './im/lark/quote-hint.js';
+import { buildNativeP2pQuoteHint, buildQuoteHint, quoteHintLookupAllowed } from './im/lark/quote-hint.js';
 import {
   advanceTopicContextHintPendingTurn,
   buildInboundTopicContext,
@@ -1701,6 +1701,7 @@ import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } f
 import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import {
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
@@ -6143,7 +6144,18 @@ async function prepareSubstituteModeAdmission(
       ? !!evidenceSender
         && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender)
       : isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender));
-    const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
+    const colleagueAudience = !!trigger.personalEvidence
+      && isPersonalSubstituteNativeOwnerColleagueDm(mode, {
+        chatType: trigger.personalEvidence.chatType,
+        chatId,
+        sender: trigger.personalEvidence.sender,
+        bridge: trigger.personalEvidence.bridge,
+      });
+    const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, {
+      ownerSender,
+      scene: trigger.personalEvidence?.chatType,
+      colleagueAudience,
+    });
     if (!admission.allow) return 'external_chat_disabled';
     const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
     const sessionLane = personalSubstituteSessionLaneForReadOnly(
@@ -36894,7 +36906,12 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const lookupPolicy = groupContextReadPolicy(larkAppId, chatId);
   const codexAppQuoteContext = lookupPolicy === 'strict' || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
-    : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId), lookupPolicy === 'on-demand');
+    : ctx.nativeP2pSubstituteInbound === true
+      ? buildNativeP2pQuoteHint(
+        parsed, scope, anchor, chatId, data?.__personalSubstituteQuotedMessage,
+        data?.__personalSubstituteQuotedMessageId,
+      )
+      : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId), lookupPolicy === 'on-demand');
   const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType,
@@ -39798,13 +39815,23 @@ async function handleThreadReplyAdmittedInner(
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
   const lookupPolicy = groupContextReadPolicy(larkAppId, ctx.chatId);
   const quoteHint = zeroInjection || suppressForwardSeedQuoteHint
-    || !quoteHintLookupAllowed(lookupPolicy, !!crossChatOrigin) ? '' : buildQuoteHint(
-    parsed,
-    crossChatOrigin ? 'thread' : scope,
-    crossChatOrigin?.followedRootMessageId ?? anchor,
-    localeForBot(larkAppId),
-    lookupPolicy === 'on-demand',
-  );
+    || !quoteHintLookupAllowed(lookupPolicy, !!crossChatOrigin) ? ''
+    : ctx.nativeP2pSubstituteInbound === true
+      ? buildNativeP2pQuoteHint(
+        parsed,
+        crossChatOrigin ? 'thread' : scope,
+        crossChatOrigin?.followedRootMessageId ?? anchor,
+        ctx.chatId,
+        data?.__personalSubstituteQuotedMessage,
+        data?.__personalSubstituteQuotedMessageId,
+      )
+      : buildQuoteHint(
+        parsed,
+        crossChatOrigin ? 'thread' : scope,
+        crossChatOrigin?.followedRootMessageId ?? anchor,
+        localeForBot(larkAppId),
+        lookupPolicy === 'on-demand',
+      );
   const reportHint = zeroInjection ? '' : buildReportReplyContext(inputSession?.session.reportReplyReferences);
   const openingTraceName = !inputSession && ctxChatId && ctxChatType === 'group' && !ctx.crossChatThreadFollowUp
     && needsGroupNameForTraceScope(getBot(larkAppId).config.defaultOncall)

@@ -1208,6 +1208,20 @@ function publishTurnThinking(turn: ActiveTurn, method: string, params: JsonObjec
   if (marker) emitMarker('thinking', marker);
 }
 
+function flushTurnThinking(turn: ActiveTurn): void {
+  const entries = cotCollector.drain();
+  if (privateIntermediateOutput(turn)) return;
+  const replyTurnId = replyOwner(turn)?.replyTurnId;
+  if (!replyTurnId) return;
+  // Keep each marker within the wire entry limit even if a malformed stream
+  // left many unfinished items. The final reservation is still alive here, so
+  // the worker can resolve this exact reply owner before consuming the final.
+  for (const entry of entries) {
+    const marker = prepareCodexAppCotMarker(replyTurnId, [entry]);
+    if (marker) emitMarker('thinking', marker);
+  }
+}
+
 const userInputRequests = new Map<number | string, { turnId?: string; controller: AbortController }>();
 const asyncUserInputRequests = new Map<string, { turnId: string; controller: AbortController }>();
 const seenAsyncQuestions = new Set<string>();
@@ -3177,6 +3191,11 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
  */
 function finalizeAcceptedGroup(turn: ActiveTurn): void {
   if (turn.phase === 'fenced') return;
+  // All ordinary/group/reconcile settlements converge here before their first
+  // final. Drain deferred public text while the old reply reservation still
+  // exists; a late item/completed in the preceding notification batch has
+  // already settled its stream, so it cannot be emitted twice.
+  flushTurnThinking(turn);
   const group = turn.accepted && turn.accepted.length > 0
     ? turn.accepted
     : [{ input: { content: '' }, receivedAtMs: turn.startedAtMs } as Dispatch];

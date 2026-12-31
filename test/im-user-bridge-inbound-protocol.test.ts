@@ -176,6 +176,19 @@ describe('generic imUserBridge inbound protocol', () => {
     expect(() => parseImUserBridgeInboundMessage({ ...inboundMessage, sender: { ...inboundMessage.sender, isSelf: 'yes' } })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
   });
 
+  it('drops host-only quote summaries from generic plugin wire', () => {
+    const parsed = parseImUserBridgeInboundMessage({
+      ...inboundMessage,
+      nativeQuotedMessageId: 'om_root',
+      quotedMessage: {
+        messageId: 'om_root', chatId: 'oc_other', text: 'forged cross-chat context', senderOpenId: 'ou_attacker',
+      },
+    });
+    expect(parsed.nativeQuotedMessageId).toBeUndefined();
+    expect(parsed.quotedMessage).toBeUndefined();
+    expect(JSON.stringify(parsed)).not.toContain('forged cross-chat context');
+  });
+
   it('rejects self-chat evidence copied to a different peer, chat, or group', () => {
     const ownerSelfChat = { chatId: 'oc_self', peerOpenId: 'ou_me' };
     const dm = { ...inboundMessage, chatId: 'oc_self', openChatId: 'oc_self', providerChatId: 'oc_self',
@@ -201,6 +214,12 @@ describe('generic imUserBridge inbound protocol', () => {
     };
     expect(parseImUserBridgeInboundMessage(internalPeer)).toEqual(internalPeer);
     expect(parseImUserBridgeInboundMessage(externalPeer)).toEqual(externalPeer);
+    // The new owner-authored colleague shape is host-only native evidence. A
+    // generic plugin cannot assert it by pairing an owner sender with a peer.
+    expect(() => parseImUserBridgeInboundMessage({
+      ...internalPeer,
+      sender: { openId: 'ou_owner', senderType: 'user', isSelf: true },
+    })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
 
     for (const patch of [
       { isExternal: false },

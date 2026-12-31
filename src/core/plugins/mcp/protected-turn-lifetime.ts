@@ -9,6 +9,7 @@ export interface ProtectedMcpCallLifetime {
   authorityCurrent?: () => boolean;
 }
 export type ProtectedMcpCallLease = (() => void) & {
+  signal: AbortSignal;
   isCurrent: (identity: GatewayTrustedTurnIdentity | undefined) => boolean;
 };
 export type ProtectedMcpCallLifetimeHandler = (call: ProtectedMcpCallLifetime) => ProtectedMcpCallLease | undefined;
@@ -41,12 +42,14 @@ export class ProtectedMcpTurnLifetime {
     const authorityCurrent = call.authorityCurrent ?? (() => scope === resultAuthorityScope(this.options.currentIdentity()));
     const turnId = identity.turnId;
     const key = turnKey(turnId, identity.dispatchAttempt);
+    const lease = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const abort = () => entry.stop('cancelled');
     const entry = { key, scope, deadlineMs, current: () => authorityCurrent() && !signal.aborted && deadlineMs > now(), stop: (reason: 'settled' | 'timeout' | 'cancelled' | 'revoked') => {
       if (!this.calls.delete(entry)) return;
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
+      if (reason !== 'settled') lease.abort();
       this.publishHold();
       this.options.onStop?.({ turnId, dispatchAttempt: identity.dispatchAttempt, reason });
       if ([...this.calls].some(other => other.key === key)) return;
@@ -76,6 +79,7 @@ export class ProtectedMcpTurnLifetime {
     signal.addEventListener('abort', abort, { once: true });
     this.publishHold();
     return Object.assign(() => entry.stop('settled'), {
+      signal: lease.signal,
       isCurrent: (requested: GatewayTrustedTurnIdentity | undefined) => this.calls.has(entry)
         && scope === resultAuthorityScope(requested) && entry.current(),
     });
