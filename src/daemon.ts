@@ -880,6 +880,7 @@ import {
 } from './core/worker-pool.js';
 import {
   executionCapacityRejectionNoticeKey,
+  principalLaneTerminalRejectionNoticeKey,
   type ExecutionCapacityRejection,
 } from './core/execution-capacity-rejection.js';
 import type { TransientWorkerSpawnRetryOptions } from './core/worker-spawn-retry.js';
@@ -31595,13 +31596,32 @@ async function notifyPrincipalLaneCapacityRejection(
   const providerUuid = `capacity_rejected_${createHash('sha256').update(notice.recordId).digest('hex').slice(0, 24)}`;
   principalLaneCapacityRejectionNoticeInFlight.set(deliveryKey, notice.recordId);
   try {
-    const noticeKey = executionCapacityRejectionNoticeKey(reason)
-      ?? 'worker.execution_capacity_rejected.principal_lane_terminal';
+    const noticeAppId = session.larkAppId ?? larkAppId;
+    const callerOpenId = caller?.requestUserOpenId ?? session.ownerOpenId;
+    const callerUnionId = caller?.requestUserUnionId
+      ?? (callerOpenId && callerOpenId === session.ownerOpenId ? session.ownerUnionId : undefined);
+    let canClose = true;
+    try {
+      canClose = canRunDaemonCommand(
+        noticeAppId,
+        session.chatId,
+        callerOpenId,
+        callerUnionId,
+        '/close',
+        undefined,
+        session.chatType,
+        caller?.senderType === 'bot',
+      );
+    } catch {
+      canClose = true;
+    }
+    const noticeKey = executionCapacityRejectionNoticeKey(reason, { canClose })
+      ?? principalLaneTerminalRejectionNoticeKey({ canClose });
     await reply(
       storedSessionAnchorId(session),
-      `${callerAt}${tr(noticeKey, undefined, localeForBot(session.larkAppId ?? larkAppId))}`,
+      `${callerAt}${tr(noticeKey, undefined, localeForBot(noticeAppId))}`,
       'text',
-      session.larkAppId ?? larkAppId,
+      noticeAppId,
       undefined,
       { uuid: providerUuid },
     );

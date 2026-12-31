@@ -279,4 +279,82 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     const replyText = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
     expect(replyText).toContain('/close');
   });
+
+  it('guides non-operator users to contact an administrator instead of suggesting /close when allowlist restricts /close', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      executionConcurrency: CONCURRENCY,
+    });
+    const ds = makeWorkerlessSession();
+    ds.session.ownerOpenId = 'ou_guest_user';
+    ds.session.lastCallerOpenId = 'ou_guest_user';
+    fenceSessionForReconciliation(ds);
+
+    const accepted = workerPool.forkWorker(ds, 'continue please', {
+      resume: true,
+      turnId: 'om_guest_turn_1',
+      trustedCaller: {
+        requestUserOpenId: 'ou_guest_user',
+        requestLarkAppId: APP_ID,
+        senderType: 'user',
+      },
+    });
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    const guestReply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
+    expect(guestReply).not.toContain('/close');
+    expect(guestReply).toMatch(/管理员|administrator/i);
+
+    // Operator on the same restricted bot still receives the /close guidance.
+    sessionReplyMock.mockClear();
+    const adminAccepted = workerPool.forkWorker(ds, 'admin follow-up', {
+      resume: true,
+      turnId: 'om_admin_turn_1',
+      trustedCaller: {
+        requestUserOpenId: 'ou_admin_only',
+        requestLarkAppId: APP_ID,
+        senderType: 'user',
+      },
+    });
+    expect(adminAccepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).toContain('/close');
+
+    // /stop by a non-operator (e.g. when /stop is in canTalkDaemonCommands but /close is not)
+    // also guides contacting an administrator instead of /close.
+    sessionReplyMock.mockClear();
+    await handleCommand(
+      '/stop',
+      ds.session.rootMessageId,
+      {
+        messageId: 'om_cmd_stop_guest',
+        chatId: ds.chatId,
+        chatType: 'group',
+        content: '/stop',
+        senderId: 'ou_guest_user',
+        msgType: 'text',
+        createTime: String(Date.now()),
+        mentions: [],
+        rootId: ds.session.rootMessageId,
+      } as any,
+      {
+        activeSessions,
+        getActiveCount: () => activeSessions.size,
+        lastRepoScan: new Map(),
+        sessionReply: sessionReplyMock,
+      } as any,
+      APP_ID,
+    );
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    const guestStopReply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
+    expect(guestStopReply).not.toContain('/close');
+    expect(guestStopReply).toMatch(/管理员|administrator/i);
+  });
 });

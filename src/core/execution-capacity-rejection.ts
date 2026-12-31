@@ -1,8 +1,13 @@
 export type ExecutionCapacityRejectionNoticeKey =
   | 'worker.execution_capacity_rejected.reconciliation_required'
+  | 'worker.execution_capacity_rejected.reconciliation_required_contact_admin'
   | 'worker.execution_capacity_rejected.queue_full'
   | 'worker.execution_capacity_rejected.disabled_by_limit'
   | 'worker.execution_capacity_rejected.input_too_large';
+
+export type PrincipalLaneTerminalRejectionNoticeKey =
+  | 'worker.execution_capacity_rejected.principal_lane_terminal'
+  | 'worker.execution_capacity_rejected.principal_lane_terminal_contact_admin';
 
 export interface ExecutionCapacityRejection {
   reason: string;
@@ -26,10 +31,15 @@ export function classifyExecutionCapacityRejection(reason: string): ExecutionCap
   return { reason, retryable: RETRYABLE_REJECTION_REASONS.has(reason) };
 }
 
-export function executionCapacityRejectionNoticeKey(reason: string): ExecutionCapacityRejectionNoticeKey | undefined {
+export function executionCapacityRejectionNoticeKey(
+  reason: string,
+  opts?: { canClose?: boolean },
+): ExecutionCapacityRejectionNoticeKey | undefined {
   switch (reason) {
     case 'submission_requires_reconciliation':
-      return 'worker.execution_capacity_rejected.reconciliation_required';
+      return opts?.canClose === false
+        ? 'worker.execution_capacity_rejected.reconciliation_required_contact_admin'
+        : 'worker.execution_capacity_rejected.reconciliation_required';
     case 'capacity_queue_full':
     case 'session_input_queue_full':
       return 'worker.execution_capacity_rejected.queue_full';
@@ -40,4 +50,12 @@ export function executionCapacityRejectionNoticeKey(reason: string): ExecutionCa
     default:
       return undefined;
   }
+}
+
+export function principalLaneTerminalRejectionNoticeKey(
+  opts?: { canClose?: boolean },
+): PrincipalLaneTerminalRejectionNoticeKey {
+  return opts?.canClose === false
+    ? 'worker.execution_capacity_rejected.principal_lane_terminal_contact_admin'
+    : 'worker.execution_capacity_rejected.principal_lane_terminal';
 }

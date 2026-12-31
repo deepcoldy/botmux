@@ -25,6 +25,7 @@ import {
   executionCapacityRejectionNoticeKey,
   type ExecutionCapacityRejectedCallback,
 } from './execution-capacity-rejection.js';
+import { canRunDaemonCommand } from '../im/lark/event-dispatcher.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
@@ -28661,6 +28662,36 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
       });
 }
 
+function canRequesterCloseSession(
+  ds: DaemonSession,
+  opts: {
+    replyContext?: CapacityRequest['replyContext'];
+    trustedCaller?: TrustedCaller;
+  },
+): boolean {
+  const senderOpenId = opts.trustedCaller?.requestUserOpenId
+    ?? opts.replyContext?.requesterOpenId
+    ?? ds.session.lastCallerOpenId
+    ?? ds.session.ownerOpenId;
+  const senderUnionId = opts.trustedCaller?.requestUserUnionId
+    ?? (senderOpenId && senderOpenId === ds.session.ownerOpenId ? ds.session.ownerUnionId : undefined);
+  const botSender = opts.trustedCaller?.senderType === 'bot' || opts.replyContext?.requesterIsBot === true;
+  try {
+    return canRunDaemonCommand(
+      ds.larkAppId,
+      ds.chatId,
+      senderOpenId,
+      senderUnionId,
+      '/close',
+      undefined,
+      ds.chatType,
+      botSender,
+    );
+  } catch {
+    return true;
+  }
+}
+
 function notifyExecutionCapacityRejection(
   ds: DaemonSession,
   reason: string,
@@ -28670,6 +28701,7 @@ function notifyExecutionCapacityRejection(
     notifyRejection?: false;
     onExecutionCapacityRejected?: ExecutionCapacityRejectedCallback;
     replyContext?: CapacityRequest['replyContext'];
+    trustedCaller?: TrustedCaller;
   },
 ): void {
   if (opts.turnId) {
@@ -28679,7 +28711,8 @@ function notifyExecutionCapacityRejection(
   }
   const rejectionHandled = opts.onExecutionCapacityRejected?.(classifyExecutionCapacityRejection(reason)) === true;
   if (rejectionHandled || opts.notifyRejection === false || (!opts.turnId && !opts.hasUserContent) || !callbacks) return;
-  const noticeKey = executionCapacityRejectionNoticeKey(reason);
+  const canClose = canRequesterCloseSession(ds, opts);
+  const noticeKey = executionCapacityRejectionNoticeKey(reason, { canClose });
   if (!noticeKey) return;
   const replyOpts = opts.replyContext
     ? { replyContext: opts.replyContext, replyTarget: opts.replyContext.target }
@@ -29216,6 +29249,7 @@ export function sendWorkerInput(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
+        trustedCaller: opts.trustedCaller,
       });
       return false;
     }
@@ -29367,6 +29401,7 @@ function sendWorkerInputUnmetered(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
+        trustedCaller: opts.trustedCaller,
       });
       return false;
     }
@@ -31873,6 +31908,7 @@ function forkWorkerAdmitted(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
+        trustedCaller: typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null ? resumeOrTurnId.trustedCaller : undefined,
       });
       opts.onAdmission?.('rejected');
       return false;
@@ -54394,6 +54430,7 @@ export function forkAdoptWorker(ds: DaemonSession, opts: AdoptWorkerOptions = {}
       notifyRejection: opts.notifyRejection,
       onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
       replyContext: request.replyContext,
+      trustedCaller: opts.trustedCaller,
     });
     return 'rejected';
   }

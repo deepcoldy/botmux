@@ -5452,7 +5452,35 @@ export async function handleCommand(
             break;
           }
           if (ds.session.executionCapacity?.phase === 'reconciliation_required') {
-            await sessionReply(rootId, t('worker.execution_capacity_rejected.reconciliation_required', undefined, loc));
+            const larkStampedBot = message.senderType === 'app' || message.senderType === 'bot';
+            const botSender = larkStampedBot || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId);
+            let canClose = true;
+            try {
+              canClose = canRunDaemonCommand(
+                ds.larkAppId,
+                ds.chatId,
+                message.senderId,
+                message.senderUnionId,
+                '/close',
+                message.senderUnionId,
+                ds.chatType,
+                botSender,
+                larkStampedBot,
+                larkStampedBot ? message.senderAppId : undefined,
+              );
+            } catch {
+              canClose = true;
+            }
+            await sessionReply(
+              rootId,
+              t(
+                canClose
+                  ? 'worker.execution_capacity_rejected.reconciliation_required'
+                  : 'worker.execution_capacity_rejected.reconciliation_required_contact_admin',
+                undefined,
+                loc,
+              ),
+            );
             break;
           }
           await sessionReply(rootId, t('cmd.stop.no_worker', undefined, loc));
