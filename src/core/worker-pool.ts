@@ -326,7 +326,13 @@ import { reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwner
 import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT, type CheckedText } from './outbound-check.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
-import { personalSubstituteOwnerDmFrozenCard, personalSubstituteOwnerDmRequired, personalSubstituteOwnerDmTarget } from './personal-substitute-owner-dm-card.js';
+import {
+  currentPersonalSubstituteOwnerDmTurnId,
+  personalSubstituteOwnerDmCardIdentityConflict,
+  personalSubstituteOwnerDmFrozenCard,
+  personalSubstituteOwnerDmRequired,
+  personalSubstituteOwnerDmTarget,
+} from './personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
@@ -339,7 +345,11 @@ import {
 } from './external-authorization-wait-footer.js';
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
 import { streamingCardSession } from './session-history-link.js';
-import { isPersonalOwnerDmSsoTerminalUrl, ownerDmCardTerminalUrlFor } from './owner-dm-terminal-url.js';
+import {
+  isPersonalOwnerDmSsoTerminalUrl,
+  ownerDmCardTerminalUrlFor,
+  resolveStreamingCardTurnId,
+} from './owner-dm-terminal-url.js';
 import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from './closed-session-card.js';
 import { cardMessageTitle, groupJoinCardTitleClaimsWork, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { resolveEffectiveMessageListener } from '../services/message-listener.js';
@@ -3951,6 +3961,9 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
+  // Never downgrade a current owner-DM card whose nonce proof conflicts with
+  // runtime state. A pending successor may still POST a fresh replacement.
+  if (!ds.streamCardPending && personalSubstituteOwnerDmCardIdentityConflict(ds)) return true;
   if (personalSubstituteOwnerDmRequired(ds, turnId)) return !personalSubstituteOwnerDmTarget(ds, turnId);
   if (ds.streamingCardForced) return false;
   try {
@@ -10211,19 +10224,24 @@ let streamCardPublicationSeq = 0;
 /** Bind the display target of a card that has just become `ds.streamCardId`.
  * `newTurnId` is the real turn a NEW-TURN card was published for: it waits for
  * that exact turn's capture identity (or follows live at once if the worker is
- * already capturing it). Restored/manual/no-turn cards follow live. Each call
- * is a fresh publication: no match state is inherited from another card. */
+ * already capturing it). Restored/manual/no-turn cards follow live.
+ * `options.knownTurnId` records a proven card owner on those follow-live paths
+ * (notably an opening turn with no `currentTurnId`) without making its frames
+ * wait for a fresh capture identity. Each call is a fresh publication: no match
+ * state is inherited from another card. */
 export function bindStreamCardDisplayTarget(
   ds: DaemonSession,
   messageId: string,
   newTurnId?: string,
+  options?: { knownTurnId?: string },
 ): void {
   if (!isRealStreamingCardId(messageId) || ds.streamCardId !== messageId) return;
   ds.waitingTurnPreview = undefined;
   const publication = ++streamCardPublicationSeq;
   const identity = currentCaptureIdentity(ds);
+  const knownTurnId = newTurnId ?? options?.knownTurnId;
   ds.streamCardDisplayTarget = newTurnId === undefined || identity?.turnId === newTurnId
-    ? { messageId, publication, mode: 'follow-live', ...(newTurnId !== undefined ? { turnId: newTurnId } : {}) }
+    ? { messageId, publication, mode: 'follow-live', ...(knownTurnId !== undefined ? { turnId: knownTurnId } : {}) }
     : { messageId, publication, mode: 'waiting-exact-turn', turnId: newTurnId };
 }
 
@@ -12634,9 +12652,9 @@ async function postTurnStartingStatusCard(
   const statusRevisionAtPost = ds.streamCardStatusRevision ?? 0;
   const healthyAtPost = startingCardHealthySequence(ds, turnId);
   const cardJson = buildStreamingCard(
-    streamingCardSession(ds),
+    streamingCardSession(ds, { turnId: cardReplyTarget.turnId }),
     displayAnchorAtPost,
-    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds)),
+    ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds), { turnId: cardReplyTarget.turnId }),
     streamingCardTitleFor(ds, botCfg),
     '',
     status,
@@ -12810,6 +12828,7 @@ export async function postFreshStreamingCard(
   opts?: { retireMessageId?: string },
 ): Promise<boolean> {
   if (ds.streamCardId === CARD_POSTING_SENTINEL) return false;
+  if (!ds.streamCardPending && personalSubstituteOwnerDmCardIdentityConflict(ds)) return false;
   if (isSessionTransferring(ds)) return false;
   if (isDocNativeSession(ds)) return false;
   if (isSilentMessageListenerSession(ds.session)) return false;
@@ -12819,7 +12838,6 @@ export async function postFreshStreamingCard(
   if (!retainsLarkStreamingCardTransport(ds)) return false;
   const botCfg = getBot(ds.larkAppId).config;
   const effectiveCliId = sessionCliId(ds, botCfg);
-  const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
   const title = streamingCardTitleFor(ds, botCfg);
   const status = ds.lastScreenStatus === undefined && trackedVisibleCardStatus(ds) === undefined
     && !startingCardHealthStalledStatus(ds) && !ds.usageLimit
@@ -12848,7 +12866,9 @@ export async function postFreshStreamingCard(
   const appIdAtPost = ds.larkAppId;
   const displayAnchorAtPost = sessionAnchorId(ds);
   const runtimeKeyAtPost = activeSessionKey(ds);
-  const cardReplyTarget = captureStreamingCardReplyTarget(ds);
+  const cardReplyTarget = captureStreamingCardReplyTarget(ds, resolveStreamingCardTurnId(ds));
+  const cardRenderOptions = { turnId: cardReplyTarget.turnId };
+  const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds), cardRenderOptions);
   const manualTurnIdAtPost = cardReplyTarget.turnId ?? ds.currentTurnId;
   const manualNotCapturingAtPost = !!manualTurnIdAtPost && unifiedReplyTurnNotCapturing(ds, manualTurnIdAtPost);
   const avoidNonces = collectUsedStreamingCardNonces(ds);
@@ -12874,7 +12894,7 @@ export async function postFreshStreamingCard(
   const postingNonce = slot.nonce;
   ds.streamCardNonce = postingNonce;
   const cardJson = buildStreamingCard(
-    streamingCardSession(ds),
+    streamingCardSession(ds, cardRenderOptions),
     displayAnchorAtPost,
     readUrl,
     title,
@@ -12995,7 +13015,9 @@ export async function postFreshStreamingCard(
     rememberPublishedStreamingCardIdentity(ds, messageId, generationAtPost);
     // Manual re-send of the current screen: follows live, unless the card it
     // replaces was still waiting for its new turn (re-evaluated, not inherited).
-    bindStreamCardDisplayTarget(ds, messageId, waitingTurnToCarryForResend(ds, displayTargetAtPost));
+    bindStreamCardDisplayTarget(ds, messageId, waitingTurnToCarryForResend(ds, displayTargetAtPost), {
+      knownTurnId: cardReplyTarget.turnId,
+    });
     const predecessorIds = snapshotStreamingCardPredecessorIds(ds, messageId);
     persistStreamCardState(ds);
     const retireMessageId = opts?.retireMessageId;
@@ -13570,6 +13592,10 @@ export function scheduleCardPatch(
   // managedAuxUiSuppressed, but guarding the flush entry too means a stray direct
   // call can never dial updateMessage on a synthetic id.
   if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) return false;
+  // A conflicted current owner-DM publication is never repainted as an
+  // ordinary card. Only an exact detached terminal settlement may proceed.
+  if (personalSubstituteOwnerDmCardIdentityConflict(ds)
+    && !(opts?.allowSuppressedSettlement && opts.detachedCard)) return false;
   // Bot opted out of the streaming card — never patch one into existence.
   // Turn-exact when the caller has turn context (screen updates): a substitute
   // turn arriving mid-PATCH must not suppress a normal turn's card (or vice
@@ -39837,8 +39863,11 @@ function setupWorkerHandlers(
             // Verified: the persisted exact current card id/nonce accepted
             // this PATCH, so it is the publication proof for this route.
             rememberPublishedStreamingCardIdentity(ds, restoredCardId);
-            // Restored existing card: follows live (never bound to a past turn).
-            bindStreamCardDisplayTarget(ds, restoredCardId);
+            // Restored existing card: follows live (never waits for a past turn),
+            // while the exact current publication retains its opening turn.
+            bindStreamCardDisplayTarget(ds, restoredCardId, undefined, {
+              knownTurnId: currentPersonalSubstituteOwnerDmTurnId(ds),
+            });
             if (restoredOutcome && healthTurnId) {
               armPublishedStartingCardWatchdog(ds, healthTurnId, restoredCardId, restoredOutcome, {
                 status: initStatus,
@@ -40005,10 +40034,14 @@ function setupWorkerHandlers(
           initStatusForSlot = initStatus;
           const fromProvenLiveWorking = resolvedInitialStatus.fromProvenLiveWorking;
           const fromPrePostNativeAcceptance = resolvedInitialStatus.fromPrePostNativeAcceptance;
+          // Opening ready cards already have an exact canonical turn even though
+          // currentTurnId and streamCardPendingTurnId are both absent. Freeze it
+          // into the FIRST body instead of waiting for the publication fallback.
+          const cardRenderOptions = { turnId: cardReplyTarget.turnId };
           const streamCardJson = buildStreamingCard(
-            streamingCardSession(ds),
+            streamingCardSession(ds, cardRenderOptions),
             postingDisplayAnchor,
-            readOnlyUrl,
+            ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds), cardRenderOptions),
             initTitle,
             // For /relay resume, ds.lastScreenContent is the cached pane
             // from before the kill+fork — using it avoids a blank flash
@@ -40080,7 +40113,9 @@ function setupWorkerHandlers(
             status: (!superseded && dedupStale && priorUnknownStatus) ? priorUnknownStatus : initStatus,
           });
           rememberPublishedStreamingCardIdentity(ds, postedCardId, postingGeneration);
-          bindStreamCardDisplayTarget(ds, postedCardId, pendingTurnIdAtPost);
+          bindStreamCardDisplayTarget(ds, postedCardId, pendingTurnIdAtPost, {
+            knownTurnId: cardReplyTarget.turnId,
+          });
           // This card IS the current turn's live card — clear the new-turn flag
           // so subsequent screen_updates PATCH it (starting → working) instead of
           // POSTing a second card. Without this, a re-fork that happens while
@@ -42855,6 +42890,8 @@ function setupWorkerHandlers(
           const postingRuntimeKey = activeSessionKey(ds);
           const canonicalTurnId = resolveCanonicalStreamingCardTurnId(ds, screenTurnId);
           const cardReplyTarget = captureStreamingCardReplyTarget(ds, canonicalTurnId);
+          const cardRenderOptions = { turnId: cardReplyTarget.turnId };
+          const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds), cardRenderOptions);
           const reconcileTurnIdAtPost = msg.directSubmit === true && !isNewTurn
             ? undefined
             : (newTurnIdAtPost ?? cardReplyTarget.turnId ?? ds.currentTurnId);
@@ -42874,7 +42911,7 @@ function setupWorkerHandlers(
           // New turn → image_key from previous turn no longer valid
           if (isNewTurn) ds.currentImageKey = undefined;
           const cardJson = buildStreamingCard(
-            streamingCardSession(ds),
+            streamingCardSession(ds, cardRenderOptions),
             postingDisplayAnchor,
             readUrl,
             turnTitle,
@@ -42975,7 +43012,9 @@ function setupWorkerHandlers(
                 status: (!superseded && dedupStale && priorUnknownStatus) ? priorUnknownStatus : statusAtScreenPost,
               });
               rememberPublishedStreamingCardIdentity(ds, msgId, postingGeneration);
-              bindStreamCardDisplayTarget(ds, msgId, newTurnIdAtPost);
+              bindStreamCardDisplayTarget(ds, msgId, newTurnIdAtPost, {
+                knownTurnId: cardReplyTarget.turnId,
+              });
               if (!superseded) {
                 ds.streamCardPending = false;
                 ds.streamCardPendingTurnId = undefined;
