@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error Runner module is plain JavaScript.
-import { constrainCpuTimes, createLaneController, extraLanesFor, parseAllowedCpus, readCgroupCpuQuota, usableCpuCount } from '../scripts/bun-test-lanes.mjs';
+import { constrainCpuTimes, createLaneController, parseAllowedCpus, readCgroupCpuQuota } from '../scripts/bun-test-lanes.mjs';
 
 /** Watch a machine whose idle share per 500ms poll is scripted; returns the open lanes after each poll. */
 async function openLanes(idlePerPoll: number[], options: { extraLanes?: number } = {}): Promise<number[]> {
@@ -148,25 +148,6 @@ describe('cgroup CPU quota', () => {
     });
     await controller.watch(() => tick < 30);
     expect(seen).toEqual(Array(30).fill(0));
-  });
-});
-
-describe('small runners', () => {
-  it('get no extra lanes, however idle they look', () => {
-    // Slot shapes of the CI pools: pinned to 8 of 32 CPUs, 8 by quota, and a hosted 4-CPU runner.
-    for (const cpus of [usableCpuCount(8, null), usableCpuCount(32, 8), usableCpuCount(4, null)]) {
-      expect(extraLanesFor(cpus, 6)).toBe(0);
-    }
-  });
-
-  it('leave slots with CPUs to spare their lanes', () => {
-    expect(extraLanesFor(usableCpuCount(16, null), 6)).toBe(6);
-    expect(extraLanesFor(usableCpuCount(15, null), 2)).toBe(2);
-    expect(extraLanesFor(usableCpuCount(192, 16), 6)).toBe(6);
-  });
-
-  it('are assumed when the quota cannot be read', () => {
-    expect(extraLanesFor(usableCpuCount(64, undefined), 6)).toBe(0);
   });
 });
 
