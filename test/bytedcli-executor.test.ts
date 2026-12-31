@@ -450,6 +450,30 @@ describe('bounded host business execution', () => {
       expect(result).toMatchObject({ errorCode: 'upstream_failed', stdoutBase64: '', stderrBase64: '' });
     }
   });
+  it('only returns a requested CAT answer when the run and message state agree', async () => {
+    const query = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--run-id', 'matching-run']);
+    for (const [latestRun, latestHumanRun, expected] of [
+      ['matching-run', 'newer-run', { run_id: 'matching-run', status: 'success', result: null }],
+      ['newer-run', 'matching-run', {}],
+      ['matching-run', 'matching-run', { run_id: 'matching-run', status: 'success', result: 'answer' }],
+    ] as const) {
+      const s = isolated({ run: () => ({
+        stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+          thread_id: 'thread-123', run_id: latestRun, status: 'success', result: 'answer',
+          messages: [{ type: 'human', content: 'private question', response_metadata: { run_id: latestHumanRun } }],
+        } })),
+        stderr: Buffer.from('private stderr'), exitCode: 0,
+      }) });
+      const result = parseBytedcliExecResponse(await s.executor.execute(s.request(query)));
+      expect(result).toMatchObject({ outcome: 'completed', stderrBase64: '' });
+      expect(JSON.parse(Buffer.from(result.stdoutBase64, 'base64').toString())).toEqual({
+        status: 'success', data: { thread_id: 'thread-123', ...expected }, error: null,
+      });
+      expect(s.dispatches[0].argv).toContain('--full');
+      expect(s.dispatches[0].argv).not.toContain('--run-id');
+    }
+  });
   it('caps daemon reads at sixteen across sessions and permits only sixty-four waiters', async () => {
     let release!: () => void; const gate = new Promise<void>(r => release = r);
     const s = setup({ run: async () => { await gate; return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 }; } });

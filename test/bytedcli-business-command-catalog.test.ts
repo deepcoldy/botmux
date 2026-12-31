@@ -61,6 +61,7 @@ export const businessCases: [string, 'read' | 'write', string[]][] = [
   ['slardar.web.chat.check-auth', 'read', ['slardar', 'web', 'chat', 'check-auth']],
   ['slardar.web.chat.get', 'read', ['slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123']],
   ['slardar.web.chat.get.follow-up-receipts', 'read', ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']],
+  ['slardar.web.chat.get.follow-up-receipts', 'read', ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123', '--run-id', 'matching-run']],
   ['slardar.web.chat.send', 'write', ['slardar', 'web', 'chat', 'send', '--input', '查询页面异常', '--stream']],
   ['slardar.web.flex.config.get.mix-profile', 'read', ['--json', '--site', 'cn', 'slardar', 'web', 'flex', 'config', 'get', '--bid', 'mix_h5', '--env', 'production', '--id', 'saved-analysis']],
   ['libra.layer.get', 'read', ['libra', 'layer', 'get', '--layer-id', '123']],
@@ -109,6 +110,7 @@ describe('selected business signatures', () => {
     }
     expect(() => parse([...argv.slice(0, -2), '--full'])).toThrow();
     expect(() => parse([...argv.slice(0, -1), 'arbitrary-input'])).toThrow();
+    expect(() => parse([...argv, '--run-id', 'matching-run'])).toThrow();
     expect(() => parse(argv.filter(arg => arg !== '--json'))).toThrow();
   });
   it('preserves binary Agent input snapshots for TOS and never reads a host path', () => {

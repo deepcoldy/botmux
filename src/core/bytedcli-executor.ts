@@ -207,23 +207,36 @@ function nativeFailureDiagnostics(stdout: Buffer, streaming: boolean): BytedcliU
   }
 }
 
-function slardarFollowUpReceipts(stdout: Buffer, threadId: string, requestId: string): Buffer {
+function projectSlardarRunState(stdout: Buffer, query: { threadId: string; requestId?: string; runId?: string }): Buffer {
   try {
     const envelope = JSON.parse(stdout.toString('utf8'));
     const data = envelope?.data;
-    if (envelope?.status === 'success' && data?.thread_id === threadId && Array.isArray(data.messages)) {
+    if (envelope?.status === 'success' && data?.thread_id === query.threadId && Array.isArray(data.messages)) {
       const runIds = new Set<string>();
-      const suffix = `\nCAT_FOLLOW_UP_ID=${requestId}`;
+      const suffix = query.requestId && `\nCAT_FOLLOW_UP_ID=${query.requestId}`;
+      let latestHumanRun: unknown;
       for (const message of data.messages) {
         const role = message?.type ?? message?.role;
-        if ((role !== 'human' && role !== 'user')
-          || typeof message.content !== 'string' || !message.content.endsWith(suffix)) continue;
+        if (role !== 'human' && role !== 'user') continue;
         const runId = message.response_metadata?.run_id;
-        if (typeof runId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(runId)) runIds.add(runId);
+        latestHumanRun = runId;
+        if (suffix && typeof message.content === 'string' && message.content.endsWith(suffix)
+          && typeof runId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(runId)) runIds.add(runId);
       }
+      const selectedRun = query.runId;
+      const status = data.status;
+      const validStatus = (typeof status === 'string' && /^[A-Za-z_]{1,32}$/.test(status)) || Number.isInteger(status);
+      // bytedcli fetches the run list and message state in parallel. Only the
+      // same human run in both responses can attest the returned answer.
+      const state = selectedRun && data.run_id === selectedRun ? {
+        run_id: selectedRun,
+        status: validStatus ? status : null,
+        result: latestHumanRun === selectedRun && typeof data.result === 'string' ? data.result : null,
+      } : {};
       return Buffer.from(JSON.stringify({
-        status: 'success', data: { thread_id: threadId,
-          follow_up_receipts: [...runIds].map(runId => ({ request_id: requestId, run_id: runId })) }, error: null,
+        status: 'success', data: { thread_id: query.threadId, ...state,
+          ...(query.requestId ? { follow_up_receipts: [...runIds].map(runId => ({ request_id: query.requestId, run_id: runId })) } : {}),
+        }, error: null,
       }));
     }
   } catch { /* A malformed reply cannot provide receipts. */ }
@@ -637,17 +650,19 @@ export class BytedcliExecutor {
       };
       let argv = [...request.operation.argv]; let inputBytes = 0;
       const isSlardarReceiptRead = request.operation.id === SLARDAR_CHAT_FOLLOW_UP_RECEIPTS_ID;
-      let slardarReceipt: { threadId: string; requestId: string } | undefined;
+      let slardarQuery: { threadId: string; requestId?: string; runId?: string } | undefined;
       if (isSlardarReceiptRead) {
         const threadArg = argv.indexOf('--thread-id');
         const receiptArg = argv.indexOf('--follow-up-receipts');
+        const runArg = argv.indexOf('--run-id');
         const threadId = threadArg >= 0 ? argv[threadArg + 1] : undefined;
         const requestId = receiptArg >= 0 ? argv[receiptArg + 1] : undefined;
-        if (!threadId || !requestId || api || git) {
+        const runId = runArg >= 0 ? argv[runArg + 1] : undefined;
+        if (!threadId || Boolean(requestId) === Boolean(runId) || api || git) {
           throw new BytedcliBrokerError('unsupported_operation');
         }
-        slardarReceipt = { threadId, requestId };
-        argv.splice(receiptArg, 2, '--full');
+        slardarQuery = { threadId, requestId, runId };
+        argv.splice(requestId ? receiptArg : runArg, 2, '--full');
       }
       for (let index = 0; index < request.operation.stagedInputs.length; index++) {
         const input = request.operation.stagedInputs[index]!;
@@ -740,8 +755,7 @@ export class BytedcliExecutor {
       }
       await bounded(this.check(active)); const current = await bounded(lease.stillCurrent()); if (current) throw new BytedcliBrokerError(current);
       if (cli && !cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
-      const output = slardarReceipt
-        ? slardarFollowUpReceipts(result.stdout, slardarReceipt.threadId, slardarReceipt.requestId) : result.stdout;
+      const output = slardarQuery ? projectSlardarRunState(result.stdout, slardarQuery) : result.stdout;
       const stdout = redactBytedcliOutput(output, [lease.jwt]);
       const stderr = isSlardarReceiptRead ? Buffer.alloc(0) : redactBytedcliOutput(result.stderr, [lease.jwt]);
       if (stdout.length + stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');

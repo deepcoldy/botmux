@@ -43,6 +43,10 @@ botmux bytedcli-config rollback <history中的版本> --expected <当前revision
 
 导出只包含命令声明和身份规则，不包含凭据。Dashboard 管理接口需要宿主管理员权限和写入 CSRF 校验。配置即时影响后续调用；正在执行的调用保持原快照并执行撤销检查。旧 `codebase mr/pr diff --file` 的远端文件选择器保留原传输含义；新文件上传声明使用不可变输入快照。
 
+## 在已有配置中启用 Slardar 修复
+
+部署含修复的 Botmux 后，从当前活动版本导出配置，参考同版本的 `src/core/bytedcli-business-command-seed.json` 修改 `business`。为普通 `slardar.web.chat.get` 增加排除 `--follow-up-receipts` 和 `--run-id` 的匹配条件，再添加 `slardar.web.chat.get.follow-up-receipts` 只读声明。若普通读取已有自定义范围，在新增声明中沿用相同范围。增加 `slardar.web.flex.config.get.mix-profile` 前检查是否已有同路径的自定义声明，避免重叠。保留当前配置中的其他声明及身份规则，用上述 `validate` 校验，确认差异后带活动版本号执行 `apply`。
+
 本机 Slardar 放开 `slardar.web.data.list.mix-profile` 的 `--ev-type`：移除 `view` 限制，允许合法事件类型字符串。原 `origin`、`mix_h5`、生产环境、web、单 UID/DID 过滤、最多一小时、20 条及指标白名单继续约束查询。该变化作为单独配置版本发布，可恢复到首次等价迁移版本。
 
 页面示意：[配置列表](assets/bytedcli-command-registry/list-1280.png)、[窄屏编辑](assets/bytedcli-command-registry/edit-390.png)、[Bot 身份规则](assets/bytedcli-command-registry/identities-1280.png)。
