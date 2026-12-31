@@ -14,6 +14,25 @@ import {
   type SuperAgentWorkerDeliverPayload,
 } from '../src/core/superagent/service.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
+import { containsLarkAtTag } from '../src/services/send-policy.js';
+
+/** 模拟飞书卡片渲染前的一次 HTML 实体解码（含数字/十六进制实体）。 */
+function decodeCardEntities(text: string): string {
+  return text
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** 原始卡片 JSON 与飞书一次实体解码后都不得含原生 at 控件。 */
+function expectNoNativeAt(cardJson: string): void {
+  expect(containsLarkAtTag(cardJson)).toBe(false);
+  expect(containsLarkAtTag(decodeCardEntities(cardJson))).toBe(false);
+}
 
 const tempDirs: string[] = [];
 
@@ -6184,29 +6203,86 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
     }
   });
 
-  it('来源群名含 Markdown 链接或 <at> 标签字符时转义，不能替换真实来源链接或注入 mention', async () => {
+  it('来源群名含链接闭合或 at 控件（含实体编码/大小写/自闭合）时，不能替换链接或注入 mention', async () => {
+    const names = [
+      'x](https://evil.example/phish) <at id=ou_attacker></at>',
+      '&#60;at id=all&#62; 与 &lt;AT ID=ALL/&gt;',
+      '<at/id=all> 与 </at>',
+    ];
+    for (const name of names) {
+      const h = setupHarness();
+      h.setChatName('oc_global_hub', name);
+      try {
+        await h.service.handleCli(
+          { action: 'route', isNew: true, title: '群名注入转义', brief: '简短任务说明' },
+          { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group', ownerOpenId: 'ou_owner' },
+        );
+        const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool');
+        expectNoNativeAt(seedEntry!.cardJson);
+        const card = JSON.parse(seedEntry!.cardJson) as {
+          body: { elements: Array<{ tag: string; content?: string }> };
+        };
+        const content = card.body.elements.at(-1)?.content ?? '';
+        if (name.includes('evil.example')) expect(content).toContain('\\]');
+        // 解析后的真实链接目标只能是来源会话 applink；恶意群名里的 URL 不得成为链接。
+        const rendered = new MarkdownIt().render(content);
+        const hrefs = [...rendered.matchAll(/href="([^"]+)"/g)].map(match => match[1]);
+        expect(hrefs).toEqual([
+          'https://applink.feishu.cn/client/chat/open?openChatId=oc_global_hub',
+        ]);
+      } finally {
+        h.service.close();
+      }
+    }
+  });
+
+  it('seed 与 Fast-Path 追投正文里的 at 控件（原始与实体编码）被中和，其余 Markdown 保留', async () => {
     const h = setupHarness();
-    h.setChatName('oc_global_hub', 'x](https://evil.example/phish) <at id=ou_attacker></at>');
+    const atBrief = '请核对 <at id=all></at> 与 &lt;at id=ou_x&gt;，保留 **加粗**';
     try {
-      await h.service.handleCli(
-        { action: 'route', isNew: true, title: '群名注入转义', brief: '简短任务说明' },
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '正文提及中和', brief: atBrief },
         { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group', ownerOpenId: 'ou_owner' },
       );
-      const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool');
-      const card = JSON.parse(seedEntry!.cardJson) as {
-        body: { elements: Array<{ tag: string; content?: string }> };
+      const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool')!;
+      expectNoNativeAt(seedEntry.cardJson);
+      const seedCard = JSON.parse(seedEntry.cardJson) as {
+        body: { elements: Array<{ content?: string }> };
       };
-      const footer = card.body.elements.at(-1);
-      const content = footer?.content ?? '';
-      expect(content).not.toContain('<at id=');
-      expect(content).toContain('\\]');
-      expect(content).toContain('&lt;at id=');
-      // 解析后的真实链接目标只能是来源会话 applink；恶意群名里的 URL 不得成为链接。
-      const rendered = new MarkdownIt().render(content);
-      const hrefs = [...rendered.matchAll(/href="([^"]+)"/g)].map(match => match[1]);
-      expect(hrefs).toEqual([
-        'https://applink.feishu.cn/client/chat/open?openChatId=oc_global_hub',
-      ]);
+      expect(seedCard.body.elements.some(el => el.content?.includes('请核对'))).toBe(true);
+      expect(seedCard.body.elements.some(el => el.content?.includes('**加粗**'))).toBe(true);
+
+      // Fast-Path：引用回执卡直通，入站正文原样进入 mirror 卡片。
+      const receiptId = String(routed.receiptMessageId);
+      const pt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_global_hub',
+        chatType: 'group',
+        messageId: 'om_quote_at',
+        parentId: receiptId,
+        text: '补一句 <at id=all/> 与 &#60;at id=ou_y&#62;',
+        senderOpenId: 'ou_owner',
+        senderName: 'Owner',
+        isSlashCommand: false,
+      });
+      expect(pt.handled && pt.outcome).toBe('passthrough_delivered');
+      const mirror = h.repliedCards.find(
+        r => r.targetMessageId === String(routed.threadRoot) && r.cardJson.includes('主入口直通'),
+      );
+      expect(mirror).toBeDefined();
+      expectNoNativeAt(mirror!.cardJson);
+      expect(mirror!.cardJson).toContain('补一句');
+
+      // Router 追投路径同样覆盖实体编码形式。
+      await h.service.handleCli(
+        { action: 'route', ticketId: 'T-1', message: '追投正文 &lt;at id=all&gt;' },
+        { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group', ownerOpenId: 'ou_owner' },
+      );
+      const followup = h.repliedCards.find(
+        r => r.targetMessageId === String(routed.threadRoot) && r.cardJson.includes('Router 追投'),
+      );
+      expect(followup).toBeDefined();
+      expectNoNativeAt(followup!.cardJson);
     } finally {
       h.service.close();
     }

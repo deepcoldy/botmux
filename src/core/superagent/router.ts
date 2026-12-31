@@ -28,6 +28,7 @@ import {
 } from './model.js';
 import { chatAppLink, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
+import { neutralizeLarkAtTags } from '../../services/send-policy.js';
 
 export interface SuperAgentResolvedAttachments {
   count: number;
@@ -241,15 +242,30 @@ function escapeInline(text: string): string {
 }
 
 /**
- * 来源群名等用户可控文本会进入卡片 Markdown 的链接标签与 `<font>` 上下文。
- * `escapeInline` 只处理换行/竖线，群名仍可含 `](https://…)` 闭合链接标签或
- * `<at>` 标签，替换掉真实的来源链接目标或注入 mention；这里补转义结构字符。
+ * 中和用户可控文本里的原生 at 提及控件。飞书卡片 Markdown 会先做一次 HTML
+ * 实体解码再识别 `<at>`：
+ * - 实体编码形式（`&lt;at`、`&#60;at`、`&#x3c;at`，含闭合斜杠/自闭合）先把编码的
+ *   左尖括号换成全角，使一次实体解码后仍不是标签；
+ * - 原始 `<at ...>` / `</at>` 复用 send-policy 的全角中和（全角括号无法被解码还原）。
+ * 其余 Markdown 语法与普通文本保持不变。
+ */
+function neutralizeLarkAtControls(text: string): string {
+  const encodedAtOpener = /&(?:lt|#60|#x0*3c);(\s*\/?at\b)/giu;
+  return neutralizeLarkAtTags(text.replace(encodedAtOpener, '＜$1'));
+}
+
+/**
+ * 来源群名进入卡片 Markdown 链接标签：先中和 at 控件，再把剩余尖括号全部换成
+ * 全角（避免实体二次解码还原任意 HTML 标签），最后转义链接标签结构字符。
+ * `escapeInline` 只处理换行/竖线，群名仍可含 `](https://…)` 闭合链接目标。
  */
 function escapeCardInline(text: string): string {
-  return escapeInline(text)
+  return neutralizeLarkAtControls(escapeInline(text))
+    .replace(/</g, '＜')
+    .replace(/>/g, '＞')
+    // 最后转义 &：残余的 &lt;font&gt; 等实体经一次解码只会还原成可见文本，
+    // 不能重新变成 HTML 标签；at 控件已在前面中和。
     .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
     .replace(/[\\[\]]/g, ch => `\\${ch}`);
 }
 
@@ -570,7 +586,7 @@ function buildCollapsibleBodyElements(
   previewChars: number,
   expandLabel: string,
 ): Array<Record<string, unknown>> {
-  const normalized = normalizeCardMarkdown(rawContent);
+  const normalized = neutralizeLarkAtControls(normalizeCardMarkdown(rawContent));
   if (!normalized) return [];
   if (normalized.length <= collapseThreshold) {
     return [{ tag: 'markdown', content: normalized }];
