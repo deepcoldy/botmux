@@ -14,6 +14,7 @@ import {
   removePlatformBinding,
   resolvePendingPlatformMachineId,
   setPlatformCompanionOrigins,
+  setPlatformSubdomainSeparator,
   setPlatformTeams,
   unbindPlatformAtomic,
   upsertPlatformBinding,
@@ -155,6 +156,59 @@ describe('platform origin pair parsing and durable companions', () => {
     // Older botmux versions parse this persistent file with Number(raw). Keep
     // the metadata subset in its own file so a downgrade cannot become unbound.
     expect(Number(readFileSync(PLATFORM_BINDING_REVISION_PATH, 'utf8'))).toBe(readPlatformBindingRevision());
+  });
+
+  it('propagates an explicit separator to reciprocal rows and isolates legacy ACK clearing to the active origin', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-tunnel', companionOrigins: [WEB],
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-web', companionOrigins: [TUNNEL],
+    });
+    upsertPlatformBinding({ platformUrl: THIRD, machineId: 'machine-other', machineToken: 'token-third' });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const alias = readPlatformBindingByUrl(WEB)!;
+    const revision = readPlatformBindingRevision();
+
+    const propagated = setPlatformSubdomainSeparator('-', TUNNEL, owner, [owner, alias]);
+    expect(propagated).toMatchObject({ changed: true, updatedPlatformUrls: [TUNNEL, WEB] });
+    expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBe('-');
+    expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBe('-');
+    expect(readPlatformBindingByUrl(THIRD)?.subdomainSeparator).toBeUndefined();
+    expect(readPlatformBindingRevision()).toBe(revision + 1);
+
+    const explicitDefault = setPlatformSubdomainSeparator('.', TUNNEL, owner, [owner, alias]);
+    expect(explicitDefault.updatedPlatformUrls).toEqual([TUNNEL, WEB]);
+    expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBeUndefined();
+    expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBeUndefined();
+    setPlatformSubdomainSeparator('-', TUNNEL, owner, [owner, alias]);
+
+    // A legacy peer omitted the field. Only the active alias may clear; the
+    // newer owner can still require flat URLs and must not be rolled back.
+    const cleared = setPlatformSubdomainSeparator(undefined, WEB, alias);
+    expect(cleared).toMatchObject({ changed: true, updatedPlatformUrls: [WEB] });
+    expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBeUndefined();
+    expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBe('-');
+  });
+
+  it('does not propagate a separator to a replaced alias generation', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-tunnel', companionOrigins: [WEB],
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-web', companionOrigins: [TUNNEL],
+    });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const staleAlias = readPlatformBindingByUrl(WEB)!;
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'replacement-token', companionOrigins: [TUNNEL],
+    });
+
+    const result = setPlatformSubdomainSeparator('-', TUNNEL, owner, [owner, staleAlias]);
+    expect(result.updatedPlatformUrls).toEqual([TUNNEL]);
+    expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBe('-');
+    expect(readPlatformBindingByUrl(WEB)?.machineToken).toBe('replacement-token');
+    expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBeUndefined();
   });
 
   it('applies one team-sync write to every verified alias without touching another platform', () => {

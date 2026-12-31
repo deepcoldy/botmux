@@ -338,6 +338,8 @@ export interface SubstituteOwnerTurnPolicy {
       replyTarget?: FrozenSessionReplyTarget;
       /** Only directly authored, authenticated questions with a configured prefix. */
       prefixedRequest?: true;
+      /** External bridge-group prefix evidence; valid only with live allowExternal. */
+      externalPrefixedRequest?: true;
       /** Authenticated plugin request explicitly permitted without a prefix. */
       unprefixedRequest?: true;
       /** Native private-Bot intake remains independent from the owner-send transport. */
@@ -1758,6 +1760,8 @@ export interface Session {
   codexAppDispatchLedger?: CodexAppDispatchLedgerEntry[];
   /** Cumulative ACK boundary retained until a fresh runner retires the generation. */
   codexAppGenerationCommits?: CodexAppGenerationCommit[];
+  /** Display-only successful settlements, committed with the dispatch ledger. */
+  codexAppCotCompletions?: Array<{ turnKey: string; nativeSessionId: string; targetKey: string }>;
   /** Default local project whiteboard bound to this session when the optional whiteboard feature is enabled. */
   whiteboardId?: string;
   /** CLI-native resume id when it differs from botmux's sessionId (for example Codex thread id). */
@@ -2445,7 +2449,7 @@ export interface PersonalSubstituteTurnEvidence {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
     prefixedRequest?: true;
-    /** External native-group prefix evidence; external turns stay read-only. */
+    /** External bridge-group prefix evidence; external turns stay read-only. */
     externalPrefixedRequest?: true;
     unprefixedRequest?: true;
     selfMentionAfterPrefix?: string;
@@ -4388,6 +4392,7 @@ export type WorkerToDaemonBase =
   | { type: 'codex_commentary'; turnId: string; dispatchAttempt?: number; text: string }
   /** Redacted execution observation for the notice clock and live card. */
   | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage; toolActivity?: import('./services/task-progress-activity.js').ToolActivity }
+  | { type: 'codex_app_progress_binding'; dispatchId: string; turnId: string; dispatchAttempt?: number; startedAtMs?: number }
   | { type: 'codex_app_activity'; turnId: string; dispatchAttempt?: number; event: 'progress' | 'disconnected' | 'reconnected' }
   /** Incremental model thinking (CoT) attributed to an active Lark turn.
    * `entries` is the FULL cumulative list so far (not a delta) — each entry
