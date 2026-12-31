@@ -19,8 +19,8 @@ import { join } from 'node:path';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import { getLarkConnectionHealth } from './transport/connection-health.js';
 import {
-  INGRESS_GAP_FAILURE_NARROW_THRESHOLD, INGRESS_GAP_FLUSH_MS, INGRESS_GAP_NARROW_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, LARK_LAST_REPUSH_MS, capIngressGapWindow, classifyIngressGapMessages, isIngressGapWindowOverflowError, narrowIngressGapWindowOnFailure, planIngressGapWindow, quarantineIngressGapCheckpoint,
-  readIngressGapCheckpoint, restartOutageFrom, writeIngressGapCheckpoint, type IngressGapCheckpoint, type IngressGapDecision, type IngressGapScanAudit,
+  INGRESS_GAP_FAILURE_NARROW_THRESHOLD, INGRESS_GAP_FLUSH_MS, INGRESS_GAP_NARROW_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, LARK_LAST_REPUSH_MS, IngressGapRecoveryTimeoutError, capIngressGapWindow, classifyIngressGapMessages, isIngressGapWindowOverflowError, narrowIngressGapWindowOnFailure, planIngressGapWindow, primaryIngressRecoveryWatchdogStage, quarantineIngressGapCheckpoint,
+  readIngressGapCheckpoint, restartOutageFrom, writeIngressGapCheckpoint, type IngressGapCheckpoint, type IngressGapDecision, type IngressGapRecoveryActiveStage, type IngressGapScanAudit,
   type IngressGapVerdict, type IngressGapWindow,
 } from './ingress-gap-recovery.js';
 import {
@@ -6018,6 +6018,7 @@ function runWithAbortDeadline<T>(
   timeoutMs: number,
   label: string,
   parent?: AbortSignal,
+  makeTimeoutError?: (error: Error) => Error,
 ): Promise<T> {
   const controller = new AbortController();
   return new Promise<T>((resolve, reject) => {
@@ -6034,7 +6035,10 @@ function runWithAbortDeadline<T>(
       reject(err);
     });
     const onParentAbort = () => fail(new Error(`${label} aborted`));
-    const timer = setTimeout(() => fail(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    const timer = setTimeout(() => {
+      const error = new Error(`${label} timed out after ${timeoutMs}ms`);
+      fail(makeTimeoutError?.(error) ?? error);
+    }, timeoutMs);
     if (parent?.aborted) { onParentAbort(); return; }
     parent?.addEventListener('abort', onParentAbort, { once: true });
     let task: Promise<T>;
@@ -6588,12 +6592,14 @@ async function recoverDurablePrimaryIngressOnce(input: {
     ? uniqueChats.filter(chat => !input.skipChat!(chat.chatId))
     : uniqueChats;
   let nextChat = 0;
+  const activeStages = new Map<string, IngressGapRecoveryActiveStage>();
   let scanned = 0;
   let enqueued = 0;
   const skippedChatIds: string[] = [];
   const recoveredEventIds: string[] = [];
 
   const recoverChat = async (chat: ChatBrief, signal: AbortSignal): Promise<void> => {
+    activeStages.set(chat.chatId, 'scan');
     let stoppedAtCutoff = false;
     let stoppedAtLimit = false;
     let messages: any[];
@@ -6636,9 +6642,11 @@ async function recoverDurablePrimaryIngressOnce(input: {
         `[durable-primary:${input.larkAppId}] ingress recovery skipped chat ${chat.chatId.substring(0, 12)}: `
         + `Lark code ${code}`,
       );
+      activeStages.set(chat.chatId, 'postprocess');
       await input.onChatRecovered?.(chat.chatId, createHash('sha256').update('').digest('hex'));
       return;
     }
+    activeStages.set(chat.chatId, 'postprocess');
     if (stoppedAtLimit && !stoppedAtCutoff) {
       if (!input.onScanLimit) {
         throw new Error(
@@ -6750,12 +6758,18 @@ async function recoverDurablePrimaryIngressOnce(input: {
           } catch (error) {
             if (!input.onChatFailed || runSignal.aborted || isLarkFrequencyLimited(error)) throw error;
             input.onChatFailed(chat.chatId, error);
+          } finally {
+            activeStages.delete(chat.chatId);
           }
         }
       },
     );
     await Promise.all(workers);
-  }, primaryRecoveryRunTimeoutMs(pendingChats.length), 'primary ingress recovery', input.signal);
+  }, primaryRecoveryRunTimeoutMs(pendingChats.length), 'primary ingress recovery', input.signal,
+  error => new IngressGapRecoveryTimeoutError(
+    error.message,
+    primaryIngressRecoveryWatchdogStage(activeStages.values()),
+  ));
 
   recoveredEventIds.sort();
   return {

@@ -217,14 +217,41 @@ export const INGRESS_GAP_FAILURE_NARROW_THRESHOLD = 3;
 /** 连续超时/超限后保留的最近热消息窗口（15 分钟）。 */
 export const INGRESS_GAP_NARROW_WINDOW_MS = 15 * 60_000;
 
+/** 整遍恢复看门狗触发时，活跃 worker 所处的实际阶段。 */
+export type IngressGapRecoveryActiveStage = 'scan' | 'postprocess';
+
+/** 给整遍看门狗附带结构化阶段，调用方不再凭错误文案猜测是否由窗口过宽导致。 */
+export class IngressGapRecoveryTimeoutError extends Error {
+  constructor(message: string, readonly stage: IngressGapRecoveryActiveStage) {
+    super(message);
+  }
+}
+
+/**
+ * 只有至少一个活跃 worker 仍在历史读取、且没有任何 worker 处于后处理时，整遍超时
+ * 才能作为扫描窗口过宽的证据。并发下宁可少缩窄，也不能把 union/hydrate 等停滞
+ * 误判为窗口溢出并永久放弃旧消息。
+ */
+export function primaryIngressRecoveryWatchdogStage(
+  stages: Iterable<IngressGapRecoveryActiveStage>,
+): IngressGapRecoveryActiveStage {
+  let scanning = false;
+  for (const stage of stages) {
+    if (stage === 'postprocess') return 'postprocess';
+    if (stage === 'scan') scanning = true;
+  }
+  return scanning ? 'scan' : 'postprocess';
+}
+
 export function isIngressGapWindowOverflowError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '');
   if (/history scan limit reached/i.test(message)) return true;
-  // 只认历史扫描本身的超时：整遍看门狗（primary ingress recovery）或单群分页
-  // （primary ingress recover chat <id>）。列群、消息详情等其他阶段的超时与窗口
-  // 宽度无关，不能据此缩窄并永久放弃更早的缺口。
-  return /primary ingress recovery timed out after \d+ms/i.test(message)
-    || /primary ingress recover chat \S+ timed out after \d+ms/i.test(message);
+  // 单群分页超时与窗口宽度直接相关；整遍看门狗还覆盖 union/hydrate/onChatRecovered，
+  // 只有它携带来自活跃 worker 的结构化 scan 阶段时才计入窗口溢出。
+  if (/primary ingress recovery timed out after \d+ms/i.test(message)) {
+    return error instanceof IngressGapRecoveryTimeoutError && error.stage === 'scan';
+  }
+  return /primary ingress recover chat \S+ timed out after \d+ms/i.test(message);
 }
 
 /**
