@@ -10,7 +10,7 @@
  * parks every later message behind it.
  */
 import type { DaemonSession } from './types.js';
-import type { ForkWorkerOptions, WorkerForkAdmission } from './worker-pool.js';
+import { hasQueuedActivationAdmissionGate, type ForkWorkerOptions, type WorkerForkAdmission } from './worker-pool.js';
 import { observeForkAdmission } from './refork-turn-start.js';
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 
@@ -33,8 +33,19 @@ export interface OpeningRoute {
 }
 
 // A second start on the same row supersedes any outstanding async observer.
-interface OpeningOwner { releaseOnNextInput?: () => void }
+interface OpeningOwner {
+  releaseOnNextInput?: () => void;
+  hasOnlyInFlightAdmission?: () => boolean;
+}
 const openingOwners = new WeakMap<DaemonSession, OpeningOwner>();
+
+/** True only while an already-forked opening is awaiting its own final admission
+ * and no activation head or follower also owns the route. HTTP existing-turn
+ * dispatch keeps its independent-sibling contract for this exact state; ordinary
+ * inbound followers still queue behind `initialStartPending` itself. */
+export function hasOnlyInFlightOpeningAdmission(ds: DaemonSession): boolean {
+  return openingOwners.get(ds)?.hasOnlyInFlightAdmission?.() === true;
+}
 
 /** Preserve an uncontested pre-accept reservation for its explicit retry.
  * A later, independent input cannot be parked behind a nonexistent worker. */
@@ -64,6 +75,9 @@ export function trackOpeningRoute(ds: DaemonSession): OpeningRoute {
   /** Including one still being built: its admission runs on the session queue. */
   const hasFollowers = (): boolean =>
     (session.queuedActivationTail?.length ?? 0) > 0 || hasPendingSessionTurns(session.sessionId);
+
+  owner.hasOnlyInFlightAdmission = () => ownsRoute() && released && forked && starting()
+    && !hasQueuedActivationAdmissionGate(ds);
 
   const settle = (): void => {
     // A tokened head keeps the route until its own ACK, which also releases the

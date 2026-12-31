@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { releaseFailedOpeningOnInput, setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
+import { hasOnlyInFlightOpeningAdmission, releaseFailedOpeningOnInput, setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ForkWorkerOptions } from '../src/core/worker-pool.js';
 
@@ -29,6 +29,32 @@ describe('trackOpeningRoute', () => {
     route.release();
     return options;
   }
+
+  it('distinguishes a lone in-flight admission from pre-fork and follower route ownership', () => {
+    const ds = openingSession();
+    const route = trackOpeningRoute(ds);
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(false);
+    const options: ForkWorkerOptions = {};
+    route.fork(observed => {
+      observed.onAdmission!('deferred');
+      return true;
+    }, options);
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(false);
+    route.release();
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(true);
+    options.onAdmission!('accepted');
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(false);
+
+    const followerDs = openingSession();
+    followerDs.session.queuedActivationTail = [follower];
+    startingOpening(followerDs);
+    expect(hasOnlyInFlightOpeningAdmission(followerDs)).toBe(false);
+
+    const tokenedDs = openingSession();
+    tokenedDs.session.queuedActivationPending = true;
+    startingOpening(tokenedDs);
+    expect(hasOnlyInFlightOpeningAdmission(tokenedDs)).toBe(false);
+  });
 
   it('keeps a tokened head in charge of the route until its own ACK', () => {
     const ds = openingSession();
