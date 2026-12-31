@@ -36,6 +36,7 @@ describe('identity-cache contact API negative TTL cache', () => {
   afterEach(() => {
     flushIdentityCacheSync();
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     rmSync(dataDir, { recursive: true, force: true });
   });
 
@@ -113,5 +114,70 @@ describe('identity-cache contact API negative TTL cache', () => {
     // A DIFFERENT user on the same app must immediately skip Contact API once the scope breaker tripped.
     await resolveSender('cli_scope_thrown', 'ou_user_b', 'user');
     expect(larkGet).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a stale definitive body verdict from a budget-evicted attempt (token fence)', async () => {
+    vi.stubEnv('BOTMUX_SENDER_RESOLVE_TIMEOUT_MS', '50');
+    let resolveStale!: (value: unknown) => void;
+    vi.mocked(larkGet).mockImplementationOnce(
+      () => new Promise(resolve => { resolveStale = resolve; }),
+    );
+
+    // First attempt hangs past the display budget and is evicted from inflight.
+    const first = resolveSender('cli_neg_stale_verdict', 'ou_stale_verdict', 'user');
+    await vi.advanceTimersByTimeAsync(60);
+    await first;
+    expect(larkGet).toHaveBeenCalledTimes(1);
+
+    // A fresh attempt for the same user succeeds and sets contactResolvedAt.
+    vi.mocked(larkGet).mockResolvedValueOnce({
+      code: 0,
+      data: { user: { name: 'Fresh User', email: 'fresh@example.com' } },
+    });
+    await resolveSender('cli_neg_stale_verdict', 'ou_stale_verdict', 'user');
+    expect(larkGet).toHaveBeenCalledTimes(2);
+
+    // The evicted attempt's late 41050 must not write a negative entry: its
+    // token is stale, so it cannot poison the cache the newer attempt owns.
+    const sizeBeforeStale = __testOnly_contactNegativeCacheSize();
+    resolveStale({ code: 41050, msg: 'no user authority error' });
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    expect(__testOnly_contactNegativeCacheSize()).toBe(sizeBeforeStale);
+  });
+
+  it('does not let a stale thrown 99991672 from an evicted attempt trip the app-wide breaker', async () => {
+    vi.stubEnv('BOTMUX_SENDER_RESOLVE_TIMEOUT_MS', '50');
+    let rejectStale!: (err: unknown) => void;
+    vi.mocked(larkGet).mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectStale = reject; }),
+    );
+
+    const first = resolveSender('cli_neg_stale_scope', 'ou_stale_scope_user', 'user');
+    await vi.advanceTimersByTimeAsync(60);
+    await first;
+
+    // A newer attempt for the same user succeeds (the scope is available).
+    vi.mocked(larkGet).mockResolvedValueOnce({
+      code: 0,
+      data: { user: { name: 'Recovered User', email: 'recovered@example.com' } },
+    });
+    await resolveSender('cli_neg_stale_scope', 'ou_stale_scope_user', 'user');
+
+    // The zombie first attempt finally rejects with a thrown scope-missing code.
+    rejectStale(Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: { code: 99991672, msg: 'Access denied' } },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+
+    // The app-wide breaker must NOT be tripped by the stale verdict: a
+    // different user on the same app still reaches the Contact API.
+    vi.mocked(larkGet).mockResolvedValueOnce({
+      code: 0,
+      data: { user: { name: 'Other User' } },
+    });
+    await resolveSender('cli_neg_stale_scope', 'ou_other_scope_user', 'user');
+    expect(larkGet).toHaveBeenCalledTimes(3);
   });
 });
