@@ -143,7 +143,9 @@ describe('platform owner idempotent journal recovery', () => {
     expect(first.claim(saved.id, 'old-owner')).toBe(true);
     // Keep this journal fixture on the group lane used by record(), chatId and
     // target. An unauthenticated p2p source is invalid under all-human DM policy.
-    const source = { chatType: 'group' as const, messageId: 'om_legacy_source', internal: true as const };
+    // Its frozen turn represents a valid prefixed bridge request; legacy bare
+    // group turns without this proof are intentionally rejected before sending.
+    const source = { chatType: 'group' as const, messageId: 'om_legacy_source', internal: true as const, prefixedRequest: true as const };
     const patch: Partial<SubstituteOwnerFinalInput> = {
       global: { plugins: [], personalSubstitute: {
         enabled: true, targetBotAppId: 'cli_target', transport: 'platform', inboundTransport: 'plugin',
