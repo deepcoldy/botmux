@@ -1,5 +1,6 @@
 import { recoverEmptyImReply } from '../src/services/im-delivery-recovery.js';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -149,9 +150,32 @@ it('ages only proven terminal waits out of recovery and preserves replay protect
 });
 it('ordinary worker session predicates never revisit completed wait files after the initial scan',()=>{
  const {store}=fixture();store.prepare(request);store.markDelivered(request.turn,{...request.origin,messageId:'proof'});
- expect(store.sessionWaiting('app','other')).toBe(false);const reads=vi.spyOn(store,'read');
- for(let i=0;i<100;i++)expect(store.sessionWaiting('app','other')).toBe(false);
- expect(reads).not.toHaveBeenCalled();
+ // Strong reads rescan while the directory stamp is too recent to prove that
+ // nothing changed, so look at it from a minute after the last publication.
+ const real=Date.now.bind(Date),clock=vi.spyOn(Date,'now').mockImplementation(()=>real()+60_000);
+ try{
+  expect(store.sessionWaiting('app','other')).toBe(false);const reads=vi.spyOn(store,'read');
+  for(let i=0;i<100;i++)expect(store.sessionWaiting('app','other')).toBe(false);
+  expect(reads).not.toHaveBeenCalled();
+ }finally{clock.mockRestore();}
+});
+it('sees a publication that leaves the directory stamp unchanged right after a scan', () => {
+  const { store, dir } = fixture();
+  store.prepare(request);
+  const late = { ...store.read(request.turn)!, turn: { ...request.turn, sessionId: 'late' } };
+  const probe = new InternalParentWaitStore(dir), errors = vi.fn();
+  const latePath = join(dir, 'internal-parent-wait-v1', `${createHash('sha256').update(JSON.stringify(['app', 'late', 'om_original', 1])).digest('hex')}.json`);
+  // Freeze the clock so a stalled machine cannot let the directory settle.
+  const now = Date.now(), clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    writeFileSync(latePath, '{');
+    expect(probe.listActive(errors, true).map(row => row.turn.sessionId)).toEqual(['session']);
+    expect(errors).toHaveBeenCalledTimes(1);
+    // Rewriting in place never touches the directory stamp, exactly like a new
+    // file published within the same kernel clock tick as the previous change.
+    writeFileSync(latePath, JSON.stringify(late));
+    expect(probe.listActive(errors, true).map(row => row.turn.sessionId).sort()).toEqual(['late', 'session']);
+  } finally { clock.mockRestore(); }
 });
 it('sees independent publications and retains a known live key after transient read failure',async()=>{
  const {store,dir}=fixture();
