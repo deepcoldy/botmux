@@ -320,7 +320,7 @@ import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, pru
 import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { personalFinalFormat } from './personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
-import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
+import { reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { personalSubstituteOwnerDmFrozenCard, personalSubstituteOwnerDmTarget } from './personal-substitute-owner-dm-card.js';
@@ -53299,29 +53299,32 @@ function deliverFinalOutput(
       }
       assertFinalStillNeeded();
       const ownerReplyFile = sendReplyFile ? imageFallback.replyFile : undefined;
+      const ownerFinalInput: SubstituteOwnerFinalInput | undefined = substituteOwnerTurn ? {
+        bot: getBot(ds.larkAppId).config,
+        global: readGlobalConfig({ fresh: true }),
+        sessionId: ds.session.sessionId,
+        chatId: ds.chatId,
+        target: substituteOwnerTarget,
+        ownerPolicy,
+        text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
+          localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
+        ...(ownerReplyFile ? { attachments: [{
+          kind: 'file' as const,
+          name: 'reply.md',
+          mimeType: 'text/markdown',
+          dataBase64: ownerReplyFile.bytes.toString('base64'),
+          size: ownerReplyFile.bytes.length,
+        }] } : {}),
+        clientRequestId: deliveryReplyOptions.uuid,
+        readLiveGlobal: () => readGlobalConfig({ fresh: true }),
+        assertCurrent: () => {
+          if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
+        },
+      } : undefined;
       const sendOwner = (effectHooks?: import('../services/output-delivery-journal.js').OutputProviderEffectHooks) =>
         sendSubstituteOwnerFinal({
-          bot: getBot(ds.larkAppId).config,
-          global: readGlobalConfig({ fresh: true }),
-          sessionId: ds.session.sessionId,
-          chatId: ds.chatId,
-          target: substituteOwnerTarget,
-          ownerPolicy,
-          text: sendReplyFile ? 'reply.md' : prepareLocalAddressContent(safeAssistantText, 'text',
-            localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)),
-          ...(ownerReplyFile ? { attachments: [{
-            kind: 'file' as const,
-            name: 'reply.md',
-            mimeType: 'text/markdown',
-            dataBase64: ownerReplyFile.bytes.toString('base64'),
-            size: ownerReplyFile.bytes.length,
-          }] } : {}),
-          clientRequestId: deliveryReplyOptions.uuid,
-          readLiveGlobal: () => readGlobalConfig({ fresh: true }),
+          ...ownerFinalInput!,
           ...(effectHooks ? { effectHooks } : {}),
-          assertCurrent: () => {
-            if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
-          },
         });
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
@@ -53332,6 +53335,12 @@ function deliverFinalOutput(
               : undefined)
           : await sendOwner()
         : undefined;
+      if (substituteOwnerDelivery?.messageId && ownerFinalInput) {
+        // The selected provider journal has committed before this line. If local
+        // topic bookkeeping fails, output recovery returns the saved effect and
+        // reaches this line again without invoking sendOwner or another POST.
+        reconcileNativeThreadReceipt(ownerFinalInput, substituteOwnerDelivery);
+      }
       if (substituteOwnerDelivery?.messageId
           && !msg.turnFailed && !msg.codexAppCancelled && !msg.emptyCompletedNotice) {
         const turnId = msg.replyTurnId ?? msg.turnId;

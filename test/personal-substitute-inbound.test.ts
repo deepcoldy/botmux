@@ -372,10 +372,14 @@ describe('personal bridge admission without a Bot in chat', () => {
     });
     const native = { nativeP2p: true as const, self: { openId: 'ou_owner' } };
     const sender = { senderType: 'user', isSelf: false, openId: 'ou_guest' };
-    const dm = message({ sender, chatMode: 'direct', chatType: 'p2p', text: '/botmux one', mentions: [] });
-    await inbound({ ...dm, forwarded: true }, native);
-    await inbound({ ...dm, isExternal: true }, native);
-    await inbound({ ...dm, sender: { ...sender, openId: undefined } }, native);
+    const dm = message({ sender, chatMode: 'direct', chatType: 'p2p', text: '/botmux one', mentions: [],
+      providerChatId: 'oc_group', p2pPeer: { chatId: 'oc_group', peerOpenId: sender.openId, isOwnerSelfChat: false, isExternal: false } });
+    for (const [index, patch] of [
+      { forwarded: true }, { isExternal: true }, { sender: { ...sender, openId: undefined } },
+    ].entries()) {
+      await inbound({ ...dm, ...patch, eventId: `invalid-${index}`,
+        providerMessageId: `invalid-${index}`, openMessageId: `om_invalid_${index}` }, native);
+    }
     await inbound(dm, native);
     await inbound({ ...dm, providerMessageId: '80002', openMessageId: 'om_next', eventId: 'evt2', text: '/botmux two' }, native);
     expect(deliver.mock.calls.map((call: any[]) => call[1].anchor)).toEqual(['oc_group', 'oc_group']);
@@ -394,6 +398,9 @@ describe('personal bridge admission without a Bot in chat', () => {
     const dm = message({
       eventId: 'native-owner-legacy', providerMessageId: 'native-owner-legacy', openMessageId: 'om_native_owner_legacy',
       sender, chatMode: 'direct', chatType: 'p2p', text: '/botmux owner request', mentions: [],
+      providerChatId: 'oc_group',
+      ownerSelfChat: { chatId: 'oc_group', peerOpenId: 'ou_owner' },
+      p2pPeer: { chatId: 'oc_group', peerOpenId: 'ou_owner', isOwnerSelfChat: true, isExternal: false },
     });
     await inbound(dm, { nativeP2p: true, self: { openId: 'ou_owner' } });
     expect(deliver).toHaveBeenCalledOnce();
@@ -693,9 +700,34 @@ describe('personal bridge admission without a Bot in chat', () => {
 
     // A deliberate prefix remains an explicit owner instruction on the native path.
     expect(admit({
-      ...selfDm, eventId: 'self-dm-explicit', providerMessageId: '90002', text: '/botmux explicit instruction',
+      ...selfDm,
+      eventId: 'self-dm-explicit',
+      providerMessageId: '90002',
+      text: '/botmux explicit instruction',
+      ownerSelfChat: { chatId: '70002', peerOpenId: 'ou_owner' },
+      p2pPeer: { chatId: '70002', peerOpenId: 'ou_owner', isOwnerSelfChat: true, isExternal: false },
     }, {}, { nativeP2p: true })).toMatchObject({ ok: true, promptText: 'explicit instruction' });
   });
+
+  it('never downgrades a malformed native thread to a plain DM', () => {
+    for (const position of [
+      { threadId: 'bad', rootMessageId: 'om_root' }, { threadId: 'omt_topic' },
+      { threadId: 'omt_topic', rootMessageId: 'om_trigger' },
+      { threadId: 'omt_topic', rootMessageId: 'om_root', parentMessageId: 'om_other' },
+    ]) {
+      const input = message({
+        chatType: 'p2p', chatMode: 'direct', chatId: 'oc_dm', openChatId: 'oc_dm', providerChatId: 'oc_dm',
+        providerMessageId: 'om_trigger', text: '/botmux follow up', mentions: [],
+        sender: { openId: 'ou_peer', senderType: 'user', isSelf: false },
+        p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_peer', isOwnerSelfChat: false, isExternal: false },
+        ...position,
+      });
+      expect(admit(input, { dmReplyMode: 'plain' }, { nativeP2p: true }))
+        .toMatchObject({ ok: false, reason: 'unverified_thread' });
+    }
+  });
+
+
 
   it('routes topic replies to the original root and never needs a Bot chat lookup', () => {
     const topic = message({
@@ -1920,7 +1952,8 @@ describe('PR #6013 long inbound text keeps full text for safety classification',
       admissionDeps: { dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false },
     });
     const msg = message({
-      eventId: `long-cmd-${events.length}`,
+      eventId: `long-cmd-${events.length}`, providerChatId: 'oc_group',
+      p2pPeer: { chatId: 'oc_group', peerOpenId: 'ou_guest', isOwnerSelfChat: false, isExternal: false },
       chatType: 'p2p', chatMode: 'direct', mentions: [],
       sender: { openId: 'ou_guest', senderType: 'user', isSelf: false },
       text,
