@@ -8215,62 +8215,123 @@ export function __setMessageListenerPollTransientRetryDelayMsForTest(delayMs?: n
 
 const TRANSIENT_LISTENER_POLL_TRANSPORT_CODES = new Set([
   'ECONNRESET',
-  'ECONNABORTED',
   'EPIPE',
   'ERR_SOCKET_CLOSED',
   'UND_ERR_SOCKET',
-  'ETIMEDOUT',
   'EAI_AGAIN',
   'ENETUNREACH',
   'EHOSTUNREACH',
 ]);
 
 const TRANSIENT_LISTENER_POLL_TRANSPORT_RE =
-  /\b(?:ECONNRESET|ECONNABORTED|EPIPE|ERR_SOCKET_CLOSED|UND_ERR_SOCKET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH)\b|socket hang up|socket disconnected|connection reset/i;
+  /\b(?:ECONNRESET|EPIPE|ERR_SOCKET_CLOSED|UND_ERR_SOCKET|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH)\b|socket hang up|socket disconnected|connection reset/i;
+
+const LISTENER_POLL_TIMEOUT_CODES = new Set(['ECONNABORTED', 'ETIMEDOUT']);
+const LISTENER_POLL_TIMEOUT_RE = /timeout of \d+ms exceeded|\btimed?\s*out\b|\btimeout\b/i;
+const LISTENER_POLL_HTTP_4XX_MESSAGE_RE = /(?:status code\s*:?\s*|\bHTTP\s+)(4\d{2})\b/i;
+const LISTENER_POLL_ERROR_GRAPH_LIMIT = 64;
+
+interface ListenerPollErrorGraph {
+  nodes: unknown[];
+  truncated: boolean;
+}
+
+/** Walk `cause` and AggregateError.errors without recursion or cycle loops. */
+function collectListenerPollErrorGraph(err: unknown): ListenerPollErrorGraph {
+  const nodes: unknown[] = [];
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [err];
+  let truncated = false;
+
+  while (queue.length > 0) {
+    const node = queue.shift();
+    if (node === undefined || node === null) continue;
+    if (typeof node === 'object') {
+      if (seen.has(node)) continue;
+      seen.add(node);
+    }
+    if (nodes.length >= LISTENER_POLL_ERROR_GRAPH_LIMIT) {
+      truncated = true;
+      break;
+    }
+    nodes.push(node);
+
+    if (typeof node !== 'object') continue;
+    const record = node as { cause?: unknown; errors?: unknown };
+    if (record.cause !== undefined) queue.push(record.cause);
+    if (Array.isArray(record.errors)) queue.push(...record.errors);
+  }
+
+  return { nodes, truncated };
+}
+
+function isListenerPollTimeoutError(node: unknown): boolean {
+  if (node instanceof LarkCallTimeoutError) return true;
+  if (!node || typeof node !== 'object') return false;
+  const record = node as { name?: unknown; code?: unknown; message?: unknown };
+  if (record.name === 'TimeoutError' || record.name === 'LarkCallTimeoutError') return true;
+  if (typeof record.code === 'string'
+    && LISTENER_POLL_TIMEOUT_CODES.has(record.code.trim().toUpperCase())) {
+    return true;
+  }
+  return typeof record.message === 'string' && LISTENER_POLL_TIMEOUT_RE.test(record.message);
+}
+
+function listenerPollMessageHasHttp4xx(message: unknown): boolean {
+  return typeof message === 'string' && LISTENER_POLL_HTTP_4XX_MESSAGE_RE.test(message);
+}
 
 /**
  * 仅对底层瞬时传输断链（如 idle keep-alive 连接被对端 reset：`ECONNRESET` / `EPIPE` /
  * `socket hang up`）放行一次轻量重试。
  * 显式排除：
- * - 调用方 abort / 超时（`AbortError`、`LarkCallTimeoutError`）——不叠加整拍请求超时；
+ * - 调用方 abort / 请求超时（`AbortError`、Axios `ECONNABORTED`/timeout、`LarkCallTimeoutError`）——不叠加整拍请求超时；
  * - 任意 HTTP 4xx（含 400/401/403/404/429）或飞书业务码（含频控/权限错误）——不放大限流或重试永久拒绝。
+ * 拒绝信号在完整错误图（`cause` + `AggregateError.errors`）中优先于外层传输文案；
+ * 图超过遍历上限时也按 fail-closed 处理。
  */
 export function isTransientListenerPollTransportError(err: unknown, signal?: AbortSignal): boolean {
-  if (isAbortCancellationError(err, signal)) return false;
+  if (signal?.aborted) return false;
 
-  const seen = new Set<unknown>();
-  const chain: unknown[] = [];
-  let cur: unknown = err;
-  for (let depth = 0; cur && typeof cur === 'object' && depth < 8 && !seen.has(cur); depth++) {
-    seen.add(cur);
-    chain.push(cur);
-    cur = (cur as { cause?: unknown }).cause;
-  }
+  const { nodes, truncated } = collectListenerPollErrorGraph(err);
 
-  // Denial/timeout signals anywhere in a wrapped chain win over a transport
-  // token on an outer layer. The call path currently receives direct SDK/axios
-  // errors, but the cause walk below is intentionally defensive.
-  const denialNodes = err && typeof err === 'object' ? chain : [err];
-  for (const node of denialNodes) {
-    if (isAbortCancellationError(node) || node instanceof LarkCallTimeoutError) return false;
+  for (const node of nodes) {
+    if (isAbortCancellationError(node)) return false;
+    if (isListenerPollTimeoutError(node)) return false;
+
     const shape = extractLarkErrorShape(node);
     if (shape.larkCode !== undefined) return false;
     if (shape.httpStatus !== undefined && shape.httpStatus >= 400 && shape.httpStatus < 500) {
       return false;
     }
+    if (listenerPollMessageHasHttp4xx(shape.message)) return false;
   }
 
-  for (const node of chain) {
-    const rec = node as { code?: unknown; message?: unknown };
-    if (typeof rec.code === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_CODES.has(rec.code.trim().toUpperCase())) {
-      return true;
+  let hasTransportSignal = false;
+  for (const node of nodes) {
+    if (typeof node === 'string') {
+      if (TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(node)) {
+        hasTransportSignal = true;
+        break;
+      }
+      continue;
     }
-    if (typeof rec.message === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(rec.message)) {
-      return true;
+    if (!node || typeof node !== 'object') continue;
+
+    const record = node as { code?: unknown; message?: unknown };
+    if (typeof record.code === 'string'
+      && TRANSIENT_LISTENER_POLL_TRANSPORT_CODES.has(record.code.trim().toUpperCase())) {
+      hasTransportSignal = true;
+      break;
+    }
+    if (typeof record.message === 'string'
+      && TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(record.message)) {
+      hasTransportSignal = true;
+      break;
     }
   }
-  if (typeof err === 'string' && TRANSIENT_LISTENER_POLL_TRANSPORT_RE.test(err)) return true;
-  return false;
+
+  return hasTransportSignal && !truncated;
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {

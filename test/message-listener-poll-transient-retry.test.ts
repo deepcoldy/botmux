@@ -99,12 +99,65 @@ describe('message-listener poll transient transport retry', () => {
     );
     expect(isTransientListenerPollTransportError(businessCodeWithTransportMessage)).toBe(false);
 
-    const wrappedPermissionCause = new Error('read ECONNRESET', {
-      cause: Object.assign(new Error('Request failed with status code 403'), {
-        response: { status: 403, data: { code: 230002, msg: 'bot not in chat' } },
-      }),
+    const axiosTimeout = Object.assign(new Error('timeout of 15000ms exceeded'), {
+      name: 'AxiosError',
+      code: 'ECONNABORTED',
     });
-    expect(isTransientListenerPollTransportError(wrappedPermissionCause)).toBe(false);
+    expect(isTransientListenerPollTransportError(axiosTimeout)).toBe(false);
+    expect(isTransientListenerPollTransportError(new Error('read ETIMEDOUT'))).toBe(false);
+
+    const textHttp403 = new Error('read ECONNRESET; Request failed with status code 403');
+    expect(isTransientListenerPollTransportError(textHttp403)).toBe(false);
+
+    const aggregatePermissionCause = new Error('read ECONNRESET', {
+      cause: new AggregateError([
+        Object.assign(new Error('Request failed'), { response: { status: 403 } }),
+      ], 'batch failed'),
+    });
+    expect(isTransientListenerPollTransportError(aggregatePermissionCause)).toBe(false);
+
+    const aggregateTransportCause = new Error('request failed', {
+      cause: new AggregateError([
+        Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+      ], 'batch failed'),
+    });
+    expect(isTransientListenerPollTransportError(aggregateTransportCause)).toBe(true);
+
+    let deepPermissionCause: unknown = Object.assign(
+      new Error('Request failed with status code 403'),
+      { response: { status: 403 } },
+    );
+    for (let i = 0; i < 9; i += 1) {
+      deepPermissionCause = new Error('wrapped', { cause: deepPermissionCause });
+    }
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET', { cause: deepPermissionCause }),
+    )).toBe(false);
+
+    let truncatedPermissionCause: unknown = Object.assign(
+      new Error('Request failed with status code 403'),
+      { response: { status: 403 } },
+    );
+    for (let i = 0; i < 70; i += 1) {
+      truncatedPermissionCause = new Error('wrapped', { cause: truncatedPermissionCause });
+    }
+    expect(isTransientListenerPollTransportError(
+      new Error('read ECONNRESET', { cause: truncatedPermissionCause }),
+    )).toBe(false);
+
+    const circularPermissionCauseA: any = new Error('read ECONNRESET');
+    const circularPermissionCauseB: any = Object.assign(
+      new Error('Request failed with status code 403'),
+      { response: { status: 403 } },
+    );
+    circularPermissionCauseA.cause = circularPermissionCauseB;
+    circularPermissionCauseB.cause = circularPermissionCauseA;
+    expect(() => isTransientListenerPollTransportError(circularPermissionCauseA)).not.toThrow();
+    expect(isTransientListenerPollTransportError(circularPermissionCauseA)).toBe(false);
+
+    expect(isTransientListenerPollTransportError(
+      new Error('request failed', { cause: 'socket hang up' }),
+    )).toBe(true);
   });
 
   it('retries once on transient ECONNRESET and succeeds without tripping failure handling', async () => {
@@ -139,19 +192,35 @@ describe('message-listener poll transient transport retry', () => {
     expect(listChatMessagesUntilMock).toHaveBeenCalledTimes(1);
   });
 
-  it('aborts retry sleep immediately when poll signal is cancelled', async () => {
-    __setMessageListenerPollTransientRetryDelayMsForTest(10_000);
-    const ac = new AbortController();
-    listChatMessagesUntilMock.mockImplementationOnce(async () => {
-      setTimeout(() => ac.abort(), 10);
-      throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+  it('does not retry Axios request timeouts', async () => {
+    const timeoutErr = Object.assign(new Error('timeout of 15000ms exceeded'), {
+      name: 'AxiosError',
+      code: 'ECONNABORTED',
     });
+    listChatMessagesUntilMock.mockRejectedValueOnce(timeoutErr);
 
-    const startedAt = Date.now();
-    await __pollMessageListenersOnceForTest('cli_listener_retry', {} as any, Date.now(), ac.signal);
-    const elapsedMs = Date.now() - startedAt;
+    await __pollMessageListenersOnceForTest('cli_listener_retry', {} as any, Date.now());
 
     expect(listChatMessagesUntilMock).toHaveBeenCalledTimes(1);
-    expect(elapsedMs).toBeLessThan(2_000);
+  });
+
+  it('aborts retry sleep immediately when poll signal is cancelled', async () => {
+    vi.useFakeTimers();
+    try {
+      __setMessageListenerPollTransientRetryDelayMsForTest(10_000);
+      const ac = new AbortController();
+      listChatMessagesUntilMock.mockImplementationOnce(async () => {
+        setTimeout(() => ac.abort(), 10);
+        throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      });
+
+      const poll = __pollMessageListenersOnceForTest('cli_listener_retry', {} as any, Date.now(), ac.signal);
+      await vi.advanceTimersByTimeAsync(10);
+      await poll;
+
+      expect(listChatMessagesUntilMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
