@@ -35464,7 +35464,7 @@ async function readPublicConversation(data: any, ctx: RoutingContext, cliId: str
   const { larkAppId: app, chatId: chat, messageId: id } = ctx;
   const message = data?.message;
   const empty = { body: '', images: [] };
-  if (cliId !== 'codex-app' || ctx.chatType !== 'group' || ctx.personalBridgeInbound
+  if (!isCodexAppCliId(cliId) || ctx.dormantRawPassthroughReentry || ctx.chatType !== 'group' || ctx.personalBridgeInbound
       || ctx.messageListener || ctx.crossChatThreadFollowUp || ctx.secretaryOrigin
       || data?.sender?.sender_type !== 'user' || message?.chat_id !== chat || message.message_id !== id
       || (ctx.substituteTrigger && !ctx.substituteTrigger.personalSubstitute)) return empty;
@@ -35485,7 +35485,8 @@ async function readPublicConversation(data: any, ctx: RoutingContext, cliId: str
   if (prepared) return reusePublicConversation(prepared, allowed);
   return publicConversation({
     app, chat, id, bot: getBot(app).botOpenId, time: Number(message.create_time),
-    root: message.root_id || ctx.recoveredThreadRootId, thread: message.thread_id, parent: message.parent_id,
+    root: message.root_id || ctx.recoveredThreadRootId, recoveredRoot: ctx.recoveredThreadRootId,
+    thread: message.thread_id, parent: message.parent_id,
   }, allowed);
 }
 
@@ -39489,7 +39490,9 @@ async function handleThreadReplyAdmitted(
 ): Promise<void> {
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
-  const next = () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent, priorHistory);
+  const next = () => priorHistory
+    ? handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent, priorHistory)
+    : handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent);
   return runProtectedHumanInboundRead(data, ctx, next);
 }
 

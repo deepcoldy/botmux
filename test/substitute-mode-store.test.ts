@@ -1,3 +1,4 @@
+import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { promises as fsp, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +14,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
 import * as registry from '../src/bot-registry.js';
 import { setDurableConfigCoordinator } from '../src/services/durable-config-mutation.js';
 import type { DurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
@@ -353,6 +355,72 @@ describe('substitute-mode store', () => {
         .rejects.toThrow('post-commit failure');
       expect(readConfig().codexAppPublicConversation).toBeUndefined();
       expect(registry.getBot('app_default').config.codexAppPublicConversation).not.toBe(true);
+    } finally {
+      setDurableConfigCoordinator(undefined);
+    }
+  });
+
+  it.each([
+    { cliId: 'claude-code' },
+    { cliId: 'codex-app', brand: 'lark' },
+    { cliId: 'codex-app', provider: 'wecom' },
+    { cliId: 'codex-app', apiOnly: true },
+  ])('cannot preauthorize public history on an unsupported bot %j', async unsupported => {
+    const reload = () => registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    writeConfig({ ...unsupported, codexAppPublicConversation: true });
+    reload();
+    const save = () => store.updateBotSubstituteMode('app_default', { codexAppPublicConversation: true });
+    expect((await save()).ok).toBe(true);
+    expect(registry.getBot('app_default').config.codexAppPublicConversation).toBe(false);
+    expect(readConfig().codexAppPublicConversation).toBeUndefined();
+
+    writeConfig({ ...readConfig(), cliId: 'codex-app', brand: undefined, provider: undefined, apiOnly: undefined });
+    reload();
+    const read = loadDaemonFunction('readPublicConversation', {
+      isCodexAppCliId,
+      getBot: registry.getBot,
+      normalizeBrand: () => 'feishu',
+      groupContextReadPolicy: () => 'normal',
+      getChatRoutingFacts: async () => ({ mode: 'group', external: false }),
+      resolveEffectiveSubstituteMode: () => ({ personalSubstitute: { transport: 'platform' } }),
+      publicConversation: async (_turn: unknown, allowed: () => Promise<boolean>) =>
+        ({ body: await allowed() ? 'history' : '', images: [] }),
+    });
+    const history = async () => (await read(
+      { sender: { sender_type: 'user' }, message: { chat_id: 'oc_chat', message_id: 'om_now' } },
+      { larkAppId: 'app_default', chatType: 'group', chatId: 'oc_chat', messageId: 'om_now' },
+      'codex-app',
+    )).body;
+    expect(await history()).toBe('');
+    expect((await save()).ok).toBe(true);
+    expect(await history()).toBe('history');
+  });
+
+  it.each(['disk', 'registry'])('blocks consent while the %s CLI is unsupported', async side => {
+    writeConfig({ cliId: side === 'disk' ? 'codex-app' : 'claude-code' });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    writeConfig({ cliId: side === 'disk' ? 'claude-code' : 'codex-app' });
+    await store.updateBotSubstituteMode('app_default', { codexAppPublicConversation: true });
+    expect(readConfig().codexAppPublicConversation).toBeUndefined();
+    expect(registry.getBot('app_default').config.codexAppPublicConversation).not.toBe(true);
+  });
+
+  it('does not carry an unsupported request across a CLI switch while waiting to write', async () => {
+    const reload = () => registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    writeConfig({ cliId: 'claude-code' });
+    reload();
+    setDurableConfigCoordinator({
+      async run({ mutation, path }) {
+        writeConfig({ cliId: 'codex-app' });
+        reload();
+        return mutation(path);
+      },
+    } as DurableConfigCoordinator);
+    try {
+      const result = await store.updateBotSubstituteMode('app_default', { codexAppPublicConversation: true });
+      expect(result.ok).toBe(true);
+      expect(readConfig().codexAppPublicConversation).toBeUndefined();
+      expect(registry.getBot('app_default').config.codexAppPublicConversation).toBe(false);
     } finally {
       setDurableConfigCoordinator(undefined);
     }

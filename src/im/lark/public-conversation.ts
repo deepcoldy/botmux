@@ -8,7 +8,7 @@ import { containsTraeLoginSecret } from '../../services/trae-login-message.js';
 import { sanitizeGroupContextText } from '../../services/group-context-content.js';
 import { projectGroupContextCard } from './group-context-card.js';
 import { extractCardContent, extractResources, parseApiMessage } from './message-parser.js';
-import { downloadMessageResource, getMessageDetail, listChatMessagesUntil, listMessagesByThreadId } from './client.js';
+import { downloadMessageResource, getMessageDetail, listChatMessagesUntil } from './client.js';
 
 interface Turn {
   app: string;
@@ -18,6 +18,7 @@ interface Turn {
   time: number;
   root?: string;
   thread?: string;
+  recoveredRoot?: string;
   parent?: string;
 }
 
@@ -28,13 +29,36 @@ interface Reads {
   image(messageId: string, key: string): Promise<LarkAttachment | undefined>;
 }
 
+function eligible(m: any, turn: Turn, thread?: string, before = turn.time) {
+  if (!visible(m, turn) || Number(m.create_time) >= before) return false;
+  if (thread) {
+    if (m.thread_id && m.thread_id !== thread) return false;
+    if (turn.root && m.root_id && m.root_id !== turn.root) return false;
+    if (m.thread_id !== thread && !(turn.root && m.root_id === turn.root)) return false;
+  } else if (m.thread_id) return false;
+  const self = ['app', 'bot'].includes(m.sender?.sender_type) && m.sender.id
+    && (m.sender.id === turn.app || m.sender.id === turn.bot);
+  return (self && m.msg_type === 'interactive')
+    || ((self || m.sender?.sender_type === 'user') && ['text', 'post', 'image'].includes(m.msg_type));
+}
+
 function botReads(turn: Turn, signal: AbortSignal): Reads {
+  function scan(threadId?: string, before = turn.time) {
+    const ids = new Set<string>();
+    return listChatMessagesUntil(turn.app, turn.chat, {
+      signal, threadId, endTimeMs: threadId ? undefined : before, pageSize: 50,
+      stopAfter(m, scanned) {
+        if (eligible(m, turn, threadId, before) && m.message_id !== turn.root && m.message_id !== turn.parent) {
+          ids.add(m.message_id);
+        }
+        return scanned >= 200 || ids.size >= (threadId ? 30 : 20);
+      },
+    });
+  }
   return {
     detail: async id => (await getMessageDetail(turn.app, id, { signal })).items?.find((m: any) => m.message_id === id),
-    group: before => listChatMessagesUntil(turn.app, turn.chat, {
-      signal, endTimeMs: before, pageSize: 40, stopAfter: (_, n) => n >= 40,
-    }),
-    thread: id => listMessagesByThreadId(turn.app, id, 50, { signal }),
+    group: before => scan(undefined, before),
+    thread: id => scan(id),
     async image(messageId, key) {
       const name = 'history-' + randomUUID() + '.jpg';
       const path = join(getHostAttachmentsDir(turn.app, turn.id), name);
@@ -116,9 +140,9 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
       turn.parent ? detail(turn.parent) : undefined,
       turn.thread ? bounded(() => api.thread(turn.thread!)) : [],
     ]);
-    // Some deliveries only carry root_id. Recover the provider's thread id
-    // from that exact group-visible root, never from a quoted sibling.
-    const thread = turn.thread || (turn.root && visible(root, turn) && root.message_id === turn.root
+    // A quoted root alone proves nothing about the current message's membership.
+    const recovered = !!turn.root && turn.root === turn.recoveredRoot;
+    const thread = turn.thread || (recovered && visible(root, turn) && root.message_id === turn.root
       ? root.thread_id : undefined);
     const replies = !turn.thread && thread && !signal.aborted
       ? await bounded(() => api.thread(thread)) : initialReplies;
@@ -137,7 +161,7 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
     // A missing topic root must not move the ambient window to the current time.
     // A main timeline quote is not a topic boundary.
     const before = thread && origin ? Number(origin.create_time)
-      : turn.root && !origin ? undefined : turn.time;
+      : thread || recovered ? undefined : turn.time;
 
     const seen = new Set<string>();
     const rows: { source: string; sender: string; text: string; time: number; images: string[] }[] = [];
@@ -180,13 +204,21 @@ export async function publicConversation(turn: Turn, allowed: () => Promise<bool
     }
     if (sameThread(parent) && parent.message_id === turn.parent) await add(parent, 'quote', 4000);
     if (origin) await add(origin, 'root', 4000);
-    for (const item of topic.slice(-30).reverse()) await add(item, 'topic', 4000);
+    const topicStart = rows.length;
+    for (const item of topic.reverse()) {
+      if (rows.length - topicStart >= 30) break;
+      await add(item, 'topic', 4000);
+    }
     // Reserve a separate allowance for the discussion leading up to a long topic.
     budget = 4000;
     const ambient = before ? await bounded(() => api.group(before)) ?? [] : [];
     const main = ambient.filter(m => visible(m, turn) && before && Number(m.create_time) < before
       && !m.thread_id && !authoritative.has(m.message_id));
-    for (const item of main.slice(-20).reverse()) await add(item, 'group', 500);
+    const groupStart = rows.length;
+    for (const item of main.reverse()) {
+      if (rows.length - groupStart >= 20) break;
+      await add(item, 'group', 500);
+    }
     // Images are optional. A stalled download must not discard the text.
     for (const { id, key, refs } of pending) {
       if (images.length >= 3 || reads.signal.aborted) break;

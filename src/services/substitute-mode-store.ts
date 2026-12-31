@@ -16,6 +16,13 @@ export function getBotSubstituteMode(larkAppId: string): SubstituteModeConfig | 
   }
 }
 
+function supportsPublicConversation(config: {
+  cliId?: unknown; provider?: unknown; brand?: unknown; apiOnly?: unknown;
+}): boolean {
+  return config.cliId === 'codex-app' && !config.apiOnly && config.brand !== 'lark'
+    && (config.provider === undefined || config.provider === 'lark' || config.provider === 'feishu');
+}
+
 export async function updateBotSubstituteMode(
   larkAppId: string,
   raw: unknown,
@@ -63,6 +70,8 @@ export async function updateBotSubstituteMode(
     return { ok: false, reason: 'invalid_public_conversation' };
   }
 
+  const canGrantAtRequest = supportsPublicConversation(bot.config);
+  let committedConsent: boolean | undefined;
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
     // Legacy owner fields are read-only on the Dashboard route. Preserve the
     // latest values from the locked raw block when the request omits them, so a
@@ -90,8 +99,13 @@ export async function updateBotSubstituteMode(
     else if (steer === false) delete entry.codexAppSubstituteSteer;
     if (mixedSteer === true) entry.codexAppMixedSubstituteSteer = true;
     else if (mixedSteer === false) delete entry.codexAppMixedSubstituteSteer;
-    if (publicConversation === true) entry.codexAppPublicConversation = true;
-    else if (publicConversation === false) delete entry.codexAppPublicConversation;
+    if (typeof publicConversation === 'boolean') {
+      // A stale editor must not preauthorize a later CLI or platform switch.
+      committedConsent = publicConversation && canGrantAtRequest && supportsPublicConversation(entry)
+        && supportsPublicConversation(getBot(larkAppId).config);
+      if (committedConsent) entry.codexAppPublicConversation = true;
+      else delete entry.codexAppPublicConversation;
+    }
     if (topicSessions !== undefined) {
       // 只持久化显式 true；false/其它值清掉，保持「等于默认值不写盘」。
       if (topicSessions === true) entry.substituteTopicSessions = true;
@@ -102,8 +116,9 @@ export async function updateBotSubstituteMode(
     // Publish consent at rename, in commit order. A re-registration during I/O
     // may have replaced bot, and the coordinator can still fail after rename.
     onCommitted: () => {
-      if (typeof publicConversation === 'boolean') {
-        getBot(larkAppId).config.codexAppPublicConversation = publicConversation;
+      if (committedConsent !== undefined) {
+        const current = getBot(larkAppId).config;
+        current.codexAppPublicConversation = committedConsent && supportsPublicConversation(current);
       }
     },
   });

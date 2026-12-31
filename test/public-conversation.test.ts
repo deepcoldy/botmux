@@ -1,3 +1,5 @@
+import { isCodexAppCliId } from '../src/adapters/cli/types.js';
+import * as client from '../src/im/lark/client.js';
 import { larkApiError } from '../src/im/lark/lark-errors.js';
 import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
 import { expect, it, vi } from 'vitest';
@@ -91,12 +93,52 @@ it('does not read on denial and drops the whole result if access changes', async
   expect(api.image).toHaveBeenCalled();
 });
 
-it('uses verified root metadata if the delivery has lost its thread id', async () => {
+it('uses verified root metadata when routing recovered the current topic', async () => {
   const api = fixtures();
-  const memory = await publicConversation({ ...turn, thread: undefined }, async () => true, () => api);
+  const memory = await publicConversation({ ...turn, thread: undefined, recoveredRoot: turn.root }, async () => true, () => api);
   expect(api.thread).toHaveBeenCalledWith(turn.thread);
   expect(memory.body).toContain('visible-answer');
   expect(memory.body).not.toContain('late');
+});
+
+it.each([true, false])('keeps main history without expanding a quoted topic (readable=%s)', async readable => {
+  const api = fixtures();
+  if (!readable) api.detail.mockResolvedValue(undefined);
+  const memory = await publicConversation({ ...turn, thread: undefined, parent: turn.root }, async () => true, () => api);
+  expect(api.thread).not.toHaveBeenCalled();
+  expect(api.group).toHaveBeenCalledWith(turn.time);
+  expect(memory.body).toContain('late');
+  expect(memory.body).not.toContain('owner-reply');
+});
+
+it('scans past unrelated traffic and stops at the eligible count in each window', async () => {
+  const detail = vi.spyOn(client, 'getMessageDetail').mockResolvedValue({
+    items: [row('root', 30, { thread_id: turn.thread })],
+  } as Awaited<ReturnType<typeof client.getMessageDetail>>);
+  const counts: number[] = [];
+  const scan = vi.spyOn(client, 'listChatMessagesUntil').mockImplementation(async (_, __, options) => {
+    const thread = options?.threadId;
+    const rows = [];
+    for (let i = 0; i < 100; i++) {
+      const item = i < 55
+        ? row('noise' + i, 10, thread ? { thread_id: thread, sender: { sender_type: 'bot', id: 'other' } }
+          : { thread_id: 'omt_other' })
+        : row((thread ? 'reply' : 'main') + i, thread ? 40 : 10, { thread_id: thread });
+      rows.push(item);
+      if (options?.stopAfter?.(item, rows.length)) break;
+    }
+    counts.push(rows.length);
+    return rows.reverse();
+  });
+  try {
+    const result = await publicConversation({ ...turn, parent: undefined }, async () => true);
+    expect(result.body).toContain('reply55');
+    expect(result.body).toContain('main55');
+    expect(counts).toEqual([85, 75]);
+  } finally {
+    scan.mockRestore();
+    detail.mockRestore();
+  }
 });
 
 it('does not substitute unrelated current group traffic for a withdrawn topic root', async () => {
@@ -113,6 +155,7 @@ it('only admits opted-in internal platform turns and honors the group read polic
   const api = fixtures();
   const config = { codexAppPublicConversation: true };
   const scope = {
+    isCodexAppCliId,
     getBot: () => ({ config }),
     normalizeBrand: () => 'feishu',
     groupContextReadPolicy: vi.fn(() => 'normal'),
@@ -127,6 +170,7 @@ it('only admits opted-in internal platform turns and honors the group read polic
   } };
   const ctx = { larkAppId: turn.app, chatId: turn.chat, chatType: 'group', messageId: turn.id };
   const personal = { ...ctx, substituteTrigger: { personalSubstitute: true } };
+  await run(event, { ...ctx, dormantRawPassthroughReentry: { commandContent: '/model' } }, 'codex-app');
   await run(event, ctx, 'claude-code');
   await run(event, { ...personal, personalBridgeInbound: true }, 'codex-app');
   await run(event, { ...ctx, chatType: 'p2p' }, 'codex-app');
