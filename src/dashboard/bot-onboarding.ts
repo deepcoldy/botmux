@@ -24,12 +24,23 @@ import { completeRegisteredApp, createRegistrationOptions } from '../setup/regis
 import { tryRegisterApp, type RegisterAppOptions, type RegisterAppResult } from '../setup/register-app.js';
 import {
   validateCredentials,
+  probeManualBotCapability,
   readCriticalScopesFromApplicationInfo,
   buildRemainingSteps,
   type CredentialValidation,
+  type CredentialValidationFailure,
   type CriticalScopeReadbackResult,
+  type ManualBotCapabilityProbeResult,
   type RemainingStep,
 } from '../setup/verify-permissions.js';
+import {
+  classifyLarkNetworkError,
+  formatLarkSetupFailureFeedback,
+  isNetworkLikeError,
+  manualOnboardingErrorCodeForKind,
+  sanitizeLarkSetupText,
+  type LarkNetworkFailureSubtype,
+} from '../setup/lark-setup-feedback.js';
 import { resolveCloneAppName, resolveSetupAppName } from '../setup/app-name.js';
 import {
   automateOpenPlatformSetup,
@@ -303,6 +314,13 @@ export interface BotOnboardingSnapshot {
   suggestedOwner?: string;
   error?: string;
   message?: string;
+  /** Sanitized technical detail (e.g. Feishu API reason + code or HTTP status), never secrets/tokens/proxy URLs. */
+  errorDetail?: string;
+  apiCode?: number;
+  networkSubtype?: LarkNetworkFailureSubtype;
+  httpStatus?: number;
+  posixCode?: string;
+  nonJsonResponse?: boolean;
 }
 
 /** 调用方 (dashboard) 已校验过的表单输入: CLI / 工作目录 / model. */
@@ -365,6 +383,12 @@ type ValidateCredentialsFn = (
   appSecret: string,
   brand?: 'feishu' | 'lark',
 ) => Promise<CredentialValidation | { ok: true }>;
+type ProbeBotCapabilityFn = (
+  appId: string,
+  appSecret: string,
+  brand: 'feishu' | 'lark',
+  opts: { tenantAccessToken: string },
+) => Promise<ManualBotCapabilityProbeResult>;
 type AutomateOpenPlatformFn = (opts: OpenPlatformAutomationOptions) => Promise<OpenPlatformAutomationResult>;
 type VerifyCriticalScopesFn = (
   appId: string,
@@ -499,6 +523,7 @@ export interface BotOnboardingManagerOptions {
   /** 官方注册接口。 */
   registerApp?: RegisterAppFn;
   validateCredentials?: ValidateCredentialsFn;
+  probeBotCapability?: ProbeBotCapabilityFn;
   detectUnusableOwners?: typeof detectUnusableOwnerEntries;
   automateOpenPlatform?: AutomateOpenPlatformFn;
   completeRegisteredApp?: typeof completeRegisteredApp;
@@ -634,6 +659,7 @@ export class BotOnboardingManager {
   private readonly inspectSession: InspectSessionFn;
   private readonly registerApp: RegisterAppFn;
   private readonly validateCredentials: ValidateCredentialsFn;
+  private readonly probeBotCapability?: ProbeBotCapabilityFn;
   private readonly detectUnusableOwners: typeof detectUnusableOwnerEntries;
   private readonly automateOpenPlatform: AutomateOpenPlatformFn;
   private readonly completeRegisteredApp: typeof completeRegisteredApp;
@@ -666,6 +692,7 @@ export class BotOnboardingManager {
     this.inspectSession = opts.inspectSession ?? (() => inspectCachedFeishuOpenPlatformSession());
     this.registerApp = opts.registerApp ?? tryRegisterApp;
     this.validateCredentials = opts.validateCredentials ?? validateCredentials;
+    this.probeBotCapability = opts.probeBotCapability;
     this.detectUnusableOwners = opts.detectUnusableOwners ?? detectUnusableOwnerEntries;
     this.automateOpenPlatform = opts.automateOpenPlatform ?? automateOpenPlatformSetup;
     this.completeRegisteredApp = opts.completeRegisteredApp ?? completeRegisteredApp;
@@ -1621,7 +1648,7 @@ export class BotOnboardingManager {
       ? input.appSecret.trim()
       : '';
     const sanitizeErrorMessage = (raw: string): string => (
-      secretToRedact ? raw.split(secretToRedact).join('[REDACTED]') : raw
+      sanitizeLarkSetupText(raw, [secretToRedact])
     );
     const abortController = new AbortController();
     this.jobAbortControllers.set(id, abortController);
@@ -2063,6 +2090,94 @@ export class BotOnboardingManager {
     });
   }
 
+  private patchManualValidationFailure(
+    id: string,
+    step: 'validate_credentials' | 'bot_info',
+    appId: string,
+    brand: Brand,
+    appSecret: string,
+    failure: Partial<CredentialValidationFailure> & { ok: false; error: string; message?: string },
+    extraSecrets: readonly (string | undefined)[] = [],
+  ): void {
+    const secrets = [appSecret, ...extraSecrets];
+    const mappedError = manualOnboardingErrorCodeForKind(failure.error);
+    const sanitizedDetail = typeof failure.detail === 'string' && failure.detail.trim()
+      ? sanitizeLarkSetupText(failure.detail, secrets)
+      : undefined;
+    const rawMessage = typeof failure.message === 'string' && failure.message.trim()
+      ? sanitizeLarkSetupText(failure.message, secrets)
+      : '';
+    const message = rawMessage || formatLarkSetupFailureFeedback({
+      kind: failure.error === 'invalid_credentials'
+        || failure.error === 'bot_feature_disabled'
+        || failure.error === 'platform_policy'
+        || failure.error === 'api_refused'
+        || failure.error === 'network'
+        ? failure.error
+        : 'unknown',
+      brand,
+      apiCode: failure.apiCode,
+      detail: sanitizedDetail,
+      networkSubtype: failure.networkSubtype,
+      httpStatus: failure.httpStatus,
+      posixCode: failure.posixCode,
+      budgetMs: failure.budgetMs,
+      nonJsonResponse: failure.nonJsonResponse,
+    }, 'zh');
+    logger.warn(
+      `[bot-onboarding] manual setup failed (${appId}, brand=${brand}, step=${step}, error=${mappedError}`
+        + `${failure.apiCode !== undefined ? `, code=${failure.apiCode}` : ''}`
+        + `${failure.httpStatus !== undefined ? `, http=${failure.httpStatus}` : ''}`
+        + `${failure.networkSubtype ? `, net=${failure.networkSubtype}` : ''})`,
+    );
+    this.patch(id, {
+      status: 'failed',
+      error: mappedError,
+      message,
+      ...(sanitizedDetail ? { errorDetail: sanitizedDetail } : {}),
+      ...(failure.apiCode !== undefined ? { apiCode: failure.apiCode } : {}),
+      ...(failure.networkSubtype ? { networkSubtype: failure.networkSubtype } : {}),
+      ...(failure.httpStatus !== undefined ? { httpStatus: failure.httpStatus } : {}),
+      ...(failure.posixCode ? { posixCode: failure.posixCode } : {}),
+      ...(failure.nonJsonResponse ? { nonJsonResponse: true } : {}),
+    });
+  }
+
+  private patchManualThrownFailure(
+    id: string,
+    step: 'validate_credentials' | 'bot_info',
+    appId: string,
+    brand: Brand,
+    appSecret: string,
+    err: unknown,
+    extraSecrets: readonly (string | undefined)[] = [],
+  ): void {
+    if (isNetworkLikeError(err)) {
+      const net = classifyLarkNetworkError(err);
+      this.patchManualValidationFailure(id, step, appId, brand, appSecret, {
+        ok: false,
+        error: 'network',
+        networkSubtype: net.subtype,
+        httpStatus: net.httpStatus,
+        posixCode: net.posixCode,
+        detail: net.detail,
+        message: formatLarkSetupFailureFeedback({
+          kind: 'network',
+          brand,
+          networkSubtype: net.subtype,
+          httpStatus: net.httpStatus,
+          posixCode: net.posixCode,
+        }, 'zh'),
+      }, extraSecrets);
+      return;
+    }
+    this.patchManualValidationFailure(id, step, appId, brand, appSecret, {
+      ok: false,
+      error: 'unknown',
+      message: formatLarkSetupFailureFeedback({ kind: 'unknown', brand }, 'zh'),
+    }, extraSecrets);
+  }
+
   /**
    * Persist an existing Feishu/Lark app supplied via manual App ID + App Secret.
    *
@@ -2171,18 +2286,46 @@ export class BotOnboardingManager {
     });
 
     if (this.isCancelled(id)) return;
-    const cred = await this.validateCredentials(appId, appSecret, brand);
+    let cred: Awaited<ReturnType<ValidateCredentialsFn>>;
+    try {
+      cred = await this.validateCredentials(appId, appSecret, brand);
+    } catch (err) {
+      if (this.isCancelled(id)) return;
+      this.patchManualThrownFailure(id, 'validate_credentials', appId, brand, appSecret, err);
+      return;
+    }
     if (this.isCancelled(id)) return;
     if (!cred.ok) {
-      const reason = 'message' in cred && typeof cred.message === 'string' && cred.message.trim()
-        ? cred.message.split(appSecret).join('[REDACTED]')
-        : 'App ID 或 App Secret 校验未通过，请确认凭证及飞书/Lark 区域选择是否正确。';
-      this.patch(id, {
-        status: 'failed',
-        error: 'credential_validation_failed',
-        message: reason,
-      });
+      this.patchManualValidationFailure(id, 'validate_credentials', appId, brand, appSecret, cred);
       return;
+    }
+
+    const tokenForProbe = 'tenantAccessToken' in cred && typeof cred.tenantAccessToken === 'string'
+      ? cred.tenantAccessToken
+      : undefined;
+    if (this.probeBotCapability || tokenForProbe) {
+      const probeFn = this.probeBotCapability ?? probeManualBotCapability;
+      let botProbe: ManualBotCapabilityProbeResult;
+      try {
+        botProbe = await probeFn(appId, appSecret, brand, { tenantAccessToken: tokenForProbe ?? '' });
+      } catch (err) {
+        if (this.isCancelled(id)) return;
+        this.patchManualThrownFailure(id, 'bot_info', appId, brand, appSecret, err, tokenForProbe ? [tokenForProbe] : []);
+        return;
+      }
+      if (this.isCancelled(id)) return;
+      if (!botProbe.ok) {
+        this.patchManualValidationFailure(
+          id,
+          'bot_info',
+          appId,
+          brand,
+          appSecret,
+          botProbe,
+          tokenForProbe ? [tokenForProbe] : [],
+        );
+        return;
+      }
     }
 
     const unusable = await this.detectUnusableOwners(appId, appSecret, brand, entries);

@@ -232,6 +232,10 @@ import {
   type SetupCommand,
 } from './setup/setup-args.js';
 import { buildLocalBotRecord, findInvalidFleetCredentials, isLocalBotId, reallocateLocalBotId } from './setup/local-bot.js';
+import {
+  formatLarkSetupFailureFeedback,
+  sanitizeLarkSetupText,
+} from './setup/lark-setup-feedback.js';
 import { offersWecomSetupSource, offersDingtalkSetupSource, type SetupSourceEntry } from './setup/platform-entry.js';
 import type { WecomSetupMode } from './cli/wecom/setup-wizard.js';
 import {
@@ -1566,6 +1570,8 @@ export async function obtainCredentials(
       registeredWithAddons?: boolean;
       /** 这个应用是本次 setup 现场创建出来的（而不是「选择已有」/「手动输入」的存量应用）。 */
       appJustCreated?: boolean;
+      /** 手动输入已有应用的 AppID/Secret。 */
+      manual?: boolean;
       /** 1.0.0 建应用阶段因触发审批而暂缓的权限，供 1.0.1 跳过、合并提示并落盘。 */
       approvalDeferredScopes?: import('./setup/approval-scope-resolver.js').DeferredApprovalScope[];
       approvalDisabledRefreshToken?: boolean;
@@ -1772,7 +1778,7 @@ export async function obtainCredentials(
       console.log(`\n${t('setup.credentials.empty_abort')}`);
       return { ok: false, reason: 'cancelled' };
     }
-    return { ok: true, appId, appSecret, brand };
+    return { ok: true, appId, appSecret, brand, manual: true };
   }
 }
 
@@ -1828,6 +1834,51 @@ function isWecomSetupHandoff(value: unknown): value is WecomSetupHandoff {
   return typeof value === 'object' && value !== null && WECOM_SETUP_HANDOFF in value;
 }
 
+function formatSetupCheckFailureMessage(
+  failure: Partial<import('./setup/verify-permissions.js').CredentialValidationFailure> & { error: string; message?: string },
+  brand: Brand,
+  secrets: readonly (string | undefined)[] = [],
+  locale: 'zh' | 'en' = getDefaultLocale() === 'en' ? 'en' : 'zh',
+): string {
+  const kind = failure.error;
+  const knownKind = kind === 'invalid_credentials'
+    || kind === 'bot_feature_disabled'
+    || kind === 'platform_policy'
+    || kind === 'api_refused'
+    || kind === 'network'
+    || kind === 'unknown';
+  if (knownKind && (
+    failure.apiCode !== undefined
+    || failure.networkSubtype !== undefined
+    || failure.httpStatus !== undefined
+    || failure.detail !== undefined
+    || failure.nonJsonResponse === true
+    || !failure.message?.trim()
+  )) {
+    return formatLarkSetupFailureFeedback({
+      kind,
+      brand,
+      apiCode: failure.apiCode,
+      detail: failure.detail ? sanitizeLarkSetupText(failure.detail, secrets) : undefined,
+      networkSubtype: failure.networkSubtype,
+      httpStatus: failure.httpStatus,
+      posixCode: failure.posixCode,
+      budgetMs: failure.budgetMs,
+      nonJsonResponse: failure.nonJsonResponse,
+    }, locale);
+  }
+  const sanitized = failure.message ? sanitizeLarkSetupText(failure.message, secrets) : '';
+  return sanitized || formatLarkSetupFailureFeedback({ kind: knownKind ? kind : 'unknown', brand }, locale);
+}
+
+function setupCheckFailureI18nKey(error: string): 'setup.credentials.invalid' | 'setup.credentials.connect_failed' {
+  return error === 'invalid_credentials' ? 'setup.credentials.invalid' : 'setup.credentials.connect_failed';
+}
+
+function scriptedSetupCheckFailurePrefix(error: string): string {
+  return error === 'invalid_credentials' ? '凭证校验失败' : '接入检查未通过';
+}
+
 /**
  * 收集一个机器人完整配置 (凭证 + CLI/工作目录/allowedUsers).
  *
@@ -1846,12 +1897,33 @@ async function promptBotConfig(
   // 凭证立刻验证. 通不过不写 bots.json. 本地机器人没有飞书凭证，不走这条。
   if (!localBot) {
   console.log(`\n${t('setup.credentials.validating')}`);
-  const { validateCredentials } = await import('./setup/verify-permissions.js');
+  const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
   const v = await validateCredentials(creds.appId, creds.appSecret, creds.brand);
   if (!v.ok) {
-    console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
+    const message = formatSetupCheckFailureMessage(v, creds.brand, [creds.appSecret]);
+    console.log(`\n${t(setupCheckFailureI18nKey(v.error), { error: v.error, message })}`);
     console.log(t('setup.credentials.retry_hint'));
     return null;
+  }
+  if (
+    creds.manual === true
+    && 'tenantAccessToken' in v
+    && typeof v.tenantAccessToken === 'string'
+    && v.tenantAccessToken
+  ) {
+    const { parseSetupOpenPlatformAutoFlag } = await import('./setup/open-platform-automation.js');
+    const willSkipAuto = creds.brand === 'lark' || !parseSetupOpenPlatformAutoFlag(process.argv.slice(3));
+    if (willSkipAuto) {
+      const botProbe = await probeManualBotCapability(creds.appId, creds.appSecret, creds.brand, {
+        tenantAccessToken: v.tenantAccessToken,
+      });
+      if (!botProbe.ok) {
+        const message = formatSetupCheckFailureMessage(botProbe, creds.brand, [creds.appSecret, v.tenantAccessToken]);
+        console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
+        console.log(t('setup.credentials.retry_hint'));
+        return null;
+      }
+    }
   }
   console.log(`${t('setup.credentials.valid')}\n`);
   }
@@ -2987,7 +3059,7 @@ export async function cmdSetupScripted(
     }
 
     // 凭证校验与 TUI 同口径：换不到 tenant_access_token 一律不写盘。
-    const { validateCredentials } = await import('./setup/verify-permissions.js');
+    const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
     const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
       openApiBaseUrl: bot.openApiBaseUrl,
       clientAssertion: bot.clientAssertion,
@@ -2997,12 +3069,48 @@ export async function cmdSetupScripted(
       const continueCommand = createdAppId
         ? setupAddContinuationCommand(createdAppId, botBrand(bot), undefined, extraScopesFile)
         : undefined;
+      const reason = formatSetupCheckFailureMessage(v, botBrand(bot), [bot.larkAppSecret], 'zh');
       failSetupScripted(
         cmd.json,
-        `凭证校验失败 (${v.error}): ${v.message}${createdAppId ? `；应用 ${createdAppId} 已创建，未重复创建。请运行 ${continueCommand} 继续。` : ''}`,
-        createdAppId ? { partial: true, appId: createdAppId, ...(createdAppName ? { appName: createdAppName } : {}), ...extraScopesJson, continueCommand } : {},
+        `${scriptedSetupCheckFailurePrefix(v.error)} (${v.error}): ${reason}${createdAppId ? `；应用 ${createdAppId} 已创建，未重复创建。请运行 ${continueCommand} 继续。` : ''}`,
+        {
+          errorCode: v.error,
+          ...(v.apiCode !== undefined ? { apiCode: v.apiCode } : {}),
+          ...(createdAppId ? { partial: true, appId: createdAppId, ...(createdAppName ? { appName: createdAppName } : {}), ...extraScopesJson, continueCommand } : {}),
+        },
       );
       return;
+    }
+    if (
+      !cmd.createApp
+      && !cmd.openPlatformAuto
+      && !bot.clientAssertion
+      && bot.larkTransport?.mode !== 'hosted'
+      && 'tenantAccessToken' in v
+      && typeof v.tenantAccessToken === 'string'
+      && v.tenantAccessToken
+    ) {
+      const botProbe = await probeManualBotCapability(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
+        tenantAccessToken: v.tenantAccessToken,
+        openApiBaseUrl: bot.openApiBaseUrl,
+      });
+      if (!botProbe.ok) {
+        const reason = formatSetupCheckFailureMessage(
+          botProbe,
+          botBrand(bot),
+          [bot.larkAppSecret, v.tenantAccessToken],
+          'zh',
+        );
+        failSetupScripted(
+          cmd.json,
+          `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason}`,
+          {
+            errorCode: botProbe.error,
+            ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}),
+          },
+        );
+        return;
+      }
     }
 
     // Scripted add historically accepted any syntactically valid ou_ and wrote
@@ -3261,15 +3369,46 @@ export async function cmdSetupScripted(
     }
     const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
     if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret || assertionChanged) && edited.apiOnly !== true) {
-      const { validateCredentials } = await import('./setup/verify-permissions.js');
+      const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
       const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
         openApiBaseUrl: edited.openApiBaseUrl,
         clientAssertion: edited.clientAssertion,
         larkTransport: edited.larkTransport,
       });
       if (!v.ok) {
-        failSetupScripted(cmd.json, `凭证校验失败 (${v.error}): ${v.message}。配置未修改。`);
+        const reason = formatSetupCheckFailureMessage(v, botBrand(edited), [edited.larkAppSecret], 'zh');
+        failSetupScripted(
+          cmd.json,
+          `${scriptedSetupCheckFailurePrefix(v.error)} (${v.error}): ${reason} 配置未修改。`,
+          { errorCode: v.error, ...(v.apiCode !== undefined ? { apiCode: v.apiCode } : {}) },
+        );
         return;
+      }
+      if (
+        !edited.clientAssertion
+        && edited.larkTransport?.mode !== 'hosted'
+        && 'tenantAccessToken' in v
+        && typeof v.tenantAccessToken === 'string'
+        && v.tenantAccessToken
+      ) {
+        const botProbe = await probeManualBotCapability(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
+          tenantAccessToken: v.tenantAccessToken,
+          openApiBaseUrl: edited.openApiBaseUrl,
+        });
+        if (!botProbe.ok) {
+          const reason = formatSetupCheckFailureMessage(
+            botProbe,
+            botBrand(edited),
+            [edited.larkAppSecret, v.tenantAccessToken],
+            'zh',
+          );
+          failSetupScripted(
+            cmd.json,
+            `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason} 配置未修改。`,
+            { errorCode: botProbe.error, ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}) },
+          );
+          return;
+        }
       }
     }
 
@@ -3538,7 +3677,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
         if ((appIdChanged || appSecretChanged || assertionChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
-          const { validateCredentials } = await import('./setup/verify-permissions.js');
+          const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
           const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
             openApiBaseUrl: edited.openApiBaseUrl,
             clientAssertion: edited.clientAssertion,
@@ -3546,9 +3685,37 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
           });
           if (!v.ok) {
             rl.close();
-            console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
+            const message = formatSetupCheckFailureMessage(v, botBrand(edited), [edited.larkAppSecret]);
+            console.log(`\n${t(setupCheckFailureI18nKey(v.error), { error: v.error, message })}`);
             console.log(t('setup.edit.retry_hint'));
             return;
+          }
+          if (
+            !edited.clientAssertion
+            && edited.larkTransport?.mode !== 'hosted'
+            && 'tenantAccessToken' in v
+            && typeof v.tenantAccessToken === 'string'
+            && v.tenantAccessToken
+          ) {
+            const { parseSetupOpenPlatformAutoFlag } = await import('./setup/open-platform-automation.js');
+            const willSkipAuto = !appIdChanged || botBrand(edited) === 'lark' || !parseSetupOpenPlatformAutoFlag(process.argv.slice(3));
+            if (willSkipAuto) {
+              const botProbe = await probeManualBotCapability(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
+                tenantAccessToken: v.tenantAccessToken,
+                openApiBaseUrl: edited.openApiBaseUrl,
+              });
+              if (!botProbe.ok) {
+                rl.close();
+                const message = formatSetupCheckFailureMessage(
+                  botProbe,
+                  botBrand(edited),
+                  [edited.larkAppSecret, v.tenantAccessToken],
+                );
+                console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
+                console.log(t('setup.edit.retry_hint'));
+                return;
+              }
+            }
           }
           console.log(`${t('setup.credentials.valid')}\n`);
         }

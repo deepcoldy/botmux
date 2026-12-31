@@ -2799,6 +2799,7 @@ export const messages: Record<string, string> = {
   'setup.credentials.validating': '校验凭证（取 tenant_access_token）…',
   'setup.credentials.valid': '✅ 凭证有效（tenant_access_token 已成功获取）',
   'setup.credentials.invalid': '❌ 凭证校验失败 ({error}): {message}',
+  'setup.credentials.connect_failed': '❌ 接入检查未通过 ({error}): {message}',
   'setup.credentials.retry_hint': '   不写 bots.json。请重新运行 botmux setup。',
 
   'setup.cli.select_title': '选择 CLI 适配器',
