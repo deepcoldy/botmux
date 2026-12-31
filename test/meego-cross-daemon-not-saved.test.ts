@@ -68,11 +68,13 @@ describe('Meego not-saved evidence across daemons', () => {
     script(join(bin, 'bytedcli'), [
       'case "$3 $4" in',
       '  "status ")',
+      '    authenticated=false',
       '    if [ -f "$STUB_DIR/hold-status" ] && [ "$PROBE_RETRY" != 1 ]; then',
       '      : > "$STUB_DIR/checking-status"',
       '      i=0; while [ -f "$STUB_DIR/hold-status" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done',
       '    fi',
-      '    printf \'%s\\n\' \'{"status":"success","data":{"official_meegle_cli_authenticated":false}}\' ;;',
+      '    if [ -f "$STUB_DIR/authorized" ] && [ -z "$BYTEDCLI_MEEGO_TENANT" ]; then authenticated=true; fi',
+      '    printf \'{"status":"success","data":{"official_meegle_cli_authenticated":%s}}\\n\' "$authenticated" ;;',
       '  "login --begin")',
       '    if [ -f "$STUB_DIR/begins" ]; then n=$(($(wc -c < "$STUB_DIR/begins") + 1)); else n=1; fi',
       '    printf x >> "$STUB_DIR/begins"',
@@ -84,7 +86,13 @@ describe('Meego not-saved evidence across daemons', () => {
       // A daemon that starts too late finds this challenge already replaced and never polls it.
       '        i=0; while [ -f "$STUB_DIR/wait-for-late" ] && [ ! -d "$STUB_DIR/late-complete" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done',
       '        first_result=$(cat "$STUB_DIR/first-result")',
+      '        if [ -f "$STUB_DIR/hold-complete" ]; then',
+      '          : > "$STUB_DIR/checking-complete"',
+      '          i=0; while [ -f "$STUB_DIR/hold-complete" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done',
+      '        fi',
       '        case "$first_result" in',
+      '          pending) printf \'%s\\n\' \'{"status":"error","error":{"code":"MEEGO_LOGIN_TIMEOUT"}}\' ;;',
+      '          error) printf \'%s\\n\' \'{"status":"error","error":{"code":"NETWORK"}}\' ;;',
       '          success) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"success"}}\' ;;',
       '          expired) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"expired"}}\' ;;',
       '        esac',
@@ -196,18 +204,74 @@ describe('Meego not-saved evidence across daemons', () => {
     expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(2);
   });
 
+  async function waitForProvider(step: 'complete' | 'status'): Promise<void> {
+    const checking = join(dir, 'checking-' + step);
+    const deadline = performance.now() + 15_000;
+    while (!existsSync(checking) && performance.now() < deadline) {
+      await new Promise(resolve => realSetTimeout(resolve, 20));
+    }
+    expect(existsSync(checking)).toBe(true);
+  }
+
+  it.each([
+    ['success', 'unchanged'],
+    ['success', 'stopped'],
+    ['success', 'retried'],
+    ['pending', 'retried'],
+    ['error', 'retried'],
+  ])('only reports a current login after a delayed poll (%s, %s)', { timeout: 30_000 }, async (outcome, mode) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const step = outcome === 'success' ? 'status' : 'complete';
+    const hold = join(dir, 'hold-' + step);
+    const authorized = join(dir, 'authorized');
+    const events: string[] = [];
+    const off = auth.onMeegoLoginCompleted(id => events.push(id));
+    const offFailure = auth.onMeegoLoginNotSaved(() => events.push('not_saved'));
+    try {
+      expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      writeFileSync(join(dir, 'first-result'), outcome);
+      writeFileSync(join(dir, 'race'), '1');
+      writeFileSync(hold, '1');
+      await vi.advanceTimersToNextTimerAsync();
+      await waitForProvider(step);
+      expect(events).toEqual([]);
+      if (mode === 'stopped') auth.stopMeegoPollersForUser(OPEN_ID);
+      const failedAt = Date.now();
+      if (mode === 'retried') {
+        // Start a real retry in another process, then place its terminal
+        // record on this clock so we can check both ends of the hold.
+        expect((await requestInNewDaemon(true)).authUrl).toContain('code=2');
+        const home = meegoHomeFor(OPEN_ID);
+        const path = join(home, '.botmux-meego-challenge');
+        const { token, generation } = JSON.parse(readFileSync(path, 'utf8'));
+        rmSync(path);
+        writeFileSync(join(home, '.botmux-meego-not-saved'), JSON.stringify({ at: failedAt, token, generation }), { mode: 0o600 });
+        await vi.advanceTimersByTimeAsync(12_000);
+      }
+      writeFileSync(authorized, '1');
+      rmSync(hold);
+      // Requests for the same user serialize across tenants. The other tenant
+      // waits for the poll to finish without producing its own completion.
+      expect((await auth.requestMeegoLogin(OPEN_ID, 'dcar')).state).toBe('link');
+      rmSync(authorized);
+      expect(events).toEqual(mode === 'unchanged' ? [OPEN_ID] : []);
+      if (mode === 'retried') {
+        expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('not_saved');
+        vi.setSystemTime(failedAt + auth.MEEGO_NOT_SAVED_HOLD_MS);
+        expect((await auth.requestMeegoLogin(OPEN_ID)).state).toBe('link');
+      }
+    } finally {
+      off();
+      offFailure();
+      rmSync(hold, { force: true });
+    }
+  });
+
   it.each(['unchanged', 'retried', 'stopped'])('rechecks a missing challenge while a sibling reads back the login (%s)', { timeout: 45_000 }, async mode => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const home = meegoHomeFor(OPEN_ID);
     const hold = join(dir, 'hold-status');
     const checking = join(dir, 'checking-status');
-    async function waitForReadback() {
-      const deadline = performance.now() + 15_000;
-      while (!existsSync(checking) && performance.now() < deadline) {
-        await new Promise(resolve => realSetTimeout(resolve, 20));
-      }
-      expect(existsSync(checking)).toBe(true);
-    }
     const events: string[] = [];
     const off = auth.onMeegoLoginNotSaved(id => events.push(id));
     try {
@@ -218,7 +282,7 @@ describe('Meego not-saved evidence across daemons', () => {
       const sibling = requestInNewDaemon();
       // The sibling has removed the challenge but cannot publish its result
       // until the fake provider is released. Run the watcher inside that gap.
-      await waitForReadback();
+      await waitForProvider('status');
       expect(existsSync(join(home, '.botmux-meego-challenge'))).toBe(false);
       expect(existsSync(join(home, '.botmux-meego-not-saved'))).toBe(false);
       await vi.advanceTimersToNextTimerAsync();
@@ -231,7 +295,7 @@ describe('Meego not-saved evidence across daemons', () => {
       rmSync(checking);
       writeFileSync(hold, '1');
       await vi.advanceTimersToNextTimerAsync();
-      await waitForReadback();
+      await waitForProvider('status');
       expect(readFileSync(join(dir, 'begins'), 'utf8')).toBe('x');
       expect(existsSync(join(dir, 'late-complete'))).toBe(false);
       if (mode === 'retried') {
