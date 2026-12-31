@@ -1194,6 +1194,7 @@ async function runLanes(lanes, extra) {
     baseSettled.finally(() => controller.stop()),
     extraSettled,
   ]);
+  if (extra.extraLanes > 0) process.stdout.write(`\nExtra lanes: at most ${controller.peak} of ${extra.extraLanes} open at once\n`);
   return [...base, ...extras];
 }
 const settled = await runLanes(concurrency, EXTRA_LANES);

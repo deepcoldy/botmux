@@ -98,6 +98,24 @@ describe('cgroup CPU quota', () => {
     expect(readCgroupCpuQuota('0::/work\n', read, '/cgroup')).toBe(2);
   });
 
+  it('takes a v2 level without cpu.max as unlimited, and one that is not visible as unknown', () => {
+    // The root cgroup of a host has no cpu.max; nor has a level with the controller off.
+    const files: Record<string, string> = {
+      '/cgroup/cgroup.controllers': 'cpu io memory\n',
+      '/cgroup/user/cgroup.controllers': 'memory\n',
+      '/cgroup/user/job/cpu.max': 'max 100000\n',
+      '/cgroup/system/cpu.max': '400000 100000\n',
+      '/cgroup/system/job/cpu.max': 'max 100000\n',
+    };
+    const read = (path: string) => {
+      if (!(path in files)) throw Object.assign(new Error(`missing ${path}`), { code: 'ENOENT' });
+      return files[path]!;
+    };
+    expect(readCgroupCpuQuota('0::/user/job\n', read, '/cgroup')).toBeNull();
+    expect(readCgroupCpuQuota('0::/system/job\n', read, '/cgroup')).toBe(4);
+    expect(readCgroupCpuQuota('0::/hidden/job\n', read, '/cgroup')).toBeUndefined();
+  });
+
   it('reads a fractional v1 quota through the combined-controller mount', () => {
     const files: Record<string, string> = {
       '/cgroup/cpu,cpuacct/work/cpu.cfs_quota_us': '50000\n',

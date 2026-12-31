@@ -92,7 +92,18 @@ export function readCgroupCpuQuota(cgroupText, read, root = '/sys/fs/cgroup') {
   if (v2) {
     try {
       return readQuotaAncestry(root, v2[3], directory => {
-        const fields = read(join(directory, 'cpu.max')).trim().split(/\s+/);
+        let limit;
+        try {
+          limit = read(join(directory, 'cpu.max'));
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error;
+          // The kernel creates no cpu.max in the root cgroup, nor where the cpu
+          // controller is off: such a level sets no limit. A directory that is not
+          // there at all is a hidden level, and its limit stays unknown.
+          read(join(directory, 'cgroup.controllers'));
+          return null;
+        }
+        const fields = limit.trim().split(/\s+/);
         return fields.length === 2 ? parseCpuQuota(fields[0], fields[1]) : undefined;
       });
     } catch { return undefined; }
@@ -150,6 +161,7 @@ export function createLaneController({
 }) {
   const polls = Math.max(1, Math.ceil(windowMs / pollMs));
   let open = 0;
+  let peak = 0;
   let samples = [];
   let stopped = false;
 
@@ -164,11 +176,14 @@ export function createLaneController({
     if (idle >= openAt && open < extraLanes) open += 1;
     else if (idle < closeAt && open > 0) open -= 1;
     else return;
+    peak = Math.max(peak, open);
     samples = [last];
   };
 
   return {
     get open() { return open; },
+    /** The most lanes that were open at once. */
+    get peak() { return peak; },
     /** Watch the CPUs for as long as `wanted()` says there is something left to start. */
     async watch(wanted) {
       if (extraLanes < 1) return;
