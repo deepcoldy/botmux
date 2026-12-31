@@ -120,11 +120,11 @@ function dmMessage(
     text: '/bot 帮我查下状态',
     hasAttachments: false,
     createdAtMs: Date.now(),
-    ...(options.selfChat
+    ...(options.selfChat || (options.native && self)
       ? { ownerSelfChat: { chatId, peerOpenId: senderOpenId } }
       : {}),
-    ...(!options.native && senderOpenId !== OWNER
-      ? { p2pPeer: { chatId, peerOpenId: senderOpenId, isOwnerSelfChat: false, isExternal: false as const } }
+    ...(options.native || !self
+      ? { p2pPeer: { chatId, peerOpenId: senderOpenId, isOwnerSelfChat: self, isExternal: false as const } }
       : {}),
   };
 }
@@ -469,7 +469,7 @@ describe('session birth freezes personal lanes consistently with daemon admissio
         handleNewTopic: async (_data, ctx) => {
           // The incident shape: lane lives on the trigger, not the bare-command field.
           expect(ctx.botReadOnly).toBeUndefined();
-          expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+          expect(ctx.personalSubstituteSessionLane).toBe('unrestricted');
           expect(ctx.substituteTrigger.personalSubstitute).toBe(true);
           expect(ctx.substituteTrigger.sessionLane).toBe('unrestricted');
           expect(ctx.substituteTrigger.readOnly).toBeUndefined();

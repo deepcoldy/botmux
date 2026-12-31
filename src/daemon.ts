@@ -1705,6 +1705,7 @@ import {
   personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
+  resolveNativePersonalSubstituteSenderOpenId,
   resolveEffectiveSubstituteMode,
 } from './core/personal-substitute-runtime.js';
 import {
@@ -6063,6 +6064,10 @@ async function prepareSubstituteModeAdmission(
   }
   const nativeDirectSource = trigger.personalEvidence?.bridge?.nativeP2p === true
     || trigger.personalEvidence?.bridge?.nativeGroup === true;
+  const frozenNativeSenderOpenId = trigger.personalEvidence?.bridge?.nativeP2p === true
+    ? resolveNativePersonalSubstituteSenderOpenId(
+      mode?.targets ?? [], trigger.personalEvidence.sender, trigger.personalEvidence.bridge.p2pPeer?.peerOpenId)
+    : trigger.personalEvidence?.sender.openId;
   const personalReaction = mode?.personalSubstitute
     ? resolvePersonalSubstituteReactionConfig(mode.personalSubstitute)
     : undefined;
@@ -6100,7 +6105,10 @@ async function prepareSubstituteModeAdmission(
           source: {
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
-            ...(trigger.personalEvidence.bridge.nativeP2p === true ? { nativeP2p: true as const } : {}),
+            ...(trigger.personalEvidence.bridge.nativeP2p === true ? {
+              nativeP2p: true as const,
+              nativeP2pEpoch: mode?.personalSubstitute?.nativeP2pEpoch ?? 0,
+            } : {}),
             ...(trigger.personalEvidence.bridge.nativeGroup === true ? { nativeGroup: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.externalPrefixedRequest
@@ -6111,9 +6119,10 @@ async function prepareSubstituteModeAdmission(
             rootMessageId: trigger.personalEvidence.bridge.rootMessageId,
             ...(trigger.personalEvidence.bridge.replyPlan ? {
               chatId, chatMode: trigger.personalEvidence.bridge.chatMode,
-              senderOpenId: trigger.personalEvidence.sender.openId,
+              senderOpenId: frozenNativeSenderOpenId,
               parentMessageId: trigger.personalEvidence.bridge.parentMessageId,
               threadId: trigger.personalEvidence.bridge.threadId,
+              ...(trigger.personalEvidence.bridge.nativeTopicRoot ? { nativeTopicRoot: true as const } : {}),
               replyTarget: { ...trigger.personalEvidence.bridge.replyPlan.target },
               ...(trigger.personalEvidence.bridge.p2pPeer ? { p2pPeer: { ...trigger.personalEvidence.bridge.p2pPeer } } : {}),
             } : {}),
@@ -6141,7 +6150,7 @@ async function prepareSubstituteModeAdmission(
       legacyPersonalSubstituteOwnerOnlyForScene(
         mode.personalSubstitute,
         trigger.personalEvidence?.chatType ?? 'group',
-      ) || !!trigger.personalEvidence?.bridge?.ownerSelfChat,
+      ),
     );
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
@@ -48651,6 +48660,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           return { kind: 'consumed' as const };
         },
       } : {}),
+      hasPendingHumanInputCapture: data => {
+        const message = data?.message;
+        const senderOpenId = data?.sender?.sender_id?.open_id;
+        return data?.sender?.sender_type === 'user'
+          && typeof message?.chat_id === 'string'
+          && typeof senderOpenId === 'string'
+          && inputCapture.hasActiveBindingForSender(message.chat_id, senderOpenId, Number(message.create_time));
+      },
       captureHumanInput: data => captureInboundText(data, inputCapture,
         id => isKnownPeerBot(config.session.dataDir, cfg.larkAppId, id),
         // Same fold as decideRouting: p2p chat mode keeps DM replies in the chat session unless the root seeded a /t topic.

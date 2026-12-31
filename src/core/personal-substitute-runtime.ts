@@ -179,6 +179,21 @@ export function personalSubstituteOwnerTargetMatch(
   return compared > 0 && !mismatched ? canonical : undefined;
 }
 
+/** Resolve a native sender's open_id without ever copying it from the peer.
+ * Existing sender IDs pass through unchanged; a missing open_id is recoverable
+ * only when all supplied aliases match the canonical owner whose open_id is
+ * also attested by the provider peer. Guests and conflicting aliases stay closed. */
+export function resolveNativePersonalSubstituteSenderOpenId(
+  targets: readonly SubstituteTarget[],
+  sender: PersonalSubstituteSenderIdentity,
+  peerOpenId?: string,
+): string | undefined {
+  const direct = sender.openId?.trim();
+  if (direct) return direct;
+  const matchedOwner = personalSubstituteOwnerTargetMatch(targets, sender);
+  return matchedOwner?.openId && matchedOwner.openId === peerOpenId ? matchedOwner.openId : undefined;
+}
+
 /**
  * True when the identity is fully consistent with at least one configured
  * human target. Unlike `personalSubstituteOwnerIdentityConflict`, an unrelated
@@ -442,9 +457,9 @@ export function evaluatePersonalSubstituteGate(
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
   // An owner-authored DM may be addressed to a colleague or Bot. Require
-  // independent peer evidence, even for a trusted sender. Authenticated native
-  // direct-P2P has its own REST sender evidence instead of plugin peer metadata;
-  // sender, prefix and trust checks still run.
+  // independent peer evidence, even for a trusted sender. Native reads
+  // authenticate the peer from user-token chat metadata and check it after
+  // prefix handling so ordinary owner speech still counts as presence.
   const nativeDirectP2p = input.chatType === 'p2p'
     && input.bridge?.nativeP2p === true && input.bridge.chatMode === 'direct';
   const nativeOwnerDm = nativeDirectP2p && isPersonalSubstituteNativeOwnerSender(mode, sender);
@@ -465,7 +480,7 @@ export function evaluatePersonalSubstituteGate(
       return denied('chat_not_allowed');
     }
   }
-  if (ownerDm || selfChat) {
+  if (!nativeDirectP2p && (ownerDm || selfChat)) {
     if (!selfChat || input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct'
         || input.bridge.external !== false || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
         || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
@@ -522,6 +537,20 @@ export function evaluatePersonalSubstituteGate(
   // Native P2P observes ordinary owner/colleague conversations. Only an
   // authenticated plugin question can be exempt from the explicit prefix.
   if ((selfChat || humanDm || nativeOwnerDm) && !bare && !configuredPrefix?.text) return denied('prefix_required');
+  // Plugin bare admission never weakens native peer proof. Keep the native check
+  // after prefix handling so ordinary owner speech still counts as presence.
+  // A user/union-only owner may recover open_id only from the canonical owner
+  // target that matches every supplied sender ID and the provider-verified peer.
+  // Never copy peer.openId directly: guests and contradictory aliases stay closed.
+  const nativePeerSenderOpenId = nativeDirectP2p
+    ? resolveNativePersonalSubstituteSenderOpenId(mode.targets, sender, peer?.peerOpenId) : senderOpenId;
+  if (nativeDirectP2p && (input.bridge?.external !== false || input.bridge.forwarded
+      || input.bridge.leadingMention || input.hasAttachments || sender.senderType !== 'user'
+      || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
+      || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== nativePeerSenderOpenId))
+      || !matchesPersonalPeer(peer, input.chatId, nativePeerSenderOpenId, boundOwner(mode.targets), !!selfChat))) {
+    return denied('sender_ignored');
+  }
   if (input.chatType === 'group' && input.bridge && (usesAllInternalGroups(config) || bare)) {
     // Unlisted groups require positive internal evidence and an authored
     // question, including for otherwise trusted senders.

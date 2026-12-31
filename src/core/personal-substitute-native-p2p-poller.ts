@@ -2,7 +2,7 @@ import { dirname } from 'node:path';
 import { getBot, type SubstituteTarget } from '../bot-registry.js';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
-import { getJson, type PostJsonResult } from '../platform/platform-http.js';
+import { getJson, postJson, type PostJsonResult } from '../platform/platform-http.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import {
   checkUserTokenScopes,
@@ -15,8 +15,9 @@ import {
   nativeRoutingText,
   parseNativeInboundMentions,
 } from './personal-substitute-native-mentions.js';
-import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
-import { PersonalSubstituteNativeP2pStore } from '../services/personal-substitute-native-p2p-store.js';
+import { isNativeTopicId } from './native-topic-id.js';
+import { isPersonalSubstituteOwnerMessage, isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
+import { PersonalSubstituteNativeP2pStore, type NativeP2pChatMetadata, type NativeP2pThread } from '../services/personal-substitute-native-p2p-store.js';
 import {
   hasNativeP2pAdmission,
   hasNativeP2pSettlement,
@@ -24,7 +25,7 @@ import {
 } from '../services/session-store.js';
 import type { OwnerBotUserBot } from './owner-bot-user-send.js';
 import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
-import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { resolveNativePersonalSubstituteSenderOpenId, type EffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
@@ -44,6 +45,7 @@ const MAX_DISCOVERY_PAGES = 2;
 const MAX_CHATS_PER_ITERATION = 20;
 const MAX_MESSAGE_PAGES_PER_CHAT = 2;
 const MESSAGE_PAGE_SIZE = 50;
+const MAX_THREADS_PER_ITERATION = 4;
 const CHAT_PAGE_SIZE = 50;
 const REQUEST_MAX_ATTEMPTS = 3;
 const REQUEST_RETRY_BASE_MS = 200;
@@ -61,10 +63,48 @@ interface ActiveNativeP2pConfig {
   epoch: number;
 }
 
-interface NativeP2pChat {
-  chatId: string;
-  chatName?: string;
-  isExternal: boolean;
+type NativeP2pChat = NativeP2pChatMetadata;
+type ConvertedMessage = {
+  message: ImUserBridgeInboundMessage;
+  ownerOutboundEcho: boolean;
+  createdAtMs: number;
+  messageId: string;
+};
+
+function chatMetadata(item: Record<string, unknown>): NativeP2pChat | undefined {
+  const chatId = item.chat_id;
+  if (item.chat_mode !== 'p2p' || typeof chatId !== 'string' || !/^oc_[\w-]{1,157}$/.test(chatId)
+      || typeof item.external !== 'boolean' || item.p2p_target_type === 'bot') return;
+  // owner_id is not the other participant. Missing proof can never identify a
+  // self-chat or authorize a colleague, even when the sender looks familiar.
+  const peer = item.p2p_target_id;
+  return {
+    chatId, isExternal: item.external,
+    ...(item.p2p_target_type === 'user' && typeof peer === 'string' && /^ou_[\w-]{1,125}$/.test(peer)
+      ? { peerType: 'user', peerOpenId: peer } : {}),
+    ...(nonEmptyString(item.name) ? { chatName: nonEmptyString(item.name) } : {}),
+  };
+}
+
+/** Conflicting rows cannot serve as proof, including across discovery pages. */
+function readChatMetadata(items: unknown[], seen = new Map<string, NativeP2pChat>(), blocked = new Set<string>()) {
+  const chats: NativeP2pChat[] = [];
+  for (const raw of items) {
+    const item = record(raw);
+    const chat = item && chatMetadata(item);
+    if (!chat) {
+      if (typeof item?.chat_id === 'string' && item.chat_id.startsWith('oc_')) blocked.add(item.chat_id);
+      continue;
+    }
+    const previous = seen.get(chat.chatId);
+    if (previous) {
+      if (previous.peerOpenId !== chat.peerOpenId || previous.isExternal !== chat.isExternal) blocked.add(chat.chatId);
+      continue;
+    }
+    seen.set(chat.chatId, chat);
+    chats.push(chat);
+  }
+  return chats.filter(chat => !blocked.has(chat.chatId));
 }
 
 export interface PersonalSubstituteNativeP2pDeliveryContext {
@@ -91,6 +131,7 @@ export interface PersonalSubstituteNativeP2pPollerOptions {
   checkScopes?: typeof checkUserTokenScopes;
   resolveToken?: typeof resolveUserTokenWithScopes;
   get?: typeof getJson;
+  post?: typeof postJson;
   now?: () => number;
   random?: () => number;
   sleep?(ms: number, signal: AbortSignal): Promise<boolean>;
@@ -128,6 +169,19 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+// A timeline quote keeps its original root/parent when it becomes a topic.
+// A child position always wins over any apparent root evidence.
+function isThreadRoot(row: Record<string, unknown>, chatId: string): row is Record<string, unknown> & {
+  message_id: string; thread_id: string;
+} {
+  return row.chat_id === chatId && row.deleted !== true
+    && isNativeTopicId(row.thread_id) && row.thread_id.length <= 160
+    && typeof row.message_id === 'string' && /^om_[\w-]{1,157}$/.test(row.message_id)
+    && String(row.message_position) !== '-3'
+    && (row.thread_message_position === undefined
+      ? !row.root_id && !row.parent_id : String(row.thread_message_position) === '-1');
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -270,6 +324,7 @@ export class PersonalSubstituteNativeP2pPoller {
   private stableCursorChatId?: string;
   private activeReadOwed = false;
   private supplementalFailureLogged = false;
+  private unverifiedThreadLogged = false;
   private roundBackoff?: AbortController;
   private roundFailures = 0;
   private retryOwnerKey?: string;
@@ -351,6 +406,7 @@ export class PersonalSubstituteNativeP2pPoller {
     this.activeReadOwed = false;
     this.stableCursorChatId = undefined;
     this.supplementalFailureLogged = false;
+    this.unverifiedThreadLogged = false;
     this.iterationController?.abort();
     // Keep backoff through a config read failure, but never across owner epochs.
     const retryOwnerKey = next && JSON.stringify([next.owner.openId, next.epoch]);
@@ -436,13 +492,18 @@ export class PersonalSubstituteNativeP2pPoller {
     path: string,
     params: URLSearchParams,
     signal: AbortSignal,
+    batch?: { chat_ids: string[] },
   ): Promise<Record<string, unknown>> {
     const bot = this.bot();
     const origin = larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi;
+    const detail = path.startsWith('/open-apis/im/v1/messages/');
+    const isolated = detail || params.get('container_id_type') === 'thread' || !!batch;
+    const attempts = detail ? 1 : REQUEST_MAX_ATTEMPTS;
     let response: PostJsonResult | undefined;
-    for (let attempt = 0; attempt < REQUEST_MAX_ATTEMPTS; attempt += 1) {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {
-        response = await (this.options.get ?? getJson)(`${origin}${path}?${params}`, {
+        const url = `${origin}${path}${params.size ? '?' + params : ''}`;
+        const options = {
           headers: { authorization: `Bearer ${auth.token}` },
           timeoutMs: this.requestTimeoutMs,
           // Reuse the normal pool first. Only a failed transport attempt needs a
@@ -451,11 +512,13 @@ export class PersonalSubstituteNativeP2pPoller {
           freshConnection: attempt > 0,
           maxResponseBytes: RESPONSE_MAX_BYTES,
           signal,
-        });
+        };
+        response = batch ? await (this.options.post ?? postJson)(url, batch, options)
+          : await (this.options.get ?? getJson)(url, options);
         break;
       } catch (error) {
         if (signal.aborted) throw error;
-        if (!transientNetworkError(error) || attempt === REQUEST_MAX_ATTEMPTS - 1) {
+        if (!transientNetworkError(error) || attempt === attempts - 1) {
           throw new NativeP2pRetryable('network');
         }
         await this.delay(REQUEST_RETRY_BASE_MS * 3 ** attempt, signal);
@@ -466,21 +529,29 @@ export class PersonalSubstituteNativeP2pPoller {
     if (signal.aborted) throw new Error('native_p2p_iteration_aborted');
     const body = record(response.json);
     const providerCode = typeof body?.code === 'number' ? body.code : Number(body?.code);
-    if (response.status === 401 || response.status === 403 || AUTH_ERROR_CODES.has(providerCode)) {
+    // Explicit credential failures outrank every resource-local classification,
+    // including when Feishu wraps them in an HTTP 200/403/5xx response. An
+    // isolated HTTP 403 with a non-credential code remains resource-local.
+    if (response.status === 401 || AUTH_ERROR_CODES.has(providerCode)
+        || (response.status === 403 && !isolated)) {
       this.blockedCredentialKey = auth.credentialKey;
       throw new NativeP2pAuthStopped();
     }
     if (response.status === 429 || RATE_LIMIT_ERROR_CODES.has(providerCode)) {
       throw new NativeP2pRetryable('rate_limited');
     }
+    if (isolated && response.status === 403) throw new NativeP2pChatFailure();
+    if (detail && response.status >= 500) throw new NativeP2pRetryable('provider');
     if (response.status >= 500) {
       if (path.endsWith('/messages')) throw new NativeP2pChatFailure();
       throw new NativeP2pRetryable('provider');
     }
-    if (response.status < 200 || response.status >= 300 || body?.code !== 0 || !record(body.data)) {
+    const success = detail ? response.status === 200 : response.status >= 200 && response.status < 300;
+    if (!success || body?.code !== 0 || !record(body.data)) {
       const pageToken = params.get('page_token');
       if (pageToken) throw new NativeP2pInvalidContinuation(pageToken);
-      if (path.endsWith('/messages') && response.status >= 400 && response.status < 500) {
+      if ((path.endsWith('/messages') && response.status >= 400 && response.status < 500)
+          || (detail && [400, 404, 410, 422].includes(response.status))) {
         throw new NativeP2pChatFailure();
       }
       throw new NativeP2pRetryable('invalid_response');
@@ -495,10 +566,11 @@ export class PersonalSubstituteNativeP2pPoller {
     auth: { token: string; credentialKey: string },
     roundStartedAtMs: number,
     signal: AbortSignal,
-  ): Promise<{ firstPage: NativeP2pChat[]; supplemental: NativeP2pChat[] }> {
+  ): Promise<{ firstPage: NativeP2pChat[]; supplemental: NativeP2pChat[]; blocked: Set<string> }> {
+    const blocked = new Set<string>();
     const firstPage: NativeP2pChat[] = [];
     const supplemental: NativeP2pChat[] = [];
-    const seenChatIds = new Set<string>();
+    const seen = new Map<string, NativeP2pChat>();
     const visitedPageTokens = new Set<string>();
     let pageToken: string | undefined;
     for (let page = 0; page < MAX_DISCOVERY_PAGES; page += 1) {
@@ -514,23 +586,7 @@ export class PersonalSubstituteNativeP2pPoller {
       try {
         const data = await this.request(auth, '/open-apis/im/v1/chats', params, signal);
         if (!Array.isArray(data.items)) throw new NativeP2pRetryable('invalid_response');
-        for (const raw of data.items) {
-          const item = record(raw);
-          const chatId = nonEmptyString(item?.chat_id);
-          // Bot-to-Bot DMs cannot originate a human substitute turn. Missing
-          // target types remain eligible for compatibility with older providers.
-          if (item?.p2p_target_type === 'bot') continue;
-          // Never infer P2P from an id or from a missing discriminator. A group
-          // row returned by a stale/proxied provider is deliberately ignored.
-          if (!item || item.chat_mode !== 'p2p' || !chatId?.startsWith('oc_')
-              || typeof item.external !== 'boolean' || seenChatIds.has(chatId)) continue;
-          seenChatIds.add(chatId);
-          chats.push({
-            chatId,
-            isExternal: item.external,
-            ...(nonEmptyString(item.name) ? { chatName: nonEmptyString(item.name) } : {}),
-          });
-        }
+        chats = readChatMetadata(data.items, seen, blocked);
         next = data.has_more === true ? nonEmptyString(data.page_token) : undefined;
         if (data.has_more === true && (!next || next === pageToken || visitedPageTokens.has(next))) {
           throw new NativeP2pRetryable('invalid_response');
@@ -555,6 +611,7 @@ export class PersonalSubstituteNativeP2pPoller {
         chats,
         discoveredAtMs: roundStartedAtMs,
         pinnedChatIds: [...firstPage, ...supplemental].map(chat => chat.chatId),
+        revokedPeers: blocked,
       });
       if (page === 0) firstPage.push(...chats);
       else supplemental.push(...chats);
@@ -563,19 +620,19 @@ export class PersonalSubstituteNativeP2pPoller {
       visitedPageTokens.add(next);
       pageToken = next;
     }
-    return { firstPage, supplemental };
+    return { firstPage, supplemental, blocked };
   }
 
   private inboundMessage(
     active: ActiveNativeP2pConfig,
     chat: NativeP2pChat,
     raw: Record<string, unknown>,
-  ): { message: ImUserBridgeInboundMessage; ownerOutboundEcho: boolean; createdAtMs: number; messageId: string } | undefined {
+  ): ConvertedMessage | undefined {
     const messageId = nonEmptyString(raw.message_id);
     const createdAtMs = Number(raw.create_time);
     const body = record(raw.body);
     const content = body?.content;
-    if (!messageId?.startsWith('om_') || !Number.isSafeInteger(createdAtMs) || createdAtMs < 0
+    if (!messageId || messageId !== raw.message_id || !/^om_[\w-]{1,157}$/.test(messageId) || !Number.isSafeInteger(createdAtMs) || createdAtMs < 0
         || typeof content !== 'string') return undefined;
     const sender = senderIdentity(raw) ?? { senderType: 'unknown' };
     const messageType = nonEmptyString(raw.msg_type) ?? nonEmptyString(raw.message_type) ?? '';
@@ -593,6 +650,10 @@ export class PersonalSubstituteNativeP2pPoller {
     };
     const text = nativeRoutingText(messageType, content, projection, mentions);
     const self = ownerIsSender(active.owner, sender);
+    const peerOpenId = chat.peerType === 'user' ? chat.peerOpenId : undefined;
+    const senderOpenId = resolveNativePersonalSubstituteSenderOpenId(active.mode.targets, sender, peerOpenId);
+    const isOwnerSelfChat = !chat.isExternal && peerOpenId === active.owner.openId
+      && senderOpenId === active.owner.openId && self;
     const ownerOutboundEcho = self && isPersonalSubstituteOwnerOutboundEcho(
       this.options.larkAppId,
       {
@@ -610,6 +671,11 @@ export class PersonalSubstituteNativeP2pPoller {
         },
       },
     );
+    // A provider-verified topic root is anchored to itself even when its old
+    // timeline quote fields point elsewhere. Children keep their exact evidence.
+    const topicRoot = isThreadRoot(raw, chat.chatId);
+    const rootMessageId = topicRoot ? messageId : nonEmptyString(raw.root_id);
+    const parentMessageId = topicRoot ? undefined : nonEmptyString(raw.parent_id);
     return {
       messageId,
       createdAtMs,
@@ -625,8 +691,13 @@ export class PersonalSubstituteNativeP2pPoller {
         chatMode: 'direct',
         ...(chat.chatName ? { chatName: chat.chatName } : {}),
         isExternal: chat.isExternal,
-        ...(nonEmptyString(raw.root_id) ? { rootMessageId: nonEmptyString(raw.root_id) } : {}),
-        ...(nonEmptyString(raw.parent_id) ? { parentMessageId: nonEmptyString(raw.parent_id) } : {}),
+        ...(peerOpenId ? {
+          p2pPeer: { chatId: chat.chatId, peerOpenId, isOwnerSelfChat, isExternal: chat.isExternal },
+          ...(isOwnerSelfChat ? { ownerSelfChat: { chatId: chat.chatId, peerOpenId } } : {}),
+        } : {}),
+        ...(rootMessageId ? { rootMessageId } : {}),
+        ...(parentMessageId ? { parentMessageId } : {}),
+        ...(topicRoot ? { nativeTopicRoot: true as const } : {}),
         ...(nonEmptyString(raw.thread_id) ? { threadId: nonEmptyString(raw.thread_id) } : {}),
         ...(nonEmptyString(raw.upper_message_id) ? { forwarded: true } : {}),
         sender: { ...sender, isSelf: self },
@@ -654,6 +725,60 @@ export class PersonalSubstituteNativeP2pPoller {
       recordNativeP2pSettlement(this.options.larkAppId, chat, message, dirname(this.store.filename))))(chatId, messageId);
   }
 
+  private async deliverCandidate(
+    active: ActiveNativeP2pConfig, chatId: string, converted: ConvertedMessage, signal: AbortSignal,
+    thread?: NativeP2pThread,
+  ): Promise<void> {
+    const appId = this.options.larkAppId;
+    const owner = active.owner;
+    const { messageId, createdAtMs } = converted;
+    if (!this.persistedOutcome(chatId, messageId)) {
+      if (thread) {
+        thread.pending = messageId;
+        if (!this.store.updateThread(appId, owner.openId, active.epoch, thread, 'claim')) throw new NativeP2pChatFailure();
+      } else this.store.claimMessage(appId, owner.openId, chatId, messageId);
+      try {
+        // readChat has already rejected every non-root with a thread id. A
+        // first-seen root without a durable outcome still needs its opening
+        // admission; discovery-only settlement is reserved for known outcomes.
+        // Thread echoes and known owner receipts remain observation-only.
+        const route = !thread
+          || (!converted.ownerOutboundEcho && !isPersonalSubstituteOwnerMessage(appId, chatId, messageId));
+        if (route) {
+          await this.options.deliver(converted.message, {
+            nativeP2p: true,
+            self: {
+              openId: owner.openId,
+              ...(owner.userId ? { userId: owner.userId } : {}),
+              ...(owner.unionId ? { unionId: owner.unionId } : {}),
+              ...(owner.name ? { name: owner.name } : {}),
+            },
+            ownerOutboundEcho: converted.ownerOutboundEcho,
+            ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
+          });
+        }
+      } catch {
+        // A durable FIFO/opening write owns even a turn whose cleanup failed.
+        if (!this.persistedOutcome(chatId, messageId)) throw new NativeP2pChatFailure();
+      }
+      // Always commit the exact durable outcome before advancing a JSON cursor.
+      this.recordSettlement(chatId, messageId);
+      if (signal.aborted) return;
+    }
+    if (thread) {
+      delete thread.pending;
+      thread.settled.push(messageId);
+      thread.lastActivityMs = Math.max(thread.lastActivityMs, createdAtMs);
+      this.store.updateThread(appId, owner.openId, active.epoch, thread, 'settle');
+    } else this.store.settleMessage(appId, owner.openId, chatId, messageId, createdAtMs);
+  }
+
+  private noteUnverifiedThread(): void {
+    if (this.unverifiedThreadLogged) return;
+    this.unverifiedThreadLogged = true;
+    this.log.warn('[personal-substitute-native-p2p] unverified_thread: inconsistent topic evidence, delivery suppressed');
+  }
+
   private async readChat(
     active: ActiveNativeP2pConfig,
     auth: { token: string; credentialKey: string },
@@ -663,6 +788,7 @@ export class PersonalSubstituteNativeP2pPoller {
     let cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
     if (!cursor) throw new Error('native_p2p_chat_not_initialized');
     let activity = 0;
+    let knownTopics: Map<string, string | undefined> | undefined;
     let pageToken = cursor.continuation?.pageToken;
     // A page-token chain is one immutable query. Never recompute start_time as
     // messages settle, including after a daemon restart.
@@ -698,55 +824,35 @@ export class PersonalSubstituteNativeP2pPoller {
         if (signal.aborted) throw new Error('native_p2p_iteration_aborted');
         const raw = record(value);
         if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId) || raw.deleted === true) continue;
+        if (raw.thread_id !== undefined) {
+          // The chat page only exposes roots. A root can acquire a topic
+          // after settlement. Never route a child using this container.
+          if (!chat.peerOpenId || chat.isExternal) continue;
+          if (!isThreadRoot(raw, chat.chatId)) {
+            this.noteUnverifiedThread();
+            continue;
+          }
+          knownTopics ??= new Map(this.store.trackedThreads(this.options.larkAppId, active.owner.openId)
+            .filter(({ thread }) => thread.chatId === chat.chatId)
+            .map(({ thread }) => [thread.rootMessageId, thread.threadId]));
+          if (knownTopics.get(raw.message_id) !== raw.thread_id) {
+            const created = Number(raw.create_time);
+            if (!this.store.trackThread(this.options.larkAppId, active.owner.openId, active.epoch, {
+              chatId: chat.chatId, rootMessageId: raw.message_id, threadId: raw.thread_id,
+              lastActivityMs: Number.isSafeInteger(created) && created >= 0 ? created : 0,
+            }, this.now())) continue;
+            knownTopics.set(raw.message_id, raw.thread_id);
+          }
+        }
         const converted = this.inboundMessage(active, chat, raw);
-        if (!converted || cursor!.settledMessageIds.has(converted.messageId)) continue;
+        if (!converted) continue;
+        if (cursor!.settledMessageIds.has(converted.messageId)) continue;
         const alreadyPending = cursor!.pendingMessageIds.has(converted.messageId);
         // A pending message may be older than a later watermark in the same
         // interrupted page. Only that durable pending marker bypasses this filter.
         if (converted.createdAtMs < cursor!.watermarkMs && !alreadyPending) continue;
-        // Durable admission/settlement is authoritative for every candidate,
-        // not only a pending marker: capacity eviction may have removed that
-        // marker and its settled ledger before an already-handled chat returns.
-        if (this.persistedOutcome(chat.chatId, converted.messageId)) {
-          this.store.settleMessage(
-            this.options.larkAppId, active.owner.openId, chat.chatId,
-            converted.messageId, converted.createdAtMs,
-          );
-        } else {
-          this.store.claimMessage(
-            this.options.larkAppId, active.owner.openId, chat.chatId, converted.messageId,
-          );
-          try {
-            await this.options.deliver(converted.message, {
-              nativeP2p: true,
-              self: {
-                openId: active.owner.openId,
-                ...(active.owner.userId ? { userId: active.owner.userId } : {}),
-                ...(active.owner.unionId ? { unionId: active.owner.unionId } : {}),
-                ...(active.owner.name ? { name: active.owner.name } : {}),
-              },
-              ownerOutboundEcho: converted.ownerOutboundEcho,
-              ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
-            });
-          } catch {
-            // A post-admission cleanup failure is not a pre-ingress rejection.
-            // The durable FIFO/opening write owns the turn; only heal the cursor.
-            if (!this.persistedOutcome(chat.chatId, converted.messageId)) {
-              throw new NativeP2pChatFailure();
-            }
-          }
-          // Persist the conclusive outcome before healing the JSON cursor. A
-          // crash between these writes leaves pending proof and replays only the
-          // SQLite settlement check, never the business handler.
-          this.recordSettlement(chat.chatId, converted.messageId);
-          // Delivery may outlive stop(). Keep the durable result, but the JSON
-          // cursor and page token can already belong to a replacement epoch.
-          if (signal.aborted) return activity;
-          this.store.settleMessage(
-            this.options.larkAppId, active.owner.openId, chat.chatId,
-            converted.messageId, converted.createdAtMs,
-          );
-        }
+        await this.deliverCandidate(active, chat.chatId, converted, signal);
+        if (signal.aborted) return activity;
         cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
         if (!cursor) throw new Error('native_p2p_chat_not_initialized');
         activity += 1;
@@ -778,6 +884,125 @@ export class PersonalSubstituteNativeP2pPoller {
     return activity;
   }
 
+  /** Old interrupted cursors can lack peer evidence and fall outside discovery.
+   * One read-only batch is shared across all such cursors in this round. */
+  private async recoverPeers(
+    active: ActiveNativeP2pConfig, auth: { token: string; credentialKey: string },
+    chats: NativeP2pChat[], signal: AbortSignal,
+  ): Promise<void> {
+    if (!chats.length) return;
+    const requested = new Map(chats.map(chat => [chat.chatId, chat]));
+    let data;
+    try {
+      data = await this.request(auth, '/open-apis/im/v1/chats/batch_query',
+        new URLSearchParams({ user_id_type: 'open_id' }), signal, { chat_ids: [...requested.keys()] });
+    } catch (error) {
+      if (signal.aborted || error instanceof NativeP2pAuthStopped
+          || (error instanceof NativeP2pRetryable && error.kind === 'rate_limited')) throw error;
+      return;
+    }
+    const items = data.items ?? data.chats;
+    if (!Array.isArray(items)) return;
+    const recovered: NativeP2pChat[] = [];
+    for (const chat of readChatMetadata(items)) {
+      if (!chat.peerOpenId) continue;
+      const cached = requested.get(chat.chatId);
+      if (!cached || cached.isExternal !== chat.isExternal) continue;
+      recovered.push(Object.assign(cached, chat));
+    }
+    if (recovered.length) this.store.registerDiscoveredChats({
+      larkAppId: this.options.larkAppId, ownerOpenId: active.owner.openId, chats: recovered, discoveredAtMs: this.now(),
+    });
+  }
+
+  private async readThread(
+    active: ActiveNativeP2pConfig, auth: { token: string; credentialKey: string },
+    chat: NativeP2pChat, thread: NativeP2pThread, baselineAtMs: number, signal: AbortSignal,
+  ): Promise<number> {
+    const appId = this.options.larkAppId;
+    const ownerId = active.owner.openId;
+    if (!thread.threadId) {
+      // A successful POST is never repeated to obtain a missing topic id.
+      const data = await this.request(auth, '/open-apis/im/v1/messages/' + thread.rootMessageId,
+        new URLSearchParams(), signal);
+      if (signal.aborted) return 0;
+      const root = Array.isArray(data.items) && record(data.items[0]);
+      if (!root || root.message_id !== thread.rootMessageId || !isThreadRoot(root, chat.chatId)
+          || !this.store.trackThread(appId, ownerId, active.epoch, { ...thread, threadId: root.thread_id }, this.now())) {
+        throw new NativeP2pChatFailure();
+      }
+      thread.threadId = root.thread_id;
+    }
+    // Lark hides topic replies in chat listings and ignores thread time ranges.
+    // Read just the newest page, order locally, and use exact ids rather than
+    // the chat watermark (timestamps within a thread can arrive out of order).
+    const data = await this.request(auth, '/open-apis/im/v1/messages', new URLSearchParams({
+      container_id_type: 'thread', container_id: thread.threadId, sort_type: 'ByCreateTimeDesc',
+      page_size: String(MESSAGE_PAGE_SIZE), with_sender_name: 'true',
+    }), signal);
+    if (!Array.isArray(data.items)) throw new NativeP2pChatFailure();
+    const rows = data.items.slice(0, MESSAGE_PAGE_SIZE).flatMap(value => {
+      const raw = record(value);
+      if (!raw || raw.deleted === true) return [];
+      if (raw.chat_id !== chat.chatId || raw.thread_id !== thread.threadId
+          || raw.root_id !== thread.rootMessageId || raw.message_id === thread.rootMessageId
+          || (raw.parent_id !== undefined && raw.parent_id !== thread.rootMessageId)) {
+        this.noteUnverifiedThread();
+        return [];
+      }
+      const converted = this.inboundMessage(active, chat, raw);
+      if (!converted || converted.createdAtMs < baselineAtMs) return [];
+      const position = Number(raw.thread_message_position ?? NaN);
+      return [{ converted, position: Number.isSafeInteger(position) && position >= 0 ? position : Number.MAX_SAFE_INTEGER }];
+    });
+    rows.sort((a, b) => a.position - b.position || a.converted.createdAtMs - b.converted.createdAtMs);
+    let activity = 0;
+    for (const { converted } of rows) {
+      if (signal.aborted) break;
+      if (thread.settled.includes(converted.messageId)) continue;
+      await this.deliverCandidate(active, chat.chatId, converted, signal, thread);
+      activity += 1;
+    }
+    return activity;
+  }
+
+  private async readThreads(
+    active: ActiveNativeP2pConfig, auth: { token: string; credentialKey: string },
+    signal: AbortSignal, blocked: Set<string>,
+  ): Promise<number> {
+    const threads = this.store.trackedThreads(this.options.larkAppId, active.owner.openId);
+    const roots = new Set(threads.map(({ thread }) => thread.rootMessageId));
+    for (const id of this.chatRetries.keys()) {
+      if (id.startsWith('om_') && !roots.has(id)) this.chatRetries.delete(id);
+    }
+    let activity = 0;
+    let remaining = MAX_THREADS_PER_ITERATION;
+    for (const { thread, chat, baselineAtMs } of threads) {
+      if (signal.aborted || !remaining) break;
+      const key = thread.rootMessageId;
+      if (!chat?.peerOpenId || chat.isExternal || blocked.has(thread.chatId)
+          || (this.chatRetries.get(key)?.retryAt ?? 0) > this.now()) continue;
+      remaining--;
+      try {
+        activity += await this.readThread(active, auth, chat, thread, baselineAtMs, signal);
+        if (!signal.aborted) this.chatRetries.delete(key);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (!thread.threadId && error instanceof NativeP2pChatFailure) {
+          this.store.updateThread(this.options.larkAppId, active.owner.openId, active.epoch, thread, 'discard');
+          this.chatRetries.delete(key);
+          continue;
+        }
+        if (!(error instanceof NativeP2pChatFailure || nativeP2pChatConflict(error)
+            || (error instanceof NativeP2pRetryable && error.kind !== 'rate_limited'))) throw error;
+        this.noteChatFailure(key);
+      }
+      // A global stop or throttle must leave this turn at the front on restart.
+      if (!signal.aborted) this.store.updateThread(this.options.larkAppId, active.owner.openId, active.epoch, thread, 'rotate');
+    }
+    return activity;
+  }
+
   private noteChatFailure(chatId: string): void {
     const previous = this.chatRetries.get(chatId);
     const count = (previous?.count ?? 0) + 1;
@@ -798,11 +1023,12 @@ export class PersonalSubstituteNativeP2pPoller {
     // Authorization precedes first baseline creation: enabling while still
     // unauthorized must not make the later first authorized round replay a gap.
     this.store.ensureOwner(this.options.larkAppId, active.owner.openId, active.epoch, this.now());
-    const { firstPage, supplemental } = await this.discoverChats(active, auth, roundStartedAtMs, signal);
+    const { firstPage, supplemental, blocked } = await this.discoverChats(active, auth, roundStartedAtMs, signal);
     if (signal.aborted) return 0;
-    const activeWindow = [...firstPage, ...supplemental];
+    const activeWindow = [...firstPage, ...supplemental].filter(chat => !blocked.has(chat.chatId));
     const currentRanks = new Map(activeWindow.map((chat, rank) => [chat.chatId, rank]));
-    const interrupted = this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId);
+    const interrupted = this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId)
+      .filter(chat => !blocked.has(chat.chatId));
     const interruptedIds = new Set(interrupted.map(chat => chat.chatId));
     const candidatesById = new Map(activeWindow.map(chat => [chat.chatId, chat]));
     for (const chat of interrupted) {
@@ -862,7 +1088,8 @@ export class PersonalSubstituteNativeP2pPoller {
     }
     if (activeWindow.length === 0) this.stableCursorChatId = undefined;
     this.previousActiveRanks = currentRanks;
-    if (selected.length === 0) return 0;
+    const legacy = selected.filter(chat => !chat.peerOpenId && !currentRanks.has(chat.chatId));
+    let queriedPeers = false;
     let activity = 0;
     for (const chat of selected) {
       if (signal.aborted) break;
@@ -870,6 +1097,15 @@ export class PersonalSubstituteNativeP2pPoller {
       if (!interruptedIds.has(chat.chatId)) this.activeReadOwed = false;
       if (stableIds.has(chat.chatId)) this.stableCursorChatId = chat.chatId;
       try {
+        // Backfill only interrupted legacy rows outside the discovery window.
+        // Keep a reserved active slot ahead of this request after throttling.
+        if (!chat.peerOpenId && !currentRanks.has(chat.chatId)) {
+          if (!queriedPeers) {
+            queriedPeers = true;
+            await this.recoverPeers(active, auth, legacy, signal);
+          }
+          if (!chat.peerOpenId) throw new NativeP2pChatFailure();
+        }
         activity += await this.readChat(active, auth, chat, signal);
         if (!signal.aborted) this.chatRetries.delete(chat.chatId);
       } catch (error) {
@@ -886,6 +1122,9 @@ export class PersonalSubstituteNativeP2pPoller {
         throw error;
       }
     }
+    // A separate budget follows the whole chat lane, even if discovery was
+    // empty. Thread retries can never consume a reserved active-chat slot.
+    if (!signal.aborted) activity += await this.readThreads(active, auth, signal, blocked);
     return activity;
   }
 

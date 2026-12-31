@@ -1,3 +1,4 @@
+import { isNativeTopicId } from './native-topic-id.js';
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import {
   beginPersonalCardPost,
@@ -139,7 +140,7 @@ export interface OwnerPlatformSendDeps {
 }
 
 export type OwnerPlatformSendOutcome =
-  | { ok: true; messageId: string; openMessageId?: string; ownerAliasesRecorded?: true }
+  | { ok: true; threadId?: string; messageId: string; openMessageId?: string; ownerAliasesRecorded?: true }
   | { ok: false; code: string; providerAttempted: boolean; authorizeUrl?: string };
 
 /** Feishu bounds uuid to 50 bytes. Hashing also removes arbitrary caller text. */
@@ -1154,6 +1155,7 @@ async function sendOwnerTextViaPlatformInner(
     const openMessageId = data.open_message_id;
     const result = {
       ok: true as const, messageId: data.message_id,
+      ...(input.target.replyInThread && isNativeTopicId(data.thread_id) ? { threadId: data.thread_id } : {}),
       ...(typeof openMessageId === 'string' && /^om_[\w-]{1,251}$/.test(openMessageId) ? { openMessageId } : {}),
     };
     if (provenanceDataDir !== null && provenanceChats.length > 0) {

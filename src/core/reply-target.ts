@@ -875,7 +875,14 @@ export function beginReplyTargetTurn(
   // #597: the frozen per-turn dispatch context — the authoritative reply target
   // for THIS turn's Codex App dispatch (steer/queued/opening). Independent of the
   // mention-back participant record below; both are written per turn.
-  const planned = opts?.substituteOwnerPolicy?.personalBridge?.source?.replyTarget;
+  const source = opts?.substituteOwnerPolicy?.personalBridge?.source;
+  const planned = source?.replyTarget;
+  if (source?.nativeP2p && planned && ds.scope === 'chat') {
+    // Persist the same DM placement in the legacy fallback slots as in the
+    // exact turn context, independent of the group quote preference.
+    replyRootId = planned.mode === 'plain' ? undefined : planned.rootMessageId;
+    opts = { ...opts, quoteOnly: planned.mode === 'quote' };
+  }
   const exactTarget = planned ? { ...planned } : resolveInboundReplyTarget({
     scope: ds.scope,
     chatId: ds.chatId,

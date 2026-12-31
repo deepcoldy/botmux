@@ -1,3 +1,4 @@
+import { isNativeTopicId } from './native-topic-id.js';
 import { larkThreadReply } from '../im/lark/thread-placement.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
@@ -10,6 +11,8 @@ export interface PersonalReplyPosition {
   rootMessageId?: string;
   parentMessageId?: string;
   threadId?: string;
+  /** Internal-only provider root proof, never inferred from id equality alone. */
+  nativeTopicRoot?: true;
   ownerSelfChat?: boolean;
 }
 
@@ -101,10 +104,8 @@ export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: stri
     && peer.isOwnerSelfChat === self && self === (owner === sender);
 }
 
-/** Single planner for initial admission and daemon revalidation. Generic bridge
- * traffic uses the new DM plan above. Native direct-P2P deliberately keeps the
- * original native contract: legacy replyMode=thread is plain, while the newer
- * dmReplyMode preference belongs only to generic bridge traffic. */
+/** Shared by admission, daemon revalidation and the final send. Native
+ * direct DMs keep chat continuity unless opening or following a real thread. */
 export function planPersonalReplyForAdmission(
   config: PersonalSubstituteGlobalConfig,
   source: PersonalReplyPosition,
@@ -120,20 +121,23 @@ export function planPersonalReplyForAdmission(
     }
     return plan;
   }
-  const { chatId, messageId, chatMode, rootMessageId, parentMessageId } = source;
-  // Tiering changes tool authority, not native direct-P2P session identity.
-  // Only an actual topic is message-scoped; direct follow-ups stay chat-wide.
-  const topic = chatMode === 'topic';
-  const target: FrozenSessionReplyTarget = chatMode === 'topic'
-    ? { mode: 'thread', rootMessageId: rootMessageId ?? parentMessageId ?? messageId }
-    : config.replyMode === 'thread'
-      ? { mode: 'plain', chatId }
-      : { mode: 'quote', rootMessageId: messageId };
-  return {
-    scope: topic ? 'thread' : 'chat',
-    anchor: topic ? rootMessageId ?? parentMessageId ?? messageId : chatId,
-    target,
-  };
+  const { chatId, messageId, rootMessageId, parentMessageId, threadId } = source;
+  if (source.chatType !== 'p2p' || source.chatMode !== 'direct') return;
+  if (threadId !== undefined) {
+    // The chat reader marks a verified root and normalizes it to itself. Id
+    // equality without that internal proof remains malformed, never a plain DM.
+    const verifiedRoot = source.nativeTopicRoot === true;
+    if (!isNativeTopicId(threadId) || !rootMessageId || !/^om_[\w-]+$/.test(rootMessageId)
+        || verifiedRoot !== (rootMessageId === messageId)
+        || (parentMessageId !== undefined && parentMessageId !== rootMessageId)) return;
+    return { scope: 'thread', anchor: rootMessageId, target: { mode: 'thread', rootMessageId } };
+  }
+  const mode = config.dmReplyMode ?? (config.replyMode === 'thread' ? 'plain' : 'quote');
+  if (mode === 'thread') {
+    if (!/^om_[\w-]+$/.test(messageId)) return;
+    return { scope: 'thread', anchor: messageId, target: { mode, rootMessageId: messageId } };
+  }
+  return { scope: 'chat', anchor: chatId, target: mode === 'plain' ? { mode, chatId } : { mode, rootMessageId: messageId } };
 }
 
 export function samePersonalTarget(a: FrozenSessionReplyTarget, b: FrozenSessionReplyTarget): boolean {

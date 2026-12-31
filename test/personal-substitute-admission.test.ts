@@ -10,6 +10,7 @@ import {
   personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
+  resolveNativePersonalSubstituteSenderOpenId,
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
@@ -88,6 +89,7 @@ async function admit(
     personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
+    resolveNativePersonalSubstituteSenderOpenId,
     personalSubstituteNativeGroupActive,
     personalSubstituteNativeP2pActive,
     personalSubstituteNativeP2pOwner,
@@ -648,22 +650,25 @@ describe('native group owner self-trigger revalidation', () => {
         noteOwnerSpoke: vi.fn(),
       },
     });
-    await delivery({
+    const aliasMessage = {
       eventId: 'native-p2p-alias',
       providerMessageId: '83001',
       openMessageId: 'om_native_p2p_alias',
       chatId: 'oc_dm',
       providerChatId: 'oc_dm',
       openChatId: 'oc_dm',
-      chatType: 'p2p',
-      chatMode: 'direct',
+      chatType: 'p2p' as const,
+      chatMode: 'direct' as const,
       isExternal: false,
-      sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+      sender: { userId: 'owner-user', senderType: 'user', isSelf: true },
+      ownerSelfChat: { chatId: 'oc_dm', peerOpenId: 'ou_owner_a' },
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_owner_a', isOwnerSelfChat: true, isExternal: false },
       mentions: [],
       text: '/bot answer',
       hasAttachments: false,
       createdAtMs: NOW,
-    }, { nativeP2p: true, self: { openId: 'ou_owner_a' } });
+    };
+    await delivery(aliasMessage, { nativeP2p: true, self: { openId: 'ou_owner_a' } });
 
     expect(triggers).toHaveLength(1);
     expect(triggers[0]!.sessionLane).toBe('owner');
@@ -673,6 +678,29 @@ describe('native group owner self-trigger revalidation', () => {
     });
     expect(result.rejection).toBeUndefined();
     expect(result.trigger.sessionLane).toBe('owner');
+
+    // The alias recovery is anchored by both the canonical owner and provider
+    // peer. A different peer or a contradictory sender open_id must stay closed.
+    for (const [index, patch] of [
+      {
+        sender: { userId: 'owner-user', senderType: 'user', isSelf: false },
+        ownerSelfChat: undefined,
+        p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_colleague', isOwnerSelfChat: false, isExternal: false },
+      },
+      { sender: { userId: 'owner-user', openId: 'ou_other', senderType: 'user', isSelf: true } },
+      { sender: { userId: 'guest-user', senderType: 'user', isSelf: true } },
+    ].entries()) {
+      await delivery({
+        ...aliasMessage,
+        ...patch,
+        eventId: `native-p2p-alias-invalid-${index}`,
+        providerMessageId: `8310${index}`,
+        openMessageId: `om_native_p2p_alias_invalid_${index}`,
+        text: `/bot answer invalid ${index}`,
+        createdAtMs: NOW + index + 1,
+      }, { nativeP2p: true, self: { openId: 'ou_owner_a' } });
+    }
+    expect(triggers).toHaveLength(1);
   });
 
   it('rejects a contradictory native P2P identity even when guests have full tools', async () => {
@@ -752,7 +780,9 @@ describe('native group owner self-trigger revalidation', () => {
       chatId: 'oc_dm',
       personalBridgeInbound: true,
     });
-    expect(result.rejection).toBe('personal_policy_changed');
+    // Native peer proof is evaluated before lane drift: a stale self flag with
+    // no target-consistent provider peer is rejected at the identity gate.
+    expect(result.rejection).toBe('personal_gate_sender_ignored');
   });
 
   it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {

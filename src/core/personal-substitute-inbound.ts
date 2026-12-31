@@ -952,8 +952,7 @@ export function createPersonalSubstituteInboundDelivery(
       const topic = scope === 'thread';
       const sessionLane = personalSubstituteSessionLaneForReadOnly(
         admission.readOnly,
-        legacyPersonalSubstituteOwnerOnlyForScene(mode.personalSubstitute, message.chatType)
-          || !!message.ownerSelfChat,
+        legacyPersonalSubstituteOwnerOnlyForScene(mode.personalSubstitute, message.chatType),
       );
       const personalRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
@@ -1016,6 +1015,7 @@ export function createPersonalSubstituteInboundDelivery(
             ...(parentMessageId ? { parentMessageId } : {}),
             ...(message.threadId ? { threadId: message.threadId } : {}),
             ...(rootMessageId ? { rootMessageId } : {}),
+            ...(message.nativeTopicRoot ? { nativeTopicRoot: true as const } : {}),
             ...(openMessageId ? { openMessageId } : {}),
             providerChatId,
             ...(openChatId ? { openChatId } : {}),

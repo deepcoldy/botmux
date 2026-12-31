@@ -45,6 +45,7 @@ async function admittedEvent(text: string, eventId: string) {
     chatId: 'oc_direct', providerChatId: 'oc_direct', openChatId: 'oc_direct',
     chatType: 'p2p', chatMode: 'direct', isExternal: false,
     ownerSelfChat: { chatId: 'oc_direct', peerOpenId: 'ou_owner' },
+    p2pPeer: { chatId: 'oc_direct', peerOpenId: 'ou_owner', isOwnerSelfChat: true, isExternal: false },
     sender: { userId: 'owner-user', openId: 'ou_owner', senderType: 'user', isSelf: true },
     mentions: [], text, hasAttachments: false, createdAtMs: NOW,
   } as any, { pluginId: 'bridge', nativeP2p: true, self: { userId: 'owner-user', openId: 'ou_owner' } });
