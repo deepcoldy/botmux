@@ -551,12 +551,20 @@ export function evaluatePersonalSubstituteGate(
       }
     } else if (!input.targetMentioned || !input.bridge.leadingMention) return denied('mention_required');
   }
-  // Native group polling never has a synchronized plugin route, so the
-  // all-internal-group evidence block below does not run for it. A forwarded
-  // or merged message must not be executed as an authored request on this leg
-  // either; the poller maps upper_message_id to bridge.forwarded.
-  if (input.chatType === 'group' && input.bridge?.nativeGroup && input.bridge.forwarded) {
+  // Every bridge group must be an authored, directly executable text request.
+  // Prefix-proof generation excludes forwarded and attachment-bearing input;
+  // reject both here for native and generic groups alike instead of starting a
+  // model turn whose answer cannot pass the final owner-send proof boundary.
+  if (input.chatType === 'group' && input.bridge && (input.bridge.forwarded || input.hasAttachments)) {
     return denied('chat_not_allowed');
+  }
+  // Only Bot WebSocket intake proves that the target Bot is in the group. Native
+  // polling and generic plugin bridges cannot make that proof, so their group
+  // turns always need a currently valid prefix with a non-empty prompt. Neither
+  // groupRequirePrefix=false nor trustedSenderOpenIds can relax this boundary;
+  // an explicitly empty prefix list therefore fails closed.
+  if (input.chatType === 'group' && input.bridge && !configuredPrefix?.text) {
+    return denied('prefix_required');
   }
   // Native P2P observes ordinary owner/colleague conversations. Only an
   // authenticated plugin question can be exempt from the explicit prefix.

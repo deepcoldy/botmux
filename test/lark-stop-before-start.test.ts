@@ -389,6 +389,14 @@ function extractStopButtonValue(cardJson: string): Record<string, any> | undefin
   return undefined;
 }
 
+/** Dynamic imports and preparation-card publication can exceed Bun's default
+ * one-second wait on a loaded shard. Wait for the actual start with a bounded
+ * budget; every post-failure behavior assertion below remains immediate. */
+async function waitForWorktreePreparationStart(): Promise<void> {
+  await vi.waitFor(() => expect(maybeCreateDefaultWorktreeMock).toHaveBeenCalledTimes(1), { timeout: 5000 });
+  await vi.waitFor(() => expect(client.replyMessage).toHaveBeenCalledTimes(1), { timeout: 5000 });
+}
+
 function installTailPromoter(): void {
   promoteQueuedActivationTailMock.mockImplementation((target: DaemonSession) => {
     const head = target.session.queuedActivationTail?.shift();
@@ -1244,8 +1252,7 @@ describe('Feishu stop-before-start during pre-worker preparation', () => {
       activeSessions: deps1.activeSessions,
       notify: notify1,
     });
-    await vi.waitFor(() => expect(maybeCreateDefaultWorktreeMock).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(client.replyMessage).toHaveBeenCalledTimes(1));
+    await waitForWorktreePreparationStart();
     const stopValue1 = extractStopButtonValue(vi.mocked(client.replyMessage).mock.calls[0]![2] as string)!;
 
     // Record pre-admission stop (uncommitted) right before worktree rejects fail-closed
@@ -1293,8 +1300,7 @@ describe('Feishu stop-before-start during pre-worker preparation', () => {
       notify: notify2,
       force: false,
     });
-    await vi.waitFor(() => expect(maybeCreateDefaultWorktreeMock).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(client.replyMessage).toHaveBeenCalledTimes(1));
+    await waitForWorktreePreparationStart();
     await handleCommand('/stop', ROOT_ID, makeLarkMsg('/stop', 'om_stop_err'), deps2, APP_ID);
 
     wtGate2.reject(new Error('transient git lock'));
@@ -1334,8 +1340,7 @@ describe('Feishu stop-before-start during pre-worker preparation', () => {
       notify: notify3,
       force: true,
     });
-    await vi.waitFor(() => expect(maybeCreateDefaultWorktreeMock).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(client.replyMessage).toHaveBeenCalledTimes(1));
+    await waitForWorktreePreparationStart();
     await handleCommand('/stop', ROOT_ID, makeLarkMsg('/stop', 'om_stop_forced_err'), deps3, APP_ID);
 
     wtGate3.reject(new Error('disk full'));

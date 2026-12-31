@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
+import { hasOnlyInFlightOpeningAdmission, releaseFailedOpeningOnInput, setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ForkWorkerOptions } from '../src/core/worker-pool.js';
 
@@ -29,6 +29,32 @@ describe('trackOpeningRoute', () => {
     route.release();
     return options;
   }
+
+  it('distinguishes a lone in-flight admission from pre-fork and follower route ownership', () => {
+    const ds = openingSession();
+    const route = trackOpeningRoute(ds);
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(false);
+    const options: ForkWorkerOptions = {};
+    route.fork(observed => {
+      observed.onAdmission!('deferred');
+      return true;
+    }, options);
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(false);
+    route.release();
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(true);
+    options.onAdmission!('accepted');
+    expect(hasOnlyInFlightOpeningAdmission(ds)).toBe(false);
+
+    const followerDs = openingSession();
+    followerDs.session.queuedActivationTail = [follower];
+    startingOpening(followerDs);
+    expect(hasOnlyInFlightOpeningAdmission(followerDs)).toBe(false);
+
+    const tokenedDs = openingSession();
+    tokenedDs.session.queuedActivationPending = true;
+    startingOpening(tokenedDs);
+    expect(hasOnlyInFlightOpeningAdmission(tokenedDs)).toBe(false);
+  });
 
   it('keeps a tokened head in charge of the route until its own ACK', () => {
     const ds = openingSession();
@@ -71,6 +97,91 @@ describe('trackOpeningRoute', () => {
     expect(handOver).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves a pre-fork interruption and any later reservation alone', () => {
+    const ds = openingSession();
+    ds.pendingPrompt = 'original';
+    const first = trackOpeningRoute(ds);
+    first.failFork(true);
+    releaseFailedOpeningOnInput(ds);
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toBe('original');
+    expect(() => first.fork(() => { throw new Error('spawn failed'); })).toThrow();
+    first.failFork();
+    const current = startingOpening(ds);
+    releaseFailedOpeningOnInput(ds);
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toBe('original');
+    current.onAdmission!('accepted');
+    expect(ds.initialStartPending).toBe(false);
+  });
+
+  it('commits, defers, or restores a failed opening at the replacement admission boundary', () => {
+    const ds = openingSession();
+    ds.pendingPrompt = 'original';
+    ds.pendingCodexAppText = 'original-app';
+    ds.scheduledStagedInput = { content: 'original-structured' } as any;
+    const route = trackOpeningRoute(ds);
+    expect(() => route.fork(() => { throw new Error('spawn failed'); })).toThrow('spawn failed');
+    route.failFork();
+
+    const returned = releaseFailedOpeningOnInput(ds)!;
+    expect(ds.pendingPrompt).toBeUndefined();
+    returned.settle();
+    expect(ds.pendingPrompt).toBe('original');
+    expect(ds.pendingCodexAppText).toBe('original-app');
+    expect(ds.scheduledStagedInput).toEqual({ content: 'original-structured' });
+    expect(ds.initialStartPending).toBe(true);
+
+    const deferred = releaseFailedOpeningOnInput(ds)!;
+    deferred.defer();
+    deferred.settle();
+    expect(ds.pendingPrompt).toBeUndefined();
+    deferred.rollback();
+    expect(ds.pendingPrompt).toBe('original');
+
+    const committed = releaseFailedOpeningOnInput(ds)!;
+    committed.commit();
+    committed.rollback();
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.scheduledStagedInput).toBeUndefined();
+  });
+
+  it('does not restore an opening over another overlapping admitted replacement', () => {
+    const ds = openingSession();
+    ds.pendingPrompt = 'original';
+    ds.scheduledStagedInput = { content: 'original-structured' } as any;
+    const route = trackOpeningRoute(ds);
+    expect(() => route.fork(() => { throw new Error('spawn failed'); })).toThrow('spawn failed');
+    route.failFork();
+
+    const first = releaseFailedOpeningOnInput(ds)!;
+    const second = releaseFailedOpeningOnInput(ds)!;
+    first.settle();
+    expect(ds.pendingPrompt).toBeUndefined();
+    second.settle();
+    expect(ds.pendingPrompt).toBe('original');
+    expect(ds.scheduledStagedInput).toEqual({ content: 'original-structured' });
+
+    const failed = releaseFailedOpeningOnInput(ds)!;
+    const admitted = releaseFailedOpeningOnInput(ds)!;
+    failed.settle();
+    admitted.commit();
+    failed.rollback();
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.scheduledStagedInput).toBeUndefined();
+  });
+
+  it('keeps a tokened head in charge on synchronous failure', () => {
+    const ds = openingSession();
+    const route = trackOpeningRoute(ds);
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationTail = [follower];
+    expect(() => route.fork(() => { throw new Error('spawn failed'); })).toThrow();
+    route.failFork(true);
+    expect(ds.initialStartPending).toBe(true);
+    expect(handOver).not.toHaveBeenCalled();
+  });
+
   it('opens a route it held for a follower that never reached the tail', () => {
     const ds = openingSession();
     ds.session.queuedActivationTail = [follower];
@@ -81,14 +192,17 @@ describe('trackOpeningRoute', () => {
     expect(handOver).not.toHaveBeenCalled();
   });
 
-  it('does not touch a route it already opened when a deferred start ends late', () => {
+  it('ignores an old admission after another opening claimed the same session', () => {
     const ds = openingSession();
-    const options = startingOpening(ds);
-    expect(ds.initialStartPending).toBe(false);
-    ds.initialStartPending = true; // another opening claimed the route meanwhile
-    options.onAdmission!('accepted');
+    const previous = startingOpening(ds);
     expect(ds.initialStartPending).toBe(true);
+    const current = startingOpening(ds, 'silent');
+    previous.onAdmission!('accepted');
+    expect(ds.initialStartPending).toBe(true);
+    ds.session.queuedActivationTail = [follower];
     expect(handOver).not.toHaveBeenCalled();
+    current.onAdmission!('accepted');
+    expect(handOver).toHaveBeenCalledTimes(1);
   });
 
   it('ignores a deferred start that ends after the session was closed or replaced', () => {

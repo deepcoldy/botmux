@@ -538,6 +538,7 @@ import {
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { createPlatformOAuthRedirectRepairTrigger } from './platform/oauth-redirect-repair.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
 import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
 import {
@@ -11268,6 +11269,9 @@ const hostedTunnelStateReporter = new HostedTunnelStateReporter({
     }
   },
 });
+const requestPlatformOAuthRedirectRepair = createPlatformOAuthRedirectRepairTrigger({
+  log: message => logger.warn(`[platform-tunnel] ${message}`),
+});
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
@@ -11307,6 +11311,7 @@ const platformTunnels = new PlatformTunnelSupervisor({
       binding,
       representedBindings: hooks.representedBindings,
       onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
+      onOAuthRedirectRepairRequired: requestPlatformOAuthRedirectRepair,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,

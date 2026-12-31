@@ -8,6 +8,8 @@ import { findOnlineDaemon, listOnlineDaemons, resolveDaemonIpcPort } from '../ut
 import {
   CLAUDE_NATIVE_WAKE_MARKER,
   NATIVE_WAKE_CLAIM_RETRY_MS,
+  NATIVE_WAKE_PEER_CLAIM_MS,
+  PROMPT_HOOK_STDIN_MS,
   isClaudeNativeWakeHook,
 } from './claude-native-wake.js';
 
@@ -35,7 +37,7 @@ const NATIVE_WAKE_RETRYABLE_ERRORS = ['native_wake_worker_unconfirmed'] as const
 
 export async function runUserPromptHook(): Promise<void> {
   // 5s 自限时读 stdin（见 readStdinWithTimeout）。
-  const payloadText = (await readStdinWithTimeout(5000)).toString('utf-8');
+  const payloadText = (await readStdinWithTimeout(PROMPT_HOOK_STDIN_MS)).toString('utf-8');
 
   const sessionId = process.env.BOTMUX_SESSION_ID;
   // env 缺失 → adopt / 非 botmux 会话 / 用户手输，静默放行。
@@ -89,9 +91,6 @@ export async function runUserPromptHook(): Promise<void> {
   // to the same wake, so the daemon answers from the one attempt it already
   // made instead of asking the worker to process the same notice twice.
   const nativeWakeRequestId = nativeWakeTaskIds ? randomBytes(16).toString('hex') : undefined;
-  // This absolute deadline is part of the idempotent wake identity. Every
-  // queued send and ACK window ends by it; a later run uses the remaining time.
-  const nativeWakeDeadlineAt = nativeWakeTaskIds ? Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS : undefined;
 
   // A recognized native wake is allowed only by a final 200 from the daemon's
   // native branch. Ordinary prompts never consult this flag and stay fail-open.
@@ -140,6 +139,11 @@ export async function runUserPromptHook(): Promise<void> {
     const fingerprint = keyCandidates[0]!.fingerprint;
     const prefix = keyCandidates[0]!.prefix;
     const path = `/api/sessions/${encodeURIComponent(sessionId)}/prompt-ctx/claim`;
+    // Budget once, before the first attempt. The live reader below still
+    // reloads credentials for each request; this hint never authorizes a wake.
+    const retryForMs = nativeWakeTaskIds && readOrigin && !readOrigin()?.turnId
+      ? NATIVE_WAKE_PEER_CLAIM_MS : NATIVE_WAKE_CLAIM_RETRY_MS;
+    const nativeWakeDeadlineAt = nativeWakeTaskIds ? Date.now() + retryForMs : undefined;
     const envelope = await claimPromptContextEnvelopeWithLiveOrigin({
       fingerprint,
       prefix,
@@ -186,7 +190,7 @@ export async function runUserPromptHook(): Promise<void> {
       },
     }, nativeWakeTaskIds
       ? {
-        retryForMs: NATIVE_WAKE_CLAIM_RETRY_MS,
+        retryForMs,
         retryErrorCodes: NATIVE_WAKE_RETRYABLE_ERRORS,
         // Native wakes have a stable daemon-side idempotency identity, unlike
         // ordinary context pops; a lost response is safe to ask about again.

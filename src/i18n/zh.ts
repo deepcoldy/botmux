@@ -3828,6 +3828,8 @@ export const messages: Record<string, string> = {
   'cot.tool.read': '读取文件',
   'cot.tool.search': '搜索',
   'cot.tool.task': '任务管理',
+  'cot.tool.subagent': '子代理',
+  'cot.tool.swarm': 'Swarm 协作',
   'cot.tool.default': '调用 {name}',
   'cot.compact.tools': '工具',
   'cot.compact.test': '测试',
