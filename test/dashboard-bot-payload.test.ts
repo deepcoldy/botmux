@@ -258,7 +258,7 @@ describe('dashboard bot payload helpers', () => {
       'groupJoinCommandEnabled', 'groupJoinCommand',
       'autoStartOnNewTopic', 'topicStartConfirm',
       'summaryRange', 'summaryMemory', 'summaryMemoryPath',
-      'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode',
+      'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode', 'docCommentDefaultChatId',
       'substituteMode', 'feedback', 'replyStyle', 'askOptionLayout',
       'restrictGrantCommands', 'autoGrantRequestCards', 'p2pOpen', 'scheduleCreateByTalkers', 'workflowAutoApproveHumanGates', 'autoApprovePermissionRequests', 'grantRequestToOwnerDm',
       'grantDefaultDurationMs', 'messageQuotaDefaultLimit', 'p2pMode',
@@ -616,6 +616,14 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload(daemon, { launchShell: ['zsh'] as any })).toMatchObject({
       launchShell: '',
     });
+  });
+
+  it('preserves the default doc comment group online and offline', () => {
+    const bot = { larkAppId: 'app' };
+    const raw = { docCommentDefaultChatId: 'oc_team' };
+    expect(botDefaultsPayload(bot, raw).docCommentDefaultChatId).toBe('oc_team');
+    expect(botDefaultsPayload(bot, sparseOverridesFromRawBotConfig(raw)).docCommentDefaultChatId).toBe('oc_team');
+    expect(botDefaultsPayload(bot, { docCommentDefaultChatId: 'om_topic' }).docCommentDefaultChatId).toBe('');
   });
 
   it('projects docSubscribeDefaultMode so the dashboard preserves it after refresh', () => {

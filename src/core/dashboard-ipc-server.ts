@@ -700,7 +700,7 @@ import {
   removeDocSubscription,
   setCommentTriggerMode,
   setDocCommentPollCursor,
-  docWatchAnchor,
+  docWatchRoute,
   isDocNativeWatchSubscription,
   isPollingDocTriggerMode,
   docWatchModeGate,
@@ -17691,13 +17691,14 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     return jsonRes(res, 400, { ok: false, error: 'invalid_file_token' });
   }
 
+  // Read the binding after the network call so a concurrent manual watch wins.
+  const title = await fetchDocTitle(cachedLarkAppId, file);
   const existing = getDocSubscription(config.session.dataDir, cachedLarkAppId, file.fileToken);
   // ⚠️ 已绑**真实飞书会话**（话题/群）的订阅必须保住（F3）。文档原生 watch 用内部
   // anchor（旧 `doc:<token>` 或新 `doc:<token>:watch`），由 isDocNativeWatchSubscription
   // 统一识别；除此之外（真实 om_/oc_ 绑定）一律沿用，本次登记只改可配置部分。否则
   // 用户「改一下工作目录」就会把评论落点从群话题搬到独立文档会话，且界面无提示。
   const keepsExistingBinding = !!existing && !isDocNativeWatchSubscription(existing);
-  const watchAnchor = docWatchAnchor(file.fileToken);
 
   const reuseBaseline = isPollingDocTriggerMode(mode)
     && existing?.managedBy === 'watch-comment'
@@ -17716,10 +17717,7 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
   const subscription: DocSubscription = {
     fileToken: file.fileToken,
     fileType: file.fileType,
-    sessionAnchor: keepsExistingBinding ? existing!.sessionAnchor : watchAnchor,
-    sessionId: keepsExistingBinding ? existing!.sessionId : undefined,
-    scope: keepsExistingBinding ? existing!.scope : 'chat',
-    chatId: keepsExistingBinding ? existing!.chatId : watchAnchor,
+    ...docWatchRoute(file.fileToken, getBot(cachedLarkAppId).config.docCommentDefaultChatId, existing),
     commentTriggerMode: mode,
     managedBy: 'watch-comment',
     // 沿用原绑定时也沿用原 ownerOpenId（它会被 auto-create session 当 session owner）；
@@ -17737,7 +17735,6 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     autoCreatedBy: existing?.autoCreatedBy,
     autoCreatedAt: existing?.autoCreatedAt,
   };
-  const title = await fetchDocTitle(cachedLarkAppId, file);
   if (title) subscription.docTitle = title;
   else if (existing?.docTitle) subscription.docTitle = existing.docTitle;
 
@@ -18640,6 +18637,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     promptCache: (() => { try { return getBot(cachedLarkAppId).config.promptCache ?? null; } catch { return null; } })(),
     providerRecovery: (() => { try { return getBot(cachedLarkAppId).config.providerRecovery ?? null; } catch { return null; } })(),
     docSubscribeDefaultMode: cardPrefs.docSubscribeDefaultMode,
+    docCommentDefaultChatId: cardPrefs.docCommentDefaultChatId,
     summaryMemory: cardPrefs.summaryMemory,
     summaryMemoryPath: cardPrefs.summaryMemoryPath,
     restrictGrantCommands: grantPrefs.restrictGrantCommands,
@@ -18893,6 +18891,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
     sessionHistoryLinkInCard?: unknown;
     regularGroupReplyMode?: unknown; regularGroupMentionMode?: unknown; docSubscribeDefaultMode?: unknown;
+    docCommentDefaultChatId?: unknown;
     chatManagerEnabled?: unknown;
     chatManagerSharedTopic?: unknown;
     overloadAlert?: unknown; summaryMemory?: unknown; summaryMemoryPath?: unknown;
@@ -18927,6 +18926,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     sessionHistoryLinkInCard?: boolean;
     regularGroupReplyMode?: ChatReplyMode; regularGroupMentionMode?: 'always' | 'topic' | 'never' | 'ambient';
     docSubscribeDefaultMode?: 'mention-only' | 'all';
+    docCommentDefaultChatId?: string;
     chatManagerEnabled?: boolean;
     chatManagerSharedTopic?: boolean;
     overloadAlert?: boolean; summaryMemory?: boolean; summaryMemoryPath?: string;
@@ -19176,6 +19176,12 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }
   if (body.docSubscribeDefaultMode === 'mention-only' || body.docSubscribeDefaultMode === 'all') {
     patch.docSubscribeDefaultMode = body.docSubscribeDefaultMode;
+  }
+  if (body.docCommentDefaultChatId !== undefined) {
+    if (typeof body.docCommentDefaultChatId !== 'string') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_doc_comment_default_chat_id' });
+    }
+    patch.docCommentDefaultChatId = body.docCommentDefaultChatId.trim();
   }
   if (Object.keys(patch).length === 0) return jsonRes(res, 400, { ok: false, error: 'no_valid_fields' });
 

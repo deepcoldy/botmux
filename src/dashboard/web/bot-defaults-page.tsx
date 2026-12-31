@@ -12953,6 +12953,38 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   );
 }
 
+function DocCommentGroupPicker(props: {
+  bot: BotDefaultsRow;
+  active: boolean;
+  disabled: boolean;
+  onChange(chatId: string): void;
+}) {
+  const tr = useT();
+  const id = useId();
+  const chats = useBotChats(props.bot.larkAppId, props.active);
+  const perDoc = '__doc_native__';
+  const fallback = tr('botDefaults.docCommentPerDoc');
+  const groups = chats.filter(chat => chat.chatMode !== 'topic' && !chat.sessionGroup);
+  return (
+    <div className="bd-field">
+      <FieldTitle>{tr('botDefaults.docCommentDefaultChat')}</FieldTitle>
+      <SearchableGroupPicker
+        id={id}
+        label={tr('botDefaults.docCommentDefaultChat')}
+        groups={[{ chatId: perDoc, name: fallback }, ...groups]}
+        value={props.bot.docCommentDefaultChatId || perDoc}
+        disabled={props.disabled}
+        placeholder={fallback}
+        searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+        emptyLabel={tr('botDefaults.stewardChatEmpty')}
+        selectedCountLabel={count => String(count)}
+        onChange={value => props.onChange(value === perDoc ? '' : String(value))}
+      />
+      <p className="bd-section-note">{tr('botDefaults.docCommentDefaultChatHelp')}</p>
+    </div>
+  );
+}
+
 function SessionModeSection(props: {
   bot: BotDefaultsRow;
   bots?: BotDefaultsRow[];
@@ -13016,6 +13048,7 @@ function SessionModeSection(props: {
   const [regularStatus, setRegularStatus] = useState<StatusMessage>(null);
   const [mentionStatus, setMentionStatus] = useState<StatusMessage>(null);
   const [docStatus, setDocStatus] = useState<StatusMessage>(null);
+  const [docChatStatus, setDocChatStatus] = useState<StatusMessage>(null);
   const [chatManager, setChatManager] = useState(props.bot.chatManagerEnabled === true);
   const [chatManagerStatus, setChatManagerStatus] = useState<StatusMessage>(null);
   const [chatManagerSharedTopic, setChatManagerSharedTopic] = useState(props.bot.chatManagerSharedTopic === true);
@@ -13367,6 +13400,15 @@ function SessionModeSection(props: {
           />
         </div>
         <div className="actions"><StatusSpan status={docStatus} attr={{ 'data-doc-subscribe-mode-status': '' }} /></div>
+      </div>
+      <div className="bd-row bd-session-mode-doc">
+        <DocCommentGroupPicker
+          bot={props.bot}
+          active={props.active !== false}
+          disabled={busy === 'docChat'}
+          onChange={docCommentDefaultChatId => void saveCardMode('docChat', { docCommentDefaultChatId }, setDocChatStatus)}
+        />
+        <div className="actions"><StatusSpan status={docChatStatus} /></div>
       </div>
     </section>
   );

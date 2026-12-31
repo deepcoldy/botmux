@@ -539,6 +539,7 @@ import {
   resolvePendingDocCommentReactionType,
 } from './doc-comment-reaction.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
+import { isDefaultChatWatch } from './doc-comment-routing.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
 import { managedTmuxCandidateSockets, preferredManagedTmuxSocket, tmuxServerLabel } from '../adapters/backend/tmux-socket.js';
 import { HerdrBackend } from '../adapters/backend/herdr-backend.js';
@@ -22547,7 +22548,10 @@ async function closeSessionBody(
     let subs: ReturnType<typeof listDocSubscriptionsForSession> = [];
     try {
       if (anchor) {
-        subs = listDocSubscriptionsForSession(config.session.dataDir, cleanupAppId, anchor);
+        // A default group watch owns its pending replies and cursor across
+        // group session lifetimes. Only session-bound watches end on close.
+        subs = listDocSubscriptionsForSession(config.session.dataDir, cleanupAppId, anchor)
+          .filter(sub => !isDefaultChatWatch(sub));
       }
     } catch (err: any) {
       logger.warn(`[doc-comment] failed to list bindings on close for ${sessionId.slice(0, 8)}: ${err?.message ?? err}`);

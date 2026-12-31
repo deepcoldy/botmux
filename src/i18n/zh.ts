@@ -1396,6 +1396,8 @@ export const messages: Record<string, string> = {
   'cmd.watch.started': '✅ 已开始监听文档 {title}… 的评论（{mode}）。\n评论会喂进本会话，AI 回复会发回原评论讨论串。',
   'cmd.watch.started_moved': '✅ 已开始监听文档 {title}… 的评论（{mode}）。\n⚠️ 该文档原先绑定另一条会话，现已改绑到本会话。',
   'cmd.watch.started_lazy': '✅ 已登记监听文档 {title}… 的评论（{mode}）。\n当前没有绑定会话；首条符合条件的评论到来时自动创建文档会话并启动 CLI。',
+  'cmd.watch.started_group': '✅ 已登记监听文档 {title}… 的评论（{mode}）。\n评论交给绑定群的已有群会话处理，回复发回原评论串。群会话未启动时会等待并重试。',
+  'cmd.watch.started_kept': '✅ 已更新文档 {title}… 的评论监听（{mode}），保留原有会话绑定。',
   'cmd.watch.prewarming': '正在启动并预热 AI 会话：AI 会先读取文档、建立会议上下文，然后进入评论待命状态。',
   'cmd.watch.project_optional_session': '当前会话未绑定项目。是否需要结合本地代码回答？需要时发送 `/cd <项目目录>`；不操作则默认仅根据文档内容回答。',
   'cmd.watch.project_optional_lazy': '当前监听未绑定项目。默认仅根据文档内容回答；需要结合本地代码时，请重新执行并添加 `--dir <项目目录>`。',

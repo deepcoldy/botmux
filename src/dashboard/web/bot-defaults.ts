@@ -192,7 +192,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     titleKey: 'botDefaults.sectionSessionMode',
     fieldKeys: [
       'botDefaults.groupP2p', 'botDefaults.groupRegular', 'botDefaults.groupMention', 'botDefaults.sgTag',
-      'botDefaults.docSubscribeMode', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.sgTagAuthPasteLabel',
+      'botDefaults.docSubscribeMode', 'botDefaults.docCommentDefaultChat', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.sgTagAuthPasteLabel',
       'botDefaults.sgTagName', 'botDefaults.sgClosedTagName', 'botDefaults.piDmResetToggle',
     ],
   },
@@ -1047,6 +1047,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   /** Per-bot automatic continuation after provider failures; null/absent = inherit. */
   providerRecovery?: import('../../services/provider-recovery-policy.js').ProviderRecoveryConfig | null;
   docSubscribeDefaultMode?: string;
+  docCommentDefaultChatId?: string;
   maxLiveWorkers?: number | null;
   idleSuspendMinutes?: number | null;
   logicalSessionCount?: number;
@@ -1198,7 +1199,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['oncall-feedback', fields(bot.feedback)],
     ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
-      || bot.chatManagerSharedTopic || bot.docSubscribeDefaultMode === 'all'
+      || bot.chatManagerSharedTopic || bot.docSubscribeDefaultMode === 'all' || text(bot.docCommentDefaultChatId)
       || bot.piDmReset === true
       || (bot.regularGroupReplyMode != null && bot.regularGroupReplyMode !== 'chat-topic')
       || (bot.regularGroupMentionMode != null && bot.regularGroupMentionMode !== 'always')],

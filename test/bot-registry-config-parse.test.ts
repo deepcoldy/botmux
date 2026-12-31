@@ -12,6 +12,14 @@ describe('Bot document delivery config parsing', () => {
   const parse = (extra: Record<string, unknown>) => parseBotConfigsFromText(JSON.stringify([
     { larkAppId: 'delivery', larkAppSecret: 'secret', cliId: 'codex', ...extra },
   ]))[0];
+  it('parses docCommentDefaultChatId and drops blank values', () => {
+    expect(parse({}).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: '  ' }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 123 }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 'om_thread' }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 'oc_bad id' }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: ' oc_group1 ' }).docCommentDefaultChatId).toBe('oc_group1');
+  });
   it('preserves optional booleans without enabling an absent choice', () => {
     expect(parse({}).larkBotDocumentDelivery).toBeUndefined();
     expect(parse({ larkBotDocumentDelivery: false }).larkBotDocumentDelivery).toBe(false);

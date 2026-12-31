@@ -5988,6 +5988,40 @@ describe('document comment canonical ownership and single-flight delivery', () =
     removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
 
+  it.each(['mention-only', 'all', 'owner-mention'] as const)('waits for the default group across restart without rebinding (%s)', async mode => {
+    const fileToken = `doc-group-${mode}`;
+    const reply = { replyId: 'r2', text: 'question', userId: OWNER, mentions: [OWNER], createdAt: 2 };
+    const list = async () => [{ commentId: 'c2', isSolved: false, replies: [reply] }];
+    const read = () => getDocSubscription(config.session.dataDir, APP, fileToken)!;
+    putDocSubscription(config.session.dataDir, APP, {
+      fileToken, fileType: 'docx', managedBy: 'watch-comment', createdAt: 1,
+      routeKind: 'default-chat', scope: 'chat', chatId: CHAT, sessionAnchor: CHAT, commentTriggerMode: mode, ownerOpenId: OWNER,
+      pollBaselineReady: true, pollCursorAt: 1, pollCursorReplyId: 'r1',
+      pendingDocCommentDeliveries: mode === 'all' ? undefined
+        : [{ commentId: 'c2', replyId: 'r2', text: reply.text, queuedAt: 2 }],
+    });
+    try {
+      await pollWatchedDocComments(APP, { list });
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(read().sessionAnchor).toBe(CHAT);
+      if (mode !== 'mention-only') expect(read().pollCursorReplyId).toBe('r1');
+      if (mode !== 'all') expect(read().pendingDocCommentDeliveries).toHaveLength(1);
+
+      // Drop process-local claims. Only the on-disk watch survives until the chat returns.
+      resetDocCommentClaims();
+      const chat = seedLiveChatSession();
+      await pollWatchedDocComments(APP, { list });
+      await pollWatchedDocComments(APP, { list });
+      expect(chat.session.docCommentTargets?.r2?.fileToken).toBe(fileToken);
+      expect(read().dispatchCount).toBe(1);
+      expect(read().pendingDocCommentDeliveries).toBeUndefined();
+      if (mode !== 'mention-only') expect(read().pollCursorReplyId).toBe('r2');
+      expect(read().sessionId).toBeUndefined();
+    } finally {
+      removeDocSubscription(config.session.dataDir, APP, fileToken);
+    }
+  });
+
   it('retries persisted WS delivery across rounds using the latest explicit binding', async () => {
     const fileToken = `doc-pending-ws-${Date.now()}`;
     const sub = docSub(fileToken);

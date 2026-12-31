@@ -202,6 +202,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     regularGroupReplyMode: body.regularGroupReplyMode,
     regularGroupMentionMode: body.regularGroupMentionMode,
     docSubscribeDefaultMode: body.docSubscribeDefaultMode,
+    docCommentDefaultChatId: body.docCommentDefaultChatId ?? '',
   };
 
   if (submittedPatch) {

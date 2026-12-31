@@ -148,6 +148,7 @@ import { botEnvLayer } from './core/session-env.js';
 import { normalizeDispatchLaunchPolicy } from './core/dispatch-launch-contract.js';
 import { normalizeEnvPolicy, type EnvPolicy } from './core/env-policy.js';
 import { parseDocCommentEditPolicy, type DocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
+import { normalizeDocCommentDefaultChatId } from './core/doc-comment-routing.js';
 import { normalizeCredentialsSourceDir } from './services/cli-credential-source.js';
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
@@ -3276,6 +3277,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 单条订阅的触发范围之后可在 dashboard 逐文档改（doc-subscriptions 表）。
    */
   docSubscribeDefaultMode?: 'mention-only' | 'all';
+  /**
+   * 文档评论的默认会话：未单独订阅的文档里有人 @ 本 bot 时，评论默认交给这个群
+   * （chat_id，oc_…）的已有群会话回答。群会话不可用时保留评论，待会话就绪后重试。
+   * 不设时保持原行为：auto-sub 绑 `doc:<fileToken>:watch`，按需创建文档会话。
+   */
+  docCommentDefaultChatId?: string;
   /**
    * 文档 → 本地仓库/目录映射。当文档评论触发且无活跃 session 时，auto-create
    * session 会按 fileToken 查此表确定 agent 的 workingDir。
@@ -6586,6 +6593,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,
+      docCommentDefaultChatId: normalizeDocCommentDefaultChatId(entry.docCommentDefaultChatId),
       // 文档 → 本地仓库映射。file_token → 绝对路径。
       docRepoMap: entry.docRepoMap && typeof entry.docRepoMap === 'object' && !Array.isArray(entry.docRepoMap)
         ? Object.fromEntries(

@@ -1839,6 +1839,7 @@ import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent
 import { buildReactionRoutingContext, buildReactionSyntheticMessage, handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
+import { isDefaultChatWatch } from './core/doc-comment-routing.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, canBotEditDoc, canUserEditDoc, canUserEditDocAsActor, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
 import { classifyLarkError } from './im/lark/error-classify.js';
 import { closeSessionsInGoneChat, closeSessionsInGoneChatsOnStartup } from './core/dismiss-command.js';
@@ -3259,6 +3260,7 @@ interface DocBindingPersistenceDeps {
 
 function sameDocBindingRoute(a: DocSubscription, b: DocSubscription): boolean {
   return a.sessionAnchor === b.sessionAnchor
+    && a.routeKind === b.routeKind
     && a.sessionId === b.sessionId
     && a.scope === b.scope
     && a.chatId === b.chatId;
@@ -44482,6 +44484,11 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         ? activeSessions.get(sessionKey(docThreadAnchor, larkAppId))
         : resolveBoundDocSession(sub, larkAppId);
       if (ds && !ownsCurrentRoute(ds, larkAppId)) ds = undefined;
+      // A document author cannot open a real group session. Keep the WS pending
+      // entry or poll cursor retryable instead of permanently rebinding to doc:.
+      if (isDefaultChatWatch(sub) && (ds?.scope !== 'chat' || ds.chatType !== 'group' || ds.chatId !== sub.chatId)) {
+        throw new DocCommentDeferredError(`waiting for group session ${sub.chatId.slice(0, 12)}`);
+      }
       if (!ds) {
         logger.info(`[doc-comment] no active session for anchor=${(docThreadAnchor ?? sub.sessionAnchor).slice(0, 12)}; auto-creating for file=${sub.fileToken.slice(0, 12)}`);
         ds = await autoCreateDocSession(sub, larkAppId, ctx);
