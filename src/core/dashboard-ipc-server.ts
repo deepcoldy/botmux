@@ -1,6 +1,7 @@
 import {
   NATIVE_WAKE_ATTEMPT_WINDOW_MS,
   NATIVE_WAKE_CLAIM_RETRY_MS,
+  NATIVE_WAKE_PEER_CLAIM_MS,
   NATIVE_WAKE_SYNC_WAIT_MS,
 } from '../services/claude-native-wake.js';
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
@@ -5122,15 +5123,17 @@ async function ownerlessNativeWakeProven(
   if (remainingMs <= 0) return { state: 'unconfirmed' };
   if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
   if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
-  const waitMs = Math.min(remainingMs, NATIVE_WAKE_SYNC_WAIT_MS);
+  // A retry uses a new socket and may queue another full scan. Keep the
+  // original request open when the hook reserved a peer scan; older clients
+  // still receive their short retryable response.
+  const waitMs = remainingMs > NATIVE_WAKE_CLAIM_RETRY_MS
+    ? remainingMs : Math.min(remainingMs, NATIVE_WAKE_SYNC_WAIT_MS);
   let peerResolveDetail: string | undefined;
   let proofRefusal: string | undefined;
   let window: ReturnType<typeof setTimeout> | undefined;
   try {
     const peer = await Promise.race([
-      // Keep the shared scan's own budget: coalesced current-actor requests must
-      // not inherit this hook's shorter deadline. This outer wait is one
-      // synchronous admission window inside the hook's absolute retry deadline.
+      // Never change the shared scan budget for coalesced current-actor requests.
       resolveLoopbackPeerProcesses({
         remoteAddress: req.socket.remoteAddress,
         remotePort: req.socket.remotePort,
@@ -5239,6 +5242,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const at = Date.now();
   const requestDs = findNativeWakeSession(params.sessionId);
   const requestTurnEpoch = managedTurnEpochValue(requestDs);
+  const requestWorker = requestDs?.worker;
+  const requestGeneration = requestDs?.workerGeneration;
   const body = await readJsonBody<{
     fingerprint?: unknown;
     prefix?: unknown;
@@ -5267,10 +5272,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // fall through to the ordinary claim/pop path and consume an IM envelope.
   const nativeWakeRequested = Object.prototype.hasOwnProperty.call(body, 'nativeWakeTaskIds');
   const wakeTasks = nativeWakeRequested ? nativeWakeTaskIds(body.nativeWakeTaskIds) : undefined;
+  const needsPeerProof = nativeWakeRequested && !isTrustedHostIpcRequest(req)
+    && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId;
+  const validWakeId = typeof body.nativeWakeRequestId === 'string' && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId);
+  const claimBudgetMs = needsPeerProof && validWakeId ? NATIVE_WAKE_PEER_CLAIM_MS : NATIVE_WAKE_CLAIM_RETRY_MS;
   const hasNativeWakeDeadlineAt = Object.prototype.hasOwnProperty.call(body, 'nativeWakeDeadlineAt');
   const clientDeadlineAt = typeof body.nativeWakeDeadlineAt === 'number'
     && Number.isSafeInteger(body.nativeWakeDeadlineAt)
-    && body.nativeWakeDeadlineAt <= at + NATIVE_WAKE_CLAIM_RETRY_MS
+    && body.nativeWakeDeadlineAt <= at + claimBudgetMs
     ? body.nativeWakeDeadlineAt : undefined;
   const fingerprint = typeof body?.fingerprint === 'string' ? body.fingerprint : '';
   const fingerprintValid = /^[a-f0-9]{64}$/.test(fingerprint);
@@ -5287,8 +5296,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     || (hasNativeWakeDeadlineAt && clientDeadlineAt === undefined)
     || !prefix?.startsWith('<task-notification>') || ds?.session.cliId !== 'claude-code');
   // Do not spend a host-wide process scan on malformed unauthenticated input.
-  const ownerlessCandidate = nativeWakeRequested && !invalidNativeWake && fingerprintValid
-    && !isTrustedHostIpcRequest(req) && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId;
+  const ownerlessCandidate = needsPeerProof && !invalidNativeWake && fingerprintValid;
   // Unknown fields are ignored by old workers. Without an explicit fence
   // capability, fail before send rather than reopening the original authority bug.
   if (ownerlessCandidate && (ds !== requestDs || ds.localProcessAttestation?.nativeWakeOwnerlessFence !== true)) {
@@ -5296,7 +5304,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   }
   pruneNativeWakeAttempts(Date.now());
   let ownerlessAdmissionEpoch = requestTurnEpoch;
-  if (ownerlessCandidate && typeof body.nativeWakeRequestId === 'string' && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)) {
+  if (ownerlessCandidate && validWakeId) {
     const key = `${params.sessionId}:${body.nativeWakeRequestId}`;
     const first = nativeWakeOwnerlessAdmissionEpochs.get(key);
     if (first) ownerlessAdmissionEpoch = first.epoch;
@@ -5312,6 +5320,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     return blockedNativeWake('native_wake_owner_changed');
   }
   const ownerlessAdmission = ownerlessProof?.state === 'proven' ? ownerlessProof : null;
+  if (ownerlessAdmission && (ownerlessAdmission.worker !== requestWorker
+    || ownerlessAdmission.generation !== requestGeneration || req.socket.destroyed)) {
+    return blockedNativeWake('native_wake_worker_unavailable');
+  }
   if (!ownerlessAdmission) {
     const auth = sessionCliIpcAuth(req, ds, params.sessionId, body, { allowReceiver: true });
     if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
@@ -5379,7 +5391,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         ...payloadIdentity,
         // A legacy hook has no retry after its first 503. All of its work
         // expires after that response window instead of running after exit 2.
-        deadlineAt: clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS,
+        deadlineAt: Math.min(clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS),
       }, {
         type: 'prompt_submitted', at, fingerprint, ...(prefix ? { prefix } : {}),
         nativeWake: {
@@ -5401,8 +5413,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (attempt.ownerlessAdmission && hasManagedTurnOriginPending(attempt.session)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
+    // Keep the already-proven socket for the ACK as well: a second 15s
+    // process scan would outlive the hook after a slow first pass.
+    const waitForAckMs = ownerlessAdmission && clientDeadlineAt && clientDeadlineAt > at + NATIVE_WAKE_CLAIM_RETRY_MS
+      ? NATIVE_WAKE_CLAIM_RETRY_MS : NATIVE_WAKE_SYNC_WAIT_MS;
     const outcome = await awaitNativeWakeOutcome(
-      attempt, Math.max(0, Math.min(NATIVE_WAKE_SYNC_WAIT_MS, attempt.deadlineAt - Date.now())));
+      attempt, Math.max(0, Math.min(waitForAckMs, attempt.deadlineAt - Date.now())));
     const attemptDs = attempt.session;
     const currentWorker = (): boolean => isCurrentNativeWakeWorker(attempt);
     // A turn can begin during the worker wait. Check the attempt, not the HTTP

@@ -11,7 +11,7 @@ import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { BackgroundTurnAuthorityHold } from '../src/core/background-turn-authority.js';
 import * as attestation from '../src/core/current-actor-attestation.js';
 import { resetOriginAuthRefusalLogCache, setIpcAuthSecret, startIpcServer } from '../src/core/dashboard-ipc-server.js';
-import { readProcStart } from '../src/core/loopback-peer-process.js';
+import { PEER_SCAN_BUDGET_MS, readProcStart } from '../src/core/loopback-peer-process.js';
 import { beginManagedTurnOriginPending, noteManagedTurnPublication, settleManagedTurnOriginPending } from '../src/core/managed-turn-epoch.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { NATIVE_WAKE_CLAIM_RETRY_MS, NATIVE_WAKE_SYNC_WAIT_MS } from '../src/services/claude-native-wake.js';
@@ -407,6 +407,70 @@ it('holds a deferred publication through replay and lets the stable retry procee
   settleManagedTurnOriginPending(ds, deferred);
   expect(await claim(true, { requestId, deadlineAt })).toEqual({ status: 200, body: { ok: true } });
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+function delayPeerLookup(scanMs: number): Promise<void> {
+  memberOfSession(true);
+  vi.useFakeTimers();
+  const lookup = Promise.withResolvers<void>();
+  vi.mocked(attestation.resolveLoopbackPeerProcesses).mockImplementation(async () => {
+    lookup.resolve();
+    await new Promise(resolve => setTimeout(resolve, scanMs));
+    return { ok: true, peer: { pid: 4242 } } as any;
+  });
+  return lookup.promise;
+}
+
+it.each([8_000, PEER_SCAN_BUDGET_MS])('holds the same socket through a %dms scan and a delayed ACK', async scanMs => {
+  const lookup = delayPeerLookup(scanMs);
+  const requestId = newWakeRequestId();
+  const deadlineAt = Date.now() + PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS;
+  send.mockImplementation(() => {
+    setTimeout(() => worker.emit('message', {
+      type: 'prompt_submitted_processed', requestId, disposition: 'ordinary',
+    }), 2 * NATIVE_WAKE_SYNC_WAIT_MS);
+  });
+  const pending = claim(true, { requestId, deadlineAt });
+  await Promise.race([lookup, pending]);
+  await vi.advanceTimersByTimeAsync(scanMs - 1);
+  expect(send).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1 + 2 * NATIVE_WAKE_SYNC_WAIT_MS);
+  expect(await pending).toEqual({ status: 200, body: { ok: true } });
+  expect(attestation.resolveLoopbackPeerProcesses).toHaveBeenCalledTimes(1);
+  expect(attestation.attestSessionProcessLoopbackPeer).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0]![0].nativeWake).toMatchObject({ requestId, ownerlessAdmission: true });
+});
+
+it.each(['generation', 'live turn'] as const)('refuses a changed %s during a long peer scan', async change => {
+  const lookup = delayPeerLookup(PEER_SCAN_BUDGET_MS);
+  const deadlineAt = Date.now() + PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const pending = claim(true, { requestId: newWakeRequestId(), deadlineAt });
+  await Promise.race([lookup, pending]);
+  await vi.advanceTimersByTimeAsync(PEER_SCAN_BUDGET_MS - 1);
+  if (change === 'generation') {
+    ds.workerGeneration++;
+    ds.localProcessAttestation.workerGeneration = ds.workerGeneration;
+  } else {
+    publishLiveTurn();
+    ds.managedTurnOrigin = undefined;
+  }
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await pending).toMatchObject({ status: 503, body: {
+    error: change === 'generation' ? 'native_wake_worker_unavailable' : 'native_wake_owner_changed',
+  } });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('does not send a wake when the peer scan outlives the full hook deadline', async () => {
+  const budget = PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const lookup = delayPeerLookup(budget + 1);
+  const pending = claim(true, { requestId: newWakeRequestId(), deadlineAt: Date.now() + budget });
+  await Promise.race([lookup, pending]);
+  await vi.advanceTimersByTimeAsync(budget);
+  expect(await pending).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(send).not.toHaveBeenCalled();
 });
 
 it('returns a retryable peer refusal instead of creating an expired attempt after a slow proof', async () => {

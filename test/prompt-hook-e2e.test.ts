@@ -47,7 +47,8 @@ import {
 } from '../src/adapters/hook-installer.js';
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import { sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
-import { CLAUDE_NATIVE_WAKE_MARKER } from '../src/services/claude-native-wake.js';
+import { CLAUDE_NATIVE_WAKE_MARKER, NATIVE_WAKE_ATTEMPT_WINDOW_MS, NATIVE_WAKE_CLAIM_RETRY_MS } from '../src/services/claude-native-wake.js';
+import { PEER_SCAN_BUDGET_MS } from '../src/core/loopback-peer-budget.js';
 import { prepareCliPluginGeneration } from '../src/core/plugins/cli-generation.js';
 import { installLocalSkill } from '../src/services/skill-registry-store.js';
 import { createLinkRefRuntime } from '../src/services/link-ref-runtime.js';
@@ -506,7 +507,10 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
   });
 
-  it.each(PROMPT_HOOK_ENTRIES)('retries an unconfirmed native wake with the same request id via $name', async ({ entry }) => {
+  it.each([
+    ...PROMPT_HOOK_ENTRIES.map(hook => ({ ...hook, isolated: false })),
+    { name: 'isolated CLI without a live turn', entry: CLI_ENTRY, isolated: true },
+  ])('retries an unconfirmed native wake with the same request id via $name', async ({ entry, isolated }) => {
     const sessionId = 'e2e-native-retry-request-id';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
     const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
@@ -529,8 +533,11 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     try {
+      const relayDir = isolated ? join(rootDir, 'empty-relay') : undefined;
+      if (relayDir) mkdirSync(relayDir);
+      const started = Date.now();
       const result = await runUserPromptHook({
-        homeDir, dataDir, sessionId,
+        homeDir, dataDir, sessionId, relayDir,
         ipcPort: (server.address() as { port: number }).port,
         prompt, promptId, nativeWakePromptId: promptId, entry,
       });
@@ -543,6 +550,11 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       const firstDeadlineAt = requests[0]?.nativeWakeDeadlineAt;
       expect(Number.isSafeInteger(firstDeadlineAt)).toBe(true);
       expect(requests[1]?.nativeWakeDeadlineAt).toBe(firstDeadlineAt);
+      if (isolated) {
+        expect(Number(firstDeadlineAt) - started).toBeGreaterThan(PEER_SCAN_BUDGET_MS + NATIVE_WAKE_ATTEMPT_WINDOW_MS);
+      } else {
+        expect(Number(firstDeadlineAt)).toBeLessThanOrEqual(Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS);
+      }
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
