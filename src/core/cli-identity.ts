@@ -913,6 +913,15 @@ const BYTEDCLI_ROOT_OPTIONS_WITH_VALUE = [
   '--http-print', '--http-header', '--http-trace-file', '--http-body-limit', '--http-timeout-ms',
   '--http-retry-count', '--http-retry-base-delay-ms', '--http-retry-max-delay-ms',
 ] as const;
+/** Additional value-taking options the argv scan recognizes outside the root list. */
+const BYTEDCLI_ROOT_EXTRA_VALUE_OPTIONS = ['--tenant', '--session-id', '--session-method'] as const;
+/** Global boolean flags (and the short clusters the scan accepts) that may sit
+ *  between a command word and its subcommand. */
+const BYTEDCLI_ROOT_BOOLEAN_OPTIONS = [
+  '-h', '--help', '-V', '--version', '-d', '--debug', '-j', '--json', '-json',
+  '-v', '--verbose', '--nomask', '--yes', '--color', '--no-color', '--tls1.2',
+  '--http-debug', '--no-auto-upgrade', '--all-help', '--session',
+] as const;
 /** Commands that never send the ByteCloud JWT to the site's partition: Codebase
  *  authenticates with the Codebase JWT, Meego with the person's Meego login,
  *  help with nothing. A site set for the whole session (BYTEDCLI_CLOUD_SITE)
@@ -989,11 +998,42 @@ function bytedcliSiteTrim(siteVar: string): string[] {
  * command. A subcommand's own --site is still used for token overrides below. */
 function bytedcliGlobalSite(): string[] {
   const rootValueOptions = BYTEDCLI_ROOT_OPTIONS_WITH_VALUE.filter(option => option !== '--site' && option !== '--cloud-site');
+  const tccValueOptions = [...BYTEDCLI_ROOT_OPTIONS_WITH_VALUE, ...BYTEDCLI_ROOT_EXTRA_VALUE_OPTIONS];
+  const tccBooleanPattern = [...BYTEDCLI_ROOT_BOOLEAN_OPTIONS, '-[dhjvV][dhjvV]*'].join('|');
   return [
     // The global site: the last --site among the root options, which end at
     // the first command the way bytedcli's getFirstCommandArgIndex finds it.
     // Inspect the command path in a function so shifting root options cannot
     // change the argv eventually passed to the real CLI.
+    //
+    // `bits` may be followed by global options (e.g. `bits --json develop
+    // import-tcc-configs`), so the TCC path is matched after skipping options
+    // by known arity. An option whose arity is unknown fails closed: its value
+    // could otherwise be mistaken for a command operand.
+    '__botmux_tcc_path() {',
+    '  __botmux_tcc_op=0',
+    '  while [ "$#" -gt 0 ]; do',
+    '    __botmux_tcc_t=$1; shift',
+    '    case "$__botmux_tcc_t" in',
+    '      --) return 1 ;;',
+    '      --auth-site|--auth-site=*) __botmux_auth_site=1 ;;',
+    '      --*=*) continue ;;',
+    `      ${tccValueOptions.join('|')}) if [ "$#" -gt 0 ]; then shift; fi; continue ;;`,
+    `      ${tccBooleanPattern}) continue ;;`,
+    '      -*) return 1 ;;',
+    '      *)',
+    '        __botmux_tcc_op=$((__botmux_tcc_op + 1))',
+    '        if [ "$__botmux_tcc_op" = 1 ]; then',
+    '          [ "$__botmux_tcc_t" = develop ] || return 1',
+    '        elif [ "$__botmux_tcc_op" = 2 ]; then',
+    '          [ "$__botmux_tcc_t" = import-tcc-configs ] && return 0',
+    '          return 1',
+    '        fi',
+    '        ;;',
+    '    esac',
+    '  done',
+    '  return 1',
+    '}',
     '__botmux_global_site() {',
     '  __botmux_gsite=; __botmux_tcc_cn=; __botmux_auth_site=',
     '  __botmux_next=',
@@ -1012,9 +1052,9 @@ function bytedcliGlobalSite(): string[] {
     `      ${rootValueOptions.filter(option => option !== '--auth-site').join('|')}) __botmux_skip=1 ;;`,
     '      -*) ;;',
     // The Bits TCC import APIs explicitly use authSite=cn independently of
-    // the destination. Match only this exact path, never a flag value.
+    // the destination. Match only this exact operand path, never a flag value.
     '      bits)',
-    '        if [ "$1" = develop ] && [ "$2" = import-tcc-configs ] && [ -z "$__botmux_auth_site$__botmux_sc_unknown$__botmux_sc_help" ]; then __botmux_tcc_cn=1; fi',
+    '        if [ -z "$__botmux_sc_unknown$__botmux_sc_help" ] && __botmux_tcc_path "$@" && [ -z "$__botmux_auth_site" ]; then __botmux_tcc_cn=1; fi',
     '        break ;;',
     '      *) break ;;',
     '    esac',

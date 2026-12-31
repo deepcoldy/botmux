@@ -246,10 +246,23 @@ describe('local authorization (this machine mints from the sender\'s login)', ()
     if (storageModel === 'proven') expect(resolverArgs()).toBe('bytedcli --region i18n\nbytedcli --region cn');
     expect(bytedcli('-j', '--cloud-site=ROW', ...command)).toMatchObject({ status: 0, jwt: cn });
     expect(bytedcliWithEnv({ BYTEDCLI_CLOUD_SITE: 'i18n-tt' }, ...command)).toMatchObject({ status: 0, jwt: cn });
+    // Global options may sit between the command words (bytedcli 0.223 accepts
+    // `bits --json develop import-tcc-configs`); skip them by known arity.
+    for (const args of [
+      ['bits', '--json', 'develop', 'import-tcc-configs', '--dev-id', '123'],
+      ['bits', '-j', 'develop', 'import-tcc-configs', '--dev-id', '123'],
+      ['bits', '--debug', 'develop', 'import-tcc-configs', '--dev-id', '123'],
+      ['bits', '--site', 'i18n-tt', 'develop', 'import-tcc-configs', '--dev-id', '123'],
+      ['bits', 'develop', '--json', 'import-tcc-configs', '--dev-id', '123'],
+    ]) expect(bytedcli('--site', 'i18n-tt', ...args)).toMatchObject({ status: 0, jwt: cn });
     for (const args of [
       ['bits', 'develop', 'list'], ['bits', 'develop', '--', 'import-tcc-configs'],
       ['--jq', 'bits', 'develop', 'import-tcc-configs'], ['aa', ...command],
       ['--auth-site', 'cn', ...command], ['--bogus', ...command],
+      // Post-`bits` unknown option arity is unknowable: fail closed rather than
+      // mistaking its value for a subcommand operand.
+      ['bits', '--bogus', 'develop', 'import-tcc-configs'],
+      ['bits', '--auth-site', 'cn', 'develop', 'import-tcc-configs'],
     ]) expect(bytedcli('--site', 'i18n-tt', ...args)).toMatchObject({ status: 0, jwt: row });
 
     localJwts.set(BOB, { cloudJwt: jwt('cn', 'bob') });
