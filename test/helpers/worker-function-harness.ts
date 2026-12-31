@@ -174,7 +174,7 @@ import {
 } from '../../src/adapters/cli/atomcode.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
-import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
+import { CODEX_MODEL_POLICY_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
 import { CodexAppEngineRootWaitCancelled } from '../../src/services/codex-app-engine-identity.js';
 import { antigravitySupersededHostDeferIndex, attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, parseTrailingBridgeNeedsInput, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
@@ -1118,6 +1118,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'isModelRemovalAbort') return isModelRemovalAbort;
     if (key === 'shouldInterruptRemovedModel') return shouldInterruptRemovedModel;
     if (key === 'modelRemovalReceiptKey') return modelRemovalReceiptKey;
+    if (key === 'CODEX_MODEL_POLICY_ERROR_CODE') return CODEX_MODEL_POLICY_ERROR_CODE;
     if (key === 'CODEX_MODEL_UNAVAILABLE_ERROR_CODE') return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
     // PR #4845's Codex App 429 classification references the rate-limit code
     // inside the extracted marker; the control line's cancel path also evaluates
