@@ -115,6 +115,62 @@ describe('trackOpeningRoute', () => {
     expect(ds.initialStartPending).toBe(false);
   });
 
+  it('commits, defers, or restores a failed opening at the replacement admission boundary', () => {
+    const ds = openingSession();
+    ds.pendingPrompt = 'original';
+    ds.pendingCodexAppText = 'original-app';
+    ds.scheduledStagedInput = { content: 'original-structured' } as any;
+    const route = trackOpeningRoute(ds);
+    expect(() => route.fork(() => { throw new Error('spawn failed'); })).toThrow('spawn failed');
+    route.failFork();
+
+    const returned = releaseFailedOpeningOnInput(ds)!;
+    expect(ds.pendingPrompt).toBeUndefined();
+    returned.settle();
+    expect(ds.pendingPrompt).toBe('original');
+    expect(ds.pendingCodexAppText).toBe('original-app');
+    expect(ds.scheduledStagedInput).toEqual({ content: 'original-structured' });
+    expect(ds.initialStartPending).toBe(true);
+
+    const deferred = releaseFailedOpeningOnInput(ds)!;
+    deferred.defer();
+    deferred.settle();
+    expect(ds.pendingPrompt).toBeUndefined();
+    deferred.rollback();
+    expect(ds.pendingPrompt).toBe('original');
+
+    const committed = releaseFailedOpeningOnInput(ds)!;
+    committed.commit();
+    committed.rollback();
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.scheduledStagedInput).toBeUndefined();
+  });
+
+  it('does not restore an opening over another overlapping admitted replacement', () => {
+    const ds = openingSession();
+    ds.pendingPrompt = 'original';
+    ds.scheduledStagedInput = { content: 'original-structured' } as any;
+    const route = trackOpeningRoute(ds);
+    expect(() => route.fork(() => { throw new Error('spawn failed'); })).toThrow('spawn failed');
+    route.failFork();
+
+    const first = releaseFailedOpeningOnInput(ds)!;
+    const second = releaseFailedOpeningOnInput(ds)!;
+    first.settle();
+    expect(ds.pendingPrompt).toBeUndefined();
+    second.settle();
+    expect(ds.pendingPrompt).toBe('original');
+    expect(ds.scheduledStagedInput).toEqual({ content: 'original-structured' });
+
+    const failed = releaseFailedOpeningOnInput(ds)!;
+    const admitted = releaseFailedOpeningOnInput(ds)!;
+    failed.settle();
+    admitted.commit();
+    failed.rollback();
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.scheduledStagedInput).toBeUndefined();
+  });
+
   it('keeps a tokened head in charge on synchronous failure', () => {
     const ds = openingSession();
     const route = trackOpeningRoute(ds);

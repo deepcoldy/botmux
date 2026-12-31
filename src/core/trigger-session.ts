@@ -53,7 +53,7 @@ import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
-import { hasOnlyInFlightOpeningAdmission, releaseFailedOpeningOnInput, trackOpeningRoute } from './opening-route.js';
+import { hasOnlyInFlightOpeningAdmission, releaseFailedOpeningOnInput, trackOpeningRoute, type FailedOpeningRelease } from './opening-route.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -2127,6 +2127,19 @@ async function dispatchSessionTurn(
     }
   };
   const deliverToExisting = async (target: DaemonSession): Promise<TriggerResponse> => {
+    let release: FailedOpeningRelease | undefined;
+    try {
+      return await deliverToExistingWithRelease(target,
+        () => release ??= releaseFailedOpeningOnInput(target), () => release);
+    } finally {
+      release?.settle();
+    }
+  };
+  const deliverToExistingWithRelease = async (
+    target: DaemonSession,
+    acquireFailedOpeningRelease: () => FailedOpeningRelease | undefined,
+    currentFailedOpeningRelease: () => FailedOpeningRelease | undefined,
+  ): Promise<TriggerResponse> => {
     if (envDigest !== target.session.triggerEnvDigest
       || (triggerEnv !== undefined && (!isHttpVirtualSession(target.chatId) || target.larkAppId !== larkAppId))) {
       return { ok: false, triggerId, errorCode: 'trigger_env_mismatch', error: 'Send the original environment overrides or start a new session' };
@@ -2165,7 +2178,7 @@ async function dispatchSessionTurn(
           error: `active session ownership changed before dispatch: ${target.session.sessionId}`,
         };
       }
-      releaseFailedOpeningOnInput(target);
+      acquireFailedOpeningRelease();
       const live = !!target.worker && !target.worker.killed;
       // An HTTP sibling keeps the historical independent-dispatch contract while
       // the opening's own fork is still in flight. Every follower/ACK owner and
@@ -2322,12 +2335,29 @@ async function dispatchSessionTurn(
       options: ForkWorkerOptions = {},
     ): void => {
       const turn = noteTriggerForkTurnStarted(target, triggerId, () => sessionStore.updateSession(target.session));
-      observeForkAdmission(options, admission => turn.onForkAdmission(admission));
-      try { turn.markForkReturned(forkWorker(target, payload, init, options)); }
-      finally { turn.releaseIdleCompactArmIfUnadmitted(); }
+      const release = currentFailedOpeningRelease();
+      observeForkAdmission(options, admission => {
+        turn.onForkAdmission(admission);
+        if (admission === 'rejected') release?.rollback();
+        else release?.commit();
+      });
+      try {
+        const accepted = forkWorker(target, payload, init, options);
+        turn.markForkReturned(accepted);
+        if (accepted) release?.defer();
+        else release?.rollback();
+      } catch (error) {
+        release?.rollback();
+        throw error;
+      } finally {
+        turn.releaseIdleCompactArmIfUnadmitted();
+      }
     };
     const recordAcceptedInput = (): void => {
-      if (workerIsLive) noteLiveTurnForIdleCompact();
+      if (workerIsLive) {
+        currentFailedOpeningRelease()?.commit();
+        noteLiveTurnForIdleCompact();
+      }
       // Registration and accepted-input publication can cross a millisecond
       // boundary. Reuse the exact per-turn timestamp that the excluded-terminal
       // hold will read, so this round cannot stay pending behind its own later
@@ -3305,6 +3335,7 @@ async function dispatchSessionTurn(
   rememberInput(newDs, prompt, promptInput);
 
   const openingRoute = trackOpeningRoute(newDs);
+  const failedForkWithFollowers = (): boolean => openingRoute.forkThrew && hasAdmittedFollowers();
   const settleFailedFork = async (err: unknown) => {
     if (!openingRoute.forkThrew) return;
     const { isTerminalMissingWorkingDirError } = await import('./working-dir-recovery.js');
@@ -3418,7 +3449,8 @@ async function dispatchSessionTurn(
       internal?.onLateFinalOutput,
       internal?.onLateFailure,
     );
-    if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
+    if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)
+      && !failedForkWithFollowers()) {
       await abortUnstartedNewSharedSession();
     }
     if (waitDispatchThrew) await settleFailedFork(waitForkError);
@@ -3591,8 +3623,7 @@ async function dispatchSessionTurn(
           logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — lease stays attempting for next-boot reconcile: ${(e as Error).message}`);
         }
       }
-      withdrawSharedTopicSeed();
-      if (!idempotencyKey && !httpVirtual && openingRoute.forkThrew && hasAdmittedFollowers()) {
+      if (!idempotencyKey && !httpVirtual && failedForkWithFollowers()) {
         // This is a shared chat now. Settle just the failed async request,
         // preserving the independently admitted human turns on this session.
         const pending = newDs.asyncTriggerResults?.get(triggerId);
@@ -3601,6 +3632,7 @@ async function dispatchSessionTurn(
         openingRoute.failFork(true);
         if (result) return asyncAdmissionPostResponse(result);
       } else {
+        withdrawSharedTopicSeed();
         try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
       }
       if (idempotencyKey && !terminalDurable) {
@@ -3649,7 +3681,7 @@ async function dispatchSessionTurn(
       releaseInitialReservation();
     }
   } catch (err) {
-    if (sharedTopicRootId || rollbackNewSharedReplyState) {
+    if ((sharedTopicRootId || rollbackNewSharedReplyState) && !failedForkWithFollowers()) {
       await abortUnstartedNewSharedSession();
     }
     await settleFailedFork(err);

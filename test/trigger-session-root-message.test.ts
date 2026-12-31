@@ -148,6 +148,7 @@ vi.mock('../src/im/lark/card-handler.js', () => ({
 }));
 
 import { buildExternalEventTopicMessage, triggerSessionTurn } from '../src/core/trigger-session.js';
+import { trackOpeningRoute } from '../src/core/opening-route.js';
 import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry, LarkTransportDisabledError } from '../src/bot-registry.js';
 import { sessionKey } from '../src/core/types.js';
 import { entryCreationKey } from '../src/core/thread-delivery-key.js';
@@ -1693,6 +1694,46 @@ describe('triggerSessionTurn rootMessageId target', () => {
       mode: 'thread', rootMessageId: 'om_new_topic',
     });
     expect(incumbent.session.replyThreadAliases?.om_new_topic).toBeDefined();
+  });
+
+  describe('failed opening replacement admission', () => {
+    function failedOpening(): DaemonSession {
+      const ds = existingDs({
+        worker: null, hasHistory: false, initialStartPending: true,
+        pendingPrompt: 'ORIGINAL_OPENING', scheduledStagedInput: { content: 'ORIGINAL_STRUCTURED' } as any,
+      });
+      const route = trackOpeningRoute(ds);
+      expect(() => route.fork(() => { throw new Error('original spawn failed'); })).toThrow('original spawn failed');
+      route.failFork();
+      return ds;
+    }
+
+    function sessionsFor(ds: DaemonSession): Map<string, DaemonSession> {
+      return new Map([[sessionKey(ROOT, APP), ds]]);
+    }
+
+    it('restores the old opening when the replacement fork throws before admission', async () => {
+      const ds = failedOpening();
+      mockForkWorker.mockImplementationOnce(() => { throw new Error('replacement spawn failed'); });
+      await expect(triggerSessionTurn(request(), { larkAppId: APP, activeSessions: sessionsFor(ds) }))
+        .rejects.toThrow('replacement spawn failed');
+      expect(ds.pendingPrompt).toBe('ORIGINAL_OPENING');
+      expect(ds.scheduledStagedInput).toEqual({ content: 'ORIGINAL_STRUCTURED' });
+      expect(ds.initialStartPending).toBe(true);
+    });
+
+    it('restores the old opening when a silently preparing replacement is rejected later', async () => {
+      const ds = failedOpening();
+      mockForkWorker.mockImplementationOnce((_target: DaemonSession, _input: unknown, _turn: unknown, options: any) => {
+        queueMicrotask(() => options.onAdmission('rejected'));
+        return true;
+      });
+      const result = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions: sessionsFor(ds) });
+      expect(result).toMatchObject({ ok: true, action: 'queued' });
+      await vi.waitFor(() => expect(ds.pendingPrompt).toBe('ORIGINAL_OPENING'));
+      expect(ds.scheduledStagedInput).toEqual({ content: 'ORIGINAL_STRUCTURED' });
+      expect(ds.initialStartPending).toBe(true);
+    });
   });
 
   describe('shared regular group explicit topicMessage anchoring', () => {

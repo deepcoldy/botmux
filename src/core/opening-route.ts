@@ -32,12 +32,59 @@ export interface OpeningRoute {
   readonly forkThrew: boolean;
 }
 
+export interface FailedOpeningRelease {
+  /** The replacement reached a worker or a durable admission queue. */
+  commit(): void;
+  /** The replacement is still preparing asynchronously; its final callback owns the outcome. */
+  defer(): void;
+  /** The replacement failed before admission: restore the captured failed opening. */
+  rollback(): void;
+  /** Settle a synchronous return without an asynchronous owner. */
+  settle(): void;
+}
+
 // A second start on the same row supersedes any outstanding async observer.
 interface OpeningOwner {
-  releaseOnNextInput?: () => void;
+  releaseOnNextInput?: () => (() => void) | undefined;
   hasOnlyInFlightAdmission?: () => boolean;
 }
 const openingOwners = new WeakMap<DaemonSession, OpeningOwner>();
+
+interface PendingFailedOpeningRelease {
+  active: number;
+  committed: boolean;
+  rolledBack: boolean;
+  restore: () => void;
+}
+const failedOpeningReleases = new WeakMap<DaemonSession, PendingFailedOpeningRelease>();
+
+function acquireFailedOpeningRelease(
+  ds: DaemonSession,
+  shared: PendingFailedOpeningRelease,
+): FailedOpeningRelease {
+  shared.active++;
+  let settled = false;
+  let deferred = false;
+  const settleFailedAttempt = (): void => {
+    if (settled || shared.committed || shared.rolledBack) return;
+    settled = true;
+    shared.active--;
+    if (shared.active > 0) return;
+    shared.rolledBack = true;
+    if (failedOpeningReleases.get(ds) === shared) failedOpeningReleases.delete(ds);
+    shared.restore();
+  };
+  return {
+    commit() {
+      if (shared.committed || shared.rolledBack) return;
+      shared.committed = true;
+      if (failedOpeningReleases.get(ds) === shared) failedOpeningReleases.delete(ds);
+    },
+    defer() { if (!settled) deferred = true; },
+    rollback: settleFailedAttempt,
+    settle() { if (!deferred) settleFailedAttempt(); },
+  };
+}
 
 /** True only while an already-forked opening is awaiting its own final admission
  * and no activation head or follower also owns the route. HTTP existing-turn
@@ -47,12 +94,22 @@ export function hasOnlyInFlightOpeningAdmission(ds: DaemonSession): boolean {
   return openingOwners.get(ds)?.hasOnlyInFlightAdmission?.() === true;
 }
 
-/** Preserve an uncontested pre-accept reservation for its explicit retry.
- * A later, independent input cannot be parked behind a nonexistent worker. */
-export function releaseFailedOpeningOnInput(ds: DaemonSession): void {
+/** Preserve an uncontested pre-accept reservation until a replacement is admitted.
+ * A later, independent input cannot be parked behind a nonexistent worker, but
+ * its preparation failure must not erase the opening it was meant to replace. */
+export function releaseFailedOpeningOnInput(ds: DaemonSession): FailedOpeningRelease | undefined {
+  const pending = failedOpeningReleases.get(ds);
+  if (pending && !pending.committed && !pending.rolledBack) return acquireFailedOpeningRelease(ds, pending);
   if (ds.initialStartPending && !ds.pendingRepo && !ds.initialStartClaimToken
     && !ds.session.queued && !ds.session.queuedActivationPending && !ds.pendingRawInput
-    && (!ds.worker || ds.worker.killed)) openingOwners.get(ds)?.releaseOnNextInput?.();
+    && (!ds.worker || ds.worker.killed)) {
+    const restore = openingOwners.get(ds)?.releaseOnNextInput?.();
+    if (!restore) return undefined;
+    const shared: PendingFailedOpeningRelease = { active: 0, committed: false, rolledBack: false, restore };
+    failedOpeningReleases.set(ds, shared);
+    return acquireFailedOpeningRelease(ds, shared);
+  }
+  return undefined;
 }
 
 export function trackOpeningRoute(ds: DaemonSession): OpeningRoute {
@@ -123,8 +180,13 @@ export function trackOpeningRoute(ds: DaemonSession): OpeningRoute {
       if (!forkThrew || released || !ownsRoute()) return;
       const prompt = ds.pendingPrompt;
       const enqueuedAt = ds.pendingPromptEnqueuedAt;
-      const finish = () => {
-        if (!ownsRoute() || released || ds.pendingPrompt !== prompt || ds.pendingPromptEnqueuedAt !== enqueuedAt) return;
+      const codexAppText = ds.pendingCodexAppText;
+      const codexAppApplicationContext = ds.pendingCodexAppApplicationContext;
+      const codexAppMessageContext = ds.pendingCodexAppMessageContext;
+      const scheduledStagedInput = ds.scheduledStagedInput;
+      const initialStartPending = ds.initialStartPending;
+      const finish = (): (() => void) | undefined => {
+        if (!ownsRoute() || released || ds.pendingPrompt !== prompt || ds.pendingPromptEnqueuedAt !== enqueuedAt) return undefined;
         ds.pendingPrompt = undefined;
         ds.pendingPromptEnqueuedAt = undefined;
         ds.pendingCodexAppText = undefined;
@@ -132,6 +194,18 @@ export function trackOpeningRoute(ds: DaemonSession): OpeningRoute {
         ds.pendingCodexAppMessageContext = undefined;
         ds.scheduledStagedInput = undefined;
         release();
+        return () => {
+          if (ds.session !== session || session.status !== 'active') return;
+          ds.pendingPrompt = prompt;
+          ds.pendingPromptEnqueuedAt = enqueuedAt;
+          ds.pendingCodexAppText = codexAppText;
+          ds.pendingCodexAppApplicationContext = codexAppApplicationContext;
+          ds.pendingCodexAppMessageContext = codexAppMessageContext;
+          ds.scheduledStagedInput = scheduledStagedInput;
+          ds.initialStartPending = initialStartPending;
+          released = false;
+          openingOwners.set(ds, owner);
+        };
       };
       if (terminal || hasFollowers() || session.queuedActivationPending || (ds.worker && !ds.worker.killed)) finish();
       else owner.releaseOnNextInput = finish;

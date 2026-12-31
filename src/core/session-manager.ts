@@ -8332,7 +8332,8 @@ export async function executeScheduledTask(
       }
     }
     if (existing) {
-      releaseFailedOpeningOnInput(existing);
+      const failedOpeningRelease = releaseFailedOpeningOnInput(existing);
+      try {
       const reservedState = existing.pendingRepo
         ? 'pending_repo'
         : existing.pendingRepoCommitInFlight
@@ -8520,6 +8521,7 @@ export async function executeScheduledTask(
               scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
             )) {
               noteTurnDispatched(existing, scheduledTurnId);
+              failedOpeningRelease?.commit();
               settleFollowActiveSession();
               logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
               return 'dispatched';
@@ -8533,10 +8535,18 @@ export async function executeScheduledTask(
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
         try {
-          if (forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId })) {
+          const accepted = forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId }, {
+            onAdmission(value) {
+              if (value === 'rejected') failedOpeningRelease?.rollback();
+              else failedOpeningRelease?.commit();
+            },
+          });
+          if (accepted) {
             noteTurnDispatched(existing, scheduledTurnId);
-          }
+            failedOpeningRelease?.defer();
+          } else failedOpeningRelease?.rollback();
         } catch (err) {
+          failedOpeningRelease?.rollback();
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw err;
         }
@@ -8553,8 +8563,12 @@ export async function executeScheduledTask(
       // fresh-topic collision preserves the occupant and lets the registration
       // CAS below report the loss observably.
       if (isContinuation && isDisposableCommandScratch(existing)) {
+        failedOpeningRelease?.commit();
         await closeSession(existing.session.sessionId);
         if (activeSessions.get(key) === existing) activeSessions.delete(key);
+      }
+      } finally {
+        failedOpeningRelease?.settle();
       }
     }
 

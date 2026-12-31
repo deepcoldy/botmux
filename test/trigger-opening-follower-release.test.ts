@@ -60,6 +60,7 @@ vi.mock('../src/im/lark/client.js', async importOriginal => ({
   isHumanOpenId: vi.fn(async () => true),
   addReaction: vi.fn(async () => 'reaction'),
   removeReaction: vi.fn(async () => {}),
+  deleteMessage: vi.fn(async () => true),
   getChatMode: vi.fn(async () => 'group'),
   getChatModeStrict: vi.fn(async () => 'group'),
   getChatName: vi.fn(async () => null),
@@ -96,8 +97,9 @@ vi.mock('../src/core/protected-http-egress.js', async importOriginal => ({
   resolveProtectedHttpEgressTargets: mocks.resolveEgressTargets,
 }));
 
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { resolveSender } from '../src/im/lark/identity-cache.js';
+import { deleteMessage } from '../src/im/lark/client.js';
 import {
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleNewTopic as handleNewTopic,
@@ -203,6 +205,12 @@ function humanMessage(messageId: string, text: string): any {
 
 function chatCtx(messageId: string): any {
   return { chatId: CHAT, messageId, chatType: 'group', scope: 'chat', anchor: CHAT, larkAppId: APP };
+}
+
+function useSharedGroup(): void {
+  const botConfig = getBot(APP).config as any;
+  botConfig.regularGroupReplyMode = 'shared';
+  delete botConfig.chatReplyMode;
 }
 
 function triggerRequest(options?: TriggerRequest['options']): TriggerRequest {
@@ -477,6 +485,60 @@ describe('messages that arrive before a new session has forked its opening', () 
       expect(ds.initialStartPending).toBe(false);
     });
     await expectFollowersRecover(ds);
+  });
+
+  it('restores a retryable scheduled opening when its replacement fails during preparation', async () => {
+    const opening = runScheduledTask();
+    await reserved.promise;
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('fixture launch failure'); });
+    mayFork.resolve();
+    await expect(opening).rejects.toThrow('fixture launch failure');
+    const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toContain('OPENING');
+    expect(ds.scheduledStagedInput).toBeDefined();
+    vi.mocked(resolveSender).mockImplementationOnce(async () => { throw new Error('replacement sender lookup failed'); });
+    await expect(say('om_failed_replacement', 'RECOVERY_THAT_FAILS')).rejects.toThrow('replacement sender lookup failed');
+    expect(received).toEqual([]);
+    expect(ds.pendingPrompt).toContain('OPENING');
+    expect(ds.scheduledStagedInput).toBeDefined();
+    expect(ds.initialStartPending).toBe(true);
+  });
+
+  const sharedOpenings: Array<[string, () => Promise<unknown>]> = [
+    ['fire-and-forget', () => trigger(undefined, { presentation: { topicMessage: 'SHARED_OPENING' } })],
+    ['asyncReturnSessionId', () => trigger({ asyncReturnSessionId: true }, { presentation: { topicMessage: 'SHARED_OPENING' } })],
+    ['waitForFinalOutput', () => trigger({ waitForFinalOutput: true, timeoutMs: 1000 }, { presentation: { topicMessage: 'SHARED_OPENING' } })],
+  ];
+
+  it.each(sharedOpenings)('%s: a failed shared opening keeps the seed used by its admitted follower', async (_name, startOpening) => {
+    useSharedGroup();
+    const opening = startOpening();
+    await reserved.promise;
+    const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+    await handleThreadReply(humanMessage('om_seed_follower', 'FOLLOWER'), {
+      ...chatCtx('om_seed_follower'), replyRootId: 'om_top',
+    });
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_seed_follower']);
+    expect(ds.currentReplyTarget).toMatchObject({ rootMessageId: 'om_top', turnId: 'om_seed_follower' });
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('shared fixture launch failure'); });
+    mayFork.resolve();
+    const outcome = await opening.catch(error => error);
+    expect(outcome instanceof Error || (outcome as { ok?: boolean })?.ok === false).toBe(true);
+    await vi.waitFor(() => {
+      expect(ds.session.queuedActivationTurnId).toBe('om_seed_follower');
+      expect(ds.initialStartPending).toBe(false);
+    });
+    await handleThreadReply(humanMessage('om_after_shared', 'AFTER_SHARED'), {
+      ...chatCtx('om_after_shared'), replyRootId: 'om_top',
+    });
+    await settleDeferredFollowers(ds, 1);
+    expect(received.find(message => message.type === 'init')?.turnId).toBe('om_seed_follower');
+    expect(deliveredTurns()).toEqual(['om_after_shared']);
+    await settle();
+    expect(activeSessions.get(sessionKey(CHAT, APP))).toBe(ds);
+    expect(ds.currentReplyTarget).toMatchObject({ rootMessageId: 'om_top' });
+    expect(vi.mocked(deleteMessage)).not.toHaveBeenCalledWith(APP, 'om_top');
   });
 
   it.each([['HTTP trigger', () => trigger()], ['scheduled task', runScheduledTask]] as const)(
