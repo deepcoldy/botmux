@@ -1,4 +1,4 @@
-import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
+import { matchesPersonalOwnerColleaguePeer, matchesPersonalPeer } from './personal-substitute-reply-plan.js';
 import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -345,12 +345,17 @@ export function isUnprefixedMentionlessCandidate(
 export function personalSubstituteTrustAdmission(
   config: PersonalSubstituteGlobalConfig,
   trust: { external: boolean },
-  options: { ownerSender: boolean; scene?: 'p2p' | 'group' },
+  options: { ownerSender: boolean; scene?: 'p2p' | 'group'; colleagueAudience?: boolean },
 ): { allow: false } | { allow: true; readOnly: boolean } {
   if (config.allowExternal !== true && trust.external !== false) return { allow: false };
   return {
     allow: true,
-    readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
+    // An owner-authored request in a colleague DM is still owner-authenticated,
+    // but its answer is visible to that colleague. Audience, not sender alone,
+    // therefore pins the turn to the read-only lane even when guests are
+    // otherwise unrestricted.
+    readOnly: options.colleagueAudience === true
+      || trust.external || (!options.ownerSender && config.readOnlyTools !== false),
   };
 }
 
@@ -395,6 +400,25 @@ export interface PersonalSubstituteGateResult {
   promptText?: string;
   customPrompt?: string;
   explicitPrefix: boolean;
+}
+
+/** Host-only native evidence for an owner deliberately invoking the substitute
+ * in an internal colleague DM. Generic bridge wire cannot construct this shape:
+ * its p2pPeer parser requires the sender to be the peer. Requiring the owner's
+ * app-scoped open_id here also keeps alias-only/isSelf-only guesses closed. */
+export function isPersonalSubstituteNativeOwnerColleagueDm(
+  mode: EffectivePersonalSubstituteMode,
+  input: Pick<PersonalSubstituteGateInput, 'chatType' | 'chatId' | 'sender' | 'bridge'>,
+): boolean {
+  const { sender, bridge } = input;
+  const peer = bridge?.p2pPeer;
+  const ownerOpenId = boundOwner(mode.targets);
+  return input.chatType === 'p2p' && bridge?.nativeP2p === true && bridge.chatMode === 'direct'
+    && bridge.external === false && !bridge.ownerSelfChat
+    && sender.senderType === 'user' && sender.isSelf === true
+    && !!ownerOpenId && sender.openId === ownerOpenId
+    && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sender)
+    && matchesPersonalOwnerColleaguePeer(peer, input.chatId, sender.openId, ownerOpenId);
 }
 
 function denied(
@@ -542,13 +566,15 @@ export function evaluatePersonalSubstituteGate(
   // A user/union-only owner may recover open_id only from the canonical owner
   // target that matches every supplied sender ID and the provider-verified peer.
   // Never copy peer.openId directly: guests and contradictory aliases stay closed.
-  const nativePeerSenderOpenId = nativeDirectP2p
+  const nativeOwnerColleagueDm = isPersonalSubstituteNativeOwnerColleagueDm(mode, input);
+  const nativePeerSenderOpenId = nativeOwnerColleagueDm ? senderOpenId : nativeDirectP2p
     ? resolveNativePersonalSubstituteSenderOpenId(mode.targets, sender, peer?.peerOpenId) : senderOpenId;
   if (nativeDirectP2p && (input.bridge?.external !== false || input.bridge.forwarded
       || input.bridge.leadingMention || input.hasAttachments || sender.senderType !== 'user'
-      || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
-      || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== nativePeerSenderOpenId))
-      || !matchesPersonalPeer(peer, input.chatId, nativePeerSenderOpenId, boundOwner(mode.targets), !!selfChat))) {
+      || chatIds.some(id => id !== input.chatId)
+      || (!nativeOwnerColleagueDm && (sender.isSelf !== !!selfChat
+        || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== nativePeerSenderOpenId))
+        || !matchesPersonalPeer(peer, input.chatId, nativePeerSenderOpenId, boundOwner(mode.targets), !!selfChat))))) {
     return denied('sender_ignored');
   }
   if (input.chatType === 'group' && input.bridge && (usesAllInternalGroups(config) || bare)) {

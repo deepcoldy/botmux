@@ -5,7 +5,7 @@ import { config } from '../config.js';
 import { sanitizePersonalAnswer, signedPersonalText } from './personal-substitute-sanitize.js';
 import { personalFlatMarkdown } from './personal-substitute-card.js';
 import { outputDeliveryJournal, type PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
-import { matchesPersonalPeer, personalBridgeAudience, planPersonalReplyForAdmission, samePersonalTarget } from './personal-substitute-reply-plan.js';
+import { matchesPersonalOwnerColleaguePeer, matchesPersonalPeer, personalBridgeAudience, planPersonalReplyForAdmission, samePersonalTarget } from './personal-substitute-reply-plan.js';
 import { getBot, type BotConfig } from '../bot-registry.js';
 import type { GlobalConfig } from '../global-config.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
@@ -182,7 +182,8 @@ function assertOwnerSendEnabled(
       if (source?.nativeP2p && (nativeGroup || source.chatType !== 'p2p' || !source.internal
           || input.ownerPolicy.transport !== personalSubstituteNativeP2pOwnerTransport(personal)
           || !source.replyTarget || chatIds.length !== 1 || boundOwner(targets) !== owner.openId
-          || !matchesPersonalPeer(source.p2pPeer, input.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat))) {
+          || !(matchesPersonalPeer(source.p2pPeer, input.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat)
+            || matchesPersonalOwnerColleaguePeer(source.p2pPeer, input.chatId, source.senderOpenId, owner.openId)))) {
         throw new SubstituteOwnerSendError('not_enabled');
       }
     } else if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {

@@ -9,6 +9,7 @@ import {
 import {
   isActivePersonalSubstitute,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteNativeOwnerSender,
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
@@ -650,7 +651,19 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const trust = personalSubstituteTrustAdmission(
       mode.personalSubstitute,
       { external: message.isExternal },
-      { ownerSender, scene: message.chatType },
+      {
+        ownerSender,
+        scene: message.chatType,
+        colleagueAudience: input.nativeP2p === true && isPersonalSubstituteNativeOwnerColleagueDm(mode, {
+          chatType: message.chatType,
+          chatId: resolvedChatId,
+          sender: sanitizedSender,
+          bridge: {
+            ...bridgeGateEvidence(message, stripped),
+            nativeP2p: true,
+          },
+        }),
+      },
     );
     if (!trust.allow) {
       claim.complete('ignored');
@@ -746,6 +759,9 @@ export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundM
       }),
     },
     __personalSubstituteInbound: true,
+    ...(message.quotedMessage ? {
+      __personalSubstituteQuotedMessage: { ...message.quotedMessage },
+    } : {}),
   };
 }
 

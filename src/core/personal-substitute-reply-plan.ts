@@ -93,7 +93,8 @@ export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source
 }
 
 /** Reused at admission, in a persisted approval, at reaction selection and at
- * the grant/POST boundary. An owner-authored message to a colleague is never inbound. */
+ * the grant/POST boundary. This is the self-chat/peer-authored relation; the
+ * separate owner-colleague relation below never weakens it. */
 export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: string,
   sender: string | undefined, owner: string | undefined, self: boolean,
   audience: { external: boolean; allowExternal?: boolean } = { external: false },
@@ -102,6 +103,20 @@ export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: stri
     && (!audience.external || audience.allowExternal === true) && !!owner
     && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId === sender
     && peer.isOwnerSelfChat === self && self === (owner === sender);
+}
+
+/** Native owner-authored colleague DMs have a different sender/peer relation,
+ * but the same exact-chat and internal-human proof. The sender must be the
+ * canonical owner and the visible audience must be a different human peer. */
+export function matchesPersonalOwnerColleaguePeer(
+  peer: PersonalPeer | undefined,
+  chatId: string,
+  sender: string | undefined,
+  owner: string | undefined,
+): boolean {
+  return !!peer && !!owner && sender === owner && peer.chatId === chatId
+    && peer.isExternal === false && peer.isOwnerSelfChat === false
+    && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId !== owner;
 }
 
 /** Shared by admission, daemon revalidation and the final send. Native

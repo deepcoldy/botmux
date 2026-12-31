@@ -352,10 +352,34 @@ it('requires exact internal human peer proof even when owner_id and the prefix m
     chats = [message('om_peer_' + requests.length, Object.keys(patch).length ? 'ask question' : 'ordinary')];
     await tick();
   }
-  chats = [message('om_outbound', 'ask question', owner.openId)];
-  await tick();
   expect(turns).toEqual([]);
   expect(fixture.post).not.toHaveBeenCalled();
+});
+
+it('delivers an explicitly prefixed owner request to a colleague as a read-only native turn', async () => {
+  peer = 'ou_guest';
+  chats = [message('om_owner_colleague_final', 'ask question', owner.openId)];
+  await tick();
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({
+    messageId: 'om_owner_colleague_final', scope: 'thread', anchor: 'om_owner_colleague_final',
+    substituteTrigger: {
+      sessionLane: 'read-only',
+      ownerPolicy: {
+        personalBridge: {
+          source: {
+            nativeP2p: true, senderOpenId: owner.openId,
+            p2pPeer: { chatId: chat, peerOpenId: peer, isOwnerSelfChat: false, isExternal: false },
+          },
+        },
+      },
+    },
+  });
+  expect(turns[0]!.substituteTrigger?.ownerPolicy?.personalBridge?.source?.ownerSelfChat).toBeUndefined();
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(fixture.post.mock.calls[0][0]).toContain('/messages/om_owner_colleague_final/reply');
+  expect(hasNativeP2pSettlement(app, chat, 'om_sent_1', directory)).toBe(true);
 });
 
 it.each(['plain', 'quote'] as const)('delivers %s on the timeline and refuses a changed frozen target', async mode => {

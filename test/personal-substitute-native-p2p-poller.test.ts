@@ -2154,6 +2154,14 @@ describe('native P2P shared admission', () => {
     };
   }
 
+  function ownerColleagueMessage(id: string, text: string): ImUserBridgeInboundMessage {
+    const { ownerSelfChat: _ownerSelfChat, ...messageWithoutSelfChat } = message(id, text, true);
+    return {
+      ...messageWithoutSelfChat,
+      p2pPeer: { chatId: 'oc_direct', peerOpenId: 'ou_peer', isOwnerSelfChat: false, isExternal: false },
+    };
+  }
+
   it('persists exact non-admission settlements without confusing them with worker admission', () => {
     const dataDir = directory();
     recordNativeP2pSettlement('cli_native', 'oc_direct', 'om_settled', dataDir);
@@ -2217,6 +2225,103 @@ describe('native P2P shared admission', () => {
       ownerPolicy: { personal: true, transport: 'platform' },
       personalEvidence: { bridge: { nativeP2p: true, prefixedRequest: true } },
     });
+  });
+
+  it('admits an explicit owner request in an internal colleague DM only on the isolated read-only lane', async () => {
+    const current = nativeMode({
+      transport: 'platform', nativeP2pEnabled: false,
+      dmTriggerPrefixes: ['/ai'], dmRequirePrefix: false,
+      readOnlyTools: false, effectiveGuestToolPolicy: 'off', dmReplyMode: 'quote',
+    });
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => current,
+      ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    const context = { nativeP2p: true as const, self: OWNER, ownerOutboundEcho: false };
+    await deliver(ownerColleagueMessage('om_owner_colleague_echo', '/ai must not run'), {
+      ...context, ownerOutboundEcho: true,
+    });
+    await deliver(ownerColleagueMessage('om_owner_colleague_plain', 'ordinary owner conversation'), context);
+    const request = ownerColleagueMessage('om_owner_colleague_request', '/ai inspect read-only status');
+    request.parentMessageId = 'om_colleague_context';
+    request.quotedMessage = {
+      messageId: 'om_colleague_context', chatId: 'oc_direct', text: 'quoted colleague context', senderOpenId: 'ou_peer',
+    };
+    await deliver(request, context);
+
+    expect(handleNewTopic).toHaveBeenCalledOnce();
+    const [event, ctx] = handleNewTopic.mock.calls[0];
+    expect(event).toMatchObject({
+      message: { parent_id: 'om_colleague_context' },
+      __personalSubstituteQuotedMessage: {
+        messageId: 'om_colleague_context', chatId: 'oc_direct', text: 'quoted colleague context',
+      },
+    });
+    expect(ctx.substituteTrigger).toMatchObject({
+      promptText: 'inspect read-only status', sessionLane: 'read-only',
+      personalEvidence: {
+        sender: { openId: OWNER.openId, isSelf: true },
+        bridge: {
+          nativeP2p: true, p2pPeer: { peerOpenId: 'ou_peer', isOwnerSelfChat: false },
+          replyPlan: {
+            scope: 'chat', anchor: 'oc_direct',
+            target: { mode: 'quote', rootMessageId: 'om_owner_colleague_request' },
+          },
+        },
+      },
+    });
+    expect(ctx.runtimeRoutingAnchor).toBe('oc_direct::personal-substitute:read-only');
+    expect(ctx.substituteTrigger.personalEvidence.bridge.ownerSelfChat).toBeUndefined();
+
+    const bare = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native', message: ownerColleagueMessage('om_owner_colleague_bare_gate', 'ordinary chat'),
+      mode: current, nativeP2p: true,
+      deps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    expect(bare).toMatchObject({ ok: false, reason: 'prefix_required' });
+
+    const emptyPrefixes = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native', message: ownerColleagueMessage('om_owner_colleague_no_prefixes', '/ai still closed'),
+      mode: nativeMode({ triggerPrefixes: [], dmTriggerPrefixes: [], dmRequirePrefix: false }),
+      nativeP2p: true,
+      deps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    expect(emptyPrefixes).toMatchObject({ ok: false, reason: 'prefix_required' });
+  });
+
+  it.each([
+    { label: 'external peer', patch: { isExternal: true, p2pPeer: { chatId: 'oc_direct', peerOpenId: 'ou_peer', isOwnerSelfChat: false, isExternal: true } } },
+    { label: 'missing peer proof', patch: { p2pPeer: undefined } },
+    { label: 'forwarded', patch: { forwarded: true } },
+    { label: 'attachments', patch: { hasAttachments: true } },
+    { label: 'leading mention', patch: { text: '@Peer /ai request', mentions: [{ name: 'Peer' }] } },
+    { label: 'owner peer without self-chat proof', patch: { p2pPeer: { chatId: 'oc_direct', peerOpenId: OWNER.openId, isOwnerSelfChat: false, isExternal: false } } },
+    { label: 'unverified self flag', patch: { sender: { ...OWNER, openId: 'ou_other', senderType: 'user', isSelf: true } } },
+  ])('keeps an owner-colleague request closed for $label', async ({ patch }) => {
+    const result = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native',
+      message: { ...ownerColleagueMessage('om_owner_colleague_invalid', '/ai request'), ...patch },
+      mode: nativeMode({ allowExternal: true, dmRequirePrefix: false }),
+      nativeP2p: true,
+      deps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it('keeps signed owner answers and known receipts out of the colleague-DM trigger', () => {
+    for (const [id, text, knownEcho] of [
+      ['om_owner_colleague_signed', '/ai answer\n\n本条消息由AI回答', false],
+      ['om_owner_colleague_receipt', '/ai answer', true],
+    ] as const) {
+      const result = admitPersonalSubstituteInboundMessage({
+        larkAppId: 'cli_native', message: ownerColleagueMessage(id, text),
+        mode: nativeMode(), nativeP2p: true,
+        deps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => knownEcho },
+      });
+      expect(result).toMatchObject({ ok: false, reason: knownEcho ? 'outbound_echo' : 'signed_owner_message' });
+    }
   });
 
   it('requires non-empty native DM prefixes for owners and colleagues', async () => {
@@ -2388,6 +2493,153 @@ describe('native P2P shared admission', () => {
       },
     });
     expect(generic).toMatchObject({ ok: false, reason: 'chat_not_allowed' });
+  });
+});
+
+describe('native DM quoted-message context', () => {
+  const ok = (items: unknown[]) => ({ status: 200, json: { code: 0, data: { items, has_more: false } } });
+
+  async function round(
+    store: PersonalSubstituteNativeP2pStore,
+    get: NonNullable<PersonalSubstituteNativeP2pPollerOptions['get']>,
+    deliver: (message: ImUserBridgeInboundMessage) => Promise<void>,
+  ) {
+    const done = deferred<void>();
+    const poller = new PersonalSubstituteNativeP2pPoller({
+      ...optionsFor(store, get, deliver),
+      sleep: (_, signal) => new Promise(resolve => {
+        done.resolve();
+        signal.addEventListener('abort', () => resolve(false), { once: true });
+      }),
+    });
+    poller.start();
+    try { await done.promise; } finally { await poller.stop(); }
+  }
+
+  function storeAtBaseline() {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    store.ensureOwner('cli_native', OWNER.openId, 0, NOW);
+    return store;
+  }
+
+  it('uses a same-page quote without an extra detail request and keeps every read on the user token', async () => {
+    const quoted = rawMessage('om_quoted_page', NOW - 10, 'Issue #6961: https://example.test/read-only');
+    const request = {
+      ...rawMessage('om_owner_quoted_request', NOW + 1, '/ai check whether this is read-only', OWNER.openId),
+      root_id: quoted.message_id,
+      parent_id: quoted.message_id,
+    };
+    const deliver = vi.fn(async () => {});
+    const get = vi.fn(async (urlText: string, options: { headers: { authorization: string } }) => {
+      const url = new URL(urlText);
+      expect(options.headers.authorization).toBe('Bearer fixture-user-token');
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      expect(url.pathname.endsWith('/messages')).toBe(true);
+      return ok([quoted, request]);
+    });
+    await round(storeAtBaseline(), get, deliver);
+
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0][0]).toMatchObject({
+      openMessageId: 'om_owner_quoted_request',
+      parentMessageId: 'om_quoted_page',
+      sender: { openId: OWNER.openId, isSelf: true },
+      p2pPeer: { peerOpenId: 'ou_peer', isOwnerSelfChat: false },
+      quotedMessage: {
+        messageId: 'om_quoted_page', chatId: 'oc_direct',
+        text: 'Issue #6961: https://example.test/read-only', senderOpenId: 'ou_peer',
+      },
+    });
+    expect(get.mock.calls.filter(call => /\/messages\/om_/.test(new URL(call[0]).pathname))).toHaveLength(0);
+  });
+
+  it.each([
+    { label: 'same-chat detail', detailChatId: 'oc_direct', expectContext: true },
+    { label: 'cross-chat detail', detailChatId: 'oc_other', expectContext: false },
+    { label: 'provider refusal', detailChatId: undefined, expectContext: false },
+  ])('bounds one fallback detail read to the source chat: $label', async ({ detailChatId, expectContext }) => {
+    const request = {
+      ...rawMessage('om_detail_quoted_request', NOW + 1, '/ai inspect the quoted context', OWNER.openId),
+      root_id: 'om_quoted_detail', parent_id: 'om_quoted_detail',
+    };
+    const deliver = vi.fn(async () => {});
+    let detailReads = 0;
+    const get = vi.fn(async (urlText: string, options: { headers: { authorization: string } }) => {
+      const url = new URL(urlText);
+      expect(options.headers.authorization).toBe('Bearer fixture-user-token');
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      if (url.pathname.endsWith('/messages/om_quoted_detail')) {
+        detailReads += 1;
+        if (!detailChatId) return { status: 400, json: { code: 230002, data: {} } };
+        return ok([{ ...rawMessage('om_quoted_detail', NOW - 10, 'same-chat quoted body'), chat_id: detailChatId }]);
+      }
+      return ok([request]);
+    });
+    await round(storeAtBaseline(), get, deliver);
+
+    expect(detailReads).toBe(1);
+    expect(deliver).toHaveBeenCalledOnce();
+    const delivered = deliver.mock.calls[0][0];
+    if (expectContext) {
+      expect(delivered.quotedMessage).toMatchObject({
+        messageId: 'om_quoted_detail', chatId: 'oc_direct', text: 'same-chat quoted body',
+      });
+    } else {
+      expect(delivered.quotedMessage).toBeUndefined();
+      expect(JSON.stringify(delivered)).not.toContain('same-chat quoted body');
+    }
+  });
+
+  it.each([
+    { label: 'rate limited', status: 429, code: 99991400 },
+    { label: 'authorization revoked', status: 401, code: 99991672 },
+  ])('settles the current request without a quote, then stops the round on $label and recovers later', async ({ status, code }) => {
+    const first = {
+      ...rawMessage('om_global_quote_first', NOW + 1, '/ai first', OWNER.openId),
+      parent_id: 'om_parent_first',
+    };
+    const second = {
+      ...rawMessage('om_global_quote_second', NOW + 2, '/ai second', OWNER.openId),
+      parent_id: 'om_parent_second',
+    };
+    const store = storeAtBaseline();
+    const deliver = vi.fn(async () => {});
+    const detailReads: string[] = [];
+    let injectGlobalFailure = true;
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      const detailId = url.pathname.match(/\/messages\/(om_parent_(?:first|second))$/)?.[1];
+      if (detailId) {
+        detailReads.push(detailId);
+        if (detailId === 'om_parent_first' && injectGlobalFailure) {
+          return { status, json: { code, data: {} } };
+        }
+        return ok([rawMessage(detailId, NOW - 10, `quoted ${detailId}`)]);
+      }
+      return ok([first, second]);
+    });
+
+    await round(store, get, deliver);
+    expect(detailReads).toEqual(['om_parent_first']);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(deliver.mock.calls[0][0]).toMatchObject({ openMessageId: 'om_global_quote_first' });
+    expect(deliver.mock.calls[0][0].quotedMessage).toBeUndefined();
+    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')).toMatchObject({
+      watermarkMs: NOW + 1, pendingMessageIds: new Set(),
+    });
+    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_global_quote_first')).toBe(true);
+    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_global_quote_second')).toBe(false);
+
+    injectGlobalFailure = false;
+    await round(store, get, deliver);
+    expect(detailReads).toEqual(['om_parent_first', 'om_parent_second']);
+    expect(deliver.mock.calls.map(call => call[0].openMessageId)).toEqual([
+      'om_global_quote_first', 'om_global_quote_second',
+    ]);
+    expect(deliver.mock.calls[1][0].quotedMessage).toMatchObject({
+      messageId: 'om_parent_second', chatId: 'oc_direct', text: 'quoted om_parent_second',
+    });
   });
 });
 
