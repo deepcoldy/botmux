@@ -61,13 +61,23 @@ export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' 
 export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
   const { chatId, messageId, chatType, chatMode, rootMessageId, parentMessageId, threadId } = source;
   const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
-  const topicOpening = chatMode === 'topic' && typeof threadId === 'string' && !!threadId.trim()
-    && rootMessageId === undefined && parentMessageId === undefined && /^om_[\w-]+$/.test(messageId);
+  // Ordinary-group thread roots and topic-group openings are group-scoped.
+  // Generic direct P2P must keep its stricter root evidence contract (see the
+  // native P2P planner and #6924): a bare threadId without root/parent is not
+  // an admitted topic opening.
+  const topicOpening = chatType === 'group'
+    && typeof threadId === 'string' && !!threadId.trim()
+    && parentMessageId === undefined
+    && (rootMessageId === undefined || rootMessageId === messageId)
+    && /^om_[\w-]+$/.test(messageId);
   if (threadId !== undefined && !topicOpening && (!native || !threadId.trim() || native.rootMessageId === messageId
       || parentMessageId === messageId || (config.transport === 'platform' && !/^om_[\w-]+$/.test(native.rootMessageId)))) return;
   // Older topic-group readers may only supply a parent. Keep that anchor
-  // local to topic groups so a timeline quote never becomes a thread.
-  const root = native?.rootMessageId ?? (chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
+  // local to topic groups so a timeline quote never becomes a thread. A native
+  // omt_ root in an ordinary replyMode=thread group is equally message-scoped.
+  const root = native?.rootMessageId ?? (topicOpening
+    ? messageId
+    : chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
   const dm = chatType === 'p2p';
   // Legacy self DMs were plain. Other DMs quoted unless the group preference
   // was thread; an explicit dmReplyMode still takes precedence below.
@@ -99,9 +109,18 @@ export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: stri
 export function planPersonalReplyForAdmission(
   config: PersonalSubstituteGlobalConfig,
   source: PersonalReplyPosition,
-  options: { nativeP2p?: true } = {},
+  options: { nativeP2p?: true; nativeGroup?: true } = {},
 ): PersonalReplyPlan | undefined {
-  if (options.nativeP2p !== true) return planPersonalReply(config, source);
+  if (options.nativeP2p !== true) {
+    const plan = planPersonalReply(config, source);
+    // A native ordinary-group thread reply must be message-scoped from the very
+    // first trigger, before Lark has created/returned omt_. Its later replies can
+    // then resume this exact root instead of opening an isolated second Session.
+    if (options.nativeGroup === true && source.chatType === 'group' && plan?.target.mode === 'thread') {
+      return { ...plan, scope: 'thread', anchor: plan.target.rootMessageId };
+    }
+    return plan;
+  }
   const { chatId, messageId, rootMessageId, parentMessageId, threadId } = source;
   if (source.chatType !== 'p2p' || source.chatMode !== 'direct') return;
   if (threadId !== undefined) {

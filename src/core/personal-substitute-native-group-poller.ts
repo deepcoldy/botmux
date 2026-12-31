@@ -17,6 +17,12 @@ import {
 } from './personal-substitute-native-mentions.js';
 import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
 import { PersonalSubstituteNativeP2pStore as PersonalSubstituteNativeGroupStore } from '../services/personal-substitute-native-p2p-store.js';
+import type {
+  NativeP2pActiveThread,
+  NativeP2pChatMetadata,
+  NativeP2pThreadDiscovery,
+  NativeP2pThreadMetadata,
+} from '../services/personal-substitute-native-p2p-store.js';
 import {
   hasNativeP2pAdmission as hasNativeGroupAdmission,
   hasNativeP2pSettlement as hasNativeGroupSettlement,
@@ -34,6 +40,7 @@ import type {
   ImUserBridgeInboundIdentity,
   ImUserBridgeInboundMessage,
 } from './plugins/im-user-bridge/protocol.js';
+import { isNativeTopicId } from './native-topic-id.js';
 
 const DEFAULT_MIN_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_INTERVAL_MS = 15_000;
@@ -41,6 +48,9 @@ const DEFAULT_MAX_ERROR_BACKOFF_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_RECONCILE_INTERVAL_MS = 1_000;
 const MAX_CHATS_PER_ITERATION = 8;
+const MAX_THREADS_PER_ITERATION = 8;
+const MAX_ACTIVE_THREADS_PER_CHAT = 8;
+const DEFAULT_THREAD_ACTIVE_TTL_MS = 15 * 60_000;
 const MAX_MESSAGE_PAGES_PER_CHAT = 1;
 const MESSAGE_PAGE_SIZE = 10;
 const CHAT_PAGE_SIZE = 20;
@@ -68,6 +78,19 @@ interface NativeGroupChat {
   isExternal: boolean;
 }
 
+export interface PersonalSubstituteNativeGroupThreadHint {
+  chatId: string;
+  /** Direct hint when the restored Session already persisted its native topic id. */
+  threadId?: string;
+  /** A normal-group thread reply may learn omt_ only from the later chat listing. */
+  rootMessageId: string;
+  /** Last durable Session activity; also the first safe cold-start read position. */
+  activeAtMs: number;
+  chatMode?: 'group' | 'topic';
+  isExternal?: boolean;
+  chatName?: string;
+}
+
 export interface PersonalSubstituteNativeGroupDeliveryContext {
   nativeGroup: true;
   self: ImUserBridgeInboundIdentity;
@@ -93,6 +116,9 @@ export interface PersonalSubstituteNativeGroupPollerOptions {
   membership?: PersonalSubstituteNativeGroupMembership;
   /** Existing non-native Botmux work must never be polled as native intake. */
   managedChatIds?(): ReadonlySet<string>;
+  /** Live/recent native Sessions keep old topics discoverable after the chat
+   * leaves the provider's active-first page. Root-only hints are resolved by readChat. */
+  activeThreadHints?(): readonly PersonalSubstituteNativeGroupThreadHint[];
   checkScopes?: typeof checkUserTokenScopes;
   resolveToken?: typeof resolveUserTokenWithScopes;
   probeCapabilities?: typeof probeLarkCapabilities;
@@ -105,6 +131,9 @@ export interface PersonalSubstituteNativeGroupPollerOptions {
   maxErrorBackoffMs?: number;
   requestTimeoutMs?: number;
   reconcileIntervalMs?: number;
+  threadActiveTtlMs?: number;
+  maxActiveThreadsPerChat?: number;
+  maxThreadsPerIteration?: number;
   log?: Pick<typeof logger, 'info' | 'warn' | 'error'>;
 }
 
@@ -273,6 +302,9 @@ export class PersonalSubstituteNativeGroupPoller {
   private readonly maxErrorBackoffMs: number;
   private readonly requestTimeoutMs: number;
   private readonly reconcileIntervalMs: number;
+  private readonly threadActiveTtlMs: number;
+  private readonly maxActiveThreadsPerChat: number;
+  private readonly maxThreadsPerIteration: number;
   private desiredRunning = false;
   private stopController?: AbortController;
   private iterationController?: AbortController;
@@ -288,6 +320,7 @@ export class PersonalSubstituteNativeGroupPoller {
   private deferredChatIds = new Set<string>();
   private stableCursorChatId?: string;
   private readonly chatRetries = new Map<string, { count: number; retryAt: number }>();
+  private readonly threadRetries = new Map<string, { count: number; retryAt: number }>();
 
   constructor(private readonly options: PersonalSubstituteNativeGroupPollerOptions) {
     this.store = options.store ?? new PersonalSubstituteNativeGroupStore(config.session.dataDir, 'group');
@@ -306,6 +339,15 @@ export class PersonalSubstituteNativeGroupPoller {
     this.requestTimeoutMs = boundedInteger(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, 100, 60_000);
     this.reconcileIntervalMs = boundedInteger(
       options.reconcileIntervalMs, DEFAULT_RECONCILE_INTERVAL_MS, 10, 60_000,
+    );
+    this.threadActiveTtlMs = boundedInteger(
+      options.threadActiveTtlMs, DEFAULT_THREAD_ACTIVE_TTL_MS, 1_000, 24 * 60 * 60_000,
+    );
+    this.maxActiveThreadsPerChat = boundedInteger(
+      options.maxActiveThreadsPerChat, MAX_ACTIVE_THREADS_PER_CHAT, 1, 16,
+    );
+    this.maxThreadsPerIteration = boundedInteger(
+      options.maxThreadsPerIteration, MAX_THREADS_PER_ITERATION, 1, 32,
     );
   }
 
@@ -363,6 +405,7 @@ export class PersonalSubstituteNativeGroupPoller {
     // Epoch checks in ensureOwner additionally cover edits made while stopped.
     if (!next || (previous && previous.owner.openId !== next.owner.openId)) {
       this.chatRetries.clear();
+      this.threadRetries.clear();
       try { this.store.resetBot(this.options.larkAppId); }
       catch { this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] failed to reset inactive cursors`); }
     }
@@ -524,10 +567,80 @@ export class PersonalSubstituteNativeGroupPoller {
     return chats;
   }
 
+  private registerThreadHints(
+    active: ActiveNativeGroupConfig,
+    discoveredAtMs: number,
+    excludedChatIds: ReadonlySet<string>,
+  ): {
+    hints: PersonalSubstituteNativeGroupThreadHint[];
+    resolutionChats: NativeGroupChat[];
+  } {
+    const hints = (this.options.activeThreadHints?.() ?? []).filter(hint =>
+      hint.chatId.startsWith('oc_') && /^om_[A-Za-z0-9_-]+$/.test(hint.rootMessageId)
+      && Number.isSafeInteger(hint.activeAtMs) && hint.activeAtMs >= 0
+      && discoveredAtMs <= hint.activeAtMs + this.threadActiveTtlMs
+      && (!hint.threadId || isNativeTopicId(hint.threadId))
+      && !excludedChatIds.has(hint.chatId));
+    const metadata: NativeP2pChatMetadata[] = hints.flatMap(hint =>
+      (hint.chatMode === 'group' || hint.chatMode === 'topic') && typeof hint.isExternal === 'boolean'
+        ? [{
+            chatId: hint.chatId,
+            chatMode: hint.chatMode,
+            isExternal: hint.isExternal,
+            ...(hint.chatName ? { chatName: hint.chatName } : {}),
+          }]
+        : []);
+    if (metadata.length > 0) {
+      this.store.registerDiscoveredChats({
+        larkAppId: this.options.larkAppId,
+        ownerOpenId: active.owner.openId,
+        chats: metadata,
+        discoveredAtMs,
+      });
+    }
+    const byChat = new Map<string, NativeP2pThreadDiscovery[]>();
+    for (const hint of hints) {
+      if (!hint.threadId || !this.store.chatMetadata(this.options.larkAppId, active.owner.openId, hint.chatId)?.chatMode) continue;
+      const rows = byChat.get(hint.chatId) ?? [];
+      rows.push({
+        threadId: hint.threadId,
+        rootMessageId: hint.rootMessageId,
+        baselineAtMs: hint.activeAtMs,
+        activeAtMs: hint.activeAtMs,
+      });
+      byChat.set(hint.chatId, rows);
+    }
+    for (const [chatId, threads] of byChat) {
+      this.store.registerDiscoveredThreads({
+        larkAppId: this.options.larkAppId,
+        ownerOpenId: active.owner.openId,
+        chatId,
+        threads,
+        maxThreadsPerChat: this.maxActiveThreadsPerChat,
+      });
+    }
+    const resolutionChats = new Map<string, NativeGroupChat>();
+    for (const hint of hints) {
+      if (hint.threadId || this.store.hasThreadRoot(
+        this.options.larkAppId, active.owner.openId, hint.chatId, hint.rootMessageId,
+      )) continue;
+      const chat = this.store.chatMetadata(this.options.larkAppId, active.owner.openId, hint.chatId);
+      if (!chat?.chatMode) continue;
+      resolutionChats.set(chat.chatId, {
+        chatId: chat.chatId,
+        chatMode: chat.chatMode,
+        isExternal: chat.isExternal,
+        ...(chat.chatName ? { chatName: chat.chatName } : {}),
+      });
+    }
+    return { hints, resolutionChats: [...resolutionChats.values()] };
+  }
+
   private inboundMessage(
     active: ActiveNativeGroupConfig,
     chat: NativeGroupChat,
     raw: Record<string, unknown>,
+    thread?: NativeP2pThreadMetadata,
   ): { message: ImUserBridgeInboundMessage; ownerOutboundEcho: boolean; createdAtMs: number; messageId: string } | undefined {
     const messageId = nonEmptyString(raw.message_id);
     const createdAtMs = Number(raw.create_time);
@@ -535,6 +648,13 @@ export class PersonalSubstituteNativeGroupPoller {
     const content = body?.content;
     if (!messageId?.startsWith('om_') || !Number.isSafeInteger(createdAtMs) || createdAtMs < 0
         || typeof content !== 'string') return undefined;
+    const rawRootMessageId = nonEmptyString(raw.root_id);
+    const rawThreadId = nonEmptyString(raw.thread_id);
+    if (thread && ((rawThreadId && rawThreadId !== thread.threadId)
+        || (rawRootMessageId && thread.rootMessageId && rawRootMessageId !== thread.rootMessageId))) return undefined;
+    const rootMessageId = rawRootMessageId ?? thread?.rootMessageId;
+    const threadId = thread?.threadId ?? rawThreadId;
+    const parentMessageId = nonEmptyString(raw.parent_id);
     const sender = senderIdentity(raw) ?? { senderType: 'unknown' };
     const messageType = nonEmptyString(raw.msg_type) ?? nonEmptyString(raw.message_type) ?? '';
     const rawMentions = Array.isArray(raw.mentions) ? raw.mentions : [];
@@ -548,6 +668,9 @@ export class PersonalSubstituteNativeGroupPoller {
       content,
       create_time: String(createdAtMs),
       mentions: rawMentions,
+      ...(rootMessageId ? { root_id: rootMessageId } : {}),
+      ...(parentMessageId ? { parent_id: parentMessageId } : {}),
+      ...(threadId ? { thread_id: threadId } : {}),
     };
     const text = nativeRoutingText(messageType, content, projection, mentions);
     const self = ownerIsSender(active.owner, sender);
@@ -583,9 +706,9 @@ export class PersonalSubstituteNativeGroupPoller {
         chatMode: chat.chatMode,
         ...(chat.chatName ? { chatName: chat.chatName } : {}),
         isExternal: chat.isExternal,
-        ...(nonEmptyString(raw.root_id) ? { rootMessageId: nonEmptyString(raw.root_id) } : {}),
-        ...(nonEmptyString(raw.parent_id) ? { parentMessageId: nonEmptyString(raw.parent_id) } : {}),
-        ...(nonEmptyString(raw.thread_id) ? { threadId: nonEmptyString(raw.thread_id) } : {}),
+        ...(rootMessageId ? { rootMessageId } : {}),
+        ...(parentMessageId ? { parentMessageId } : {}),
+        ...(threadId ? { threadId } : {}),
         ...(nonEmptyString(raw.upper_message_id) ? { forwarded: true } : {}),
         sender: { ...sender, isSelf: self },
         mentions,
@@ -630,10 +753,44 @@ export class PersonalSubstituteNativeGroupPoller {
     return signal.aborted || excluded.has(chatId);
   }
 
+  private discoverThread(
+    active: ActiveNativeGroupConfig,
+    chat: NativeGroupChat,
+    raw: Record<string, unknown>,
+    converted: NonNullable<ReturnType<PersonalSubstituteNativeGroupPoller['inboundMessage']>>,
+    hints: readonly PersonalSubstituteNativeGroupThreadHint[],
+    observedAtMs: number,
+  ): void {
+    const threadId = nonEmptyString(raw.thread_id);
+    if (!isNativeTopicId(threadId)) return;
+    const rawRoot = nonEmptyString(raw.root_id);
+    const rootMessageId = rawRoot ?? (nonEmptyString(raw.parent_id) ? undefined : converted.messageId);
+    const hint = hints.find(candidate => candidate.chatId === chat.chatId
+      && (candidate.threadId === threadId || candidate.rootMessageId === rootMessageId));
+    const resolvedRootMessageId = rootMessageId ?? hint?.rootMessageId;
+    this.store.registerDiscoveredThreads({
+      larkAppId: this.options.larkAppId,
+      ownerOpenId: active.owner.openId,
+      chatId: chat.chatId,
+      threads: [{
+        threadId,
+        ...(resolvedRootMessageId ? { rootMessageId: resolvedRootMessageId } : {}),
+        // A chat-only observation is a cold start: never replay what was already
+        // in that topic. A Session hint moves only the FIRST baseline backwards
+        // to its last durable activity, preserving immediate post-answer followups.
+        baselineAtMs: hint?.activeAtMs ?? observedAtMs,
+        activeAtMs: Math.max(converted.createdAtMs, hint?.activeAtMs ?? 0),
+      }],
+      maxThreadsPerChat: this.maxActiveThreadsPerChat,
+    });
+  }
+
   private async readChat(
     active: ActiveNativeGroupConfig,
     auth: { token: string; credentialKey: string },
     chat: NativeGroupChat,
+    threadHints: readonly PersonalSubstituteNativeGroupThreadHint[],
+    observedAtMs: number,
     signal: AbortSignal,
   ): Promise<number> {
     let cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
@@ -678,7 +835,9 @@ export class PersonalSubstituteNativeGroupPoller {
         const raw = record(value);
         if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId) || raw.deleted === true) continue;
         const converted = this.inboundMessage(active, chat, raw);
-        if (!converted || cursor!.settledMessageIds.has(converted.messageId)) continue;
+        if (!converted) continue;
+        this.discoverThread(active, chat, raw, converted, threadHints, observedAtMs);
+        if (cursor!.settledMessageIds.has(converted.messageId)) continue;
         const alreadyPending = cursor!.pendingMessageIds.has(converted.messageId);
         // A pending message may be older than a later watermark in the same
         // interrupted page. Only that durable pending marker bypasses this filter.
@@ -762,6 +921,131 @@ export class PersonalSubstituteNativeGroupPoller {
     return activity;
   }
 
+  private async readThread(
+    active: ActiveNativeGroupConfig,
+    auth: { token: string; credentialKey: string },
+    container: NativeP2pActiveThread,
+    observedAtMs: number,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const chatMode = container.chat.chatMode;
+    if (!chatMode) return 0;
+    const chat: NativeGroupChat = {
+      chatId: container.chat.chatId,
+      chatMode,
+      isExternal: container.chat.isExternal,
+      ...(container.chat.chatName ? { chatName: container.chat.chatName } : {}),
+    };
+    const { threadId } = container.thread;
+    let cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chat.chatId, threadId);
+    if (!cursor) throw new Error('native_group_thread_not_initialized');
+    let activity = 0;
+    let pageToken = cursor.continuation?.pageToken;
+    const startTimeSec = cursor.continuation?.startTimeSec ?? Math.floor(cursor.watermarkMs / 1_000);
+    const visited = new Set<string>();
+    for (let page = 0; page < MAX_MESSAGE_PAGES_PER_CHAT; page += 1) {
+      const params = new URLSearchParams({
+        container_id_type: 'thread',
+        container_id: threadId,
+        start_time: String(startTimeSec),
+        sort_type: 'ByCreateTimeAsc',
+        page_size: String(MESSAGE_PAGE_SIZE),
+        with_sender_name: 'true',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      });
+      let data: Record<string, unknown>;
+      try {
+        data = await this.request(auth, '/open-apis/im/v1/messages', params, signal);
+        if (!Array.isArray(data.items)) throw new NativeGroupChatFailure();
+      } catch (error) {
+        if (error instanceof NativeGroupInvalidContinuation) {
+          this.store.clearThreadContinuation(
+            this.options.larkAppId, active.owner.openId, chat.chatId, threadId, error.pageToken,
+          );
+          return activity;
+        }
+        if (error instanceof NativeGroupRetryable
+            && (error.kind === 'invalid_response' || error.kind === 'network' || error.kind === 'provider')) {
+          throw new NativeGroupChatFailure();
+        }
+        throw error;
+      }
+      for (const value of data.items) {
+        if (signal.aborted) throw new Error('native_group_iteration_aborted');
+        const raw = record(value);
+        if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId) || raw.deleted === true) continue;
+        const converted = this.inboundMessage(active, chat, raw, container.thread);
+        if (!converted || cursor!.settledMessageIds.has(converted.messageId)) continue;
+        const alreadyPending = cursor!.pendingMessageIds.has(converted.messageId);
+        if (converted.createdAtMs < cursor!.watermarkMs && !alreadyPending) continue;
+        if (await this.chatExcluded(active, chat.chatId, signal)) throw new NativeGroupChatExcluded();
+        if (this.persistedOutcome(chat.chatId, converted.messageId)) {
+          this.store.settleThreadMessage(
+            this.options.larkAppId, active.owner.openId, chat.chatId, threadId,
+            converted.messageId, converted.createdAtMs,
+          );
+        } else {
+          this.store.claimThreadMessage(
+            this.options.larkAppId, active.owner.openId, chat.chatId, threadId, converted.messageId,
+          );
+          try {
+            if (converted.message.sender.senderType === 'user') {
+              await abortableNativeGroupDelivery(() => this.options.deliver(converted.message, {
+                nativeGroup: true,
+                self: {
+                  openId: active.owner.openId,
+                  ...(active.owner.userId ? { userId: active.owner.userId } : {}),
+                  ...(active.owner.unionId ? { unionId: active.owner.unionId } : {}),
+                  ...(active.owner.name ? { name: active.owner.name } : {}),
+                },
+                ownerOutboundEcho: converted.ownerOutboundEcho,
+                ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
+              }), signal);
+            }
+          } catch {
+            if (!this.persistedOutcome(chat.chatId, converted.messageId)) {
+              throw new NativeGroupChatFailure();
+            }
+          }
+          this.recordSettlement(chat.chatId, converted.messageId);
+          this.store.settleThreadMessage(
+            this.options.larkAppId, active.owner.openId, chat.chatId, threadId,
+            converted.messageId, converted.createdAtMs,
+          );
+        }
+        cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chat.chatId, threadId);
+        if (!cursor) throw new Error('native_group_thread_not_initialized');
+        activity += 1;
+      }
+      const next = data.has_more === true ? nonEmptyString(data.page_token) : undefined;
+      if (data.has_more === true && (!next || next === pageToken || visited.has(next))) {
+        if (pageToken) {
+          this.store.clearThreadContinuation(
+            this.options.larkAppId, active.owner.openId, chat.chatId, threadId, pageToken,
+          );
+          return activity;
+        }
+        throw new NativeGroupChatFailure();
+      }
+      this.store.commitThreadPage({
+        larkAppId: this.options.larkAppId,
+        ownerOpenId: active.owner.openId,
+        chatId: chat.chatId,
+        threadId,
+        ...(pageToken ? { requestPageToken: pageToken } : {}),
+        ...(next ? { nextPageToken: next } : {}),
+        startTimeSec,
+        polledAtMs: observedAtMs,
+      });
+      cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chat.chatId, threadId);
+      if (!cursor) throw new Error('native_group_thread_not_initialized');
+      if (!next) break;
+      visited.add(next);
+      pageToken = next;
+    }
+    return activity;
+  }
+
   private noteChatFailure(chatId: string): void {
     const previous = this.chatRetries.get(chatId);
     const count = (previous?.count ?? 0) + 1;
@@ -773,6 +1057,61 @@ export class PersonalSubstituteNativeGroupPoller {
     if (count === 1 || count % 10 === 0) {
       this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] isolated chat failure count=${count}`);
     }
+  }
+
+  private noteThreadFailure(key: string): void {
+    const previous = this.threadRetries.get(key);
+    const count = (previous?.count ?? 0) + 1;
+    const exponential = Math.min(this.maxErrorBackoffMs,
+      this.minIntervalMs * 2 ** Math.min(count - 1, 10));
+    const jitter = 0.5 + Math.min(1, Math.max(0, this.random())) * 0.5;
+    const retryAt = this.now() + Math.max(1, Math.floor(exponential * jitter));
+    this.threadRetries.set(key, { count, retryAt });
+    if (count === 1 || count % 10 === 0) {
+      this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] isolated thread failure count=${count}`);
+    }
+  }
+
+  private async readActiveThreads(
+    active: ActiveNativeGroupConfig,
+    auth: { token: string; credentialKey: string },
+    excludedChatIds: ReadonlySet<string>,
+    observedAtMs: number,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const candidates = this.store.listActiveThreads(
+      this.options.larkAppId,
+      active.owner.openId,
+      observedAtMs,
+      this.threadActiveTtlMs,
+      this.maxActiveThreadsPerChat,
+    ).filter(container => {
+      const chatId = container.chat.chatId;
+      if (!container.chat.chatMode || excludedChatIds.has(chatId)) return false;
+      const retry = this.threadRetries.get(`${chatId}:${container.thread.threadId}`);
+      return !retry || retry.retryAt <= observedAtMs;
+    }).sort((left, right) => {
+      if (left.interrupted !== right.interrupted) return left.interrupted ? -1 : 1;
+      const polled = (left.lastPolledAtMs ?? -1) - (right.lastPolledAtMs ?? -1);
+      return polled || right.lastActiveAtMs - left.lastActiveAtMs;
+    }).slice(0, this.maxThreadsPerIteration);
+    let activity = 0;
+    for (const container of candidates) {
+      if (signal.aborted) break;
+      const key = `${container.chat.chatId}:${container.thread.threadId}`;
+      try {
+        activity += await this.readThread(active, auth, container, observedAtMs, signal);
+        this.threadRetries.delete(key);
+      } catch (error) {
+        if (error instanceof NativeGroupChatExcluded) continue;
+        if (error instanceof NativeGroupChatFailure || nativeGroupChatConflict(error)) {
+          this.noteThreadFailure(key);
+          continue;
+        }
+        throw error;
+      }
+    }
+    return activity;
   }
 
   private async centralDeliveryReady(active: ActiveNativeGroupConfig, signal: AbortSignal): Promise<boolean> {
@@ -813,13 +1152,22 @@ export class PersonalSubstituteNativeGroupPoller {
     this.reconcile();
     if (signal.aborted || this.active !== active) return 0;
     const liveExcludedChatIds = await this.currentExclusions(signal);
+    const { hints: threadHints, resolutionChats } = this.registerThreadHints(
+      active, roundStartedAtMs, liveExcludedChatIds,
+    );
     const activeWindow = discovered.filter(chat => !liveExcludedChatIds.has(chat.chatId));
     const currentRanks = new Map(activeWindow.map((chat, rank) => [chat.chatId, rank]));
     const rankChanged = currentRanks.size !== this.previousActiveRanks.size
       || [...currentRanks].some(([chatId, rank]) => this.previousActiveRanks.get(chatId) !== rank)
       || [...this.previousActiveRanks.keys()].some(chatId => !currentRanks.has(chatId));
-    const interrupted = this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId)
-      .filter((chat): chat is NativeGroupChat => !liveExcludedChatIds.has(chat.chatId) && chat.chatMode !== undefined);
+    const interrupted = [
+      ...this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId)
+        .filter((chat): chat is NativeGroupChat => !liveExcludedChatIds.has(chat.chatId) && chat.chatMode !== undefined),
+      // A root-only local Session may be the only remaining evidence of an
+      // active thread. Schedule a bounded chat read to resolve omt_ even when
+      // this chat is absent from the provider's active-first discovery page.
+      ...resolutionChats,
+    ];
     const interruptedIds = new Set(interrupted.map(chat => chat.chatId));
     const candidatesById = new Map(activeWindow.map(chat => [chat.chatId, chat]));
     for (const chat of interrupted) {
@@ -881,12 +1229,11 @@ export class PersonalSubstituteNativeGroupPoller {
     if (lastStable) this.stableCursorChatId = lastStable.chatId;
     else if (activeWindow.length === 0) this.stableCursorChatId = undefined;
     this.previousActiveRanks = currentRanks;
-    if (selected.length === 0) return rankChanged ? 1 : 0;
     let activity = rankChanged ? 1 : 0;
     for (const chat of selected) {
       if (signal.aborted) break;
       try {
-        activity += await this.readChat(active, auth, chat, signal);
+        activity += await this.readChat(active, auth, chat, threadHints, roundStartedAtMs, signal);
         this.chatRetries.delete(chat.chatId);
       } catch (error) {
         if (error instanceof NativeGroupChatExcluded) continue;
@@ -899,6 +1246,7 @@ export class PersonalSubstituteNativeGroupPoller {
         throw error;
       }
     }
+    activity += await this.readActiveThreads(active, auth, liveExcludedChatIds, roundStartedAtMs, signal);
     return activity;
   }
 

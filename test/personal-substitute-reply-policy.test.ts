@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { beginReplyTargetTurn, inheritTurnReplyRouting } from '../src/core/reply-target.js';
-import { personalFinalFormat } from '../src/core/personal-substitute-reply-plan.js';
+import { personalFinalFormat, planPersonalReplyForAdmission } from '../src/core/personal-substitute-reply-plan.js';
+import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import type { SubstituteOwnerTurnPolicy } from '../src/types.js';
 
 function session(): any {
@@ -80,5 +81,30 @@ describe('personal substitute frozen reply policy', () => {
     beginReplyTargetTurn(ds, 'om_plain', 'om_plain', '2026-12-20T00:00:00.000Z', {});
     expect(ds.session.replyTargets.om_plain.substituteOwnerDelivery).toBeUndefined();
     expect(ds.session.replyTargets.om_plain.substituteOwnerPolicy).toBeUndefined();
+  });
+});
+
+describe('thread opening scope boundary', () => {
+  const config = { transport: 'platform', replyMode: 'thread' } as PersonalSubstituteGlobalConfig;
+
+  it('accepts an ordinary-group thread root-only message as thread-scoped', () => {
+    expect(planPersonalReplyForAdmission(config, {
+      chatId: 'oc_group', messageId: 'om_group_root', chatType: 'group', chatMode: 'group',
+      threadId: 'omt_group',
+    })).toMatchObject({ scope: 'thread', anchor: 'om_group_root' });
+  });
+
+  it('accepts a topic-group opening as thread-scoped', () => {
+    expect(planPersonalReplyForAdmission(config, {
+      chatId: 'oc_topic', messageId: 'om_topic_root', chatType: 'group', chatMode: 'topic',
+      threadId: 'omt_topic',
+    })).toMatchObject({ scope: 'thread', anchor: 'om_topic_root' });
+  });
+
+  it('keeps a generic direct P2P threadId root-only message unverified', () => {
+    expect(planPersonalReplyForAdmission(config, {
+      chatId: 'oc_dm', messageId: 'om_dm_root', chatType: 'p2p', chatMode: 'direct',
+      threadId: 'omt_dm',
+    })).toBeUndefined();
   });
 });

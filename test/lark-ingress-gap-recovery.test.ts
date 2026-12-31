@@ -2018,6 +2018,27 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(checkpoint(bot).outageFrom).toBeUndefined();
   });
 
+  it('native 分身会话由 user-token poller 补收，启动 backfill 不发 Bot 身份历史请求', async () => {
+    const nativeGroup = 'oc_gap_native_group';
+    const nativeP2p = 'oc_gap_native_p2p';
+    const ordinary = 'oc_gap_native_control';
+    const bot = newBot({
+      extraHandlers: {
+        listKnownP2pChats: () => [nativeP2p],
+        excludedIngressGapChatIds: () => new Set([nativeGroup, nativeP2p]),
+      },
+    });
+    net.chats.set(bot.appId, [{ chatId: nativeGroup }, { chatId: ordinary }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(nativeGroup, [row({ id: 'om_gap_native_group', chatId: nativeGroup, at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.history.set(nativeP2p, [{ ...row({ id: 'om_gap_native_p2p', chatId: nativeP2p, at: T0 + HOUR }), chat_type: 'p2p' }]);
+    net.history.set(ordinary, [row({ id: 'om_gap_native_control', chatId: ordinary, at: T0 + HOUR, mentions: [bot.openId] })]);
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_native_control']);
+    expect(net.historyCalls.some(call => call.chatId === nativeGroup || call.chatId === nativeP2p)).toBe(false);
+  });
+
   it('会话库暂时读不到时私聊没覆盖：断点保留，恢复后重试补上私聊', async () => {
     let sessionsLocked = true;
     const p2p = 'oc_gap_p2p';

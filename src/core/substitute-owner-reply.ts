@@ -196,7 +196,10 @@ function assertOwnerSendEnabled(
     if (bridge && source?.replyTarget && (input.ownerPolicy.transport === 'platform' || source.nativeP2p)) {
       const planned = source.chatMode && planPersonalReplyForAdmission(personal, {
         ...source, chatId: input.chatId, chatMode: source.chatMode,
-      }, { nativeP2p: source.nativeP2p });
+      }, {
+        nativeP2p: source.nativeP2p,
+        ...(source.nativeGroup === true ? { nativeGroup: true as const } : {}),
+      });
       if (!planned || source.chatId !== input.chatId || input.chatId !== (bridge.openChatId ?? bridge.providerChatId)
           || !samePersonalTarget(planned.target, source.replyTarget) || !samePersonalTarget(source.replyTarget, input.target)) {
         throw new SubstituteOwnerSendError('reply_target_mismatch');

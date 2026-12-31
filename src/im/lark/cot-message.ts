@@ -830,6 +830,11 @@ export function cotEnabled(ds: DaemonSession, mode: TurnReplyCardMode = 'legacy'
 // A click overrides only the bot's automatic display preference, never chat exclusions.
 function cotAllowed(ds: DaemonSession, mode: TurnReplyCardMode, manual: boolean): boolean {
   if (isSilentMessageListenerSession(ds.session)) return false;
+  // Native personal-substitute answers are sent as the owner. The selected Bot
+  // is deliberately absent from these chats, so even a forced Bot CoT display
+  // would only issue a doomed Bot-identity CreateCOT request.
+  if (ds.session.nativeGroupSubstitute === true
+      || (ds.chatType === 'p2p' && ds.session.substitutePersonalBridge === true)) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
     if (!larkTransportEnabled({ chatId: ds.chatId, apiOnly: cfg.apiOnly })) return false;

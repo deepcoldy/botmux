@@ -301,6 +301,18 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     bot.botOpenId = BOT_OPEN_ID;
   });
 
+  it('skips the Bot roster request for a native P2P opening', async () => {
+    const id = 'om_native_p2p_roster';
+    const data = newTopicEvent(id, { mentionBot: false });
+    data.message.chat_type = 'p2p';
+    const ctx = newTopicCtx(id, {
+      chatType: 'p2p', scope: 'chat', anchor: CHAT,
+      nativeP2pSubstituteInbound: true, personalBridgeInbound: true,
+    });
+    await startFirstTurn(data, ctx);
+    expect(mocks.getAvailableBots).not.toHaveBeenCalled();
+  });
+
   it.each([BOT_OPEN_ID, 'ou_other'])('uses the actual inline @ in the opening post (%s)', async mentionId => {
     const id = 'om_inline_open';
     const { ds, turnId } = await startFirstTurn(inlinePost(id, mentionId), newTopicCtx(id, { replyAnchorMessageId: 'om_intro' }));
@@ -549,6 +561,29 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     await confirmTopicStartForReceipt(ds, id);
     expect(forks).toHaveLength(1);
     expect(ds.session.initialUserTurnPending).toBe(true);
+  });
+
+  it('skips the Bot roster when an idle native P2P session receives its first real input', async () => {
+    const bot = getBot(APP);
+    bot.config.cliId = 'codex-app';
+    bot.config.topicStartConfirm = true;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const id = 'om_native_idle_root';
+    const event = newTopicEvent(id, { mentionBot: false });
+    event.message.content = JSON.stringify({ text: '/t' });
+    await handleNewTopic(event, newTopicCtx(id));
+    const ds = activeSessions.get(sessionKey(id, APP))!;
+    await confirmTopicStartForReceipt(ds, id);
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    mocks.getAvailableBots.mockClear();
+    const followup = newTopicEvent('om_native_idle_first_input', { mentionBot: false });
+    followup.message.root_id = id;
+    await handleThreadReply(followup, newTopicCtx('om_native_idle_first_input', {
+      anchor: id, nativeP2pSubstituteInbound: true, personalBridgeInbound: true,
+    }));
+    expect(mocks.getAvailableBots).not.toHaveBeenCalled();
   });
 
   it('numeric /repo follows the restored card after its in-memory scan cache is lost', async () => {

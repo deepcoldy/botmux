@@ -688,6 +688,25 @@ describe('personal bridge admission without a Bot in chat', () => {
       .toMatchObject({ ok: false, reason: 'prefix_required' });
   });
 
+  it('keeps a generic direct threadId root-only message unverified without root evidence', () => {
+    const dmPolicy = { transport: 'platform' as const, inboundTransport: 'auto' as const };
+    const directThread = message({
+      eventId: 'dm-thread-root', providerMessageId: 'om_dm_thread_root', openMessageId: 'om_dm_thread_root',
+      chatId: 'oc_dm', providerChatId: 'oc_dm', openChatId: 'oc_dm',
+      chatType: 'p2p', chatMode: 'direct', mentions: [], text: '/botmux hello',
+      sender: { openId: 'ou_guest', senderType: 'user', isSelf: false },
+      p2pPeer: { chatId: 'oc_dm', peerOpenId: 'ou_guest', isOwnerSelfChat: false, isExternal: false },
+      threadId: 'omt_private',
+    });
+    expect(admit(directThread, dmPolicy)).toMatchObject({ ok: false, reason: 'unverified_thread' });
+    // Positive control: a real thread reply carrying both root and parent is admitted.
+    const reply = message({
+      ...directThread, eventId: 'dm-thread-reply', providerMessageId: 'om_dm_reply', openMessageId: 'om_dm_reply',
+      rootMessageId: 'om_dm_root', parentMessageId: 'om_dm_parent',
+    });
+    expect(admit(reply, dmPolicy)).toMatchObject({ ok: true });
+  });
+
   it('requires a native self DM trigger even with empty prefixes', () => {
     const selfDm = message({
       eventId: 'self-dm', providerMessageId: '80002', openMessageId: undefined,
