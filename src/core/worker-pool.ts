@@ -13424,6 +13424,9 @@ function captureStreamingCardPatchFence(
   const status = session.status;
   const appId = ds.larkAppId;
   const chatId = ds.chatId;
+  const ownerDmStreamCardId = session.ownerDmStreamCard?.messageId;
+  const isCurrentOwnerDmStreamCard = cardId === ownerDmStreamCardId;
+  const isClosedCurrentOwnerDmStreamCard = status === 'closed' && isCurrentOwnerDmStreamCard;
   const anchor = sessionAnchorId(ds);
   const nonce = ds.streamCardNonce;
   const generation = ds.workerGeneration ?? session.workerGeneration;
@@ -13435,9 +13438,9 @@ function captureStreamingCardPatchFence(
     && ds.larkAppId === appId && ds.chatId === chatId && sessionAnchorId(ds) === anchor
     && ds.streamCardId === cardId && ds.streamCardNonce === nonce
     && larkTransportEnabled({ chatId, apiOnly: getBot(appId).config.apiOnly })
-    && !streamingStatusCardSuppressed(ds, turnId)
+    && (isClosedCurrentOwnerDmStreamCard || !streamingStatusCardSuppressed(ds, turnId))
     && (status === 'closed'
-      ? !getBot(appId).config.privateCard
+      ? (!getBot(appId).config.privateCard || isClosedCurrentOwnerDmStreamCard)
       : activeSessionKey(ds) === runtimeKey && activeSessionsRegistry?.get(runtimeKey) === ds
         && !isSessionTransferring(ds) && remoteRetirementAdmissionPhase(ds) === null
         && (ds.workerGeneration ?? ds.session.workerGeneration) === generation
@@ -13548,7 +13551,7 @@ export function scheduleCardPatch(
   const cardFence = opts?.detachedCard?.owns ?? captureStreamingCardPatchFence(ds, cardId, turnId);
   pendingStreamingCardPatchFence.set(ds, () => cardFence() && (!opts?.owns || opts.owns()));
   const resolvedVisibleStatus: StreamStatus | undefined = opts?.detachedCard
-    ? undefined
+    ? opts.visibleStatus
     : ds.cliStartupFailureReason
       ? 'interrupted'
       : startingCardHealthStalledStatus(ds, turnId)
@@ -22317,9 +22320,16 @@ async function closeSessionBody(
       && ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL) {
     try {
       const botCfg = getBot(ds.larkAppId).config;
-      if (!botCfg.privateCard && !streamingStatusCardSuppressed(ds)
+      const cardId = ds.streamCardId;
+      // A card published only into the owner's DM is not a group/public card:
+      // privateCard and later card-config changes must not block freezing that
+      // exact current DM card after close. Any other card keeps both skip gates.
+      const isOwnerDmStreamCard = !!cardId
+        && cardId === ds.session.ownerDmStreamCard?.messageId;
+      const isClosedOwnerDmStreamCard = ds.session.status === 'closed' && isOwnerDmStreamCard;
+      if ((!botCfg.privateCard || isClosedOwnerDmStreamCard)
+          && (isClosedOwnerDmStreamCard || !streamingStatusCardSuppressed(ds))
           && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })) {
-        const cardId = ds.streamCardId;
         const closeFence = captureStreamingCardPatchFence(ds, cardId);
         const locale = localeForBot(ds.larkAppId);
         const cachedTtadkDefaultModelFlag = cachedClosedCardTtadkDefaultModelFlag(ds);
@@ -23270,6 +23280,23 @@ function effectiveCardRenderStatus(ds: DaemonSession, turnId?: string): StreamSt
   if (inFlightVisible && inFlightVisible.cardId === liveCardId) return inFlightVisible.status;
   const effectiveTurnId = turnId ?? ds.currentTurnId;
   const tracked = trackedVisibleCardStatus(ds);
+  // An authoritative owner-DM terminal delivery for the CURRENT turn wins over
+  // stale tracked/screen status during the detached settlement's PATCH/race
+  // window. Cover starting/working and the post-settlement idle fallback alike.
+  // The receipt must name this exact live card: a cardless outcome is label-only
+  // and must never change an ordinary group card. Genuine post-terminal live
+  // work (including a newer same-turn attempt) and background tasks outrank it.
+  const ownerDelivery = ds.personalOwnerDmDelivery;
+  if ((tracked === 'starting' || tracked === 'working' || tracked === 'idle')
+    && ownerDelivery
+    && ownerDelivery.turnId === effectiveTurnId
+    && ds.currentTurnId === effectiveTurnId
+    && ownerDelivery.cardId !== undefined
+    && ownerDelivery.cardId === liveCardId
+    && !sessionHasLiveWorkAfterTerminal(ds)
+    && (ds.backgroundTaskCount ?? 0) === 0) {
+    return 'idle';
+  }
   if (tracked === 'starting') {
     if (workerHasProvenLiveWorking(ds)
       || (effectiveTurnId && hasStartingCardNativeAcceptance(ds, effectiveTurnId))) {
@@ -51658,6 +51685,12 @@ function settlePersonalOwnerDmDelivery(ds: DaemonSession, delivery: PersonalOwne
   const accepted = scheduleCardPatch(ds, cardJson, delivery.turnId, {
     detachedCard: { cardId, owns },
     allowSuppressedSettlement: true,
+    // The settlement body is the terminal idle frame for this exact card.
+    // Preserve it through the detached-card path so confirmed delivery advances
+    // visibleStreamingCardStatus; otherwise a later metadata flush can rebuild
+    // the card from a stale 'starting' status. The cardId match in the flush
+    // confirmation still isolates a predecessor card from a newer live card.
+    visibleStatus: 'idle',
     onSettled: delivered => {
       if (delivered) acknowledgePersonalOwnerDmDelivery(ds, delivery);
       else retry();

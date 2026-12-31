@@ -1742,6 +1742,19 @@ describe('a session woken by a Lark message after an idle suspend', () => {
     expect(h.sweepAt([ds], r + 50_000 + 20 * MIN)).toBe(1);
   });
 
+  it('clears the previous turn owner-DM delivery so it cannot relabel the new card', () => {
+    const ds = suspended('c01d0007');
+    ds.personalOwnerDmDelivery = {
+      turnId: 'om_old_dm_turn',
+      status: 'delivered',
+      ownerOpenId: 'ou_owner',
+      cardId: 'om_old_dm_card',
+    };
+    noteReforkTurnStarted(ds, 'om_cold_resume', vi.fn(), T0 + 120 * MIN);
+    expect(ds.personalOwnerDmDelivery).toBeUndefined();
+    expect(ds.currentTurnId).toBe('om_cold_resume');
+  });
+
   it('also when the daemon sees no idle between the CLI becoming ready and the turn', () => {
     // The worker sends no frame while it waits for the first prompt and
     // flushes the held message right at it: undefined -> working -> idle.
