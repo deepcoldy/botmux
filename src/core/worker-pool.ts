@@ -1667,6 +1667,8 @@ export function getDaemonStreamingCardUsageSnapshot(
   const taskProgress = readRenderableSessionTaskProgress({
     larkAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,
+    chatId: ds.session.chatId ?? ds.chatId,
+    rootMessageId: ds.session.rootMessageId,
     cliId: resolvedCli,
     cliSessionId: ds.session.cliSessionId,
     cwd: ds.workingDir ?? ds.session.workingDir,
@@ -42008,6 +42010,8 @@ function setupWorkerHandlers(
           const nextProg = readRenderableSessionTaskProgress({
             larkAppId: ds.larkAppId,
             sessionId: ds.session.sessionId,
+            chatId: ds.session.chatId ?? ds.chatId,
+            rootMessageId: ds.session.rootMessageId,
             cliId: effectiveCliId,
             cliSessionId: ds.session.cliSessionId,
             cwd: ds.workingDir ?? ds.session.workingDir,

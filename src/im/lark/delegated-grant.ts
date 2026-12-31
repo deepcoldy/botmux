@@ -20,7 +20,8 @@ import { evaluateTalk, isKnownPeerBot, isTrustedSameOwnerSiblingBot, isTrustedTe
 import { extractMentionIdentities, mentionAppId, messageMentionsBot } from './message-parser.js';
 import { buildGrantResultCard } from './card-builder.js';
 import { isHumanOpenId, replyMessage } from './client.js';
-import { addChatGrant, chatQuotaKey } from '../../services/grant-store.js';
+import { addChatGrant, chatQuotaKey, globalQuotaKey } from '../../services/grant-store.js';
+import { isPlatformTeamMember } from '../../services/platform-team-store.js';
 import type { GrantTx } from '../../services/grant-state.js';
 import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { localeForBot } from '../../i18n/index.js';
@@ -144,9 +145,10 @@ export async function applyDelegatedGrants(
   if (!delegator) return [];
 
   // 被点名者不是发送方，不把任意 mention 的 union 当作 bot sender。
-  // 仅用同主人 / 团队互信跳过授权；仅确认是 Bot 时才允许按团队群判断。
+  // 成员身份只用于跳过多余的授权，不能让真人凭 union 走 Bot 专属的团队群放行。
   const alreadyTrusted = (tgt: typeof mentioned[number]) => tgt.identities.some(({ unionId, appId }) => {
     if (!unionId && !appId) return false;
+    if (!appId && unionId && isPlatformTeamMember(config.session.dataDir, larkAppId, unionId)) return true;
     if (trustedSameOwnerBotKind(larkAppId, unionId)) return true;
     return isTrustedTeamBotSender(config.session.dataDir, larkAppId, appId ? chatId : undefined, unionId, appId);
   });
@@ -173,12 +175,19 @@ export async function applyDelegatedGrants(
       const beforeWrite = (tx: GrantTx) => {
         // 前一个目标落库或等待写锁期间，团队名册可能已经更新。
         if (alreadyTrusted(tgt)) throw new Error('delegation_already_trusted');
-        if (delegator !== 'federatedSameOwnerBot') return;
-        if (resolveGrantDelegator(larkAppId, opts) !== delegator
-          || [...senders].some(id => getBot(larkAppId).resolvedBlockedUsers.includes(id))
-          || evaluateTalk(larkAppId, chatId, tgt.openId).reason === 'blocked') throw new Error('delegation_revoked');
-        const existingExpiry = tx.expiryGet(chatQuotaKey(chatId, tgt.openId));
-        if (tx.chatHas(chatId, tgt.openId) && (existingExpiry === undefined || existingExpiry > Date.now())) {
+        // 所有委托来源都按当前资格复核。来源之间相互独立：发送方可能同时命中
+        // 多条信任腿，批次中途一条被关但另一条仍有效时应继续，不要求来源类型不变。
+        // 锁内不再调用可能清理过期授权的 evaluateTalk，直接核对最新黑名单，
+        // 并从本次写事务判断已有额度。
+        const currentDelegator = resolveGrantDelegator(larkAppId, opts);
+        const blocked = getBot(larkAppId).resolvedBlockedUsers;
+        if (!currentDelegator
+          || [...senders].some(id => blocked.includes(id))
+          || blocked.includes(tgt.openId)) throw new Error('delegation_revoked');
+        const now = Date.now();
+        const unexpired = (key: string) => (tx.expiryGet(key) ?? Infinity) > now;
+        if ((tx.chatHas(chatId, tgt.openId) && unexpired(chatQuotaKey(chatId, tgt.openId)))
+          || (tx.globalHas(tgt.openId) && unexpired(globalQuotaKey(tgt.openId)))) {
           throw new Error('delegation_already_granted');
         }
       };
@@ -189,7 +198,9 @@ export async function applyDelegatedGrants(
       }
       granted.push({ openId: tgt.openId, name: tgt.name });
     } catch (err) {
-      if (err instanceof Error && err.message === 'delegation_already_trusted') continue;
+      if (err instanceof Error
+        && (err.message === 'delegation_already_trusted'
+          || err.message === 'delegation_already_granted')) continue;
       logger.warn(`[grant:${larkAppId}] delegated grant threw for ${tgt.openId}: ${err instanceof Error ? err.message : err}`);
     }
   }

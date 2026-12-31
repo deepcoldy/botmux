@@ -20528,6 +20528,8 @@ async function cmdSend(
               const taskProgress = readRenderableSessionTaskProgress({
                 larkAppId: appId,
                 sessionId: sid,
+                chatId: s.chatId,
+                rootMessageId: s.rootMessageId,
                 cliId,
                 planSinceMs: replyCardPlanStart(cliId, record, hidden),
                 turnStartedAtMs: replyCardTurnStartedAtMs(record),
