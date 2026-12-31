@@ -362,16 +362,19 @@ export interface ImUserBridgeUserInfo {
   /**
    * Identifier of the authenticated user in the bridge plugin's own identity
    * namespace. For the generic Open Lark user-side bridge this is the numeric
-   * Lark userId returned by `/agent/v1/me`, not an `ou_` open_id. History
-   * reaction operators are `ou_` open_ids scoped to the Dashboard's Lark Bot
-   * App, so the two namespaces are not guaranteed to match. The Dashboard
-   * only treats an `ou_`-shaped bridge id as directly comparable to history
-   * operators; otherwise add/remove toggles are reconciled with component-local
-   * round tracking rather than guessing ownership.
+   * Lark userId returned by `/agent/v1/me`, not an `ou_` open_id.
    */
   id: string;
   name: string;
   avatarUrl?: string;
+  /**
+   * App that issued an `ou_` id. The Dashboard compares this with the session
+   * Bot's app before deriving `reactionOpenId`; an `ou_` prefix alone is not
+   * cross-application identity evidence.
+   */
+  openIdAppId?: string;
+  /** Dashboard-only output; plugin input is never trusted to supply this. */
+  reactionOpenId?: string;
 }
 
 export interface ImUserBridgeRuntimeEndpoints {
@@ -886,8 +889,14 @@ export function parseImUserBridgeStatusResponse(
     const id = sanitizeBridgeText(raw.user.id, 128, secretsToRedact);
     const name = sanitizeBridgeText(raw.user.name, 128, secretsToRedact);
     const avatarUrl = sanitizeAvatarUrl(raw.user.avatarUrl, secretsToRedact);
+    const rawOpenIdAppId = sanitizeBridgeText(raw.user.openIdAppId, 128, secretsToRedact);
+    const openIdAppId = rawOpenIdAppId && /^cli_[A-Za-z0-9_-]+$/.test(rawOpenIdAppId)
+      ? rawOpenIdAppId
+      : undefined;
     if (id && name) {
-      user = { id, name, ...(avatarUrl ? { avatarUrl } : {}) };
+      // reactionOpenId is deliberately not parsed from plugin input. The
+      // Dashboard derives it only after comparing openIdAppId with the session.
+      user = { id, name, ...(avatarUrl ? { avatarUrl } : {}), ...(openIdAppId ? { openIdAppId } : {}) };
     }
   }
 

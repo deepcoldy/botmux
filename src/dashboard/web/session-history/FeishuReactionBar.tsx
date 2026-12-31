@@ -62,10 +62,10 @@ interface ReactionOperator {
 }
 
 function reactionOperatorOpenId(bridge: UserBridgeInfo | null | undefined): string | null {
-  const id = bridge?.user?.id;
-  // History reaction operators are `ou_` open_ids scoped to the Dashboard's
-  // Lark Bot App. Only an `ou_`-shaped bridge id is directly comparable; the
-  // generic user-side bridge may report a numeric userId in another namespace.
+  const id = bridge?.user?.reactionOpenId;
+  // The server derives this field only when the bridge's open_id and the
+  // Dashboard Bot belong to the same app. Raw ou_-shaped plugin ids are not
+  // comparable across app namespaces.
   return id && /^ou_[A-Za-z0-9_-]+$/.test(id) ? id : null;
 }
 
@@ -170,6 +170,8 @@ interface AcceptedOverlay extends OverlayBase {
 
 type ReactionOverlay = PendingOverlay | AcceptedOverlay;
 
+type SelfAddConfirmation = 'unconfirmed' | 'confirmed';
+
 function applyOverlayPatch(base: readonly HistoryReaction[], overlay: PendingOverlay): HistoryReaction[] {
   if (overlay.mode === 'count') {
     return applyCountDelta(base, overlay.emojiType, overlay.action === 'add' ? 1 : -1, overlay.operator);
@@ -181,21 +183,43 @@ function reactionCount(list: readonly HistoryReaction[], emojiType: string): num
   return list.find(reaction => reaction.emojiType === emojiType)?.count ?? 0;
 }
 
-function hasPartialOperators(reaction: HistoryReaction | undefined): boolean {
-  return !!reaction && (reaction.operators?.length ?? 0) < reaction.count;
+function hasExactUserOperator(reaction: HistoryReaction | undefined, openId: string): boolean {
+  return reaction?.operators?.some(item => item.type === 'user' && item.id === openId) ?? false;
+}
+
+function hasExplicitlyCompleteOperators(
+  reaction: HistoryReaction | undefined,
+  reactionsComplete: boolean | undefined,
+): boolean {
+  return reactionsComplete === true
+    && !!reaction
+    && (reaction.operators?.length ?? 0) === reaction.count;
+}
+
+function provesExternalRemoval(
+  reaction: HistoryReaction | undefined,
+  reactionsComplete: boolean | undefined,
+): boolean {
+  // Only a message-level complete snapshot proves that an emoji disappeared.
+  if (!reaction) return reactionsComplete === true;
+  if ((reaction.operators?.length ?? 0) !== reaction.count) return false;
+  // Compatibility is deliberately limited to revoking an exact-confirmed
+  // marker: old servers omitted the bit. Explicit false remains truncated.
+  return reactionsComplete === true || reactionsComplete === undefined;
 }
 
 function acceptedSnapshotCovers(
   authoritative: readonly HistoryReaction[],
   overlay: AcceptedOverlay,
   source: 'at-acceptance' | 'refresh',
+  reactionsComplete: boolean | undefined,
 ): boolean {
   const reaction = authoritative.find(item => item.emojiType === overlay.emojiType);
   // A peer can remove the same emoji while we add it, leaving the count
   // unchanged. Our exact open_id confirms the add even then. Never match a
   // synthetic bridge id or infer removal from a partial list of operators.
   if (overlay.action === 'add' && overlay.operator.id.startsWith('ou_')
-    && reaction?.operators?.some(item => item.type === 'user' && item.id === overlay.operator.id)) {
+    && hasExactUserOperator(reaction, overlay.operator.id)) {
     return true;
   }
   // The snapshot already on screen at POST success may include a peer's
@@ -203,14 +227,16 @@ function acceptedSnapshotCovers(
   const count = reaction?.count ?? 0;
   if (overlay.action === 'remove') return count <= Math.max(0, overlay.baseCount - 1);
   if (source === 'at-acceptance') return false;
-  // Even a new array may repeat a peer-only snapshot. When ids are comparable
-  // and the list is complete, the match above is the only valid confirmation.
-  if (overlay.operator.id.startsWith('ou_') && !hasPartialOperators(reaction)) return false;
+  // Even a new array may repeat a peer-only snapshot. With a server-proven
+  // complete list and a same-app open_id, the match above is the only valid
+  // confirmation. Unknown/truncated lists retain the count fallback.
+  if (overlay.operator.id.startsWith('ou_') && hasExplicitlyCompleteOperators(reaction, reactionsComplete)) return false;
   return count >= overlay.baseCount + 1;
 }
 
 export function FeishuReactionBar(props: {
   reactions?: readonly HistoryReaction[];
+  reactionsComplete?: boolean;
   sessionId?: string;
   messageId?: string;
   bridge?: UserBridgeInfo | null;
@@ -232,18 +258,26 @@ export function FeishuReactionBar(props: {
   // undefined means "not hydrated yet" and must not replace a known list.
   const [authoritative, setAuthoritative] = useState<HistoryReaction[]>(() => [...(props.reactions ?? [])]);
   const authoritativeRef = useRef<HistoryReaction[]>(authoritative);
+  const authoritativeCompleteRef = useRef<boolean | undefined>(props.reactionsComplete);
   const [overlay, setOverlay] = useState<ReactionOverlay | null>(null);
   const overlayRef = useRef<ReactionOverlay | null>(null);
   const updateOverlay = (next: ReactionOverlay | null): void => {
     overlayRef.current = next;
     setOverlay(next);
   };
-  // A successful POST establishes our own add even when the bridge reports
-  // a numeric id or the list of operators is truncated.
-  const [selfAddedEmojis, setSelfAddedEmojis] = useState<ReadonlySet<string>>(() => new Set());
-  const trackedOwn = (emojiType: string, reaction: HistoryReaction | undefined): boolean =>
-    enhancedReact && selfAddedEmojis.has(emojiType)
-      && (reactionOperatorOpenId(props.bridge) === null || hasPartialOperators(reaction));
+  // A successful POST establishes our own add even when identity is not
+  // comparable or operators are incomplete. For same-app ou_ ids, remember
+  // whether an exact operator match has ever confirmed this local marker.
+  const [selfAddConfirmations, setSelfAddConfirmations] = useState<ReadonlyMap<string, SelfAddConfirmation>>(() => new Map());
+  const trackedOwn = (emojiType: string, reaction: HistoryReaction | undefined): boolean => {
+    const confirmation = selfAddConfirmations.get(emojiType);
+    if (!enhancedReact || !confirmation) return false;
+    if (reactionOperatorOpenId(props.bridge) === null || confirmation === 'unconfirmed') return true;
+    // Only an exact-confirmed marker may be suppressed by a complete list that
+    // proves a later external removal. Unknown/partial lists cannot revive an
+    // add, and a real revocation below deletes the marker permanently.
+    return !provesExternalRemoval(reaction, authoritativeCompleteRef.current);
+  };
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pendingEmoji, setPendingEmoji] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -257,25 +291,44 @@ export function FeishuReactionBar(props: {
     if (props.reactions === undefined) return;
     const next = [...props.reactions];
     authoritativeRef.current = next;
+    authoritativeCompleteRef.current = props.reactionsComplete;
     setAuthoritative(next);
+    const trustedOuId = reactionOperatorOpenId(props.bridge);
+    if (trustedOuId) {
+      setSelfAddConfirmations(previous => {
+        if (previous.size === 0) return previous;
+        let reconciled: Map<string, SelfAddConfirmation> | undefined;
+        const mutable = () => reconciled ??= new Map(previous);
+        for (const [emojiType, confirmation] of previous) {
+          const reaction = next.find(item => item.emojiType === emojiType);
+          if (hasExactUserOperator(reaction, trustedOuId)) {
+            if (confirmation === 'unconfirmed') mutable().set(emojiType, 'confirmed');
+          } else if (confirmation === 'confirmed' && provesExternalRemoval(reaction, props.reactionsComplete)) {
+            // Absence can revoke a marker only after this round was observed by
+            // exact identity. Delete it so a later partial list cannot revive it.
+            mutable().delete(emojiType);
+          }
+        }
+        return reconciled ?? previous;
+      });
+    }
     // A still-pending overlay survives hydration and is re-applied on top of
     // the newest authoritative list. An accepted overlay is cleared only by a
     // snapshot that covers the accepted action. A stale snapshot keeps
     // the exact server-accepted view and leaves the controls temporarily locked.
     const currentOverlay = overlayRef.current;
-    if (currentOverlay?.phase === 'accepted' && acceptedSnapshotCovers(next, currentOverlay, 'refresh')) {
+    if (currentOverlay?.phase === 'accepted' && acceptedSnapshotCovers(next, currentOverlay, 'refresh', props.reactionsComplete)) {
       updateOverlay(null);
     }
-    // NOTE: selfAddedEmojis is intentionally not pruned from a single hydrated
-    // array. A refresh right after our add can still return a stale empty /
-    // partial snapshot due to IM read-after-write lag; markers clear on
-    // successful self-remove or session/message/plugin identity change.
-  }, [props.reactions]);
+    // An absent reaction entry is a proven removal only when the whole message
+    // snapshot is explicitly complete; stale/error empty arrays stay unknown.
+  }, [props.reactions, props.reactionsComplete]);
   useEffect(() => {
     // React may reuse this component instance for another message. Only that
     // identity transition resets the authoritative list and any overlay.
     const next = [...(props.reactions ?? [])];
     authoritativeRef.current = next;
+    authoritativeCompleteRef.current = props.reactionsComplete;
     setAuthoritative(next);
     updateOverlay(null);
   }, [props.sessionId, props.messageId]);
@@ -285,9 +338,9 @@ export function FeishuReactionBar(props: {
     setPendingEmoji(null);
     setPaletteOpen(false);
     setErrorText(null);
-    setSelfAddedEmojis(new Set());
+    setSelfAddConfirmations(new Map());
     updateOverlay(null);
-  }, [props.sessionId, props.messageId, props.bridge?.pluginId, props.bridge?.user?.id]);
+  }, [props.sessionId, props.messageId, props.bridge?.pluginId, props.bridge?.user?.id, props.bridge?.user?.reactionOpenId]);
   useEffect(() => () => {
     requestSeqRef.current += 1;
   }, []);
@@ -355,6 +408,9 @@ export function FeishuReactionBar(props: {
       if (Array.isArray(body.reactions)) {
         const next = [...body.reactions];
         authoritativeRef.current = next;
+        authoritativeCompleteRef.current = typeof body.reactionsComplete === 'boolean'
+          ? body.reactionsComplete
+          : undefined;
         setAuthoritative(next);
         updateOverlay(null);
       } else {
@@ -365,13 +421,26 @@ export function FeishuReactionBar(props: {
           phase: 'accepted',
           acceptedView: applyOverlayPatch(authoritativeRef.current, pendingOverlay),
         };
-        updateOverlay(acceptedSnapshotCovers(authoritativeRef.current, accepted, 'at-acceptance') ? null : accepted);
+        updateOverlay(acceptedSnapshotCovers(
+          authoritativeRef.current,
+          accepted,
+          'at-acceptance',
+          authoritativeCompleteRef.current,
+        ) ? null : accepted);
       }
       if (enhancedReact) {
-        setSelfAddedEmojis(prev => {
-          const next = new Set(prev);
-          if (action === 'add') next.add(emojiType);
-          else next.delete(emojiType);
+        const exactOwnConfirmed = action === 'add' && trustedOuId !== null
+          && hasExactUserOperator(
+            authoritativeRef.current.find(item => item.emojiType === emojiType),
+            trustedOuId,
+          );
+        setSelfAddConfirmations(previous => {
+          const next = new Map(previous);
+          if (action === 'add') {
+            next.set(emojiType, exactOwnConfirmed ? 'confirmed' : 'unconfirmed');
+          } else {
+            next.delete(emojiType);
+          }
           return next;
         });
       }

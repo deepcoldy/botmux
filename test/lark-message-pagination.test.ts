@@ -1,6 +1,7 @@
 /**
  * client.ts 里四条 `im/v1/messages` 翻页路径的行为钉死（listByThread /
- * listChatMessages / listChatMessagesUntil / listByChatFilter）。
+ * listChatMessages / listChatMessagesUntil / listByChatFilter），另覆盖 reaction
+ * 两页硬上限对下游可见的完整性元数据。
  *
  * 这四份循环曾是复制粘贴的近乎同构实现，现在共用一个页迭代器；本文件对
  * 请求参数序列、请求次数（提前终止后不许多取一页）、截断/排序/尾部窗口、
@@ -53,6 +54,8 @@ beforeEach(() => {
   state.threadIdResolvable = true;
   state.failAtListCall = 0;
   state.itemsMissingAtListCall = 0;
+  state.reactionPages = [];
+  state.reactionCalls = [];
   build(130);
 });
 
@@ -294,5 +297,50 @@ describe('listThreadMessages 回落路径 (listByChatFilter)', () => {
     const err = await listThreadMessages('cli_x', 'oc_1', ROOT, 5).catch(e => e);
     expect(err.message).toBe('Failed to list messages: bot not in chat (code: 230002)');
     expect(err.code).toBe(230002);
+  });
+});
+
+describe('listMessageReactions completeness metadata', () => {
+  function page(start: number, count: number, hasMore: boolean, nextToken?: string) {
+    return {
+      code: 0,
+      data: {
+        items: Array.from({ length: count }, (_, i) => ({
+          reaction_id: `r_${start + i}`,
+          reaction_type: { emoji_type: 'DONE' },
+          operator: { operator_id: `ou_${start + i}`, operator_type: 'user' },
+        })),
+        has_more: hasMore,
+        ...(nextToken ? { page_token: nextToken } : {}),
+      },
+    };
+  }
+
+  it('拉取到最后一页时返回完整标记和全部条目', async () => {
+    state.reactionPages = [page(0, 50, true, 'next'), page(50, 1, false)];
+    const { listMessageReactions } = await import('../src/im/lark/client.js');
+    const result = await listMessageReactions('cli_x', 'om_reactions');
+    expect(result.reactionsComplete).toBe(true);
+    expect(result.items).toHaveLength(51);
+    expect(state.reactionCalls.map(call => call.page_token)).toEqual([undefined, 'next']);
+    expect(state.reactionCalls.map(call => call.user_id_type)).toEqual(['open_id', 'open_id']);
+  });
+
+  it('第二页后仍有更多页时只返回前 100 条并明确标记不完整', async () => {
+    state.reactionPages = [page(0, 50, true, 'next'), page(50, 50, true, 'third')];
+    const { listMessageReactions } = await import('../src/im/lark/client.js');
+    const result = await listMessageReactions('cli_x', 'om_reactions');
+    expect(result.items).toHaveLength(100);
+    expect(result.reactionsComplete).toBe(false);
+    expect(state.reactionCalls).toHaveLength(2);
+  });
+
+  it('提供方声称还有更多却缺 page_token 时不伪报完整', async () => {
+    state.reactionPages = [page(0, 50, true)];
+    const { listMessageReactions } = await import('../src/im/lark/client.js');
+    const result = await listMessageReactions('cli_x', 'om_reactions');
+    expect(result.items).toHaveLength(50);
+    expect(result.reactionsComplete).toBe(false);
+    expect(state.reactionCalls).toHaveLength(1);
   });
 });

@@ -203,6 +203,7 @@ function sanitizeProtectedMessageAtDepth(
       // identity and must not survive the collapse.
       children: undefined,
       reactions: [],
+      reactionsComplete: undefined,
       parentId: undefined,
       rootId: undefined,
       threadId: undefined,
@@ -652,13 +653,20 @@ export function useSessionHistoryState() {
         if (controller.signal.aborted || requestGenRef.current !== seq || activeSessionRef.current !== sessionId) return;
         const rawById = body?.reactionsByMessageId;
         if (!rawById || typeof rawById !== 'object' || Array.isArray(rawById)) return;
+        const rawCompleteById = body?.reactionsCompleteByMessageId;
+        const completeById = rawCompleteById && typeof rawCompleteById === 'object' && !Array.isArray(rawCompleteById)
+          ? rawCompleteById as Record<string, unknown>
+          : undefined;
         const safeById: Record<string, HistoryReaction[]> = Object.create(null);
+        const safeCompleteById: Record<string, boolean | undefined> = Object.create(null);
         let hasValid = false;
         for (const id of requestedIds) {
           if (!Object.prototype.hasOwnProperty.call(rawById, id)) continue;
           const sanitized = sanitizeReactions((rawById as Record<string, unknown>)[id]);
           if (!sanitized) continue;
           safeById[id] = sanitized;
+          const complete = completeById?.[id];
+          safeCompleteById[id] = typeof complete === 'boolean' ? complete : undefined;
           hasValid = true;
         }
         if (!hasValid) return;
@@ -685,7 +693,11 @@ export function useSessionHistoryState() {
                 return message;
               }
               changed = true;
-              return { ...message, reactions: safeById[message.messageId] };
+              return {
+                ...message,
+                reactions: safeById[message.messageId],
+                reactionsComplete: safeCompleteById[message.messageId],
+              };
             });
             return changed ? { ...prev, messages: nextMessages } : prev;
           });
