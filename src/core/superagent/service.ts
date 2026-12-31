@@ -1537,7 +1537,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         );
       }
 
-      // 1. 先预占工单号再发子线程种子卡片：飞书话题标题取自卡片顶栏，必须带 T-N；
+      // 1. 先预占工单号再发文本种子根：飞书话题标题取首行，必须带【T-N】。
       //    预占是原子事务，并发 route 不会撞号。随后原子建单复用同一编号。
       const reservedTicketId = db.reserveTicketId(deps.larkAppId);
       const originChatName = await tryResolveChatName(effectiveOriginChatId);
@@ -1547,22 +1547,30 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ...(briefPreview ? [briefPreview] : []),
         `来源入口：${originChatName ?? effectiveOriginChatId}`,
       ].join('\n');
-      const cardBrief = truncateMarkdown(brief, SUPERAGENT_LIMITS.maxRelayContentChars);
-      const renderSeedCard = (content: string): string => buildSuperAgentSeedCard({
-        ticketId: reservedTicketId,
-        title,
-        brief: content,
-        originChatId: effectiveOriginChatId,
-        ...(originChatName ? { originChatName } : {}),
-        brand: brand(),
-      });
-      const fittedBrief = fitMarkdownToCardWire({
-        content: cardBrief,
-        renderCard: renderSeedCard,
-        chatId: workerChatId,
-      });
-      const seedCardJson = renderSeedCard(fittedBrief);
-      const threadRoot = await sendCardWithTextFallback(workerChatId, seedCardJson, seedText);
+      const threadRoot = await deps.sendText(workerChatId, seedText);
+
+      // 卡片只作为文本根的话题内增强回复，不能取代根消息：卡片根在飞书话题群
+      // 只会得到通用 [Card Message] 标题。文本根已经保留完整旧版摘要与来源；
+      // 任何卡片构建/拟合/回复失败均不得阻断后续建单与 Worker 投递。
+      try {
+        const cardBrief = truncateMarkdown(brief, SUPERAGENT_LIMITS.maxRelayContentChars);
+        const renderSeedCard = (content: string): string => buildSuperAgentSeedCard({
+          ticketId: reservedTicketId,
+          title,
+          brief: content,
+          originChatId: effectiveOriginChatId,
+          ...(originChatName ? { originChatName } : {}),
+          brand: brand(),
+        });
+        const fittedBrief = fitMarkdownToCardWire({
+          content: cardBrief,
+          renderCard: renderSeedCard,
+          chatId: workerChatId,
+        });
+        await replyCardWithTextFallback(threadRoot, renderSeedCard(fittedBrief), seedText, true);
+      } catch (err) {
+        log('warn', `seed card reply for ${reservedTicketId} failed; keeping text root: ${err instanceof Error ? err.message : String(err)}`);
+      }
       const workerThreadId = await tryResolveThreadId(threadRoot);
       const sameChatDifferentOriginTopic = workerChatId === effectiveOriginChatId
         && Boolean(routeOriginRootMessageId)

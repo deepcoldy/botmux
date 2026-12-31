@@ -74,6 +74,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
   let failNextSendCardInChat: string | null = null;
   let failReplyForTargets = new Set<string>();
   let failReplyCardForTargets = new Set<string>();
+  let failNextReplyCard = false;
   let failNextCreateGroup = false;
   let groupSeq = 1;
   let resolvedThreadIds: Record<string, string> = {};
@@ -157,7 +158,8 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
       return messageId;
     },
     replyCard: async (targetMessageId, cardJson, replyInThread) => {
-      if (failReplyCardForTargets.has(targetMessageId) || failReplyForTargets.has(targetMessageId)) {
+      if (failNextReplyCard || failReplyCardForTargets.has(targetMessageId) || failReplyForTargets.has(targetMessageId)) {
+        failNextReplyCard = false;
         throw new Error('simulated_reply_card_failure');
       }
       const messageId = `om_rcard_${msgSeq++}`;
@@ -267,6 +269,7 @@ function setupHarness(initialConfig?: SuperAgentConfig, existingDataDir?: string
     setChatName: (chatId: string, name: string) => { chatNames.set(chatId, name); },
     failChatNameLookup: (chatId: string) => { failChatNameLookups.add(chatId); },
     failNextSendCardIn: (chatId: string) => { failNextSendCardInChat = chatId; },
+    failNextReplyCardOnce: () => { failNextReplyCard = true; },
     failReplyCardFor: (targetMessageId: string) => { failReplyCardForTargets.add(targetMessageId); },
     setRegularGroupMode: (chatId: string, mode: 'chat' | 'new-topic' | 'shared' | 'chat-topic') => { regularGroupModes.set(chatId, mode); },
     blockNextWorker: (): { release: () => void; entered: Promise<void> } => {
@@ -336,8 +339,9 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       );
       const threadRoot = String(routed.threadRoot);
       const receiptMsgId = String(routed.receiptMessageId);
-      expect(threadRoot).toMatch(/^om_card_/);
+      expect(threadRoot).toMatch(/^om_sent_/);
       expect(receiptMsgId).toMatch(/^om_card_/);
+      expect(h.repliedCards.some(item => item.targetMessageId === threadRoot && item.cardJson.includes('Super-Agent 子任务'))).toBe(true);
       const originCards = h.sentCards.filter(item => item.chatId === 'oc_dm_user');
       expect(originCards).toHaveLength(1);
       // 尚未拿到 omt_ 时，卡片回落到打开子任务群深链
@@ -457,7 +461,9 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         caller,
       );
       expect((routed.ticket as { ticketId?: string }).ticketId).toBe('T-1');
-      const firstSeed = h.sentCards.find(item => item.chatId === 'oc_worker_pool');
+      const firstSeedText = h.sentTexts.find(item => item.messageId === routed.threadRoot);
+      expect(firstSeedText?.text.split('\n')[0]).toBe('🧵 【T-1】[Super-Agent 子任务] 核对下周二扩容项线上机房完成情况');
+      const firstSeed = h.repliedCards.find(item => item.targetMessageId === routed.threadRoot);
       expect(JSON.parse(firstSeed!.cardJson).header.title.content).toBe('🧵 T-1 · 核对下周二扩容项线上机房完成情况');
 
       const [first, second] = await Promise.all([
@@ -465,7 +471,13 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
         h.service.handleCli({ action: 'route', isNew: true, title: '并发二', brief: '二' }, caller),
       ]);
       expect([first, second].map(r => (r.ticket as { ticketId?: string }).ticketId)).toEqual(['T-2', 'T-3']);
-      const seeds = h.sentCards.filter(item => item.chatId === 'oc_worker_pool');
+      const seedTexts = h.sentTexts.filter(item => item.chatId === 'oc_worker_pool');
+      expect(seedTexts.map(item => item.text.split('\n')[0])).toEqual([
+        '🧵 【T-1】[Super-Agent 子任务] 核对下周二扩容项线上机房完成情况',
+        '🧵 【T-2】[Super-Agent 子任务] 并发一',
+        '🧵 【T-3】[Super-Agent 子任务] 并发二',
+      ]);
+      const seeds = h.repliedCards.filter(item => item.cardJson.includes('Super-Agent 子任务'));
       expect(seeds).toHaveLength(3);
       expect(JSON.parse(seeds[1].cardJson).header.title.content).toBe('🧵 T-2 · 并发一');
       expect(JSON.parse(seeds[2].cardJson).header.title.content).toBe('🧵 T-3 · 并发二');
@@ -3585,7 +3597,8 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(routed.receiptMessageId).toBeUndefined();
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.sentCards.filter(x => x.chatId === 'oc_worker_pool')).toHaveLength(1);
+      expect(h.sentTexts.filter(x => x.chatId === 'oc_worker_pool')).toHaveLength(1);
+      expect(h.repliedCards.filter(x => x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(1);
 
       const store = h.rawStore();
       try {
@@ -3679,9 +3692,10 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       } finally {
         store.close();
       }
-      // 子话题镜像卡改文案，不展示假消息 id。
-      expect(h.repliedCards).toHaveLength(1);
-      const mirrorCard = JSON.parse(h.repliedCards[0]!.cardJson);
+      // 子话题镜像卡改文案，不展示假消息 id；排除建单时的预期种子卡回复。
+      const relayMirrors = h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'));
+      expect(relayMirrors).toHaveLength(1);
+      const mirrorCard = JSON.parse(relayMirrors[0]!.cardJson);
       expect(mirrorCard.header.title.content).toContain('已内部同步给 Router');
       expect(mirrorCard.body.elements[0].content).toBe(content);
       expect(mirrorCard.body.elements[2].content).toContain('未展示回传卡片');
@@ -3756,7 +3770,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.localRouterTurns[0]!.prompt).toContain('staleTurn: true（较早回合）');
       expect(h.localRouterTurns[0]!.prompt).toContain('较早回合留痕');
       expect(h.localRouterTurns[0]!.prompt).toContain('较早回合结论');
-      expect(h.repliedCards.filter(x => !x.cardJson.includes('Router 追投'))).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Router 追投') && !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
 
       const auto = await h.service.onWorkerTurnSettled({
         sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
@@ -3808,7 +3822,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.localRouterTurns).toHaveLength(0);
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
       expect(h.ownerNotices).toHaveLength(0);
 
       const store = h.rawStore();
@@ -3844,7 +3858,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.localRouterTurns[0]!.prompt).toContain('[Super-Agent 内部完成事件');
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
       expect(h.ownerNotices).toHaveLength(0);
 
       const store2 = h.rawStore();
@@ -3886,7 +3900,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.ownerNotices).toHaveLength(0);
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
 
       h.setNow(40_000);
       await h.service.recoverStale();
@@ -3905,7 +3919,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       }
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
 
       const store = h.rawStore();
       try {
@@ -3962,7 +3976,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       }
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards.filter(x => !x.cardJson.includes('Router 追投'))).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Router 追投') && !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
 
       const store = h.rawStore();
       try {
@@ -4068,10 +4082,11 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.localRouterTurns).toHaveLength(0);
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(1);
-      expect(h.repliedCards[0]!.targetMessageId).toBe(threadRoot);
-      expect(h.repliedCards[0]!.cardJson).toContain('迟到回传已留痕');
-      expect(h.repliedCards[0]!.cardJson).toContain('工单已人工关闭');
+      const lateMirrors = h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'));
+      expect(lateMirrors).toHaveLength(1);
+      expect(lateMirrors[0]!.targetMessageId).toBe(threadRoot);
+      expect(lateMirrors[0]!.cardJson).toContain('迟到回传已留痕');
+      expect(lateMirrors[0]!.cardJson).toContain('工单已人工关闭');
       expect(h.ownerNotices).toHaveLength(0);
 
       // 重放同一 session+turn 的迟到 relay：必须命中持久 receipt，不再发第二张镜像卡。
@@ -4080,7 +4095,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
         { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
       );
       expect(replay).toMatchObject({ lateAfterClose: true, deduplicated: true });
-      expect(h.repliedCards).toHaveLength(1);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(1);
       expect(h.localRouterTurns).toHaveLength(0);
 
       const store = h.rawStore();
@@ -4393,7 +4408,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.localRouterTurns).toHaveLength(0);
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
       expect(h.ownerNotices).toHaveLength(0);
       const store = h.rawStore();
       try {
@@ -4492,7 +4507,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.localRouterTurns[1]!.prompt).toContain(oldContent);
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards.filter(x => !x.cardJson.includes('Router 追投'))).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Router 追投') && !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
       expect(h.ownerNotices).toHaveLength(0);
 
       const store = h.rawStore();
@@ -4837,7 +4852,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(h.localRouterTurns[0]!.turnId).toBe(internalTurnId);
       expect(h.sentCards.filter(x => x.chatId !== 'oc_worker_pool')).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
       expect(h.ownerNotices).toHaveLength(0);
 
       h.setNow(40_000);
@@ -4892,7 +4907,7 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       expect(stableTurnId).toContain(':legacy-');
       expect(h.sentCards).toHaveLength(0);
       expect(h.sentTexts.filter(x => x.chatId === 'oc_dm_user')).toHaveLength(0);
-      expect(h.repliedCards).toHaveLength(0);
+      expect(h.repliedCards.filter(x => !x.cardJson.includes('Super-Agent 子任务'))).toHaveLength(0);
 
       h.setNow(20_000);
       const second = await h.service.handleCli(
@@ -6097,8 +6112,8 @@ describe('PR6754 independent adversarial probes', () => {
   });
 });
 
-describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
-  it('子话题根消息渲染为飞书 2.0 卡片：展示蓝底标题、Markdown 正文与可读来源群名链接，不裸露群 ID', async () => {
+describe('SuperAgent 子话题文本根、种子卡片与追投留痕卡片', () => {
+  it('文本根保留原生话题标题，2.0 种子卡作为话题内回复展示 Markdown 与可读来源链接', async () => {
     const h = setupHarness();
     h.setChatName('oc_global_hub', '研发协同主群');
     try {
@@ -6117,9 +6132,14 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
           ownerOpenId: 'ou_owner',
         },
       );
-      expect(routed.threadRoot).toMatch(/^om_card_/);
-      const seedCardEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool');
+      expect(routed.threadRoot).toMatch(/^om_sent_/);
+      const rootText = h.sentTexts.find(t => t.messageId === routed.threadRoot);
+      expect(rootText?.text.split('\n')[0]).toBe('🧵 【T-1】[Super-Agent 子任务] 排查构建缓存命中率下降');
+      expect(h.sentCards.some(c => c.chatId === 'oc_worker_pool' && c.cardJson.includes('Super-Agent 子任务'))).toBe(false);
+      const seedCardEntry = h.repliedCards.find(c =>
+        c.targetMessageId === routed.threadRoot && c.cardJson.includes('Super-Agent 子任务'));
       expect(seedCardEntry).toBeDefined();
+      expect(seedCardEntry?.replyInThread).toBe(true);
       const card = JSON.parse(seedCardEntry!.cardJson) as {
         schema: string;
         header: { title: { content: string }; template: string };
@@ -6148,7 +6168,7 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
         { action: 'route', isNew: true, title: '群名查询容错', brief: '简短任务说明' },
         { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group', ownerOpenId: 'ou_owner' },
       );
-      const seedCardEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool');
+      const seedCardEntry = h.repliedCards.find(c => c.cardJson.includes('Super-Agent 子任务'));
       const card = JSON.parse(seedCardEntry!.cardJson) as {
         body: { elements: Array<{ tag: string; content?: string }> };
       };
@@ -6169,7 +6189,7 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
         { action: 'route', isNew: true, title: '超长任务折叠测试', brief: longBrief },
         { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
       );
-      const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool')!;
+      const seedEntry = h.repliedCards.find(c => c.targetMessageId === String(routed.threadRoot) && c.cardJson.includes('Super-Agent 子任务'))!;
       expect(turnReplyCardRequestBytes(seedEntry.cardJson, 'oc_worker_pool')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
       const seedCard = JSON.parse(seedEntry.cardJson) as {
         body: { elements: Array<{ tag: string; expanded?: boolean; content?: string; elements?: Array<{ content?: string }> }> };
@@ -6207,6 +6227,7 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
     const names = [
       'x](https://evil.example/phish) <at id=ou_attacker></at>',
       '&#60;at id=all&#62; 与 &lt;AT ID=ALL/&gt;',
+      '&#060;at id=all&#062; 与 &lt;&#97;t id=ou_mixed&gt;',
       '<at/id=all> 与 </at>',
     ];
     for (const name of names) {
@@ -6217,7 +6238,7 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
           { action: 'route', isNew: true, title: '群名注入转义', brief: '简短任务说明' },
           { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group', ownerOpenId: 'ou_owner' },
         );
-        const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool');
+        const seedEntry = h.repliedCards.find(c => c.cardJson.includes('Super-Agent 子任务'));
         expectNoNativeAt(seedEntry!.cardJson);
         const card = JSON.parse(seedEntry!.cardJson) as {
           body: { elements: Array<{ tag: string; content?: string }> };
@@ -6238,19 +6259,24 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
 
   it('seed 与 Fast-Path 追投正文里的 at 控件（原始与实体编码）被中和，其余 Markdown 保留', async () => {
     const h = setupHarness();
-    const atBrief = '请核对 <at id=all></at> 与 &lt;at id=ou_x&gt;，保留 **加粗**';
+    const atBrief = [
+      '请核对 <at id=all></at> 与 &lt;at id=ou_x&gt;，保留 **加粗**',
+      '前导零：&#060;at id=all&#062;；混合标签名：&lt;&#97;t id=ou_mixed&gt; 与 <&#97;t id=ou_raw&gt;',
+      '普通链接保持不变：[文档](https://example.test/spec?a=1&b=2)',
+    ].join('\n');
     try {
       const routed = await h.service.handleCli(
         { action: 'route', isNew: true, title: '正文提及中和', brief: atBrief },
         { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group', ownerOpenId: 'ou_owner' },
       );
-      const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool')!;
+      const seedEntry = h.repliedCards.find(c => c.targetMessageId === String(routed.threadRoot) && c.cardJson.includes('Super-Agent 子任务'))!;
       expectNoNativeAt(seedEntry.cardJson);
       const seedCard = JSON.parse(seedEntry.cardJson) as {
         body: { elements: Array<{ content?: string }> };
       };
       expect(seedCard.body.elements.some(el => el.content?.includes('请核对'))).toBe(true);
       expect(seedCard.body.elements.some(el => el.content?.includes('**加粗**'))).toBe(true);
+      expect(seedCard.body.elements.some(el => el.content?.includes('[文档](https://example.test/spec?a=1&b=2)'))).toBe(true);
 
       // Fast-Path：引用回执卡直通，入站正文原样进入 mirror 卡片。
       const receiptId = String(routed.receiptMessageId);
@@ -6260,7 +6286,7 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
         chatType: 'group',
         messageId: 'om_quote_at',
         parentId: receiptId,
-        text: '补一句 <at id=all/> 与 &#60;at id=ou_y&#62;',
+        text: '补一句 <at id=all/> 与 &#60;at id=ou_y&#62;，再看 &#00060;at id=ou_zero&#62; 和 &lt;&#116; id=ou_tag&gt;',
         senderOpenId: 'ou_owner',
         senderName: 'Owner',
         isSlashCommand: false,
@@ -6297,7 +6323,7 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
         { action: 'route', isNew: true, title: '超大正文预算', brief: hugeBrief },
         { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
       );
-      const seedEntry = h.sentCards.find(c => c.chatId === 'oc_worker_pool')!;
+      const seedEntry = h.repliedCards.find(c => c.targetMessageId === String(routed.threadRoot) && c.cardJson.includes('Super-Agent 子任务'))!;
       expect(turnReplyCardRequestBytes(seedEntry.cardJson, 'oc_worker_pool')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
       const seedCard = JSON.parse(seedEntry.cardJson) as {
         body: { elements: Array<{ tag: string; expanded?: boolean; elements?: Array<{ content?: string }> }> };
@@ -6325,10 +6351,10 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
     }
   });
 
-  it('sendCard / replyCard 发送失败时自动兜底降级为纯文本，不丢建单与追投留痕', async () => {
+  it('种子卡片回复 / 追投卡片失败时自动兜底纯文本，不丢文本根、建单与追投留痕', async () => {
     const h = setupHarness();
     h.setChatName('oc_dm_user', '主人私聊');
-    h.failNextSendCardIn('oc_worker_pool');
+    h.failNextReplyCardOnce();
     try {
       const routed = await h.service.handleCli(
         { action: 'route', isNew: true, title: '发卡降级兜底', brief: '验证卡片失败自动退回文本' },
@@ -6339,6 +6365,11 @@ describe('SuperAgent 子话题根卡片与追投留痕卡片', () => {
       const fallbackSeed = h.sentTexts.find(t => t.chatId === 'oc_worker_pool');
       expect(fallbackSeed?.text).toContain('🧵 【T-1】[Super-Agent 子任务] 发卡降级兜底');
       expect(fallbackSeed?.text).toContain('来源入口：主人私聊');
+      expect(h.repliedTexts.some(r =>
+        r.targetMessageId === threadRoot
+        && r.replyInThread === true
+        && r.text.includes('🧵 【T-1】[Super-Agent 子任务] 发卡降级兜底'),
+      )).toBe(true);
 
       // 追投卡片失败时同样回退纯文本
       h.failReplyCardFor(threadRoot);

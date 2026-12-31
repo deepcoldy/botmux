@@ -242,16 +242,41 @@ function escapeInline(text: string): string {
 }
 
 /**
+ * 为 at 检测构造一次、非递归的实体解码副本。不能用连续 replace 形成二次解码：
+ * `&amp;lt;at` 在本轮只会变成可见的 `&lt;at`，不能被误判成原生控件。
+ */
+function decodeCardEntitiesForAtDetection(text: string): string {
+  const named = new Map<string, string>([
+    ['lt', '<'], ['gt', '>'], ['amp', '&'], ['quot', '"'], ['apos', "'"],
+    ['nbsp', '\u00a0'], ['ensp', '\u2002'], ['emsp', '\u2003'], ['tab', '\t'], ['newline', '\n'],
+  ]);
+  return text.replace(/&(?:#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]+);/giu, token => {
+    const body = token.slice(1, -1);
+    if (body.startsWith('#')) {
+      const radix = body[1]?.toLowerCase() === 'x' ? 16 : 10;
+      const digits = body.slice(radix === 16 ? 2 : 1);
+      const codePoint = Number.parseInt(digits, radix);
+      return Number.isFinite(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : '';
+    }
+    return named.get(body.toLowerCase()) ?? token;
+  });
+}
+
+/**
  * 中和用户可控文本里的原生 at 提及控件。飞书卡片 Markdown 会先做一次 HTML
- * 实体解码再识别 `<at>`：
- * - 实体编码形式（`&lt;at`、`&#60;at`、`&#x3c;at`，含闭合斜杠/自闭合）先把编码的
- *   左尖括号换成全角，使一次实体解码后仍不是标签；
- * - 原始 `<at ...>` / `</at>` 复用 send-policy 的全角中和（全角括号无法被解码还原）。
- * 其余 Markdown 语法与普通文本保持不变。
+ * 实体解码再识别 `<at>`，所以不能只对 `&lt;at` 做单一正则：数字实体可有前导零，
+ * 标签名本身也可写成 `&lt;&#97;t` 或 `<&#97;t`。
+ *
+ * 常见原始形式先复用 send-policy 的全角中和；若解码副本仍能识别 at，则保守地
+ * 把其余原始/编码左尖括号都换成全角。该降级只影响仍含攻击形态的消息；
+ * 未触发时普通 Markdown、链接 URL 中的 `&` 与非 at 标签均原样保留。
  */
 function neutralizeLarkAtControls(text: string): string {
-  const encodedAtOpener = /&(?:lt|#60|#x0*3c);(\s*\/?at\b)/giu;
-  return neutralizeLarkAtTags(text.replace(encodedAtOpener, '＜$1'));
+  const neutralized = neutralizeLarkAtTags(text);
+  if (!/<\/?at(?:\s|>|\/)/iu.test(decodeCardEntitiesForAtDetection(neutralized))) return neutralized;
+  return neutralized.replace(/<|&(?:lt|#0*60|#x0*3c);/giu, '＜');
 }
 
 /**
