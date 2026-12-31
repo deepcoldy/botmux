@@ -100,6 +100,7 @@ vi.mock('../src/core/protected-http-egress.js', async importOriginal => ({
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { resolveSender } from '../src/im/lark/identity-cache.js';
 import { deleteMessage } from '../src/im/lark/client.js';
+import { resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import {
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleNewTopic as handleNewTopic,
@@ -576,6 +577,53 @@ describe('messages that arrive before a new session has forked its opening', () 
     expect(activeSessions.get(sessionKey(CHAT, APP))).toBe(ds);
     expect(ds.currentReplyTarget).toMatchObject({ rootMessageId: 'om_top' });
     expect(vi.mocked(deleteMessage)).not.toHaveBeenCalledWith(APP, 'om_top');
+  });
+
+  it.each([
+    ['fire-and-forget', undefined],
+    ['waitForFinalOutput', { waitForFinalOutput: true, timeoutMs: 1000 }],
+    ['asyncReturnSessionId', { asyncReturnSessionId: true }],
+  ] as const)('%s: a shared missing-directory opening keeps the seed used by its admitted followers', async (_name, options) => {
+    useSharedGroup();
+    // Explicit shared topics have an extra roster/mode lookup before creation.
+    // Hold only the lookup immediately preceding the fork, once the new session
+    // has been registered and a follower can actually join its route.
+    mocks.listChatBotMembers.mockImplementation(async () => {
+      if (activeSessions.size === 0) return [];
+      await holdBeforeFork();
+      return [];
+    });
+    const { ds, opening } = await openWithFollower(() => trigger(
+      options,
+      { presentation: { topicMessage: 'SHARED_OPENING' } },
+    ), 'om_top');
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new MissingWorkingDirError('/tmp'); });
+    mayFork.resolve();
+    const opened = await opening.catch(() => undefined) as any;
+    const preservedCurrentRoot = ds.currentReplyTarget?.rootMessageId;
+    const preservedSessionCurrentRoot = ds.session.currentReplyTarget?.rootMessageId;
+    await say('om_later', 'LATER');
+    await settleDeferredFollowers(ds, 1);
+
+    if (options?.asyncReturnSessionId) {
+      expect(opened).toMatchObject({ ok: false, state: 'failed', errorCode: 'no_output' });
+    }
+    const triggerId = opened?.triggerId ?? Object.keys(ds.session.turnReplyContexts ?? {})
+      .find(turnId => turnId.startsWith('trg_'))!;
+    expect(triggerId).toBeTruthy();
+    expect(received.find(message => message.type === 'init')?.turnId).toBe('om_in_window');
+    expect(deliveredTurns()).toEqual(['om_later']);
+    expect(ds.session.status).toBe('active');
+    expect(vi.mocked(deleteMessage)).not.toHaveBeenCalled();
+    expect(preservedCurrentRoot).toBe('om_top');
+    expect(preservedSessionCurrentRoot).toBe('om_top');
+    expect(ds.session.turnReplyContexts?.[triggerId]?.target)
+      .toEqual({ mode: 'thread', rootMessageId: 'om_top' });
+    expect(ds.session.replyTargets?.[triggerId]?.rootMessageId).toBe('om_top');
+    expect(resolveSessionReplyTarget(ds, 'om_in_window'))
+      .toEqual({ mode: 'thread', rootMessageId: 'om_top' });
+    expect(resolveSessionReplyTarget(ds, 'om_later'))
+      .toEqual({ mode: 'plain', chatId: CHAT });
   });
 
   it.each([['HTTP trigger', () => trigger()], ['scheduled task', runScheduledTask]] as const)(

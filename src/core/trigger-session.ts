@@ -54,6 +54,7 @@ import { markSessionActivity } from './session-activity.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
 import { hasOnlyInFlightOpeningAdmission, releaseFailedOpeningOnInput, trackOpeningRoute, type FailedOpeningRelease } from './opening-route.js';
+import { isTerminalMissingWorkingDirError } from './working-dir-recovery.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -1758,6 +1759,29 @@ async function dispatchSessionTurn(
         };
       }
       if (decision.kind === 'terminal') {
+        const pendingAsync = asyncTriggerStore.lookup(hit.sessionId, hit.triggerId);
+        if (pendingAsync?.ownerLarkAppId === hit.ownerLarkAppId && pendingAsync.result.status === 'pending') {
+          // A previous POST may have reported only a retryable 5xx after its
+          // strict terminal write failed. The lease alone must not turn that
+          // into an observable `failed`: converge the durable pending row now.
+          try {
+            const outcome = asyncTriggerStore.recordFailedStrict(hit.sessionId, hit.triggerId, Date.now(), larkAppId, 'dispatch_unknown');
+            if (outcome === 'already_completed') {
+              return {
+                ...buildAsyncQueuedResponse(hit.triggerId, hit.sessionId, decision.chatId, 'idempotency key already completed; reuse the session (poll trigger-result)'),
+                idempotencyKey,
+                idempotent: true,
+              };
+            }
+          } catch (e) {
+            return {
+              ok: false,
+              errorCode: 'trigger_failed',
+              error: `idempotent terminal outcome could not be persisted: ${(e as Error).message}`,
+              idempotencyKey,
+            };
+          }
+        }
         return {
           ok: false,
           state: 'failed',
@@ -3124,6 +3148,28 @@ async function dispatchSessionTurn(
     hasQueuedActivationAdmissionGate(newDs)
     || (newDs.session.queuedActivationTail?.length ?? 0) > 0
     || (newDs.pendingFollowUps?.length ?? 0) > 0;
+  const admittedSharedFollowerTurnIds = (): Set<string> => new Set([
+    ...(newDs.session.queuedActivationTail ?? []).map(entry => entry.turnId),
+    ...(newDs.session.queuedActivationTurnId ? [newDs.session.queuedActivationTurnId] : []),
+    ...(newDs.session.queuedActivationRawTurnId ? [newDs.session.queuedActivationRawTurnId] : []),
+    ...(newDs.pendingFollowUpTurnIds ?? []),
+  ]);
+  const preserveSharedFollowerReplyState = (turnIds: Set<string>): void => {
+    const rootMessageId = sharedTopicRootId;
+    if (!rootMessageId || turnIds.size === 0) return;
+    for (const turnId of turnIds) {
+      const target = session.replyTargets?.[turnId];
+      if (target) target.rootMessageId = rootMessageId;
+      const context = session.turnReplyContexts?.[turnId];
+      if (context) context.target = { mode: 'thread', rootMessageId };
+      if (newDs.currentReplyTarget?.turnId === turnId) newDs.currentReplyTarget.rootMessageId = rootMessageId;
+      if (session.currentReplyTarget?.turnId === turnId) session.currentReplyTarget.rootMessageId = rootMessageId;
+    }
+    // Keep the recovered follower's durable reply ownership aligned with the
+    // preserved seed. Newer messages are deliberately absent from turnIds and
+    // therefore keep their independent plain-chat routing.
+    sessionStore.updateSession(session);
+  };
   let rollbackNewSharedReplyState: (() => void) | undefined;
   const snapshotNewSharedReplyState = (): void => {
     if (!sharedTopicRootId || rollbackNewSharedReplyState) return;
@@ -3464,7 +3510,11 @@ async function dispatchSessionTurn(
       && !failedForkWithFollowers()) {
       await abortUnstartedNewSharedSession();
     }
-    if (waitDispatchThrew) await settleFailedFork(waitForkError);
+    if (waitDispatchThrew) {
+      const followerTurnIds = admittedSharedFollowerTurnIds();
+      await settleFailedFork(waitForkError);
+      if (isTerminalMissingWorkingDirError(waitForkError)) preserveSharedFollowerReplyState(followerTurnIds);
+    }
     return waitResult;
   }
 
@@ -3626,32 +3676,52 @@ async function dispatchSessionTurn(
       // return the terminal failed. (finding: double storage failure must be a
       // fail-closed 5xx, not a phantom `failed`.)
       let terminalDurable = false;
-      if (idempotencyKey) {
-        try {
-          asyncTriggerStore.recordFailedStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'dispatch_unknown');
-          terminalDurable = true;
-        } catch (e) {
-          logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — lease stays attempting for next-boot reconcile: ${(e as Error).message}`);
+      try {
+        // Every begun async trigger already has a durable pending row, not only
+        // idempotency-keyed ones. A retained session must never leave that row
+        // polling `running` forever after the POST has reported failure.
+        asyncTriggerStore.recordFailedStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'dispatch_unknown');
+        terminalDurable = true;
+      } catch (e) {
+        const pending = newDs.asyncTriggerResults?.get(triggerId);
+        if (pending?.status === 'pending' && pending.hostMemoryRejectedAt === undefined) {
+          // Let trigger-result and same-key retries repair the durable terminal
+          // after storage recovers instead of relying on the attempting lease to
+          // invent a failed outcome. This shares the existing deferred-launch
+          // settlement path, including completed-wins and no-replay behavior.
+          delete pending.awaitingWorkerAdmission;
+          pending.deferredLaunchFailedAt ??= Date.now();
         }
+        logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — terminal stays pending for retry/reconcile: ${(e as Error).message}`);
       }
+      const terminalMissingDir = isTerminalMissingWorkingDirError(err);
       if (!idempotencyKey && !httpVirtual && failedForkWithFollowers()) {
         // This is a shared chat now. Settle just the failed async request,
         // preserving the independently admitted human turns on this session.
+        const followerTurnIds = admittedSharedFollowerTurnIds();
         const pending = newDs.asyncTriggerResults?.get(triggerId);
         if (pending?.status === 'pending') pending.deferredLaunchFailedAt = Date.now();
         const result = settleAsyncDeferredLaunchFailure(newDs, triggerId);
         openingRoute.failFork(true);
+        preserveSharedFollowerReplyState(followerTurnIds);
         if (result) return asyncAdmissionPostResponse(result);
+      } else if (terminalMissingDir) {
+        // Preserve the retained session and any shared seed used by admitted
+        // followers; only the failed opening is abandoned. Other errors keep
+        // the existing close + withdrawal behavior.
+        const followerTurnIds = admittedSharedFollowerTurnIds();
+        await settleFailedFork(err);
+        preserveSharedFollowerReplyState(followerTurnIds);
       } else {
         withdrawSharedTopicSeed();
         try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
       }
-      if (idempotencyKey && !terminalDurable) {
+      if (!terminalDurable) {
         return {
-          ok: false, errorCode: 'trigger_failed',
+          ok: false, triggerId, errorCode: 'trigger_failed',
           error: `dispatch failed and terminal outcome could not be persisted: ${(err as Error).message}`,
           target: { kind: 'turn', sessionId: session.sessionId, chatId },
-          idempotencyKey,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         };
       }
       return {
@@ -3695,7 +3765,9 @@ async function dispatchSessionTurn(
     if ((sharedTopicRootId || rollbackNewSharedReplyState) && !failedForkWithFollowers()) {
       await abortUnstartedNewSharedSession();
     }
+    const followerTurnIds = admittedSharedFollowerTurnIds();
     await settleFailedFork(err);
+    if (isTerminalMissingWorkingDirError(err)) preserveSharedFollowerReplyState(followerTurnIds);
     throw err;
   }
 
