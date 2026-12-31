@@ -6593,13 +6593,23 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                   staleCardId,
                   (cardJson, uuid) => sessionReply(rootId, cardJson, 'interactive', undefined, uuid ? { uuid } : undefined),
                 );
-                if (reconciled.status !== 'committed') return;
+                // A real lifecycle race still owns silence. A preserved owner-DM
+                // card instead means resumeSession already succeeded: acknowledge
+                // that recovery without claiming a public repost or withdrawal.
+                if (reconciled.status === 'superseded') return;
                 if (resumeMsg) {
                   await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
                 }
                 // 日志措辞要反映是否真的发了文本回执：仅普通恢复且开关开启时 resumeMsg
                 // 为 undefined（静默）；默认回执、新会话提醒、远端进度仍会发文本。
                 const receiptSuffix = resumeMsg ? ' + text' : '';
+                if (reconciled.status === 'preserved') {
+                  logger.info(
+                    `[${targetSessionId.substring(0, 8)}] Resumed via card button `
+                    + `(owner-DM card preserved after identity conflict${receiptSuffix})`,
+                  );
+                  return;
+                }
                 logger.info(
                   `[${targetSessionId.substring(0, 8)}] Resumed via card button `
                   + (reconciled.reposted

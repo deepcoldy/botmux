@@ -100,6 +100,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
   deliverWriteLinkCard: vi.fn(),
   deliverEphemeralOrReply: (...args: any[]) => deliverEphemeralOrReplyMock(...(args as [])),
   CARD_POSTING_SENTINEL: '__posting__',
+  // The real lifecycle fence is exercised through the dashboard IPC integration;
+  // this harness isolates the card caller's handling of a valid preserved result.
+  canCommitStreamingCardPublication: vi.fn(() => true),
   requestSessionRestart: (...args: any[]) => requestSessionRestartMock(...(args as [])),
   isSessionTransferring: vi.fn(() => false),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
@@ -110,6 +113,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   codexAppStopCardTarget: vi.fn(() => undefined),
   sendWorkerSessionInput: vi.fn(),
   dshRuntimeForSession: vi.fn(() => undefined),
+  resumeProbeEnvForSession: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
@@ -176,6 +180,7 @@ vi.mock('../src/core/legacy-tmates-delivery.js', () => ({
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import {
+  deleteMessage,
   replyMessage,
   sendEphemeralCard,
   sendMessage,
@@ -301,7 +306,7 @@ function returnedCloseButton(result: any): any {
 function expectZeroExtraMessages(deps: any) {
   expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
   expect(deps.sessionReply).not.toHaveBeenCalled();
-  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+  for (const mock of [deleteMessage, replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
     expect(vi.mocked(mock)).not.toHaveBeenCalled();
   }
 }
@@ -320,7 +325,7 @@ beforeEach(() => {
   vi.mocked(sendWorkerSessionInput).mockClear();
   closeSessionMock.mockClear();
   deliverEphemeralOrReplyMock.mockClear();
-  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+  for (const mock of [deleteMessage, replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
     vi.mocked(mock).mockClear();
   }
   buildStreamingCardJsonMock.mockReset();
@@ -706,6 +711,34 @@ describe('close card action', () => {
     expect(deps.sessionReply).toHaveBeenCalledExactlyOnceWith(ROOT, `⚠️ ${legacyTMatesResidualClause()}`, undefined, LARK_APP_ID);
   });
 
+  it('acknowledges a successful resume while an owner-DM identity conflict preserves the card', async () => {
+    const { resumeSession } = await import('../src/core/session-manager.js');
+    const ds = makeDs({
+      streamCardNonce: 'runtime-conflict-nonce',
+      sessionOverrides: {
+        ownerDmStreamCard: {
+          messageId: 'om_stream_card', turnId: 'om_owner_turn', ownerOpenId: OWNER, nonce: 'persisted-proof-nonce',
+        },
+      },
+    });
+    vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds });
+    const deps = depsWith(ds);
+
+    const ack = await handleCardAction(actionData('resume', ADMIN), deps, LARK_APP_ID);
+    expect(ack).toBeUndefined();
+    await vi.waitFor(() => expect(deliverEphemeralOrReplyMock).toHaveBeenCalledTimes(1));
+
+    expect(ds.session.status).toBe('active');
+    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledWith(
+      ds, ADMIN, expect.any(String), 'text', expect.any(Function),
+    );
+    // The only visible write is the text recovery notice: no public interactive
+    // successor, PATCH, or withdrawal of the preserved private predecessor.
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(deleteMessage).not.toHaveBeenCalled();
+  });
+
   it('keeps restart operator-only for the session owner', async () => {
     const ds = makeDs();
     const result = await handleCardAction(actionData('restart', OWNER), depsWith(ds), LARK_APP_ID);
@@ -958,11 +991,15 @@ describe('personal substitute owner-DM streaming card actions', () => {
     },
     {
       name: 'replaced card', clicker: OWNER,
-      mutate: (ds: DaemonSession, _data: any) => {
+      mutate: (ds: DaemonSession, data: any) => {
         bindOpeningOwnerPublication(ds);
         ds.streamCardId = 'om_second_turn_card';
+        ds.streamCardNonce = 'second-nonce';
+        data.action.value.card_nonce = 'second-nonce';
+        // Keep the current publication's exact turn policy and nonce valid.
+        // Only the callback message id still names the replaced predecessor.
         ds.session.ownerDmStreamCard = {
-          messageId: 'om_second_turn_card', turnId: 'om_second_turn', ownerOpenId: OWNER, nonce: 'second-nonce',
+          messageId: 'om_second_turn_card', turnId, ownerOpenId: OWNER, nonce: 'second-nonce',
         };
       },
     },

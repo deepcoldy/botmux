@@ -956,8 +956,8 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     const firstNonce = ds.streamCardNonce!;
     const created = sim.wireAttempts.at(-1)!;
     expect(created).toMatchObject({ endpoint: 'create', destination: OWNER, messageId: firstCard });
-    expect(created.content).toContain('私聊 · Example Sender');
-    expect(created.content).toContain('提问：Summarize the current task');
+    expect(created.content).toContain('Example Sender');
+    expect(created.content).toContain('Summarize the current task');
     expect(created.content).toContain('personal_substitute_owner_dm');
     expectDirectOwnerTerminal(created.content, ds.session.sessionId, firstTurn);
     expect(ds.currentTurnId).toBeUndefined();
@@ -989,7 +989,13 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
 
     ds.lastScreenStatus = 'idle';
     markPersonalSubstituteOwnerDmDelivery(ds, firstTurn, 'delivered');
-    await vi.waitFor(() => expect(sim.byId.get(firstCard)!.content).toContain('已以本人身份回复'));
+    // The durable pending settlement is cleared only by the confirmed exact-card
+    // PATCH. This pins delivery without coupling the test to localized card copy.
+    await vi.waitFor(() => expect(ds.session.replyTargets![firstTurn]!.ownerDmCardSettlement).toBeUndefined());
+    expect(ds.personalOwnerDmDelivery).toMatchObject({
+      turnId: firstTurn, status: 'delivered', cardId: firstCard, cardNonce: firstNonce,
+    });
+    expect(sim.patches.at(-1)).toMatchObject({ messageId: firstCard });
     expectDirectOwnerTerminal(sim.byId.get(firstCard)!.content, ds.session.sessionId, firstTurn);
     expect(authorizePersonalSubstituteOwnerDmCardAction(ds, {
       operatorOpenId: OWNER, cardMessageId: firstCard, sessionId: ds.session.sessionId, cardNonce: firstNonce,
@@ -1065,8 +1071,12 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     await vi.waitFor(() => expect(ds.session.ownerDmStreamCard?.turnId).toBe(turnId));
 
     const cardId = ds.streamCardId!;
+    const openingContent = sim.byId.get(cardId)!.content;
+    expect(openingContent).toContain('Example Sender');
+    expect(openingContent).toContain('Summarize the current task');
+    expect(openingContent).toContain('personal_substitute_owner_dm');
     expect(sim.wireAttempts.at(-1)).toMatchObject({ endpoint: 'create', destination: OWNER, messageId: cardId });
-    expectDirectOwnerTerminal(sim.byId.get(cardId)!.content, ds.session.sessionId, turnId);
+    expectDirectOwnerTerminal(openingContent, ds.session.sessionId, turnId);
     expect(ds.currentTurnId).toBeUndefined();
     expect(ds.streamCardDisplayTarget).toMatchObject({ messageId: cardId, mode: 'follow-live', turnId });
     expect(authorizePersonalSubstituteOwnerDmCardAction(ds, {
@@ -1109,8 +1119,8 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
 
     expect(sim.wireAttempts).toHaveLength(0);
     const restored = sim.patches.filter(patch => patch.messageId === cardId).at(-1)!.content;
-    expect(restored).toContain('私聊 · Example Sender');
-    expect(restored).toContain('提问：Summarize the current task');
+    expect(restored).toContain('Example Sender');
+    expect(restored).toContain('Summarize the current task');
     expectDirectOwnerTerminal(restored, ds.session.sessionId, turnId);
     expect(ds.currentTurnId).toBeUndefined();
     expect(ds.streamCardDisplayTarget).toMatchObject({ messageId: cardId, mode: 'follow-live', turnId });
@@ -1176,7 +1186,7 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     refreshStreamingCardUsage(ds, { stateChange: true });
     await expect(postFreshStreamingCard(ds, sessionReply)).resolves.toBe(false);
     const resumePost = vi.fn(async () => 'om_must_not_repost_conflict');
-    await expect(reconcileResumedStreamingCard(ds, cardId, resumePost)).resolves.toEqual({ status: 'superseded' });
+    await expect(reconcileResumedStreamingCard(ds, cardId, resumePost)).resolves.toEqual({ status: 'preserved' });
     expect(resumePost).not.toHaveBeenCalled();
     expect(sim.deletes).not.toContain(cardId);
     await flush();

@@ -14362,7 +14362,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
       staleCardId,
       (cardJson, uuid) => replyMessage(ds.larkAppId, rootMessageId, cardJson, 'interactive', true, uuid),
     ).then(async (result) => {
-      if (result.status === 'committed') await postResumeNotice();
+      // Resume has already committed the session lifecycle. A preserved private
+      // card still owes the ordinary recovery notice; only a real supersede stays silent.
+      if (result.status === 'committed' || result.status === 'preserved') await postResumeNotice();
     }).catch(async (err) => {
       logger.warn(`[resume] failed to reconcile original streaming card: ${ipcErrorText(err)}`);
       await postResumeNotice();
