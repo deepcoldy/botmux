@@ -348,8 +348,49 @@ describe('messages that arrive before a new session has forked its opening', () 
     expect(ds.initialStartPending).toBe(false);
   });
 
+  const allOpenings: typeof openings = [
+    ...openings,
+    ['human message', () => handleNewTopic(humanMessage('om_opening', 'OPENING'), chatCtx('om_opening'))],
+  ];
+
   describe.each(holds)('an opening that is %s', (_hold, holdStart) => {
-    it.each(openings)('%s: keeps its followers behind it until it starts', async (_name, startOpening) => {
+    it.each(allOpenings)('%s: the first follower arrives after fork returns, before the worker starts', async (_name, startOpening) => {
+      const opening = startOpening();
+      await reserved.promise;
+      const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+      const letStart = holdStart();
+      mayFork.resolve();
+      await opening;
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+      await say('om_first_late', 'FIRST_LATE');
+      await say('om_second_late', 'SECOND_LATE');
+      const waiting = ds.session.queuedActivationTail?.map(entry => entry.turnId);
+      letStart();
+      expect(waiting).toEqual(['om_first_late', 'om_second_late']);
+      await settleDeferredFollowers(ds, 2);
+      expect(received.find(message => message.type === 'init').queuedActivationToken).toBeUndefined();
+      expect(deliveredTurns()).toEqual(['om_first_late', 'om_second_late']);
+      expect(ds.session.queuedActivationTail).toBeUndefined();
+    });
+
+    it('opens the route on final admission even if no follower ever arrived', async () => {
+      const opening = trigger();
+      await reserved.promise;
+      const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+      const letStart = holdStart();
+      mayFork.resolve();
+      await opening;
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+      letStart();
+      await vi.waitFor(() => {
+        expect(mocks.spawnWorker).toHaveBeenCalledTimes(1);
+        expect(ds.initialStartPending).toBe(false);
+      });
+      await say('om_live', 'LIVE');
+      expect(deliveredTurns()).toEqual(['om_live']);
+    });
+
+    it.each(allOpenings)('%s: keeps its followers behind it until it starts', async (_name, startOpening) => {
       const { ds, opening } = await openWithFollower(startOpening);
       const letStart = holdStart();
       mayFork.resolve();

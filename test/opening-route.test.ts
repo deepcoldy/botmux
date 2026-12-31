@@ -81,14 +81,17 @@ describe('trackOpeningRoute', () => {
     expect(handOver).not.toHaveBeenCalled();
   });
 
-  it('does not touch a route it already opened when a deferred start ends late', () => {
+  it('ignores an old admission after another opening claimed the same session', () => {
     const ds = openingSession();
-    const options = startingOpening(ds);
-    expect(ds.initialStartPending).toBe(false);
-    ds.initialStartPending = true; // another opening claimed the route meanwhile
-    options.onAdmission!('accepted');
+    const previous = startingOpening(ds);
     expect(ds.initialStartPending).toBe(true);
+    const current = startingOpening(ds, 'silent');
+    previous.onAdmission!('accepted');
+    expect(ds.initialStartPending).toBe(true);
+    ds.session.queuedActivationTail = [follower];
     expect(handOver).not.toHaveBeenCalled();
+    current.onAdmission!('accepted');
+    expect(handOver).toHaveBeenCalledTimes(1);
   });
 
   it('ignores a deferred start that ends after the session was closed or replaced', () => {
