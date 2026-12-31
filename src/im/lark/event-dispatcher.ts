@@ -226,7 +226,7 @@ import {
   releaseReverifySlot,
 } from './mention-reverify.js';
 import { ingestGroupContextEvent, ingestGroupContextRecall, isGroupContextEnabled } from '../../services/group-context-ingest.js';
-import { getGroupContextMessage } from '../../services/group-context-store.js';
+import { lookupGroupContextChatId, getGroupContextMessage, type GroupContextChatIdLookup } from '../../services/group-context-store.js';
 import { hasTriggeredMessage, markMessageTriggered, _resetCacheForTest as _resetTriggeredMessagesForTest } from '../../services/triggered-message-store.js';
 import { ensureDefaultOncallBound } from '../../services/oncall-store.js';
 import { ensureSignedChatDefault } from '../../services/signed-chat-defaults.js';
@@ -2528,6 +2528,24 @@ function hasCachedGroupContextMessage(larkAppId: string, chatId: string, message
   } catch {
     return false;
   }
+}
+
+function lookupCachedGroupContextChatId(larkAppId: string, messageId: string): GroupContextChatIdLookup {
+  if (!larkAppId || !messageId) return { kind: 'missing' };
+  try {
+    return lookupGroupContextChatId(larkAppId, messageId);
+  } catch {
+    // A local read failure cannot prove that the receive partition is unambiguous.
+    return { kind: 'ambiguous' };
+  }
+}
+
+function chatIdFromPrimaryPartition(larkAppId: string, partitionKey: unknown): string | undefined {
+  if (typeof partitionKey !== 'string') return undefined;
+  const prefix = `lark-message-routing:${larkAppId}:`;
+  if (!partitionKey.startsWith(prefix)) return undefined;
+  const chatId = partitionKey.slice(prefix.length).trim();
+  return chatId && chatId !== '__chatless__' ? chatId : undefined;
 }
 
 /** Whether a recalled capture should append a group-context tombstone. A cached
@@ -6446,31 +6464,86 @@ function recoveryChatType(chat: ChatBrief): 'group' | 'p2p' {
   return chat.chatMode === 'p2p' ? 'p2p' : 'group';
 }
 
+interface PrimaryUpdatedIngressAnchor {
+  partitionKey: string;
+  /** Always persist authoritative chat identity so replays keep one payload shape. */
+  chatId: string;
+  authoritativeRecall?: true;
+}
+
 async function primaryUpdatedMessageIngressAnchor(
   larkAppId: string,
   message: any,
-): Promise<string> {
+  recoverRecalledChatId: () => Promise<string | undefined>,
+): Promise<PrimaryUpdatedIngressAnchor> {
   if (typeof message?.chat_id === 'string' && message.chat_id.trim()) {
-    return rawMessageIngressAnchor(larkAppId, message);
+    const chatId = message.chat_id.trim();
+    return { partitionKey: rawMessageIngressAnchor(larkAppId, message), chatId };
   }
   const messageId = typeof message?.message_id === 'string' ? message.message_id : '';
   if (!messageId.startsWith('om_')) {
     throw new Error('durable primary update has no message identity');
   }
-  const detail = await runWithAbortDeadline(
-    signal => getMessageDetail(larkAppId, messageId, {
-      userCardContent: false,
-      timeoutMs: PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS,
-      signal,
-    }),
-    PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS,
-    `primary ingress resolve update chat ${messageId.substring(0, 12)}`,
-  );
-  const chatId = detail?.items?.[0]?.chat_id ?? detail?.message?.chat_id ?? detail?.chat_id;
+  const recoverAuthoritativeRecall = async (): Promise<PrimaryUpdatedIngressAnchor | undefined> => {
+    const chatId = await runWithAbortDeadline(
+      recoverRecalledChatId,
+      PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS,
+      `primary ingress resolve recalled update chat ${messageId.substring(0, 12)}`,
+    );
+    if (!chatId) return undefined;
+    return {
+      partitionKey: rawMessageIngressAnchor(larkAppId, { ...message, chat_id: chatId }),
+      chatId,
+      authoritativeRecall: true,
+    };
+  };
+  let detail: any;
+  try {
+    detail = await runWithAbortDeadline(
+      signal => getMessageDetail(larkAppId, messageId, {
+        userCardContent: false,
+        timeoutMs: PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS,
+        signal,
+      }),
+      PRIMARY_INGRESS_UPDATE_CHAT_LOOKUP_TIMEOUT_MS,
+      `primary ingress resolve update chat ${messageId.substring(0, 12)}`,
+    );
+  } catch (error) {
+    if (!classifyMessageGoneError(error)) throw error;
+    // A recalled detail cannot supply chat_id. Recover it from the durable receive
+    // row or a unique cached group-context row, then enrich the enqueued payload so
+    // the consumer's second gone readback can still persist the same tombstone.
+    const recovered = await recoverAuthoritativeRecall();
+    if (recovered) return recovered;
+    throw error;
+  }
+  const current = selectExactReadbackMessage(detail, messageId);
+  const authoritativeRecall = isMessagePayloadMarkedDeleted(current);
+  const chatId = current?.chat_id ?? detail?.message?.chat_id ?? detail?.chat_id;
+  if ((!chatId || typeof chatId !== 'string' || !chatId.trim()) && authoritativeRecall) {
+    const recovered = await recoverAuthoritativeRecall();
+    if (recovered) return recovered;
+  }
   if (typeof chatId !== 'string' || !chatId.trim()) {
     throw new Error(`durable primary update ${messageId} has no authoritative chat_id`);
   }
-  return rawMessageIngressAnchor(larkAppId, { ...message, chat_id: chatId.trim() });
+  const normalizedChatId = chatId.trim();
+  return {
+    partitionKey: rawMessageIngressAnchor(larkAppId, { ...message, chat_id: normalizedChatId }),
+    chatId: normalizedChatId,
+    ...(authoritativeRecall ? { authoritativeRecall: true as const } : {}),
+  };
+}
+
+function withUpdatedMessageChatId(data: any, eventMessage: any, chatId: string): any {
+  if (!chatId || eventMessage?.chat_id === chatId) return data;
+  if (data?.message === eventMessage) {
+    return { ...data, message: { ...eventMessage, chat_id: chatId } };
+  }
+  if (data?.event?.message === eventMessage) {
+    return { ...data, event: { ...data.event, message: { ...eventMessage, chat_id: chatId } } };
+  }
+  return data;
 }
 
 /** Run one recovery read through the pacer. A Feishu frequency-control answer
@@ -9991,6 +10064,7 @@ export interface LarkEventDispatcherRuntimeOptions {
     partitionKey: string;
     data: unknown;
     orderingKey?: string;
+    authoritativeRecall?: true;
   }) => Promise<unknown>;
   /** Ordering for an edit event, started when the frame arrives. */
   resolvePrimaryUpdatedOrdering?: (
@@ -10002,6 +10076,10 @@ export interface LarkEventDispatcherRuntimeOptions {
       waitForReceiveRow?: boolean;
     },
   ) => Promise<{ orderingKey?: string; reason?: string }>;
+  /** Read the stored receive row's partition for a chatless edit whose detail
+   * lookup authoritatively reports a recall. Optional for legacy providers; the
+   * dispatcher also tries a unique cached group-context chat before retrying. */
+  readPrimaryUpdatedPartitionKey?: (data: unknown) => Promise<string | undefined>;
   /** Wait (bounded) for the chat's topology before a receive row is keyed. The
    * durable eventId lets serial ingress/consumer stages share one raw attempt. */
   awaitPrimaryOrderingChatMode?: (chatId: string | undefined, eventId?: string) => Promise<void> | undefined;
@@ -10013,6 +10091,7 @@ export interface LarkEventDispatcherRuntimeOptions {
     partitionKey: string;
     data: unknown;
     orderingKey?: string;
+    authoritativeRecall?: true;
   }) => Promise<unknown>;
   /** 补收要扫的群：最近用过机器人的群。不给，或 env 把范围设成 `all`，就列全部群。 */
   listPrimaryRecoveryChats?: () => Promise<ChatBrief[]>;
@@ -14340,15 +14419,25 @@ export function createLarkEventDispatcherRuntime(
       // 若本条编辑事件此前已权威确认撤回（例如上次因群类型查询失败而安排重试），
       // 重试期回读瞬时失败必须继续返回 retry，不能把待补写的群上下文墓碑静默丢弃。
       let current: any;
-      try {
-        current = await readExactMessageForMention(larkAppId, messageId);
-      } catch (err) {
-        if (primary && eventChatId && isRecentlyRecalledLocally(larkAppId, messageId, eventChatId, updatedTenantKey, updatedDomainScope)) {
-          logger.warn(`[message-updated:${larkAppId}] 已确认撤回消息重试回读失败，稍后重试 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
-          return { kind: 'retry', reason: 'message_recalled_readback_failed' };
+      if (primary?.message.authoritativeRecall) {
+        const confirmedChatId = chatIdFromPrimaryPartition(larkAppId, primary.message.partitionKey);
+        if (!eventChatId || confirmedChatId !== eventChatId) {
+          return { kind: 'retry', reason: 'message_recall_confirmation_invalid' };
         }
-        logger.warn(`[message-updated:${larkAppId}] 回读消息失败，忽略编辑事件 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
-        return;
+        // The ingress already obtained structured 230011/230110 evidence. Do not
+        // erase it with a second transient readback failure in the consumer.
+        current = { ...eventMessage, deleted: true };
+      } else {
+        try {
+          current = await readExactMessageForMention(larkAppId, messageId);
+        } catch (err) {
+          if (primary && eventChatId && isRecentlyRecalledLocally(larkAppId, messageId, eventChatId, updatedTenantKey, updatedDomainScope)) {
+            logger.warn(`[message-updated:${larkAppId}] 已确认撤回消息重试回读失败，稍后重试 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
+            return { kind: 'retry', reason: 'message_recalled_readback_failed' };
+          }
+          logger.warn(`[message-updated:${larkAppId}] 回读消息失败，忽略编辑事件 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
+          return;
+        }
       }
       primary?.context.signal.throwIfAborted();
       if (!current) {
@@ -14364,7 +14453,23 @@ export function createLarkEventDispatcherRuntime(
           );
           return primary ? { kind: 'ignored', reason: 'message_recalled_chat_mismatch' } : undefined;
         }
-        const recalledChatId = currentChatId || eventChatId;
+        const partitionChatId = chatIdFromPrimaryPartition(larkAppId, primary?.message.partitionKey);
+        const context = partitionChatId || (!currentChatId && !eventChatId)
+          ? lookupCachedGroupContextChatId(larkAppId, messageId)
+          : { kind: 'missing' } as const;
+        if (context.kind === 'ambiguous' && primary) {
+          logger.warn(`[message-updated:${larkAppId}] 撤回消息本地群归属有歧义，稍后重试 msg=${messageId.substring(0, 12)}`);
+          return { kind: 'retry', reason: 'message_recalled_chat_ambiguous' };
+        }
+        const contextChatId = context.kind === 'unique' ? context.chatId : '';
+        if (partitionChatId
+            && ((currentChatId && currentChatId !== partitionChatId)
+              || (eventChatId && eventChatId !== partitionChatId)
+              || (contextChatId && contextChatId !== partitionChatId))) {
+          logger.warn(`[message-updated:${larkAppId}] 撤回消息 durable partition 与本地归属不一致，跳过清理 msg=${messageId.substring(0, 12)}`);
+          return { kind: 'ignored', reason: 'message_recalled_chat_mismatch' };
+        }
+        const recalledChatId = currentChatId || eventChatId || partitionChatId || contextChatId;
         logger.info(`[message-updated:${larkAppId}] 回读确认消息已撤回/删除，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         rememberLocallyRecalledMessage(larkAppId, messageId, recalledChatId, updatedTenantKey, updatedDomainScope);
         threadPositionCache.markMessageRecalled(larkAppId, messageId);
@@ -15458,23 +15563,47 @@ export function createLarkEventDispatcherRuntime(
         // recovered receive row in the real chat partition.  Lookup failure
         // rejects the WS callback and relies on Lark redelivery; never ACK an
         // update whose ordering domain is still unknown.
-        const ingressAnchor = primaryUpdatedMessageIngressAnchor(
+        const recoverRecalledChatId = async (): Promise<string | undefined> => {
+          let partitionKey: string | undefined;
+          try {
+            partitionKey = await runtimeOptions.readPrimaryUpdatedPartitionKey?.(data);
+          } catch {
+            // A transient store failure can still be recovered from the unique
+            // local context row. If neither proves the chat, keep the update retryable.
+          }
+          const partitionChatId = chatIdFromPrimaryPartition(larkAppId, partitionKey);
+          const context = lookupCachedGroupContextChatId(larkAppId, eventMessage?.message_id);
+          if (context.kind === 'ambiguous') return undefined;
+          const contextChatId = context.kind === 'unique' ? context.chatId : undefined;
+          if (partitionChatId && contextChatId && partitionChatId !== contextChatId) return undefined;
+          return partitionChatId ?? contextChatId;
+        };
+        const newIngressAnchor = () => primaryUpdatedMessageIngressAnchor(
           larkAppId,
           eventMessage,
+          recoverRecalledChatId,
         );
+        const ingressAnchor = newIngressAnchor();
         // Start independent lookups at frame arrival; the reservation FIFO
         // consumes their results in order. Attach a handler immediately so a
         // fast rejection cannot become unhandled while an earlier slot waits.
         void ingressAnchor.catch(() => undefined);
         const ordering = runtimeOptions.resolvePrimaryUpdatedOrdering?.(data, { deferrable: true })
           .catch(() => undefined);
-        const editInput = async (orderingKey: string | undefined) => ({
-          eventId: eventKey,
-          eventType: 'lark.im.message.updated_v1' as const,
-          partitionKey: await ingressAnchor,
-          data,
-          ...(orderingKey ? { orderingKey } : {}),
-        });
+        const editInput = async (
+          orderingKey: string | undefined,
+          anchor: Promise<PrimaryUpdatedIngressAnchor> = ingressAnchor,
+        ) => {
+          const resolved = await anchor;
+          return {
+            eventId: eventKey,
+            eventType: 'lark.im.message.updated_v1' as const,
+            partitionKey: resolved.partitionKey,
+            data: withUpdatedMessageChatId(data, eventMessage, resolved.chatId),
+            ...(orderingKey ? { orderingKey } : {}),
+            ...(resolved.authoritativeRecall ? { authoritativeRecall: true as const } : {}),
+          };
+        };
         return enqueuePrimaryInArrivalOrder(async () => {
           const resolved = ordering ? await ordering : undefined;
           // If the receive row has not been persisted yet (e.g. arrived at
@@ -15490,7 +15619,11 @@ export function createLarkEventDispatcherRuntime(
             .catch(() => undefined);
           const enqueue = runtimeOptions.enqueuePrimary;
           if (!enqueue) throw new Error('durable primary enqueue is not configured');
-          await enqueue(await editInput(waited?.orderingKey));
+          // The first partition read may already have failed before this wait.
+          // Retry both detail and partition recovery so a late receive row can release it.
+          const refreshedAnchor = newIngressAnchor();
+          void refreshedAnchor.catch(() => undefined);
+          await enqueue(await editInput(waited?.orderingKey, refreshedAnchor));
         });
       }
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, eventMessage);

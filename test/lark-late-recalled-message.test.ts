@@ -1850,6 +1850,8 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     { kind: 'codeError', code: LARK_CODE_MESSAGE_INVISIBLE, msg: 'no access (code: 230011)', gone: false },
   ] as const;
 
+  const authoritativeReadbackErrors = readbackErrors.filter(behavior => behavior.gone);
+
   it.each(readbackErrors)('handles structured edit readback error $code in durable primary', async behavior => {
     const persisted: string[] = [];
     const bot = createBot({
@@ -1915,6 +1917,302 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
       if (previousDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
       else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = previousDelays;
     }
+  });
+
+  it.each(authoritativeReadbackErrors)('clears chatless standalone updated recall $code through the real WS entry', async behavior => {
+    const bot = createBot();
+    const chatId = 'oc_chatless_standalone_fix';
+    const messageId = 'om_chatless_standalone_fix';
+    const live: string[] = [];
+    setSessionHistoryLiveObserver(ev => {
+      if (ev.kind === 'recall') live.push(ev.messageId);
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    ingestGroupContextEvent(bot.appId, groupEvent(messageId, chatId, 'original', sentAgo(5_000)));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), behavior);
+
+    await bot.update({ header: { event_id: 'evt_chatless_standalone_fix' }, message: { message_id: messageId } });
+
+    await vi.waitFor(() => expect(live).toContain(messageId));
+    expect(getGroupContextMessage(bot.appId, chatId, messageId)).toMatchObject({ deleted: true });
+    expect(bot.woke).toEqual([]);
+  });
+
+  it.each(authoritativeReadbackErrors)('restores chatless primary update partition and cleanup $code from the receive row', async behavior => {
+    const chatId = 'oc_chatless_primary_receive_fix';
+    const messageId = 'om_chatless_primary_receive_fix';
+    const appId = `cli_chatless_primary_receive_fix_${behavior.code}`;
+    const enqueued: any[] = [];
+    const persisted: string[] = [];
+    const bot = createBot({
+      appId,
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => { enqueued.push(input); return true; },
+        readPrimaryUpdatedPartitionKey: async () => `lark-message-routing:${appId}:${chatId}`,
+        persistPrimaryGroupContextRecall: async r => { persisted.push(r.messageId); },
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), behavior);
+
+    await bot.update({ header: { event_id: 'evt_chatless_primary_receive_fix' }, message: { message_id: messageId } });
+
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({
+      eventId: `im.message.updated_v1:${bot.appId}:evt_chatless_primary_receive_fix`,
+      partitionKey: `lark-message-routing:${bot.appId}:${chatId}`,
+      authoritativeRecall: true,
+      data: { message: { message_id: messageId, chat_id: chatId } },
+    });
+    // Ingress already proved the recall. A transient consumer readback failure
+    // must not erase that conclusion or settle the durable row without cleanup.
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError', status: 500, code: 99991500, msg: 'internal',
+    });
+    const result = await bot.runtime.processDurableMessage({
+      larkAppId: bot.appId,
+      eventId: enqueued[0].eventId,
+      eventType: 'lark.im.message.updated_v1',
+      partitionKey: enqueued[0].partitionKey,
+      messageId,
+      authoritativeRecall: enqueued[0].authoritativeRecall,
+      data: enqueued[0].data,
+    }, {
+      claim: { event: { createdAt: Date.now() } }, claimToken: 'tok_chatless_primary_receive',
+      signal: new AbortController().signal, isLeaseCurrent: () => true,
+    } as any);
+    expect(result).toEqual({ kind: 'ignored', reason: 'message_recalled' });
+    expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(1);
+    expect(persisted).toEqual([messageId]);
+    expect(getGroupContextMessage(bot.appId, chatId, messageId)).toMatchObject({ deleted: true });
+  });
+
+  it('preserves pre-ACK deleted-row confirmation through a consumer readback failure', async () => {
+    const chatId = 'oc_chatless_primary_deleted_row';
+    const messageId = 'om_chatless_primary_deleted_row';
+    const appId = 'cli_chatless_primary_deleted_row';
+    const enqueued: any[] = [];
+    const persisted: string[] = [];
+    const bot = createBot({
+      appId,
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => { enqueued.push(input); return true; },
+        persistPrimaryGroupContextRecall: async r => { persisted.push(r.messageId); },
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'item', item: { message_id: messageId, chat_id: chatId, deleted: true },
+    });
+
+    await bot.update({ header: { event_id: 'evt_chatless_primary_deleted_row' }, message: { message_id: messageId } });
+
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({
+      partitionKey: `lark-message-routing:${appId}:${chatId}`,
+      authoritativeRecall: true,
+      data: { message: { message_id: messageId, chat_id: chatId } },
+    });
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError', status: 500, code: 99991500, msg: 'internal',
+    });
+    const result = await bot.runtime.processDurableMessage({
+      larkAppId: appId,
+      eventId: enqueued[0].eventId,
+      eventType: 'lark.im.message.updated_v1',
+      partitionKey: enqueued[0].partitionKey,
+      messageId,
+      authoritativeRecall: enqueued[0].authoritativeRecall,
+      data: enqueued[0].data,
+    }, {
+      claim: { event: { createdAt: Date.now() } }, claimToken: 'tok_deleted_row',
+      signal: new AbortController().signal, isLeaseCurrent: () => true,
+    } as any);
+    expect(result).toEqual({ kind: 'ignored', reason: 'message_recalled' });
+    expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(1);
+    expect(persisted).toEqual([messageId]);
+  });
+
+  it('falls back to the unique cached group-context chat for a chatless primary recall', async () => {
+    const chatId = 'oc_chatless_primary_context_fix';
+    const messageId = 'om_chatless_primary_context_fix';
+    const enqueued: any[] = [];
+    const bot = createBot({
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => { enqueued.push(input); return true; },
+        readPrimaryUpdatedPartitionKey: async () => undefined,
+        persistPrimaryGroupContextRecall: async () => {},
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    ingestGroupContextEvent(bot.appId, groupEvent(messageId, chatId, 'original', sentAgo(5_000)));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'codeError', code: LARK_CODE_MESSAGE_DELETED, msg: 'deleted',
+    });
+
+    await bot.update({ header: { event_id: 'evt_chatless_primary_context_fix' }, message: { message_id: messageId } });
+
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({
+      partitionKey: `lark-message-routing:${bot.appId}:${chatId}`,
+      data: { message: { message_id: messageId, chat_id: chatId } },
+    });
+  });
+
+  it('keeps a chatless primary recall retryable when receive and context chats disagree', async () => {
+    const contextChatId = 'oc_chatless_primary_context_conflict';
+    const receiveChatId = 'oc_chatless_primary_receive_conflict';
+    const messageId = 'om_chatless_primary_conflict';
+    const appId = 'cli_chatless_primary_conflict';
+    const enqueued: any[] = [];
+    const bot = createBot({
+      appId,
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => { enqueued.push(input); return true; },
+        readPrimaryUpdatedPartitionKey: async () => `lark-message-routing:${appId}:${receiveChatId}`,
+        persistPrimaryGroupContextRecall: async () => {},
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    ingestGroupContextEvent(bot.appId, groupEvent(messageId, contextChatId, 'original', sentAgo(5_000)));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError', status: 400, code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn',
+    });
+
+    await expect(bot.update({
+      header: { event_id: 'evt_chatless_primary_conflict' }, message: { message_id: messageId },
+    })).rejects.toThrow();
+
+    expect(enqueued).toEqual([]);
+    expect(getGroupContextMessage(bot.appId, contextChatId, messageId)).toMatchObject({ deleted: false });
+    expect(getGroupContextMessage(bot.appId, receiveChatId, messageId)).toBeUndefined();
+  });
+
+  it('retries partition recovery after a receive row arrives during the deferred ordering wait', async () => {
+    const chatId = 'oc_chatless_primary_late_receive';
+    const messageId = 'om_chatless_primary_late_receive';
+    const appId = 'cli_chatless_primary_late_receive';
+    const enqueued: any[] = [];
+    let partitionReads = 0;
+    const bot = createBot({
+      appId,
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => { enqueued.push(input); return true; },
+        readPrimaryUpdatedPartitionKey: async () => {
+          partitionReads += 1;
+          return partitionReads === 1 ? undefined : `lark-message-routing:${appId}:${chatId}`;
+        },
+        resolvePrimaryUpdatedOrdering: async (_data, options) => options?.deferrable
+          ? { reason: 'receive-row-missing' }
+          : { orderingKey: 'om_late_receive_root' },
+        persistPrimaryGroupContextRecall: async () => {},
+      },
+    });
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError', status: 400, code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn',
+    });
+
+    await bot.update({ header: { event_id: 'evt_chatless_primary_late_receive' }, message: { message_id: messageId } });
+
+    expect(partitionReads).toBe(2);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({
+      partitionKey: `lark-message-routing:${appId}:${chatId}`,
+      orderingKey: 'om_late_receive_root',
+      authoritativeRecall: true,
+      data: { message: { message_id: messageId, chat_id: chatId } },
+    });
+  });
+
+  it('rejects a chatless primary recall when cached message ownership is ambiguous', async () => {
+    const receiveChatId = 'oc_chatless_primary_ambiguous_receive';
+    const messageId = 'om_chatless_primary_ambiguous';
+    const appId = 'cli_chatless_primary_ambiguous';
+    const enqueued: any[] = [];
+    const bot = createBot({
+      appId,
+      runtimeOptions: {
+        enqueuePrimary: async (input: any) => { enqueued.push(input); return true; },
+        readPrimaryUpdatedPartitionKey: async () => `lark-message-routing:${appId}:${receiveChatId}`,
+        persistPrimaryGroupContextRecall: async () => {},
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    ingestGroupContextEvent(bot.appId, groupEvent(messageId, 'oc_chatless_primary_ambiguous_b', 'original B', sentAgo(5_000)));
+    ingestGroupContextEvent(bot.appId, groupEvent(messageId, 'oc_chatless_primary_ambiguous_c', 'original C', sentAgo(5_000)));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError', status: 400, code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn',
+    });
+
+    await expect(bot.update({
+      header: { event_id: 'evt_chatless_primary_ambiguous' }, message: { message_id: messageId },
+    })).rejects.toThrow();
+    expect(enqueued).toEqual([]);
+  });
+
+  it('uses the durable partition to clean a legacy chatless row recalled before consumption', async () => {
+    const chatId = 'oc_legacy_chatless_primary_partition';
+    const messageId = 'om_legacy_chatless_primary_partition';
+    const persisted: string[] = [];
+    const bot = createBot({
+      runtimeOptions: {
+        enqueuePrimary: async () => true,
+        persistPrimaryGroupContextRecall: async r => { persisted.push(r.messageId); },
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'codeError', code: LARK_CODE_MESSAGE_DELETED, msg: 'deleted',
+    });
+
+    const result = await bot.runtime.processDurableMessage({
+      larkAppId: bot.appId,
+      eventId: `im.message.updated_v1:${bot.appId}:evt_legacy_chatless`,
+      eventType: 'lark.im.message.updated_v1',
+      partitionKey: `lark-message-routing:${bot.appId}:${chatId}`,
+      messageId,
+      data: { event_id: 'evt_legacy_chatless', message: { message_id: messageId } },
+    }, {
+      claim: { event: { createdAt: Date.now() } }, claimToken: 'tok_legacy_chatless',
+      signal: new AbortController().signal, isLeaseCurrent: () => true,
+    } as any);
+
+    expect(result).toEqual({ kind: 'ignored', reason: 'message_recalled' });
+    expect(persisted).toEqual([messageId]);
+    expect(getGroupContextMessage(bot.appId, chatId, messageId)).toMatchObject({ deleted: true });
+  });
+
+  it('keeps a legacy durable recall retryable when cached ownership is ambiguous', async () => {
+    const chatId = 'oc_legacy_chatless_ambiguous_receive';
+    const messageId = 'om_legacy_chatless_ambiguous';
+    const persisted: string[] = [];
+    const bot = createBot({
+      runtimeOptions: {
+        enqueuePrimary: async () => true,
+        persistPrimaryGroupContextRecall: async r => { persisted.push(r.messageId); },
+      },
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    ingestGroupContextEvent(bot.appId, groupEvent(messageId, 'oc_legacy_chatless_ambiguous_b', 'original B', sentAgo(5_000)));
+    ingestGroupContextEvent(bot.appId, groupEvent(messageId, 'oc_legacy_chatless_ambiguous_c', 'original C', sentAgo(5_000)));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), {
+      kind: 'httpError', status: 400, code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn',
+    });
+
+    const result = await bot.runtime.processDurableMessage({
+      larkAppId: bot.appId,
+      eventId: `im.message.updated_v1:${bot.appId}:evt_legacy_ambiguous`,
+      eventType: 'lark.im.message.updated_v1',
+      partitionKey: `lark-message-routing:${bot.appId}:${chatId}`,
+      messageId,
+      data: { event_id: 'evt_legacy_ambiguous', message: { message_id: messageId } },
+    }, {
+      claim: { event: { createdAt: Date.now() } }, claimToken: 'tok_legacy_ambiguous',
+      signal: new AbortController().signal, isLeaseCurrent: () => true,
+    } as any);
+
+    expect(result).toEqual({ kind: 'retry', reason: 'message_recalled_chat_ambiguous' });
+    expect(persisted).toEqual([]);
   });
 
   it('writes updated-event recall tombstone even when chat-mode refresh fails', async () => {

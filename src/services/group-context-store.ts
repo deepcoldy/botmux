@@ -24,7 +24,7 @@
 
 import { createHash } from 'node:crypto';
 import { groupContextRepresentationsMatch, sameGroupContextPlatformVersion, groupContextMentionIdentities, type GroupContextMentionRef } from './group-context-content.js';
-import { chmodSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
@@ -160,7 +160,7 @@ const DEFAULT_LIST_LIMIT = 200;
 const MAX_LIST_LIMIT = 2000;
 /** 每多少次插入做一次自动淘汰检查（淘汰本身也会按阈值判断，这里只是省掉每次都 COUNT）。 */
 const AUTO_PRUNE_EVERY = 64;
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 /** 进程内最多同时保活的 SQLite 句柄数（LRU 淘汰关闭旧句柄，防多 app 场景 FD 泄漏）。 */
 const MAX_OPEN_HANDLES = 32;
 /** 单句柄按群追踪自动淘汰计数的有界 LRU 容量。 */
@@ -344,6 +344,7 @@ function migrate(db: DatabaseSyncLike): void {
           observed_at INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS ux_messages_chat_msg_rev ON messages(chat_id, message_id, revision);
+        CREATE INDEX IF NOT EXISTS ix_messages_message_id ON messages(message_id);
         CREATE INDEX IF NOT EXISTS ix_messages_chat_seq ON messages(chat_id, seq);
         CREATE INDEX IF NOT EXISTS ix_messages_chat_root_seq ON messages(chat_id, root_id, seq);
         CREATE INDEX IF NOT EXISTS ix_messages_chat_ctime ON messages(chat_id, create_time);
@@ -392,6 +393,14 @@ function migrate(db: DatabaseSyncLike): void {
       if (!columns.includes('mentions')) db.exec('ALTER TABLE messages ADD COLUMN mentions TEXT;');
       if (!columns.includes('raw_text')) db.exec('ALTER TABLE messages ADD COLUMN raw_text TEXT;');
       db.exec('PRAGMA user_version=5;');
+    }
+    const afterV5 = Number((db.prepare('PRAGMA user_version').get() as any)?.user_version ?? 0);
+    if (afterV5 < 6) {
+      // v6：无 chat_id 的撤回编辑只能先按 messageId 找唯一群归属；独立索引避免 ACK 路径全表扫描。
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS ix_messages_message_id ON messages(message_id);
+        PRAGMA user_version=6;
+      `);
     }
     db.exec('COMMIT;');
   } catch (err) {
@@ -1047,6 +1056,30 @@ export function getGroupContextMessage(larkAppId: string, chatId: string, messag
   const { db } = open(larkAppId);
   const row = latestRow(db, chatId, messageId);
   return row ? rowToRecord(row, Number(row.revision)) : undefined;
+}
+
+export type GroupContextChatIdLookup =
+  | { kind: 'missing' }
+  | { kind: 'unique'; chatId: string }
+  | { kind: 'ambiguous' };
+
+/**
+ * 无 chat_id 的撤回事件必须区分“没有本地记录”和“本地归属有歧义”。
+ * 跨群重复返回 ambiguous，调用方不得退回 receive partition 后照常写入。
+ */
+export function lookupGroupContextChatId(larkAppId: string, messageId: string): GroupContextChatIdLookup {
+  assertAppIdBounded(larkAppId);
+  requireNonEmpty(messageId, 'messageId');
+  // A chatless recall is also possible when group context is disabled. Do not
+  // create a fresh per-app database merely to discover that there is no row.
+  if (!handles.has(larkAppId) && !existsSync(groupContextDbPath(larkAppId))) return { kind: 'missing' };
+  const { db } = open(larkAppId);
+  const rows = db.prepare(
+    'SELECT DISTINCT chat_id FROM messages WHERE message_id = ? ORDER BY chat_id LIMIT 2',
+  ).all(messageId) as Array<{ chat_id?: unknown }>;
+  if (rows.length === 0) return { kind: 'missing' };
+  const chatId = rows.length === 1 ? rows[0]?.chat_id : undefined;
+  return typeof chatId === 'string' && chatId ? { kind: 'unique', chatId } : { kind: 'ambiguous' };
 }
 
 /** 消息的「有效时间」：创建、已知编辑、撤回里最晚的一个。淘汰只按它排序，不按 seq。 */
