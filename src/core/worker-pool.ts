@@ -323,7 +323,7 @@ import { personalSubstituteReactions } from './personal-substitute-reactions.js'
 import { reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
-import { personalSubstituteOwnerDmFrozenCard, personalSubstituteOwnerDmTarget } from './personal-substitute-owner-dm-card.js';
+import { personalSubstituteOwnerDmFrozenCard, personalSubstituteOwnerDmRequired, personalSubstituteOwnerDmTarget } from './personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
@@ -2576,7 +2576,7 @@ export async function publishLiveStreamingCard(
   ownerDmCardPublications.delete(ds);
   const owner = personalSubstituteOwnerDmTarget(ds, turnId);
   if (!owner) {
-    if (isPersonalSubstituteTurn(ds, turnId)) {
+    if (personalSubstituteOwnerDmRequired(ds, turnId)) {
       throw new Error('personal substitute owner card recipient unavailable');
     }
     return reply(cardJson, turnId, deliveryOpts);
@@ -3943,20 +3943,34 @@ export function streamingCardDisabled(ds: DaemonSession, turnId?: string): boole
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
   if (isDocNativeSession(ds) || handoffCardBlocksStreaming(ds, turnId)) return true;
-  if (isPersonalSubstituteTurn(ds, turnId)) return !personalSubstituteOwnerDmTarget(ds, turnId);
+  if (personalSubstituteOwnerDmRequired(ds, turnId)) return !personalSubstituteOwnerDmTarget(ds, turnId);
   if (ds.streamingCardForced) return false;
   try {
     return streamingCardConfigSuppressed(ds)
       // Per-turn substitute gate — see streamingCardDisabledFor in turn-reaction-receipt.ts.
-      // Callers with a turnId (screen updates) get an exact per-turn answer.
-      || isSubstituteTurn(ds, turnId);
+      // Bot-WS personal group turns use the ordinary source-group policy.
+      || (isSubstituteTurn(ds, turnId) && !isPersonalSubstituteTurn(ds, turnId));
   } catch { return false; }
+}
+
+/** A personal owner-DM turn has no source-chat card. A Bot-WS personal group
+ * turn is the exception: its source group hosts the ordinary live card. */
+function sourceChatSubstituteSuppressed(ds: DaemonSession, turnId?: string): boolean {
+  return isSubstituteTurn(ds, turnId)
+    && (!isPersonalSubstituteTurn(ds, turnId) || personalSubstituteOwnerDmRequired(ds, turnId));
+}
+
+/** No live card (source or owner DM) may accept this substitute turn's frames. */
+function substituteLiveCardUnavailable(ds: DaemonSession, turnId?: string): boolean {
+  if (!isSubstituteTurn(ds, turnId)) return false;
+  if (!isPersonalSubstituteTurn(ds, turnId)) return true;
+  return personalSubstituteOwnerDmRequired(ds, turnId) && !personalSubstituteOwnerDmTarget(ds, turnId);
 }
 
 /** Source-chat semantics for business routing. The owner-DM card may be live
  * while the source turn remains card-off for reactions, receipts and previews. */
 function sourceStreamingCardDisabled(ds: DaemonSession, turnId?: string): boolean {
-  return isPersonalSubstituteTurn(ds, turnId) || streamingCardDisabled(ds, turnId);
+  return personalSubstituteOwnerDmRequired(ds, turnId) || streamingCardDisabled(ds, turnId);
 }
 
 /** This turn posts no live card at all, so nothing will ever clear its pending mark. */
@@ -9677,7 +9691,7 @@ export async function recallFrozenCards(ds: DaemonSession): Promise<string[]> {
       // A current owner-DM publication makes current-ds rendering private by
       // construction. Never repaint a predecessor with it: withdrawal may fail
       // and notification previews can preserve that private frame forever.
-      if (!ds.session.ownerDmStreamCard && !isPersonalSubstituteTurn(ds)) {
+      if (!ds.session.ownerDmStreamCard && !personalSubstituteOwnerDmRequired(ds)) {
         await updateMessage(larkAppId, messageId, buildStreamingCardJson(ds, 'idle'), {
           beforeWrite: () => {
             if (!ownsRecall(messageId)) {
@@ -10047,7 +10061,7 @@ export function screenshotSourceSuppressed(
   dispatchAttempt?: number,
 ): boolean {
   return !!ds.session.dutyPrivateTranscript || managedAuxUiSuppressedFor(ds, turnId, dispatchAttempt)
-    || (isSubstituteTurn(ds, turnId) && !personalSubstituteOwnerDmTarget(ds, turnId));
+    || substituteLiveCardUnavailable(ds, turnId);
 }
 
 type CaptureTuple = { turnId?: string; dispatchAttempt?: number };
@@ -39940,7 +39954,7 @@ function setupWorkerHandlers(
           }
           const hasSurvivingLiveCard = !!previousReadyCardId && previousReadyCardId !== CARD_POSTING_SENTINEL;
           const readySuperseded = (ds.streamCardTurnGeneration ?? 0) !== postingGeneration;
-          const personalOwnerDmOnly = isPersonalSubstituteTurn(ds, msg.turnId);
+          const personalOwnerDmOnly = personalSubstituteOwnerDmRequired(ds, msg.turnId);
           const uncertainStreamingPost = hasUnknownOutcomeHistory(slot)
             && (!slot.readyFallback || slot.firstUnknownOutcomeStatus !== undefined);
           if (disposition.suppressStaticFallback || uncertainStreamingPost || hasSurvivingLiveCard || readySuperseded || personalOwnerDmOnly) {
@@ -42062,7 +42076,7 @@ function setupWorkerHandlers(
         // privateReply, noCardChats) STILL track real live work (e.g. Web
         // Terminal directSubmit and isForkSourceBusy).
         const framePerTurnNonCard = frameAuxUiSuppressed
-          || isSubstituteTurn(ds, msg.turnId)
+          || sourceChatSubstituteSuppressed(ds, msg.turnId)
           || hasPendingTriggerStreamingCard(ds, msg.turnId);
         // Do NOT cancel the post-terminal fallback here: a frame that will skip
         // card writes (managedAuxUiSuppressed / streamingCardDisabled /
@@ -42976,7 +42990,7 @@ function setupWorkerHandlers(
                 && ds.streamCardId !== CARD_POSTING_SENTINEL
                 && workerHasInitialized(ds)
                 && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-                && (!isSubstituteTurn(ds, msg.turnId) || !!personalSubstituteOwnerDmTarget(ds, msg.turnId));
+                && !substituteLiveCardUnavailable(ds, msg.turnId);
               if (canPatchPreview && (ds.displayMode ?? 'hidden') === 'screenshot') {
                 scheduleCardPatch(ds, buildStreamingCardJson(ds, previewStatus), target.turnId, {
                   visibleStatus: previewStatus,
@@ -43054,9 +43068,9 @@ function setupWorkerHandlers(
           workersWithLiveWorkingStatus.delete(worker);
         }
         const shotBusinessSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-          || isSubstituteTurn(ds, msg.turnId);
+          || sourceChatSubstituteSuppressed(ds, msg.turnId);
         const shotCardSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-          || (isSubstituteTurn(ds, msg.turnId) && !personalSubstituteOwnerDmTarget(ds, msg.turnId));
+          || substituteLiveCardUnavailable(ds, msg.turnId);
         ds.lastScreenStatusFromSuppressedFrame = shotCardSuppressed || streamingStatusCardSuppressed(ds, msg.turnId);
         // Record liveness for a newer-turn / newer-attempt screenshot so the
         // settle and self-heal treat it as live work (screenshot frames carry
@@ -43135,10 +43149,10 @@ function setupWorkerHandlers(
         // uploading during a suppressed managed/silent turn — letting that
         // frame into ds.currentImageKey would paste it onto the next visible
         // card render (the same leak class the comment above names).
-        // A source-chat substitute turn's frames stay out of its public card
-        // cache. An enabled owner-DM turn instead accepts the exact same frames
-        // into its one private live card; streamingCardForced never lifts this.
-        if (isSubstituteTurn(ds, msg.turnId) && !personalSubstituteOwnerDmTarget(ds, msg.turnId)) {
+        // Ordinary substitute frames stay out of the source card cache. An
+        // enabled owner-DM turn accepts frames into its private live card; a
+        // Bot-WS personal group turn accepts them into its ordinary group card.
+        if (substituteLiveCardUnavailable(ds, msg.turnId)) {
           persistStreamCardState(ds);
           break;
         }
@@ -51679,6 +51693,10 @@ export function markPersonalSubstituteOwnerDmDelivery(
       ? { cardNonce: publication?.nonce ?? (ds.streamCardId === cardId ? ds.streamCardNonce : undefined) } : {}),
   };
   if (!cardId) {
+    // A Bot-WS personal group turn owns an ordinary source-group card, not an
+    // owner-DM delivery label. If an older owner-DM publication exists, cardId
+    // above still lets its exact settlement finish after an upgrade.
+    if (!personalSubstituteOwnerDmRequired(ds, turnId)) return;
     if (!ds.currentTurnId || ds.currentTurnId === turnId) ds.personalOwnerDmDelivery = base;
     return;
   }

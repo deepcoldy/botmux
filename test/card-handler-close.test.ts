@@ -828,6 +828,10 @@ describe('personal substitute owner-DM streaming card actions', () => {
               personal: true,
               personalOwner: { openId: OWNER, unionId: 'on_owner_user' },
               ownerDmCard: { chatType: 'group', chatName: 'Example Group', senderName: 'Example Sender' },
+              personalBridge: {
+                providerChatId: 'oc_native_owner_source',
+                source: { chatType: 'group', messageId: turnId, nativeGroup: true },
+              },
             },
           },
         },
