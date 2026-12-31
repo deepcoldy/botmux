@@ -67,6 +67,7 @@ import { withFileLockSync } from '../../utils/file-lock.js';
 import { localeForBot, t } from '../../i18n/index.js';
 import type { TurnReplyCardMode } from '../../services/turn-reply-card.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-address-policy.js';
+import { withoutMessageSecrets, withoutReplySecrets } from '../../core/guest-guard/secret-redaction.js';
 import { localAddressContextForBot } from './local-address-context.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import { LARK_CODE_MESSAGE_DELETED, LARK_CODE_MESSAGE_WITHDRAWN } from './lark-errors.js';
@@ -101,8 +102,9 @@ function prepareCotEvents(events: CotEvent[], appId: string, workingDir?: string
     if (!field) return event;
     const content = JSON.parse(event.content);
     if (typeof content[field] !== 'string') return event;
-    const clean = field === 'content' ? prepareLocalAddressContent(content[field], 'post', context)
-      : sanitizeLocalAddressText(content[field], context);
+    const clean = field === 'content'
+      ? withoutMessageSecrets(appId, prepareLocalAddressContent(content[field], 'post', context), 'post')
+      : withoutReplySecrets(appId, sanitizeLocalAddressText(content[field], context));
     return clean === content[field] ? event
       : { ...event, content: JSON.stringify({ ...content, [field]: clean }) };
   });
@@ -157,6 +159,8 @@ interface CotState {
   workerDisconnected?: boolean;
   /** A surviving native CLI owns the task; transport loss is not its terminal. */
   pausedForRestore?: boolean;
+  /** Exact final is between its visible write and durable settlement commit. */
+  finalSettlementInFlight?: number;
   /** Reasoning-node namespace already reserved by preceding worker segments. */
   nodeOffset?: number;
   reservedCount?: number;
@@ -178,7 +182,11 @@ interface CotRecoveryIdentity {
   targetKey: string;
 }
 
-interface CotRecoveryBinding extends CotRecoveryIdentity { turnId: string }
+interface CotRecoveryBinding extends CotRecoveryIdentity { turnId: string; turnKey?: string }
+
+function cotCliId(ds: Pick<DaemonSession, 'session' | 'larkAppId'>) {
+  return ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
+}
 
 /** Persistent, non-isolated Antigravity and Codex sessions retain their native
  * task across worker replacement. Other CLI/backend lifecycles stay unchanged. */
@@ -188,7 +196,7 @@ export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkApp
     const cfg = getBot(ds.larkAppId).config;
     const sandbox = ds.session.sandbox ?? ds.initConfig?.sandbox ?? cfg.sandbox;
     return ds.session.status === 'active'
-      && ['antigravity', 'codex'].includes(ds.session.cliId ?? cfg.cliId)
+      && ['antigravity', 'codex', 'codex-app'].includes(cotCliId(ds))
       && (ds.session.backendType === 'tmux' || ds.session.backendType === 'hc')
       && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
       && typeof ds.session.cliSessionId === 'string' && !!ds.session.cliSessionId
@@ -197,11 +205,80 @@ export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkApp
   } catch { return false; }
 }
 
+// Stage with the ledger pop, so losing the worker before its terminal IPC
+// cannot turn a committed success into an interruption. Never grants resume.
+export function stageAppCotCompletion(ds: DaemonSession, turn: { turnId: string; dispatchAttempt?: number }): void {
+  const nativeSessionId = ds.session.cliSessionId;
+  if (!nativeSessionId) return;
+  const turnKey = turnKeyOf(turn);
+  const current = states.get(ds);
+  const inMemoryRecovery = current?.turnKey === turnKey && current.recovery
+    && recoveryIdentityMatches(ds, current.recovery);
+  // A configuration change may revoke future resume while this exact final is
+  // committing. The existing recovery state/marker still proves display identity;
+  // completion only retires that display and never restores execution authority.
+  if (!inMemoryRecovery && !cotRecoveryMarkers(ds).some(rec => rec.turnKey === turnKey)
+    && !canResumeCotMessage(ds)) return;
+  const receipt = { turnKey, nativeSessionId, targetKey: cotTargetKey(ds.session) };
+  ds.session.codexAppCotCompletions = [...(ds.session.codexAppCotCompletions ?? []), receipt].slice(-RECENT_COT_STATES_MAX);
+}
+
+function appCotCompleted(ds: Pick<DaemonSession, 'session' | 'larkAppId'>, key?: string): boolean {
+  return !!key && !!ds.session.codexAppCotCompletions?.some(r => r.turnKey === key
+    && r.nativeSessionId === ds.session.cliSessionId && r.targetKey === cotTargetKey(ds.session));
+}
+
+/** Consume a durable completion only after its session commit succeeds. An
+ * abort/shutdown may have paused the in-memory publisher before that commit. */
+function settleStagedAppCotCompletion(ds: DaemonSession, turn: { turnId: string; dispatchAttempt?: number }): void {
+  const turnKey = turnKeyOf(turn);
+  const state = states.get(ds);
+  if (!state?.pausedForRestore || state.turnKey !== turnKey || !state.recovery
+    || !recoveryIdentityMatches(ds, state.recovery) || !appCotCompleted(ds, turnKey)) return;
+  finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
+}
+
+/** Fence only the exact in-memory recovery state whose visible final is in
+ * flight. The counter is ephemeral; a process crash is already covered by the
+ * durable marker plus the atomically committed completion receipt. */
+export function trackAppCotFinalInFlight(ds: DaemonSession, turn: { turnId: string; dispatchAttempt?: number }): () => void {
+  const turnKey = turnKeyOf(turn);
+  const state = states.get(ds);
+  if (state?.turnKey !== turnKey || !state.recovery || !recoveryIdentityMatches(ds, state.recovery)) return () => {};
+  state.finalSettlementInFlight = (state.finalSettlementInFlight ?? 0) + 1;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const remaining = (state.finalSettlementInFlight ?? 1) - 1;
+    if (remaining > 0) state.finalSettlementInFlight = remaining;
+    else delete state.finalSettlementInFlight;
+    if (states.get(ds) !== state || remaining > 0 || !state.pausedForRestore) return;
+    if (appCotCompleted(ds, turnKey)) settleStagedAppCotCompletion(ds, turn);
+    else abortCotMessage(ds);
+  };
+}
+
+export function cotSweepDisposition(
+  ds: Pick<DaemonSession, 'session' | 'larkAppId'>,
+  binding: CotRecoveryBinding,
+): boolean | 'done' {
+  if (cotRecoveryMatches(ds, binding)) return true;
+  return recoveryIdentityMatches(ds, binding) && appCotCompleted(ds, binding.turnKey) ? 'done' : false;
+}
+
 export function cotRecoveryMatches(
   ds: Pick<DaemonSession, 'session' | 'larkAppId'> & Partial<Pick<DaemonSession, 'initConfig' | 'chatId'>>,
-  binding: CotRecoveryIdentity,
+  binding: CotRecoveryIdentity & { turnKey?: string },
 ): boolean {
-  return canResumeCotMessage(ds) && recoveryIdentityMatches(ds, binding);
+  if (!canResumeCotMessage(ds) || !recoveryIdentityMatches(ds, binding)) return false;
+  // A native thread can outlive many App dispatches. Only an unfinished
+  // reservation for this exact attempt can keep its bubble open at boot.
+  if (cotCliId(ds) === 'codex-app') {
+    return ds.session.codexAppDispatchLedger?.some(entry =>
+      entry.state === 'prepared' && turnKeyOf(entry) === binding.turnKey) === true;
+  }
+  return true;
 }
 
 function recoveryIdentityMatches(
@@ -382,7 +459,7 @@ function cotCreateIntents(ds: DaemonSession): Array<{ path: string; rec: any }> 
       try {
         const path = join(cotOrphanDir(), file);
         const rec = JSON.parse(readFileSync(path, 'utf8'));
-        if (rec.version !== 2 || !rec.createPending || !cotRecoveryMatches(ds, rec)
+        if (rec.version !== 2 || !rec.createPending || !recoveryIdentityMatches(ds, rec)
           || typeof rec.turnKey !== 'string' || rec.turnKey.lastIndexOf('|') <= 0) continue;
         intents.push({ path, rec: { ...rec, turnId: rec.turnKey.slice(0, rec.turnKey.lastIndexOf('|')) } });
       } catch { /* never consume an uncertain intent */ }
@@ -400,8 +477,8 @@ function cotKeyPrecedes(priorKey: string, binding: { turnId: string; dispatchAtt
     && Number.isSafeInteger(Number(suffix)) && binding.dispatchAttempt > Number(suffix);
 }
 
-/** Read only exact host-owned recovery records; callers choose whether they
- * resume a binding or retire its display after a proven successor starts. */
+/** Match ownership independently of the live dispatch: a real final can
+ * arrive after ledger pop. Only resume requires a still-prepared attempt. */
 function cotRecoveryMarkers(ds: DaemonSession): any[] {
   const candidates: any[] = [];
   try {
@@ -411,7 +488,7 @@ function cotRecoveryMarkers(ds: DaemonSession): any[] {
         const rec = JSON.parse(readFileSync(join(cotOrphanDir(), file), 'utf8'));
         if (rec.version !== 2 || !rec.resumable || rec.finishStatus
           || rec.larkAppId !== ds.larkAppId || rec.sessionId !== ds.session.sessionId || rec.chatId !== ds.chatId
-          || !cotRecoveryMatches(ds, rec)
+          || !recoveryIdentityMatches(ds, rec)
           || typeof rec.cotId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(rec.cotId)
           || typeof rec.messageId !== 'string' || !rec.messageId
           || typeof rec.turnId !== 'string' || !rec.turnId || typeof rec.turnKey !== 'string'
@@ -537,7 +614,7 @@ export function resumeCotMessage(ds: DaemonSession, binding?: { turnId: string; 
   if (!canResumeCotMessage(ds)) return false;
   if (current?.pumping) { current.resumeRequested = true; return false; }
   const candidates = cotRecoveryMarkers(ds).filter(rec =>
-    (!binding || rec.turnKey === turnKeyOf(binding))
+    cotRecoveryMatches(ds, rec) && (!binding || rec.turnKey === turnKeyOf(binding))
     && (!ds.currentTurnId || rec.turnId === ds.currentTurnId));
   if (candidates.length !== 1) return false;
   const rec = candidates[0];
@@ -627,7 +704,7 @@ function persistTerminalClockOrRetry(ds: DaemonSession, state: CotState): boolea
  */
 export async function sweepOrphanCotMessages(
   selfLarkAppId: string,
-  canResume?: (binding: CotRecoveryBinding) => boolean,
+  canResume?: (binding: CotRecoveryBinding) => boolean | 'done',
 ): Promise<void> {
   let files: string[];
   try { files = readdirSync(cotOrphanDir()); } catch { return; } // no dir → nothing pending
@@ -638,7 +715,7 @@ export async function sweepOrphanCotMessages(
       if (!f.endsWith('.json')) continue;
       const rec = JSON.parse(readFileSync(p, 'utf8')) as {
         larkAppId?: string; cotId?: string; messageId?: string; version?: number;
-        resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; finishStatus?: string;
+        resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; turnKey?: string; finishStatus?: string;
         createPending?: boolean; nativeSessionId?: string; targetKey?: string;
         prologueStarted?: boolean; lastReasoningId?: string; reasoningOpenId?: string | null;
         lastEventTimestamp?: unknown; noticeSent?: boolean;
@@ -648,9 +725,20 @@ export async function sweepOrphanCotMessages(
       if (rec.larkAppId && rec.cotId && rec.messageId) {
         if (rec.larkAppId !== selfLarkAppId) continue; // sibling daemon's marker — leave it
         if (rec.version === 2 && rec.resumable && !rec.finishStatus && rec.sessionId && rec.chatId && rec.turnId
-          && rec.nativeSessionId && rec.targetKey
-          && canResume?.({ larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
-            turnId: rec.turnId, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey })) continue;
+          && rec.nativeSessionId && rec.targetKey) {
+          const disposition = canResume?.({ larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
+            turnId: rec.turnId, turnKey: rec.turnKey, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey });
+          if (disposition === true) continue;
+          if (disposition === 'done') {
+            // A failed completion may outlive the bounded session receipts.
+            // Preserve the terminal decision before the first network await.
+            rec.finishStatus = 'done';
+            rec.resumable = false;
+            const tmp = `${p}.${process.pid}.tmp`;
+            writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+            renameSync(tmp, p);
+          }
+        }
         const c = getBotClient(rec.larkAppId);
         if (rec.finishStatus !== 'done' && rec.noticeSent !== true) {
           // Annotate BEFORE terminating. Order is forced by the API, not a
@@ -1364,6 +1452,8 @@ function toolMeta(name: string): { icon: string; labelKey: string } {
   if (n.includes('write') || n.includes('edit') || n.includes('patch')) return { icon: 'write', labelKey: 'cot.tool.write' };
   if (n.includes('read') || n.includes('notebook')) return { icon: 'read', labelKey: 'cot.tool.read' };
   if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('fetch')) return { icon: 'search', labelKey: 'cot.tool.search' };
+  if (n.includes('subagent')) return { icon: 'task', labelKey: 'cot.tool.subagent' };
+  if (n === 'swarm' || n.startsWith('swarm_') || n.endsWith('_swarm')) return { icon: 'task', labelKey: 'cot.tool.swarm' };
   if (n.includes('task') || n.includes('todo') || n.includes('plan')) return { icon: 'task', labelKey: 'cot.tool.task' };
   return { icon: 'default', labelKey: 'cot.tool.default' };
 }
@@ -2185,6 +2275,10 @@ function publishThinkingUpdate(
     resumeCotMessage(ds);
     state = states.get(ds);
   }
+  // On silent App restart a missing checkpoint can mean the old worker
+  // already posted (or completed) the bubble. Never guess by posting again.
+  if (!explicit && ds.suppressRecoveryCard && state?.turnKey !== key
+    && cotCliId(ds) === 'codex-app') return false;
   if (state?.turnKey !== key && retiredKeys.get(ds)?.includes(key)) return true;
   if (state?.recovery && !recoveryIdentityMatches(ds, state.recovery)) {
     if (!state.cotId || state.turnKey === key) return false;
@@ -2341,7 +2435,11 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
   // by the shutdown-vs-finalize race test). The pump also clears the orphan
   // marker, so nothing is left spinning — leave it alone.
   if (state.finishStatus) return;
-  if (state.recovery && cotRecoveryMatches(ds, state.recovery)) {
+  if (state.recovery && appCotCompleted(ds, state.turnKey)) {
+    finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
+    return;
+  }
+  if (state.recovery && (state.finalSettlementInFlight || cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey }))) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);
     return;
@@ -2394,7 +2492,12 @@ export function abortCotMessage(ds: DaemonSession): void {
   const state = states.get(ds);
   if (!state || state.settled) return;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
-  if (!state.finishStatus && state.recovery && cotRecoveryMatches(ds, state.recovery)) {
+  if (!state.finishStatus && state.recovery && appCotCompleted(ds, state.turnKey)) {
+    finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
+    return;
+  }
+  if (!state.finishStatus && state.recovery
+    && (state.finalSettlementInFlight || cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey }))) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);
     return;

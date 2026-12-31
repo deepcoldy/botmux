@@ -233,8 +233,12 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       replyDelivery,
       solo,
       readIsolation,
+      guestGuard,
     }) {
       const args: string[] = [];
+      // With `[cli] use_leader = true` the tools run in a process another session
+      // started, where the guest guard hook takes itself for an ordinary session's.
+      if (guestGuard) args.push('--no-leader');
       if (!disableCliBypass) {
         // Claude: --dangerously-skip-permissions. Grok: --always-approve (YOLO).
         args.push('--always-approve');

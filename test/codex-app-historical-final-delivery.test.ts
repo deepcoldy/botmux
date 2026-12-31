@@ -296,6 +296,78 @@ async function fixture(reply: (...args: any[]) => Promise<string>, journaled = f
 const WAIT_FOR_OPTS = { timeout: 5_000, interval: 50 } as const;
 
 describe('contentful historical Codex App settlement delivery', () => {
+  it.each([true, false])('commits App bubble success with the exact ledger pop (write fails=%s)', async fail => {
+    const h = await fixture(async () => 'om_answer');
+    h.ds.session.backendType = 'tmux';
+    h.ds.session.cliSessionId = 'native1';
+    const snapshots: string[] = [];
+    updateSessionMock.mockImplementation(session => {
+      if (session.codexAppDispatchLedger?.[0]?.dispatchId !== 'dispatch-next') return;
+      snapshots.push(session.codexAppCotCompletions?.[0]?.turnKey);
+      if (fail) throw new Error('simulated settlement write failure');
+    });
+    try {
+      const pending = h.run();
+      await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
+      await pending;
+      expect(snapshots).toContain('old-turn|1');
+      expect(h.ds.session.codexAppCotCompletions?.[0]?.turnKey).toBe(fail ? undefined : 'old-turn|1');
+      expect(h.ds.session.codexAppDispatchLedger?.[0]?.dispatchId).toBe(fail ? 'dispatch-old' : 'dispatch-next');
+    } finally { updateSessionMock.mockReset(); }
+  });
+
+  it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
+    'settles a paused App bubble only after final commit follows abort (write fails=%s, revoked=%s)', async (fail, revoked) => {
+    const request = vi.fn(async (req: any) => ({
+      code: 0,
+      data: req.method === 'POST' ? { cot_id: 'cot1', message_id: 'om_cot1' } : {},
+    }));
+    const previousClient = vi.mocked(getBotClient).getMockImplementation();
+    vi.mocked(getBotClient).mockReturnValue({ request } as any);
+    let h!: Awaited<ReturnType<typeof fixture>>;
+    try {
+      h = await fixture(async (...args: any[]) => {
+        args[5]?.beforeWrite?.();
+        cotMessage.abortCotMessage(h.ds);
+        return 'om_answer';
+      });
+      h.ds.session.backendType = 'tmux';
+      h.ds.session.cliSessionId = 'native1';
+      cotMessage.handleCotThinkingUpdate(h.ds, { type: 'thinking_update', turnId: 'old-turn', dispatchAttempt: 1,
+        entries: [{ kind: 'thinking', text: 'in flight' }] });
+      await vi.advanceTimersByTimeAsync(1);
+      if (revoked) h.ds.initConfig!.readIsolation = true;
+      if (fail) updateSessionMock.mockImplementation(session => {
+        if (session.codexAppDispatchLedger?.[0]?.dispatchId === 'dispatch-next') {
+          throw new Error('simulated settlement write failure');
+        }
+      });
+      const pending = h.run();
+      await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
+      await pending;
+      expect(h.ds.session.codexAppCotCompletions?.[0]?.turnKey).toBe(fail ? undefined : 'old-turn|1');
+      expect(cotMessage.cotMessageFinishStatus(h.ds, { turnId: 'old-turn', dispatchAttempt: 1 }))
+        .toBe(fail ? (revoked ? 'interrupted' : undefined) : 'done');
+      expect(h.ds.session.codexAppDispatchLedger?.[0]?.dispatchId).toBe(fail ? 'dispatch-old' : 'dispatch-next');
+    } finally {
+      updateSessionMock.mockReset();
+      if (previousClient) vi.mocked(getBotClient).mockImplementation(previousClient);
+      else vi.mocked(getBotClient).mockReset();
+    }
+  });
+
+  it('treats an undefined settlement sink as legacy Lark for CoT completion', async () => {
+    const h = await fixture(async () => 'om_answer');
+    h.ds.session.backendType = 'tmux';
+    h.ds.session.cliSessionId = 'native1';
+    h.ds.session.codexAppDispatchLedger![0]!.deliverySink = undefined;
+    const pending = h.run();
+    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
+    await pending;
+    expect(h.ds.session.codexAppCotCompletions?.[0]?.turnKey).toBe('old-turn|1');
+    expect(h.ds.session.codexAppDispatchLedger?.[0]?.dispatchId).toBe('dispatch-next');
+  });
+
   it('renders and acknowledges one native rate-limit notice across a signed final replay', async () => {
     const h = await fixture(async () => 'om_rate_notice', true);
     const msg = { ...h.msg, content: 'provider diagnostic', turnFailed: true,

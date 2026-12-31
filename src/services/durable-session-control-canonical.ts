@@ -1,6 +1,6 @@
 import type { DurableCoordinationStore, DurableSessionRecord } from './durable-coordination.js';
 import { sessionKey } from '../core/types.js';
-import { personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
+import { PERSONAL_SUBSTITUTE_SESSION_LANES, personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
 import type { Session } from '../types.js';
 import { canonicalPrimarySession } from './durable-session-primary.js';
 
@@ -25,7 +25,7 @@ export async function readDurableSessionControlCanonical(options: {
   };
   const visible = await readKey(sessionKey(options.rootId, options.larkAppId));
   if (visible.session?.sessionId === options.sessionId) return visible;
-  for (const lane of ['unrestricted', 'read-only', 'owner'] as const) {
+  for (const lane of PERSONAL_SUBSTITUTE_SESSION_LANES) {
     const candidate = await readKey(sessionKey(
       personalSubstituteSessionRoutingAnchor(options.rootId, lane),
       options.larkAppId,

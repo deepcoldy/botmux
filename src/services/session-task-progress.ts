@@ -1,4 +1,4 @@
-// 会话任务进度旁路聚合（主步骤 + 跨话题派发子话题 + CLI 原生子会话 Subagent）。
+// 会话任务进度旁路聚合（主步骤 + 跨话题派发子话题 + SuperAgent 子工单 + CLI 原生子会话 Subagent）。
 //
 // 设计边界：
 //   1. 100% 旁路只读采集（增量 JSONL 游标 + 既有 dispatch 注册表索引读），不向 CLI 注入
@@ -12,7 +12,15 @@ import type { CliId } from '../adapters/cli/types.js';
 import { buildDispatchTaskTree, type TaskTreeNodeState, type TaskTreeSessionRow } from '../core/dispatch-task-tree.js';
 import { isNativeTopicId } from '../core/native-topic-id.js';
 import type { DispatchRegistry } from '../core/dispatch-registry.js';
-import { threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
+import {
+  isExcludedChatId,
+  isUnifiedRouterMode,
+  type SuperAgentConfig,
+  type SuperAgentTicketStatus,
+} from '../core/superagent/model.js';
+import { superAgentDbPath } from '../core/superagent/store.js';
+import { chatAppLink, threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
+import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import { parseAntigravitySystemMessage } from './antigravity-transcript.js';
 import { parseCodexSubagentActivity } from './codex-transcript.js';
 import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
@@ -69,7 +77,7 @@ export function resolveTaskProgressConfig(
 }
 
 export interface TaskProgressChildItem {
-  kind: 'subtopic' | 'subagent';
+  kind: 'subtopic' | 'subagent' | 'superagent';
   id: string;
   title: string;
   assignee?: string;
@@ -119,6 +127,8 @@ export function taskProgressDigest(snapshot: SessionTaskProgressSnapshot | null 
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 const SUBAGENT_CACHE_MAX = 4096;
 const MAX_DISPLAY_SUBAGENTS = 12;
+export const MAX_DISPLAY_SUPERAGENT_TICKETS = 8;
+export const MAX_RECENT_DONE_SUPERAGENT_TICKETS = 3;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 function cleanLabel(raw: unknown, maxLen = 72): string {
@@ -997,12 +1007,306 @@ export function collectDispatchedSubtopicProgress(opts: {
   });
 }
 
+// ── SuperAgent 子工单进度读取 ────────────────────────────────────────────────
+
+interface SuperAgentTicketProgressRow {
+  ticket_id: string;
+  seq: number;
+  title: string;
+  status: SuperAgentTicketStatus;
+  origin_chat_id: string;
+  origin_root_message_id: string | null;
+  worker_app_id: string | null;
+  worker_chat_id: string | null;
+  worker_thread_root: string | null;
+  worker_thread_id: string | null;
+  worker_session_id: string | null;
+  last_routed_at: number;
+  updated_at: number;
+}
+
+function mapSuperAgentStatusToChildState(status: SuperAgentTicketStatus): TaskTreeNodeState {
+  switch (status) {
+    case 'running':
+      return 'running';
+    case 'waiting':
+      return 'waiting';
+    case 'done':
+      return 'done';
+    case 'closed':
+      return 'closed';
+    case 'open':
+    default:
+      return 'dispatched';
+  }
+}
+
+function formatSuperAgentTicketTitle(ticketId: string, rawTitle: string): string {
+  const cleaned = cleanLabel(rawTitle, 60);
+  if (!cleaned) return `#${ticketId}`;
+  const escapedId = ticketId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const alreadyPrefixed = new RegExp(`^#?${escapedId}(?:\\b|\\s|[:：\\-—])`, 'i').test(cleaned);
+  return alreadyPrefixed
+    ? (cleaned.startsWith('#') ? cleaned : `#${cleaned}`)
+    : `#${ticketId} ${cleaned}`;
+}
+
+export function collectSuperAgentTicketProgress(opts: {
+  routerAppId: string;
+  sessionId?: string;
+  chatId?: string;
+  rootMessageId?: string;
+  superAgentConfig?: SuperAgentConfig;
+  dataDir: string;
+  localAppIds?: ReadonlySet<string>;
+  botDisplayName?: (larkAppId: string) => string | undefined;
+  brand?: Brand;
+  fresh?: boolean;
+  excludeThreadRoots?: ReadonlySet<string>;
+  excludeUrls?: ReadonlySet<string>;
+  maxTickets?: number;
+  maxRecentDone?: number;
+}): TaskProgressChildItem[] {
+  if (!opts.routerAppId) return [];
+  if (opts.superAgentConfig?.enabled !== true) return [];
+  // Chat-scope sessions persist chatId as a seed in rootMessageId. It is not a
+  // thread anchor; treating it as one would hide every unified/per-chat list.
+  const rootMessageId = opts.rootMessageId && opts.rootMessageId !== opts.chatId
+    ? opts.rootMessageId
+    : undefined;
+  const dbPath = superAgentDbPath(opts.dataDir);
+  if (!existsSync(dbPath)) return [];
+
+  const maxTickets = Math.max(1, Math.min(MAX_DISPLAY_SUBAGENTS, opts.maxTickets ?? MAX_DISPLAY_SUPERAGENT_TICKETS));
+  const maxRecentDone = Math.max(0, Math.min(maxTickets, opts.maxRecentDone ?? MAX_RECENT_DONE_SUPERAGENT_TICKETS));
+
+  type ChildSession = ReturnType<typeof readSessionsByRoots>[number];
+  type Candidate = { row: SuperAgentTicketProgressRow; childSession?: ChildSession; url?: string };
+
+  const brand = opts.brand ?? 'feishu';
+  const pageCandidates = (page: SuperAgentTicketProgressRow[]): Candidate[] => {
+    const rootFiltered = page.filter(row =>
+      !(row.worker_thread_root && opts.excludeThreadRoots?.has(row.worker_thread_root)));
+    const workerRoots = new Set<string>();
+    for (const row of rootFiltered) {
+      if (row.worker_thread_root) workerRoots.add(row.worker_thread_root);
+    }
+    const childSessions: ChildSession[] = workerRoots.size > 0
+      ? readSessionsByRoots(workerRoots, { dataDir: opts.dataDir })
+      : [];
+    const byRoot = new Map<string, ChildSession[]>();
+    for (const session of childSessions) {
+      if (!session.rootMessageId) continue;
+      const list = byRoot.get(session.rootMessageId) ?? [];
+      list.push(session);
+      byRoot.set(session.rootMessageId, list);
+    }
+
+    const candidates: Candidate[] = [];
+    for (const row of rootFiltered) {
+      const sessions = row.worker_thread_root ? (byRoot.get(row.worker_thread_root) ?? []) : [];
+      const childSession = (row.worker_session_id
+        ? sessions.find(session => session.sessionId === row.worker_session_id)
+        : undefined)
+        ?? sessions.find(session => session.status === 'active' && (!row.worker_app_id || session.larkAppId === row.worker_app_id))
+        ?? sessions.find(session => !row.worker_app_id || session.larkAppId === row.worker_app_id);
+      const threadId = (row.worker_thread_id && isNativeTopicId(row.worker_thread_id)
+        ? row.worker_thread_id
+        : undefined)
+        ?? (childSession && isNativeTopicId(childSession.larkThreadId)
+          ? childSession.larkThreadId
+          : undefined);
+      let url: string | undefined;
+      if (row.worker_chat_id) {
+        if (threadId) {
+          url = threadAppLink(row.worker_chat_id, threadId, brand);
+        } else if (row.worker_chat_id !== row.origin_chat_id) {
+          url = chatAppLink(row.worker_chat_id, brand);
+        }
+      }
+      if (url && opts.excludeUrls?.has(url)) continue;
+      candidates.push({ row, ...(childSession ? { childSession } : {}), ...(url ? { url } : {}) });
+    }
+    return candidates;
+  };
+
+  let db: DatabaseSyncLike | undefined;
+  let transactionOpen = false;
+  let candidates: Candidate[] = [];
+  try {
+    db = openDatabaseSyncOrThrow(dbPath, { readOnly: true });
+    const database = db;
+    // Deferred BEGIN keeps router-state, active/done and every keyset page on one
+    // SQLite snapshot. The first SELECT establishes it; no write lock is taken.
+    database.exec('BEGIN');
+    transactionOpen = true;
+
+    // Worker 子话题 / 子任务群会话自身不展示父 Router 的工单列表，避免嵌套噪声。
+    if (opts.sessionId || (opts.chatId && rootMessageId)) {
+      const workerCheck = opts.sessionId && opts.chatId && rootMessageId
+        ? database.prepare(`
+            SELECT 1 FROM sa_tickets
+            WHERE worker_session_id = ?
+               OR (worker_app_id = ? AND worker_chat_id = ? AND worker_thread_root = ?)
+            LIMIT 1
+          `).get(opts.sessionId, opts.routerAppId, opts.chatId, rootMessageId)
+        : opts.sessionId
+          ? database.prepare('SELECT 1 FROM sa_tickets WHERE worker_session_id = ? LIMIT 1').get(opts.sessionId)
+          : database.prepare(`
+              SELECT 1 FROM sa_tickets
+              WHERE worker_app_id = ? AND worker_chat_id = ? AND worker_thread_root = ?
+              LIMIT 1
+            `).get(opts.routerAppId, opts.chatId!, rootMessageId!);
+      if (workerCheck) return [];
+    }
+
+    let persistedHomeChatId: string | undefined;
+    try {
+      const stateRow = database
+        .prepare('SELECT home_chat_id FROM sa_router_state WHERE router_app_id = ?')
+        .get(opts.routerAppId) as { home_chat_id?: string | null } | undefined;
+      if (typeof stateRow?.home_chat_id === 'string' && stateRow.home_chat_id.trim()) {
+        persistedHomeChatId = stateRow.home_chat_id.trim();
+      }
+    } catch {
+      // 旧库无 sa_router_state 表时降级忽略。
+    }
+
+    const cfg = opts.superAgentConfig;
+    const isUnified = isUnifiedRouterMode(cfg);
+    let scopeWhere = 'router_app_id = ?';
+    const scopeParams: string[] = [opts.routerAppId];
+
+    if (isUnified) {
+      // 全局查询只允许落在已解析且精确匹配的 unified home；状态缺失时 fail closed。
+      if (rootMessageId) return [];
+      if (cfg && opts.chatId && isExcludedChatId(cfg, opts.chatId)) return [];
+      const excluded = new Set(cfg?.excludedChatIds ?? []);
+      const configuredHome = cfg?.routerHomeChatId && !excluded.has(cfg.routerHomeChatId)
+        ? cfg.routerHomeChatId
+        : undefined;
+      const validPersistedHome = persistedHomeChatId && !excluded.has(persistedHomeChatId)
+        ? persistedHomeChatId
+        : undefined;
+      const firstGlobalHome = cfg?.globalChatIds?.find(id => !excluded.has(id));
+      const homeChatId = configuredHome ?? validPersistedHome ?? firstGlobalHome;
+      if (!homeChatId || !opts.chatId || opts.chatId !== homeChatId) return [];
+    } else {
+      if (!opts.chatId) return [];
+      if (cfg && isExcludedChatId(cfg, opts.chatId)) return [];
+      scopeWhere += ' AND origin_chat_id = ?';
+      scopeParams.push(opts.chatId);
+      if (rootMessageId) {
+        // 普通群 new-topic / chat-topic 的 SuperAgent 工单只保存了话题开场
+        // message id；仅在这个 id 与当前 root 精确相等时作为 NULL anchor 回退，
+        // 不能退化为整群查询，也不能把后续消息误认成别的话题 root。
+        scopeWhere += ` AND (
+          origin_root_message_id = ?
+          OR (origin_root_message_id IS NULL AND origin_message_id = ?)
+        )`;
+        scopeParams.push(rootMessageId, rootMessageId);
+      }
+    }
+
+    const selectCols = `
+      ticket_id, seq, title, status, origin_chat_id, origin_root_message_id,
+      worker_app_id, worker_chat_id, worker_thread_root, worker_thread_id, worker_session_id,
+      last_routed_at, updated_at
+    `;
+    const pageSize = Math.max(MAX_DISPLAY_SUPERAGENT_TICKETS, maxTickets);
+    const readCandidates = (done: boolean, target: number): Candidate[] => {
+      const selected: Candidate[] = [];
+      let cursor: SuperAgentTicketProgressRow | undefined;
+      while (selected.length < target) {
+        const params: Array<string | number> = [...scopeParams];
+        let cursorWhere = '';
+        if (cursor) {
+          if (done) {
+            cursorWhere += ` AND (
+              updated_at < ? OR (updated_at = ? AND (
+                last_routed_at < ? OR (last_routed_at = ? AND seq < ?)
+              ))
+            )`;
+            params.push(cursor.updated_at, cursor.updated_at, cursor.last_routed_at, cursor.last_routed_at, cursor.seq);
+          } else {
+            cursorWhere += ' AND (last_routed_at < ? OR (last_routed_at = ? AND seq < ?))';
+            params.push(cursor.last_routed_at, cursor.last_routed_at, cursor.seq);
+          }
+        }
+        const page = database.prepare(`
+          SELECT ${selectCols}
+          FROM sa_tickets
+          WHERE ${scopeWhere} AND ${done ? "status = 'done'" : "status IN ('open', 'running', 'waiting')"}
+          ${cursorWhere}
+          ORDER BY ${done ? 'updated_at DESC, last_routed_at DESC, seq DESC' : 'last_routed_at DESC, seq DESC'}
+          LIMIT ?
+        `).all(...params, pageSize) as unknown as SuperAgentTicketProgressRow[];
+        if (page.length === 0) break;
+        for (const candidate of pageCandidates(page)) {
+          selected.push(candidate);
+          if (selected.length === target) break;
+        }
+        cursor = page[page.length - 1]!;
+        if (page.length < pageSize) break;
+      }
+      return selected;
+    };
+
+    // 去重发生在显示配额结算之前；keyset 分页持续补抓，避免重叠项耗尽 LIMIT。
+    const active = readCandidates(false, maxTickets);
+    const doneTarget = Math.min(maxRecentDone, maxTickets - active.length);
+    candidates = doneTarget > 0 ? [...active, ...readCandidates(true, doneTarget)] : active;
+    database.exec('COMMIT');
+    transactionOpen = false;
+  } catch {
+    return [];
+  } finally {
+    if (transactionOpen) {
+      try { db?.exec('ROLLBACK'); } catch { /* ignore */ }
+    }
+    try { db?.close(); } catch { /* ignore */ }
+  }
+
+  const result: TaskProgressChildItem[] = [];
+  for (const candidate of candidates) {
+    const { row, childSession, url } = candidate;
+    let childTodos: { done: number; total: number } | undefined;
+    if (childSession && (!opts.localAppIds || !childSession.larkAppId || opts.localAppIds.has(childSession.larkAppId))) {
+      const todos = readSessionOpenTodos({
+        cliId: childSession.cliLaunchSnapshot?.cliId ?? childSession.cliId,
+        sessionId: childSession.sessionId,
+        cliSessionId: childSession.cliSessionId,
+        cwd: childSession.workingDir,
+        larkAppId: childSession.larkAppId,
+        fresh: opts.fresh,
+      });
+      if (todos && todos.total > 0) childTodos = { done: todos.done, total: todos.total };
+    }
+
+    const primaryAppId = row.worker_app_id ?? childSession?.larkAppId;
+    const assignee = primaryAppId ? opts.botDisplayName?.(primaryAppId) : undefined;
+    result.push({
+      kind: 'superagent',
+      id: row.ticket_id,
+      title: formatSuperAgentTicketTitle(row.ticket_id, row.title),
+      ...(assignee ? { assignee } : {}),
+      state: mapSuperAgentStatusToChildState(row.status),
+      ...(childTodos ? { todos: childTodos } : {}),
+      ...(url ? { url } : {}),
+    });
+  }
+  return result;
+}
+
 export function readSessionTaskProgress(opts: {
   sessionId: string;
   cliId: CliId | 'unknown' | undefined;
   cliSessionId?: string;
   cwd?: string;
   larkAppId?: string;
+  chatId?: string;
+  rootMessageId?: string;
+  superAgentConfig?: SuperAgentConfig;
   dataDir?: string;
   localAppIds?: ReadonlySet<string>;
   botDisplayName?: (larkAppId: string) => string | undefined;
@@ -1040,6 +1344,25 @@ export function readSessionTaskProgress(opts: {
       })
     : [];
 
+  const excludeThreadRoots = new Set(subtopics.map(item => item.id));
+  const excludeUrls = new Set(subtopics.map(item => item.url).filter((u): u is string => Boolean(u)));
+  const superAgentTickets = opts.dataDir && opts.larkAppId
+    ? collectSuperAgentTicketProgress({
+        routerAppId: opts.larkAppId,
+        sessionId: opts.sessionId,
+        chatId: opts.chatId,
+        rootMessageId: opts.rootMessageId,
+        superAgentConfig: opts.superAgentConfig,
+        dataDir: opts.dataDir,
+        localAppIds: opts.localAppIds,
+        botDisplayName: opts.botDisplayName,
+        brand: opts.brand,
+        fresh: opts.fresh,
+        excludeThreadRoots,
+        excludeUrls,
+      })
+    : [];
+
   const subagents = readSessionNativeSubagents({
     cliId: opts.cliId,
     sessionId: opts.sessionId,
@@ -1051,8 +1374,29 @@ export function readSessionTaskProgress(opts: {
     turnStartedAtMs: opts.turnStartedAtMs,
   });
 
+  const existingChildren = [...subtopics, ...superAgentTickets];
+  // 不改变未启用 SuperAgent 时的既有优先级。新增工单参与时，dispatch/SA 与
+  // native 的 active/failed 行都先于已结算行；native attention 行有保留槽位，
+  // 但已结算 native 不再反过来挤掉仍在运行的 dispatch/SA。
+  const needsAttention = (child: TaskProgressChildItem) =>
+    !isTaskProgressChildSettled(child) || child.state === 'failed';
+  const existingAttention = existingChildren.filter(needsAttention);
+  const nativeAttention = subagents.filter(needsAttention);
+  const nativeSlots = Math.min(
+    nativeAttention.length,
+    Math.max(1, MAX_DISPLAY_SUBAGENTS - existingAttention.length),
+  );
+  const children = superAgentTickets.length > 0
+    ? [
+        ...existingAttention.slice(0, MAX_DISPLAY_SUBAGENTS - nativeSlots),
+        ...nativeAttention.slice(0, nativeSlots),
+        ...existingChildren.filter(child => !needsAttention(child)),
+        ...subagents.filter(child => !needsAttention(child)),
+      ].slice(0, MAX_DISPLAY_SUBAGENTS)
+    : [...subtopics, ...subagents].slice(0, MAX_DISPLAY_SUBAGENTS);
+
   return {
     todos,
-    children: [...subtopics, ...subagents].slice(0, MAX_DISPLAY_SUBAGENTS),
+    children,
   };
 }
