@@ -1,5 +1,5 @@
 import { recoverEmptyImReply } from '../src/services/im-delivery-recovery.js';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -159,23 +159,52 @@ it('ordinary worker session predicates never revisit completed wait files after 
   expect(reads).not.toHaveBeenCalled();
  }finally{clock.mockRestore();}
 });
-it('sees a publication that leaves the directory stamp unchanged right after a scan', () => {
+// Whole-second stamps are what filesystems without sub-second times report.
+it.each(['fine', 'whole-second'])('sees a publication that leaves a %s directory stamp unchanged right after a scan', precision => {
   const { store, dir } = fixture();
   store.prepare(request);
   const late = { ...store.read(request.turn)!, turn: { ...request.turn, sessionId: 'late' } };
-  const probe = new InternalParentWaitStore(dir), errors = vi.fn();
-  const latePath = join(dir, 'internal-parent-wait-v1', `${createHash('sha256').update(JSON.stringify(['app', 'late', 'om_original', 1])).digest('hex')}.json`);
+  const probe = new InternalParentWaitStore(dir), errors = vi.fn(), records = join(dir, 'internal-parent-wait-v1');
+  const latePath = join(records, `${createHash('sha256').update(JSON.stringify(['app', 'late', 'om_original', 1])).digest('hex')}.json`);
   // Freeze the clock so a stalled machine cannot let the directory settle.
-  const now = Date.now(), clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  let now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   try {
     writeFileSync(latePath, '{');
+    if (precision === 'whole-second') {
+      const second = Math.ceil(now / 1_000) + 60;
+      utimesSync(records, second, second);
+      now = second * 1_000 + 900;
+    }
     expect(probe.listActive(errors, true).map(row => row.turn.sessionId)).toEqual(['session']);
     expect(errors).toHaveBeenCalledTimes(1);
     // Rewriting in place never touches the directory stamp, exactly like a new
-    // file published within the same kernel clock tick as the previous change.
+    // file published within the same timestamp step as the previous change.
     writeFileSync(latePath, JSON.stringify(late));
     expect(probe.listActive(errors, true).map(row => row.turn.sessionId).sort()).toEqual(['late', 'session']);
   } finally { clock.mockRestore(); }
+});
+it('does not rescan forever after the clock was set back', () => {
+  const { store } = fixture();
+  store.prepare(request);
+  const scans = vi.spyOn(store, 'listHot'), real = Date.now.bind(Date);
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() - 3_600_000);
+  try {
+    for (let i = 0; i < 20; i++) expect(store.sessionWaiting('app', 'session')).toBe(true);
+    expect(scans).toHaveBeenCalledTimes(1);
+  } finally { clock.mockRestore(); }
+});
+it('holds unattended work off instead of throwing while a record is unreadable', () => {
+  const { store, dir } = fixture();
+  store.prepare(request);
+  expect(store.sessionMayBeWaiting('app', 'session')).toBe(true);
+  expect(store.sessionMayBeWaiting('app', 'other')).toBe(false);
+  const corrupt = join(dir, 'internal-parent-wait-v1', `${'c'.repeat(64)}.json`);
+  writeFileSync(corrupt, '{');
+  expect(() => store.sessionWaiting('app', 'other')).toThrow();
+  expect(store.sessionMayBeWaiting('app', 'other')).toBe(true);
+  rmSync(corrupt);
+  expect(store.sessionMayBeWaiting('app', 'other')).toBe(false);
 });
 it('sees independent publications and retains a known live key after transient read failure',async()=>{
  const {store,dir}=fixture();

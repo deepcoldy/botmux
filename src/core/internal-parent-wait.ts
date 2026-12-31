@@ -484,12 +484,14 @@ export class InternalParentWaitStore {
   // A publication right after the scan can land in the same timestamp step and
   // leave the stamp unchanged, so a stamp that recent proves nothing: return
   // undefined, and strong reads keep scanning until the directory has settled.
+  // A stamp further in the future (the clock was set back) is safe to compare:
+  // the next publication is stamped with the current, different time.
   private directoryRevision(): string | undefined {
     const now = Date.now();
     try {
       const stat = statSync(this.directory, {bigint:true});
       const changedAt = Number((stat.ctimeNs > stat.mtimeNs ? stat.ctimeNs : stat.mtimeNs) / 1_000_000n);
-      if (now - changedAt < (changedAt % 1_000 ? STAMP_SETTLE_MS : WHOLE_SECOND_STAMP_SETTLE_MS)) return undefined;
+      if (Math.abs(now - changedAt) < (changedAt % 1_000 ? STAMP_SETTLE_MS : WHOLE_SECOND_STAMP_SETTLE_MS)) return undefined;
       return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs].join(':');
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return 'absent'; }
   }
@@ -500,6 +502,11 @@ export class InternalParentWaitStore {
   sessionWaiting(larkAppId: string, sessionId: string): boolean {
     return this.listActive(undefined, true).some(r => r.turn.larkAppId === larkAppId && r.turn.sessionId === sessionId
       && ['stopping', 'waiting', 'wake_pending', 'issuing'].includes(r.phase) && this.isCurrentWakeOwner(r.turn));
+  }
+  /** For unattended background work (title polling, keep-alives): hold off while
+   * the records cannot be read, instead of throwing out of a daemon timer. */
+  sessionMayBeWaiting(larkAppId: string, sessionId: string): boolean {
+    try { return this.sessionWaiting(larkAppId, sessionId); } catch { return true; }
   }
 }
 

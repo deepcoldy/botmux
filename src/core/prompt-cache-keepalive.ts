@@ -118,7 +118,7 @@ export function runPromptCacheKeepaliveSweep(
   const minuteOfDay = date.getHours() * 60 + date.getMinutes();
   let sent = 0;
   for (const ds of sessions) {
-    if (new InternalParentWaitStore(opts.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) continue;
+    if (new InternalParentWaitStore(opts.dataDir).sessionMayBeWaiting(ds.larkAppId, ds.session.sessionId)) continue;
     if (promptCacheKeepaliveIneligibility(ds)) continue;
     const sessionId = ds.session.sessionId;
     const verdict = decidePromptCacheKeepalive(policy, {

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InternalParentWaitStore } from '../src/core/internal-parent-wait.js';
@@ -268,5 +268,9 @@ it('waiting internal parent suppresses real keepalive sweep for two hours and re
   // A normal independent user session sharing the app must still use its policy.
   const ordinary=session({larkAppId:'app',session:{sessionId:'other'}});
   expect(runPromptCacheKeepaliveSweep([ordinary],{bot:{},dataDir:dir,send,log:()=>{},now:NOON})).toBe(1);
+  // One unreadable wait record skips the round; it must not throw out of the timer.
+  writeFileSync(join(dir,'internal-parent-wait-v1',`${'c'.repeat(64)}.json`),'{');
+  const next=session({larkAppId:'app',session:{sessionId:'next'}});
+  expect(runPromptCacheKeepaliveSweep([next],{bot:{},dataDir:dir,send,log:()=>{},now:NOON})).toBe(0);
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
