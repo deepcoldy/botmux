@@ -37,6 +37,7 @@ import {
   buildStreamingCardJson,
   cachedStreamingCardStatus,
   closeSession,
+  deliverSubstituteControlCard,
   getActiveSessionsRegistry,
   initWorkerPool,
   markPersonalSubstituteOwnerDmDelivery,
@@ -48,10 +49,13 @@ import {
   reconcileRestoredStreamingCardStatus,
   restorePersonalSubstituteOwnerDmDeliverySettlement,
   scheduleCardPatch,
+  screenshotSourceSuppressed,
   setActiveSessionsRegistry,
   streamingCardDisabled,
 } from '../src/core/worker-pool.js';
 import { isGroupJoinStatusTurn, publishGroupJoinStatus, settleGroupJoinStatus, settleGroupJoinStatusForTerminal } from '../src/core/group-join-status-card.js';
+import { authorizePersonalSubstituteOwnerDmCardAction, personalSubstituteOwnerDmRequired, personalSubstituteOwnerDmTarget } from '../src/core/personal-substitute-owner-dm-card.js';
+import { streamingCardDisabledFor } from '../src/core/turn-reaction-receipt.js';
 import { beginReplyTargetTurn, replyTargetPinnedTurnIds } from '../src/core/reply-target.js';
 import { reconcileResumedStreamingCard } from '../src/core/resume-streaming-card.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
@@ -297,11 +301,13 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     return ds;
   }
 
-  type PersonalSourceCase = 'native-p2p' | 'native-group' | 'bridge-p2p' | 'bot-present-group';
+  type PersonalSourceCase = 'native-p2p' | 'native-group' | 'legacy-native-group-session' | 'bridge-p2p' | 'bridge-group'
+    | 'bot-ws-p2p' | 'bot-present-group';
 
   function personalPolicy(kind: PersonalSourceCase, turnId: string): SubstituteOwnerTurnPolicy {
-    const chatType = kind === 'native-p2p' || kind === 'bridge-p2p' ? 'p2p' as const : 'group' as const;
-    const source = kind === 'bot-present-group' ? undefined : {
+    const chatType = kind === 'native-p2p' || kind === 'bridge-p2p' || kind === 'bot-ws-p2p'
+      ? 'p2p' as const : 'group' as const;
+    const source = kind === 'bot-present-group' || kind === 'bot-ws-p2p' || kind === 'legacy-native-group-session' ? undefined : {
       chatType,
       chatMode: chatType === 'p2p' ? 'direct' as const : 'group' as const,
       messageId: turnId,
@@ -315,17 +321,23 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
       personal: true,
       transport: 'platform',
       personalOwner: { openId: OWNER },
-      ownerDmCard: {
-        chatType,
-        ...(chatType === 'group' ? { chatName: 'Example Project Group' } : {}),
-        senderName: 'Example Sender',
-        questionSummary: 'Summarize the current task',
-      },
+      ...(kind === 'legacy-native-group-session' ? {} : {
+        ownerDmCard: {
+          chatType,
+          ...(chatType === 'group' ? { chatName: 'Example Project Group' } : {}),
+          senderName: 'Example Sender',
+          questionSummary: 'Summarize the current task',
+        },
+      }),
       ...(source ? { personalBridge: { providerChatId: CHAT, openChatId: CHAT, source } } : {}),
     };
   }
 
   function armPersonalTurn(ds: DaemonSession, kind: PersonalSourceCase, turnId: string): void {
+    const chatType = kind === 'native-p2p' || kind === 'bridge-p2p' || kind === 'bot-ws-p2p' ? 'p2p' : 'group';
+    ds.chatType = chatType;
+    ds.session.chatType = chatType;
+    if (kind === 'legacy-native-group-session') ds.session.nativeGroupSubstitute = true;
     ds.currentTurnId = turnId;
     ds.streamCardPending = true;
     ds.streamCardPendingTurnId = turnId;
@@ -421,6 +433,7 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     sessionStore.__testOnly_setBeforeRowPersist(undefined);
     for (const ds of activeSessionsCreated) {
       clearTimeout(ds.groupJoinStatusCard?.retryTimer);
@@ -441,7 +454,8 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     ['native-p2p', '私聊 · Example Sender'],
     ['native-group', '群聊 · Example Project Group（Example Sender）'],
     ['bridge-p2p', '私聊 · Example Sender'],
-    ['bot-present-group', '群聊 · Example Project Group（Example Sender）'],
+    ['bridge-group', '群聊 · Example Project Group（Example Sender）'],
+    ['bot-ws-p2p', '私聊 · Example Sender'],
   ] as const)('posts and patches only the owner DM card for %s', async (kind, sourceLabel) => {
     enablePersonalCards();
     const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
@@ -465,6 +479,364 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(terminalPatch.messageId).toBe(cardId);
     expect(terminalPatch.content).toContain('已以本人身份回复');
     expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it('uses the native-group session marker only for a legacy turn without frozen source context', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'om_personal_legacy_native_group';
+    armPersonalTurn(ds, 'legacy-native-group-session', turnId);
+
+    expect(ds.session.replyTargets![turnId]!.substituteOwnerPolicy!.ownerDmCard).toBeUndefined();
+    expect(personalSubstituteOwnerDmRequired(ds, turnId)).toBe(true);
+    expect(personalSubstituteOwnerDmTarget(ds, turnId)?.openId).toBe(OWNER);
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    expect(sim.wireAttempts).toHaveLength(1);
+    expect(sim.wireAttempts[0]).toMatchObject({ endpoint: 'create', destination: OWNER });
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it('posts one ordinary source-group card for a Bot-present personal turn without owner-DM side effects', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'om_personal_bot_present_group';
+    armPersonalTurn(ds, 'bot-present-group', turnId);
+    // A previous native-group session must not override this turn's frozen
+    // Bot-WS source evidence after the target Bot joins the group.
+    ds.session.nativeGroupSubstitute = true;
+
+    expect(personalSubstituteOwnerDmRequired(ds, turnId)).toBe(false);
+    expect(personalSubstituteOwnerDmTarget(ds, turnId)).toBeUndefined();
+    expect(streamingCardDisabled(ds, turnId)).toBe(false);
+    expect(streamingCardDisabledFor(ds, turnId)).toBe(false);
+    expect(screenshotSourceSuppressed(ds, turnId)).toBe(false);
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    expect(sim.wireAttempts).toHaveLength(1);
+    expect(sim.wireAttempts[0]).toMatchObject({ endpoint: 'create', destination: CHAT });
+    expect(sim.wireAttempts[0]!.content).not.toContain('personal_substitute_owner_dm');
+    expect(ds.session.ownerDmStreamCard).toBeUndefined();
+    expect(ds.session.replyTargets![turnId]!.ownerDmCardPublication).toBeUndefined();
+    const cardId = ds.streamCardId!;
+
+    scheduleCardPatch(ds, buildStreamingCardJson(ds, 'idle'), turnId);
+    await flush();
+    expect(sim.patches).toHaveLength(1);
+    expect(sim.patches[0]).toMatchObject({ messageId: cardId });
+
+    await expect(deliverSubstituteControlCard(ds)).resolves.toEqual({ sent: 0, total: 0 });
+    const patchesBeforeOwnerOutcome = sim.patches.length;
+    markPersonalSubstituteOwnerDmDelivery(ds, turnId, 'delivered');
+    await flush();
+    expect(sim.wireAttempts).toHaveLength(1);
+    expect(sim.patches).toHaveLength(1);
+    expect(ds.personalOwnerDmDelivery).toBeUndefined();
+    expect(ds.session.replyTargets![turnId]!.ownerDmCardSettlement).toBeUndefined();
+    expect(sim.patches.slice(patchesBeforeOwnerOutcome).filter(patch => patch.messageId === cardId)).toHaveLength(0);
+  });
+
+  it('settles an old owner-DM card after a newer Bot-WS group publication without repainting the group card', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const oldTurn = 'om_old_owner_before_bot_ws_group';
+    armPersonalTurn(ds, 'native-group', oldTurn);
+    ds.session.replyTargets![oldTurn]!.substituteOwnerPolicy!.ownerDmCard!.questionSummary = 'OLD PRIVATE OWNER QUESTION';
+    beginNewTurn(ds, 'OLD OWNER TITLE', oldTurn);
+    await flush();
+    const oldCard = ds.streamCardId!;
+    expect(sim.byId.get(oldCard)?.destination).toBe(OWNER);
+    expect(ds.session.replyTargets![oldTurn]!.ownerDmCardPublication).toMatchObject({
+      messageId: oldCard, ownerOpenId: OWNER,
+    });
+
+    const newTurn = 'om_new_bot_ws_group_after_owner_card';
+    armPersonalTurn(ds, 'bot-present-group', newTurn);
+    ds.session.nativeGroupSubstitute = true;
+    ds.session.replyTargets![newTurn]!.substituteOwnerPolicy!.ownerDmCard!.questionSummary = 'NEW PRIVATE CONTEXT MUST NOT LEAK';
+    mocks.delete.mockImplementation(async () => { throw new Error('delete unavailable'); });
+    beginNewTurn(ds, 'NEW GROUP TITLE', newTurn);
+    await flush();
+    const newCard = ds.streamCardId!;
+    expect(newCard).not.toBe(oldCard);
+    expect(sim.byId.get(newCard)?.destination).toBe(CHAT);
+    expect(ds.session.ownerDmStreamCard).toBeUndefined();
+    expect(ds.session.replyTargets![newTurn]!.ownerDmCardPublication).toBeUndefined();
+    expect(ds.session.replyTargets![oldTurn]!.ownerDmCardPublication).toMatchObject({ messageId: oldCard });
+
+    const patchesBeforeOldSettlement = sim.patches.length;
+    const newCardContentBeforeOldSettlement = sim.byId.get(newCard)!.content;
+    markPersonalSubstituteOwnerDmDelivery(ds, oldTurn, 'delivered');
+    await flush();
+    const oldTurnPatches = sim.patches.slice(patchesBeforeOldSettlement)
+      .filter(patch => patch.messageId === oldCard);
+    expect(oldTurnPatches).toHaveLength(1);
+    const oldTerminal = oldTurnPatches[0]!;
+    expect(oldTerminal.content).toContain('OLD PRIVATE OWNER QUESTION');
+    expect(oldTerminal.content).not.toContain('NEW PRIVATE CONTEXT MUST NOT LEAK');
+    expect(oldTerminal.content).not.toContain('NEW GROUP TITLE');
+    expect(sim.byId.get(newCard)?.content).toBe(newCardContentBeforeOldSettlement);
+    expect(sim.byId.get(newCard)?.content).not.toContain('OLD PRIVATE OWNER QUESTION');
+    expect(sim.byId.get(newCard)?.content).not.toContain('NEW PRIVATE CONTEXT MUST NOT LEAK');
+    expect(ds.personalOwnerDmDelivery).toBeUndefined();
+    expect(ds.session.replyTargets![oldTurn]!.ownerDmCardSettlement).toBeUndefined();
+    expect(sim.wireAttempts.filter(attempt => attempt.destination === OWNER)).toHaveLength(1);
+  });
+
+  it.each([
+    { proof: 'publication', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'settlement', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'current-only', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: true, persistFails: false, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: false, persistFails: false, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: false, persistFails: true, earlyPersistFails: false },
+    { proof: 'orphaned-current', deleteFails: false, persistFails: false, earlyPersistFails: true },
+  ] as const)(
+    'skips ordinary repaint for a retained owner-DM $proof after an owner change (deleteFails=$deleteFails, persistFails=$persistFails, earlyPersistFails=$earlyPersistFails)',
+    async ({ proof, deleteFails, persistFails, earlyPersistFails }) => {
+      let restoreUpdateSession: (() => void) | undefined;
+      if (earlyPersistFails) {
+        const spy = vi.spyOn(sessionStore, 'updateSession');
+        restoreUpdateSession = () => spy.mockRestore();
+      }
+      enablePersonalCards();
+      const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+      const oldTurn = `om_old_owner_with_${proof}_${deleteFails}`;
+      armPersonalTurn(ds, 'native-group', oldTurn);
+      beginNewTurn(ds, 'OLD OWNER TITLE', oldTurn);
+      await flush();
+      const oldCard = ds.streamCardId!;
+      expect(sim.byId.get(oldCard)?.destination).toBe(OWNER);
+      const oldEntry = ds.session.replyTargets![oldTurn]!;
+      if (proof === 'settlement') {
+        oldEntry.ownerDmCardPublication = undefined;
+        oldEntry.ownerDmCardSettlement = { status: 'delivered', cardId: oldCard, ownerOpenId: OWNER };
+      } else if (proof === 'current-only') {
+        oldEntry.ownerDmCardPublication = undefined;
+      } else if (proof === 'orphaned-current') {
+        delete ds.session.replyTargets![oldTurn];
+      }
+      const oldContent = sim.byId.get(oldCard)!.content;
+      const oldPatchCount = sim.patches.filter(patch => patch.messageId === oldCard).length;
+
+      const replacementOwner = 'ou_replacement_owner';
+      writePersonalSubstituteConfig({
+        enabled: true,
+        targetBotAppId: APP,
+        transport: 'platform',
+        targets: [{ openId: replacementOwner }],
+      });
+      const newTurn = `om_new_group_with_old_${proof}_${deleteFails}`;
+      armPersonalTurn(ds, 'bot-present-group', newTurn);
+      ds.session.replyTargets![newTurn]!.substituteOwnerPolicy!.personalOwner = { openId: replacementOwner };
+      ds.session.nativeGroupSubstitute = true;
+      if (deleteFails) mocks.delete.mockImplementation(async () => { throw new Error('delete unavailable'); });
+      else if (persistFails) mocks.delete.mockImplementation((req: any) => {
+        sessionStore.__testOnly_setBeforeRowPersist(sessionId => {
+          if (sessionId === ds.session.sessionId) throw new Error('injected orphan proof persist failure');
+        });
+        return sim.handleDelete(req.path.message_id);
+      });
+      else if (earlyPersistFails) mocks.delete.mockImplementation((req: any) => {
+        vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => {
+          throw new Error('injected pre-persist update failure');
+        });
+        return sim.handleDelete(req.path.message_id);
+      });
+      beginNewTurn(ds, 'NEW GROUP TITLE — PRIVATE TO CURRENT TURN', newTurn);
+      await flush();
+      restoreUpdateSession?.();
+
+      const newCard = ds.streamCardId!;
+      expect(newCard).not.toBe(oldCard);
+      expect(sim.byId.get(newCard)?.destination).toBe(CHAT);
+      expect(sim.byId.get(oldCard)?.destination).toBe(OWNER);
+      expect(sim.byId.get(oldCard)?.content).toBe(oldContent);
+      expect(sim.patches.filter(patch => patch.messageId === oldCard)).toHaveLength(oldPatchCount);
+      const persisted = sessionStore.getSessionFresh(ds.session.sessionId)!;
+      if (proof === 'current-only') {
+        expect(persisted.replyTargets?.[oldTurn]?.ownerDmCardPublication).toMatchObject({
+          messageId: oldCard, ownerOpenId: OWNER,
+        });
+      }
+      if (proof === 'orphaned-current') {
+        if (deleteFails) {
+          expect(persisted.ownerDmStreamCard).toMatchObject({
+            messageId: oldCard, turnId: oldTurn, ownerOpenId: OWNER,
+          });
+        } else {
+          expect(sim.byId.get(oldCard)?.deleted).toBe(true);
+          if (persistFails || earlyPersistFails) {
+            expect(ds.session.ownerDmStreamCard).toMatchObject({ messageId: oldCard, turnId: oldTurn });
+            expect(persisted.ownerDmStreamCard).toMatchObject({ messageId: oldCard, turnId: oldTurn });
+          } else {
+            expect(persisted.ownerDmStreamCard).toBeUndefined();
+          }
+        }
+      }
+    },
+  );
+
+  it('keeps an exact restored Bot-WS owner-DM publication private until withdrawal', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'om_pre_upgrade_bot_ws_owner_card';
+    armPersonalTurn(ds, 'bot-present-group', turnId);
+    const cardId = 'om_pre_upgrade_existing_owner_card';
+    const nonce = 'nonce_pre_upgrade_existing_owner_card';
+    ds.streamCardPending = false;
+    ds.streamCardPendingTurnId = undefined;
+    ds.streamCardId = cardId;
+    ds.streamCardNonce = nonce;
+    ds.session.streamCardId = cardId;
+    ds.session.streamCardNonce = nonce;
+    ds.session.ownerDmStreamCard = { messageId: cardId, turnId, ownerOpenId: OWNER, nonce };
+    ds.session.replyTargets![turnId]!.ownerDmCardPublication = {
+      messageId: cardId, ownerOpenId: OWNER, nonce,
+    };
+    sessionStore.updateSession(ds.session);
+
+    const restored = {
+      ...ds,
+      session: sessionStore.getSessionFresh(ds.session.sessionId)!,
+    } as DaemonSession;
+    expect(restored.session.ownerDmStreamCard).toMatchObject({ messageId: cardId, turnId, ownerOpenId: OWNER });
+    expect(personalSubstituteOwnerDmRequired(restored, turnId)).toBe(true);
+    expect(personalSubstituteOwnerDmTarget(restored, turnId)?.openId).toBe(OWNER);
+    expect(buildStreamingCardJson(restored, 'working')).toContain('personal_substitute_owner_dm');
+    expect(authorizePersonalSubstituteOwnerDmCardAction(restored, {
+      operatorOpenId: OWNER,
+      cardMessageId: cardId,
+      sessionId: restored.session.sessionId,
+      cardNonce: nonce,
+    })).toBe(true);
+
+    // The per-turn proof outlives replacement of the current live-card proof,
+    // so a late outcome still closes the original owner-DM card.
+    restored.session.ownerDmStreamCard = undefined;
+    expect(personalSubstituteOwnerDmRequired(restored, turnId)).toBe(true);
+    expect(personalSubstituteOwnerDmTarget(restored, turnId)?.openId).toBe(OWNER);
+
+    // The current proof alone also preserves an in-flight card across upgrade.
+    restored.session.ownerDmStreamCard = { messageId: cardId, turnId, ownerOpenId: OWNER, nonce };
+    restored.session.replyTargets![turnId]!.ownerDmCardPublication = undefined;
+    expect(personalSubstituteOwnerDmRequired(restored, turnId)).toBe(true);
+    expect(personalSubstituteOwnerDmTarget(restored, turnId)?.openId).toBe(OWNER);
+
+    // A matching withdrawal releases the route back to an ordinary new Bot-WS
+    // group turn; a stale current proof must not override that durable fact.
+    restored.session.replyTargets![turnId]!.ownerDmCardPublication = {
+      messageId: cardId, ownerOpenId: OWNER, nonce, withdrawn: true,
+    };
+    expect(personalSubstituteOwnerDmRequired(restored, turnId)).toBe(false);
+    expect(personalSubstituteOwnerDmTarget(restored, turnId)).toBeUndefined();
+    expect(streamingCardDisabled(restored, turnId)).toBe(false);
+  });
+
+  it('keeps token-free owner terminal SSO isolated across upgrade and a newer group turn', async () => {
+    enablePersonalCards();
+    setTerminalProxyPort(9123);
+    writePlatformBinding({
+      platformUrl: 'https://platform.example',
+      machineId: 'machine-1',
+      machineToken: 'test-token',
+    });
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'om_pre_upgrade_bot_ws_with_terminal';
+    armPersonalTurn(ds, 'bot-present-group', turnId);
+    ds.session.replyTargets![turnId]!.substituteOwnerPolicy!.personalOwner!.unionId = 'on_owner_union';
+    const cardId = 'om_pre_upgrade_owner_card_with_terminal';
+    const nonce = 'nonce_pre_upgrade_owner_card_with_terminal';
+    ds.streamCardPending = false;
+    ds.streamCardPendingTurnId = undefined;
+    ds.streamCardId = cardId;
+    ds.streamCardNonce = nonce;
+    ds.session.streamCardId = cardId;
+    ds.session.streamCardNonce = nonce;
+    ds.session.ownerDmStreamCard = { messageId: cardId, turnId, ownerOpenId: OWNER, nonce };
+    ds.session.replyTargets![turnId]!.ownerDmCardPublication = {
+      messageId: cardId, ownerOpenId: OWNER, nonce,
+    };
+    ds.worker = { killed: false } as DaemonSession['worker'];
+    ds.workerPort = 9124;
+    ds.session.webPort = 9124;
+    sessionStore.updateSession(ds.session);
+    const restored = {
+      ...ds,
+      session: sessionStore.getSessionFresh(ds.session.sessionId)!,
+    } as DaemonSession;
+
+    const directTerminal = (content: string): { href: string; next: string } => {
+      const urls: string[] = [];
+      const walk = (node: any): void => {
+        if (!node || typeof node !== 'object') return;
+        if (typeof node.multi_url?.url === 'string') urls.push(node.multi_url.url);
+        for (const value of Object.values(node)) {
+          if (Array.isArray(value)) value.forEach(walk);
+          else if (value && typeof value === 'object') walk(value);
+        }
+      };
+      walk(JSON.parse(content));
+      expect(urls).toHaveLength(1);
+      const href = urls[0]!;
+      return { href, next: new URL(href).searchParams.get('next')! };
+    };
+    const expectedNext = `/s/${restored.session.sessionId}?twinTurn=${turnId}`;
+    const live = directTerminal(buildStreamingCardJson(restored, 'working'));
+    expect(live.next).toBe(expectedNext);
+    expect(live.href).not.toContain('viewToken');
+    expect(live.href).not.toContain('token=');
+
+    restored.worker = undefined;
+    restored.workerPort = undefined;
+    const detached = directTerminal(buildStreamingCardJson(restored, 'idle', undefined, {
+      turnId, existingOwnerDmCard: true,
+    }));
+    expect(detached.next).toBe(expectedNext);
+    expect(detached.href).not.toContain('viewToken');
+
+    const newTurn = 'om_new_bot_ws_group_after_terminal_restore';
+    armPersonalTurn(restored, 'bot-present-group', newTurn);
+    restored.worker = { killed: false } as DaemonSession['worker'];
+    restored.workerPort = 9124;
+    const groupCard = buildStreamingCardJson(restored, 'working', newTurn);
+    expect(groupCard).not.toContain('personal_substitute_owner_dm');
+    expect(groupCard).not.toContain('twinTurn');
+  });
+
+  it.each([
+    { name: 'owner-DM toggle off', bot: {}, owner: { ownerDmStreamingCard: false }, posted: true },
+    { name: 'ordinary privateCard policy', bot: { privateCard: true }, owner: {}, posted: true },
+    { name: 'source-group streaming disabled', bot: { disableStreamingCard: true }, owner: {}, posted: false },
+  ] as const)('keeps ordinary group card policy for a Bot-present personal turn: $name', async ({ bot, owner, posted }) => {
+    registerBot({
+      larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'legacy', replyCardMode: 'legacy', ...bot,
+    });
+    enablePersonalCards(owner);
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = `om_personal_group_policy_${posted}`;
+    armPersonalTurn(ds, 'bot-present-group', turnId);
+
+    expect(streamingCardDisabled(ds, turnId)).toBe(!posted);
+    expect(streamingCardDisabledFor(ds, turnId)).toBe(!posted);
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(posted);
+    expect(sim.wireAttempts).toHaveLength(posted ? 1 : 0);
+    expect(sim.wireAttempts.every(attempt => attempt.destination === CHAT)).toBe(true);
+  });
+
+  it('keeps an ordinary non-personal chat-scope substitute turn card-free', () => {
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const turnId = 'om_ordinary_substitute';
+    ds.currentTurnId = turnId;
+    beginReplyTargetTurn(ds, undefined, turnId, undefined, {
+      substitute: true,
+      substituteOwnerPolicy: { personal: false },
+    });
+
+    expect(personalSubstituteOwnerDmRequired(ds, turnId)).toBe(false);
+    expect(streamingCardDisabled(ds, turnId)).toBe(true);
+    expect(streamingCardDisabledFor(ds, turnId)).toBe(true);
+    expect(screenshotSourceSuppressed(ds, turnId)).toBe(true);
   });
 
   it('keeps the token-free SSO terminal URL on the owner card across post and patch renders', async () => {
@@ -1341,6 +1713,9 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     armPersonalTurn(ds, 'native-p2p', missingTurn);
     ds.session.replyTargets![missingTurn]!.substituteOwnerPolicy!.personalOwner = undefined;
     await expect(postTurnStartingCard(ds, sessionReply, missingTurn)).resolves.toBe(false);
+    const sourceReply = vi.fn(async () => 'om_source_forbidden');
+    await expect(publishLiveStreamingCard(ds, missingTurn, '{"fixture":true}', {}, sourceReply))
+      .rejects.toThrow('personal substitute owner card recipient unavailable');
 
     const ambiguousTurn = 'om_personal_ambiguous_owner';
     writePersonalSubstituteConfig({
@@ -1351,9 +1726,12 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     });
     armPersonalTurn(ds, 'native-group', ambiguousTurn);
     await expect(postTurnStartingCard(ds, sessionReply, ambiguousTurn)).resolves.toBe(false);
+    await expect(publishLiveStreamingCard(ds, ambiguousTurn, '{"fixture":true}', {}, sourceReply))
+      .rejects.toThrow('personal substitute owner card recipient unavailable');
 
     expect(sim.wireAttempts).toHaveLength(0);
     expect(mocks.reply).not.toHaveBeenCalled();
+    expect(sourceReply).not.toHaveBeenCalled();
   });
 
   it.each(['off', 'owner-change'] as const)('revalidates the unique owner inside the Lark write gate: %s', async mode => {

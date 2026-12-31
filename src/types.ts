@@ -1650,8 +1650,10 @@ export interface Session {
     outcome?: 'completed' | 'incomplete';
   };
   streamCardNonce?: string;
-  /** Provenance that the committed live card was published only to this
-   * personal-substitute owner DM, never inferred from the current turn alone. */
+  /** Provenance that the named card was published only to this personal-substitute
+   * owner DM, never inferred from the current turn alone. Normally this is the
+   * committed live card; without a compatible per-turn backfill target it may be
+   * retained after replacement as an orphan recall fence until withdrawal. */
   ownerDmStreamCard?: {
     messageId: string;
     turnId: string;
