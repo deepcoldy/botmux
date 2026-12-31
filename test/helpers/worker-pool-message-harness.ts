@@ -3,6 +3,7 @@ import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/s
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { getWorkerPoolSourceFile, loadWorkerPoolFunction } from './worker-pool-function-harness.js';
+import { checkOutboundText } from '../../src/core/outbound-check.js';
 import { readHistoricalSink, interruptSupersededTurnReplyCard } from '../../src/core/turn-reply-card.js';
 import { isSupersededByNewerInputFailure } from '../../src/services/turn-failure-notice.js';
 import {
@@ -104,6 +105,7 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.getBotBrand = resolveHarnessBotBrand();
   }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (!('checkOutboundText' in scope)) scope.checkOutboundText = checkOutboundText;
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references
