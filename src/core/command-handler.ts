@@ -5484,7 +5484,7 @@ export async function handleCommand(
                     ds.chatType,
                   );
             } catch {
-              canClose = true;
+              canClose = false;
             }
             await sessionReply(
               rootId,

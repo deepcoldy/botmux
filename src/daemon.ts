@@ -747,6 +747,7 @@ import {
   type PrincipalLaneRecoveryQuarantineStartupNotice,
   type PrincipalLaneStartupNotice,
 } from './core/principal-lane-recovery.js';
+import { resolveRequesterAuthorizationIdentity } from './core/requester-authorization-identity.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId } from './core/pending-repo-journal.js';
 import { hasPendingSessionTurns, runSessionTurn } from './core/session-turn-queue.js';
 import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } from './core/terminal-url.js';
@@ -31599,23 +31600,6 @@ function principalLaneCapacityNoticeDeliveryKey(sessionId: string, turnId: strin
   return JSON.stringify([sessionId, turnId]);
 }
 
-/** Recover stamped app evidence for a legacy caller only from the exact turn's
- * frozen reply context. Never combine one principal's open/union identity with
- * another turn's appId: every identity field must match before using it. */
-function principalLaneCallerAppId(
-  session: Session,
-  turnId: string,
-  caller: TrustedCaller | undefined,
-): string | undefined {
-  if (caller?.senderType !== 'bot') return undefined;
-  if (caller.senderAppId) return caller.senderAppId;
-  const frozen = session.turnReplyContexts?.[turnId];
-  if (!frozen?.requesterAppId || frozen.requesterIsBot !== true) return undefined;
-  if (!caller.requestUserOpenId || caller.requestUserOpenId !== frozen.requesterOpenId) return undefined;
-  if (caller.requestUserUnionId !== frozen.requesterUnionId) return undefined;
-  return frozen.requesterAppId;
-}
-
 async function notifyPrincipalLaneCapacityRejection(
   larkAppId: string,
   notice: PrincipalLaneCapacityRejectionStartupNotice,
@@ -31650,12 +31634,18 @@ async function notifyPrincipalLaneCapacityRejection(
   principalLaneCapacityRejectionNoticeInFlight.set(deliveryKey, notice.recordId);
   try {
     const noticeAppId = session.larkAppId ?? larkAppId;
-    const callerOpenId = caller?.requestUserOpenId ?? session.ownerOpenId;
-    const callerUnionId = caller?.requestUserUnionId
-      ?? (callerOpenId && callerOpenId === session.ownerOpenId ? session.ownerUnionId : undefined);
-    const callerAppId = principalLaneCallerAppId(session, notice.turnId, caller);
-    const operate = caller?.daemonCommandOperate;
-    const botSender = caller?.senderType === 'bot';
+    const {
+      openId: callerOpenId,
+      unionId: callerUnionId,
+      botSender,
+      senderAppId: callerAppId,
+      operate,
+    } = resolveRequesterAuthorizationIdentity({
+      caller,
+      replyContext: session.turnReplyContexts?.[notice.turnId],
+      legacyOpenId: session.ownerOpenId,
+      legacyUnionId: session.ownerUnionId,
+    });
     const operateBotSender = botSender && (operate
       ? operate.botSender
       : callerAppId !== undefined);
@@ -31692,7 +31682,7 @@ async function notifyPrincipalLaneCapacityRejection(
         );
       }
     } catch {
-      canClose = true;
+      canClose = false;
     }
     const noticeKey = executionCapacityRejectionNoticeKey(reason, { canClose })
       ?? principalLaneTerminalRejectionNoticeKey({ canClose });

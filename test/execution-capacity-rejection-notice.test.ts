@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import * as botRegistry from '../src/bot-registry.js';
 import { handleCommand } from '../src/core/command-handler.js';
+import { executionCapacityRejectionNoticeKey, principalLaneTerminalRejectionNoticeKey } from '../src/core/execution-capacity-rejection.js';
 import { classifySlash } from '../src/core/command-router.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
@@ -312,7 +314,6 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
     const guestReply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
     expect(guestReply).not.toContain('/close');
-    expect(guestReply).toMatch(/管理员|administrator/i);
 
     // Operator on the same restricted bot still receives the /close guidance.
     sessionReplyMock.mockClear();
@@ -359,7 +360,6 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
     const guestStopReply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
     expect(guestStopReply).not.toContain('/close');
-    expect(guestStopReply).toMatch(/管理员|administrator/i);
   });
 
   it('does not suggest /close to a grant-only user blocked by restrictGrantCommands even when /close is downgraded', async () => {
@@ -393,7 +393,6 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
     const reply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
     expect(reply).not.toContain('/close');
-    expect(reply).toMatch(/管理员|administrator/i);
   });
 
   it('keeps /close guidance for a grant-only user when /close is downgraded and grant restriction is off', async () => {
@@ -462,7 +461,6 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
     const reply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
     expect(reply).not.toContain('/close');
-    expect(reply).toMatch(/管理员|administrator/i);
   });
 
   it('does not suggest /close to a bot whose slash commands are disabled', async () => {
@@ -500,7 +498,6 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
     const reply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
     expect(reply).not.toContain('/close');
-    expect(reply).toMatch(/管理员|administrator/i);
   });
 
   it('keeps the narrowed new-topic operate identity when /stop targets reconciliation', async () => {
@@ -558,7 +555,6 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
     expect(sessionReplyMock).toHaveBeenCalledTimes(1);
     const reply = String((sessionReplyMock.mock.calls[0] as unknown[])[1]);
     expect(reply).not.toContain('/close');
-    expect(reply).toMatch(/管理员|administrator/i);
   });
 
   it.each([
@@ -629,7 +625,178 @@ describe('execution capacity rejection user notice & ack reaction cleanup', () =
       expect(reply).toContain('/close');
     } else {
       expect(reply).not.toContain('/close');
-      expect(reply).toMatch(/管理员|administrator/i);
     }
+  });
+
+  function registerAdminOnlyBotForIdentityCase(): void {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      allowedChatGroups: ['oc_chat_cap_reject'],
+      executionConcurrency: CONCURRENCY,
+    });
+  }
+
+  it('does not combine a union-only caller with an administrator openId', async () => {
+    registerAdminOnlyBotForIdentityCase();
+    const ds = makeWorkerlessSession();
+    ds.session.ownerOpenId = 'ou_admin_only';
+    ds.session.lastCallerOpenId = 'ou_admin_only';
+    sessionStore.updateSession(ds.session);
+    fenceSessionForReconciliation(ds);
+
+    expect(canRunDaemonCommand(
+      APP_ID, ds.chatId, undefined, 'on_guest_bot', '/close', undefined, 'group', true, false,
+    )).toBe(false);
+    const accepted = workerPool.forkWorker(ds, 'continue please', {
+      resume: true,
+      turnId: 'om_union_only_guest',
+      trustedCaller: {
+        requestUserUnionId: 'on_guest_bot',
+        requestLarkAppId: APP_ID,
+        senderType: 'bot',
+        daemonCommandOperate: { botSender: true, trustUnionId: 'on_guest_bot' },
+      } as any,
+    });
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).not.toContain('/close');
+  });
+
+  it('uses a payload-only caller instead of an administrator fallback', async () => {
+    registerAdminOnlyBotForIdentityCase();
+    const ds = makeWorkerlessSession();
+    ds.session.ownerOpenId = 'ou_admin_only';
+    ds.session.lastCallerOpenId = 'ou_admin_only';
+    sessionStore.updateSession(ds.session);
+    fenceSessionForReconciliation(ds);
+
+    const accepted = workerPool.forkWorker(ds, {
+      content: 'continue please',
+      trustedCaller: {
+        requestUserOpenId: 'ou_guest_user',
+        requestLarkAppId: APP_ID,
+        senderType: 'user',
+      },
+    } as any, {
+      resume: true,
+      turnId: 'om_payload_only_guest',
+    });
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).not.toContain('/close');
+  });
+
+  it('keeps /close guidance for an operator carried only in the payload', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_payload_admin'],
+      executionConcurrency: CONCURRENCY,
+    });
+    const ds = makeWorkerlessSession();
+    // The session fallback principal is deliberately NOT an operator.
+    ds.session.ownerOpenId = 'ou_admin_only';
+    ds.session.lastCallerOpenId = 'ou_admin_only';
+    sessionStore.updateSession(ds.session);
+    fenceSessionForReconciliation(ds);
+
+    const accepted = workerPool.forkWorker(ds, {
+      content: 'continue please',
+      trustedCaller: {
+        requestUserOpenId: 'ou_payload_admin',
+        requestLarkAppId: APP_ID,
+        senderType: 'user',
+      },
+    } as any, {
+      resume: true,
+      turnId: 'om_payload_only_admin',
+    });
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).toContain('/close');
+  });
+
+  it('does not turn an authorization lookup failure into /close guidance', async () => {
+    registerAdminOnlyBotForIdentityCase();
+    const ds = makeWorkerlessSession();
+    ds.session.ownerOpenId = 'ou_admin_only';
+    ds.session.lastCallerOpenId = 'ou_admin_only';
+    sessionStore.updateSession(ds.session);
+    fenceSessionForReconciliation(ds);
+    vi.spyOn(botRegistry, 'botAcceptsSlashFromBots').mockImplementation(() => {
+      throw new Error('synthetic authorization lookup failure');
+    });
+
+    const accepted = workerPool.forkWorker(ds, 'continue please', {
+      resume: true,
+      turnId: 'om_auth_lookup_failure',
+      trustedCaller: {
+        requestUserOpenId: 'ou_guest_bot',
+        requestLarkAppId: APP_ID,
+        senderType: 'bot',
+      } as any,
+    });
+    expect(accepted).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).not.toContain('/close');
+  });
+
+  it('does not turn a /stop authorization lookup failure into /close guidance', async () => {
+    registerAdminOnlyBotForIdentityCase();
+    const ds = makeWorkerlessSession();
+    fenceSessionForReconciliation(ds);
+    vi.spyOn(botRegistry, 'botAcceptsSlashFromBots').mockImplementation(() => {
+      throw new Error('synthetic /stop authorization lookup failure');
+    });
+
+    await handleCommand(
+      '/stop',
+      ds.session.rootMessageId,
+      {
+        messageId: 'om_stop_auth_failure',
+        chatId: ds.chatId,
+        chatType: 'group',
+        content: '/stop',
+        senderId: 'ou_guest_bot',
+        senderType: 'app',
+        msgType: 'text',
+        createTime: String(Date.now()),
+        mentions: [],
+        rootId: ds.session.rootMessageId,
+      } as any,
+      {
+        activeSessions,
+        getActiveCount: () => activeSessions.size,
+        lastRepoScan: new Map(),
+        sessionReply: sessionReplyMock,
+      } as any,
+      APP_ID,
+    );
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(String((sessionReplyMock.mock.calls[0] as unknown[])[1])).not.toContain('/close');
+  });
+});
+
+describe('execution capacity notice key selection', () => {
+  it.each([
+    { canClose: false, expected: 'worker.execution_capacity_rejected.reconciliation_required_contact_admin' },
+    { canClose: true, expected: 'worker.execution_capacity_rejected.reconciliation_required' },
+  ])('selects the reconciliation notice by close permission ($canClose)', ({ canClose, expected }) => {
+    expect(executionCapacityRejectionNoticeKey('submission_requires_reconciliation', { canClose })).toBe(expected);
+  });
+
+  it.each([
+    { canClose: false, expected: 'worker.execution_capacity_rejected.principal_lane_terminal_contact_admin' },
+    { canClose: true, expected: 'worker.execution_capacity_rejected.principal_lane_terminal' },
+  ])('selects the principal-lane notice by close permission ($canClose)', ({ canClose, expected }) => {
+    expect(principalLaneTerminalRejectionNoticeKey({ canClose })).toBe(expected);
   });
 });

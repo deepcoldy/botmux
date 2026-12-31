@@ -32,6 +32,7 @@ export interface InboundTrustedCallerDeps {
 }
 
 const UNION_ID_RE = /^on_[A-Za-z0-9_-]{4,128}$/;
+const BOT_APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,200}$/;
 
 /**
  * Build the host-owned caller snapshot for an ordinary inbound turn.
@@ -77,7 +78,9 @@ export async function trustedCallerFromInbound(
     }
   }
 
-  if (!input.senderOpenId && !unionId) return undefined;
+  const stampedBotAppId = input.senderIsBot === true && input.senderAppId && BOT_APP_ID_RE.test(input.senderAppId)
+    ? input.senderAppId : undefined;
+  if (!input.senderOpenId && !unionId && !stampedBotAppId) return undefined;
   return {
     ...(input.senderOpenId ? { requestUserOpenId: input.senderOpenId } : {}),
     ...(unionId ? { requestUserUnionId: unionId } : {}),
@@ -86,7 +89,7 @@ export async function trustedCallerFromInbound(
     ...(input.senderIsBot === undefined
       ? {}
       : { senderType: input.senderIsBot ? 'bot' as const : 'user' as const }),
-    ...(input.senderIsBot === true && input.senderAppId ? { senderAppId: input.senderAppId } : {}),
+    ...(stampedBotAppId ? { senderAppId: stampedBotAppId } : {}),
     ...(input.daemonCommandOperate
       ? { daemonCommandOperate: { ...input.daemonCommandOperate } }
       : {}),

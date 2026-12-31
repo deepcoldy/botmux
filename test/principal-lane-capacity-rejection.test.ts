@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import * as botRegistry from '../src/bot-registry.js';
 import { classifySlash } from '../src/core/command-router.js';
 import { classifyExecutionCapacityRejection } from '../src/core/execution-capacity-rejection.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
@@ -224,7 +225,6 @@ describe('principal-lane execution capacity rejection regression', () => {
     expect(imReplies()).toHaveLength(1);
     const guestText = String(imReplies()[0]![2]);
     expect(guestText).not.toContain('/close');
-    expect(guestText).toMatch(/管理员|administrator/i);
   });
 
   it('still gives the /close guidance to an operator principal-lane caller on a restricted bot', async () => {
@@ -409,7 +409,6 @@ describe('principal-lane execution capacity rejection regression', () => {
     expect(imReplies()).toHaveLength(1);
     const text = String(imReplies()[0]![2]);
     expect(text).not.toContain('/close');
-    expect(text).toMatch(/管理员|administrator/i);
   });
 
   it('does not suggest /close to a principal-lane bot whose slash commands are disabled', async () => {
@@ -441,7 +440,6 @@ describe('principal-lane execution capacity rejection regression', () => {
     expect(imReplies()).toHaveLength(1);
     const text = String(imReplies()[0]![2]);
     expect(text).not.toContain('/close');
-    expect(text).toMatch(/管理员|administrator/i);
   });
 
   it('preserves external-roster sender appId through durable principal-lane recovery', async () => {
@@ -542,7 +540,6 @@ describe('principal-lane execution capacity rejection regression', () => {
     expect(imReplies()).toHaveLength(1);
     const text = String(imReplies()[0]![2]);
     expect(text).not.toContain('/close');
-    expect(text).toMatch(/管理员|administrator/i);
   });
 
   it('fails closed for a legacy cross-ref principal-lane caller without operate evidence', async () => {
@@ -578,7 +575,6 @@ describe('principal-lane execution capacity rejection regression', () => {
     expect(imReplies()).toHaveLength(1);
     const text = String(imReplies()[0]![2]);
     expect(text).not.toContain('/close');
-    expect(text).toMatch(/管理员|administrator/i);
   });
 
   it.each([
@@ -657,9 +653,64 @@ describe('principal-lane execution capacity rejection regression', () => {
     } else {
       // Another principal's appId can never substitute for the exact caller.
       expect(text).not.toContain('/close');
-      expect(text).toMatch(/管理员|administrator/i);
-    }
+      }
     expect(sessionStore.getSessionFresh(ds.session.sessionId)?.principalLaneCapacityRejectionNotices)
       .toBeUndefined();
+  });
+
+  it('does not combine a union-only caller with owner permissions', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      allowedChatGroups: ['oc_pr6923_principal'],
+      executionConcurrency: CONCURRENCY,
+    });
+    const ds = makeSession();
+    ds.session.ownerOpenId = 'ou_admin_only';
+    ds.session.lastCallerOpenId = 'ou_admin_only';
+    ds.session.principalLaneQueuedTurns![0]!.caller = {
+      requestUserUnionId: 'on_guest_bot',
+      requestLarkAppId: APP_ID,
+      senderType: 'bot',
+      daemonCommandOperate: { botSender: true, trustUnionId: 'on_guest_bot' },
+    } as any;
+    sessionStore.updateSession(ds.session);
+    fenceSessionForReconciliation(ds);
+
+    expect(canRunDaemonCommand(
+      APP_ID, ds.chatId, undefined, 'on_guest_bot', '/close', undefined, 'group', true, false,
+    )).toBe(false);
+    expect(drive(ds)).toBe(false);
+    await flushMicrotasks();
+    expect(imReplies()).toHaveLength(1);
+    expect(String(imReplies()[0]![2])).not.toContain('/close');
+  });
+
+  it('fails closed when principal-lane authorization lookup fails', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'antigravity',
+      allowedUsers: ['ou_admin_only'],
+      executionConcurrency: CONCURRENCY,
+    });
+    const ds = makeSession();
+    ds.session.principalLaneQueuedTurns![0]!.caller = {
+      requestUserOpenId: 'ou_guest_bot',
+      requestLarkAppId: APP_ID,
+      senderType: 'bot',
+    } as any;
+    sessionStore.updateSession(ds.session);
+    fenceSessionForReconciliation(ds);
+    vi.spyOn(botRegistry, 'botAcceptsSlashFromBots').mockImplementation(() => {
+      throw new Error('synthetic principal-lane authorization lookup failure');
+    });
+
+    expect(drive(ds)).toBe(false);
+    await flushMicrotasks();
+    expect(imReplies()).toHaveLength(1);
+    expect(String(imReplies()[0]![2])).not.toContain('/close');
   });
 });

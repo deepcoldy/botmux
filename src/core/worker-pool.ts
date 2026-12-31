@@ -25,6 +25,7 @@ import {
   executionCapacityRejectionNoticeKey,
   type ExecutionCapacityRejectedCallback,
 } from './execution-capacity-rejection.js';
+import { resolveRequesterAuthorizationIdentity } from './requester-authorization-identity.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
@@ -28235,8 +28236,11 @@ interface ExecutionCapacityReceipt {
 }
 function queuedExecutionAllowed(appId: string, row: DaemonSession['session'], request: CapacityRequest): boolean {
   const caller = executionCapacityTrustedCaller(request);
-  return canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)
-    && (!caller || canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType));
+  if (!canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)) return false;
+  if (!caller) return true;
+  return caller.senderType === 'bot'
+    ? evaluateBotTalk(appId, row.chatId, caller.requestUserOpenId, caller.requestUserUnionId, caller.senderAppId).allowed
+    : canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType);
 }
 const executionCapacityOwnerReceipts = new WeakMap<DaemonSession, { token: string; ownerEpoch?: string }>();
 const executionCapacityPendingObservers = new WeakMap<DaemonSession, {
@@ -28691,16 +28695,20 @@ function canRequesterCloseSession(
     trustedCaller?: TrustedCaller;
   },
 ): boolean {
-  const senderOpenId = opts.trustedCaller?.requestUserOpenId
-    ?? opts.replyContext?.requesterOpenId
-    ?? ds.session.lastCallerOpenId
-    ?? ds.session.ownerOpenId;
-  const senderUnionId = opts.trustedCaller?.requestUserUnionId
-    ?? opts.replyContext?.requesterUnionId
-    ?? (senderOpenId && senderOpenId === ds.session.ownerOpenId ? ds.session.ownerUnionId : undefined);
-  const botSender = opts.trustedCaller?.senderType === 'bot' || opts.replyContext?.requesterIsBot === true;
-  const senderAppId = opts.trustedCaller?.senderAppId ?? opts.replyContext?.requesterAppId;
-  const operate = opts.trustedCaller?.daemonCommandOperate;
+  const legacyOpenId = ds.session.lastCallerOpenId ?? ds.session.ownerOpenId;
+  const {
+    openId: senderOpenId,
+    unionId: senderUnionId,
+    botSender,
+    senderAppId,
+    operate,
+  } = resolveRequesterAuthorizationIdentity({
+    caller: opts.trustedCaller,
+    replyContext: opts.replyContext,
+    legacyOpenId,
+    legacyUnionId: legacyOpenId && legacyOpenId === ds.session.ownerOpenId
+      ? ds.session.ownerUnionId : undefined,
+  });
   const operateBotSender = botSender && (operate
     ? operate.botSender
     // Legacy records cannot lend a raw cross-ref union to bot operate. A stamped
@@ -28731,7 +28739,7 @@ function canRequesterCloseSession(
       larkStampedBotSender: senderAppId !== undefined,
     });
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -29292,7 +29300,7 @@ export function sendWorkerInput(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
-        trustedCaller: opts.trustedCaller,
+        trustedCaller: executionCapacityTrustedCaller(request),
       });
       return false;
     }
@@ -29444,7 +29452,7 @@ function sendWorkerInputUnmetered(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
-        trustedCaller: opts.trustedCaller,
+        trustedCaller: executionCapacityTrustedCaller(request),
       });
       return false;
     }
@@ -31951,7 +31959,7 @@ function forkWorkerAdmitted(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
-        trustedCaller: typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null ? resumeOrTurnId.trustedCaller : undefined,
+        trustedCaller: executionCapacityTrustedCaller(request),
       });
       opts.onAdmission?.('rejected');
       return false;
@@ -54497,7 +54505,7 @@ export function forkAdoptWorker(ds: DaemonSession, opts: AdoptWorkerOptions = {}
       notifyRejection: opts.notifyRejection,
       onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
       replyContext: request.replyContext,
-      trustedCaller: opts.trustedCaller,
+      trustedCaller: executionCapacityTrustedCaller(request),
     });
     return 'rejected';
   }
