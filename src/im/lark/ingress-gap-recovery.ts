@@ -210,6 +210,36 @@ export function capIngressGapWindow(window: IngressGapWindow, now: number): Ingr
   return window.since >= floor ? window : { ...window, since: floor, capped: true };
 }
 
+/** 连续因扫描上限或超时失败达到该次数后，自动缩窄补拉窗口，避免高活跃大群陷入无限重试死循环。 */
+export const INGRESS_GAP_FAILURE_NARROW_THRESHOLD = 3;
+/** 连续超时/超限后保留的最近热消息窗口（15 分钟）。 */
+export const INGRESS_GAP_NARROW_WINDOW_MS = 15 * 60_000;
+
+export function isIngressGapWindowOverflowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /timed out after \d+ms/i.test(message) || /history scan limit reached/i.test(message);
+}
+
+/**
+ * 当超大断线窗口连续触发超时或历史扫描页数上限时，将窗口左边界前推至 `now - 15m`，
+ * 优先保证最近热消息与实时入站恢复；若窗口本身已不大于 15 分钟则返回 undefined。
+ */
+export function narrowIngressGapWindowOnFailure(
+  window: IngressGapWindow,
+  now: number,
+  narrowWindowMs: number = INGRESS_GAP_NARROW_WINDOW_MS,
+): IngressGapWindow | undefined {
+  const floor = now - narrowWindowMs;
+  if (window.since >= floor) return undefined;
+  return {
+    ...window,
+    since: floor,
+    until: Math.max(window.until, now),
+    outageFrom: Math.max(window.outageFrom, floor),
+    capped: true,
+  };
+}
+
 function sentByBot(event: any): boolean {
   const type = event?.sender?.sender_type;
   return type === 'app' || type === 'bot';
