@@ -53,7 +53,7 @@ import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
-import { isUnfollowedOpeningRoutePreparing, trackOpeningRoute } from './opening-route.js';
+import { hasOnlyInFlightOpeningAdmission, releaseFailedOpeningOnInput, trackOpeningRoute, type FailedOpeningRelease } from './opening-route.js';
 import { isTerminalMissingWorkingDirError } from './working-dir-recovery.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
@@ -82,7 +82,7 @@ import { logger } from '../utils/logger.js';
 import type { CliTurnPayload, LarkAttachment } from '../types.js';
 import { runDetachedBotTurnMutation, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
-import { protectedSessionMutationReasons } from './session-mutation-guard.js';
+import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { resolveGroupAwareDefaultSettings } from './session-model.js';
@@ -2161,6 +2161,19 @@ async function dispatchSessionTurn(
     }
   };
   const deliverToExisting = async (target: DaemonSession): Promise<TriggerResponse> => {
+    let release: FailedOpeningRelease | undefined;
+    try {
+      return await deliverToExistingWithRelease(target,
+        () => release ??= releaseFailedOpeningOnInput(target), () => release);
+    } finally {
+      release?.settle();
+    }
+  };
+  const deliverToExistingWithRelease = async (
+    target: DaemonSession,
+    acquireFailedOpeningRelease: () => FailedOpeningRelease | undefined,
+    currentFailedOpeningRelease: () => FailedOpeningRelease | undefined,
+  ): Promise<TriggerResponse> => {
     if (envDigest !== target.session.triggerEnvDigest
       || (triggerEnv !== undefined && (!isHttpVirtualSession(target.chatId) || target.larkAppId !== larkAppId))) {
       return { ok: false, triggerId, errorCode: 'trigger_env_mismatch', error: 'Send the original environment overrides or start a new session' };
@@ -2199,15 +2212,13 @@ async function dispatchSessionTurn(
           error: `active session ownership changed before dispatch: ${target.session.sessionId}`,
         };
       }
+      acquireFailedOpeningRelease();
       const live = !!target.worker && !target.worker.killed;
-      // A fresh HTTP-async opening historically lets sibling triggers compete
-      // for its virtual session while its own fork is deferred. The route
-      // exports the exact case that used to open the gate: preparation with no
-      // ACK owner or followers. Real Lark openings never take this bypass.
-      const httpOpeningPreparing = isHttpVirtualSession(target.chatId)
-        && isUnfollowedOpeningRoutePreparing(target);
-      const hasProtectedOwnershipOutsideOpening = protectedSessionMutationReasons(target)
-        .some(reason => reason !== 'initial_start');
+      // An HTTP sibling keeps the historical independent-dispatch contract while
+      // the opening's own fork is still in flight. Every follower/ACK owner and
+      // every non-initial-start durable mutation guard remains authoritative.
+      const initialStartPending = target.initialStartPending === true
+        && !hasOnlyInFlightOpeningAdmission(target);
       // A named co-manager turn is a named-person input too: it must hit the
       // same pre-dispatch rejection while activation is pending instead of
       // being durably admitted into the activation tail (which would later
@@ -2217,12 +2228,12 @@ async function dispatchSessionTurn(
       if ((owner || namedDashboardOperatorOpenId) && hasQueuedActivationAdmissionGate(target)) {
         return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'wait for the session activation to complete before sending as a named person' };
       }
-      if (!live && (target.pendingRepo || (target.initialStartPending && !httpOpeningPreparing)
+      if (!live && (target.pendingRepo || initialStartPending
         || target.worktreeCreating || target.session.queued
-        || hasProtectedOwnershipOutsideOpening)) {
+        || hasProtectedSessionMutationOwnership({ ...target, initialStartPending }))) {
         const state = target.pendingRepo
           ? 'pending_repo'
-          : target.initialStartPending
+          : initialStartPending
             ? 'initial_start_pending'
             : target.worktreeCreating
               ? 'worktree_creating'
@@ -2358,12 +2369,30 @@ async function dispatchSessionTurn(
       options: ForkWorkerOptions = {},
     ): void => {
       const turn = noteTriggerForkTurnStarted(target, triggerId, () => sessionStore.updateSession(target.session));
-      observeForkAdmission(options, admission => turn.onForkAdmission(admission));
-      try { turn.markForkReturned(forkWorker(target, payload, init, options)); }
-      finally { turn.releaseIdleCompactArmIfUnadmitted(); }
+      const release = currentFailedOpeningRelease();
+      observeForkAdmission(options, admission => {
+        turn.onForkAdmission(admission);
+        if (admission === 'rejected') release?.rollback();
+        else if (admission === 'accepted') release?.commit();
+        else release?.defer();
+      });
+      try {
+        const accepted = forkWorker(target, payload, init, options);
+        turn.markForkReturned(accepted);
+        if (accepted) release?.defer();
+        else release?.rollback();
+      } catch (error) {
+        release?.rollback();
+        throw error;
+      } finally {
+        turn.releaseIdleCompactArmIfUnadmitted();
+      }
     };
     const recordAcceptedInput = (): void => {
-      if (workerIsLive) noteLiveTurnForIdleCompact();
+      if (workerIsLive) {
+        currentFailedOpeningRelease()?.commit();
+        noteLiveTurnForIdleCompact();
+      }
       // Registration and accepted-input publication can cross a millisecond
       // boundary. Reuse the exact per-turn timestamp that the excluded-terminal
       // hold will read, so this round cannot stay pending behind its own later
@@ -3119,6 +3148,28 @@ async function dispatchSessionTurn(
     hasQueuedActivationAdmissionGate(newDs)
     || (newDs.session.queuedActivationTail?.length ?? 0) > 0
     || (newDs.pendingFollowUps?.length ?? 0) > 0;
+  const admittedSharedFollowerTurnIds = (): Set<string> => new Set([
+    ...(newDs.session.queuedActivationTail ?? []).map(entry => entry.turnId),
+    ...(newDs.session.queuedActivationTurnId ? [newDs.session.queuedActivationTurnId] : []),
+    ...(newDs.session.queuedActivationRawTurnId ? [newDs.session.queuedActivationRawTurnId] : []),
+    ...(newDs.pendingFollowUpTurnIds ?? []),
+  ]);
+  const preserveSharedFollowerReplyState = (turnIds: Set<string>): void => {
+    const rootMessageId = sharedTopicRootId;
+    if (!rootMessageId || turnIds.size === 0) return;
+    for (const turnId of turnIds) {
+      const target = session.replyTargets?.[turnId];
+      if (target) target.rootMessageId = rootMessageId;
+      const context = session.turnReplyContexts?.[turnId];
+      if (context) context.target = { mode: 'thread', rootMessageId };
+      if (newDs.currentReplyTarget?.turnId === turnId) newDs.currentReplyTarget.rootMessageId = rootMessageId;
+      if (session.currentReplyTarget?.turnId === turnId) session.currentReplyTarget.rootMessageId = rootMessageId;
+    }
+    // Keep the recovered follower's durable reply ownership aligned with the
+    // preserved seed. Newer messages are deliberately absent from turnIds and
+    // therefore keep their independent plain-chat routing.
+    sessionStore.updateSession(session);
+  };
   let rollbackNewSharedReplyState: (() => void) | undefined;
   const snapshotNewSharedReplyState = (): void => {
     if (!sharedTopicRootId || rollbackNewSharedReplyState) return;
@@ -3151,16 +3202,11 @@ async function dispatchSessionTurn(
       sessionStore.closeSession(session.sessionId);
     });
   };
-  const clearUnstartedSharedReplyState = (preserveSharedSeed: boolean): void => {
+  const abortUnstartedNewSharedSession = async (): Promise<void> => {
     disarmLoudFinalSuppression(newDs);
     discardTriggerStreamingCard(newDs, triggerId);
-    if (!preserveSharedSeed) rollbackNewSharedReplyState?.();
-  };
-  const abortUnstartedNewSharedSession = async (
-    { preserveSharedSeed = false }: { preserveSharedSeed?: boolean } = {},
-  ): Promise<void> => {
-    clearUnstartedSharedReplyState(preserveSharedSeed);
-    if (!preserveSharedSeed) withdrawSharedTopicSeed();
+    rollbackNewSharedReplyState?.();
+    withdrawSharedTopicSeed();
     await retireUnstartedReservation();
   };
   const handleLostFirstOwnerReservation = (): TriggerResponse => {
@@ -3346,6 +3392,12 @@ async function dispatchSessionTurn(
   rememberInput(newDs, prompt, promptInput);
 
   const openingRoute = trackOpeningRoute(newDs);
+  const failedForkWithFollowers = (): boolean => openingRoute.forkThrew && hasAdmittedFollowers();
+  const settleFailedFork = async (err: unknown) => {
+    if (!openingRoute.forkThrew) return;
+    const { isTerminalMissingWorkingDirError } = await import('./working-dir-recovery.js');
+    openingRoute.failFork(isTerminalMissingWorkingDirError(err));
+  };
   const releaseInitialReservation = (): void => {
     newDs.pendingPrompt = undefined;
     newDs.pendingPromptEnqueuedAt = undefined;
@@ -3353,21 +3405,6 @@ async function dispatchSessionTurn(
     newDs.pendingCodexAppApplicationContext = undefined;
     newDs.pendingCodexAppMessageContext = undefined;
     openingRoute.release();
-  };
-  const forkFreshOpening = (
-    start: (options: ForkWorkerOptions) => boolean,
-    options?: ForkWorkerOptions,
-  ): boolean => {
-    try {
-      return openingRoute.fork(start, options);
-    } catch (err) {
-      // A generic pre-accept throw deliberately retains the original opening
-      // and its route for the existing retry contract. A missing directory is
-      // terminal for this trigger fire: discard that opening, but let the route
-      // hand older followers to recovery before any newer message can pass.
-      if (isTerminalMissingWorkingDirError(err)) releaseInitialReservation();
-      throw err;
-    }
   };
 
   // Idempotency claim (fresh async virtual only — validator guarantees this is
@@ -3439,7 +3476,7 @@ async function dispatchSessionTurn(
 
   if (req.options?.waitForFinalOutput) {
     let waitDispatchThrew = false;
-    let waitDispatchError: unknown;
+    let waitForkError: unknown;
     const waitResult = await waitForSessionFinalOutput(
       newDs,
       triggerId,
@@ -3456,23 +3493,27 @@ async function dispatchSessionTurn(
         try {
           const dispatchAttempt = prepareStableDispatch(newDs, true);
           armFinalOutputSuppression(newDs, dispatchAttempt);
-          forkFreshOpening(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
+          openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
             ? triggerId
             : { turnId: triggerId, dispatchAttempt }, options));
           releaseInitialReservation();
         } catch (err) {
           waitDispatchThrew = true;
-          waitDispatchError = err;
+          waitForkError = err;
           throw err;
         }
       },
       internal?.onLateFinalOutput,
       internal?.onLateFailure,
     );
-    if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
-      await abortUnstartedNewSharedSession({
-        preserveSharedSeed: isTerminalMissingWorkingDirError(waitDispatchError),
-      });
+    if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)
+      && !failedForkWithFollowers()) {
+      await abortUnstartedNewSharedSession();
+    }
+    if (waitDispatchThrew) {
+      const followerTurnIds = admittedSharedFollowerTurnIds();
+      await settleFailedFork(waitForkError);
+      if (isTerminalMissingWorkingDirError(waitForkError)) preserveSharedFollowerReplyState(followerTurnIds);
     }
     return waitResult;
   }
@@ -3596,7 +3637,7 @@ async function dispatchSessionTurn(
             if (value === 'rejected') admission.options.onDeferredLaunchFailed?.(triggerId);
           },
         } : admission.options;
-        const accepted = forkFreshOpening(
+        const accepted = openingRoute.fork(
           observed => forkWorker(newDs, promptInput, forkArg, observed), options);
         if (nativeSchedule && !accepted) admission.options.onDeferredLaunchFailed?.(triggerId);
       };
@@ -3630,9 +3671,10 @@ async function dispatchSessionTurn(
       // write itself fails (disk full/EIO), we must NOT claim `state:failed` —
       // the caller could never observe it and would see `running` forever. In
       // that double-failure case return a 5xx so the caller treats it as an
-      // unknown hard error; a keyed lease stays attempting for next-boot reconcile.
-      // Only on a successful durable write do we return the terminal failed.
-      // (finding: double storage failure must be a fail-closed 5xx, not a phantom `failed`.)
+      // unknown hard error (and the next boot's reconcile will converge the
+      // still-`attempting` lease). Only on a successful durable write do we
+      // return the terminal failed. (finding: double storage failure must be a
+      // fail-closed 5xx, not a phantom `failed`.)
       let terminalDurable = false;
       try {
         // Every begun async trigger already has a durable pending row, not only
@@ -3653,15 +3695,23 @@ async function dispatchSessionTurn(
         logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — terminal stays pending for retry/reconcile: ${(e as Error).message}`);
       }
       const terminalMissingDir = isTerminalMissingWorkingDirError(err);
-      // MissingWorkingDirError is a proved pre-accept refusal, not an unknown
-      // dispatch. forkFreshOpening has abandoned only this trigger's opening;
-      // keep the session alive so its older followers can recover in FIFO order.
-      // Those followers may already use the shared seed as their reply root, so
-      // retaining the session also requires retaining that seed and its state.
-      if (terminalMissingDir) {
-        if (sharedTopicRootId || rollbackNewSharedReplyState) {
-          await abortUnstartedNewSharedSession({ preserveSharedSeed: true });
-        }
+      if (!idempotencyKey && !httpVirtual && failedForkWithFollowers()) {
+        // This is a shared chat now. Settle just the failed async request,
+        // preserving the independently admitted human turns on this session.
+        const followerTurnIds = admittedSharedFollowerTurnIds();
+        const pending = newDs.asyncTriggerResults?.get(triggerId);
+        if (pending?.status === 'pending') pending.deferredLaunchFailedAt = Date.now();
+        const result = settleAsyncDeferredLaunchFailure(newDs, triggerId);
+        openingRoute.failFork(true);
+        preserveSharedFollowerReplyState(followerTurnIds);
+        if (result) return asyncAdmissionPostResponse(result);
+      } else if (terminalMissingDir) {
+        // Preserve the retained session and any shared seed used by admitted
+        // followers; only the failed opening is abandoned. Other errors keep
+        // the existing close + withdrawal behavior.
+        const followerTurnIds = admittedSharedFollowerTurnIds();
+        await settleFailedFork(err);
+        preserveSharedFollowerReplyState(followerTurnIds);
       } else {
         withdrawSharedTopicSeed();
         try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
@@ -3696,7 +3746,7 @@ async function dispatchSessionTurn(
     if (stableTurnId) {
       const dispatchAttempt = prepareStableDispatch(newDs, true);
       armFinalOutputSuppression(newDs, dispatchAttempt);
-      forkFreshOpening(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
+      openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
         ? triggerId
         : { turnId: triggerId, dispatchAttempt }, options));
       releaseInitialReservation();
@@ -3704,19 +3754,20 @@ async function dispatchSessionTurn(
     else if (loudTurnId) {
       prepareTriggerPresentation(newDs, true);
       armLoudFinalSuppression(newDs);
-      forkFreshOpening(options => forkWorker(newDs, promptInput, loudTurnId, options));
+      openingRoute.fork(options => forkWorker(newDs, promptInput, loudTurnId, options));
       releaseInitialReservation();
     }
     else {
-      forkFreshOpening(options => forkWorker(newDs, promptInput, triggerId, options));
+      openingRoute.fork(options => forkWorker(newDs, promptInput, triggerId, options));
       releaseInitialReservation();
     }
   } catch (err) {
-    if (sharedTopicRootId || rollbackNewSharedReplyState) {
-      await abortUnstartedNewSharedSession({
-        preserveSharedSeed: isTerminalMissingWorkingDirError(err),
-      });
+    if ((sharedTopicRootId || rollbackNewSharedReplyState) && !failedForkWithFollowers()) {
+      await abortUnstartedNewSharedSession();
     }
+    const followerTurnIds = admittedSharedFollowerTurnIds();
+    await settleFailedFork(err);
+    if (isTerminalMissingWorkingDirError(err)) preserveSharedFollowerReplyState(followerTurnIds);
     throw err;
   }
 

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { canonicalizeReadOnlyPath, isPathWithin } from '../read-only-credential-paths.js';
 import { GREP, parseOptions, RIPGREP, type ParsedOptions } from './command-options.js';
 import { ALLOW, ask, askHigh, strictest, type GuestGuardDecision } from './decision.js';
@@ -28,14 +28,16 @@ interface ContentSearch {
   prints?: PrintsFrom;
   /** False when links met below the root are certainly not entered. */
   followsLinks?: boolean;
+  /** False for ripgrep's default hidden-file filtering; grep/tool scans keep all. */
+  includesHidden?: boolean;
 }
 
-export function contentSearchDecision(root: string, { prints, followsLinks = true }: ContentSearch, ctx: GuestPathContext): GuestGuardDecision {
+export function contentSearchDecision(root: string, { prints, followsLinks = true, includesHidden = true }: ContentSearch, ctx: GuestPathContext): GuestGuardDecision {
   const direct = readPathDecision(root, ctx);
   if (direct.action !== 'allow') return direct;
   return strictest(possiblePaths(root, ctx).map(start => {
     if (!statSync(start, { throwIfNoEntry: false })?.isDirectory()) return ALLOW;
-    const sensitive = sensitiveFilesBelow(start, root, followsLinks, ctx);
+    const sensitive = sensitiveFilesBelow(start, root, followsLinks, includesHidden, ctx);
     return Array.isArray(sensitive) ? inspectedFilesDecision(sensitive, prints) : sensitive;
   }));
 }
@@ -48,9 +50,14 @@ function inspectedFilesDecision(files: readonly string[], prints: PrintsFrom | u
   return clear ? ALLOW : askHigh('sensitive_path', present[0]);
 }
 
-/** Every sensitive file below `start`, hidden ones included, or why the tree as
- * a whole is off limits. */
-function sensitiveFilesBelow(start: string, root: string, followsLinks: boolean, ctx: GuestPathContext): string[] | GuestGuardDecision {
+/** Every selected sensitive file below `start`, or why the tree is off limits. */
+function sensitiveFilesBelow(
+  start: string,
+  root: string,
+  followsLinks: boolean,
+  includesHidden: boolean,
+  ctx: GuestPathContext,
+): string[] | GuestGuardDecision {
   const startedAt = Date.now();
   let entriesSeen = 0;
   const sensitive: string[] = [];
@@ -63,6 +70,9 @@ function sensitiveFilesBelow(start: string, root: string, followsLinks: boolean,
     entriesSeen += entries.length;
     if (entriesSeen > ENTRY_BUDGET || Date.now() - startedAt > TIME_BUDGET_MS) return askHigh('sensitive_path', root);
     for (const entry of entries) {
+      // Ripgrep skips hidden entries unless file-selection options say more.
+      // Unknown ignore/glob rules stay conservatively included by the fallback.
+      if (!includesHidden && entry.name.startsWith('.')) continue;
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
         // grep and diff also descend into dependency, build and VCS directories.
@@ -76,7 +86,12 @@ function sensitiveFilesBelow(start: string, root: string, followsLinks: boolean,
         const target = readPathDecision(path, ctx);
         if (target.action !== 'allow') return target;
         const real = canonicalizeReadOnlyPath(path, ctx.cwd);
-        if (!real.ok || linked.has(real.path) || isPathWithin(start, real.path)) continue;
+        if (!real.ok || linked.has(real.path)) continue;
+        // Direct traversal makes an internal target redundant only when its
+        // path is selected too: hidden filtering may have skipped its parent.
+        const direct = isPathWithin(start, real.path)
+          && (includesHidden || relative(start, real.path).split(sep).every(part => !part.startsWith('.')));
+        if (direct) continue;
         linked.add(real.path);
         if (statSync(real.path, { throwIfNoEntry: false })?.isDirectory()) stack.push(real.path);
       }
@@ -111,8 +126,12 @@ function trial(program: string, options: readonly string[], patterns: readonly s
     const result = spawnSync(program, ['-q', '-a', ...options, ...patterns.flatMap(pattern => ['-e', pattern]), '--', ...files], {
       cwd: '/', env: { ...process.env, ...ctx.env }, stdio: 'ignore', timeout: TIME_BUDGET_MS,
     });
-    // Some CLIs bring their own copy of the program, which the guard cannot find.
-    if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return patterns.some(pattern => containsRequiredText(pattern, files));
+    // Without the real executable, inversion cannot be approximated by the
+    // literal-containing fallback: a missing literal is precisely what prints.
+    if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      if (options.some(option => option === '-v' || option === '--invert-match')) return true;
+      return patterns.some(pattern => containsRequiredText(pattern, files));
+    }
     return result.status !== 1;
   };
 }
@@ -154,7 +173,12 @@ export function searchCommandDecision(program: string, args: ShellWord[], ctx: S
     roots.push('.');
   }
   if (has('--files')) return strictest(roots.map(root => listTreeDecision(root, ctx)));
-  if (ripgrep) return ripgrepDecision(parsed.options, roots, trial(program, spelled(parsed.options, RIPGREP_MATCHING), patterns, ctx), ctx);
+  if (ripgrep) {
+    const matching = spelled(parsed.options, RIPGREP_MATCHING);
+    // The trial inherits the same environment and must ignore that config too.
+    if (has('--no-config')) matching.push('--no-config');
+    return ripgrepDecision(parsed.options, roots, trial(program, matching, patterns, ctx), ctx);
+  }
   const matching = spelled(parsed.options, GREP_MATCHING);
   // GNU grep, BSD grep and ugrep read these differently, and a CLI may have
   // replaced one by another.
@@ -186,11 +210,22 @@ function ripgrepDecision(options: ParsedOptions['options'], roots: readonly stri
   if (direct.action !== 'allow') return direct;
   const cwd = resolve(ctx.cwd);
   const follows = options.some(option => option.name === '-L' || option.name === '--follow');
-  const listed = follows ? undefined : spawnSync('rg', ['--files', '-0', '--no-messages', ...spelled(options, RIPGREP_SELECTION), '--', ...roots], {
+  // An inherited config can add matching, hidden and follow options. Unless
+  // disabled, use conservative traversal: --files may hide a link's target.
+  const configured = !options.some(option => option.name === '--no-config')
+    && Boolean(ctx.env?.RIPGREP_CONFIG_PATH ?? process.env.RIPGREP_CONFIG_PATH);
+  const listed = follows || configured ? undefined : spawnSync('rg', ['--files', '-0', '--no-messages', ...spelled(options, RIPGREP_SELECTION), '--', ...roots], {
     cwd, env: { ...process.env, ...ctx.env }, stdio: ['ignore', 'pipe', 'ignore'], timeout: TIME_BUDGET_MS, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8',
   });
   if (!listed || (listed.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
-    return strictest(roots.map(root => contentSearchDecision(root, { prints, followsLinks: follows }, ctx)));
+    // Without a file list, retain default hidden filtering. Explicit selection
+    // options or an unknown config keep hidden entries conservatively included.
+    const includesHidden = configured || options.some(option => RIPGREP_SELECTION.has(option.name));
+    return strictest(roots.map(root => contentSearchDecision(root, {
+      prints: configured ? undefined : prints,
+      followsLinks: follows || configured,
+      includesHidden,
+    }, ctx)));
   }
   if (listed.error || listed.status === null) return askHigh('sensitive_path', roots[0]);
   const files = listed.stdout.split('\0').filter(Boolean).map(path => isAbsolute(path) ? path : join(cwd, path));

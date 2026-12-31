@@ -1132,7 +1132,7 @@ import {
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
 import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
-import { setOpeningFollowerHandOver, trackOpeningRoute } from './core/opening-route.js';
+import { releaseFailedOpeningOnInput, setOpeningFollowerHandOver, trackOpeningRoute, type FailedOpeningRelease } from './core/opening-route.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -32080,8 +32080,8 @@ export const __testOnly_forkReservedInitialRawSession = forkReservedInitialRawSe
 
 /** Fork an ordinary opening turn and release its route reservation. There is
  * deliberately no await between the final buffered-input snapshot, fork, and
- * release: a later handler either buffers before this block or observes the
- * live worker after it. */
+ * release: while the start is deferred a later handler still buffers behind
+ * the opening, until the final admission hands the route to the worker. */
 function forkReservedInitialSession(
   ds: DaemonSession,
   availableBots: AvailableBot[],
@@ -32216,12 +32216,9 @@ function forkReservedInitialSession(
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
   }
   ds.pendingTurnId = undefined;
-  // A no-project pendingRepo fallback enters forkWorker with `session.queued`
-  // still set. forkWorker materializes the exact opening as a tokened
-  // activation journal before returning; keep the route gate until the
-  // adapter-level ACK so a live-worker follower cannot bypass its FIFO tail.
-  // The shared opening route also keeps untokened deferred/DNS starts closed
-  // until their final admission, then hands over every older follower.
+  // A pendingRepo opening with an activation token still waits for its
+  // adapter ACK. Other openings hand off on final admission, never on a
+  // provisional true from forkWorker.
   clearInitialStartBuffers(ds);
   openingRoute.release();
   return true;
@@ -40995,6 +40992,7 @@ async function handleThreadReplyAdmittedInner(
   let initialStartClaimWaitsForQueuedAck = false;
   let retainInitialStartClaim = false;
   let reforkTurn: ReturnType<typeof noteReforkTurnStarted> | undefined;
+  let failedOpeningRelease: FailedOpeningRelease | undefined;
   // The opening marker has a separate one-shot lifetime from the route gate.
   // Keep its lease until an actual worker/durable queue accepts the turn; the
   // outer finally below covers builder/ack failures and every silent early return.
@@ -41005,7 +41003,31 @@ async function handleThreadReplyAdmittedInner(
     releaseInitialUserTurn(ds);
     initialUserTurnClaimed = false;
   };
+  let failedOpeningAdmissionPending = false;
+  const observeFailedOpeningFork = (options: ForkWorkerOptions): ((accepted: boolean) => void) => {
+    let admission: WorkerForkAdmission | undefined;
+    observeForkAdmission(options, value => {
+      admission = value;
+      if (value === 'rejected') failedOpeningRelease?.rollback();
+      else if (value === 'accepted') failedOpeningRelease?.commit();
+      else {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    });
+    return accepted => {
+      if (!accepted) {
+        failedOpeningRelease?.rollback();
+        return;
+      }
+      if (admission === undefined) {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    };
+  };
   const tryAcquireInitialStartClaim = (): void => {
+    if (ds) failedOpeningRelease ??= releaseFailedOpeningOnInput(ds);
     if (initialStartClaimToken
       || !ds
       || (ds.worker && !ds.worker.killed)
@@ -41984,7 +42006,10 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = (ctx.nativeP2pSubstituteInbound || ctx.nativeGroupSubstituteInbound) ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
+      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+      settleFailedOpeningFork(forkAccepted);
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
@@ -42598,6 +42623,7 @@ async function handleThreadReplyAdmittedInner(
       ds.pendingRawInputForkAccepted = undefined;
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, parsed.messageId);
       const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
       let rawForkOwned = false;
       let rawForkTerminalAccepted = false;
       let rawForkTerminalRejected = false;
@@ -42630,6 +42656,7 @@ async function handleThreadReplyAdmittedInner(
               }
             : {}),
         }, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+        settleFailedOpeningFork(rawReforkAccepted);
         reforkTurn?.markForkReturned(rawReforkAccepted);
         primaryAdmission?.markForkReturned();
         await primaryAdmission?.waitIfMarginal();
@@ -43081,6 +43108,7 @@ async function handleThreadReplyAdmittedInner(
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }
         const forkOptions = primaryAdmission?.options ?? {};
+        const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
         observeForkAdmission(forkOptions, admission => reforkTurn?.onForkAdmission(admission));
         reforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, wrappedInput, {
           // See `hadPriorCliInput` above — an opening on a CLI that never took any
@@ -43123,6 +43151,7 @@ async function handleThreadReplyAdmittedInner(
             xpiAdmissionAcquired = false;
           },
         });
+        settleFailedOpeningFork(reforkAccepted);
         reforkTurn?.markForkReturned(reforkAccepted);
       }
       primaryAdmission?.markForkReturned();
@@ -43222,6 +43251,8 @@ async function handleThreadReplyAdmittedInner(
     if (ownsInitialStartClaim() && !retainInitialStartClaim) {
       clearInitialStartClaim(ds!, initialStartClaimToken);
     }
+    if (ctx.ingressAdmission?.admitted && !failedOpeningAdmissionPending) failedOpeningRelease?.commit();
+    failedOpeningRelease?.settle();
   }
 }
 

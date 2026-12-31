@@ -62,7 +62,7 @@ import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
-import { trackOpeningRoute, type OpeningRoute } from './opening-route.js';
+import { releaseFailedOpeningOnInput, trackOpeningRoute } from './opening-route.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -7568,19 +7568,12 @@ function snapshotScheduledInput(ds: DaemonSession): () => void {
   return () => { restoreLive(); restoreRow(); };
 }
 
-async function releaseStartRefusedForMissingDir(
-  ds: DaemonSession,
-  err: unknown,
-  openingRoute: OpeningRoute,
-): Promise<void> {
+async function releaseStartRefusedForMissingDir(ds: DaemonSession, err: unknown): Promise<void> {
   const { MissingWorkingDirError } = await import('./working-dir-recovery.js');
   if (!(err instanceof MissingWorkingDirError)) return;
+  ds.initialStartPending = false;
   ds.pendingPrompt = undefined;
   ds.pendingPromptEnqueuedAt = undefined;
-  // The route, not this recovery branch, owns the gate. With older followers
-  // it stays closed until their durable hand-off; clearing it here would let
-  // a newer message become the next opening and reverse arrival order.
-  openingRoute.release();
 }
 
 export async function executeScheduledTask(
@@ -7876,6 +7869,12 @@ export async function executeScheduledTask(
             `scheduled staged session ${staged.session.sessionId} lost its active registration`,
           );
         }
+        // A true-but-deferred start still holds the route, but already handed
+        // over its prompt. Do not replace its callback or fork the turn again.
+        if (!staged.initialStartPending || staged.session.scheduledRun?.runId !== runtime.runId
+          || staged.session.scheduledRun?.turnId !== scheduledTurnId
+          || (staged.scheduledStagedInput && staged.pendingPrompt === undefined)
+          || staged.session.queuedActivationPending) return 'deferred';
         try {
           await runtime.prepareTurnIdentity?.(staged, scheduledTurnId);
         } catch (err) {
@@ -7931,10 +7930,12 @@ export async function executeScheduledTask(
           };
           const stagedPrompt = staged.scheduledStagedInput ?? rebuildStagedInput();
           refreshCliVersion(bot.config);
-          openingRoute.fork(options => forkWorker(staged, stagedPrompt, scheduledTurnId, options));
+          if (openingRoute.fork(options => forkWorker(staged, stagedPrompt, scheduledTurnId, options))) {
+            noteTurnDispatched(staged, scheduledTurnId);
+          }
         } catch (err) {
           if (silent) disarmSilentScheduledTurn(staged, scheduledTurnId);
-          await releaseStartRefusedForMissingDir(staged, err, openingRoute);
+          openingRoute.failFork(true);
           throw err;
         }
         staged.pendingPrompt = undefined;
@@ -8323,6 +8324,8 @@ export async function executeScheduledTask(
       }
     }
     if (existing) {
+      const failedOpeningRelease = releaseFailedOpeningOnInput(existing);
+      try {
       const reservedState = existing.pendingRepo
         ? 'pending_repo'
         : existing.pendingRepoCommitInFlight
@@ -8510,6 +8513,7 @@ export async function executeScheduledTask(
               scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
             )) {
               noteTurnDispatched(existing, scheduledTurnId);
+              failedOpeningRelease?.commit();
               settleFollowActiveSession();
               logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
               return 'dispatched';
@@ -8523,10 +8527,19 @@ export async function executeScheduledTask(
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
         try {
-          if (forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId })) {
+          const accepted = forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId }, {
+            onAdmission(value) {
+              if (value === 'rejected') failedOpeningRelease?.rollback();
+              else if (value === 'accepted') failedOpeningRelease?.commit();
+              else failedOpeningRelease?.defer();
+            },
+          });
+          if (accepted) {
             noteTurnDispatched(existing, scheduledTurnId);
-          }
+            failedOpeningRelease?.defer();
+          } else failedOpeningRelease?.rollback();
         } catch (err) {
+          failedOpeningRelease?.rollback();
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw err;
         }
@@ -8543,8 +8556,12 @@ export async function executeScheduledTask(
       // fresh-topic collision preserves the occupant and lets the registration
       // CAS below report the loss observably.
       if (isContinuation && isDisposableCommandScratch(existing)) {
+        failedOpeningRelease?.commit();
         await closeSession(existing.session.sessionId);
         if (activeSessions.get(key) === existing) activeSessions.delete(key);
+      }
+      } finally {
+        failedOpeningRelease?.settle();
       }
     }
 
@@ -8707,7 +8724,13 @@ export async function executeScheduledTask(
       if (openingRoute.fork(options => forkWorker(ds, prompt, scheduledTurnId, options))) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
-      await releaseStartRefusedForMissingDir(ds, err, openingRoute);
+      // The scheduler treats an exception after dispatch admission as a
+      // terminal run failure. A pre-dispatch error still belongs to the same
+      // run's staged retry. Never replay the failed prompt as a follower.
+      if (openingRoute.forkThrew) {
+        const { isTerminalMissingWorkingDirError } = await import('./working-dir-recovery.js');
+        openingRoute.failFork(!!runtime?.runId || isTerminalMissingWorkingDirError(err));
+      }
       throw err;
     }
     ds.pendingPrompt = undefined;
@@ -9102,17 +9125,16 @@ export async function deliverOwnerBatchTurn(
       });
     rememberLastCliInput(ds, input.prompt, prompt, turnId);
     if (input.silent) armSilentScheduledTurn(ds, turnId);
-    const openingRoute = trackOpeningRoute(ds);
     try {
-      openingRoute.fork(options => forkWorker(ds, prompt, turnId, options));
+      forkWorker(ds, prompt, turnId);
     } catch (err) {
       if (input.silent) disarmSilentScheduledTurn(ds, turnId);
-      await releaseStartRefusedForMissingDir(ds, err, openingRoute);
+      await releaseStartRefusedForMissingDir(ds, err);
       throw err;
     }
+    ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
     ds.pendingPromptEnqueuedAt = undefined;
-    openingRoute.release();
     noteSuperAgentTurnAccepted(ds, turnId);
     logger.info(`[decision-board] Batch turn ${turnId} spawned steward session ${session.sessionId} (anchor ${anchor})`);
     return { sessionId: session.sessionId, created: true };
@@ -9267,16 +9289,15 @@ export async function deliverWorkflowNodeTurn(
         workflowNodeSession: true,
       });
     rememberLastCliInput(ds, input.prompt, prompt, turnId);
-    const openingRoute = trackOpeningRoute(ds);
     try {
-      openingRoute.fork(options => forkWorker(ds, prompt, turnId, options));
+      forkWorker(ds, prompt, turnId);
     } catch (err) {
-      await releaseStartRefusedForMissingDir(ds, err, openingRoute);
+      await releaseStartRefusedForMissingDir(ds, err);
       throw err;
     }
+    ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
     ds.pendingPromptEnqueuedAt = undefined;
-    openingRoute.release();
     logger.info(`[workflow] node turn ${turnId} spawned session ${session.sessionId} (topic ${anchor})`);
     return { sessionId: session.sessionId };
   });

@@ -15,10 +15,10 @@ vi.mock('../src/im/lark/client.js', async original => ({
 }));
 vi.mock('../src/core/worker-pool.js', async original => ({
   ...(await original() as object),
-  forkWorker: vi.fn((ds: any, _input: any, _resumeOrTurnId: any, opts: any) => {
+  forkWorker: vi.fn((ds: any, _input: unknown, _resumeOrTurnId: unknown, options: any) => {
     launched.push({ sessionId: ds.session.sessionId });
     ds.worker = { killed: false, send: () => true };
-    opts?.onAdmission?.('accepted');
+    options?.onAdmission?.('accepted');
     return true;
   }),
   sendWorkerInput: vi.fn((ds: any) => { launched.push({ sessionId: ds.session.sessionId }); return true; }),

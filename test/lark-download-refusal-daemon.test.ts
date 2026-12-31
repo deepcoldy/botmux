@@ -341,8 +341,8 @@ beforeEach(() => {
       };
     } catch { /* test bot not registered */ }
     ds.initialStartPending = false;
-    forkedInputs.push({ ds, input });
     admissionOpts?.onAdmission?.('accepted');
+    forkedInputs.push({ ds, input });
     return true;
   });
   mocks.sendWorkerInput.mockImplementation((ds: any, input: unknown) => {
