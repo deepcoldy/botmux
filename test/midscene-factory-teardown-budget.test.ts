@@ -34,8 +34,12 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   navigateToMessenger: async () => {},
   openChat: async () => {},
   sendMessage: async () => {},
+  openThreadForMessage: vi.fn(async () => {}),
+  openNativeTopicForMessage: vi.fn(async () => {}),
+  clickDirectStartIfPresent: vi.fn(async () => {}),
+  waitForCodexSideResponse: vi.fn(async () => {}),
   waitForStreamingCard: async () => {},
-  scrollThreadToBottom: async () => {},
+  scrollThreadToBottom: vi.fn(async () => {}),
   waitForModelTextReply: async () => {},
   waitForReplyMarker: async () => {},
   showStreamingOutput: async () => {},
@@ -60,6 +64,7 @@ vi.mock('@midscene/web/playwright', () => ({
 
 import { runFeishuScenario } from './e2e-browser/midscene-suite.js';
 import { closeAllFeishuLanes } from './e2e-browser/feishu-session.js';
+import * as helperMocks from './e2e-browser/helpers.js';
 
 function rig() {
   const context = {
@@ -95,11 +100,22 @@ beforeEach(() => {
   fake.launch.mockReset();
   fake.agents.length = 0;
   fake.closeStarted = false;
+  fake.timings.destroy = 85_000;
+  vi.mocked(helperMocks.openThreadForMessage).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.openNativeTopicForMessage).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.clickDirectStartIfPresent).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.scrollThreadToBottom).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.waitForCodexSideResponse).mockReset().mockResolvedValue(undefined);
   rig();
 });
 
 afterEach(async () => {
-  await closeAllFeishuLanes().catch(() => {});
+  const cleanup = closeAllFeishuLanes().catch(() => {});
+  // The standalone prompt retains its lane: context close (25s) and owned
+  // browser/server close (26s) are serial in this rig. Drain both with the
+  // same fake clock instead of hitting the real 30s hook timeout.
+  await vi.advanceTimersByTimeAsync(60_000);
+  await cleanup;
   vi.useRealTimers();
 });
 
@@ -110,5 +126,39 @@ describe('bot-test-factory afterAll cumulative budget', () => {
     // 20+85+25+25+26 = 181s: past the old 180s default, inside the current one.
     await vi.advanceTimersByTimeAsync(181_001);
     await expect(done).resolves.toBeUndefined();
+  });
+});
+
+describe('bot-test-factory Codex topic recovery', () => {
+  it('opens the exact native root when the virtualized topic list stays stale', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(new Error(
+      'openThreadForMessage: couldn\'t find topic entry containing "e2e-codex-marker" within 120000ms',
+    ));
+    const done = runFeishuScenario('bot-codex-basic');
+    await vi.waitFor(() => expect(fake.closeStarted).toBe(true), { interval: 1 });
+    await vi.advanceTimersByTimeAsync(181_001);
+    await expect(done).resolves.toBeUndefined();
+    expect(helperMocks.openNativeTopicForMessage).toHaveBeenCalledOnce();
+    expect(helperMocks.clickDirectStartIfPresent.mock.calls[0][2]).toMatchObject({ allowNativePanel: true });
+    expect(helperMocks.scrollThreadToBottom.mock.calls[0][1]).toEqual({ allowNativePanel: true });
+    expect(helperMocks.waitForCodexSideResponse.mock.calls[0][1]).toMatchObject({ allowNativePanel: true });
+  });
+
+  it('propagates the native panel route through the standalone prompt suite', async () => {
+    // releaseFeishuSession has a 30s per-step bound, unlike the factory's
+    // cumulative 90s agent-destroy budget exercised by the tests above.
+    fake.timings.destroy = 25_000;
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(new Error(
+      'openThreadForMessage: couldn\'t find topic entry containing "e2e-codex-marker" within 120000ms',
+    ));
+    const done = runFeishuScenario('bot-codex-prompt');
+    await vi.waitFor(() => expect(fake.closeStarted).toBe(true), { interval: 1 });
+    await vi.advanceTimersByTimeAsync(181_001);
+    await expect(done).resolves.toBeUndefined();
+
+    expect(helperMocks.openNativeTopicForMessage).toHaveBeenCalledOnce();
+    expect(helperMocks.clickDirectStartIfPresent.mock.calls[0][2]).toMatchObject({ allowNativePanel: true });
+    expect(helperMocks.scrollThreadToBottom.mock.calls[0][1]).toEqual({ allowNativePanel: true });
+    expect(helperMocks.waitForCodexSideResponse.mock.calls[0][1]).toMatchObject({ allowNativePanel: true });
   });
 });
