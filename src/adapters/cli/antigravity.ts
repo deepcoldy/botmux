@@ -350,8 +350,8 @@ function isTruncatedHistoryDisplay(display: string): boolean {
 
 const HISTORY_POLL_MS = 100;
 
-/** Result of the in-band history poll. `ownedCid` is set when a truncated-head
- *  hit was corroborated by this submit's own full-text USER_INPUT claim. */
+/** Result of the in-band history poll. `ownedCid` is set when this submit's
+ *  own full-text USER_INPUT claim was confirmed in the pane transcript. */
 interface HistoryPollResult {
   kind: HistoryDeltaMatch;
   ownedCid?: string;
@@ -359,7 +359,7 @@ interface HistoryPollResult {
 
 async function waitForHistoryAppend(
   path: string, fromByte: number, marker: string, timeoutMs: number, scope: HistoryMatchScope = {},
-  onTruncatedOwned?: () => string | undefined,
+  onOwned?: () => string | undefined,
 ): Promise<HistoryPollResult | null> {
   // Count poll attempts, don't use Date.now()+budget. Under load the event
   // loop slips; a wall deadline expires while `delay()` callbacks are still
@@ -370,19 +370,22 @@ async function waitForHistoryAppend(
   for (let i = 0; i < polls; i++) {
     const kind = historyDeltaContains(path, fromByte, marker, scope);
     if (kind === 'exact') return { kind };
-    if (kind === 'truncated') {
-      // A truncated head is not a unique fingerprint; keep polling for this
-      // submit's own consumption proof before accepting it in-band.
-      const ownedCid = onTruncatedOwned?.();
-      if (ownedCid) return { kind, ownedCid };
+    // For pane-private --app_data_dir sessions (allowTruncatedHead=true),
+    // this submit's own USER_INPUT claim in the isolated pane transcript is
+    // authoritative even when history.jsonl lags behind. Shared-history
+    // sessions keep the existing truncated/deferred recheck contract.
+    if (kind === 'truncated' || scope.allowTruncatedHead) {
+      const ownedCid = onOwned?.();
+      if (ownedCid) return { kind: kind ?? 'exact', ownedCid };
     }
     await delay(HISTORY_POLL_MS);
   }
   const kind = historyDeltaContains(path, fromByte, marker, scope);
   if (kind === 'exact') return { kind };
-  if (kind === 'truncated') {
-    const ownedCid = onTruncatedOwned?.();
-    return ownedCid ? { kind, ownedCid } : { kind };
+  if (kind === 'truncated' || scope.allowTruncatedHead) {
+    const ownedCid = onOwned?.();
+    if (ownedCid) return { kind: kind ?? 'exact', ownedCid };
+    if (kind === 'truncated') return { kind };
   }
   return null;
 }
@@ -1559,7 +1562,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return capabilitySlugs(await detectModelCapabilities(options));
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer, guestGuard }) {
+      if (guestGuard && antigravitySharedServer) throw new Error('A guarded guest session cannot use a shared Antigravity server');
       submitSeq += 1;
       pendingUnconfirmedSubmit = undefined;
       lastConfirmedSubmitAtMs = 0;
@@ -1587,6 +1591,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const args: string[] = [];
       if (sharedServerAttached) {
         args.push('--server');
+      } else if (guestGuard && (cliVersion === undefined || supportsAntigravitySharedServer(cliVersion))) {
+        // The user's `Shared Server` setting would run the tools in a process
+        // that was started without the guest guard.
+        args.push('--no-server');
       }
       if (!disableCliBypass) {
         args.push('--dangerously-skip-permissions');

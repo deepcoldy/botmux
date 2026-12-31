@@ -67,6 +67,7 @@ import { withFileLockSync } from '../../utils/file-lock.js';
 import { localeForBot, t } from '../../i18n/index.js';
 import type { TurnReplyCardMode } from '../../services/turn-reply-card.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-address-policy.js';
+import { withoutMessageSecrets, withoutReplySecrets } from '../../core/guest-guard/secret-redaction.js';
 import { localAddressContextForBot } from './local-address-context.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import { LARK_CODE_MESSAGE_DELETED, LARK_CODE_MESSAGE_WITHDRAWN } from './lark-errors.js';
@@ -101,8 +102,9 @@ function prepareCotEvents(events: CotEvent[], appId: string, workingDir?: string
     if (!field) return event;
     const content = JSON.parse(event.content);
     if (typeof content[field] !== 'string') return event;
-    const clean = field === 'content' ? prepareLocalAddressContent(content[field], 'post', context)
-      : sanitizeLocalAddressText(content[field], context);
+    const clean = field === 'content'
+      ? withoutMessageSecrets(appId, prepareLocalAddressContent(content[field], 'post', context), 'post')
+      : withoutReplySecrets(appId, sanitizeLocalAddressText(content[field], context));
     return clean === content[field] ? event
       : { ...event, content: JSON.stringify({ ...content, [field]: clean }) };
   });

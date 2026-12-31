@@ -44,9 +44,88 @@ export interface IdentityRecord {
 
 const stores = new Map<string, Map<string, IdentityRecord>>();
 const inflight = new Map<string, Promise<void>>();
-const scopeUnavailable = new Set<string>();
+/** Request sequence that tripped the per-app breaker; code0 can recover it. */
+const scopeUnavailable = new Map<string, number>();
 const dirty = new Set<string>();
 let flushTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Bounded negative cache for deterministic Contact API display-profile errors
+ * (e.g. 41050 user outside app contact visibility range, 41012 no such user,
+ * 40001 invalid param, 99992361 cross-app open_id). Without this cache,
+ * `resolveSender()` re-queries `contact/v3/users/:open_id` on every single
+ * message because `contactResolvedAt` stays unset — flooding Feishu with
+ * doomed HTTP 400 calls. Transient/network/rate-limit errors are never cached.
+ */
+const CONTACT_NEGATIVE_CACHE_TTL_MS = 10 * 60_000;
+const CONTACT_NEGATIVE_CACHE_MAX = 2_000;
+const contactNegativeProfiles = new Map<string, number>();
+
+/** Total request order shared by sender, strict and owner Contact lookups. */
+let contactRequestSeq = 0;
+const contactSuccessSeqByApp = new Map<string, number>();
+/** Latest deterministic profile verdict per app×open_id; transient errors do not advance it. */
+const contactProfileVerdictSeqByKey = new Map<string, number>();
+
+function advanceContactProfileVerdict(key: string, requestSeq: number): boolean {
+  if ((contactProfileVerdictSeqByKey.get(key) ?? 0) > requestSeq) return false;
+  contactProfileVerdictSeqByKey.set(key, requestSeq);
+  return true;
+}
+
+function rememberContactNegative(larkAppId: string, openId: string, requestSeq: number): void {
+  const key = `${larkAppId}:${openId}`;
+  if (!advanceContactProfileVerdict(key, requestSeq)) return;
+  if (contactNegativeProfiles.size >= CONTACT_NEGATIVE_CACHE_MAX) {
+    const oldest = contactNegativeProfiles.keys().next().value;
+    if (oldest !== undefined) contactNegativeProfiles.delete(oldest);
+  }
+  contactNegativeProfiles.set(key, Date.now());
+
+  // A newer negative supersedes an older code0 even when the success settled
+  // first. Preserve display fields, but clear the permanent success marker via
+  // the normal dirty/flush path so the negative TTL can eventually be retried.
+  const store = getStore(larkAppId);
+  const existing = store.get(openId);
+  if (existing?.contactResolvedAt) {
+    store.set(openId, { ...existing, contactResolvedAt: undefined, updatedAt: Date.now() });
+    schedulePersist(larkAppId);
+  }
+}
+
+/**
+ * A code0 response proves Contact scope at that request's position in the
+ * total order. It supersedes an older scope error even when that error settles
+ * later; conversely, an older success must not clear a newer breaker.
+ */
+function markContactSuccess(larkAppId: string, requestSeq: number): void {
+  if (requestSeq > (contactSuccessSeqByApp.get(larkAppId) ?? 0)) {
+    contactSuccessSeqByApp.set(larkAppId, requestSeq);
+  }
+  const failedRequest = scopeUnavailable.get(larkAppId);
+  if (failedRequest !== undefined && failedRequest < requestSeq) {
+    scopeUnavailable.delete(larkAppId);
+  }
+}
+
+function tripContactScopeBreaker(
+  larkAppId: string,
+  requestSeq: number,
+  degradedPath: 'sender' | 'owner',
+): void {
+  if ((contactSuccessSeqByApp.get(larkAppId) ?? 0) > requestSeq) return;
+  const failedRequest = scopeUnavailable.get(larkAppId);
+  if (failedRequest !== undefined && failedRequest >= requestSeq) return;
+  scopeUnavailable.set(larkAppId, requestSeq);
+  if (failedRequest === undefined) {
+    const degradation = degradedPath === 'sender'
+      ? 'sender name 解析将降级到 open_id'
+      : 'bot owner 解析将跳过 Contact API';
+    logger.warn(
+      `[identity] [${larkAppId}] contact:user.base:readonly 未开通，${degradation} (code=99991672)`,
+    );
+  }
+}
 
 const FLUSH_DEBOUNCE_MS = 2_000;
 
@@ -248,14 +327,24 @@ export async function resolveName(larkAppId: string, openId: string): Promise<st
 async function ensureContactProfile(larkAppId: string, openId: string): Promise<void> {
   if (!openId) return;
   const cached = getIdentity(larkAppId, openId);
-  if (cached?.contactResolvedAt) return;
   if (cached?.type === 'bot' || cached?.type === 'app') return undefined;
-  if (scopeUnavailable.has(larkAppId)) return;
 
   const key = `${larkAppId}:${openId}`;
+  // An existing retry wins over every cached short-circuit: an older success,
+  // negative or scope error may have settled while the retry was in flight.
+  // Joining cannot add a Contact call and lets the newest attempt decide.
   let pending = inflight.get(key);
   if (!pending) {
-    pending = fetchUserProfile(larkAppId, openId);
+    if (cached?.contactResolvedAt) return;
+    if (scopeUnavailable.has(larkAppId)) return;
+    const negativeAt = contactNegativeProfiles.get(key);
+    if (negativeAt !== undefined) {
+      if (Date.now() - negativeAt < CONTACT_NEGATIVE_CACHE_TTL_MS) return;
+      contactNegativeProfiles.delete(key);
+    }
+
+    const requestSeq = ++contactRequestSeq;
+    pending = fetchUserProfile(larkAppId, openId, requestSeq);
     inflight.set(key, pending);
     // Identity-guarded cleanup. A request that times out is evicted by the
     // catch below; if its underlying fetch later settles, we must NOT clobber
@@ -287,13 +376,21 @@ async function ensureContactProfile(larkAppId: string, openId: string): Promise<
   }
 }
 
-async function fetchUserProfile(larkAppId: string, openId: string): Promise<void> {
+async function fetchUserProfile(
+  larkAppId: string,
+  openId: string,
+  requestSeq: number,
+): Promise<void> {
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
       user_id_type: 'open_id',
     });
     if (res?.code === 0) {
+      markContactSuccess(larkAppId, requestSeq);
+      const profileKey = `${larkAppId}:${openId}`;
+      if (!advanceContactProfileVerdict(profileKey, requestSeq)) return;
+      contactNegativeProfiles.delete(profileKey);
       const rawName: unknown = res.data?.user?.name;
       const rawEmail: unknown = res.data?.user?.email;
       const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined;
@@ -315,18 +412,24 @@ async function fetchUserProfile(larkAppId: string, openId: string): Promise<void
     }
     // 99991672 = app身份缺权限 (contact:user.base:readonly 没开)
     if (res?.code === LARK_CODE_APP_SCOPE_MISSING) {
-      if (!scopeUnavailable.has(larkAppId)) {
-        scopeUnavailable.add(larkAppId);
-        logger.warn(
-          `[identity] [${larkAppId}] contact:user.base:readonly 未开通，sender name 解析将降级到 open_id (code=99991672)`,
-        );
-      }
+      tripContactScopeBreaker(larkAppId, requestSeq, 'sender');
       return;
+    }
+    if (classifyContactErrorCode(res?.code)) {
+      rememberContactNegative(larkAppId, openId, requestSeq);
     }
     logger.debug(
       `[identity] contact.user.get(${openId.substring(0, 12)}) code=${res?.code} msg=${res?.msg ?? ''}`,
     );
   } catch (err: any) {
+    const code = getLarkErrorCode(err);
+    if (code === LARK_CODE_APP_SCOPE_MISSING) {
+      tripContactScopeBreaker(larkAppId, requestSeq, 'sender');
+      return;
+    }
+    if (classifyContactErrorCode(code)) {
+      rememberContactNegative(larkAppId, openId, requestSeq);
+    }
     logger.debug(
       `[identity] contact.user.get(${openId.substring(0, 12)}) failed: ${err?.message ?? err}`,
     );
@@ -403,26 +506,30 @@ export async function resolveVerifiedUserIdentity(
 ): Promise<{ openId: string; type: 'user'; name?: string; email?: string } | undefined> {
   if(requestOwned)return fetchRequestOwnedVerifiedIdentity(larkAppId,openId,'open_id',requestOwned);
   if (!openId) return undefined;
+  const requestSeq = ++contactRequestSeq;
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, {
       user_id_type: 'open_id',
     });
+    if (res?.code === 0) markContactSuccess(larkAppId, requestSeq);
     const user = res?.code === 0 ? res?.data?.user : undefined;
     if (!user) return undefined;
     const rawName: unknown = user.name;
     const rawEmail: unknown = user.enterprise_email ?? user.email;
     const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined;
     const email = typeof rawEmail === 'string' && rawEmail.trim() ? rawEmail.trim() : undefined;
-    recordIdentity(larkAppId, {
-      openId,
-      name,
-      email,
-      avatarUrl: profileAvatarUrl(user),
-      contactResolvedAt: Date.now(),
-      type: 'user',
-      source: 'contact_api',
-    });
+    if (advanceContactProfileVerdict(`${larkAppId}:${openId}`, requestSeq)) {
+      recordIdentity(larkAppId, {
+        openId,
+        name,
+        email,
+        avatarUrl: profileAvatarUrl(user),
+        contactResolvedAt: Date.now(),
+        type: 'user',
+        source: 'contact_api',
+      });
+    }
     return { openId, type: 'user', name, email };
   } catch (err: any) {
     logger.debug(
@@ -460,11 +567,13 @@ async function fetchRequestOwnedVerifiedIdentity(
   try{
     if(controller.signal.aborted)return undefined;
     const c=getBotClient(larkAppId);
+    const requestSeq=++contactRequestSeq;
     // The SDK's tenant-token await may ignore this signal. Keeping this actual
     // promise (not withTimeout) lets the broker join it on retire/close.
     const res=await larkGet(c,`/open-apis/contact/v3/users/${encodeURIComponent(id)}`,
       {user_id_type:idType},{timeoutMs:budget,signal:controller.signal});
     if(controller.signal.aborted||res?.code!==0)return undefined;
+    markContactSuccess(larkAppId,requestSeq);
     const user=res?.data?.user;
     const openId=idType==='open_id'?id:typeof user?.open_id==='string'?user.open_id.trim():'';
     const returnedOpenId=typeof user?.open_id==='string'?user.open_id.trim():openId;
@@ -476,7 +585,10 @@ async function fetchRequestOwnedVerifiedIdentity(
     // No awaits between the cancellation fence and publication. Failed/cancelled
     // owned queries never modify negative caches or the shared scope breaker.
     if(controller.signal.aborted)return undefined;
-    recordIdentity(larkAppId,{openId,type:'user',name,email,avatarUrl:profileAvatarUrl(user),contactResolvedAt:Date.now(),source:'contact_api'});
+    if(unionId)rememberOwnerPositive(`${larkAppId}:${unionId}`,requestSeq);
+    if(advanceContactProfileVerdict(`${larkAppId}:${openId}`,requestSeq)){
+      recordIdentity(larkAppId,{openId,type:'user',name,email,avatarUrl:profileAvatarUrl(user),contactResolvedAt:Date.now(),source:'contact_api'});
+    }
     return {openId,type:'user',name,email,...(unionId?{unionId}:{})};
   }catch{return undefined;}
   finally{clearTimeout(timer);options.signal.removeEventListener('abort',abort);}
@@ -505,39 +617,29 @@ const OWNER_NEGATIVE_CACHE_MAX = 1_000;
 const ownerInflightUnions = new Map<string, Promise<VerifiedUnionIdentity | undefined>>();
 const ownerNegativeUnions = new Map<string, number>();
 /**
- * Attempt identity per key: every NEW fetch (only created after the previous
- * attempt was evicted) gets a fresh token. A budget-expired fetch is NOT
- * cancelled — the SDK's token POST cannot be aborted and its business request
- * may already be in flight — so it can settle AFTER a newer attempt started.
- * Its verdict must not then overwrite the newer attempt's conclusions (a stale
- * 41050 would otherwise suppress a just-verified owner for a full TTL; a stale
- * 99991672 would trip the scope breaker under a recovering app). Every
- * credential-affecting side write compares against this token first.
+ * Latest deterministic owner verdict per app×union. Both legacy and
+ * request-owned successes advance this order and remove older negatives;
+ * a late negative from an older request cannot overwrite either success.
  */
-const ownerAttemptTokens = new Map<string, number>();
-let ownerAttemptSeq = 0;
+const ownerVerdictSeqByKey = new Map<string, number>();
 
 export const __testOnly_ownerNegativeCacheSize = (): number => ownerNegativeUnions.size;
 
-function rememberOwnerNegative(key: string, attemptToken: number): void {
-  if (ownerAttemptTokens.get(key) !== attemptToken) return;
-  if (ownerNegativeUnions.size >= OWNER_NEGATIVE_CACHE_MAX) ownerNegativeUnions.clear();
-  ownerNegativeUnions.set(key, Date.now());
+function advanceOwnerVerdict(key: string, requestSeq: number): boolean {
+  if ((ownerVerdictSeqByKey.get(key) ?? 0) > requestSeq) return false;
+  ownerVerdictSeqByKey.set(key, requestSeq);
+  return true;
 }
 
-/** Trip the SHARED per-app scope breaker (also used by sender name resolution)
- *  when contact:user.base:readonly is missing. This SDK is axios-based, so
- *  99991672 arrives both as an HTTP-200 body code and as a thrown AxiosError —
- *  callers from either shape must land here. Gated by the attempt token: a
- *  stale fetch from an evicted attempt must not flip the breaker while a newer
- *  attempt for the same app is already succeeding. */
-function tripOwnerScopeBreaker(larkAppId: string, negativeKey: string, attemptToken: number): void {
-  if (ownerAttemptTokens.get(negativeKey) !== attemptToken) return;
-  if (scopeUnavailable.has(larkAppId)) return;
-  scopeUnavailable.add(larkAppId);
-  logger.warn(
-    `[identity] [${larkAppId}] contact:user.base:readonly 未开通，bot owner 解析将跳过 Contact API (code=99991672)`,
-  );
+function rememberOwnerPositive(key: string, requestSeq: number): void {
+  if (!advanceOwnerVerdict(key, requestSeq)) return;
+  ownerNegativeUnions.delete(key);
+}
+
+function rememberOwnerNegative(key: string, requestSeq: number): void {
+  if (!advanceOwnerVerdict(key, requestSeq)) return;
+  if (ownerNegativeUnions.size >= OWNER_NEGATIVE_CACHE_MAX) ownerNegativeUnions.clear();
+  ownerNegativeUnions.set(key, Date.now());
 }
 
 /**
@@ -554,10 +656,8 @@ function tripOwnerScopeBreaker(larkAppId: string, negativeKey: string, attemptTo
  * - a short negative cache for deterministic "cannot mint an owner" answers:
  *   a code-0 unusable payload AND definitive error codes (41050 not-visible /
  *   41012 / 40001 / 99992361), in both body and thrown shapes;
- * - attempt-token fencing: a fetch whose budget expired keeps running (it
- *   cannot be aborted mid-flight), but its late verdict is discarded unless it
- *   is still the current attempt — stale negatives never override a newer
- *   conclusion.
+ * - per-union deterministic verdict ordering: a late negative from an older
+ *   request cannot override a newer verification or negative conclusion.
  * Successful results are intentionally NOT cached: botOwner is credential
  * material and, like resolveVerifiedUserIdentity, must be read fresh on every
  * turn (a stale email/open_id must never authorize a new credential choice).
@@ -570,17 +670,18 @@ export async function resolveVerifiedUserIdentityByUnionId(
 ): Promise<VerifiedUnionIdentity | undefined> {
   if(requestOwned)return fetchRequestOwnedVerifiedIdentity(larkAppId,unionId,'union_id',requestOwned) as Promise<VerifiedUnionIdentity|undefined>;
   if (!unionId.startsWith('on_')) return undefined;
-  if (scopeUnavailable.has(larkAppId)) return undefined;
   const key = `${larkAppId}:${unionId}`;
-  const negativeAt = ownerNegativeUnions.get(key);
-  if (negativeAt !== undefined) {
-    if (Date.now() - negativeAt < OWNER_NEGATIVE_CACHE_TTL_MS) return undefined;
-    ownerNegativeUnions.delete(key);
-  }
+  // Join the current retry before applying an older scope breaker or negative;
+  // its code0 may clear that state and verify this caller as well.
   let pending = ownerInflightUnions.get(key);
   if (!pending) {
-    const attemptToken = ++ownerAttemptSeq;
-    ownerAttemptTokens.set(key, attemptToken);
+    if (scopeUnavailable.has(larkAppId)) return undefined;
+    const negativeAt = ownerNegativeUnions.get(key);
+    if (negativeAt !== undefined) {
+      if (Date.now() - negativeAt < OWNER_NEGATIVE_CACHE_TTL_MS) return undefined;
+      ownerNegativeUnions.delete(key);
+    }
+    const attemptToken = ++contactRequestSeq;
     pending = fetchVerifiedUnionIdentity(larkAppId, unionId, key, attemptToken);
     ownerInflightUnions.set(key, pending);
   }
@@ -592,10 +693,11 @@ export async function resolveVerifiedUserIdentityByUnionId(
     // Budget elapsed: fail closed to undefined. The fetch is NOT cancelled —
     // the SDK token POST takes no abort signal and the business request may be
     // in flight — so it can settle AFTER eviction, potentially after a newer
-    // attempt already concluded. Its side writes (negative cache, scope
-    // breaker) are attempt-token gated inside fetchVerifiedUnionIdentity, and
-    // its late return value reaches only waiters that all already resolved
-    // undefined. Eviction lets the next turn start a fresh attempt.
+    // attempt already concluded. Negative writes follow the per-union verdict
+    // sequence inside fetchVerifiedUnionIdentity; the shared scope breaker is
+    // ordered against code0 successes across the whole app. Its late return
+    // value reaches only waiters that all already resolved undefined. Eviction
+    // lets the next turn start a fresh attempt.
     return undefined;
   } finally {
     // Identity guard: a caller whose budget expired must not evict a newer
@@ -618,6 +720,7 @@ async function fetchVerifiedUnionIdentity(
       user_id_type: 'union_id',
     }, { timeoutMs: STRICT_OWNER_RESOLVE_BUDGET_MS });
     if (res?.code === 0) {
+      markContactSuccess(larkAppId, attemptToken);
       const user = res?.data?.user;
       const openId = typeof user?.open_id === 'string' ? user.open_id.trim() : '';
       const returnedUnionId = typeof user?.union_id === 'string' ? user.union_id.trim() : unionId;
@@ -631,24 +734,27 @@ async function fetchVerifiedUnionIdentity(
       if (!usable) {
         // Deterministic negative: suppress for one TTL instead of hitting the
         // Contact API on every bot turn for a roster row that can never mint.
-        // Token-gated: a code-0 unusable answer arriving from an evicted
-        // attempt must not override a newer attempt that already succeeded.
+        // The per-union verdict sequence prevents an older unusable answer
+        // from overriding a newer verification.
         rememberOwnerNegative(negativeKey, attemptToken);
         return undefined;
       }
-      recordIdentity(larkAppId, {
-        openId,
-        name,
-        email,
-        avatarUrl: profileAvatarUrl(res.data?.user),
-        contactResolvedAt: Date.now(),
-        type: 'user',
-        source: 'contact_api',
-      });
+      rememberOwnerPositive(negativeKey, attemptToken);
+      if (advanceContactProfileVerdict(`${larkAppId}:${openId}`, attemptToken)) {
+        recordIdentity(larkAppId, {
+          openId,
+          name,
+          email,
+          avatarUrl: profileAvatarUrl(res.data?.user),
+          contactResolvedAt: Date.now(),
+          type: 'user',
+          source: 'contact_api',
+        });
+      }
       return { openId, unionId: returnedUnionId, type: 'user', name, email };
     }
     if (res?.code === LARK_CODE_APP_SCOPE_MISSING) {
-      tripOwnerScopeBreaker(larkAppId, negativeKey, attemptToken);
+      tripContactScopeBreaker(larkAppId, attemptToken, 'owner');
       return undefined;
     }
     // Definitive per-owner codes arriving in a non-zero body get the same TTL
@@ -672,7 +778,7 @@ async function fetchVerifiedUnionIdentity(
     // deployments/gateways where these errors arrive as exceptions.
     const code = getLarkErrorCode(err);
     if (code === LARK_CODE_APP_SCOPE_MISSING) {
-      tripOwnerScopeBreaker(larkAppId, negativeKey, attemptToken);
+      tripContactScopeBreaker(larkAppId, attemptToken, 'owner');
       return undefined;
     }
     if (classifyContactErrorCode(code)) {

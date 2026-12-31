@@ -97,6 +97,7 @@ function executeScope(overrides: Record<string, unknown> = {}) {
     isRemoteBackendSession: () => false,
     resolveOpeningSessionTransport: () => 'terminal',
     resolvePassthroughCommands: () => new Set(['/goal']),
+    passthroughForSender: (commands: Set<string>) => commands,
     coldStartPassthroughCommands: () => new Set(['/goal']),
     sessionDelegatedSlashCommands: () => new Set(),
     pluginCommandsForRouting: () => new Map(),
