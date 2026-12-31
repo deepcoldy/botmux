@@ -4,7 +4,7 @@ Both features are opt-in. With no configuration change, triggering, tools and re
 
 > For new setups, use Dashboard **Global Settings → AI Twin**. Its machine-wide single-Bot authority provides cross-Bot exclusion, trigger/duty/presence rules and custom prompts. See [Personal substitute](./personal-substitute.en.md). The per-Bot `replyAsOwner` shape below remains for legacy configurations that have not migrated. For a shared team Bot or a platform without `send_as_user`, use the Bot's **Bot settings → Group auto-reply (as Bot)** instead; it needs no owner-identity send permission.
 
-For strict read-only access, select **Read-only tools** under the target Bot's **Bot settings → Permissions & security → Visitor tool permissions**. Visitor tool permissions have exactly two modes: **Off (unrestricted)** and **Read-only tools**. Legacy global `readOnlyTools` / `tieredAccessEnabled` apply only while the Bot's `guestToolPolicy` is absent. A legacy `tieredAccessEnabled: true` value fails closed to read-only, and the retired key is removed on the next global-config save. An explicit Bot policy takes precedence over legacy fields. The hard restrictions below apply to read-only mode.
+For strict read-only access, select **Read-only tools** under the target Bot's **Bot settings → Permissions & security → Visitor tool permissions**. The other modes are **Off (unrestricted)** and **Ask the owner**; see [Visitor tool permissions](./guest-tool-policy.en.md). Legacy global `readOnlyTools` / `tieredAccessEnabled` apply only while the Bot's `guestToolPolicy` is absent. A legacy `tieredAccessEnabled: true` value fails closed to read-only, and the retired key is removed on the next global-config save. An explicit Bot policy takes precedence over legacy fields. The hard restrictions below apply to read-only mode.
 
 ## Configuration
 
@@ -37,7 +37,7 @@ Restricted substitute sessions freeze transcript final delivery: once Bash is de
 
 Allowed: administrator-approved reads in `bytedcliBroker.hostReadOnlyMcpTools`, `WebSearch`/`WebFetch`, and `Read`/`Grep`/`Glob` inside the existing sandbox. File writes, Bash/shell, write execution and unapproved MCP servers are denied.
 
-Claude Code uses `--disallowed-tools` plus strict MCP configuration containing only the Botmux gateway. The standard Codex CLI remains unsupported because its execution tools cannot be reliably disabled.
+Claude Code uses `--disallowed-tools` plus strict MCP configuration containing only the Botmux gateway. The standard Codex CLI remains unsupported because its execution tools cannot be disabled as a whole; use **Ask the owner** there instead.
 
 **Codex App** requires read-only mode for personal replies. It uses ephemeral `isolatedDynamicTools` threads (verified with Codex 0.180.0). Answers use only supplied conversation and attachments, without built-in tools, MCP, browser tools or inherited project instructions. The read-only tool list above applies only to Claude Code. Each new regular group question gets its own topic. Restarting creates a fresh ephemeral thread without history. Startup fails if the server does not explicitly confirm isolation, ephemeral storage and a read-only sandbox without network access.
 

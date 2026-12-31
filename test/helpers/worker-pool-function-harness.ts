@@ -50,6 +50,7 @@ import {
   releaseBotRoundAdmittedTurnIfTracked,
 } from '../../src/services/bot-round-guard.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
+import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT } from '../../src/core/outbound-check.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { hasRecoverableActivationHead } from '../../src/core/deferred-schedule-settlement.js';
@@ -59,6 +60,7 @@ import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-termina
 import { ordinaryTurnRecoveryArmed } from '../../src/services/ordinary-turn-recovery.js';
 import { sessionCardSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
+import { withoutReplySecrets } from '../../src/core/guest-guard/secret-redaction.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
@@ -152,6 +154,10 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // scope, so each fixture gets a fresh empty set (no worker is retiring).
   lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
   latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
+  // Progress ordering helpers use per-session WeakMaps in worker-pool.ts. Keep
+  // epochs isolated to each sliced fixture while executing the real functions.
+  progressDeliveryStates: () => new WeakMap<object, any>(),
+  progressDeliveryTerminals: () => new WeakMap<object, any>(),
   // Startup-failure notice reset map (sandbox guidance PR): requestSessionRestart
   // writes through it inside the sliced restart closure; fixtures do not model
   // setupWorkerHandlers registration, so a fresh empty map makes the optional
@@ -267,6 +273,12 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
   if (key === 'sessionPromptInjection') return sessionPromptInjection;
   if (key === 'effectiveReplyDelivery') return effectiveReplyDelivery;
+  if (key === 'PROGRESS_ACTIVE_DELIVERY_STATE_MAX') return 256;
+  if (key === 'progressDeliveryKey') return scope[key] ??= loadWorkerPoolClosure(key, scope);
+  if (key === 'writeProgressDeliveryState'
+    || key === 'beginProgressDelivery' || key === 'progressDeliveryIsCurrent' || key === 'terminateProgressDelivery') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'normalizeReplyFooter') return normalizeReplyFooter;
   if (key === 'resolveReplyFooterPolicy') return resolveReplyFooterPolicy;
   if (key === 'replyFooterPresentation') return replyFooterPresentation;
@@ -288,6 +300,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
     return resolveHarnessBotBrand();
   }
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (key === 'checkOutboundText') return checkOutboundText;
+  if (key === 'OUTBOUND_CHECK_TRANSPORT') return OUTBOUND_CHECK_TRANSPORT;
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
   if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;
   if (key === 'readAntigravityBackgroundDelivery') return readAntigravityBackgroundDelivery;
@@ -308,6 +322,7 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'ordinaryTurnRecoveryArmed') return ordinaryTurnRecoveryArmed;
   if (key === 'sessionCardSandboxMode') return sessionCardSandboxMode;
   if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
+  if (key === 'withoutReplySecrets') return withoutReplySecrets;
   // The absorbed_reply success path retires a card commentary note once the
   // same text is delivered standalone. Source-sliced delivery harnesses use
   // minimal ds fixtures without commentary state; no-op the helper here (the

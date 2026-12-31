@@ -484,6 +484,55 @@ describe('Codex App clean prompt sidecar', () => {
     expect(built.content).not.toContain('<observed_mention');
   });
 
+  it('个人分身的 legacy 文本省略 <target>，但 Codex App 结构化 sidecar 仍保留 untrusted 身份块', () => {
+    const substituteTrigger = {
+      target: { name: 'Owner', openId: 'ou_owner' },
+      observedMention: { name: 'Colleague', openId: 'ou_colleague' },
+      disclosure: 'prefix' as const,
+      personalSubstitute: true as const,
+      ownerPolicy: {
+        personal: true as const,
+        transport: 'platform' as const,
+        personalOwner: { openId: 'ou_owner' },
+      },
+    };
+    const built = buildNewTopicCliInput(
+      '请代为处理',
+      'sid-personal-substitute-target',
+      'codex-app',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'zh',
+      undefined,
+      { substituteTrigger },
+    );
+
+    // Legacy user-role text drops the redundant owner <target> for personal turns.
+    expect(built.content).toContain('<substitute_trigger>');
+    expect(built.content).toContain('<disclosure>none</disclosure>');
+    expect(built.content).not.toContain('<target');
+    expect(built.content).not.toContain('ou_owner');
+    expect(built.content).not.toContain('ou_colleague');
+
+    // The structured App sidecar keeps the trust-separated identity channel:
+    // policy stays application-owned, identity stays untrusted.
+    const contexts = built.codexAppInput?.additionalContext ?? {};
+    // Avoid toMatchObject + expect.stringContaining here: Bun 1.4's matcher
+    // mutates the received value to {} after the asymmetric match.
+    expect(contexts.botmux_substitute_policy?.kind).toBe('application');
+    expect(contexts.botmux_substitute_policy?.value).toContain('<match>personal_global_trigger</match>');
+    expect(contexts.botmux_substitute_policy?.value).toContain('<disclosure>none</disclosure>');
+    expect(contexts.botmux_substitute_target?.kind).toBe('untrusted');
+    expect(contexts.botmux_substitute_target?.value).toContain('<configured_target');
+    expect(contexts.botmux_substitute_target?.value).toContain('ou_owner');
+    expect(contexts.botmux_substitute_target?.value).toContain('<observed_mention');
+    expect(contexts.botmux_substitute_target?.value).toContain('ou_colleague');
+  });
+
   it('renders an App ID target by its App ID and keeps the observed open_id out of the configured slot', () => {
     const built = buildNewTopicCliInput(
       '请代为处理',

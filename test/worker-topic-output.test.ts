@@ -2140,6 +2140,8 @@ describe('explicit reply evidence at the real worker handler', () => {
       store: {
         freezeTransport: () => ({ content: frozenCard, msgType: 'interactive', providerUuid: 'uuid-handoff-wake' }),
         replaceRejectedTransport: (_id: string, _claim: string, next: any) => next,
+        readOutboundCheck: () => undefined,
+        freezeOutboundCheck: (_id: string, _claim: string, next: any) => next,
       },
       control: {
         owns: () => true,
@@ -2197,7 +2199,9 @@ describe('explicit reply evidence at the real worker handler', () => {
       record: { intentId: 'intent-handoff-ambiguous', claim: 'claim-1', target,
         transport: { content: frozenCard, msgType: 'interactive', providerUuid: 'uuid-handoff-ambiguous' } },
       store: { freezeTransport: () => ({ content: frozenCard, msgType: 'interactive', providerUuid: 'uuid-handoff-ambiguous' }),
-        replaceRejectedTransport: (_id: string, _claim: string, next: any) => next },
+        replaceRejectedTransport: (_id: string, _claim: string, next: any) => next,
+        readOutboundCheck: () => undefined,
+        freezeOutboundCheck: (_id: string, _claim: string, next: any) => next },
       control: { owns: () => true, beforeEffect: async () => {} }, suppressed: false,
     };
     const res = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {

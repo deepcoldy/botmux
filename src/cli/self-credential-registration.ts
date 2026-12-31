@@ -5,6 +5,7 @@ import {
   registerBot,
   resolveBotPricingOverrides,
   resolveCostDisplay,
+  resolveEffectiveGuestToolPolicy,
   resolveHideLocalAddresses,
   resolveReplyFooterPreferences,
   resolveReplyStyleConfig,
@@ -217,6 +218,7 @@ export async function registerSelfFromCredFile(
   // no secret and no clientAssertion is still a no-op (nothing to register).
   if (!cred.larkAppSecret && !cred.clientAssertion && cred.apiOnly !== true) return;
   const hideLocalAddresses = resolveHideLocalAddresses(appId);
+  const guestToolPolicy = resolveEffectiveGuestToolPolicy(appId);
   const showUsageQuota = resolveShowUsageQuota(appId);
   const costDisplay = resolveCostDisplay(appId);
   // Sandboxed sends cannot read bots.json: prefer the host-transported pricing
@@ -244,5 +246,6 @@ export async function registerSelfFromCredFile(
     costDisplay: costDisplay === DEFAULT_COST_DISPLAY ? undefined : costDisplay,
     ...(pricing ? { pricing } : {}),
     hideLocalAddresses: hideLocalAddresses || undefined,
+    guestToolPolicy,
   });
 }

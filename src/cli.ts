@@ -531,6 +531,7 @@ import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntr
 import { getDefaultLocale, isLocale, localeForBot, setDefaultLocale, SUPPORTED_LOCALES, t, type Locale } from './i18n/index.js';
 import { inNativeGatewaySession } from './core/native-gateway-session.js';
 import { sanitizeLocalAddressText, sanitizeLocalAddressNode } from './im/lark/local-address-policy.js';
+import { withoutReplySecrets } from './core/guest-guard/secret-redaction.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import {
   crossPrincipalAsKeyword,
@@ -11085,8 +11086,8 @@ ${ASK_HELP_BODY}
                                        普通群项目控制面与置顶进度卡（详见 \`botmux project --help\`）
   board guide|list|show|add|set|history|attach|pending [...]
                                        决策看板（仅管家 bot 的会话；详见 \`botmux board --help\`）
-  steward send-as-owner|sessions|session-messages [...]
-                                       管家 owner 代发与本机/跨机会话只读（详见 \`botmux steward --help\`）
+  steward send-as-owner|sessions|session-messages|snapshot|digest [...]
+                                       管家 owner 代发、会话只读与 0-Token 任务快照（详见 \`botmux steward --help\`）
 
 新建飞书群:
   create-group --bot <name> [--bot ...] [--name "群名"] [--chat-mode group|topic]
@@ -13866,6 +13867,7 @@ import {
   resolveCostDisplay,
   DEFAULT_COST_DISPLAY,
   resolveBotPricingOverrides,
+  resolveEffectiveGuestToolPolicy,
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
@@ -14624,6 +14626,7 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
     // so offline card rendering does not silently fall back to the default rate.
     pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
+    guestToolPolicy: resolveEffectiveGuestToolPolicy(appId),
     adaptiveReplies: process.env[ADAPTIVE_REPLIES_ENV] === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 
@@ -16930,8 +16933,8 @@ async function cmdSend(
   // ledger/hash. The Lark client checks only card link fields, not prose.
   try {
     const localContext = localAddressContextForBot(s.larkAppId, s.workingDir);
-    content = sanitizeLocalAddressText(content, localContext);
-    if (preparedText !== undefined) preparedText = sanitizeLocalAddressText(preparedText, localContext);
+    content = withoutReplySecrets(s.larkAppId, sanitizeLocalAddressText(content, localContext));
+    if (preparedText !== undefined) preparedText = withoutReplySecrets(s.larkAppId, sanitizeLocalAddressText(preparedText, localContext));
     if (customCard) customCard = sanitizeLocalAddressNode(customCard, localContext);
     if (completionProposalVisible) completionProposalVisible = sanitizeLocalAddressNode(completionProposalVisible, localContext);
   } catch (error) {
@@ -20525,6 +20528,8 @@ async function cmdSend(
               const taskProgress = readRenderableSessionTaskProgress({
                 larkAppId: appId,
                 sessionId: sid,
+                chatId: s.chatId,
+                rootMessageId: s.rootMessageId,
                 cliId,
                 planSinceMs: replyCardPlanStart(cliId, record, hidden),
                 turnStartedAtMs: replyCardTurnStartedAtMs(record),
@@ -29956,6 +29961,12 @@ switch (command) {
     }
     const { runMcpGateway } = await import('./core/plugins/mcp/gateway.js');
     await runMcpGateway();
+    break;
+  }
+  case 'guest-guard': {
+    // Hidden: pre-tool hook of guarded guest sessions (normally entered through standalone-entry).
+    const { runGuestGuardCommand } = await import('./services/guest-guard-command.js');
+    await runGuestGuardCommand(process.argv.slice(3));
     break;
   }
   case 'hook': {

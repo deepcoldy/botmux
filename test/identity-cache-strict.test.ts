@@ -349,6 +349,158 @@ describe('resolveVerifiedUserIdentityByUnionId admission protections', () => {
     }
   });
 
+  it('a request-owned union success clears an older legacy negative', async () => {
+    larkGet.mockReset();
+    larkGet
+      .mockResolvedValueOnce({ code: 41050, msg: 'no user authority' })
+      .mockResolvedValueOnce(validUser())
+      .mockResolvedValueOnce(validUser());
+    const { resolveVerifiedUserIdentityByUnionId } = await import('../src/im/lark/identity-cache.js');
+
+    await expect(resolveVerifiedUserIdentityByUnionId('cli_owned_clears_negative', 'on_owner')).resolves.toBeUndefined();
+    await expect(resolveVerifiedUserIdentityByUnionId('cli_owned_clears_negative', 'on_owner', {
+      signal: new AbortController().signal,
+    })).resolves.toBeDefined();
+    await expect(resolveVerifiedUserIdentityByUnionId('cli_owned_clears_negative', 'on_owner')).resolves.toBeDefined();
+    expect(larkGet).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['body', 'thrown'] as const)(
+    'a request-owned union success fences an older legacy %s negative',
+    async shape => {
+      vi.useFakeTimers();
+      try {
+        larkGet.mockReset();
+        let settleOld!: (value: unknown) => void;
+        let failOld!: (err: unknown) => void;
+        larkGet.mockImplementationOnce(() => new Promise((resolve, reject) => {
+          settleOld = resolve;
+          failOld = reject;
+        }));
+        const { resolveVerifiedUserIdentityByUnionId } = await import('../src/im/lark/identity-cache.js');
+        const appId = `cli_owned_fences_zombie_${shape}`;
+        const old = resolveVerifiedUserIdentityByUnionId(appId, 'on_owner');
+        await settle(STRICT_BUDGET);
+        await expect(old).resolves.toBeUndefined();
+
+        larkGet.mockResolvedValueOnce(validUser());
+        await expect(resolveVerifiedUserIdentityByUnionId(appId, 'on_owner', {
+          signal: new AbortController().signal,
+        })).resolves.toBeDefined();
+
+        if (shape === 'body') settleOld({ code: 41050, msg: 'no user authority' });
+        else failOld(axiosError(403, 41050));
+        await settle();
+
+        larkGet.mockResolvedValueOnce(validUser());
+        await expect(resolveVerifiedUserIdentityByUnionId(appId, 'on_owner')).resolves.toBeDefined();
+        expect(larkGet).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('an older request-owned success cannot erase a newer legacy negative', async () => {
+    vi.useFakeTimers();
+    try {
+      larkGet.mockReset();
+      let resolveOwned!: (value: unknown) => void;
+      larkGet
+        .mockImplementationOnce(() => new Promise(resolve => { resolveOwned = resolve; }))
+        .mockResolvedValueOnce({ code: 41050, msg: 'no user authority' });
+      const { resolveVerifiedUserIdentityByUnionId } = await import('../src/im/lark/identity-cache.js');
+      const owned = resolveVerifiedUserIdentityByUnionId('cli_owned_older_success', 'on_owner', {
+        signal: new AbortController().signal,
+      });
+      await expect(resolveVerifiedUserIdentityByUnionId('cli_owned_older_success', 'on_owner')).resolves.toBeUndefined();
+
+      resolveOwned(validUser());
+      await settle();
+      await expect(owned).resolves.toBeDefined();
+
+      await expect(resolveVerifiedUserIdentityByUnionId('cli_owned_older_success', 'on_owner')).resolves.toBeUndefined();
+      expect(larkGet).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('owner callers join the newer in-flight retry instead of taking an older late negative', async () => {
+    vi.useFakeTimers();
+    try {
+      larkGet.mockReset();
+      let resolveOld!: (value: unknown) => void;
+      let resolveNewer!: (value: unknown) => void;
+      larkGet
+        .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+        .mockImplementationOnce(() => new Promise(resolve => { resolveNewer = resolve; }));
+      const { resolveVerifiedUserIdentityByUnionId } = await import('../src/im/lark/identity-cache.js');
+      const old = resolveVerifiedUserIdentityByUnionId('cli_owner_join_inflight', 'on_owner');
+      await settle(STRICT_BUDGET);
+      await expect(old).resolves.toBeUndefined();
+      const newer = resolveVerifiedUserIdentityByUnionId('cli_owner_join_inflight', 'on_owner');
+
+      resolveOld({ code: 41050, msg: 'no user authority' });
+      await settle();
+      let settled = false;
+      const joined = resolveVerifiedUserIdentityByUnionId('cli_owner_join_inflight', 'on_owner')
+        .then(identity => { settled = true; return identity; });
+      await settle();
+      expect(settled).toBe(false);
+      expect(larkGet).toHaveBeenCalledTimes(2);
+
+      resolveNewer(validUser());
+      await settle();
+      await expect(newer).resolves.toBeDefined();
+      await expect(joined).resolves.toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['body', 'thrown'] as const)(
+    'owner callers join the current retry despite an older %s scope error',
+    async shape => {
+      vi.useFakeTimers();
+      try {
+        larkGet.mockReset();
+        let settleOld!: (value: unknown) => void;
+        let failOld!: (err: unknown) => void;
+        let resolveNewer!: (value: unknown) => void;
+        larkGet
+          .mockImplementationOnce(() => new Promise((resolve, reject) => {
+            settleOld = resolve;
+            failOld = reject;
+          }))
+          .mockImplementationOnce(() => new Promise(resolve => { resolveNewer = resolve; }));
+        const { resolveVerifiedUserIdentityByUnionId } = await import('../src/im/lark/identity-cache.js');
+        const appId = `cli_owner_scope_join_${shape}`;
+        const old = resolveVerifiedUserIdentityByUnionId(appId, 'on_owner');
+        await settle(STRICT_BUDGET);
+        await expect(old).resolves.toBeUndefined();
+        const newer = resolveVerifiedUserIdentityByUnionId(appId, 'on_owner');
+
+        if (shape === 'body') settleOld({ code: 99991672, msg: 'Access denied' });
+        else failOld(axiosError(403, 99991672));
+        await settle();
+        let settled = false;
+        const joined = resolveVerifiedUserIdentityByUnionId(appId, 'on_owner')
+          .then(identity => { settled = true; return identity; });
+        await settle();
+        expect(settled).toBe(false);
+        expect(larkGet).toHaveBeenCalledTimes(2);
+
+        resolveNewer(validUser());
+        await settle();
+        await expect(newer).resolves.toBeDefined();
+        await expect(joined).resolves.toBeDefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('bounds the negative cache: crossing the cap clears old entries instead of growing forever', async () => {
     larkGet.mockResolvedValue({ code: 41050, msg: 'no user authority' });
     const { resolveVerifiedUserIdentityByUnionId, __testOnly_ownerNegativeCacheSize } = await import('../src/im/lark/identity-cache.js');

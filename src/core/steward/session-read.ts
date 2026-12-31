@@ -2,6 +2,13 @@ export const STEWARD_MESSAGE_LIMIT_DEFAULT = 50;
 export const STEWARD_MESSAGE_LIMIT_MAX = 100;
 export const STEWARD_MESSAGES_MAX_BYTES = 512 * 1024;
 export const STEWARD_SESSION_LIMIT_MAX = 500;
+/**
+ * The snapshot matches board links against the whole enumerated session set:
+ * the 500-row page is only the interactive `steward sessions` display cap.
+ * Snapshot output and message/PR reads are bounded separately, so indexing
+ * every row adds no extra remote read and never grows the emitted document.
+ */
+export const STEWARD_SESSION_INDEX_LIMIT = Number.POSITIVE_INFINITY;
 const MESSAGE_CONTENT_MAX_BYTES = 64 * 1024;
 const BOT_APP_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -84,10 +91,17 @@ export function projectStewardSession(value: unknown): StewardSessionSummary | u
   };
 }
 
-export function filterStewardSessions(
+export interface StewardSessionPage {
+  sessions: StewardSessionSummary[];
+  /** True when more matching sessions exist than the requested limit returned. */
+  truncated: boolean;
+}
+
+export function queryStewardSessions(
   values: readonly unknown[],
   filter: { botAppId?: string; statuses?: ReadonlySet<string>; query?: string } = {},
-): StewardSessionSummary[] {
+  limit: number = STEWARD_SESSION_LIMIT_MAX,
+): StewardSessionPage {
   const query = filter.query?.trim().toLowerCase();
   const rows = values.map(projectStewardSession).filter((row): row is StewardSessionSummary => !!row)
     .filter(row => (!filter.botAppId || row.botAppId === filter.botAppId)
@@ -96,9 +110,10 @@ export function filterStewardSessions(
         .some(value => value?.toLowerCase().includes(query))));
   const byIdentity = new Map<string, StewardSessionSummary>();
   for (const row of rows) byIdentity.set(`${row.machineId ?? ''}\0${row.sessionId}`, row);
-  return [...byIdentity.values()]
-    .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) || a.sessionId.localeCompare(b.sessionId))
-    .slice(0, STEWARD_SESSION_LIMIT_MAX);
+  const all = [...byIdentity.values()]
+    .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) || a.sessionId.localeCompare(b.sessionId));
+  const capped = Number.isFinite(limit) && limit >= 0 ? all.slice(0, limit) : all;
+  return { sessions: capped, truncated: capped.length < all.length };
 }
 
 export function normalizeStewardMessageLimit(raw: unknown): number | undefined {

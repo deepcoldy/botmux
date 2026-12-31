@@ -472,7 +472,7 @@ test('serial', () => {
 
     const output = join(dir, 'crashed.json');
     const running = launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
-      BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: '',
+      BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_EXTRA_LANES: '1', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: '',
     });
     let deadline: NodeJS.Timeout | undefined;
     try {
@@ -518,7 +518,7 @@ test('records what this process and its children inherit', () => {
   });
 
   it('runs every file once and keeps the serial-after boundary when extra lanes may open', async () => {
-    // No explicit concurrency: the default lanes plus those the idle CPUs allow.
+    // Opted in, without an explicit concurrency: the default lanes plus those the idle CPUs allow.
     const marker = (name: string) => `import { test } from 'bun:test';
 import { writeFileSync } from 'node:fs';
 test('${name}', async () => {
@@ -532,7 +532,7 @@ test('${name}', async () => {
     const dir = fixture(Object.fromEntries([...parallel, ...serial].map(file => [file, marker(file)])));
     const output = join(dir, 'lanes.json');
     const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
-      FIXTURE_DIR: dir, BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: serial.join(','),
+      FIXTURE_DIR: dir, BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_EXTRA_LANES: '1', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: serial.join(','),
     }).completed;
     expect(result.code, result.output).toBe(0);
     const events = readFileSync(join(dir, 'events'), 'utf8').trim().split('\n');
@@ -542,6 +542,16 @@ test('${name}', async () => {
     const report = JSON.parse(readFileSync(output, 'utf8'));
     expect(report.complete).toBe(true);
     expect(report.files).toHaveLength(14);
+    expect(result.output).toContain('Extra lanes: at most');
+  });
+
+  it('keeps the fixed concurrency unless extra lanes are asked for', async () => {
+    const dir = fixture({ 'test/p.integration.test.ts': passing, 'test/z.integration.test.ts': passing });
+    const result = await launch(dir, [], 'run-bun-tests.mjs', {
+      BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_EXTRA_LANES: '', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: 'test/z.integration.test.ts',
+    }).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).not.toContain('Extra lanes: at most');
   });
 
   it('runs the deployment-continuation readiness suite after parallel files by default', async () => {
