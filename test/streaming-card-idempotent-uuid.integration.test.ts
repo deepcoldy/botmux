@@ -35,6 +35,7 @@ import {
   CARD_POSTING_SENTINEL,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
   buildStreamingCardJson,
+  cachedStreamingCardStatus,
   closeSession,
   getActiveSessionsRegistry,
   initWorkerPool,
@@ -462,6 +463,131 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(mocks.reply).not.toHaveBeenCalled();
   });
 
+  it('keeps the owner-DM card settled idle when a late metadata flush rebuilds it', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const turnId = 'om_personal_fast_settle_flush';
+    armPersonalTurn(ds, 'native-group', turnId);
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    const cardId = ds.streamCardId!;
+    ds.lastScreenStatus = 'idle';
+
+    // Fast turn: the owner-authored final reply is delivered and the detached
+    // settlement PATCH confirms before token/metadata flushes arrive.
+    markPersonalSubstituteOwnerDmDelivery(ds, turnId, 'delivered');
+    await flush();
+    expect(sim.patches.at(-1)!.messageId).toBe(cardId);
+    expect(sim.patches.at(-1)!.content).toContain('已以本人身份回复');
+
+    // A late usage/metadata rebuild carries no explicit status override.
+    scheduleCardPatch(ds, buildStreamingCardJson(ds));
+    await flush();
+    const latePatch = sim.patches.at(-1)!;
+    expect(latePatch.messageId).toBe(cardId);
+    expect(latePatch.content).toContain('已以本人身份回复');
+    expect(latePatch.content).not.toContain('启动中');
+  });
+
+  it('advances the tracked live-card status after the current owner-DM settlement confirms', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const turnId = 'om_personal_settle_tracked_status';
+    armPersonalTurn(ds, 'native-group', turnId);
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    ds.lastScreenStatus = 'idle';
+    markPersonalSubstituteOwnerDmDelivery(ds, turnId, 'delivered');
+    await flush();
+
+    // The delivery annotation drives the owner label; clear it so this assertion
+    // isolates the card-status map advanced by the confirmed settlement PATCH.
+    ds.personalOwnerDmDelivery = undefined;
+    expect(cachedStreamingCardStatus(ds)).toBe('idle');
+    expect(buildStreamingCardJson(ds)).not.toContain('启动中');
+  });
+
+  it('keeps the starting render from regressing while the owner-DM terminal record is authoritative but unconfirmed', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const turnId = 'om_personal_delivery_before_patch';
+    armPersonalTurn(ds, 'native-group', turnId);
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    ds.lastScreenStatus = 'idle';
+
+    // The daemon records the authoritative terminal outcome synchronously; the
+    // detached card PATCH (or its retry) may still be in flight when a metadata
+    // flush rebuilds the card.
+    ds.personalOwnerDmDelivery = {
+      turnId,
+      status: 'delivered',
+      ownerOpenId: OWNER,
+      cardId: ds.streamCardId,
+    };
+    expect(cachedStreamingCardStatus(ds)).toBe('idle');
+    const cardJson = buildStreamingCardJson(ds);
+    expect(cardJson).toContain('已以本人身份回复');
+    expect(cardJson).not.toContain('启动中');
+  });
+
+  it('does not apply owner-DM delivery status to a card other than the receipt card', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const turnId = 'om_personal_delivery_other_card';
+    armPersonalTurn(ds, 'native-group', turnId);
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    ds.lastScreenStatus = 'idle';
+    ds.personalOwnerDmDelivery = {
+      turnId,
+      status: 'delivered',
+      ownerOpenId: OWNER,
+      cardId: 'om_replaced_owner_card',
+    };
+    expect(cachedStreamingCardStatus(ds)).toBe('starting');
+    expect(buildStreamingCardJson(ds)).toContain('启动中');
+  });
+
+  it('ignores a stale delivery when an explicit older turnId drives the status resolution', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const worker = createFakeWorker();
+    ds.worker = worker as any;
+    setupWorkerHandlers(ds, worker as any, undefined, 1);
+    const turnId = 'om_personal_stale_explicit_turn';
+    armPersonalTurn(ds, 'native-group', turnId);
+
+    await expect(postTurnStartingCard(ds, sessionReply, turnId)).resolves.toBe(true);
+    const cardId = ds.streamCardId!;
+    ds.lastScreenStatus = 'idle';
+    ds.personalOwnerDmDelivery = {
+      turnId,
+      status: 'delivered',
+      ownerOpenId: OWNER,
+      cardId,
+    };
+    // A newer turn has advanced the live turn slot; an old-turn frame (e.g. a
+    // Codex thinking update) must not relabel the current card as idle.
+    ds.currentTurnId = 'om_newer_live_turn';
+    scheduleCardPatch(ds, buildStreamingCardJson(ds), turnId);
+    await flush();
+    expect(sim.patches.at(-1)!.messageId).toBe(cardId);
+    expect(cachedStreamingCardStatus(ds)).toBe('starting');
+  });
+
   it('closes the owner card with a concise final delivery failure', async () => {
     enablePersonalCards();
     const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
@@ -624,6 +750,45 @@ describe('streaming status card idempotent UUID (real worker-pool + daemon sessi
     expect(sim.byId.get(newCard)?.content).not.toContain('已以本人身份回复');
     expect(ds.session.replyTargets![oldTurn]!.ownerDmCardSettlement).toBeUndefined();
     expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
+  it('does not let a late detached old-turn settlement repaint the new live card via a metadata flush', async () => {
+    enablePersonalCards();
+    const ds = makeDs({ scope: 'chat', rootMessageId: CHAT });
+    const oldTurn = 'om_personal_old_settlement_isolated';
+    armPersonalTurn(ds, 'native-group', oldTurn);
+    ds.session.replyTargets![oldTurn]!.substituteOwnerPolicy!.ownerDmCard!.questionSummary = 'OLD ISOLATED QUESTION';
+    beginNewTurn(ds, 'OLD ISOLATED TITLE', oldTurn);
+    await flush();
+    const oldCard = ds.streamCardId!;
+
+    const newTurn = 'om_personal_new_live_card';
+    beginReplyTargetTurn(ds, undefined, newTurn, undefined, {
+      substitute: true,
+      substituteReplyAsOwner: true,
+      substituteOwnerPolicy: personalPolicy('native-group', newTurn),
+      sourceMessageId: newTurn,
+    });
+    ds.session.replyTargets![newTurn]!.substituteOwnerPolicy!.ownerDmCard!.questionSummary = 'NEW LIVE QUESTION';
+    mocks.delete.mockImplementation(async () => { throw new Error('delete unavailable'); });
+    beginNewTurn(ds, 'NEW LIVE TITLE', newTurn);
+    await flush();
+    const newCard = ds.streamCardId!;
+    expect(newCard).not.toBe(oldCard);
+
+    markPersonalSubstituteOwnerDmDelivery(ds, oldTurn, 'delivered');
+    await flush();
+
+    // The old detached write must not advance the new live card's tracked
+    // status or leak the old owner-delivery label into its rebuild.
+    scheduleCardPatch(ds, buildStreamingCardJson(ds), newTurn);
+    await flush();
+    const newCardPatches = sim.patches.filter(patch => patch.messageId === newCard);
+    expect(newCardPatches.length).toBeGreaterThan(0);
+    const latestNewPatch = newCardPatches.at(-1)!;
+    expect(latestNewPatch.content).not.toContain('已以本人身份回复');
+    expect(latestNewPatch.content).not.toContain('OLD ISOLATED QUESTION');
+    expect(ds.streamCardId).toBe(newCard);
   });
 
   it('restores an unacked old settlement after a newer publication replaces the current proof', async () => {
