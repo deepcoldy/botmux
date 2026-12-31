@@ -29,6 +29,7 @@ import {
   reconcileIdempotencyLeasesOnBoot,
 } from '../src/core/trigger-session.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { isUnfollowedOpeningRoutePreparing, trackOpeningRoute } from '../src/core/opening-route.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import * as processIdentity from '../src/utils/process-identity.js';
 import type { NativeStatusRelayWitness } from '../src/types.js';
@@ -376,6 +377,67 @@ it('converges only the failed deferred turn without harming a sibling live turn 
   workerPool.__testOnly_deliverFinalOutput(ds, { type: 'final_output', content: 'SIBLING_DONE', lastUuid: triggerB, turnId: triggerB }, 'test', 0);
   expect(await poll(sessionId, triggerB)).toMatchObject({
     status: 200, body: { state: 'completed', triggerId: triggerB, output: { content: 'SIBLING_DONE' } },
+  });
+});
+
+it('session replacement cannot reuse stale preparation authority for a sibling trigger', async () => {
+  const { post, registry } = await startFixture();
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  vi.spyOn(workerBudget, 'checkWorkerAdmission').mockReturnValue(memoryAvailable(8192));
+  const original = await post('replacement-owner-original');
+  const originalId = original.body.target.sessionId as string;
+  const ds = workerPool.findActiveBySessionId(originalId)!;
+  ds.worker?.kill();
+  ds.worker = null;
+
+  // Build the old preparation marker through the real route API, then replace
+  // the Session on the same owner object as same-anchor replacement does.
+  const oldRoute = trackOpeningRoute(ds);
+  const oldOptions: workerPool.ForkWorkerOptions = {};
+  ds.initialStartPending = true;
+  oldRoute.fork(options => {
+    options.onAdmission?.('deferred');
+    return true;
+  }, oldOptions);
+  oldRoute.release();
+  expect(isUnfollowedOpeningRoutePreparing(ds)).toBe(true);
+
+  const oldSession = ds.session;
+  sessionStore.closeSession(oldSession.sessionId);
+  const replacement = sessionStore.createSession(
+    oldSession.chatId,
+    oldSession.rootMessageId,
+    'replacement opening',
+    oldSession.chatType,
+  );
+  replacement.larkAppId = app;
+  replacement.scope = oldSession.scope;
+  sessionStore.updateSession(replacement);
+  ds.session = replacement;
+  ds.hasHistory = false;
+  ds.pendingRepo = false;
+  ds.worktreeCreating = false;
+  ds.pendingPrompt = 'REPLACEMENT_OPENING';
+  ds.pendingPromptEnqueuedAt = Date.now();
+  ds.initialStartPending = true;
+  registry.set(activeSessionKey(ds), ds);
+  oldOptions.onAdmission?.('accepted');
+
+  const replacementRoute = trackOpeningRoute(ds);
+  expect(() => replacementRoute.fork(() => { throw new Error('replacement generic pre-accept'); }))
+    .toThrow('replacement generic pre-accept');
+  const sibling = await post('replacement-owner-sibling', replacement.sessionId);
+  expect({
+    stale: isUnfollowedOpeningRoutePreparing(ds),
+    ok: sibling.body.ok,
+    errorCode: sibling.body.errorCode,
+    spawnCalls: spawn.mock.calls.length,
+  }).toEqual({
+    stale: false,
+    ok: false,
+    errorCode: 'session_not_runnable',
+    spawnCalls: 1,
   });
 });
 

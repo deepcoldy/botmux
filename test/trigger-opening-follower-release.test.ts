@@ -113,6 +113,7 @@ import { executeScheduledTask } from '../src/core/session-manager.js';
 import { __testOnly_resetSessionTurnQueues } from '../src/core/session-turn-queue.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import {
   handleQueuedActivationSubmittedAck,
   initWorkerPool,
@@ -331,6 +332,11 @@ describe('messages that arrive before a new session has forked its opening', () 
     ['internal trigger, stable turn id', () => trigger(undefined, {}, { stableTurnId: 'stable_1' })],
     ['scheduled task', runScheduledTask],
   ];
+  const humanOpening: [string, () => Promise<unknown>] = [
+    'human message',
+    () => handleNewTopic(humanMessage('om_opening', 'OPENING'), chatCtx('om_opening')),
+  ];
+  const preparationOpenings = [humanOpening, ...openings] as const;
 
   it('control: an opening sent by a person hands its followers over', async () => {
     const ds = await runFollowers(() =>
@@ -349,12 +355,11 @@ describe('messages that arrive before a new session has forked its opening', () 
   });
 
   describe.each(holds)('an opening that is %s', (_hold, holdStart) => {
-    it.each(openings)('%s: keeps its followers behind it until it starts', async (_name, startOpening) => {
+    it.each(preparationOpenings)('%s: keeps existing followers behind it until it starts', async (_name, startOpening) => {
       const { ds, opening } = await openWithFollower(startOpening);
       const letStart = holdStart();
       mayFork.resolve();
       await opening;
-      await settle();
       // The fork was accepted but no worker exists yet. Promoting a follower now
       // would give its activation token to the opening, whose ACK would then
       // settle a message the CLI never received.
@@ -374,6 +379,113 @@ describe('messages that arrive before a new session has forked its opening', () 
       expect(ds.session.queuedActivationTail).toBeUndefined();
       expect(ds.initialStartPending).toBe(false);
     });
+
+    it.each(preparationOpenings)('%s: keeps the first later follower behind it until it starts', async (_name, startOpening) => {
+      const opening = startOpening();
+      await reserved.promise;
+      const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+      const letStart = holdStart();
+      mayFork.resolve();
+      await opening;
+
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+      expect(ds.session.queuedActivationPending).toBeFalsy();
+      await say('om_while_held', 'WHILE_HELD');
+      expect(ds.initialStartPending).toBe(true);
+      expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_while_held']);
+      letStart();
+      await settleDeferredFollowers(ds, 1);
+
+      expect(mocks.spawnWorker).toHaveBeenCalledTimes(1);
+      const init = received.find(message => message.type === 'init');
+      expect(JSON.stringify(init)).toContain('OPENING');
+      expect(init.queuedActivationToken).toBeUndefined();
+      expect(deliveredTurns()).toEqual(['om_while_held']);
+      expect(ds.session.queuedActivationTail).toBeUndefined();
+      expect(ds.initialStartPending).toBe(false);
+    });
+  });
+
+  it.each([
+    ['human message', humanOpening[1]],
+    ['HTTP trigger', () => trigger()],
+    ['scheduled task', runScheduledTask],
+  ])('a %s generic pre-accept failure retains its opening ahead of followers for retry', async (_name, startOpening) => {
+    const { ds, opening } = await openWithFollower(startOpening);
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('spawn failed before accept'); });
+    mayFork.resolve();
+    await expect(opening).rejects.toThrow('spawn failed before accept');
+
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toContain('OPENING');
+    expect(mocks.spawnWorker).toHaveBeenCalledTimes(1);
+    await say('om_later', 'LATER');
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId))
+      .toEqual(['om_in_window', 'om_later']);
+    expect(deliveredTurns()).toEqual([]);
+  });
+
+  it('a retained scheduled opening hands its old followers to the real staged retry', async () => {
+    const runRetryableScheduledTask = () => executeScheduledTask({
+      id: 'task_1', name: 'nightly', prompt: 'OPENING', enabled: true,
+      schedule: '0 0 * * *', parsed: { kind: 'cron', expr: '0 0 * * *', display: 'nightly' },
+      larkAppId: APP, chatId: CHAT, chatType: 'group', scope: 'chat', workingDir: '/tmp',
+      createdAt: new Date().toISOString(),
+    } as unknown as ScheduledTask, activeSessions, () => {}, undefined, {
+      runId: 'run_retry_after_preaccept_throw',
+      turnId: 'schedule_retry_turn',
+      onBeforeDispatch: async () => { await holdBeforeFork(); },
+    });
+    const { ds, opening } = await openWithFollower(runRetryableScheduledTask);
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new Error('spawn failed before accept'); });
+    mayFork.resolve();
+    await expect(opening).rejects.toThrow('spawn failed before accept');
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_in_window']);
+
+    await runRetryableScheduledTask();
+    expect(mocks.spawnWorker).toHaveBeenCalledTimes(2);
+    await say('om_later', 'LATER');
+    await settleDeferredFollowers(ds, 2);
+
+    expect(received.filter(message => message.type === 'init').map(message => message.turnId))
+      .toEqual(['schedule_retry_turn']);
+    expect(deliveredTurns()).toEqual(['om_in_window', 'om_later']);
+    expect(ds.session.queuedActivationTail).toBeUndefined();
+    expect(ds.initialStartPending).toBe(false);
+  });
+
+  it('a human opening refused for a missing directory stays staged for directory recovery', async () => {
+    const { ds, opening } = await openWithFollower(humanOpening[1]);
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new MissingWorkingDirError('/tmp'); });
+    mayFork.resolve();
+    await expect(opening).rejects.toBeInstanceOf(MissingWorkingDirError);
+
+    expect(ds.initialStartPending).toBe(true);
+    expect(ds.pendingPrompt).toContain('OPENING');
+    await say('om_later', 'LATER');
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId))
+      .toEqual(['om_in_window', 'om_later']);
+    expect(deliveredTurns()).toEqual([]);
+  });
+
+  it.each(openings)('%s: a missing-directory refusal cannot be overtaken by a newer message', async (_name, startOpening) => {
+    const { ds, opening } = await openWithFollower(startOpening);
+    mocks.spawnWorker.mockImplementationOnce(() => {
+      throw new MissingWorkingDirError('/tmp');
+    });
+    mayFork.resolve();
+    // Fire-and-forget paths reject; wait/async trigger APIs resolve their
+    // existing terminal response instead. Both must preserve follower FIFO.
+    await opening.catch(() => {});
+    expect(mocks.spawnWorker).toHaveBeenCalledTimes(1);
+
+    await say('om_later', 'LATER');
+    await settleDeferredFollowers(ds, 1);
+
+    expect(received.find(message => message.type === 'init')?.turnId).toBe('om_in_window');
+    expect(deliveredTurns()).toEqual(['om_later']);
+    expect(ds.session.queuedActivationTail).toBeUndefined();
+    expect(ds.initialStartPending).toBe(false);
   });
 
   /** The opening is gone: the next message starts the CLI with the first

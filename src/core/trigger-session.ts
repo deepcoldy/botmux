@@ -53,7 +53,8 @@ import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
 import { noteIdleAutoCompactTurnStarted } from './idle-auto-compact.js';
 import { noteTriggerForkTurnStarted, observeForkAdmission } from './refork-turn-start.js';
-import { trackOpeningRoute } from './opening-route.js';
+import { isUnfollowedOpeningRoutePreparing, trackOpeningRoute } from './opening-route.js';
+import { isTerminalMissingWorkingDirError } from './working-dir-recovery.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
@@ -80,7 +81,7 @@ import { logger } from '../utils/logger.js';
 import type { CliTurnPayload, LarkAttachment } from '../types.js';
 import { runDetachedBotTurnMutation, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
-import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
+import { protectedSessionMutationReasons } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { resolveGroupAwareDefaultSettings } from './session-model.js';
@@ -2166,6 +2167,14 @@ async function dispatchSessionTurn(
         };
       }
       const live = !!target.worker && !target.worker.killed;
+      // A fresh HTTP-async opening historically lets sibling triggers compete
+      // for its virtual session while its own fork is deferred. The route
+      // exports the exact case that used to open the gate: preparation with no
+      // ACK owner or followers. Real Lark openings never take this bypass.
+      const httpOpeningPreparing = isHttpVirtualSession(target.chatId)
+        && isUnfollowedOpeningRoutePreparing(target);
+      const hasProtectedOwnershipOutsideOpening = protectedSessionMutationReasons(target)
+        .some(reason => reason !== 'initial_start');
       // A named co-manager turn is a named-person input too: it must hit the
       // same pre-dispatch rejection while activation is pending instead of
       // being durably admitted into the activation tail (which would later
@@ -2175,9 +2184,9 @@ async function dispatchSessionTurn(
       if ((owner || namedDashboardOperatorOpenId) && hasQueuedActivationAdmissionGate(target)) {
         return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'wait for the session activation to complete before sending as a named person' };
       }
-      if (!live && (target.pendingRepo || target.initialStartPending
+      if (!live && (target.pendingRepo || (target.initialStartPending && !httpOpeningPreparing)
         || target.worktreeCreating || target.session.queued
-        || hasProtectedSessionMutationOwnership(target))) {
+        || hasProtectedOwnershipOutsideOpening)) {
         const state = target.pendingRepo
           ? 'pending_repo'
           : target.initialStartPending
@@ -3307,6 +3316,21 @@ async function dispatchSessionTurn(
     newDs.pendingCodexAppMessageContext = undefined;
     openingRoute.release();
   };
+  const forkFreshOpening = (
+    start: (options: ForkWorkerOptions) => boolean,
+    options?: ForkWorkerOptions,
+  ): boolean => {
+    try {
+      return openingRoute.fork(start, options);
+    } catch (err) {
+      // A generic pre-accept throw deliberately retains the original opening
+      // and its route for the existing retry contract. A missing directory is
+      // terminal for this trigger fire: discard that opening, but let the route
+      // hand older followers to recovery before any newer message can pass.
+      if (isTerminalMissingWorkingDirError(err)) releaseInitialReservation();
+      throw err;
+    }
+  };
 
   // Idempotency claim (fresh async virtual only — validator guarantees this is
   // the asyncReturnSessionId branch). Bind key → this session as a `reserved`
@@ -3393,7 +3417,7 @@ async function dispatchSessionTurn(
         try {
           const dispatchAttempt = prepareStableDispatch(newDs, true);
           armFinalOutputSuppression(newDs, dispatchAttempt);
-          openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
+          forkFreshOpening(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
             ? triggerId
             : { turnId: triggerId, dispatchAttempt }, options));
           releaseInitialReservation();
@@ -3530,7 +3554,7 @@ async function dispatchSessionTurn(
             if (value === 'rejected') admission.options.onDeferredLaunchFailed?.(triggerId);
           },
         } : admission.options;
-        const accepted = openingRoute.fork(
+        const accepted = forkFreshOpening(
           observed => forkWorker(newDs, promptInput, forkArg, observed), options);
         if (nativeSchedule && !accepted) admission.options.onDeferredLaunchFailed?.(triggerId);
       };
@@ -3578,7 +3602,12 @@ async function dispatchSessionTurn(
         }
       }
       withdrawSharedTopicSeed();
-      try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
+      // MissingWorkingDirError is a proved pre-accept refusal, not an unknown
+      // dispatch. forkFreshOpening has abandoned only this trigger's opening;
+      // keep the session alive so its older followers can recover in FIFO order.
+      if (!isTerminalMissingWorkingDirError(err)) {
+        try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
+      }
       if (idempotencyKey && !terminalDurable) {
         return {
           ok: false, errorCode: 'trigger_failed',
@@ -3609,7 +3638,7 @@ async function dispatchSessionTurn(
     if (stableTurnId) {
       const dispatchAttempt = prepareStableDispatch(newDs, true);
       armFinalOutputSuppression(newDs, dispatchAttempt);
-      openingRoute.fork(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
+      forkFreshOpening(options => forkWorker(newDs, promptInput, dispatchAttempt === undefined
         ? triggerId
         : { turnId: triggerId, dispatchAttempt }, options));
       releaseInitialReservation();
@@ -3617,11 +3646,11 @@ async function dispatchSessionTurn(
     else if (loudTurnId) {
       prepareTriggerPresentation(newDs, true);
       armLoudFinalSuppression(newDs);
-      openingRoute.fork(options => forkWorker(newDs, promptInput, loudTurnId, options));
+      forkFreshOpening(options => forkWorker(newDs, promptInput, loudTurnId, options));
       releaseInitialReservation();
     }
     else {
-      openingRoute.fork(options => forkWorker(newDs, promptInput, triggerId, options));
+      forkFreshOpening(options => forkWorker(newDs, promptInput, triggerId, options));
       releaseInitialReservation();
     }
   } catch (err) {

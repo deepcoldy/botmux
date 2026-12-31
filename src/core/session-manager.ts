@@ -62,7 +62,7 @@ import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
-import { trackOpeningRoute } from './opening-route.js';
+import { trackOpeningRoute, type OpeningRoute } from './opening-route.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -7578,12 +7578,19 @@ function snapshotScheduledInput(ds: DaemonSession): () => void {
   return () => { restoreLive(); restoreRow(); };
 }
 
-async function releaseStartRefusedForMissingDir(ds: DaemonSession, err: unknown): Promise<void> {
+async function releaseStartRefusedForMissingDir(
+  ds: DaemonSession,
+  err: unknown,
+  openingRoute: OpeningRoute,
+): Promise<void> {
   const { MissingWorkingDirError } = await import('./working-dir-recovery.js');
   if (!(err instanceof MissingWorkingDirError)) return;
-  ds.initialStartPending = false;
   ds.pendingPrompt = undefined;
   ds.pendingPromptEnqueuedAt = undefined;
+  // The route, not this recovery branch, owns the gate. With older followers
+  // it stays closed until their durable hand-off; clearing it here would let
+  // a newer message become the next opening and reverse arrival order.
+  openingRoute.release();
 }
 
 export async function executeScheduledTask(
@@ -7891,6 +7898,7 @@ export async function executeScheduledTask(
         // restores progress feedback (and an automatic retry keeps it hidden).
         applyProgressPolicy(staged.session);
         sessionStore.updateSession(staged.session);
+        const openingRoute = trackOpeningRoute(staged);
         try {
           if (!(await persistDispatch(staged))) {
             if (activeSessions.get(stagedKey) === staged) activeSessions.delete(stagedKey);
@@ -7930,14 +7938,15 @@ export async function executeScheduledTask(
           };
           const stagedPrompt = staged.scheduledStagedInput ?? rebuildStagedInput();
           refreshCliVersion(bot.config);
-          forkWorker(staged, stagedPrompt, scheduledTurnId);
+          openingRoute.fork(options => forkWorker(staged, stagedPrompt, scheduledTurnId, options));
         } catch (err) {
           if (silent) disarmSilentScheduledTurn(staged, scheduledTurnId);
+          await releaseStartRefusedForMissingDir(staged, err, openingRoute);
           throw err;
         }
-        staged.initialStartPending = false;
         staged.pendingPrompt = undefined;
         staged.pendingPromptEnqueuedAt = undefined;
+        openingRoute.release();
         logger.info(
           `[scheduler] Task "${task.name}" (${task.id}) resumed staged session `
           + `${staged.session.sessionId} after refused admission`,
@@ -8706,7 +8715,7 @@ export async function executeScheduledTask(
       if (openingRoute.fork(options => forkWorker(ds, prompt, scheduledTurnId, options))) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
-      await releaseStartRefusedForMissingDir(ds, err);
+      await releaseStartRefusedForMissingDir(ds, err, openingRoute);
       throw err;
     }
     ds.pendingPrompt = undefined;
@@ -9094,16 +9103,17 @@ export async function deliverOwnerBatchTurn(
       });
     rememberLastCliInput(ds, input.prompt, prompt, turnId);
     if (input.silent) armSilentScheduledTurn(ds, turnId);
+    const openingRoute = trackOpeningRoute(ds);
     try {
-      forkWorker(ds, prompt, turnId);
+      openingRoute.fork(options => forkWorker(ds, prompt, turnId, options));
     } catch (err) {
       if (input.silent) disarmSilentScheduledTurn(ds, turnId);
-      await releaseStartRefusedForMissingDir(ds, err);
+      await releaseStartRefusedForMissingDir(ds, err, openingRoute);
       throw err;
     }
-    ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
     ds.pendingPromptEnqueuedAt = undefined;
+    openingRoute.release();
     noteSuperAgentTurnAccepted(ds, turnId);
     logger.info(`[decision-board] Batch turn ${turnId} spawned steward session ${session.sessionId} (anchor ${anchor})`);
     return { sessionId: session.sessionId, created: true };
@@ -9257,15 +9267,16 @@ export async function deliverWorkflowNodeTurn(
         workflowNodeSession: true,
       });
     rememberLastCliInput(ds, input.prompt, prompt, turnId);
+    const openingRoute = trackOpeningRoute(ds);
     try {
-      forkWorker(ds, prompt, turnId);
+      openingRoute.fork(options => forkWorker(ds, prompt, turnId, options));
     } catch (err) {
-      await releaseStartRefusedForMissingDir(ds, err);
+      await releaseStartRefusedForMissingDir(ds, err, openingRoute);
       throw err;
     }
-    ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
     ds.pendingPromptEnqueuedAt = undefined;
+    openingRoute.release();
     logger.info(`[workflow] node turn ${turnId} spawned session ${session.sessionId} (topic ${anchor})`);
     return { sessionId: session.sessionId };
   });

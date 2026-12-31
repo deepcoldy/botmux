@@ -318,7 +318,7 @@ beforeEach(() => {
   mocks.offerResourceDownloadAuthorization.mockResolvedValue('delivered');
   mocks.resolveUserToken.mockResolvedValue(null);
   mocks.resolveUserTokenWithScopes.mockResolvedValue(null);
-  mocks.forkWorker.mockImplementation((ds: any, input: unknown, opts?: any) => {
+  mocks.forkWorker.mockImplementation((ds: any, input: unknown, opts?: any, admissionOpts?: any) => {
     const worker = new EventEmitter() as any;
     worker.killed = false;
     worker.send = vi.fn();
@@ -342,6 +342,7 @@ beforeEach(() => {
     } catch { /* test bot not registered */ }
     ds.initialStartPending = false;
     forkedInputs.push({ ds, input });
+    admissionOpts?.onAdmission?.('accepted');
     return true;
   });
   mocks.sendWorkerInput.mockImplementation((ds: any, input: unknown) => {

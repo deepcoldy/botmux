@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
+import { isUnfollowedOpeningRoutePreparing, setOpeningFollowerHandOver, trackOpeningRoute } from '../src/core/opening-route.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ForkWorkerOptions } from '../src/core/worker-pool.js';
 
@@ -81,10 +81,14 @@ describe('trackOpeningRoute', () => {
     expect(handOver).not.toHaveBeenCalled();
   });
 
-  it('does not touch a route it already opened when a deferred start ends late', () => {
+  it('ignores a duplicate final admission after another opening claims the route', () => {
     const ds = openingSession();
     const options = startingOpening(ds);
+    // Even with no follower yet, asynchronous preparation owns the route.
+    expect(ds.initialStartPending).toBe(true);
+    options.onAdmission!('accepted');
     expect(ds.initialStartPending).toBe(false);
+
     ds.initialStartPending = true; // another opening claimed the route meanwhile
     options.onAdmission!('accepted');
     expect(ds.initialStartPending).toBe(true);
@@ -104,6 +108,30 @@ describe('trackOpeningRoute', () => {
     replaced.session = { ...replaced.session, sessionId: 'sess-next' };
     replacedOptions.onAdmission!('accepted');
     expect(handOver).not.toHaveBeenCalled();
+  });
+
+  it('revokes unfollowed preparation authority when an old session is replaced', () => {
+    const ds = openingSession();
+    const oldRoute = trackOpeningRoute(ds);
+    const options: ForkWorkerOptions = {};
+    oldRoute.fork(observed => {
+      observed.onAdmission!('deferred');
+      return true;
+    }, options);
+    oldRoute.release();
+    expect(isUnfollowedOpeningRoutePreparing(ds)).toBe(true);
+
+    ds.session = { ...ds.session, sessionId: 'sess-replacement' };
+    ds.initialStartPending = true;
+    options.onAdmission!('accepted');
+    expect(ds.initialStartPending).toBe(true);
+    expect(isUnfollowedOpeningRoutePreparing(ds)).toBe(false);
+
+    const replacementRoute = trackOpeningRoute(ds);
+    expect(() => replacementRoute.fork(() => { throw new Error('replacement pre-accept failure'); }))
+      .toThrow('replacement pre-accept failure');
+    expect(isUnfollowedOpeningRoutePreparing(ds)).toBe(false);
+    expect(ds.initialStartPending).toBe(true);
   });
 
   it('keeps reporting to an admission callback the caller installed', () => {

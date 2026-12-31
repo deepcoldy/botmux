@@ -1131,7 +1131,7 @@ import {
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
 import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
-import { setOpeningFollowerHandOver } from './core/opening-route.js';
+import { setOpeningFollowerHandOver, trackOpeningRoute } from './core/opening-route.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -31978,8 +31978,9 @@ function forkReservedInitialSession(
       if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
     });
   }
+  const openingRoute = trackOpeningRoute(ds);
   try {
-    accepted = forkWorker(ds, input, turnId ? {
+    accepted = openingRoute.fork(options => forkWorker(ds, input, turnId ? {
       turnId,
       trustedCaller,
       ...(ds.session.xpiSharedCwdAdmissionGroupId
@@ -32003,7 +32004,7 @@ function forkReservedInitialSession(
             },
           }
         : {}),
-    } : false, admissionOpts);
+    } : false, options), admissionOpts);
   } catch (error) {
     if (turnId) rollbackXpiSharedCwdAdmission(ds, admission, turnId);
     throw error;
@@ -32055,23 +32056,10 @@ function forkReservedInitialSession(
   // still set. forkWorker materializes the exact opening as a tokened
   // activation journal before returning; keep the route gate until the
   // adapter-level ACK so a live-worker follower cannot bypass its FIFO tail.
-  const waitsForQueuedAck = ds.session.queuedActivationPending === true;
-  ds.initialStartPending = waitsForQueuedAck
-    || (ds.session.queuedActivationTail?.length ?? 0) > 0
-    || hasPendingSessionTurns(ds.session.sessionId);
+  // The shared opening route also keeps untokened deferred/DNS starts closed
+  // until their final admission, then hands over every older follower.
   clearInitialStartBuffers(ds);
-  if (!waitsForQueuedAck && ds.initialStartPending) {
-    // A follower may still be building its prompt behind this opening. The
-    // release is queued behind it, so the handoff sees every admitted entry.
-    void releaseQueuedActivationReservation(ds).then(released => {
-      if (!released) scheduleQueuedActivationTailReleaseRetry(ds);
-    }, err => {
-      logger.error(
-        `[${ds.session.sessionId.slice(0, 8)}] Failed to release the opening route after fork: `
-        + `${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
-  }
+  openingRoute.release();
   return true;
 }
 
