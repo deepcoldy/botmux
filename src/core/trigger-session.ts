@@ -3151,14 +3151,16 @@ async function dispatchSessionTurn(
       sessionStore.closeSession(session.sessionId);
     });
   };
-  const clearUnstartedSharedReplyState = (): void => {
+  const clearUnstartedSharedReplyState = (preserveSharedSeed: boolean): void => {
     disarmLoudFinalSuppression(newDs);
     discardTriggerStreamingCard(newDs, triggerId);
-    rollbackNewSharedReplyState?.();
+    if (!preserveSharedSeed) rollbackNewSharedReplyState?.();
   };
-  const abortUnstartedNewSharedSession = async (): Promise<void> => {
-    clearUnstartedSharedReplyState();
-    withdrawSharedTopicSeed();
+  const abortUnstartedNewSharedSession = async (
+    { preserveSharedSeed = false }: { preserveSharedSeed?: boolean } = {},
+  ): Promise<void> => {
+    clearUnstartedSharedReplyState(preserveSharedSeed);
+    if (!preserveSharedSeed) withdrawSharedTopicSeed();
     await retireUnstartedReservation();
   };
   const handleLostFirstOwnerReservation = (): TriggerResponse => {
@@ -3437,6 +3439,7 @@ async function dispatchSessionTurn(
 
   if (req.options?.waitForFinalOutput) {
     let waitDispatchThrew = false;
+    let waitDispatchError: unknown;
     const waitResult = await waitForSessionFinalOutput(
       newDs,
       triggerId,
@@ -3459,6 +3462,7 @@ async function dispatchSessionTurn(
           releaseInitialReservation();
         } catch (err) {
           waitDispatchThrew = true;
+          waitDispatchError = err;
           throw err;
         }
       },
@@ -3466,7 +3470,9 @@ async function dispatchSessionTurn(
       internal?.onLateFailure,
     );
     if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
-      await abortUnstartedNewSharedSession();
+      await abortUnstartedNewSharedSession({
+        preserveSharedSeed: isTerminalMissingWorkingDirError(waitDispatchError),
+      });
     }
     return waitResult;
   }
@@ -3646,14 +3652,18 @@ async function dispatchSessionTurn(
         }
         logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — terminal stays pending for retry/reconcile: ${(e as Error).message}`);
       }
-      // Retaining the session for followers does not retain the withdrawn
-      // seed's reply route, streaming card, or final-output suppression.
-      if (isTerminalMissingWorkingDirError(err)) clearUnstartedSharedReplyState();
-      withdrawSharedTopicSeed();
+      const terminalMissingDir = isTerminalMissingWorkingDirError(err);
       // MissingWorkingDirError is a proved pre-accept refusal, not an unknown
       // dispatch. forkFreshOpening has abandoned only this trigger's opening;
       // keep the session alive so its older followers can recover in FIFO order.
-      if (!isTerminalMissingWorkingDirError(err)) {
+      // Those followers may already use the shared seed as their reply root, so
+      // retaining the session also requires retaining that seed and its state.
+      if (terminalMissingDir) {
+        if (sharedTopicRootId || rollbackNewSharedReplyState) {
+          await abortUnstartedNewSharedSession({ preserveSharedSeed: true });
+        }
+      } else {
+        withdrawSharedTopicSeed();
         try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
       }
       if (!terminalDurable) {
@@ -3703,7 +3713,9 @@ async function dispatchSessionTurn(
     }
   } catch (err) {
     if (sharedTopicRootId || rollbackNewSharedReplyState) {
-      await abortUnstartedNewSharedSession();
+      await abortUnstartedNewSharedSession({
+        preserveSharedSeed: isTerminalMissingWorkingDirError(err),
+      });
     }
     throw err;
   }
