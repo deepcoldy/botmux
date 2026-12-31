@@ -2361,6 +2361,27 @@ export async function openThreadForMessage(
   await scrollThreadToBottom(agent);
 }
 
+/**
+ * Assert a topic opened by the native message-toolbar fallback is rendered in
+ * the wide main content area. `openNativeTopicForMessage` only proves that a
+ * 「话题」 panel exists; it can be a narrow sidebar, while the Codex
+ * scroll/response waits below operate on the wide area and silently target the
+ * background conversation otherwise. Reuse the same geometry clause as
+ * `openThreadForMessage`'s postcondition, without requiring bot content that
+ * may still be rendering immediately after send.
+ */
+export async function confirmTopicInMainArea(
+  agent: PlaywrightAgent,
+  tag: string,
+  timeoutMs = 35_000,
+): Promise<void> {
+  await agent.aiWaitFor(
+    `页面右侧主内容区（宽版，占据页面大部分空间，不是中间那一条窄的话题列表或侧栏）已经打开正文以"${tag}"开头的测试话题，` +
+      '宽版区域内可见这条我刚发出的消息；如果只有窄侧栏或话题面板，不算已打开',
+    { timeoutMs, checkIntervalMs: 2_000 },
+  );
+}
+
 export async function clickDirectStartIfPresent(
   agent: PlaywrightAgent,
   page?: Page,

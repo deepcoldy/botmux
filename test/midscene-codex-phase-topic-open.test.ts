@@ -19,7 +19,12 @@ vi.mock('./e2e-browser/e2e-video.js', () => ({
 }));
 
 vi.mock('./e2e-browser/feishu-session.js', () => ({
-  openFeishuSession: vi.fn(async () => ({ browser: {}, context: {}, page: {}, agent: {} })),
+  openFeishuSession: vi.fn(async () => ({
+    browser: {},
+    context: {},
+    page: {},
+    agent: { aiWaitFor: vi.fn(async () => undefined) },
+  })),
   releaseFeishuSession: vi.fn(async () => {}),
 }));
 

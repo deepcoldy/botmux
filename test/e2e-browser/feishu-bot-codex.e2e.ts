@@ -41,6 +41,9 @@ export function registerMidsceneSuites(): void {
 
       await scrollThreadToBottom(agent);
       await waitForCodexSideResponse(agent, { marker, timeoutMs: 180_000 });
-    }, 420_000);
+      // List open can spend its full 120s before the native fallback, whose
+      // own retry/confirm budget plus direct-start (90s) and reply (180s) waits
+      // can exceed the old 420s ceiling. Match the factory Codex case budget.
+    }, 600_000);
   });
 }

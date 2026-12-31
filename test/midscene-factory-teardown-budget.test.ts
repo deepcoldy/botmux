@@ -56,6 +56,7 @@ vi.mock('playwright', () => ({ chromium: {
 vi.mock('@midscene/web/playwright', () => ({
   PlaywrightAgent: class {
     destroy = vi.fn(async () => { await delay(fake.timings.destroy); });
+    aiWaitFor = vi.fn(async () => undefined);
     _prepareForTestRunner() {}
     addDumpUpdateListener() { return () => {}; }
     constructor() { fake.agents.push(this); }
