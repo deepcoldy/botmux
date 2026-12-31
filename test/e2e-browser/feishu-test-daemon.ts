@@ -13,6 +13,8 @@ export interface FeishuTestDaemonDeps {
   daemons(): OnlineDaemonInfo[];
   configs(): BotConfig[];
   fetch(port: number, path: string, init: RequestInit): Promise<Response>;
+  /** Injectable retry delay for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 const defaultDeps: FeishuTestDaemonDeps = {
@@ -97,34 +99,82 @@ function isActiveSessionRow(row: any): boolean {
 }
 
 /**
+ * Retry window for the initial tag→session resolution. `startTopic` already
+ * waited for the probe's own reply, so the row exists; this only absorbs a
+ * transient daemon 503 (e.g. durable-list primary unavailable) or list
+ * propagation before `/status` is typed. The `/status` wait keeps its own
+ * 60s budget and reopen path.
+ */
+const HISTORY_RESOLVE_ATTEMPTS = 20;
+const HISTORY_RESOLVE_INTERVAL_MS = 1_000;
+const ROOT_MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]+$/;
+
+function fallbackToDom(reason: string): undefined {
+  // Daemon history is an enhancement, never a new hard requirement: the
+  // suite also runs against externally hosted bots with no local daemon
+  // (BOTMUX_START_DAEMON unset / has_bots=false) and the DOM reader remains
+  // the original evidence path.
+  console.warn(`[e2e] authenticated thread history unavailable (${reason}); using DOM status evidence`);
+  return undefined;
+}
+
+/**
  * Authenticated, daemon-persisted evidence for a probe's current thread.
  * The initial unique tag resolves one active session and freezes its root id;
  * later reads follow only the active replacement with that same root (the
  * placeholder created by /status after /close), never another topic or a closed
  * historical session. No browser layout, focus or UUID-newness heuristic is
  * involved in proving which command/reply pair belongs to the probe.
+ *
+ * Returns `undefined` when no unique local daemon is discoverable or initial
+ * resolution exhausts its bounded retries; the caller then uses the DOM reader.
  */
 export async function threadHistoryReader(
   bot: ChatModeBot,
   rootMessage: string,
   deps: FeishuTestDaemonDeps = defaultDeps,
-): Promise<() => Promise<string>> {
+): Promise<(() => Promise<string>) | undefined> {
+  try {
+    oneDaemon(bot, deps);
+  } catch (error) {
+    return fallbackToDom(
+      `${(error as Error).message}; no uniquely matching local ${bot} daemon`,
+    );
+  }
+
   const tag = messageTag(rootMessage);
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const listSessions = async (): Promise<any[]> => {
     const body = await daemonJson(bot, '/api/sessions', {}, deps);
     return Array.isArray(body.sessions) ? body.sessions : [];
   };
-  const matches = (await listSessions()).filter((row) =>
-    [row.previewUserFullText, row.previewUserText, row.previewTaskTitle]
-      .some((value) => typeof value === 'string' && value.includes(tag)));
-  const active = matches.filter(isActiveSessionRow);
-  if (active.length !== 1) {
-    throw new Error(`Expected one active session for probe ${tag}; ambiguous ownership (${active.length})`);
+  const taggedActive = (rows: any[]): any[] => rows
+    .filter((row) =>
+      [row.previewUserFullText, row.previewUserText, row.previewTaskTitle]
+        .some((value) => typeof value === 'string' && value.includes(tag)))
+    .filter(isActiveSessionRow);
+
+  let rootMessageId: string | undefined;
+  let lastReason = 'no active session matched the probe tag';
+  for (let attempt = 1; attempt <= HISTORY_RESOLVE_ATTEMPTS; attempt++) {
+    try {
+      const active = taggedActive(await listSessions());
+      if (active.length === 1) {
+        const candidate = active[0].rootMessageId;
+        if (typeof candidate === 'string' && ROOT_MESSAGE_ID_RE.test(candidate)) {
+          rootMessageId = candidate;
+          break;
+        }
+        lastReason = 'matched session has no valid root message identity';
+      } else {
+        lastReason = `ambiguous ownership (${active.length} active matches)`;
+      }
+    } catch (error) {
+      lastReason = error instanceof Error ? error.message : String(error);
+    }
+    if (attempt < HISTORY_RESOLVE_ATTEMPTS) await sleep(HISTORY_RESOLVE_INTERVAL_MS);
   }
-  const rootMessageId = active[0].rootMessageId;
-  if (typeof rootMessageId !== 'string' || !/^om_[A-Za-z0-9_-]+$/.test(rootMessageId)) {
-    throw new Error(`Probe ${tag} has no valid root message identity`);
-  }
+  if (!rootMessageId) return fallbackToDom(`initial resolution failed: ${lastReason}`);
 
   return async () => {
     const rooted = (await listSessions()).filter((row) => row.rootMessageId === rootMessageId);

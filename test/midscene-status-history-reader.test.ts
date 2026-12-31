@@ -27,6 +27,8 @@ function depsWithSessions(sessions: any[], histories: Record<string, any[]>) {
   const deps: FeishuTestDaemonDeps = {
     daemons: () => [{ botName: 'Claude', cliId: 'claude-code', ipcPort: 1234 } as any],
     configs: () => [],
+    // Retry loop must not wait in unit tests.
+    sleep: vi.fn(async () => {}),
     fetch: vi.fn(async (_port: number, path: string) => {
       paths.push(path);
       if (path === '/api/sessions') return json({ sessions });
@@ -57,7 +59,9 @@ describe('authenticated status history evidence', () => {
       'closed-before': [{ messageId: 'om_stale', content: `/status\nSession: ${STALE}` }],
     };
     const { deps, paths } = depsWithSessions(sessions, histories);
-    const read = await threadHistoryReader('Claude', ROOT, deps);
+    const reader = await threadHistoryReader('Claude', ROOT, deps);
+    expect(reader).toBeTypeOf('function');
+    const read = reader!;
 
     await expect(read()).resolves.toBe(`/status\nSession: ${LIVE}\nStatus: 运行中\n`);
     sessions.splice(0, sessions.length, session(LIVE, 'closed'), session(PLACEHOLDER, 'dormant'));
@@ -76,7 +80,9 @@ describe('authenticated status history evidence', () => {
       const { deps } = depsWithSessions([session(LIVE, status)], {
         [LIVE]: [{ messageId: 'om_reply', content: `Session: ${LIVE}` }],
       });
-      const read = await threadHistoryReader('Claude', ROOT, deps);
+      const reader = await threadHistoryReader('Claude', ROOT, deps);
+      expect(reader).toBeTypeOf('function');
+      const read = reader!;
       await expect(read()).resolves.toContain(LIVE);
     }
   });
@@ -93,7 +99,9 @@ describe('authenticated status history evidence', () => {
       [otherId]: [{ messageId: 'om_other_reply', content: `Session: ${otherId}` }],
     };
     const { deps, paths } = depsWithSessions(sessions, histories);
-    const read = await threadHistoryReader('Claude', ROOT, deps);
+    const reader = await threadHistoryReader('Claude', ROOT, deps);
+    expect(reader).toBeTypeOf('function');
+    const read = reader!;
 
     await expect(read()).resolves.toBe(`Session: ${LIVE}\n`);
     expect(paths.filter(path => path.includes('/history?'))).toEqual([
@@ -101,11 +109,52 @@ describe('authenticated status history evidence', () => {
     ]);
   });
 
-  it('rejects ambiguous active ownership instead of choosing by recency', async () => {
-    const { deps } = depsWithSessions([
+  it('falls back to the DOM reader when active ownership stays ambiguous', async () => {
+    const { deps, paths } = depsWithSessions([
       session(LIVE, 'working'),
       session(PLACEHOLDER, 'dormant'),
     ], {});
-    await expect(threadHistoryReader('Claude', ROOT, deps)).rejects.toThrow(/ambiguous/i);
+    const reader = await threadHistoryReader('Claude', ROOT, deps);
+    expect(reader).toBeUndefined();
+    expect(paths.some(path => path.includes('/history?'))).toBe(false);
+  });
+
+  it('falls back to the DOM reader with no local daemon (external-bot E2E mode)', async () => {
+    const fetch = vi.fn(async () => json({ sessions: [] }));
+    const deps: FeishuTestDaemonDeps = {
+      daemons: () => [],
+      configs: () => [],
+      fetch,
+      sleep: vi.fn(async () => {}),
+    };
+    await expect(threadHistoryReader('Claude', ROOT, deps)).resolves.toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('retries a transient daemon failure instead of failing the wait setup', async () => {
+    let sessionCalls = 0;
+    const deps: FeishuTestDaemonDeps = {
+      daemons: () => [{ botName: 'Claude', cliId: 'claude-code', ipcPort: 1234 } as any],
+      configs: () => [],
+      sleep: vi.fn(async () => {}),
+      fetch: vi.fn(async (_port: number, path: string) => {
+        if (path === '/api/sessions') {
+          sessionCalls += 1;
+          if (sessionCalls <= 2) {
+            return new Response(JSON.stringify({ ok: false, error: 'durable_primary_unavailable' }), { status: 503 });
+          }
+          return json({ sessions: [session(LIVE, 'idle')] });
+        }
+        if (path.includes('/history')) {
+          return json({ ok: true, messages: [{ content: `Session: ${LIVE}` }] });
+        }
+        throw new Error(`unexpected path: ${path}`);
+      }),
+    };
+
+    const reader = await threadHistoryReader('Claude', ROOT, deps);
+    expect(sessionCalls).toBe(3);
+    expect(reader).toBeTypeOf('function');
+    await expect(reader!()).resolves.toContain(LIVE);
   });
 });
