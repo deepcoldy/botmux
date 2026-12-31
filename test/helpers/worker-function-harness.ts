@@ -48,10 +48,11 @@ import {
   resolveRotationSupersededMeta,
 } from '../../src/services/rotation-command-origin.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync, watch as fsWatch } from 'node:fs';
+import { watch as fsWatch } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import ts from 'typescript';
+import type ts from 'typescript';
+import { compiledSlice, typescript } from './source-slices.js';
 import {
   cliUsageLimitEpisodeKey,
   isAntigravityNativeLimit,
@@ -349,21 +350,18 @@ const INERT_LEGACY_AGENT_ACK_PAIRER = { observe: () => [] as Array<{ taskId: str
 /** The worker's away-summary focus controller, doing nothing unless a test supplies its own. */
 const INERT_AWAY_SUMMARY_FOCUS = { request() {}, noteSuggestion() {}, beforeDaemonMessage() {}, noteRecap() {}, noteCliTurnStarted() {}, restore() {}, reset() {}, isBlurred: false, isActive: false };
 
-let parsed: ts.SourceFile | undefined;
-
-function workerSourceFile(): ts.SourceFile {
-  parsed ??= ts.createSourceFile(
-    'worker.ts',
-    readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8'),
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  return parsed;
+// Some mutation suites chdir after their static imports. Resolve at first use,
+// not module import, and key the compiled slice by that actual source path.
+function workerSourcePath(): string {
+  return join(process.cwd(), 'src/worker.ts');
 }
 
 function transpiledWorkerFunction(name: string): string {
-  const source = workerSourceFile();
+  return compiledSlice(workerSourcePath(), `function:${name}`, module => compileWorkerFunction(name, module.ast, module.path));
+}
+
+function compileWorkerFunction(name: string, source: ts.SourceFile, sourcePath: string): string {
+  const ts = typescript();
   let declaration = source.statements.find((statement): statement is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name);
   // Some lifecycle callbacks capture their spawn-local ownership boundary.
@@ -389,7 +387,7 @@ function transpiledWorkerFunction(name: string): string {
     const visit: ts.Visitor = child => {
       if (ts.isPropertyAccessExpression(child) && ts.isMetaProperty(child.expression)
         && child.expression.keywordToken === ts.SyntaxKind.ImportKeyword && child.name.text === 'url') {
-        return context.factory.createStringLiteral(pathToFileURL(join(process.cwd(), 'src/worker.ts')).href);
+        return context.factory.createStringLiteral(pathToFileURL(sourcePath).href);
       }
       return ts.visitEachChild(child, visit, context);
     };
@@ -1186,9 +1184,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   return new Function('scope', `with (scope) { ${transpiledWorkerFunction(name)}; return ${name}; }`)(proxy) as T;
 }
 
-/** Execute one real IPC case without starting the worker's process listeners. */
-export function loadWorkerMessageHandler(name: string, scope: Record<string, unknown>): (message: unknown) => Promise<void> {
-  const source = workerSourceFile();
+function compileWorkerMessageCase(name: string, source: ts.SourceFile): string {
+  const ts = typescript();
   let clause: ts.CaseClause | undefined;
   function visit(node: ts.Node) {
     if (ts.isSwitchStatement(node) && node.expression.getText(source) === 'msg.type') {
@@ -1199,9 +1196,14 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
   }
   visit(source);
   if (!clause) throw new Error(`Missing worker IPC case: ${name}`);
-  const code = ts.transpileModule(`async function handle(msg: any) { switch (msg.type) { ${clause.getText(source)} } }`, {
+  return ts.transpileModule(`async function handle(msg: any) { switch (msg.type) { ${clause.getText(source)} } }`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
+}
+
+/** Execute one real IPC case without starting the worker's process listeners. */
+export function loadWorkerMessageHandler(name: string, scope: Record<string, unknown>): (message: unknown) => Promise<void> {
+  const code = compiledSlice(workerSourcePath(), `message:${name}`, module => compileWorkerMessageCase(name, module.ast));
   const proxy = new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => {
