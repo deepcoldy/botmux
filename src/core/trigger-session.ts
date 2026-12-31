@@ -1759,6 +1759,29 @@ async function dispatchSessionTurn(
         };
       }
       if (decision.kind === 'terminal') {
+        const pendingAsync = asyncTriggerStore.lookup(hit.sessionId, hit.triggerId);
+        if (pendingAsync?.ownerLarkAppId === hit.ownerLarkAppId && pendingAsync.result.status === 'pending') {
+          // A previous POST may have reported only a retryable 5xx after its
+          // strict terminal write failed. The lease alone must not turn that
+          // into an observable `failed`: converge the durable pending row now.
+          try {
+            const outcome = asyncTriggerStore.recordFailedStrict(hit.sessionId, hit.triggerId, Date.now(), larkAppId, 'dispatch_unknown');
+            if (outcome === 'already_completed') {
+              return {
+                ...buildAsyncQueuedResponse(hit.triggerId, hit.sessionId, decision.chatId, 'idempotency key already completed; reuse the session (poll trigger-result)'),
+                idempotencyKey,
+                idempotent: true,
+              };
+            }
+          } catch (e) {
+            return {
+              ok: false,
+              errorCode: 'trigger_failed',
+              error: `idempotent terminal outcome could not be persisted: ${(e as Error).message}`,
+              idempotencyKey,
+            };
+          }
+        }
         return {
           ok: false,
           state: 'failed',
@@ -3128,10 +3151,13 @@ async function dispatchSessionTurn(
       sessionStore.closeSession(session.sessionId);
     });
   };
-  const abortUnstartedNewSharedSession = async (): Promise<void> => {
+  const clearUnstartedSharedReplyState = (): void => {
     disarmLoudFinalSuppression(newDs);
     discardTriggerStreamingCard(newDs, triggerId);
     rollbackNewSharedReplyState?.();
+  };
+  const abortUnstartedNewSharedSession = async (): Promise<void> => {
+    clearUnstartedSharedReplyState();
     withdrawSharedTopicSeed();
     await retireUnstartedReservation();
   };
@@ -3603,14 +3629,18 @@ async function dispatchSessionTurn(
       // return the terminal failed. (finding: double storage failure must be a
       // fail-closed 5xx, not a phantom `failed`.)
       let terminalDurable = false;
-      if (idempotencyKey) {
-        try {
-          asyncTriggerStore.recordFailedStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'dispatch_unknown');
-          terminalDurable = true;
-        } catch (e) {
-          logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — lease stays attempting for next-boot reconcile: ${(e as Error).message}`);
-        }
+      try {
+        // Every begun async trigger already has a durable pending row, not only
+        // idempotency-keyed ones. A retained session must never leave that row
+        // polling `running` forever after the POST has reported failure.
+        asyncTriggerStore.recordFailedStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'dispatch_unknown');
+        terminalDurable = true;
+      } catch (e) {
+        logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — terminal stays pending for retry/reconcile: ${(e as Error).message}`);
       }
+      // Retaining the session for followers does not retain the withdrawn
+      // seed's reply route, streaming card, or final-output suppression.
+      if (isTerminalMissingWorkingDirError(err)) clearUnstartedSharedReplyState();
       withdrawSharedTopicSeed();
       // MissingWorkingDirError is a proved pre-accept refusal, not an unknown
       // dispatch. forkFreshOpening has abandoned only this trigger's opening;
@@ -3618,12 +3648,12 @@ async function dispatchSessionTurn(
       if (!isTerminalMissingWorkingDirError(err)) {
         try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
       }
-      if (idempotencyKey && !terminalDurable) {
+      if (!terminalDurable) {
         return {
           ok: false, errorCode: 'trigger_failed',
           error: `dispatch failed and terminal outcome could not be persisted: ${(err as Error).message}`,
           target: { kind: 'turn', sessionId: session.sessionId, chatId },
-          idempotencyKey,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         };
       }
       return {

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { validateTriggerRequest, type TriggerRequest } from '../src/services/trigger-types.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import { isExternalTriggerTurn, resolveTurnOrigin } from '../src/core/turn-origin.js';
 import { logger } from '../src/utils/logger.js';
 
@@ -2057,6 +2058,38 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(incumbent.session.replyThreadAliases?.om_prev_topic).toBeDefined();
       expect(Object.keys(incumbent.session.turnReplyContexts ?? {})).toEqual(['om_prev_turn']);
       await vi.waitFor(() => expect(mockDeleteMessage).toHaveBeenCalledWith(APP, 'om_orphan_seed'));
+    });
+
+    it('clears a withdrawn shared seed while retaining the session for a later recovery turn', async () => {
+      setupSharedGroup();
+      mockSendMessage.mockResolvedValueOnce('om_async_orphan_seed');
+      mockForkWorker.mockImplementationOnce(() => { throw new MissingWorkingDirError('/tmp'); });
+      const activeSessions = new Map<string, DaemonSession>();
+      const req = request({ rootMessageId: undefined });
+      req.presentation = { topicMessage: '缺目录应撤回并清理' };
+      req.options = { asyncReturnSessionId: true };
+
+      const failed = await triggerSessionTurn(req, { larkAppId: APP, activeSessions });
+      expect(failed).toMatchObject({ ok: false, state: 'failed' });
+      const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+      expect(ds.session.status).toBe('active');
+      expect(ds.currentReplyTarget).toBeUndefined();
+      expect(ds.session.currentReplyTarget).toBeUndefined();
+      expect(ds.session.replyThreadAliases?.om_async_orphan_seed).toBeUndefined();
+      expect(JSON.stringify(ds.session.turnReplyContexts ?? {})).not.toContain('om_async_orphan_seed');
+      expect(JSON.stringify(ds.session.replyTargets ?? {})).not.toContain('om_async_orphan_seed');
+      await vi.waitFor(() => expect(mockDeleteMessage).toHaveBeenCalledWith(APP, 'om_async_orphan_seed'));
+
+      mockSendMessage.mockResolvedValueOnce('om_recovery_seed');
+      const recoveryReq = request({ rootMessageId: undefined });
+      recoveryReq.presentation = { topicMessage: '后续恢复回合' };
+      recoveryReq.options = { asyncReturnSessionId: true };
+      const recovery = await triggerSessionTurn(recoveryReq, { larkAppId: APP, activeSessions });
+      expect(recovery.ok).toBe(true);
+      expect(frozenReplyContextForTurn(ds, recovery.triggerId).target).toEqual({
+        mode: 'thread', rootMessageId: 'om_recovery_seed',
+      });
+      expect(JSON.stringify(ds.session.turnReplyContexts ?? {})).not.toContain('om_async_orphan_seed');
     });
 
     it('cleans up the new-session reservation if sending the shared seed fails', async () => {
