@@ -236,6 +236,102 @@ describe('applyDelegatedGrants', () => {
     expect(canTalk(RECV, msg.chat_id, 'ou_ext_bot')).toBe(false);
   });
 
+  describe.each(['sameOwnerBot', 'configuredExternalBot'] as const)('%s write-time checks', source => {
+    it.each(['disabled', 'sender blocked', 'target blocked', 'concurrent grant', 'concurrent global grant', 'joined team'])(
+      'does not grant the second mention after the first write: %s', async change => {
+        const external = source === 'configuredExternalBot';
+        const sender = external ? { senderIds: ['ou_ext_bot', 'cli_ext'] } : SIB;
+        if (external) getBot(RECV).config.grantDelegateBots = ['cli_ext'];
+        const msg = kickoffCard();
+        const id = { open_id: 'ou_second', union_id: 'on_second' };
+        msg.mentions.push({ key: '@_user_3', id, name: 'Second' });
+        const add = grantStore.addChatGrant;
+        const independentExpiry = Date.now() + 3600_000;
+        const first = vi.spyOn(grantStore, 'addChatGrant').mockImplementationOnce(async (...args) => {
+          const result = await add(...args);
+          const bot = getBot(RECV);
+          if (change === 'disabled') {
+            if (external) bot.config.grantDelegateBots = [];
+            else bot.config.trustSameOwnerBots = false;
+          } else if (change === 'sender blocked') bot.resolvedBlockedUsers = [sender.senderIds[0]!];
+          else if (change === 'target blocked') bot.resolvedBlockedUsers = [id.open_id];
+          else if (change === 'concurrent grant') {
+            await add(RECV, msg.chat_id, id.open_id, 7, independentExpiry);
+          } else if (change === 'concurrent global grant') {
+            await grantStore.addGlobalGrant(RECV, id.open_id, 7, independentExpiry);
+          } else {
+            applyPlatformTeamSync(dir, { rev: 'r2', teams: [{
+              teamId: 'receiving', teamName: 'Receiving', groupChatIds: [],
+              memberUnionIds: [id.union_id], bots: [{ appId: RECV }],
+            }] });
+          }
+          return result;
+        });
+        try {
+          const granted = await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...sender });
+          expect(granted).toEqual(['ou_req']);
+          expect(replyMock).toHaveBeenCalledTimes(1);
+          expect(replyMock.mock.calls[0]![2]).not.toContain('ou_second');
+          const cfg = getBot(RECV).config;
+          if (change === 'concurrent grant') {
+            const key = grantStore.chatQuotaKey(msg.chat_id, id.open_id);
+            expect(cfg.quotaState?.[key]?.limit).toBe(7);
+            expect(cfg.grantExpiryState?.[key]?.expiresAt).toBe(independentExpiry);
+          } else {
+            expect(cfg.chatGrants?.[msg.chat_id]).toEqual(['ou_req']);
+            if (change === 'concurrent global grant') {
+              expect(cfg.quotaState?.[grantStore.globalQuotaKey(id.open_id)]?.limit).toBe(7);
+            }
+          }
+        } finally {
+          first.mockRestore();
+        }
+      },
+    );
+  });
+
+  it.each([
+    ['sameOwnerBot to configuredExternalBot', true],
+    ['configuredExternalBot to sameOwnerBot', false],
+  ])('keeps granting when another independent delegator source remains: %s', async (_label, initialSameOwnerTrust) => {
+    const bot = getBot(RECV);
+    bot.config.grantDelegateBots = ['cli_sib'];
+    bot.config.trustSameOwnerBots = initialSameOwnerTrust;
+    const msg = kickoffCard();
+    const id = { open_id: 'ou_second', union_id: 'on_second' };
+    msg.mentions.push({ key: '@_user_3', id, name: 'Second' });
+    const add = grantStore.addChatGrant;
+    const first = vi.spyOn(grantStore, 'addChatGrant').mockImplementationOnce(async (...args) => {
+      const result = await add(...args);
+      bot.config.trustSameOwnerBots = !initialSameOwnerTrust;
+      return result;
+    });
+    try {
+      expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB }))
+        .toEqual(['ou_req', 'ou_second']);
+      expect(replyMock).toHaveBeenCalledTimes(1);
+      expect(bot.config.chatGrants?.[msg.chat_id]).toEqual(['ou_req', 'ou_second']);
+    } finally {
+      first.mockRestore();
+    }
+  });
+
+  it('skips a human in the receiving team without a grant or notification, not a different team', async () => {
+    applyPlatformTeamSync(dir, { rev: 'r1', teams: [
+      { teamId: 'a', teamName: 'A', groupChatIds: [], memberUnionIds: ['on_member'], bots: [{ appId: RECV }] },
+      { teamId: 'b', teamName: 'B', groupChatIds: [], memberUnionIds: ['on_other'], bots: [{ appId: 'cli_other' }] },
+    ] });
+    const msg = kickoffCard([]);
+    const member = { open_id: 'ou_member', union_id: 'on_member' };
+    msg.mentions.push({ key: '@_user_2', id: member, name: 'Member' });
+    expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB })).toEqual([]);
+    expect(getBot(RECV).config.chatGrants?.[msg.chat_id]).toBeUndefined();
+    expect(replyMock).not.toHaveBeenCalled();
+    const other = { open_id: 'ou_other', union_id: 'on_other' };
+    msg.mentions.push({ key: '@_user_3', id: other, name: 'Other' });
+    expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB })).toEqual(['ou_other']);
+  });
+
   it('rechecks team trust when the roster changes during a multi-target grant', async () => {
     const msg = kickoffCard();
     const id = { open_id: 'ou_peer_bot', union_id: 'on_peer' };
@@ -311,7 +407,8 @@ describe('applyDelegatedGrants', () => {
   it('re-grants and re-notifies after an earlier delegated grant expired', async () => {
     const card = kickoffCard();
     expect(await applyDelegatedGrants(RECV, card, { chatType: 'group', ...SIB })).toEqual(['ou_req']);
-    getBot(RECV).config.grantExpiryState!['chat:oc_room:ou_req'] = { expiresAt: 1 };
+    // Expire the stored grant, not just the in-memory replica used by canTalk.
+    expect(await grantStore.addChatGrant(RECV, card.chat_id, 'ou_req', 7, 1)).toMatchObject({ ok: true });
     expect(canTalk(RECV, 'oc_room', 'ou_req')).toBe(false);
 
     replyMock.mockClear();

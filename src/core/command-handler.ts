@@ -6239,7 +6239,7 @@ export async function handleCommand(
                     session = sessionStore.createSessionWithOwnedMutation({
                       chatId: current.chatId, rootMessageId: anchor, title: displayName,
                       chatType: current.chatType, scope: current.scope,
-                      intent: { source: 'ordinary-feishu' }, ownedSessionIds: [],
+                      intent: { source: 'ordinary-feishu', replaces: oldSession }, ownedSessionIds: [],
                     }, (_, created) => {
                       setReplacementFields(created);
                       created.cliId = 'onlyloops';
@@ -6275,7 +6275,7 @@ export async function handleCommand(
                   }
                 } else {
                   session = sessionStore.createSession(current.chatId, anchor, displayName,
-                    current.chatType, current.scope, { source: 'ordinary-feishu' });
+                    current.chatType, current.scope, { source: 'ordinary-feishu', replaces: oldSession });
                   setReplacementFields(session);
                 }
                 current.session = session;
@@ -9236,9 +9236,9 @@ export async function handleCommand(
             return startGroupTask(chatId, groupTaskForwardIds(message), taskPrompt, {
               forward: (id, targetChatId) => forwardMessage(creatorAppId, id, targetChatId),
               startSession: async (targetChatId, _content) => {
-                const ds = activeSessions.get(sessionKey(targetChatId, creatorAppId));
+                const ds = [...activeSessions.values()].find(item => item.session.sessionId === expectedSessionId);
                 // Never replace a newer generation or spawn a second session.
-                if (!ds || ds.session.sessionId !== expectedSessionId) {
+                if (!ds || ds.chatId !== targetChatId || ds.larkAppId !== creatorAppId) {
                   return { ok: false, error: 'session_exists' };
                 }
                 const activated = await withBotTurnAdmission(creatorAppId,
@@ -9329,6 +9329,7 @@ export async function handleCommand(
                   ownerOpenId: taskSenderIsBot ? null : senderOpenId,
                   ownerUnionId: taskSenderIsBot ? undefined : message.senderUnionId,
                   creatorOpenId: senderOpenId,
+                  ...(taskSenderIsBot ? {} : { caller: { requestLarkAppId: creatorAppId, requestUserOpenId: senderOpenId, senderType: message.senderType } }),
                 }));
               if (!reserved.ok) throw new Error(reserved.error);
               reservedSessionId = reserved.sessionId;
@@ -9340,9 +9341,9 @@ export async function handleCommand(
           const link = result.shareLink ?? applink;
           if (autoTitle) scheduleGroupAutoTitle({ larkAppId: creatorAppId, chatId: result.chatId, userText: titleSeed });
           const taskStart = await runReservedTask(result.chatId);
-          const pendingSetup = activeSessions.get(sessionKey(result.chatId, creatorAppId))?.session.pendingRepoSetup;
-          if (!taskStart.startError && activeSessions.get(sessionKey(result.chatId, creatorAppId))?.pendingRepo) {
-            taskStart.pendingRepo = pendingSetup?.mode ?? 'picker';
+          const taskSession = [...activeSessions.values()].find(item => item.session.sessionId === reservedSessionId);
+          if (!taskStart.startError && taskSession?.pendingRepo) {
+            taskStart.pendingRepo = taskSession.session.pendingRepoSetup?.mode ?? 'picker';
           }
           logger.info(`[${logTag}] /group task chat=${result.chatId} forwardFailed=${taskStart.forwardFailed.length} startError=${taskStart.startError ?? '-'}`);
           const hints: GroupReceiptHint[] = [];
@@ -9875,7 +9876,7 @@ export async function handleCommand(
           const committedRouteRevision = leaderResult.routeRevision;
           atRelayedDestination = () => ds.session.status === 'active' && ds.session.chatId === newChatId
             && (committedRouteRevision === undefined || ds.session.projectRouteRevision === committedRouteRevision)
-            && activeSessions.get(sessionKey(newChatId, creatorAppId)) === ds;
+            && activeSessions.get(activeSessionKey(ds)) === ds;
           // Confirm the saved policy even if this daemon has an older default.
           // A failed policy write cannot undo or invalidate the completed move.
           const pin = await pinCreatedRelayChatMode(creatorAppId, newChatId, atRelayedDestination).catch(err => {

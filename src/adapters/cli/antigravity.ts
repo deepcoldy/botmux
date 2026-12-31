@@ -1562,7 +1562,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return capabilitySlugs(await detectModelCapabilities(options));
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
+    buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer, guestGuard }) {
+      if (guestGuard && antigravitySharedServer) throw new Error('A guarded guest session cannot use a shared Antigravity server');
       submitSeq += 1;
       pendingUnconfirmedSubmit = undefined;
       lastConfirmedSubmitAtMs = 0;
@@ -1590,6 +1591,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       const args: string[] = [];
       if (sharedServerAttached) {
         args.push('--server');
+      } else if (guestGuard && (cliVersion === undefined || supportsAntigravitySharedServer(cliVersion))) {
+        // The user's `Shared Server` setting would run the tools in a process
+        // that was started without the guest guard.
+        args.push('--no-server');
       }
       if (!disableCliBypass) {
         args.push('--dangerously-skip-permissions');

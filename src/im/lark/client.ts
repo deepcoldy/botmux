@@ -30,6 +30,7 @@ import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-address-policy.js';
 import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
+import { withoutMessageSecrets, withoutNodeSecrets, withoutReplySecrets } from '../../core/guest-guard/secret-redaction.js';
 import { executeWithLarkGate } from './api-gate.js';
 import { getHostedProxyError } from './hosted/hosted-axios-adapter.js';
 import { readMessageWithinContext } from './message-read-context.js';
@@ -787,6 +788,11 @@ function observeOutboundHistoryMessage(
   } catch { /* cache observation is strictly non-fatal */ }
 }
 
+type DirectMessageOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'onPossibleCommit' | 'signal'> & {
+  /** Goes to the Bot's owner, who has to see exactly what they decide on. */
+  toOwner?: true;
+};
+
 export async function sendMessage(
   larkAppId: string,
   chatId: string,
@@ -803,6 +809,7 @@ export async function sendMessage(
   const approvedText = content;
   content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  if (!options?.requireExactText) content = withoutMessageSecrets(larkAppId, content, msgType);
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
@@ -959,6 +966,7 @@ export async function replyMessage(
   const approvedText = content;
   content = guardReplyFooterSessionName({ messageId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  if (!options?.requireExactText) content = withoutMessageSecrets(larkAppId, content, msgType);
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
@@ -1645,7 +1653,7 @@ export async function sendUserMessage(
   msgType: string = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'onPossibleCommit' | 'signal'>,
+  options?: DirectMessageOptions,
 ): Promise<string> {
   return (await sendUserMessageReceipt(larkAppId, openId, content, msgType, uuid, requestOptions, options)).messageId;
 }
@@ -1657,12 +1665,13 @@ export async function sendUserMessageReceipt(
   msgType = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite' | 'onPossibleCommit' | 'signal'>,
+  options?: DirectMessageOptions,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
   const expectedClient = snapshotBotClient(larkAppId, 'client');
   content = guardReplyFooterSessionName({ userOpenId: openId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  if (!options?.toOwner) content = withoutMessageSecrets(larkAppId, content, msgType);
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
   const gateSignal = options?.signal ?? requestOptions?.signal;
@@ -2722,6 +2731,7 @@ export async function sendEphemeralCard(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendEphemeralCard');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = withoutMessageSecrets(larkAppId, cardJson, 'interactive');
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'sendEphemeralCard', async () => {
     const c = getBotClient(larkAppId);
@@ -2800,6 +2810,7 @@ export async function updateMessage(
   const expectedClient = snapshotBotClient(larkAppId, 'client');
   cardJson = guardReplyFooterSessionName({ messageId }, cardJson, 'interactive');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = withoutMessageSecrets(larkAppId, cardJson, 'interactive');
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateMessage', async (gateCtx) => {
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
@@ -2854,6 +2865,7 @@ export async function updateMessage(
 export function prepareClickedCard(larkAppId: string, card: Record<string, unknown>): Record<string, unknown> {
   let cardJson = JSON.stringify(card);
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = withoutMessageSecrets(larkAppId, cardJson, 'interactive');
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
 }
@@ -2926,6 +2938,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
   sequence: number, uuid: string, options?: OutboundMessageOptions): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardJson');
   content = prepareLocalAddressContent(content, 'interactive', linkFieldContext(larkAppId));
+  content = withoutMessageSecrets(larkAppId, content, 'interactive');
   content = prepareLarkMentionContent(larkAppId, content, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateCardJson', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
@@ -2955,7 +2968,7 @@ export async function updateCardStreamingSettings(
   settings: CardStreamingSettings,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamingSettings');
-  settings = sanitizeLocalAddressNode(settings, linkFieldContext(larkAppId));
+  settings = withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(settings, linkFieldContext(larkAppId)));
   settings = prepareLarkMentionNode(larkAppId, settings);
   return executeWithLarkGate(larkAppId, 'updateCardStreamingSettings', async () => {
     await assertMessageWriteAllowed(larkAppId, settings.messageId);
@@ -2996,6 +3009,7 @@ export async function updateCardStreamElementContent(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamElementContent');
+  content = withoutReplySecrets(larkAppId, content);
   content = prepareLarkMentionContent(larkAppId, content, 'text');
   return executeWithLarkGate(larkAppId, 'updateCardStreamElementContent', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
@@ -3022,7 +3036,7 @@ export async function patchCardStreamElement(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'patchCardStreamElement');
-  partialElement = sanitizeLocalAddressNode(partialElement, linkFieldContext(larkAppId));
+  partialElement = withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(partialElement, linkFieldContext(larkAppId)));
   partialElement = prepareLarkMentionNode(larkAppId, partialElement);
   return executeWithLarkGate(larkAppId, 'patchCardStreamElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
@@ -3058,7 +3072,7 @@ export async function insertCardElements(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'insertCardElements');
   elements = elements.map(element => stampedCardNode(prepareLarkMentionNode(larkAppId,
-    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)))));
+    withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))))));
   return executeWithLarkGate(larkAppId, 'insertCardElements', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.create({
@@ -3088,7 +3102,7 @@ export async function replaceCardElement(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'replaceCardElement');
   element = stampedCardNode(prepareLarkMentionNode(larkAppId,
-    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))));
+    withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)))));
   return executeWithLarkGate(larkAppId, 'replaceCardElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.update({

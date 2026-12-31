@@ -4,6 +4,7 @@ import {createServer, type Server} from 'node:http';
 import {join} from 'node:path';
 import {readFileSync, mkdirSync} from 'node:fs';
 import {chromium, type Browser, type Page} from 'playwright';
+import { GUEST_TOOL_POLICIES } from '../src/core/guest-tool-policy.js';
 import {botDefaultsSectionDomId} from '../src/dashboard/web/bot-defaults.js';
 import {botDefaultsLayoutApi} from './fixtures/bot-defaults-layout-api.js';
 import {WECOM_FIXTURE_ID, wecomBotDefaultsApi} from './fixtures/wecom-bot-defaults-browser-api.js';
@@ -35,7 +36,7 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false, sandboxScene?: 'off' | 'readonly' | 'advice') {
+async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false, sandboxScene?: 'off' | 'readonly' | 'advice' | 'guarded' | 'guarded-sandbox' | 'guarded-remote') {
   const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
   const errors: string[] = [];
   const writes: string[] = [];
@@ -69,10 +70,16 @@ async function openPage(width = 1280, height = 720, provider = 'lark', startOnOv
     if (sandboxScene && path === '/api/bots') {
       const snapshot = body as { bots: Array<Record<string, unknown>> };
       const readonly = sandboxScene === 'readonly';
-      const guestMode = readonly ? 'readonly' : 'off';
+      const guestMode = readonly ? 'readonly' : sandboxScene === 'guarded' || sandboxScene === 'guarded-sandbox' ? 'guarded' : 'off';
+      const guarded: Record<string, object> = {
+        guarded: { cliId: 'codex', guestGuard: { ok: true, enforcement: 'hook' } },
+        'guarded-sandbox': { cliId: 'kimi', guestGuard: { ok: true, enforcement: 'sandbox' } },
+        'guarded-remote': { cliId: 'claude-code', backendType: 'remote-runner', guestGuard: { ok: false, reason: 'remote_backend' } },
+      };
       body = { ...snapshot, bots: snapshot.bots.map(bot => bot.larkAppId === 'cli_project' ? {
         ...bot,
         model: 'fixture-model',
+        ...guarded[sandboxScene],
         sandbox: readonly,
         sandboxMode: readonly ? 'readonly' : 'off',
         effectiveSandboxMode: readonly ? 'readonly' : 'off',
@@ -180,7 +187,7 @@ describe('Bot configuration viewport', () => {
         await page.locator('#bd-tab-security').click();
         const section = page.locator('.bd-section[data-guest-tool-policy="readonly"]');
         await section.waitFor({state: 'visible'});
-        await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(2);
+        await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(GUEST_TOOL_POLICIES.length);
         await expect.poll(() => section.locator('input[data-readonly-tool]').count()).toBe(6);
         await expect.poll(() => page.locator('.bd-section[data-sandbox-mode="off"] .bd-seg-btn').count()).toBe(3);
         expect(await section.locator('input[data-readonly-tool]').evaluateAll(inputs =>
@@ -214,7 +221,7 @@ describe('Bot configuration viewport', () => {
       await page.locator('#bd-tab-security').click();
       const section = page.locator('.bd-section[data-guest-tool-policy="off"]');
       await section.waitFor({state: 'visible'});
-      await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(2);
+      await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(GUEST_TOOL_POLICIES.length);
       await expect.poll(() => section.locator('[data-action="guest-tool-policy-off"]').getAttribute('aria-pressed')).toBe('true');
       await section.locator('[data-guest-policy-risk="off"]').waitFor({state: 'visible'});
       for (const theme of ['light', 'dark'] as const) {
@@ -238,6 +245,28 @@ describe('Bot configuration viewport', () => {
       }
       expect(errors).toEqual([]);
     } finally { await page.close(); }
+  });
+
+  it('says how approvals are enforced for the CLI, and why where they are not available', async () => {
+    for (const [scene, support, width] of [
+      ['guarded', 'hook', 1440], ['guarded', 'hook', 390], ['guarded-sandbox', 'sandbox', 1440], ['guarded-remote', 'remote_backend', 1440],
+    ] as const) {
+      const {page, errors} = await openPage(width, width === 390 ? 844 : 1000, 'lark', true, false, false, scene);
+      try {
+        await page.locator('#bd-tab-security').click();
+        const section = page.locator('.bd-section[data-guest-tool-policy]');
+        const choice = section.locator('[data-action="guest-tool-policy-guarded"]');
+        await section.locator(`[data-guest-guard-support="${support}"]`).waitFor({state: 'visible'});
+        expect(await choice.getAttribute('aria-pressed')).toBe(String(scene !== 'guarded-remote'));
+        expect(await choice.isDisabled()).toBe(scene === 'guarded-remote');
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+        if (width === 1440) for (const theme of ['light', 'dark'] as const) {
+          await setTheme(page, theme);
+          await capture(page, `bot-guest-policy-${scene}-${theme}`, '.bd-section[data-guest-tool-policy]', readonlyScreenshotDir);
+        }
+        expect(errors).toEqual([]);
+      } finally { await page.close(); }
+    }
   });
 
   it('renders the fused header and the overview grids in both themes at 1600×960', async () => {

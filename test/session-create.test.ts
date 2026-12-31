@@ -90,6 +90,14 @@ describe('parseSpawnRequest', () => {
     }
   });
 
+  it('accepts only the owner as an acting person', () => {
+    expect(parseSpawnRequest({ ...base, actor: 'owner' })).toMatchObject({ ok: true, value: { actor: 'owner' } });
+    for (const actor of [undefined, 'visitor', true, { openId: 'ou_x' }]) {
+      const parsed = parseSpawnRequest({ ...base, actor });
+      expect(parsed.ok && 'actor' in parsed.value).toBe(false);
+    }
+  });
+
   it('rejects a non-oc_ chatId', () => {
     expect(parseSpawnRequest({ ...base, chatId: 'om_msg' })).toMatchObject({ ok: false, error: 'bad_chat_id' });
     expect(parseSpawnRequest({ ...base, chatId: '' })).toMatchObject({ ok: false, error: 'bad_chat_id' });

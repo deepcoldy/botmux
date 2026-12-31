@@ -26,7 +26,7 @@ import {
 } from '../src/core/personal-substitute-config.js';
 import {
   legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
 } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
 import {
@@ -104,9 +104,8 @@ async function admit(
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
     legacyPersonalSubstituteOwnerOnlyForScene,
-    personalSubstituteSessionLaneForReadOnly,
-    substituteReadOnlySupportReason: () => undefined,
-    resolveBotCodexRpcInput: () => false,
+    personalSubstituteSessionLaneForTurn,
+    restrictedLaneUnsupportedReason: () => undefined,
     freezePersonalSubstituteOwnerDmCardContext,
     config: { codexRpcInputDefault: false },
   };

@@ -520,6 +520,8 @@ export async function updateTurnReplyCard(
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
+        chatId: ds.session.chatId ?? ds.chatId,
+        rootMessageId: ds.session.rootMessageId,
         cliId: cli,
         cliSessionId: ds.session.cliSessionId,
         cwd: ds.workingDir ?? ds.session.workingDir,
@@ -1403,6 +1405,10 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: record.larkAppId,
         sessionId: record.sessionId,
+        // Recovery PATCHes the persisted card destination. A later session
+        // transfer must not move the ticket query to the new router home.
+        chatId: record.chatId,
+        rootMessageId: record.rootId,
         cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? botCfg.cliId,
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,

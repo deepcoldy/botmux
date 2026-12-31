@@ -176,6 +176,8 @@ export interface SpawnRequest {
   ownerUnionId?: string;
   title?: string;
   images: DashboardImageUpload[];
+  /** 本机 Dashboard 管理员建的会话：按机主自己开的会话起，机主随后在群里说话进同一个。 */
+  actor?: 'owner';
 }
 
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -227,6 +229,7 @@ export function parseSpawnRequest(body: unknown): ParseResult<SpawnRequest> {
       ownerUnionId: typeof b.ownerUnionId === 'string' && b.ownerUnionId.trim() ? b.ownerUnionId.trim() : undefined,
       title,
       images: parsedImages.images,
+      ...(b.actor === 'owner' ? { actor: 'owner' as const } : {}),
     },
   };
 }

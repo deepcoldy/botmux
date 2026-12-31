@@ -252,6 +252,11 @@ export async function publishReplyCardAsk(
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ask.larkAppId,
         sessionId: record.sessionId,
+        // This render rewrites the already-published Ask card, not the session's
+        // current route. Keep the query on that exact destination after a transfer
+        // or when the session row has disappeared.
+        chatId: ask.chatId,
+        rootMessageId: replyRoot,
         cliId,
         planSinceMs: replyCardPlanStart(cliId, record, hidden),
         turnStartedAtMs: replyCardTurnStartedAtMs(record),
