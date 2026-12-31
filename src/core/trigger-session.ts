@@ -3624,10 +3624,9 @@ async function dispatchSessionTurn(
       // write itself fails (disk full/EIO), we must NOT claim `state:failed` —
       // the caller could never observe it and would see `running` forever. In
       // that double-failure case return a 5xx so the caller treats it as an
-      // unknown hard error (and the next boot's reconcile will converge the
-      // still-`attempting` lease). Only on a successful durable write do we
-      // return the terminal failed. (finding: double storage failure must be a
-      // fail-closed 5xx, not a phantom `failed`.)
+      // unknown hard error; a keyed lease stays attempting for next-boot reconcile.
+      // Only on a successful durable write do we return the terminal failed.
+      // (finding: double storage failure must be a fail-closed 5xx, not a phantom `failed`.)
       let terminalDurable = false;
       try {
         // Every begun async trigger already has a durable pending row, not only
