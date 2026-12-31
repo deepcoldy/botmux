@@ -36,6 +36,7 @@ import {
 } from '../src/services/session-store.js';
 import { registerBot } from '../src/bot-registry.js';
 import { nativeP2pAdmissionWrite } from '../src/core/personal-substitute-native-p2p-admission.js';
+import { notePersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const BOT = {
@@ -2506,19 +2507,15 @@ describe('native DM quoted-message context', () => {
     get: NonNullable<PersonalSubstituteNativeP2pPollerOptions['get']>,
     deliver: (message: ImUserBridgeInboundMessage) => Promise<void>,
     patch: Record<string, unknown> = {},
-    delays: number[] = [],
   ) {
     const done = deferred<void>();
     const poller = new PersonalSubstituteNativeP2pPoller({
       ...optionsFor(store, get, deliver),
       ...patch,
-      sleep: (ms, signal) => {
-        delays.push(ms);
-        return new Promise(resolve => {
-          done.resolve();
-          signal.addEventListener('abort', () => resolve(false), { once: true });
-        });
-      },
+      sleep: (_, signal) => new Promise(resolve => {
+        done.resolve();
+        signal.addEventListener('abort', () => resolve(false), { once: true });
+      }),
     });
     poller.start();
     try { await done.promise; } finally { await poller.stop(); }
@@ -2744,10 +2741,49 @@ describe('native DM quoted-message context', () => {
     }
   });
 
+  it('does not let a registered owner echo consume the real request quote budget', async () => {
+    const echo = {
+      ...rawMessage('om_registered_owner_echo', NOW + 1, '/ai echo', OWNER.openId),
+      parent_id: 'om_echo_quote',
+    };
+    const request = {
+      ...rawMessage('om_real_quote_request', NOW + 2, '/ai real request', OWNER.openId),
+      parent_id: 'om_real_quote',
+    };
+    notePersonalSubstituteOwnerMessage('cli_native', 'oc_direct', 'om_registered_owner_echo', NOW);
+    const store = storeAtBaseline();
+    const detailReads: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      const detailId = url.pathname.match(/\/messages\/(om_(?:echo|real)_quote)$/)?.[1];
+      if (detailId) {
+        detailReads.push(detailId);
+        return ok([rawMessage(detailId, NOW - 10, `quoted ${detailId}`)]);
+      }
+      return ok([echo, request]);
+    });
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => nativeMode(), ownsSession: () => false,
+      handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW },
+    });
+
+    await round(store, get, async message => {
+      await deliver(message, { nativeP2p: true, self: OWNER, ownerOutboundEcho: false });
+    }, { quoteDetailReadLimit: 1 });
+    expect(detailReads).toEqual(['om_real_quote']);
+    expect(handleNewTopic).toHaveBeenCalledOnce();
+    expect(handleNewTopic.mock.calls[0][0]).toMatchObject({
+      __personalSubstituteQuotedMessage: { messageId: 'om_real_quote', text: 'quoted om_real_quote' },
+    });
+  });
+
   it.each([
     { label: 'network failure', status: 0, code: 0 },
     { label: 'provider failure', status: 500, code: 0 },
-  ])('settles the current request and backs off before later rows on $label', async ({ status }) => {
+  ])('settles the failed chat without blocking a healthy chat on $label', async ({ status }) => {
     const first = {
       ...rawMessage('om_failure_quote_first', NOW + 1, '/ai first'),
       parent_id: 'om_failure_parent_first',
@@ -2756,14 +2792,18 @@ describe('native DM quoted-message context', () => {
       ...rawMessage('om_failure_quote_second', NOW + 2, '/ai second'),
       parent_id: 'om_failure_parent_second',
     };
+    const healthy = { ...rawMessage('om_healthy_request', NOW + 3, '/ai healthy'), chat_id: 'oc_second' };
     const store = storeAtBaseline();
     const deliver = vi.fn(async () => {});
     const detailReads: string[] = [];
-    const delays: number[] = [];
+    const listReads: string[] = [];
     let injectFailure = true;
+    let now = NOW;
     const get = vi.fn(async (urlText: string) => {
       const url = new URL(urlText);
-      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      if (url.pathname.endsWith('/chats')) {
+        return ok([directChat, { ...directChat, chat_id: 'oc_second' }]);
+      }
       const detailId = url.pathname.match(/\/messages\/(om_failure_parent_(?:first|second))$/)?.[1];
       if (detailId) {
         detailReads.push(detailId);
@@ -2773,24 +2813,51 @@ describe('native DM quoted-message context', () => {
         }
         return ok([rawMessage(detailId, NOW - 10, `quoted ${detailId}`)]);
       }
-      return ok([first, second]);
+      const chatId = url.searchParams.get('container_id')!;
+      listReads.push(chatId);
+      return ok(chatId === 'oc_direct' ? [first, second] : [healthy]);
     });
+    let roundDone = deferred<void>();
+    let releaseSleep: (() => void) | undefined;
+    const poller = new PersonalSubstituteNativeP2pPoller({
+      ...optionsFor(store, get, deliver, { now: () => now, random: () => 0 }),
+      sleep: (_, signal) => new Promise(resolve => {
+        releaseSleep = () => resolve(true);
+        signal.addEventListener('abort', () => resolve(false), { once: true });
+        const done = roundDone;
+        roundDone = deferred<void>();
+        done.resolve();
+      }),
+    });
+    poller.start();
+    try {
+      await roundDone.promise;
+      expect(detailReads).toEqual(['om_failure_parent_first']);
+      expect(deliver.mock.calls.map(call => call[0].openMessageId)).toEqual([
+        'om_failure_quote_first', 'om_healthy_request',
+      ]);
+      expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_failure_quote_first')).toBe(true);
+      expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_failure_quote_second')).toBe(false);
+      expect(store.cursor('cli_native', OWNER.openId, 'oc_second')?.settledMessageIds.has('om_healthy_request')).toBe(true);
 
-    await round(store, get, deliver, { random: () => 0 }, delays);
-    expect(detailReads).toEqual(['om_failure_parent_first']);
-    expect(deliver.mock.calls.map(call => call[0].openMessageId)).toEqual(['om_failure_quote_first']);
-    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_failure_quote_first')).toBe(true);
-    expect(store.cursor('cli_native', OWNER.openId, 'oc_direct')?.settledMessageIds.has('om_failure_quote_second')).toBe(false);
+      releaseSleep!();
+      await roundDone.promise;
+      expect(listReads.filter(chatId => chatId === 'oc_direct')).toHaveLength(1);
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(detailReads).toEqual(['om_failure_parent_first']);
 
-    injectFailure = false;
-    await round(store, get, deliver, { random: () => 0 }, delays);
-    expect(detailReads).toEqual(['om_failure_parent_first', 'om_failure_parent_second']);
-    expect(deliver.mock.calls.map(call => call[0].openMessageId)).toEqual([
-      'om_failure_quote_first', 'om_failure_quote_second',
-    ]);
-    expect(deliver.mock.calls[1][0].quotedMessage).toMatchObject({ messageId: 'om_failure_parent_second' });
-    expect(delays).toHaveLength(2);
-    expect(delays[0]!).toBeLessThan(delays[1]!);
+      injectFailure = false;
+      now = NOW + 6;
+      releaseSleep!();
+      await roundDone.promise;
+      expect(detailReads).toEqual(['om_failure_parent_first', 'om_failure_parent_second']);
+      expect(deliver.mock.calls.map(call => call[0].openMessageId)).toEqual([
+        'om_failure_quote_first', 'om_healthy_request', 'om_failure_quote_second',
+      ]);
+      expect(deliver.mock.calls[2][0].quotedMessage).toMatchObject({ messageId: 'om_failure_parent_second' });
+    } finally {
+      await poller.stop();
+    }
   });
 
   it('preserves a visible timeline quote after the request becomes a topic root', async () => {

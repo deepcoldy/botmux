@@ -323,7 +323,12 @@ function visibleNativeQuoteMessageId(raw: Record<string, unknown>, chatId: strin
 /** Cheap necessary conditions only. Rejected rows still follow the ordinary
  * delivery/admission path for policy settlement and owner-presence observation;
  * this predicate merely avoids spending authenticated quote reads on them. */
-function nativeP2pQuoteCandidate(active: ActiveNativeP2pConfig, chat: NativeP2pChat, converted: ConvertedMessage): boolean {
+function nativeP2pQuoteCandidate(
+  active: ActiveNativeP2pConfig,
+  chat: NativeP2pChat,
+  converted: ConvertedMessage,
+  knownOwnerEcho: () => boolean,
+): boolean {
   const { message } = converted;
   if (converted.ownerOutboundEcho || active.mode.personalSubstitute.enableDm === false
       || message.isExternal !== false || message.p2pPeer?.isExternal !== false
@@ -332,7 +337,7 @@ function nativeP2pQuoteCandidate(active: ActiveNativeP2pConfig, chat: NativeP2pC
   return !!matchPersonalSubstitutePrefix(
     message.text,
     effectivePersonalSubstituteSceneTriggerPrefixes(active.mode.personalSubstitute, 'p2p'),
-  )?.text;
+  )?.text && !knownOwnerEcho();
 }
 
 function sameChatMessagePage(items: unknown[], chatId: string): Map<string, Record<string, unknown>> {
@@ -721,7 +726,8 @@ export class PersonalSubstituteNativeP2pPoller {
     budget: { remaining: number },
     signal: AbortSignal,
   ): Promise<ImUserBridgeQuotedMessageContext | undefined> {
-    if (!nativeP2pQuoteCandidate(active, chat, converted)) return undefined;
+    if (!nativeP2pQuoteCandidate(active, chat, converted, () =>
+      isPersonalSubstituteOwnerMessage(this.options.larkAppId, chat.chatId, converted.messageId))) return undefined;
     const parentMessageId = converted.message.nativeQuotedMessageId;
     if (!parentMessageId) return undefined;
     const fromPage = currentPage.get(parentMessageId);
@@ -997,7 +1003,15 @@ export class PersonalSubstituteNativeP2pPoller {
         await this.deliverCandidate(active, chat.chatId, converted, signal);
         // Preserve retry/backoff without losing the request whose optional
         // quote read failed. Later rows were never claimed and replay.
-        if (quoteReadFailure) throw quoteReadFailure;
+        if (quoteReadFailure) {
+          // Only the optional detail read is chat-local here. Message-page
+          // transport/provider failures keep the existing global round policy.
+          if (quoteReadFailure instanceof NativeP2pRetryable
+              && (quoteReadFailure.kind === 'network' || quoteReadFailure.kind === 'provider')) {
+            throw new NativeP2pChatFailure();
+          }
+          throw quoteReadFailure;
+        }
         if (signal.aborted) return activity;
         cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
         if (!cursor) throw new Error('native_p2p_chat_not_initialized');
