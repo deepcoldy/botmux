@@ -1281,15 +1281,20 @@ function renderLegacySubstituteTarget(trigger: SubstituteTrigger): string {
 }
 
 /** Legacy prompt envelope. This whole string remains user-role input for the
- * terminal CLIs; Codex App uses the two trust-separated renderers below. */
+ * terminal CLIs; Codex App uses the two trust-separated renderers below.
+ *
+ * Personal-substitute turns (including colleague DM / group rounds that are
+ * not self-chat) carry no per-turn `<target>`: the frozen owner identity is
+ * redundant with the substitute instruction and leaks owner open_id/union_id
+ * into the visible composer. The legacy configured-target group substitute
+ * (`!isPersonalSubstituteTrigger`) keeps its effective `<target>` contract. */
 function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = isPersonalSubstituteTrigger(trigger)
-    ? 'none'
-    : trigger.disclosure ?? 'prefix';
+  const personal = isPersonalSubstituteTrigger(trigger);
+  const disclosure = personal ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_trigger>',
-    ...(personalSelfChat(trigger.ownerPolicy) ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
+    ...(personal ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
     `  <disclosure>${xmlEscape(disclosure)}</disclosure>`,
     `  <instruction>${xmlEscape(substituteInstruction(trigger))}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
@@ -2308,6 +2313,10 @@ export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' 
 
 const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
   'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics', 'messageLocation',
+  // substitute 是宿主路由/指令块（含个人分身指令与旧群替身 target），随 sender 等
+  // 元数据一起走 hook sidecar，避免每轮裸拼进 PTY 可见输入；不支持 hook 的 CLI
+  // 或信封超限回退 inline 时仍由 buildNewTopicPrompt 原样送达。
+  'substitute',
 ]);
 
 function renderPromptMessageLocation(location: InboundMessageLocation | undefined, replyDelivery: ReplyDelivery): string {
@@ -3049,6 +3058,8 @@ export type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'stewa
 
 export const FOLLOW_UP_ENVELOPE_KEYS: ReadonlySet<FollowUpBlockKey> = new Set<FollowUpBlockKey>([
   'responseStyle', 'formatting', 'reminder', 'whiteboard', 'steward', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics',
+  // 同 opening：substitute 指令/身份块进 hook sidecar，PTY 可见文本零 XML 噪音。
+  'substitute',
 ]);
 
 /**

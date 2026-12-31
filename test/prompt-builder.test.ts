@@ -892,6 +892,28 @@ describe('buildFollowUpContent', () => {
     },
   );
 
+  it('个人 AI 分身的 inline 信封省略冗余 <target>，旧群配置替身仍保留有效 target', () => {
+    for (const chatType of ['p2p', 'group'] as const) {
+      const trigger = personalTrigger(chatType, '');
+      const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+      const block = substituteXmlBlock(content, 'substitute_trigger');
+      expect(block).toContain('<disclosure>none</disclosure>');
+      expect(block).toContain('只输出答案正文');
+      expect(block).not.toContain('<target');
+      expect(block).not.toContain('ou_owner');
+      expect(block).not.toContain('on_owner');
+    }
+
+    const legacy = {
+      target: { name: 'Alice', openId: 'ou_alice', unionId: 'on_alice' },
+      disclosure: 'prefix' as const,
+    };
+    const legacyContent = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: legacy });
+    const legacyBlock = substituteXmlBlock(legacyContent, 'substitute_trigger');
+    expect(legacyBlock).toContain('<target name="Alice" open_id="ou_alice" union_id="on_alice" />');
+    expect(legacyBlock).toContain('<disclosure>prefix</disclosure>');
+  });
+
   it('keeps the automatic signature hint for a non-empty personal signature', () => {
     const trigger = personalTrigger('group', '— AI signature');
     const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });

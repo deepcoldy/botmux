@@ -246,6 +246,74 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     expect(envelope).not.toContain('至少 botmux send 回应一次');
   });
 
+  it('substitute 块在 hook 模式进 sidecar：PTY 文本与旧群替身 target 身份均不可见', () => {
+    const trigger = {
+      target: { name: 'Alice', openId: 'ou_alice', userId: 'u_alice' },
+      disclosure: 'prefix' as const,
+    };
+    const result = buildFollowUpCliInput('代答一下', SESSION_ID, followUpOpts({ substituteTrigger: trigger }));
+
+    expect(result.content).toBe('代答一下');
+    expect(result.content).not.toContain('<substitute_trigger>');
+    expect(result.content).not.toContain('ou_alice');
+    expect(result.content).not.toContain('<target');
+
+    const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content)!;
+    expect(envelope).toBeDefined();
+    expect(envelope).toContain('<substitute_trigger>');
+    expect(envelope).toContain('<target name="Alice" open_id="ou_alice" user_id="u_alice" />');
+    expect(envelope).toContain('<disclosure>prefix</disclosure>');
+  });
+
+  it('个人 AI 分身的 substitute 块进 sidecar 且不再携带冗余 <target> 身份', () => {
+    const trigger = {
+      target: { name: 'Owner', openId: 'ou_owner', unionId: 'on_owner' },
+      disclosure: 'prefix' as const,
+      personalSubstitute: true as const,
+      ownerPolicy: { personal: true as const, transport: 'platform' as const, personalOwner: { openId: 'ou_owner' } },
+    };
+    const result = buildFollowUpCliInput('同事提问', SESSION_ID, followUpOpts({ substituteTrigger: trigger }));
+
+    expect(result.content).toBe('同事提问');
+    expect(result.content).not.toContain('<substitute_trigger>');
+    expect(result.content).not.toContain('ou_owner');
+
+    const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content)!;
+    expect(envelope).toContain('<substitute_trigger>');
+    expect(envelope).toContain('<disclosure>none</disclosure>');
+    expect(envelope).toContain('只输出答案正文');
+    expect(envelope).not.toContain('<target');
+    expect(envelope).not.toContain('ou_owner');
+    expect(envelope).not.toContain('on_owner');
+  });
+
+  it('hook preflight 失败回退 inline：旧群替身保留 <target>，个人分身仍省略 <target>', () => {
+    preflightMock.mockReturnValue(false);
+    const legacy = buildFollowUpCliInput('代答一下', SESSION_ID, followUpOpts({
+      turnId: 'turn-inline-legacy-sub',
+      substituteTrigger: {
+        target: { name: 'Alice', openId: 'ou_alice' },
+        disclosure: 'prefix' as const,
+      },
+    }));
+    expect(legacy.hookEnvelope).toBeUndefined();
+    expect(legacy.content).toContain('<substitute_trigger>');
+    expect(legacy.content).toContain('<target name="Alice" open_id="ou_alice" />');
+
+    const personal = buildFollowUpCliInput('同事提问', SESSION_ID, followUpOpts({
+      turnId: 'turn-inline-personal-sub',
+      substituteTrigger: {
+        target: { name: 'Owner', openId: 'ou_owner' },
+        personalSubstitute: true as const,
+      },
+    }));
+    expect(personal.hookEnvelope).toBeUndefined();
+    expect(personal.content).toContain('<substitute_trigger>');
+    expect(personal.content).toContain('<disclosure>none</disclosure>');
+    expect(personal.content).not.toContain('<target');
+    expect(personal.content).not.toContain('ou_owner');
+  });
+
   it('response-style 契约在续轮 hook 模式进 sidecar envelope，不进 PTY 文本', () => {
     setResponseStyle('en', RESPONSE_STYLE_CONTRACT);
     invalidateCustomizationCache();
@@ -1247,6 +1315,76 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(envelope).toContain('<sender ');
     expect(envelope).toContain('<mentions>');
     expect(envelope).toContain('<available_bots');
+  });
+
+  it('opening 的 substitute 块进 sidecar：旧群替身保留 target，个人分身不含 target', () => {
+    const legacyTrigger = {
+      target: { name: 'Alice', openId: 'ou_alice' },
+      disclosure: 'prefix' as const,
+    };
+    const legacy = buildNewTopicCliInput(
+      '新话题代答', SESSION_ID, 'claude-code', undefined,
+      undefined, undefined, undefined, undefined,
+      undefined, undefined,
+      { openId: 'ou_sender', type: 'user' as const, name: 'Sender' },
+      openingOpts({ turnId: 'turn-opening-sub-legacy', substituteTrigger: legacyTrigger }),
+    );
+    expect(legacy.content).toBe('新话题代答');
+    expect(legacy.content).not.toContain('<substitute_trigger>');
+    const legacyEnvelope = claimByPrompt(SESSION_ID, 'turn-opening-sub-legacy', legacy.content)!;
+    expect(legacyEnvelope).toContain('<substitute_trigger>');
+    expect(legacyEnvelope).toContain('<target name="Alice" open_id="ou_alice" />');
+
+    const personalTrigger = {
+      target: { name: 'Owner', openId: 'ou_owner', unionId: 'on_owner' },
+      disclosure: 'prefix' as const,
+      personalSubstitute: true as const,
+    };
+    const personal = buildNewTopicCliInput(
+      '分身开场', SESSION_ID, 'claude-code', undefined,
+      undefined, undefined, undefined, undefined,
+      undefined, undefined,
+      { openId: 'ou_sender', type: 'user' as const, name: 'Sender' },
+      openingOpts({ turnId: 'turn-opening-sub-personal', substituteTrigger: personalTrigger }),
+    );
+    expect(personal.content).toBe('分身开场');
+    expect(personal.content).not.toContain('ou_owner');
+    const personalEnvelope = claimByPrompt(SESSION_ID, 'turn-opening-sub-personal', personal.content)!;
+    expect(personalEnvelope).toContain('<substitute_trigger>');
+    expect(personalEnvelope).toContain('<disclosure>none</disclosure>');
+    expect(personalEnvelope).not.toContain('<target');
+    expect(personalEnvelope).not.toContain('ou_owner');
+    expect(personalEnvelope).not.toContain('on_owner');
+  });
+
+  it('opening hook preflight 失败时 substitute 随完整 inline 送达，个人分身同样省略 target', () => {
+    preflightMock.mockReturnValue(false);
+    const legacy = buildNewTopicCliInput(
+      '新话题代答', SESSION_ID, 'claude-code', undefined,
+      undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined,
+      openingOpts({
+        turnId: 'turn-opening-inline-sub-legacy',
+        substituteTrigger: { target: { name: 'Alice', openId: 'ou_alice' }, disclosure: 'prefix' as const },
+      }),
+    );
+    expect(legacy.hookEnvelope).toBeUndefined();
+    expect(legacy.content).toContain('<substitute_trigger>');
+    expect(legacy.content).toContain('<target name="Alice" open_id="ou_alice" />');
+
+    const personal = buildNewTopicCliInput(
+      '分身开场', SESSION_ID, 'claude-code', undefined,
+      undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined,
+      openingOpts({
+        turnId: 'turn-opening-inline-sub-personal',
+        substituteTrigger: { target: { name: 'Owner', openId: 'ou_owner' }, personalSubstitute: true as const },
+      }),
+    );
+    expect(personal.hookEnvelope).toBeUndefined();
+    expect(personal.content).toContain('<substitute_trigger>');
+    expect(personal.content).not.toContain('<target');
+    expect(personal.content).not.toContain('ou_owner');
   });
 
   it.each(['default', 'none'] as const)('%s 首轮把 steward 放进隐藏 envelope，正文只保留用户原文', (promptInjection) => {

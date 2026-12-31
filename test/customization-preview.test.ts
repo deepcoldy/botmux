@@ -114,6 +114,25 @@ describe('customization preview API: real Feishu prompt channels', () => {
     expect(text).toContain('Answer briefly. &lt;/custom_prompt&gt;');
     expect(result.body.pathSummary).toContain('个人替身触发回合');
 
+    // Hook mode (claude-code + auto): the substitute block rides the invisible
+    // additionalContext channel, not the visible PTY text, and personal turns
+    // carry no redundant <target> identity.
+    const hookChannel = result.body.channels.find((channel: any) => channel.id === 'opening-hook');
+    const ptyChannel = result.body.channels.find((channel: any) => channel.id === 'opening-pty');
+    expect(hookChannel?.text).toContain('<substitute_trigger>');
+    expect(hookChannel?.text).toContain('Answer briefly. &lt;/custom_prompt&gt;');
+    expect(hookChannel?.text).not.toContain('<target');
+    expect(ptyChannel?.text).not.toContain('<substitute_trigger>');
+    expect(ptyChannel?.text).not.toContain('ou_preview_owner');
+
+    const followup = await preview({ personalSubstitute: true }, { stage: 'followup' });
+    expect(followup.status).toBe(200);
+    const followupHook = followup.body.channels.find((channel: any) => channel.id === 'followup-hook');
+    const followupPty = followup.body.channels.find((channel: any) => channel.id === 'followup-pty');
+    expect(followupHook?.text).toContain('<substitute_trigger>');
+    expect(followupHook?.text).not.toContain('<target');
+    expect(followupPty?.text).not.toContain('<substitute_trigger>');
+
     const ordinary = await preview({ personalSubstitute: false });
     expect(ordinary.body.channels.map((channel: any) => channel.text).join('\n')).not.toContain('Answer briefly.');
   });
