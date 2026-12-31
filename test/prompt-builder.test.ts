@@ -127,6 +127,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 // ─── Imports ──────────────────────────────────────────────────────────────
 
 import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, prepareFollowUpReforkInput, rememberLastCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
+import { PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION } from '../src/core/personal-substitute-prompt.js';
 import { getActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { keepSessionRules, keptSessionRules, sessionRulesIn, withSessionRules } from '../src/services/codex-session-rules.js';
 import { updateSession } from '../src/services/session-store.js';
@@ -898,7 +899,7 @@ describe('buildFollowUpContent', () => {
       const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
       const block = substituteXmlBlock(content, 'substitute_trigger');
       expect(block).toContain('<disclosure>none</disclosure>');
-      expect(block).toContain('只输出答案正文');
+      expect(block).toContain(PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION);
       expect(block).not.toContain('<target');
       expect(block).not.toContain('ou_owner');
       expect(block).not.toContain('on_owner');
@@ -980,6 +981,7 @@ describe('buildFollowUpContent', () => {
     });
     const policyValue = codex.codexAppInput?.additionalContext?.botmux_substitute_policy?.value ?? '';
     const policyBlock = substituteXmlBlock(policyValue, 'substitute_policy');
+    expect(policyBlock).toContain('<match>personal_global_trigger</match>');
     expect(policyBlock).toContain('<disclosure>none</disclosure>');
     expect(policyBlock).toContain('答案正文');
     expect(policyBlock).not.toContain('clearly disclose that you are answering for them');

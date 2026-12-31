@@ -1311,7 +1311,7 @@ function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
     : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
-    `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
+    `  <match>${isPersonalSubstituteTrigger(trigger) ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
     `  <disclosure>${disclosure}</disclosure>`,
     `  <instruction>${substituteInstruction(trigger)}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
@@ -1331,6 +1331,63 @@ function renderSubstituteTarget(trigger?: SubstituteTrigger): string {
     ...(observedMention ? [`  ${observedMention}`] : []),
     '</substitute_target>',
   ].join('\n');
+}
+
+/** User-role identity counterpart for terminal UserPromptSubmit hooks. Personal
+ * turns keep the no-target contract; legacy configured-target turns retain the
+ * exact effective target (including observed fills) outside the hidden envelope.
+ * This is deliberately separate from the Codex App renderer above. */
+function renderHookSubstituteTarget(trigger: SubstituteTrigger): string {
+  if (isPersonalSubstituteTrigger(trigger)) return '';
+  return [
+    '<substitute_target>',
+    `  ${renderLegacySubstituteTarget(trigger)}`,
+    '</substitute_target>',
+  ].join('\n');
+}
+
+function isObservedTargetMention(
+  observed: NonNullable<SubstituteTrigger['observedMention']>,
+  mention: LarkMention,
+): boolean {
+  return Boolean(
+    (observed.appId && mention.appId === observed.appId)
+    || (observed.openId && mention.openId === observed.openId)
+    || (observed.userId && mention.userId === observed.userId)
+    || (observed.unionId && mention.unionId === observed.unionId),
+  );
+}
+
+/** Split the legacy mixed block only at a real terminal-hook boundary. The
+ * envelope key sets accept substitutePolicy but not substitute/substituteTarget,
+ * so a missed split fails safe: mixed identity remains visible user-role text
+ * instead of being promoted by Codex TUI's developer additionalContext. */
+export function splitSubstituteForHook<K extends string>(
+  blocks: ReadonlyArray<{ key: K; text: string }>,
+  trigger?: SubstituteTrigger,
+  mentions?: LarkMention[],
+): Array<{ key: K; text: string }> {
+  const observed = trigger && !isPersonalSubstituteTrigger(trigger) ? trigger.observedMention : undefined;
+  return blocks.flatMap(block => {
+    // The ordinary mentions block duplicates the observed target in production.
+    // Remove only that identity from the hidden block; other mentions retain
+    // their existing channel. Without reliable structured evidence, keep the
+    // whole block visible under a non-envelope key rather than risking promotion.
+    if (block.key === 'mentions' && observed) {
+      const hasStableIdentity = !!(observed.appId || observed.openId || observed.userId || observed.unionId);
+      if (!mentions || !hasStableIdentity) return [{ key: 'substituteTarget' as K, text: block.text }];
+      const remaining = mentions.filter(mention => !isObservedTargetMention(observed, mention));
+      if (remaining.length === mentions.length) return [{ key: 'substituteTarget' as K, text: block.text }];
+      return remaining.length > 0 ? [{ ...block, text: renderMentionBlock(remaining) }] : [];
+    }
+    if (block.key !== 'substitute' || !trigger) return [block];
+    const policy = renderSubstitutePolicy(trigger);
+    const target = renderHookSubstituteTarget(trigger);
+    return [
+      ...(policy ? [{ key: 'substitutePolicy' as K, text: policy }] : []),
+      ...(target ? [{ key: 'substituteTarget' as K, text: target }] : []),
+    ];
+  });
 }
 
 export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: Locale, cliId?: string): string {
@@ -2308,15 +2365,15 @@ export type NewTopicOpts = {
 
 export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role' | 'steward'
   | 'summaryMemory' | 'responseStyle' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
-  | 'relatedTopics' | 'messageLocation' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
+  | 'relatedTopics' | 'messageLocation' | 'userMessage' | 'sender' | 'substitute' | 'substitutePolicy' | 'substituteTarget' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
 const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
   'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics', 'messageLocation',
-  // substitute 是宿主路由/指令块（含个人分身指令与旧群替身 target），随 sender 等
-  // 元数据一起走 hook sidecar，避免每轮裸拼进 PTY 可见输入；不支持 hook 的 CLI
-  // 或信封超限回退 inline 时仍由 buildNewTopicPrompt 原样送达。
-  'substitute',
+  // 只隐藏宿主拥有的 substitutePolicy。legacy mixed substitute 与事件侧
+  // substituteTarget 均不在白名单：拆分若遗漏会留在 user-role PTY，绝不会
+  // 被 Codex TUI 的 developer additionalContext 提升权限。
+  'substitutePolicy',
 ]);
 
 function renderPromptMessageLocation(location: InboundMessageLocation | undefined, replyDelivery: ReplyDelivery): string {
@@ -2427,8 +2484,9 @@ function buildCompactTraexBuiltinSkillCatalog(
 }
 
 /** opening 的 hook 模式（#794 后续）：whiteboard/sender/mentions 搬进 hook envelope，
- *  PTY 文本只剩用户正文（+ role/summaryMemory 等稳定上下文）。与 follow-up 同一套
- *  sidecar/claim 机制。inline 模式（hookMode=false）输出与历史完全一致。 */
+ *  PTY 文本只剩用户正文（+ role/summaryMemory 等稳定上下文）；legacy substituteTarget
+ *  例外，始终以 user-role 可见文本保留。与 follow-up 同一套 sidecar/claim 机制。
+ *  inline 模式（hookMode=false）输出与历史完全一致。 */
 export function buildNewTopicBlocks(
   userMessage: string,
   sessionId: string,
@@ -2685,7 +2743,8 @@ export function buildNewTopicBlocks(
     : userMessage;
   // bare（transcript + solo）：裸文本 + `[附件]`/`[@提及]` 行，附件/提及已折进正文，
   // 下面的 sender / senderNote / attachHint / mentionBlock 一并跳过。
-  // hook 模式（#794 后续）：PTY 文本只保留用户正文，不再包 <user_message> 外壳。
+  // hook 模式（#794 后续）：PTY 文本只保留用户正文与未隐藏的 user-role 块
+  // （含 legacy substituteTarget），不再包 <user_message> 外壳。
   // 理由同 follow-up：会话发现主防线是 collectBotmuxSessionIdentities 按文件名排除，
   // 标题提取有 ?? rawContent 兜底。inline 且非 bare 时保持原样。
   const userBlock = bare
@@ -2879,8 +2938,8 @@ export function buildNewTopicCliInput(
   // 与旧行为一致。否则首轮按 bot 语言、续轮回落进程默认会造成同会话语言混排。
   locale = locale ?? localeForBot(opts?.larkAppId);
   // hook 注入模式（#794 后续）：opening 也走 sidecar——whiteboard/sender/mentions/
-  // availableBots 写入 per-turn sidecar，PTY 文本只剩用户正文（+ role/summaryMemory
-  // 等稳定上下文），不再包 `<user_message>` 外壳。无须注入的 envelope（空）时不落盘
+  // availableBots 与宿主 substitutePolicy 写入 per-turn sidecar；legacy substituteTarget
+  // 与其余未隐藏块留在 user-role PTY，不再包 `<user_message>` 外壳。无须注入的 envelope（空）时不落盘
   // sidecar、仍去 `<user_message>`；缺失 turnId、正文/PTY 文本清洗后以 `!`/`/` 开头
   // （防止触发 Claude 交互式 Bash 或原生斜杠命令）或条件不满足/超限时 fail-closed 回退 inline。
   const hookTurnId = opts.turnId;
@@ -2905,10 +2964,10 @@ export function buildNewTopicCliInput(
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
     }) : undefined;
   if (hookTurnId && hookConfigPath) {
-    const blocks = buildNewTopicBlocks(
+    const blocks = splitSubstituteForHook(buildNewTopicBlocks(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
-    );
+    ), opts.substituteTrigger, mentions);
     const { keys: envelopeKeys, envelope: hookEnvelope } = newTopicHookEnvelope(
       blocks, cliId, () => hasInstalledSessionRulesHookCached(hookConfigPath),
     );
@@ -3054,12 +3113,12 @@ export function buildNewTopicCliInput(
  * Mirrors buildNewTopicPrompt structure but for subsequent messages.
  * Session ID is omitted for adopt mode and CLIs with injectsSessionContext.
  */
-export type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+export type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'substitutePolicy' | 'substituteTarget' | 'senderNote' | 'attachments' | 'mentions';
 
 export const FOLLOW_UP_ENVELOPE_KEYS: ReadonlySet<FollowUpBlockKey> = new Set<FollowUpBlockKey>([
   'responseStyle', 'formatting', 'reminder', 'whiteboard', 'steward', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics',
-  // 同 opening：substitute 指令/身份块进 hook sidecar，PTY 可见文本零 XML 噪音。
-  'substitute',
+  // 同 opening：仅宿主 policy 可隐藏；事件身份始终留在 user-role PTY。
+  'substitutePolicy',
 ]);
 
 /**
@@ -3411,7 +3470,8 @@ function buildFollowUpBlocksResult(
 
   // bare（transcript + solo）：裸文本 + `[附件]`/`[@提及]` 行，附件/提及已折进正文，
   // 下面的 sender / senderNote / attachments / mentions 块一并跳过；substitute 保留。
-  // hook 模式（#794 后续）：PTY 文本只保留用户正文，不再包 <user_message> 外壳。
+  // hook 模式（#794 后续）：PTY 文本只保留用户正文与未隐藏的 user-role 块
+  // （含 legacy substituteTarget），不再包 <user_message> 外壳。
   // 外壳的唯一作用是给 transcript 消费方（会话发现 / 标题提取）做结构标记，
   // 但会话发现的主防线是 collectBotmuxSessionIdentities 的按文件名排除（不依赖
   // transcript 内容），标题提取有 ?? rawContent 兜底，所以 hook 模式下可以去掉。
@@ -4084,8 +4144,8 @@ function buildFollowUpCliInputUnmarked(
   // turnId 是 claim 的权威键：缺失时无法做 turn 绑定，回退 inline（避免 reminder 被
   // 剥离却无 sidecar 可领）。
   //
-  // #794 后续：sender/mentions 也搬进 hook envelope，PTY 文本只剩用户正文（+ role/
-  // summaryMemory 等稳定上下文）。模型经 system-reminder 仍看得到发送者与提及，
+  // #794 后续：sender/mentions 也搬进 hook envelope，PTY 文本只剩用户正文、未隐藏的
+  // user-role 块与稳定上下文。模型经 system-reminder 仍看得到发送者与提及，
   // 输入框不再出现 <user_message>/<sender>/<mentions> 标签。代价：hook 注入内容不落
   // transcript，insight 发送者归因对 hook 模式会话降级为「未知用户」（用户已确认接受）。
   const hookTurnId = opts?.turnId;
@@ -4097,9 +4157,11 @@ function buildFollowUpCliInputUnmarked(
       sessionId,
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
     })) {
-    const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
-    // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
-    // 输入框与 transcript 仍只有用户正文。
+    const blocks = splitSubstituteForHook(
+      buildFollowUpBlocks(content, sessionId, opts, true), opts.substituteTrigger, opts.mentions,
+    );
+    // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope；
+    // 输入框与 transcript 保留用户正文及未隐藏的 user-role 块。
     const ptyText = blocks
       .filter((b) => !FOLLOW_UP_ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
