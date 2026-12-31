@@ -290,6 +290,32 @@ describe('applyDelegatedGrants', () => {
     );
   });
 
+  it.each([
+    ['sameOwnerBot to configuredExternalBot', true],
+    ['configuredExternalBot to sameOwnerBot', false],
+  ])('keeps granting when another independent delegator source remains: %s', async (_label, initialSameOwnerTrust) => {
+    const bot = getBot(RECV);
+    bot.config.grantDelegateBots = ['cli_sib'];
+    bot.config.trustSameOwnerBots = initialSameOwnerTrust;
+    const msg = kickoffCard();
+    const id = { open_id: 'ou_second', union_id: 'on_second' };
+    msg.mentions.push({ key: '@_user_3', id, name: 'Second' });
+    const add = grantStore.addChatGrant;
+    const first = vi.spyOn(grantStore, 'addChatGrant').mockImplementationOnce(async (...args) => {
+      const result = await add(...args);
+      bot.config.trustSameOwnerBots = !initialSameOwnerTrust;
+      return result;
+    });
+    try {
+      expect(await applyDelegatedGrants(RECV, msg, { chatType: 'group', ...SIB }))
+        .toEqual(['ou_req', 'ou_second']);
+      expect(replyMock).toHaveBeenCalledTimes(1);
+      expect(bot.config.chatGrants?.[msg.chat_id]).toEqual(['ou_req', 'ou_second']);
+    } finally {
+      first.mockRestore();
+    }
+  });
+
   it('skips a human in the receiving team without a grant or notification, not a different team', async () => {
     applyPlatformTeamSync(dir, { rev: 'r1', teams: [
       { teamId: 'a', teamName: 'A', groupChatIds: [], memberUnionIds: ['on_member'], bots: [{ appId: RECV }] },

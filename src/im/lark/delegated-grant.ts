@@ -175,10 +175,13 @@ export async function applyDelegatedGrants(
       const beforeWrite = (tx: GrantTx) => {
         // 前一个目标落库或等待写锁期间，团队名册可能已经更新。
         if (alreadyTrusted(tgt)) throw new Error('delegation_already_trusted');
-        // 所有委托来源都按当前资格复核。锁内不再调用可能清理过期授权的
-        // evaluateTalk，直接核对最新黑名单，并从本次写事务判断已有额度。
+        // 所有委托来源都按当前资格复核。来源之间相互独立：发送方可能同时命中
+        // 多条信任腿，批次中途一条被关但另一条仍有效时应继续，不要求来源类型不变。
+        // 锁内不再调用可能清理过期授权的 evaluateTalk，直接核对最新黑名单，
+        // 并从本次写事务判断已有额度。
+        const currentDelegator = resolveGrantDelegator(larkAppId, opts);
         const blocked = getBot(larkAppId).resolvedBlockedUsers;
-        if (resolveGrantDelegator(larkAppId, opts) !== delegator
+        if (!currentDelegator
           || [...senders].some(id => blocked.includes(id))
           || blocked.includes(tgt.openId)) throw new Error('delegation_revoked');
         const now = Date.now();
@@ -195,7 +198,9 @@ export async function applyDelegatedGrants(
       }
       granted.push({ openId: tgt.openId, name: tgt.name });
     } catch (err) {
-      if (err instanceof Error && err.message === 'delegation_already_trusted') continue;
+      if (err instanceof Error
+        && (err.message === 'delegation_already_trusted'
+          || err.message === 'delegation_already_granted')) continue;
       logger.warn(`[grant:${larkAppId}] delegated grant threw for ${tgt.openId}: ${err instanceof Error ? err.message : err}`);
     }
   }
