@@ -546,6 +546,111 @@ export function buildSuperAgentThreadJumpMarkdown(
   return '';
 }
 
+const SEED_BRIEF_COLLAPSE_THRESHOLD = 400;
+const SEED_BRIEF_PREVIEW_CHARS = 250;
+const MIRROR_BODY_COLLAPSE_THRESHOLD = 400;
+const MIRROR_BODY_PREVIEW_CHARS = 250;
+
+function buildCollapsibleBodyElements(
+  rawContent: string,
+  collapseThreshold: number,
+  previewChars: number,
+  expandLabel: string,
+): Array<Record<string, unknown>> {
+  const normalized = normalizeCardMarkdown(rawContent);
+  if (!normalized) return [];
+  if (normalized.length <= collapseThreshold) {
+    return [{ tag: 'markdown', content: normalized }];
+  }
+  return [
+    { tag: 'markdown', content: truncateMarkdown(normalized, previewChars) },
+    {
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: {
+        title: { tag: 'markdown', content: `<font color='grey'>${expandLabel}（共 ${normalized.length} 字）</font>` },
+        icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined' },
+        icon_position: 'right',
+        icon_expanded_angle: -180,
+      },
+      border: { color: 'grey', corner_radius: '5px' },
+      padding: '8px 8px 8px 8px',
+      elements: [{ tag: 'markdown', content: normalized }],
+    },
+  ];
+}
+
+/** 构造子工单话题根消息的飞书 JSON 2.0 卡片（替代纯文本种子，支持 Markdown 排版、超长折叠与可读来源链接）。 */
+export function buildSuperAgentSeedCard(input: {
+  ticketId: string;
+  title: string;
+  brief: string;
+  originChatId: string;
+  originChatName?: string;
+  brand?: Brand;
+}): string {
+  const brand = input.brand ?? 'feishu';
+  const bodyElements = buildCollapsibleBodyElements(
+    input.brief,
+    SEED_BRIEF_COLLAPSE_THRESHOLD,
+    SEED_BRIEF_PREVIEW_CHARS,
+    '展开完整任务说明',
+  );
+  const readableOriginName = input.originChatName?.trim();
+  const originLink = /^oc_[A-Za-z0-9_-]{1,128}$/.test(input.originChatId)
+    ? `来源：[🔗 ${escapeInline(readableOriginName || '打开来源会话')}](${chatAppLink(input.originChatId, brand)})`
+    : (readableOriginName ? `<font color='grey'>来源：${escapeInline(readableOriginName)}</font>` : '');
+  const footerParts = [
+    ...(originLink ? [originLink] : []),
+    `<font color='grey'>Super-Agent 子任务</font>`,
+  ];
+  const elements: Array<Record<string, unknown>> = [
+    ...bodyElements,
+    ...(bodyElements.length > 0 ? [{ tag: 'hr' }] : []),
+    { tag: 'markdown', content: footerParts.join(' ｜ ') },
+  ];
+  return JSON.stringify({
+    schema: '2.0',
+    config: {},
+    header: {
+      title: { tag: 'plain_text', content: `🧵 ${input.ticketId} · ${escapeInline(input.title)}` },
+      template: 'blue',
+    },
+    body: {
+      direction: 'vertical',
+      elements,
+    },
+  });
+}
+
+/** 构造主入口直通 / Router 追投 / 中途桥接在子话题内镜像留痕的飞书 JSON 2.0 轻量卡片。 */
+export function buildSuperAgentMirrorCard(input: {
+  ticketId: string;
+  label: string;
+  body: string;
+  senderName?: string;
+}): string {
+  const who = input.senderName?.trim() ? `（${escapeInline(input.senderName.trim())}）` : '';
+  const bodyElements = buildCollapsibleBodyElements(
+    input.body,
+    MIRROR_BODY_COLLAPSE_THRESHOLD,
+    MIRROR_BODY_PREVIEW_CHARS,
+    '展开完整内容',
+  );
+  return JSON.stringify({
+    schema: '2.0',
+    config: {},
+    header: {
+      title: { tag: 'plain_text', content: `↪ ${escapeInline(input.label)} · ${input.ticketId}${who}` },
+      template: 'grey',
+    },
+    body: {
+      direction: 'vertical',
+      elements: bodyElements.length > 0 ? bodyElements : [{ tag: 'markdown', content: `<font color='grey'>（无正文）</font>` }],
+    },
+  });
+}
+
 /** 构造全局入口的「已路由/新建子线程」飞书 JSON 2.0 卡片（带直达子话题/新群深链）。 */
 export function buildSuperAgentReceiptCard(input: {
   ticket: SuperAgentTicket;
