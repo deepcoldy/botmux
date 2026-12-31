@@ -219,4 +219,14 @@ describe('guest shell policy', () => {
   ])('does not bother the owner for: %s', command => {
     expect(verdict(command)).toBe('allow');
   });
+
+  it.each([
+    { command: 'rg --hidden -v nothing', expected: 'high' },
+    { command: 'rg PORT', expected: 'allow' },
+    { command: 'rg PORT docs', expected: 'allow' },
+    { command: "rg -g '.env' SERVICE_PASSPHRASE", expected: 'high' },
+    { command: 'rg -uu SERVICE_PASSPHRASE', expected: 'high' },
+  ])('keeps search semantics without ripgrep: $command', ({ command, expected }) => {
+    expect(verdict(command, { env: { PATH: join(root, 'no-ripgrep') } })).toBe(expected);
+  });
 });
