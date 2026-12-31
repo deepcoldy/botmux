@@ -1999,4 +1999,84 @@ describe("SuperAgent ticket progress aggregation", () => {
       { kind: "superagent", id: "T-2" },
     ]);
   });
+
+  it("hides the router list on a worker thread whose origin root equals its worker root in per_chat mode", () => {
+    const store = new SuperAgentStore(superAgentDbPath(tempDir));
+    try {
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Same-root worker ticket",
+        status: "running",
+        originChatId: "oc_chat_a",
+        originRootMessageId: "om_same_root",
+        workerAppId: "cli_router_1",
+        workerChatId: "oc_chat_a",
+        workerThreadRoot: "om_same_root",
+        workerSessionId: "sess_worker_1",
+        now: 1000,
+      });
+    } finally {
+      store.close();
+    }
+
+    // In per_chat mode the origin-scoped query would otherwise return this
+    // ticket for the worker session itself; the worker-binding check is the
+    // only guard that suppresses the nested router list.
+    const items = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_worker_1",
+      chatId: "oc_chat_a",
+      rootMessageId: "om_same_root",
+      superAgentConfig: { enabled: true, routerSessionMode: "per_chat" as const },
+      dataDir: tempDir,
+    });
+    expect(items).toEqual([]);
+  });
+
+  it("deduplicates a dispatch subtopic by thread root when no jump URL is resolvable", () => {
+    writeFileSync(join(tempDir, "orchestrate-dispatch.json"), JSON.stringify({
+      om_shared_root: {
+        orchSessionId: "sess_router_1",
+        orchChatId: "oc_home_1",
+        targetChatId: "oc_home_1",
+        targetAppIds: ["cli_worker_1"],
+        title: "Dispatched shared topic",
+        createdAt: 1000,
+      },
+    }));
+
+    const store = new SuperAgentStore(superAgentDbPath(tempDir));
+    try {
+      store.upsertRouterState("cli_router_1", { homeChatId: "oc_home_1" }, 1000);
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Overlapping ticket without thread link",
+        status: "running",
+        originChatId: "oc_home_1",
+        workerAppId: "cli_worker_1",
+        workerChatId: "oc_home_1",
+        workerThreadRoot: "om_shared_root",
+        now: 2000,
+      });
+    } finally {
+      store.close();
+    }
+
+    // No session row / worker_thread_id means neither side has a URL, so URL
+    // dedupe cannot cover the overlap; the thread-root set must.
+    const snapshot = readSessionTaskProgress({
+      sessionId: "sess_router_1",
+      cliId: "claude",
+      larkAppId: "cli_router_1",
+      chatId: "oc_home_1",
+      superAgentConfig: { enabled: true, routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+      localAppIds: new Set(["cli_router_1", "cli_worker_1"]),
+      brand: "feishu",
+    });
+
+    expect(snapshot.children.map(c => ({ kind: c.kind, id: c.id }))).toEqual([
+      { kind: "subtopic", id: "om_shared_root" },
+    ]);
+  });
 });
