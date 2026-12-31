@@ -213,6 +213,7 @@ describe('TRAE shared-daemon terminal identity', () => {
     ['left', 'Context 79% left'],
     ['used', 'Context 79% used'],
     ['unused', 'Context 100% unused'],
+    ['pending', 'Context pending'],
     ['em-dash', 'Context —'],
     ['en-dash', 'Context –'],
     ['hyphen', 'Context -'],
@@ -276,6 +277,7 @@ describe('TRAE shared-daemon terminal identity', () => {
     // to the marker (a doubled dash is a malformed cell, not the marker).
     for (const cell of [
       'Context 100% unusedx', 'Context 79% leftish', 'Context 0% usedx',
+      'Context pendingx', 'Context Pending',
       'Context —foo', 'Context -bar', 'Context –x',
       'Context --', 'Context ——', 'Context ——foo', 'Context —–', 'Context –-', 'Context -—',
     ]) {

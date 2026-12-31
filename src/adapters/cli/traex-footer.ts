@@ -112,11 +112,18 @@ export const TRAEX_CONTEXT_PERCENT_SOURCE = '\\d+% (?:left|used|unused)';
  * 0.223.0 `unused` rename. Deliberately excludes `used`: bare `N% used` is
  * common disk/memory transcript output, and the anchored footer predicates
  * (which carry full geometry) still accept `used` via
- * {@link TRAEX_CONTEXT_PERCENT_SOURCE}. */
+ * {@link TRAEX_CONTEXT_PERCENT_SOURCE}. `pending` is likewise excluded: it is the
+ * post-resume "usage not returned yet" cell and is only trustworthy in the
+ * geometry-anchored live footer below the composer, never from a bare byte
+ * stream (transcript text can quote it). */
 export const TRAEX_CONTEXT_READY_METER_SOURCE = '\\d+% (?:left|unused)';
-/** The full Context cell, including the pre-usage empty-session dash marker.
- * Captures show three dash glyphs: U+2014 (—), U+2013 (–) and ASCII '-'. */
-export const TRAEX_CONTEXT_CELL_SOURCE = `Context (?:${TRAEX_CONTEXT_PERCENT_SOURCE}|[—–-])`;
+/** The full Context cell, including the pre-usage empty-session dash marker
+ * and the post-resume `pending` state (usage not returned yet). Captures show
+ * three dash glyphs: U+2014 (—), U+2013 (–) and ASCII '-'. The `pending` label
+ * is exact lowercase as rendered by TraeX (verified in the 0.225.0 binary).
+ * This is a cell BODY only: {@link MODEL_CONTEXT_ROW} supplies the live-footer
+ * geometry anchor, so the word itself cannot match transcript/draft text. */
+export const TRAEX_CONTEXT_CELL_SOURCE = `Context (?:${TRAEX_CONTEXT_PERCENT_SOURCE}|pending|[—–-])`;
 /** Full model/context status row in the live footer geometry. */
 const MODEL_CONTEXT_ROW = new RegExp(
   `^[ \\t]*\\S[^│\\r\\n]* · (?:[^│\\r\\n]* · )?${TRAEX_CONTEXT_CELL_SOURCE}(?: · [^\\r\\n]*)?[ \\t]*$`,
@@ -370,7 +377,9 @@ export function traexDimSuggestionMasksDraft(screen: string, cells: readonly Scr
  * Fresh 0.211 startup and resume can paint an initialized composer without
  * the old model/directory banner. Only the bottom input surface and its
  * model/context footer can prove initialization. Context — is the native
- * empty-session footer before token usage exists.
+ * empty-session footer before token usage exists; a restored session can
+ * briefly render `Context pending` until usage is returned. Both are
+ * usage-unknown cells accepted only in the live footer geometry.
  * The worker supplies an authoritative rendered viewport, never raw PTY bytes.
  */
 export function traexRestoredComposerReady(screen: string, opts: TraexComposerReadyOptions = {}): boolean {
