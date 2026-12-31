@@ -3128,11 +3128,15 @@ async function dispatchSessionTurn(
       sessionStore.closeSession(session.sessionId);
     });
   };
-  const abortUnstartedNewSharedSession = async (): Promise<void> => {
+  const abortUnstartedNewSharedSession = async (
+    { preserveSharedSeed = false }: { preserveSharedSeed?: boolean } = {},
+  ): Promise<void> => {
     disarmLoudFinalSuppression(newDs);
     discardTriggerStreamingCard(newDs, triggerId);
-    rollbackNewSharedReplyState?.();
-    withdrawSharedTopicSeed();
+    if (!preserveSharedSeed) {
+      rollbackNewSharedReplyState?.();
+      withdrawSharedTopicSeed();
+    }
     await retireUnstartedReservation();
   };
   const handleLostFirstOwnerReservation = (): TriggerResponse => {
@@ -3411,6 +3415,7 @@ async function dispatchSessionTurn(
 
   if (req.options?.waitForFinalOutput) {
     let waitDispatchThrew = false;
+    let waitDispatchError: unknown;
     const waitResult = await waitForSessionFinalOutput(
       newDs,
       triggerId,
@@ -3433,6 +3438,7 @@ async function dispatchSessionTurn(
           releaseInitialReservation();
         } catch (err) {
           waitDispatchThrew = true;
+          waitDispatchError = err;
           throw err;
         }
       },
@@ -3440,7 +3446,9 @@ async function dispatchSessionTurn(
       internal?.onLateFailure,
     );
     if (waitDispatchThrew && (sharedTopicRootId || rollbackNewSharedReplyState)) {
-      await abortUnstartedNewSharedSession();
+      await abortUnstartedNewSharedSession({
+        preserveSharedSeed: isTerminalMissingWorkingDirError(waitDispatchError),
+      });
     }
     return waitResult;
   }
@@ -3598,32 +3606,46 @@ async function dispatchSessionTurn(
       // write itself fails (disk full/EIO), we must NOT claim `state:failed` —
       // the caller could never observe it and would see `running` forever. In
       // that double-failure case return a 5xx so the caller treats it as an
-      // unknown hard error (and the next boot's reconcile will converge the
-      // still-`attempting` lease). Only on a successful durable write do we
-      // return the terminal failed. (finding: double storage failure must be a
-      // fail-closed 5xx, not a phantom `failed`.)
+      // unknown hard error; a keyed lease stays attempting for next-boot reconcile.
+      // Only on a successful durable write do we return the terminal failed.
+      // (finding: double storage failure must be a fail-closed 5xx, not a phantom `failed`.)
       let terminalDurable = false;
-      if (idempotencyKey) {
-        try {
-          asyncTriggerStore.recordFailedStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'dispatch_unknown');
-          terminalDurable = true;
-        } catch (e) {
-          logger.error(`[idempotency] dispatch threw AND recordFailedStrict failed — lease stays attempting for next-boot reconcile: ${(e as Error).message}`);
+      try {
+        // Every begun async trigger has a pollable result, not only a keyed one.
+        asyncTriggerStore.recordFailedStrict(session.sessionId, triggerId, Date.now(), larkAppId, 'dispatch_unknown');
+        terminalDurable = true;
+      } catch (e) {
+        const pending = newDs.asyncTriggerResults?.get(triggerId);
+        if (pending?.status === 'pending' && pending.hostMemoryRejectedAt === undefined) {
+          // Keep the exact failed dispatch retryable by trigger-result and by a
+          // same-key retry. Without this marker the retained active session would
+          // poll `running` forever, while a keyed retry could infer a phantom
+          // terminal from its attempting lease without ever repairing the store.
+          delete pending.awaitingWorkerAdmission;
+          pending.deferredLaunchFailedAt ??= Date.now();
         }
+        logger.error(`[trigger] dispatch threw AND recordFailedStrict failed — terminal outcome is not durable: ${(e as Error).message}`);
       }
-      withdrawSharedTopicSeed();
+      const terminalMissingDir = isTerminalMissingWorkingDirError(err);
       // MissingWorkingDirError is a proved pre-accept refusal, not an unknown
       // dispatch. forkFreshOpening has abandoned only this trigger's opening;
       // keep the session alive so its older followers can recover in FIFO order.
-      if (!isTerminalMissingWorkingDirError(err)) {
+      // Those followers may already use the shared seed as their reply root, so
+      // retaining the session also requires retaining that seed and its state.
+      if (terminalMissingDir) {
+        if (sharedTopicRootId || rollbackNewSharedReplyState) {
+          await abortUnstartedNewSharedSession({ preserveSharedSeed: true });
+        }
+      } else {
+        withdrawSharedTopicSeed();
         try { await closeSessionForBackgroundCleanup(session.sessionId, 'trigger-session cleanup'); } catch { /* best-effort; terminal already durable if terminalDurable */ }
       }
-      if (idempotencyKey && !terminalDurable) {
+      if (!terminalDurable) {
         return {
-          ok: false, errorCode: 'trigger_failed',
+          ok: false, triggerId, errorCode: 'trigger_failed',
           error: `dispatch failed and terminal outcome could not be persisted: ${(err as Error).message}`,
           target: { kind: 'turn', sessionId: session.sessionId, chatId },
-          idempotencyKey,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         };
       }
       return {
@@ -3665,7 +3687,9 @@ async function dispatchSessionTurn(
     }
   } catch (err) {
     if (sharedTopicRootId || rollbackNewSharedReplyState) {
-      await abortUnstartedNewSharedSession();
+      await abortUnstartedNewSharedSession({
+        preserveSharedSeed: isTerminalMissingWorkingDirError(err),
+      });
     }
     throw err;
   }

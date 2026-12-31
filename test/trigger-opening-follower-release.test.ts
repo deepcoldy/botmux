@@ -57,6 +57,7 @@ vi.mock('../src/im/lark/client.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
   replyMessage: vi.fn(async () => 'om_reply'),
   sendMessage: vi.fn(async () => 'om_top'),
+  deleteMessage: vi.fn(async () => true),
   isHumanOpenId: vi.fn(async () => true),
   addReaction: vi.fn(async () => 'reaction'),
   removeReaction: vi.fn(async () => {}),
@@ -96,8 +97,10 @@ vi.mock('../src/core/protected-http-egress.js', async importOriginal => ({
   resolveProtectedHttpEgressTargets: mocks.resolveEgressTargets,
 }));
 
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { resolveSender } from '../src/im/lark/identity-cache.js';
+import { deleteMessage } from '../src/im/lark/client.js';
+import { resolveSessionReplyTarget } from '../src/core/reply-target.js';
 import {
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleNewTopic as handleNewTopic,
@@ -280,17 +283,20 @@ describe('messages that arrive before a new session has forked its opening', () 
     await settle();
   }
 
-  const say = (messageId: string, text: string) =>
-    handleThreadReply(humanMessage(messageId, text), chatCtx(messageId));
+  const say = (messageId: string, text: string, replyRootId?: string) =>
+    handleThreadReply(humanMessage(messageId, text), {
+      ...chatCtx(messageId),
+      ...(replyRootId ? { replyRootId } : {}),
+    });
 
   /** Start an opening and park one message behind it before it forks. */
-  async function openWithFollower(startOpening: () => Promise<unknown>) {
+  async function openWithFollower(startOpening: () => Promise<unknown>, replyRootId?: string) {
     const opening = startOpening();
     await reserved.promise;
     const ds = activeSessions.get(sessionKey(CHAT, APP))!;
     expect(ds.initialStartPending).toBe(true);
     expect(mocks.spawnWorker).not.toHaveBeenCalled();
-    await say('om_in_window', 'IN_WINDOW');
+    await say('om_in_window', 'IN_WINDOW', replyRootId);
     expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_in_window']);
     return { ds, opening };
   }
@@ -486,6 +492,51 @@ describe('messages that arrive before a new session has forked its opening', () 
     expect(deliveredTurns()).toEqual(['om_later']);
     expect(ds.session.queuedActivationTail).toBeUndefined();
     expect(ds.initialStartPending).toBe(false);
+  });
+
+  it.each([
+    ['fire-and-forget', undefined],
+    ['waitForFinalOutput', { waitForFinalOutput: true, timeoutMs: 1000 }],
+    ['asyncReturnSessionId', { asyncReturnSessionId: true }],
+  ] as const)('%s: a shared missing-directory opening keeps the seed used by its admitted followers', async (_name, options) => {
+    getBot(APP).config.regularGroupReplyMode = 'shared';
+    // Explicit shared topics have an extra roster/mode lookup before creation.
+    // Hold only the lookup immediately preceding the fork, once the new session
+    // has been registered and a follower can actually join its route.
+    mocks.listChatBotMembers.mockImplementation(async () => {
+      if (activeSessions.size === 0) return [];
+      await holdBeforeFork();
+      return [];
+    });
+    const { ds, opening } = await openWithFollower(() => trigger(
+      options,
+      { presentation: { topicMessage: 'SHARED_OPENING' } },
+    ), 'om_top');
+    mocks.spawnWorker.mockImplementationOnce(() => { throw new MissingWorkingDirError('/tmp'); });
+    mayFork.resolve();
+    const opened = await opening.catch(() => undefined) as any;
+    await say('om_later', 'LATER', 'om_top');
+    await settleDeferredFollowers(ds, 1);
+
+    if (options?.asyncReturnSessionId) {
+      expect(opened).toMatchObject({ ok: false, state: 'failed', errorCode: 'no_output' });
+    }
+    const triggerId = opened?.triggerId ?? Object.keys(ds.session.turnReplyContexts ?? {})
+      .find(turnId => turnId.startsWith('trg_'))!;
+    expect(triggerId).toBeTruthy();
+    expect(received.find(message => message.type === 'init')?.turnId).toBe('om_in_window');
+    expect(deliveredTurns()).toEqual(['om_later']);
+    expect(ds.session.status).toBe('active');
+    expect(vi.mocked(deleteMessage)).not.toHaveBeenCalled();
+    expect(ds.currentReplyTarget?.rootMessageId).toBe('om_top');
+    expect(ds.session.currentReplyTarget?.rootMessageId).toBe('om_top');
+    expect(ds.session.turnReplyContexts?.[triggerId]?.target)
+      .toEqual({ mode: 'thread', rootMessageId: 'om_top' });
+    expect(ds.session.replyTargets?.[triggerId]?.rootMessageId).toBe('om_top');
+    expect(resolveSessionReplyTarget(ds, 'om_in_window'))
+      .toEqual({ mode: 'thread', rootMessageId: 'om_top' });
+    expect(resolveSessionReplyTarget(ds, 'om_later'))
+      .toEqual({ mode: 'thread', rootMessageId: 'om_top' });
   });
 
   /** The opening is gone: the next message starts the CLI with the first
