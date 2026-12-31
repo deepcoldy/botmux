@@ -5,7 +5,7 @@ import { join, dirname } from 'node:path';
 import { FleetSupervisor, pidAlive, type FleetBotSpec } from '../src/core/fleet-supervisor.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { readFleetState, writeFleetState } from '../src/core/fleet-state-store.js';
-import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
+import { fleetProcessIdentityRuntime, readFleetProcessCommandLine } from '../src/core/fleet-process-identity.js';
 import {
   fleetStatePath, fleetCommandPath, stopBotViaSupervisor, resolveFleetBotByAppId,
 } from '../src/core/fleet-runtime.js';
@@ -531,7 +531,11 @@ describe('fleet cold-start staggering', () => {
       const original = spawnTsScript(holdScript, [], { stdio: 'ignore' });
       const originalPid = original.pid!;
       try {
-        await waitFor(() => pidAlive(originalPid), 3000);
+        // bun 的 spawn 在子进程 exec 完成前就返回，此时 /proc/<pid>/cmdline 为空。旧行没有
+        // processStart，只能靠命令行认人；读到空值会被当成 pid 复用，不发 SIGTERM（#5084）。
+        expect(await waitFor(
+          () => readFleetProcessCommandLine(originalPid)?.includes(holdScript) === true, 3000,
+        )).toBe(true);
         const nowIso = new Date().toISOString();
         writeFleetState(fleetStatePath(), {
           supervisorPid: 0,
