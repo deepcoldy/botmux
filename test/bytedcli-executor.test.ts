@@ -450,6 +450,23 @@ describe('bounded host business execution', () => {
       expect(result).toMatchObject({ errorCode: 'upstream_failed', stdoutBase64: '', stderrBase64: '' });
     }
   });
+  it('rejects a nonzero-exit CAT result even when its payload matches the queried thread', async () => {
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+        thread_id: 'thread-123', run_id: 'run-1', status: 'success', result: 'answer',
+        messages: [{ type: 'human', content: 'question\nCAT_FOLLOW_UP_ID=655dd391-04ed-4f38-8880-6a66a1a984ae',
+          response_metadata: { run_id: 'run-1' } }],
+      } })),
+      stderr: Buffer.from('private stderr'), exitCode: 1,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']);
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'rejected', errorCode: 'upstream_failed',
+      stdoutBase64: '', stderrBase64: '' });
+    expect(s.dispatches).toHaveLength(1);
+    expect(s.audit.at(-1)).toMatchObject({ dispatched: true, outcome: 'rejected', errorCode: 'upstream_failed' });
+  });
   it('only returns a requested CAT answer when the run and message state agree', async () => {
     const query = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
       '--thread-id', 'thread-123', '--run-id', 'matching-run']);
