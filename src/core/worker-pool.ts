@@ -509,7 +509,7 @@ import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
-  cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
+  stageAppCotCompletion, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
 import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
@@ -4451,7 +4451,18 @@ export function refreshElapsedCards(
     const startup = activeRemoteStartupStage(ds);
     const working = startup ? undefined : activeRemoteWorkingSince(ds);
     const timer = startup ?? working;
-    if (ds.suppressRecoveryCard || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
+    if (ds.suppressRecoveryCard) {
+      const progress = recoveredAppProgress(ds);
+      if (!progress || ds.cardPatchInFlight || ds.pendingCardJson || streamingStatusCardSuppressed(ds)
+        || !canPatchRecoveredProgress(ds) || commentaryExecution(ds)?.execution !== progress
+        || now - (ds.localActivityPatchedAt ?? 0) < WORKING_ELAPSED_TICK_MS) continue;
+      // Reuse the state-edge renderer and its exact-card write/retry fences.
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      ds.localActivityPatchedAt = now;
+      refreshed += 1;
+      continue;
+    }
+    if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
       continue;
     }
     if (ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce) continue;
@@ -50700,6 +50711,7 @@ function persistCodexAppRecoverySettlement(
 ): void {
   const priorLedger = ds.session.codexAppDispatchLedger;
   const priorCommits = ds.session.codexAppGenerationCommits;
+  const priorCot = ds.session.codexAppCotCompletions;
   const priorRecovery = ds.session.ordinaryTurnRecovery;
   const priorActivationJournal = matchedActivationToken
     ? snapshotQueuedActivationJournal(ds.session)
@@ -50712,8 +50724,11 @@ function persistCodexAppRecoverySettlement(
   if (sink === 'lark' && ordinaryTurnRecoveryEligible(ds)) {
     stageOrdinaryTurnRecoveryTerminal(ds.session, { turnId: msg.turnId, ...codexAppSettlementOutcome(msg) });
   }
-  try { sessionStore.updateSession(ds.session); }
-  catch (error) {
+  try {
+    if (sink === 'lark' && codexAppSettlementOutcome(msg).status === 'completed') stageAppCotCompletion(ds, msg);
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.codexAppCotCompletions = priorCot;
     ds.session.codexAppDispatchLedger = priorLedger;
     ds.session.codexAppGenerationCommits = priorCommits;
     ds.session.ordinaryTurnRecovery = priorRecovery;

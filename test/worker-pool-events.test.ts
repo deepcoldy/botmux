@@ -126,7 +126,7 @@ import {
   __testOnly_setupWorkerHandlers,
   getDaemonStreamingCardUsageSnapshot as detailsSnapshot,
   setActiveSessionsRegistry,
-  refreshStreamingCardUsage,
+  refreshElapsedCards, refreshStreamingCardUsage,
   scheduleCardPatch,
   postTurnStartingCard,
   initWorkerPool,
@@ -595,6 +595,25 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.worker.send).not.toHaveBeenCalled();
     expect(h.ds.replyExecutionStarts?.size ?? 0).toBe(0);
     expect(h.ds.suppressRecoveryCard).toBe(true);
+  });
+
+  it('repaints only the surviving App card on bounded quiet ticks', async () => {
+    const h = restoredApp('om_surviving');
+    const sessions = new Map([['session', h.ds]]);
+    h.bind();
+    h.note('new progress');
+    await advance(60_000);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(refreshElapsedCards(sessions)).toBe(1);
+    await advance(500);
+    expect(updateMessage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(updateMessage).mock.calls[1][1]).toBe('om_surviving');
+    expect(JSON.stringify(vi.mocked(buildStreamingCard).mock.calls.at(-1))).toContain('"elapsedSeconds":160');
+    expect(refreshElapsedCards(sessions)).toBe(0);
+    h.ds.session.codexAppDispatchLedger = [];
+    await advance(60_000);
+    expect(refreshElapsedCards(sessions)).toBe(0);
+    expect(h.reply).not.toHaveBeenCalled();
   });
 
   it('keeps silent recovery silent when there is no surviving App card or start timestamp', async () => {

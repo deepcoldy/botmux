@@ -201,6 +201,28 @@ export function canResumeCotMessage(ds: Pick<DaemonSession, 'session' | 'larkApp
   } catch { return false; }
 }
 
+// Stage with the ledger pop, so losing the worker before its terminal IPC
+// cannot turn a committed success into an interruption. Never grants resume.
+export function stageAppCotCompletion(ds: DaemonSession, turn: { turnId: string; dispatchAttempt?: number }): void {
+  const nativeSessionId = ds.session.cliSessionId;
+  if (!nativeSessionId || turn.dispatchAttempt === undefined || !canResumeCotMessage(ds)) return;
+  const receipt = { turnKey: turnKeyOf(turn), nativeSessionId, targetKey: cotTargetKey(ds.session) };
+  ds.session.codexAppCotCompletions = [...(ds.session.codexAppCotCompletions ?? []), receipt].slice(-RECENT_COT_STATES_MAX);
+}
+
+function appCotCompleted(ds: Pick<DaemonSession, 'session' | 'larkAppId'>, key?: string): boolean {
+  return !!key && !!ds.session.codexAppCotCompletions?.some(r => r.turnKey === key
+    && r.nativeSessionId === ds.session.cliSessionId && r.targetKey === cotTargetKey(ds.session));
+}
+
+export function cotSweepDisposition(
+  ds: Pick<DaemonSession, 'session' | 'larkAppId'>,
+  binding: CotRecoveryBinding,
+): boolean | 'done' {
+  if (cotRecoveryMatches(ds, binding)) return true;
+  return recoveryIdentityMatches(ds, binding) && appCotCompleted(ds, binding.turnKey) ? 'done' : false;
+}
+
 export function cotRecoveryMatches(
   ds: Pick<DaemonSession, 'session' | 'larkAppId'> & Partial<Pick<DaemonSession, 'initConfig' | 'chatId'>>,
   binding: CotRecoveryIdentity & { turnKey?: string },
@@ -638,7 +660,7 @@ function persistTerminalClockOrRetry(ds: DaemonSession, state: CotState): boolea
  */
 export async function sweepOrphanCotMessages(
   selfLarkAppId: string,
-  canResume?: (binding: CotRecoveryBinding) => boolean,
+  canResume?: (binding: CotRecoveryBinding) => boolean | 'done',
 ): Promise<void> {
   let files: string[];
   try { files = readdirSync(cotOrphanDir()); } catch { return; } // no dir → nothing pending
@@ -659,9 +681,20 @@ export async function sweepOrphanCotMessages(
       if (rec.larkAppId && rec.cotId && rec.messageId) {
         if (rec.larkAppId !== selfLarkAppId) continue; // sibling daemon's marker — leave it
         if (rec.version === 2 && rec.resumable && !rec.finishStatus && rec.sessionId && rec.chatId && rec.turnId
-          && rec.nativeSessionId && rec.targetKey
-          && canResume?.({ larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
-            turnId: rec.turnId, turnKey: rec.turnKey, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey })) continue;
+          && rec.nativeSessionId && rec.targetKey) {
+          const disposition = canResume?.({ larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
+            turnId: rec.turnId, turnKey: rec.turnKey, nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey });
+          if (disposition === true) continue;
+          if (disposition === 'done') {
+            // A failed completion may outlive the bounded session receipts.
+            // Preserve the terminal decision before the first network await.
+            rec.finishStatus = 'done';
+            rec.resumable = false;
+            const tmp = `${p}.${process.pid}.tmp`;
+            writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+            renameSync(tmp, p);
+          }
+        }
         const c = getBotClient(rec.larkAppId);
         if (rec.finishStatus !== 'done' && rec.noticeSent !== true) {
           // Annotate BEFORE terminating. Order is forced by the API, not a
@@ -2356,6 +2389,10 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
   // by the shutdown-vs-finalize race test). The pump also clears the orphan
   // marker, so nothing is left spinning — leave it alone.
   if (state.finishStatus) return;
+  if (state.recovery && appCotCompleted(ds, state.turnKey)) {
+    finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
+    return;
+  }
   if (state.recovery && cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey })) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);
@@ -2409,6 +2446,10 @@ export function abortCotMessage(ds: DaemonSession): void {
   const state = states.get(ds);
   if (!state || state.settled) return;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
+  if (!state.finishStatus && state.recovery && appCotCompleted(ds, state.turnKey)) {
+    finalizeCotMessage(ds, state.turnId, 'completed', dispatchAttemptFromTurnKey(state.turnId, state.turnKey));
+    return;
+  }
   if (!state.finishStatus && state.recovery && cotRecoveryMatches(ds, { ...state.recovery, turnKey: state.turnKey })) {
     state.pausedForRestore = true;
     recordCotOrphanMarker(ds, state);

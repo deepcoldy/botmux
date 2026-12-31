@@ -11,7 +11,7 @@ vi.mock('../src/bot-registry.js', () => ({
 import { getBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import {
-  abortCotMessage, canResumeCotMessage, cotRecoveryMatches, finalizeCotMessage,
+  abortCotMessage, canResumeCotMessage, cotRecoveryMatches, cotSweepDisposition, stageAppCotCompletion, finalizeCotMessage,
   handleCotThinkingUpdate, resumeCotMessage, settleCotMessageForShutdown, sweepOrphanCotMessages,
 } from '../src/im/lark/cot-message.js';
 
@@ -95,6 +95,42 @@ describe('Codex App persistent progress', () => {
     finalizeCotMessage(next, 'om_turn', 'completed', 2);
     await settled(() => entities.get('cot1')!.status === 'done');
     expect(markers()).toEqual([]);
+  });
+
+  it.each(['sweep', 'shutdown', 'abort'])('honors a committed App final before late terminal IPC (%s)', async mode => {
+    const old = app();
+    update(old, 'before', 'om_turn', 2);
+    await settled(() => markers().includes('cot1.json'));
+    old.session.codexAppDispatchLedger = [];
+    stageAppCotCompletion(old, { turnId: 'om_turn', dispatchAttempt: 2 });
+    const next = mode === 'sweep' ? app() : old;
+    if (mode === 'sweep') {
+      next.session = JSON.parse(JSON.stringify(old.session));
+      await sweepOrphanCotMessages('app1', binding => cotSweepDisposition(next, binding));
+      expect(resumeCotMessage(next)).toBe(false);
+    } else if (mode === 'shutdown') await settleCotMessageForShutdown(old);
+    else abortCotMessage(old);
+    await settled(() => entities.get('cot1')?.status === 'done');
+    finalizeCotMessage(next, 'om_turn', 'completed', 2);
+    await flush();
+    expect(entities.get('cot1')?.status).toBe('done');
+    expect(markers()).toEqual([]);
+  });
+
+  it('retains committed success through a failed sweep and receipt eviction', async () => {
+    const ds = app();
+    update(ds, 'before', 'om_turn', 2);
+    await settled(() => markers().includes('cot1.json'));
+    await settleCotMessageForShutdown(ds);
+    ds.session.codexAppDispatchLedger = [];
+    stageAppCotCompletion(ds, { turnId: 'om_turn', dispatchAttempt: 2 });
+    intercept = () => Promise.reject(new Error('offline'));
+    await sweepOrphanCotMessages('app1', binding => cotSweepDisposition(ds, binding));
+    expect(markers()).toEqual(['cot1.json']);
+    intercept = undefined;
+    ds.session.codexAppCotCompletions = [];
+    await sweepOrphanCotMessages('app1', binding => cotSweepDisposition(ds, binding));
+    expect(entities.get('cot1')?.status).toBe('done');
   });
 
   it('settles only the old entity when the ledger pops before its final on a newer display', async () => {

@@ -1755,6 +1755,8 @@ export interface Session {
   codexAppDispatchLedger?: CodexAppDispatchLedgerEntry[];
   /** Cumulative ACK boundary retained until a fresh runner retires the generation. */
   codexAppGenerationCommits?: CodexAppGenerationCommit[];
+  /** Display-only successful settlements, committed with the dispatch ledger. */
+  codexAppCotCompletions?: Array<{ turnKey: string; nativeSessionId: string; targetKey: string }>;
   /** Default local project whiteboard bound to this session when the optional whiteboard feature is enabled. */
   whiteboardId?: string;
   /** CLI-native resume id when it differs from botmux's sessionId (for example Codex thread id). */

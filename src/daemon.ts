@@ -255,7 +255,7 @@ import {
 } from './core/host-overload-alert.js';
 import { readOverloadHostReading } from './core/overload-host-reading.js';
 import { registerOverloadNonce } from './im/lark/overload-nonce.js';
-import { cotRecoveryMatches, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
+import { cotSweepDisposition, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
 import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCardProcess } from './core/turn-reply-card.js';
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
@@ -49561,7 +49561,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     void sweepOrphanCotMessages(cotAppId, binding => {
       const session = sessionStore.getOwnedSession(binding.sessionId);
       return !!session && session.chatId === binding.chatId
-        && cotRecoveryMatches({ session, larkAppId: cotAppId }, binding);
+        && cotSweepDisposition({ session, larkAppId: cotAppId }, binding);
     }).catch(() => { /* cosmetic */ });
     void sweepInterruptedReplyCards(selfDaemonLarkAppId).catch(() => { /* cosmetic */ });
     void sweepSettledReplyCardProcess(selfDaemonLarkAppId).catch(() => { /* cosmetic */ });

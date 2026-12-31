@@ -296,6 +296,26 @@ async function fixture(reply: (...args: any[]) => Promise<string>, journaled = f
 const WAIT_FOR_OPTS = { timeout: 5_000, interval: 50 } as const;
 
 describe('contentful historical Codex App settlement delivery', () => {
+  it.each([true, false])('commits App bubble success with the exact ledger pop (write fails=%s)', async fail => {
+    const h = await fixture(async () => 'om_answer');
+    h.ds.session.backendType = 'tmux';
+    h.ds.session.cliSessionId = 'native1';
+    const snapshots: string[] = [];
+    updateSessionMock.mockImplementation(session => {
+      if (session.codexAppDispatchLedger?.[0]?.dispatchId !== 'dispatch-next') return;
+      snapshots.push(session.codexAppCotCompletions?.[0]?.turnKey);
+      if (fail) throw new Error('simulated settlement write failure');
+    });
+    try {
+      const pending = h.run();
+      await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
+      await pending;
+      expect(snapshots).toContain('old-turn|1');
+      expect(h.ds.session.codexAppCotCompletions?.[0]?.turnKey).toBe(fail ? undefined : 'old-turn|1');
+      expect(h.ds.session.codexAppDispatchLedger?.[0]?.dispatchId).toBe(fail ? 'dispatch-old' : 'dispatch-next');
+    } finally { updateSessionMock.mockReset(); }
+  });
+
   it('renders and acknowledges one native rate-limit notice across a signed final replay', async () => {
     const h = await fixture(async () => 'om_rate_notice', true);
     const msg = { ...h.msg, content: 'provider diagnostic', turnFailed: true,
