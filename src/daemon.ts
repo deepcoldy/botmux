@@ -49279,6 +49279,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 })
                 : await resolveLarkUpdatedOrdering(lookup);
             },
+            readPrimaryUpdatedPartitionKey: async data => {
+              const store = durableCoordinationRuntime.store;
+              const body = data as any;
+              const message = body?.message ?? body?.event?.message;
+              const messageId = typeof message?.message_id === 'string' ? message.message_id : '';
+              if (!messageId.startsWith('om_') || messageId.length > 256 || !store.readInboxOrderingKey) return undefined;
+              const row = await store.readInboxOrderingKey(`im.message.receive_v1:${cfg.larkAppId}:${messageId}`);
+              return row?.partitionKey;
+            },
             awaitPrimaryOrderingChatMode: (chatId, eventId) => {
               if (chatId && eventId) chatModeEventAttempts.acquire(eventId, cfg.larkAppId, chatId);
               return primaryOrderingWarmup(chatId, eventId);

@@ -5858,6 +5858,10 @@ describe('Lark event dispatcher — durable primary processor', () => {
   it('resolves a chatless primary update into the receive chat partition before ACK', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID] });
     mockGetMessageDetail.mockResolvedValue({ items: [{
+      message_id: 'om_other_deleted_child',
+      chat_id: 'chat-other',
+      deleted: true,
+    }, {
       message_id: 'om_primary_chatless_edit',
       chat_id: 'chat-primary',
     }] });
@@ -5887,8 +5891,11 @@ describe('Lark event dispatcher — durable primary processor', () => {
       eventId: `im.message.updated_v1:${MY_APP_ID}:evt-primary-chatless-edit`,
       eventType: 'lark.im.message.updated_v1',
       partitionKey: `lark-message-routing:${MY_APP_ID}:chat-primary`,
-      data,
+      // The authoritative chat is persisted even before a later recall so
+      // redeliveries keep one payload shape and legacy rows can use their partition.
+      data: { ...data, message: { ...data.message, chat_id: 'chat-primary' } },
     });
+    expect(enqueuePrimary.mock.calls[0][0].authoritativeRecall).toBeUndefined();
     runtime.close();
   });
 
