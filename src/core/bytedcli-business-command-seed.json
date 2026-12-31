@@ -6212,6 +6212,53 @@
     }
   },
   {
+    "id": "slardar.web.flex.config.get.mix-profile",
+    "path": [
+      "slardar",
+      "web",
+      "flex",
+      "config",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--origin": {
+        "type": "string",
+        "enum": ["https://slardar.bytedance.net"]
+      },
+      "--bid": {
+        "type": "string",
+        "enum": ["mix_h5"]
+      },
+      "--env": {
+        "type": "string",
+        "enum": ["production"]
+      },
+      "--site-type": {
+        "type": "string",
+        "enum": ["web"]
+      },
+      "--id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+      }
+    },
+    "required": ["--bid", "--env", "--id"],
+    "positional": [],
+    "condition": "slardar.bytedance.net mix_h5 production web; read one saved Flex analysis config",
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [
+        { "$get": ["values", "--bid"] },
+        "mix_h5"
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
     "id": "slardar.web.chat.check-auth",
     "path": [
       "slardar",

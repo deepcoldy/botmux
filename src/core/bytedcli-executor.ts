@@ -173,6 +173,40 @@ function redactUpstreamDiagnostics(
     catch { return undefined; }
   }
 }
+
+function nativeFailureDiagnostics(stdout: Buffer, streaming: boolean): BytedcliUpstreamDiagnostics | undefined {
+  const start = Math.max(0, stdout.length - BYTEDCLI_EXEC_LIMITS.responseMetadataBytes);
+  if (start && !streaming) return undefined;
+  const output = stdout.subarray(start).toString('utf8').trimEnd();
+  // A streaming bytedcli handler can emit events before its final JSON error.
+  const boundary = streaming ? output.lastIndexOf('\n') : -1;
+  if (start && boundary < 0) return undefined;
+  try {
+    const envelope = JSON.parse(output.slice(boundary + 1));
+    const error = envelope?.error;
+    if (envelope?.status !== 'error' || envelope.data !== null || !error
+      || typeof error !== 'object' || Array.isArray(error)) return undefined;
+
+    const diagnostics: { httpStatus?: number; businessCode?: string; logId?: string } = {};
+    if (Number.isInteger(error.status_code) && error.status_code >= 100 && error.status_code <= 599) {
+      diagnostics.httpStatus = error.status_code;
+    } else if (typeof error.message === 'string') {
+      // Some bytedcli adapters wrap HttpError and retain only its text.
+      const wrapped = /(?:^|: )HttpError: HTTP ([45]\d{2})$/u.exec(error.message);
+      if (wrapped) diagnostics.httpStatus = Number(wrapped[1]);
+    }
+    if (typeof error.code === 'string' && /^[A-Z][A-Z0-9_]{0,127}$/.test(error.code)) {
+      diagnostics.businessCode = error.code;
+    }
+    if (typeof error.request_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(error.request_id)) {
+      diagnostics.logId = error.request_id;
+    }
+    return Object.keys(diagnostics).length ? diagnostics : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const GLOBAL_OUTPUT_LIMIT = 128 * 1024 * 1024;
 async function joinOwnedWork(work: readonly Promise<unknown>[]): Promise<void> {
   const settled = await Promise.allSettled(work);
@@ -656,8 +690,12 @@ export class BytedcliExecutor {
       const result = await bounded(trackedChild);
       outputReleased = true;
       enterStage('output_validation');
+      const failureDiagnostics = result.exitCode !== 0 && !api && !git && argv.includes('--json')
+        ? nativeFailureDiagnostics(result.stdout, argv.includes('--stream')) : undefined;
       if (isBytedcliWriteLike(request.operation.effect) && result.exitCode !== 0
-        && !(git && (result as GitPushHostResult).writeRejected)) throw new BytedcliBrokerError('upstream_failed');
+        && !(git && (result as GitPushHostResult).writeRejected)) {
+        throw new BytedcliBrokerError('upstream_failed', failureDiagnostics);
+      }
       if (result.stdout.length + result.stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
       if (heldOutput === 0) { // injected runners still obey the global budget
         heldOutput = result.stdout.length + result.stderr.length;
@@ -668,16 +706,19 @@ export class BytedcliExecutor {
       if (cli && !cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
       const stdout = redactBytedcliOutput(result.stdout, [lease.jwt]); const stderr = redactBytedcliOutput(result.stderr, [lease.jwt]);
       if (stdout.length + stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
+      const upstream = failureDiagnostics && redactUpstreamDiagnostics(failureDiagnostics, [lease.jwt]);
       const response: BytedcliExecResponse = Object.freeze({ schema: BYTEDCLI_EXEC_SCHEMA, requestId: request.requestId,
         operationId: request.operation.id, effectiveIdentity: identity, outcome: result.exitCode === 0 ? 'completed' : 'failed',
         operationEffect: request.operation.effect,
         ...(entry.commandDeclarations ? {commandDeclarations:entry.commandDeclarations} : {}),
         stdoutBase64: stdout.toString('base64'), stderrBase64: stderr.toString('base64'), exitCode: Math.max(0, Math.min(255, result.exitCode)),
+        ...(upstream ? { upstream } : {}),
         ...(result.exitCode !== 0 ? { errorCode: 'upstream_failed' as const } : {}) });
       enterStage('result_audit');
       try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'result', outcome: response.outcome,
         resultRevision: 1, success: response.outcome === 'completed', dispatched, timestamp: new Date().toISOString(),
-        durationMs: Date.now() - started, exitCode: response.exitCode, ...(response.errorCode ? { errorCode: response.errorCode } : {}) })); }
+        durationMs: Date.now() - started, exitCode: response.exitCode, ...(response.errorCode ? { errorCode: response.errorCode } : {}),
+        ...(upstream ? { upstream } : {}) })); }
       catch { throw new BytedcliBrokerError('audit_unavailable'); }
       enterStage('final_validation');
       await bounded(this.check(active)); const finalCode = await bounded(lease.stillCurrent()); if (finalCode) throw new BytedcliBrokerError(finalCode);

@@ -40,6 +40,22 @@ const slardar=(type:string)=>['slardar','web','data','list','--origin','https://
   '--ev-type',type,'--start-time','1797490140','--end-time','1797493740','--filter-conditions-json',JSON.stringify({type:'and',children:[{type:'expression',field:'device_id',op:'eq',values:['123']}]}),
   '--metrics-json','["timestamp","device_id"]','--page-size','20','--order','asc'];
 describe('configuration migration and control',()=>{
+  it('keeps a legacy Flex registration when creating the host registry', () => {
+    const f = fixture();
+    const path = ['slardar', 'web', 'flex', 'config', 'get'];
+    const declaration = { path, rule: 'actor' };
+    f.bots[0]!.triggerUserAuth.bytedcliOperationPolicy = {
+      ...f.policy, customCommands: [declaration],
+    };
+    writeFileSync(f.botsFile, JSON.stringify(f.bots));
+
+    const { registry } = readBytedcliRegistryControl(f.store);
+    expect(registry.custom).toContainEqual(expect.objectContaining({
+      botAppId: 'cli_fixture', declaration,
+    }));
+    expect(registry.business.some(command => command.path.join(' ') === path.join(' '))).toBe(false);
+  });
+
   it('refuses stale administrator save and rollback previews after A-B-A', () => {
     const f = fixture(), initial = readBytedcliRegistryControl(f.store), active = f.store.read();
     const changed = f.store.apply(broaden(active.registry), active.revision);

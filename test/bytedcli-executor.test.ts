@@ -373,6 +373,44 @@ describe('bounded host business execution', () => {
     const s = setup({ run: () => ({ stdout: Buffer.alloc(0), stderr: Buffer.from('failed after send'), exitCode: 1 }) });
     expect((await s.executor.execute(s.request(write()))).outcome).toBe('write_outcome_unknown');
   });
+  it('keeps safe native CAT error metadata while withholding output from an uncertain send', async () => {
+    const failure = { status: 'error', data: null, error: {
+      code: 'SLARDAR_CHAT_CREATE_RUN_ERROR', status_code: 504, request_id: 'cat-response-id',
+      message: 'Transport failure with active-secret',
+    } };
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(`${JSON.stringify({ event: 'user_input' })}\n${JSON.stringify(failure)}\n`),
+      stderr: Buffer.from('private request body with active-secret'), exitCode: 1,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'send',
+      '--thread-id', 'thread-123', '--input', '追问', '--stream']);
+    const upstream = { businessCode: failure.error.code, httpStatus: 504, logId: 'cat-response-id' };
+
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'write_outcome_unknown', failureCode: 'upstream_failed',
+      upstream, stdoutBase64: '', stderrBase64: '' });
+    expect(s.audit.at(-1)).toMatchObject({ dispatched: true, outcome: 'write_outcome_unknown', upstream });
+    expect(JSON.stringify(s.audit)).not.toContain('active-secret');
+    expect(s.dispatches).toHaveLength(1);
+  });
+  it('reports a Flex config HTTP error as a failed read with redacted diagnostics', async () => {
+    const failure = { status: 'error', data: null, error: {
+      code: 'SLARDAR_WEB_FLEX_GET_QUERY_CONFIG_ERROR', request_id: 'active-secret',
+      message: 'Failed to get web flex query config: HttpError: HTTP 400',
+    } };
+    const s = isolated({ run: () => ({ stdout: Buffer.from(JSON.stringify(failure)), stderr: Buffer.alloc(0), exitCode: 1 }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'flex', 'config', 'get',
+      '--bid', 'mix_h5', '--env', 'production', '--id', 'saved-analysis']);
+    const upstream = { businessCode: failure.error.code, httpStatus: 400 };
+
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'failed', errorCode: 'upstream_failed', upstream,
+      effectiveIdentity: { kind: 'machine' }, exitCode: 1 });
+    expect(result.upstream).toEqual(upstream);
+    expect(s.audit.at(-1)).toMatchObject({ dispatched: true, effect: 'read', upstream });
+    expect(JSON.stringify(s.audit)).not.toContain('active-secret');
+    expect(Buffer.from(result.stdoutBase64, 'base64').toString()).not.toContain('active-secret');
+  });
   it('caps daemon reads at sixteen across sessions and permits only sixty-four waiters', async () => {
     let release!: () => void; const gate = new Promise<void>(r => release = r);
     const s = setup({ run: async () => { await gate; return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 }; } });
