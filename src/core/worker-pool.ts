@@ -25,6 +25,7 @@ import {
   executionCapacityRejectionNoticeKey,
   type ExecutionCapacityRejectedCallback,
 } from './execution-capacity-rejection.js';
+import { resolveRequesterAuthorizationIdentity } from './requester-authorization-identity.js';
 import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, executionCapacityDriverReceiver } from './execution-capacity-drivers.js';
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
@@ -130,7 +131,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
-import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot } from '../im/lark/event-dispatcher.js';
+import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot, botCanRunDaemonCommand, humanCanRunDaemonCommand } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
@@ -616,7 +617,7 @@ import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, botAcceptsSlashFromBots, type CostDisplayMode } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { canImportCodexAdoptHistory } from '../services/codex-adopt-history.js';
@@ -28235,8 +28236,11 @@ interface ExecutionCapacityReceipt {
 }
 function queuedExecutionAllowed(appId: string, row: DaemonSession['session'], request: CapacityRequest): boolean {
   const caller = executionCapacityTrustedCaller(request);
-  return canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)
-    && (!caller || canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType));
+  if (!canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)) return false;
+  if (!caller) return true;
+  return caller.senderType === 'bot'
+    ? evaluateBotTalk(appId, row.chatId, caller.requestUserOpenId, caller.requestUserUnionId, caller.senderAppId).allowed
+    : canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType);
 }
 const executionCapacityOwnerReceipts = new WeakMap<DaemonSession, { token: string; ownerEpoch?: string }>();
 const executionCapacityPendingObservers = new WeakMap<DaemonSession, {
@@ -28684,6 +28688,61 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
       });
 }
 
+function canRequesterCloseSession(
+  ds: DaemonSession,
+  opts: {
+    replyContext?: CapacityRequest['replyContext'];
+    trustedCaller?: TrustedCaller;
+  },
+): boolean {
+  const legacyOpenId = ds.session.lastCallerOpenId ?? ds.session.ownerOpenId;
+  const {
+    openId: senderOpenId,
+    unionId: senderUnionId,
+    botSender,
+    senderAppId,
+    operate,
+  } = resolveRequesterAuthorizationIdentity({
+    caller: opts.trustedCaller,
+    replyContext: opts.replyContext,
+    legacyOpenId,
+    legacyUnionId: legacyOpenId && legacyOpenId === ds.session.ownerOpenId
+      ? ds.session.ownerUnionId : undefined,
+  });
+  const operateBotSender = botSender && (operate
+    ? operate.botSender
+    // Legacy records cannot lend a raw cross-ref union to bot operate. A stamped
+    // appId is independent bot evidence; without it, fail back to member/human auth.
+    : senderAppId !== undefined);
+  try {
+    // Bot slash 的总开关与 operate 收窄是两个独立维度：new-topic 的 cross-ref
+    // peer 要走真人/memberUnion 腿，但仍不能把被关掉的 bot /close 当可执行命令。
+    if (botSender && !botAcceptsSlashFromBots(ds.larkAppId)) return false;
+    if (!operateBotSender) {
+      return humanCanRunDaemonCommand(
+        ds.larkAppId,
+        ds.chatId,
+        senderOpenId ?? '',
+        senderUnionId,
+        '/close',
+        ds.chatType,
+      );
+    }
+    return botCanRunDaemonCommand({
+      larkAppId: ds.larkAppId,
+      chatId: ds.chatId,
+      senderOpenId,
+      senderUnionId: operate ? operate.trustUnionId : senderUnionId,
+      cmd: '/close',
+      chatType: ds.chatType,
+      senderAppId,
+      larkStampedBotSender: senderAppId !== undefined,
+    });
+  } catch {
+    return false;
+  }
+}
+
 function notifyExecutionCapacityRejection(
   ds: DaemonSession,
   reason: string,
@@ -28693,6 +28752,7 @@ function notifyExecutionCapacityRejection(
     notifyRejection?: false;
     onExecutionCapacityRejected?: ExecutionCapacityRejectedCallback;
     replyContext?: CapacityRequest['replyContext'];
+    trustedCaller?: TrustedCaller;
   },
 ): void {
   if (opts.turnId) {
@@ -28702,7 +28762,8 @@ function notifyExecutionCapacityRejection(
   }
   const rejectionHandled = opts.onExecutionCapacityRejected?.(classifyExecutionCapacityRejection(reason)) === true;
   if (rejectionHandled || opts.notifyRejection === false || (!opts.turnId && !opts.hasUserContent) || !callbacks) return;
-  const noticeKey = executionCapacityRejectionNoticeKey(reason);
+  const canClose = canRequesterCloseSession(ds, opts);
+  const noticeKey = executionCapacityRejectionNoticeKey(reason, { canClose });
   if (!noticeKey) return;
   const replyOpts = opts.replyContext
     ? { replyContext: opts.replyContext, replyTarget: opts.replyContext.target }
@@ -29239,6 +29300,7 @@ export function sendWorkerInput(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
+        trustedCaller: executionCapacityTrustedCaller(request),
       });
       return false;
     }
@@ -29390,6 +29452,7 @@ function sendWorkerInputUnmetered(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
+        trustedCaller: executionCapacityTrustedCaller(request),
       });
       return false;
     }
@@ -31910,6 +31973,7 @@ function forkWorkerAdmitted(
         notifyRejection: opts.notifyRejection,
         onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
         replyContext: request.replyContext,
+        trustedCaller: executionCapacityTrustedCaller(request),
       });
       opts.onAdmission?.('rejected');
       return false;
@@ -54459,6 +54523,7 @@ export function forkAdoptWorker(ds: DaemonSession, opts: AdoptWorkerOptions = {}
       notifyRejection: opts.notifyRejection,
       onExecutionCapacityRejected: opts.onExecutionCapacityRejected,
       replyContext: request.replyContext,
+      trustedCaller: executionCapacityTrustedCaller(request),
     });
     return 'rejected';
   }

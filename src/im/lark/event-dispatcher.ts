@@ -32,7 +32,7 @@ import {
 } from './transport/hosted-connection.js';
 import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotBrand, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, botAcceptsSlashFromBots, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import {
@@ -4604,6 +4604,42 @@ export function humanCanRunDaemonCommand(
 ): boolean {
   if (grantCommandRestriction(larkAppId, chatId, openId, chatType, false).blocked) return false;
   return canRunDaemonCommand(larkAppId, chatId, openId, undefined, cmd, unionId, chatType, false, false);
+}
+
+/**
+ * Bot-side counterpart of {@link humanCanRunDaemonCommand} for callers that
+ * need the complete real-route decision without a live inbound event.
+ * Mirrors the route order: bot slash opt-in, grant restriction, then operate /
+ * downgraded-talk authorization. `senderAppId` is accepted only as stamped
+ * external-roster evidence; `larkStampedBotSender` stays separate because a
+ * cross-ref peer is a bot for routing without acquiring stamped app evidence.
+ */
+export function botCanRunDaemonCommand(input: {
+  larkAppId: string;
+  chatId: string | undefined;
+  senderOpenId: string | undefined;
+  senderUnionId: string | undefined;
+  cmd: string;
+  chatType?: 'p2p' | 'group';
+  senderAppId?: string;
+  larkStampedBotSender?: boolean;
+}): boolean {
+  if (!botAcceptsSlashFromBots(input.larkAppId)) return false;
+  if (grantCommandRestriction(
+    input.larkAppId, input.chatId, input.senderOpenId, input.chatType, true,
+  ).blocked) return false;
+  return canRunDaemonCommand(
+    input.larkAppId,
+    input.chatId,
+    input.senderOpenId,
+    input.senderUnionId,
+    input.cmd,
+    undefined,
+    input.chatType,
+    true,
+    input.larkStampedBotSender === true,
+    input.senderAppId,
+  );
 }
 
 /**

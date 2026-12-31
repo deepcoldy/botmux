@@ -73,6 +73,15 @@ export interface SessionTokenUsageSnapshot {
   out: number;
 }
 
+export interface TrustedDaemonOperateContext {
+  /** Exact bot/operate narrowing made by the ingress route. New-topic and
+   * thread deliberately differ for a user-stamped cross-ref peer. */
+  botSender: boolean;
+  /** Bot-locked union accepted by that route; undefined is authoritative and
+   * must not be replenished from the raw sender union. */
+  trustUnionId?: string;
+}
+
 export interface TrustedCaller {
   /** Host-observed listener input; its sender cannot replace a missing task binding. */
   observedByListener?: true;
@@ -115,6 +124,15 @@ export interface TrustedCaller {
    *  happens to hold such a mapping becomes a way for anyone who can make it
    *  speak to borrow that access, with the audit trail pointing at the bot. */
   senderType?: 'user' | 'bot';
+  /** Feishu-stamped app_id of a bot sender, used with requestUserUnionId for
+   * external-roster authorization. Present only for a positively identified
+   * bot whose signed event carried this evidence. Never substitute the
+   * receiver's requestLarkAppId or infer it from cross-ref / bot configuration. */
+  senderAppId?: string;
+  /** Exact daemon-command operate narrowing frozen by the ingress. Presence is
+   * authoritative, including botSender=false; absence marks a legacy record and
+   * must never be reconstructed by treating every cross-ref peer as an operator. */
+  daemonCommandOperate?: TrustedDaemonOperateContext;
   /**
    * Host-attested developer for an inbound peer-bot turn. This is deliberately
    * separate from requestUser*: the immediate caller remains the bot for
