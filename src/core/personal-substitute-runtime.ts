@@ -517,7 +517,8 @@ export function evaluatePersonalSubstituteGate(
     if (!input.bridge?.unprefixedRequest || prefixRequired || config.allowExternal) return denied('prefix_required');
     if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments) return denied('chat_not_allowed');
     if (sender.senderType !== 'user' || !/^ou_[\w-]{1,125}$/.test(senderOpenId ?? '')
-        || !boundOwner(mode.targets) || ownerSender !== !!selfChat) return denied('sender_ignored');
+        || !boundOwner(mode.targets) || ownerSender !== !!selfChat
+        || (input.chatType === 'group' && sender.isSelf === true)) return denied('sender_ignored');
     if (input.chatType === 'p2p') {
       if ((!peer && !selfChat) || input.text.trimStart().startsWith('@')) return denied('chat_not_allowed');
       if (!selfChat && config.readOnlyTools === false) return denied('disabled');
@@ -577,7 +578,9 @@ export function evaluatePersonalSubstituteGate(
     // Native REST group intake has no synchronized plugin owner-prefix proof;
     // its explicit prefix path still requires a verified target mention.
     && input.bridge.nativeGroup !== true;
-  if (ownerSender && effectivePrefixes.length === 0 && !bare && !bang) {
+  const nativeOwnerGroup = input.chatType === 'group' && input.bridge?.nativeGroup === true
+    && isPersonalSubstituteNativeOwnerSender(mode, sender);
+  if ((ownerSender || nativeOwnerGroup) && effectivePrefixes.length === 0 && !bare && !bang) {
     return denied('sender_ignored');
   }
   if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned
@@ -587,6 +590,13 @@ export function evaluatePersonalSubstituteGate(
   const trusted = !!senderOpenId && config.trustedSenderOpenIds?.includes(senderOpenId);
   if (prefixRequired && !prefix && !trusted) {
     return denied('prefix_required');
+  }
+  // In non-self-chat bridged groups, unprefixed owner speech is ordinary human
+  // conversation, never a substitute trigger — even when groupRequirePrefix is
+  // false or the owner is in trustedSenderOpenIds.
+  if ((ownerSender || nativeOwnerGroup) && !bare && !bang
+      && input.chatType === 'group' && !!input.bridge && !selfChat && !configuredPrefix) {
+    return denied('sender_ignored');
   }
 
   let promptText = prefix?.text ?? input.text.trim();

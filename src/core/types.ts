@@ -828,7 +828,14 @@ export interface DaemonSession {
     pendingReactionId?: Promise<string | undefined>;
     owns?: () => boolean;
     turnId?: string;
+    /** Frozen private-Bot owner reaction policy snapshot so settlement/cleanup
+     *  never falls back to Bot identity even if replyTargets evicts the turn. */
+    nativePolicy?: { openId: string; unionId?: string; emojiType: string; doneEmojiType: string | null };
   }>;
+  /** In-memory proof of confirmed owner-final delivery for native personal-substitute
+   *  turns (non-failed, non-cancelled, non-empty). Used to prevent screen-only
+   *  idle edges from adding a DONE reaction without a delivered reply. */
+  deliveredNativeOwnerTurns?: Set<string>;
   /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
    *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
    *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so
@@ -1067,6 +1074,16 @@ export interface DaemonSession {
    *  Read at turn_terminal to decide whether a deliberately-silent turn owes an
    *  auto receipt. In-memory only: a daemon restart mid-turn skips the receipt. */
   turnExplicitMentions?: Set<string>;
+  /** Turns a person addressed to this bot directly: an @, or a DM with it.
+   *  An un-@'d topic message does not count: several bots in that topic may
+   *  all receive it. Written next to turnExplicitMentions, so
+   *  only model turns of inbound IM messages are in it; a stop drops it. Read
+   *  by silentTurnRecheck (core/silent-turn-recheck.ts). In-memory only. */
+  directlyAddressedTurns?: Set<string>;
+  /** The session's latest silent-turn recheck (silentTurnRecheck). Until its turn
+   *  is submitted, `cancel` drops it; once `abandoned`, its identity preparation
+   *  must not publish. In-memory only. */
+  silentRecheck?: { turnId: string; abandoned: () => boolean; cancel: () => void };
   /** Set when the LAST completed turn ended as deliberate silence (worker
    *  terminal outputDisposition 'nothing_to_send'). Drives the idle-card label
    *  「已处理 · 判定无需回复」 instead of 「等待输入」 so users can tell "chose

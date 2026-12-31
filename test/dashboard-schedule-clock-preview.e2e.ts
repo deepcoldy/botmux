@@ -79,7 +79,7 @@ describe('schedule clock preview in Chromium', () => {
     await page.clock.setFixedTime(new Date('2027-11-07T06:05:00Z'));
     const dialog = await openEditor('America/New_York');
     await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill('30 1 * * *');
-    const dates = [8, 9, 10, 11, 12].map(day => `11/${day}/2027, 1:30:00 AM`);
+    const dates = ['08', '09', '10', '11', '12'].map(day => `11/${day}/2027, 01:30:00 AM`);
     expect(await dialog.locator('.schedule-form-preview').textContent()).toContain(dates[0]);
     expect(await dialog.locator('.schedule-preview-runs li').allTextContents())
       .toEqual(dates.map(date => expect.stringContaining(date)));
@@ -120,27 +120,27 @@ describe('schedule clock preview in Chromium', () => {
   );
 
   it.each([
-    [timed, '5/15/2028, 10:00:00 AM'],
-    ['2028-05-15T02:00:00Z', '5/15/2028, 10:00:00 AM'],
-    ['2028-05-15', '5/15/2028, 8:00:00 AM'],
+    [timed, '05/15/2028, 10:00:00 AM'],
+    ['2028-05-15T02:00:00Z', '05/15/2028, 10:00:00 AM'],
+    ['2028-05-15', '05/15/2028, 08:00:00 AM'],
     // 显式 GMT/UTC 小时偏移与命名时区：Date 与服务端解析均为确定瞬时，
     // 不得回退成「宿主时区解释」提示（R2 回归）。
-    ['2028-05-15 10:00:00 GMT+8', '5/15/2028, 10:00:00 AM'],
-    ['2028-05-15 10:00:00 GMT+08', '5/15/2028, 10:00:00 AM'],
-    ['2028-05-15 10:00:00 UTC+8', '5/15/2028, 10:00:00 AM'],
-    ['2028-05-15 10:00:00 GMT-5', '5/15/2028, 11:00:00 PM'],
-    ['2028-05-15 10:00:00 PST', '5/16/2028, 2:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT+8', '05/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT+08', '05/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 UTC+8', '05/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT-5', '05/15/2028, 11:00:00 PM'],
+    ['2028-05-15 10:00:00 PST', '05/16/2028, 02:00:00 AM'],
     // 末尾括号是时区可读说明，显式区标识在括号前（R3 边界）。
-    ['2028-05-15 10:00:00 GMT+0800 (China Standard Time)', '5/15/2028, 10:00:00 AM'],
-    ['2028-05-15 10:00:00 GMT+08:00 (China Standard Time)', '5/15/2028, 10:00:00 AM'],
-    ['2028-05-15 10:00:00 UTC (Coordinated Universal Time)', '5/15/2028, 6:00:00 PM'],
-    ['2028-05-15 10:00:00 GMT-0500 (one) (two)', '5/15/2028, 11:00:00 PM'],
-    ['2028-05-15 10:00:00 GMT+0800 (note (PST))', '5/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT+0800 (China Standard Time)', '05/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 GMT+08:00 (China Standard Time)', '05/15/2028, 10:00:00 AM'],
+    ['2028-05-15 10:00:00 UTC (Coordinated Universal Time)', '05/15/2028, 06:00:00 PM'],
+    ['2028-05-15 10:00:00 GMT-0500 (one) (two)', '05/15/2028, 11:00:00 PM'],
+    ['2028-05-15 10:00:00 GMT+0800 (note (PST))', '05/15/2028, 10:00:00 AM'],
     // 时区在前、AM/PM 在末尾：meridiem 归一化后仍按括号外显式时区预览（R4 边界）。
-    ['2028-05-15 10:00 PST PM', '5/16/2028, 2:00:00 PM'],
-    ['2028-05-15 10:00 GMT+0800 PM', '5/15/2028, 10:00:00 PM'],
-    ['2028-05-15 10:00+08:00 PM', '5/15/2028, 10:00:00 PM'],
-    ['2028-05-15 10:00 GMT+0800 (comment) PM', '5/15/2028, 10:00:00 PM'],
+    ['2028-05-15 10:00 PST PM', '05/16/2028, 02:00:00 PM'],
+    ['2028-05-15 10:00 GMT+0800 PM', '05/15/2028, 10:00:00 PM'],
+    ['2028-05-15 10:00+08:00 PM', '05/15/2028, 10:00:00 PM'],
+    ['2028-05-15 10:00 GMT+0800 (comment) PM', '05/15/2028, 10:00:00 PM'],
   ])('keeps showing a precise preview and original value for %s', async (input, shown) => {
     const dialog = await openEditor();
     await dialog.getByPlaceholder(SCHEDULE_HELP_PLACEHOLDER).fill(input);

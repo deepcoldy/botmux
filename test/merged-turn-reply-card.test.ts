@@ -1038,6 +1038,7 @@ describe('daemon unified reply-card, next-step, recap, and outcome coordination 
       rememberHttpTerminal: vi.fn(),
       turnFailureDiagnostics: () => ({}),
       silentTurnReceiptUuid: () => 'silent-uuid',
+      recheckSilentTurn: () => undefined,
       beginFinalOutputDelivery: () => () => {},
       SILENT_RECEIPT_DEDUPE_MAX: 256,
       shouldNotifyTurnFailure: () => false,

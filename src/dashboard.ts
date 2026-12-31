@@ -309,7 +309,7 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
+import { DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI, DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
 import { resolveGuestToolPolicy, type ResolvedGuestToolPolicy } from './core/guest-tool-policy.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
@@ -2829,6 +2829,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       nativeP2pEnabled: personalSubstitute?.nativeP2pEnabled === true,
       nativeP2pReactionReceipts: personalSubstitute?.nativeP2pReactionReceipts !== false,
       nativeP2pReactionEmoji: personalSubstitute?.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+      nativeP2pDoneReactionEmoji: personalSubstitute?.nativeP2pDoneReactionEmoji ?? DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: personalSubstitute?.readOnlyTools !== false,
       ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets

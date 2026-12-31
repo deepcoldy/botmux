@@ -20,6 +20,7 @@ import {
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
+  resolvePersonalSubstituteReactionConfig,
   type PersonalSubstituteGlobalConfig,
 } from '../src/core/personal-substitute-config.js';
 import {
@@ -83,7 +84,7 @@ async function admit(
   const gate = vi.fn(evaluatePersonalSubstituteGate);
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
-    planPersonalReplyForAdmission, samePersonalTarget,
+    resolvePersonalSubstituteReactionConfig, planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
     personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,

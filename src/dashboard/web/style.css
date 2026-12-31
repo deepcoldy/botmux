@@ -19742,6 +19742,27 @@ form.dashboard-toolbar > input[type="text"]:focus {
   border-top: 1px solid var(--border-soft);
 }
 
+.personal-substitute-reaction-panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-reaction-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.personal-substitute-reaction-docs {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .personal-substitute-native-p2p-status {
   padding: 12px;
   border: 1px solid var(--border-soft);
@@ -25606,6 +25627,175 @@ dialog select[multiple]:hover:not(:disabled):not(:where([data-plugin-dashboard-r
 .bot-defaults-page .bd-reaction-docs { overflow-wrap: anywhere; }
 .bot-defaults-page .bd-reaction-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .bot-defaults-page .bd-reaction-footer p { flex: 1 1 220px; margin: 0; }
+
+.reaction-emoji-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  align-content: start;
+}
+
+.reaction-emoji-field > label {
+  font-size: var(--fs-12, 12px);
+  font-weight: var(--fw-m, 500);
+  color: var(--fg);
+}
+
+.reaction-emoji-field .bd-reaction-field-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.reaction-emoji-field .bd-reaction-field-actions input {
+  flex: 1 1 130px;
+  width: 0;
+  min-width: 100px;
+}
+
+.reaction-emoji-meaning {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-soft);
+  background: var(--surface-subtle, var(--surface));
+  color: var(--fg);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.reaction-emoji-meaning.is-known {
+  border-color: var(--accent-border, var(--border));
+  background: var(--accent-soft, var(--surface-subtle));
+}
+
+.reaction-emoji-meaning.is-disabled {
+  color: var(--muted);
+}
+
+.reaction-emoji-case-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--warning, #c07a12);
+  background: var(--warning-soft, rgba(192, 122, 18, 0.08));
+  color: var(--fg);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reaction-emoji-quick-row,
+.reaction-emoji-more-grid,
+.reaction-emoji-utility-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.reaction-emoji-more-grid {
+  padding: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-subtle, var(--surface));
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.reaction-emoji-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 8px;
+  min-height: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full, 999px);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.3;
+  cursor: pointer;
+  transition: border-color var(--t-fast, 140ms ease), background-color var(--t-fast, 140ms ease);
+}
+
+.reaction-emoji-chip:hover:not(:disabled) {
+  border-color: var(--accent, #4f56e8);
+  background: var(--surface-hover, var(--surface-subtle));
+}
+
+.reaction-emoji-chip.is-selected {
+  border-color: var(--accent, #4f56e8);
+  background: var(--accent-soft, rgba(79, 86, 232, 0.1));
+  color: var(--accent-strong, var(--accent));
+}
+
+.reaction-emoji-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.reaction-emoji-chip-code {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  background: transparent;
+  padding: 0;
+}
+
+.reaction-emoji-chip-label {
+  color: var(--muted);
+}
+
+.reaction-emoji-chip.is-selected .reaction-emoji-chip-label {
+  color: inherit;
+}
+
+.reaction-emoji-more-toggle,
+.reaction-emoji-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  min-height: 24px;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: var(--radius-full, 999px);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.reaction-emoji-inline-btn {
+  border-style: solid;
+  color: var(--fg);
+  background: var(--surface);
+}
+
+.reaction-emoji-more-toggle:hover:not(:disabled),
+.reaction-emoji-inline-btn:hover:not(:disabled) {
+  border-color: var(--accent, #4f56e8);
+  color: var(--accent-strong, var(--accent));
+}
+
+.reaction-emoji-help {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 
 .bot-defaults-page .bd-card-mode-note {
   margin: 0 0 0 48px;

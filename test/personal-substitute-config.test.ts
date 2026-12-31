@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { inboundPolicy } from '../src/core/personal-substitute-inbound-source.js';
 import {
+  DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
+  DEFAULT_NATIVE_P2P_REACTION_EMOJI,
   normalizePersonalSubstituteConfig,
   personalSubstituteInboundTransport,
   personalSubstituteNativeP2pActive,
@@ -9,6 +11,7 @@ import {
   personalSubstituteOwnerDmStreamingCardEnabled,
   parsePersonalSubstitutePrefixText,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
+  resolvePersonalSubstituteReactionConfig,
 } from '../src/core/personal-substitute-config.js';
 
 describe('personalSubstitute config', () => {
@@ -301,6 +304,53 @@ describe('personalSubstitute config', () => {
       .toThrow('invalid_personalSubstitute_allowExternal');
     for (const value of [null, 'enabled', []]) {
       expect(() => normalizePersonalSubstituteConfig(value)).toThrow('invalid_personalSubstitute');
+    }
+  });
+
+  it('defaults done reaction to DONE, disables on explicit empty string, and validates emoji codes', () => {
+    expect(resolvePersonalSubstituteReactionConfig(undefined)).toEqual({
+      enabled: true,
+      processingEmoji: DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+      doneEmoji: DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
+    });
+    expect(resolvePersonalSubstituteReactionConfig({ nativeP2pDoneReactionEmoji: '' })).toEqual({
+      enabled: true,
+      processingEmoji: 'Get',
+      doneEmoji: null,
+    });
+    expect(resolvePersonalSubstituteReactionConfig({
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: 'THUMBSUP',
+    })).toEqual({
+      enabled: false,
+      processingEmoji: 'OnIt',
+      doneEmoji: 'THUMBSUP',
+    });
+
+    expect(normalizePersonalSubstituteConfig({
+      enabled: false,
+      nativeP2pDoneReactionEmoji: '',
+    }, { strict: true })).toEqual({
+      enabled: false,
+      nativeP2pDoneReactionEmoji: '',
+    });
+    expect(normalizePersonalSubstituteConfig({
+      enabled: false,
+      nativeP2pDoneReactionEmoji: ' THUMBSUP ',
+    }, { strict: true })).toEqual({
+      enabled: false,
+      nativeP2pDoneReactionEmoji: 'THUMBSUP',
+    });
+    expect(normalizePersonalSubstituteConfig({
+      enabled: false,
+    }, { strict: true })).not.toHaveProperty('nativeP2pDoneReactionEmoji');
+
+    for (const bad of ['bad emoji', 'a-b', '🔥', 'x'.repeat(129), 123, null, true]) {
+      expect(() => normalizePersonalSubstituteConfig({
+        enabled: false,
+        nativeP2pDoneReactionEmoji: bad,
+      }, { strict: true })).toThrow('invalid_personalSubstitute_nativeP2pDoneReactionEmoji');
     }
   });
 });

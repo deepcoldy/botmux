@@ -122,7 +122,7 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, clearClientAssertionCache, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertLarkClientAssertionConfig, clearClientAssertionCache, larkCredentialParams, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
 import { clearClientAssertionRegistry, clearTenantAccessTokenCache, syncClientAssertionApp } from './im/lark/lark-auth.js';
 import {
   createDirectLarkClient,
@@ -132,9 +132,11 @@ import {
 } from './im/lark/hosted/hosted-client-factory.js';
 import {
   hostedLoopbackHttpAllowed,
+  normalizeHostedPlatformUrl,
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
+import { assertHostedCredentialRef } from './im/lark/hosted/hosted-credential.js';
 import { syncHostedOAuthTransport, __testOnly_resetHostedOAuthClient } from './im/lark/hosted/hosted-oauth-client.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
@@ -146,6 +148,7 @@ import { botEnvLayer } from './core/session-env.js';
 import { normalizeDispatchLaunchPolicy } from './core/dispatch-launch-contract.js';
 import { normalizeEnvPolicy, type EnvPolicy } from './core/env-policy.js';
 import { parseDocCommentEditPolicy, type DocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
+import { normalizeDocCommentDefaultChatId } from './core/doc-comment-routing.js';
 import { normalizeCredentialsSourceDir } from './services/cli-credential-source.js';
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
@@ -2777,6 +2780,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * The required-reply-missing warning is NOT affected by this flag.
    */
   silentTurnReceipt?: boolean;
+  /**
+   * When a person addressed this bot directly (an @ or a DM) and the turn
+   * ended with BOTMUX_NOTHING_TO_SEND without any send, run one more turn that
+   * asks the model to look at that message again. At most once per message. Default off: it costs an extra turn.
+   */
+  silentTurnRecheck?: boolean;
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /** Main controls omitted from live streaming cards. Missing means show all. */
@@ -3269,6 +3278,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    */
   docSubscribeDefaultMode?: 'mention-only' | 'all';
   /**
+   * 文档评论的默认会话：未单独订阅的文档里有人 @ 本 bot 时，评论默认交给这个群
+   * （chat_id，oc_…）的已有群会话回答。群会话不可用时保留评论，待会话就绪后重试。
+   * 不设时保持原行为：auto-sub 绑 `doc:<fileToken>:watch`，按需创建文档会话。
+   */
+  docCommentDefaultChatId?: string;
+  /**
    * 文档 → 本地仓库/目录映射。当文档评论触发且无活跃 session 时，auto-create
    * session 会按 fileToken 查此表确定 agent 的 workingDir。
    * 键是飞书文档的 file_token（wiki 已解析为底层 obj_token），值是本地绝对路径。
@@ -3580,6 +3595,47 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
     ? createDirectLarkClient({ ...clientParams, httpInstance: uploadHttpInstance })
     : client;
   return { client, uploadClient };
+}
+
+/**
+ * Side-effect-free predicate mirroring {@link registerBot}'s registration
+ * validation (disabled check, clientAssertion/domain combo, hosted transport
+ * requirements, and direct credential validation) without mutating global
+ * registries or allocating SDK clients.
+ */
+export function canRegisterBotConfig(cfg: BotConfig): boolean {
+  if (!cfg || isBotEntryDisabled(cfg)) return false;
+  try {
+    const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+      ? undefined
+      : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
+    assertEffectiveClientAssertionCombo(
+      normalizeBrand(cfg.brand),
+      cfg.openApiBaseUrl,
+      !!normalizedAssertion,
+      Boolean(normalizedAssertion?.oauthBaseUrl),
+    );
+    if (cfg.apiOnly === true) return true;
+    if (cfg.larkTransport?.mode === 'hosted') {
+      if (!cfg.larkTransport.credentialRef) return false;
+      assertHostedCredentialRef(cfg.larkTransport.credentialRef);
+      normalizeHostedPlatformUrl(cfg.larkTransport.platformUrl, {
+        allowLoopbackHttp: hostedLoopbackHttpAllowed(),
+      });
+      return true;
+    }
+    const directCreds = larkCredentialParams({
+      appId: cfg.larkAppId,
+      larkAppSecret: cfg.larkAppSecret,
+      clientAssertion: normalizedAssertion,
+    });
+    if (!normalizedAssertion && (!directCreds.appSecret || !directCreds.appSecret.trim())) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function registerBot(cfg: BotConfig): BotState {
@@ -5142,8 +5198,11 @@ function parseBotConfigFile(filePath: string): BotConfig[] {
   try {
     return parseBotConfigsFromText(raw);
   } catch (err: any) {
-    // Preserve the file path in JSON-parse / shape errors for easier debugging.
-    throw new Error(`${err?.message ?? err} (file: ${filePath})`);
+    // Preserve the file path in JSON-parse / shape errors for easier debugging,
+    // keeping any underlying SyntaxError cause intact for callers that retry
+    // transient truncated-JSON reads.
+    const cause = err instanceof Error && err.cause !== undefined ? err.cause : err;
+    throw new Error(`${err?.message ?? err} (file: ${filePath})`, { cause });
   }
 }
 
@@ -5212,8 +5271,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
-  } catch {
-    throw new Error(`Invalid JSON in bot config file`);
+  } catch (err) {
+    throw new Error(`Invalid JSON in bot config file`, { cause: err });
   }
 
   if (!Array.isArray(parsed)) {
@@ -6307,6 +6366,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       // Default ON: only an explicit false silences the explicit-@ no-reply auto receipt.
       silentTurnReceipt: entry.silentTurnReceipt === false ? false : undefined,
+      silentTurnRecheck: entry.silentTurnRecheck === true || undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
@@ -6533,6 +6593,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,
+      docCommentDefaultChatId: normalizeDocCommentDefaultChatId(entry.docCommentDefaultChatId),
       // 文档 → 本地仓库映射。file_token → 绝对路径。
       docRepoMap: entry.docRepoMap && typeof entry.docRepoMap === 'object' && !Array.isArray(entry.docRepoMap)
         ? Object.fromEntries(

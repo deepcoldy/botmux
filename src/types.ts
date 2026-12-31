@@ -308,8 +308,13 @@ export interface SubstituteOwnerTurnPolicy {
   transport?: import('./core/personal-substitute-config.js').PersonalSubstituteOwnerTransport;
   /** Authenticated owner identity frozen for a platform/private-Bot credential. */
   personalOwner?: { openId?: string; unionId?: string };
-  /** Native P2P only: absent disables the receipt; present is the frozen emoji. */
+  /** Native P2P/group: absent disables the receipt; present is the frozen processing emoji. */
   privateBotReactionEmoji?: string;
+  /** Native P2P/group: frozen done reaction emoji; explicit empty string disables the done reaction. */
+  privateBotDoneReactionEmoji?: string;
+  /** Frozen personal-substitute status reaction config captured at admission
+   * across native and plugin-inbound scenes. */
+  personalReaction?: import('./core/personal-substitute-config.js').ResolvedPersonalSubstituteReactionConfig;
   /** Source label and bounded question summary for the owner-only live card. */
   ownerDmCard?: PersonalSubstituteOwnerDmCardContext;
   /** Provider/open chat aliases persisted for owner-echo evidence. */
@@ -1597,6 +1602,15 @@ export interface Session {
   /** Bounded exact destination captured at inbound turn start. Codex App copies
    * this into its durable dispatch ledger after any intervening awaits. */
   turnReplyContexts?: Record<string, FrozenSessionReplyContext>;
+  /** Accepted silent-turn rechecks by fixed continuation id. `pending` means
+   * the source turn must not settle as deliberate silence yet; terminal states
+   * distinguish a silent recheck, an answered one and a failed one. Bounded to
+   * 64 newest entries and persisted with the owning session for replay/restart. */
+  silentRecheckTurns?: Record<string, {
+    sourceTurnId: string;
+    state: 'pending' | 'silent' | 'answered' | 'failed' | 'cancelled';
+    at: number;
+  }>;
   /**
    * 文档评论入口（/watch-comment / /subscribe-lark-doc）：当本会话「当前这一轮」由飞书文档评论
    * 触发时，`botmux send` 的用户可见回复要回到该文档评论（而非飞书）。因 botmux
@@ -3051,6 +3065,19 @@ export interface FrozenSessionReplyContext {
    * reads as "unknown" and callers must fail toward the pre-existing behavior.
    */
   inThread?: boolean;
+  /** Durable output sink frozen at admission. Missing on older records means
+   *  unknown and must not be inferred as a public Lark destination. */
+  deliverySink?: CodexAppDeliverySink;
+  /** Dispatch attempt that wrote `deliverySink`; absent means turn-level evidence. */
+  deliverySinkAttempt?: number;
+  /** Durable sink history keyed by dispatch attempt. Numeric keys are attempts;
+   * `legacy` is an attempt-less Codex ledger entry and `turn` is turn-level
+   * evidence. Kept alongside the latest-summary fields above so an older attempt
+   * never inherits a newer attempt's sink after the active ledger is cleaned. */
+  deliverySinkByAttempt?: Record<string, CodexAppDeliverySink>;
+  /** Acceptance order for `deliverySinkByAttempt` keys. Unlike attempt numbers,
+   * this also distinguishes an attempt-less accept that follows a numeric one. */
+  deliverySinkOrder?: string[];
   /** When this turn arrived from a cross-chat followed thread in another group. */
   crossChatOrigin?: {
     sourceChatId: string;

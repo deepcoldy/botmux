@@ -42,10 +42,17 @@ it('cancellation during source read prevents upload',async()=>{
  f.provider.download.mockImplementation(async(i)=>{await original(i);f.cancel();});
  await expect(republishInternalDependencyArtifacts(f.input)).rejects.toThrow('stale');expect(f.provider.upload).not.toHaveBeenCalled();
 });
-it('dependency mutation during upload is fenced at the actual message write',async()=>{
+it('dependency mutation during upload is cancelled before message write',async()=>{
  const f=fixture(),original=f.provider.upload.getMockImplementation()!;
  f.provider.upload.mockImplementation(async(a,t,b)=>{const key=await original(a,t,b);f.state.tasks.up.resultIdentity='changed';return key;});
  await expect(republishInternalDependencyArtifacts(f.input)).rejects.toThrow('cancelled');
+ expect(f.provider.write).not.toHaveBeenCalled();
+});
+it('dependency mutation right before the actual message write is fenced by provider.write isCurrent',async()=>{
+ const f=fixture(),originalWrite=f.provider.write.getMockImplementation()!;
+ f.provider.write.mockImplementation(async(w:any)=>{f.state.tasks.up.resultIdentity='changed';return originalWrite(w);});
+ await expect(republishInternalDependencyArtifacts(f.input)).rejects.toThrow('cancelled');
+ expect(f.provider.write).toHaveBeenCalledTimes(1);
  expect(f.provider.write.mock.calls[0][0].isCurrent()).toBe(false);
 });
 it('preserves text-only dependency results and rejects aggregate attachment overflow',async()=>{
