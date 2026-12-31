@@ -73,9 +73,9 @@ export class BytedcliRegistryStore {
     this.directory=join(privateRoot,'registry');this.versions=join(this.directory,'versions');this.active=join(this.directory,'active.json');
   }
   private prepare() {
-    ensureBytedcliPrivateDirectory(this.privateRoot,this.io.fsyncSync);
-    ensureBytedcliPrivateDirectory(this.directory,this.io.fsyncSync);
-    ensureBytedcliPrivateDirectory(this.versions,this.io.fsyncSync);
+    ensureBytedcliPrivateDirectory(this.privateRoot,this.io.fsyncSync,this.io.openSync);
+    ensureBytedcliPrivateDirectory(this.directory,this.io.fsyncSync,this.io.openSync);
+    ensureBytedcliPrivateDirectory(this.versions,this.io.fsyncSync,this.io.openSync);
   }
   private locked<T>(work:()=>T):T {
     this.prepare();const before=lstatSync(this.directory),versions=lstatSync(this.versions);

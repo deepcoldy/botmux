@@ -2,40 +2,87 @@ import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openS
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { withFileLockSync, type FileLockOptions } from '../utils/file-lock.js';
 
+function isOwnedPrivateDirectory(stat: Stats | undefined): stat is Stats {
+  return !!stat && stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0
+    && (!process.getuid || stat.uid === process.getuid());
+}
+
+function assertDirectoryIdentity(actual: Stats, expected: Stats): void {
+  if (!actual.isDirectory() || actual.isSymbolicLink() || actual.dev !== expected.dev || actual.ino !== expected.ino) {
+    throw new Error('unsafe_private_root');
+  }
+}
+
+function revalidateDirectoryChain(stats: ReadonlyMap<string, Stats>): void {
+  for (const [path, expected] of stats) assertDirectoryIdentity(lstatSync(path), expected);
+}
+
+function assertOpenedDirectoryIdentity(fd: number, expected: Stats): Stats {
+  const opened = fstatSync(fd);
+  assertDirectoryIdentity(opened, expected);
+  return opened;
+}
+
 /** Reject symlinks in every path component. Preexisting authority roots must
- * already be private; this never repairs a caller-supplied unsafe directory. */
-export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) => void = fsyncSync): void {
+ * already be private; this never repairs a caller-supplied unsafe directory.
+ * Traverse-only ancestors may deny O_RDONLY without denying path traversal;
+ * only that open failure on a non-private preexisting ancestor is skippable.
+ * Owned private ancestors stay strict so a failed creation barrier cannot be
+ * bypassed by a retry or an overlapping caller that sees the new directory. */
+export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) => void = fsyncSync,
+  openDirectory: typeof openSync = openSync): void {
   if (!isAbsolute(path) || resolve(path) !== path) throw new Error('unsafe_private_root');
   const ancestors: string[] = []; let cursor = path;
   while (cursor !== parse(cursor).root) { ancestors.unshift(cursor); cursor = dirname(cursor); }
+  const created = new Set<string>(), stats = new Map<string, Stats>();
+  const root = parse(path).root, rootStat = lstatSync(root);
+  assertDirectoryIdentity(rootStat, rootStat);
+  stats.set(root, rootStat);
   for (const dir of ancestors) {
     try { lstatSync(dir); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      try { mkdirSync(dir, { mode: 0o700 }); } catch (mkdirError) {
+      // Do not let an ancestor replaced after its own check redirect mkdir.
+      revalidateDirectoryChain(stats);
+      try { mkdirSync(dir, { mode: 0o700 }); created.add(dir); } catch (mkdirError) {
         if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError;
       }
     }
     const stat = lstatSync(dir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('unsafe_private_root');
+    assertDirectoryIdentity(stat, stat);
+    stats.set(dir, stat);
+    if ((dir === path || created.has(dir)) && !isOwnedPrivateDirectory(stat)) throw new Error('unsafe_private_root');
     // Existence is not proof that a previous mkdir's parent fsync succeeded.
     // Repeat the complete barrier on retry and after daemon reconstruction.
-    for (const path of [dir, dirname(dir)]) {
-      const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-      try { sync(fd); } finally { closeSync(fd); }
+    for (const target of [dir, dirname(dir)]) {
+      const expected = stats.get(target)!;
+      const requirePrivate = target === path || created.has(target) || isOwnedPrivateDirectory(expected);
+      let fd: number;
+      try { fd = openDirectory(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!requirePrivate && (code === 'EACCES' || code === 'EPERM')) continue;
+        throw error;
+      }
+      try {
+        if (requirePrivate) assertOpenedBytedcliPrivateDirectory(fd, expected);
+        else assertOpenedDirectoryIdentity(fd, expected);
+        sync(fd);
+      } finally { closeSync(fd); }
     }
   }
+  revalidateDirectoryChain(stats);
   const stat = lstatSync(path);
-  if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) throw new Error('unsafe_private_root');
+  if (!isOwnedPrivateDirectory(stat)) throw new Error('unsafe_private_root');
 }
 
 /** Re-validate the opened leaf descriptor after the no-follow open. This closes
  * the lstat→open window in which the leaf (or an ancestor that redirects the
  * path) could be replaced; dev/ino must still identify the lstat'ed directory. */
 export function assertOpenedBytedcliPrivateDirectory(fd: number, leafStat: Stats): void {
-  const opened = fstatSync(fd);
-  if (!opened.isDirectory() || (opened.mode & 0o077) !== 0
-    || (process.getuid && opened.uid !== process.getuid())
-    || opened.dev !== leafStat.dev || opened.ino !== leafStat.ino) throw new Error('unsafe_private_root');
+  const opened = assertOpenedDirectoryIdentity(fd, leafStat);
+  if ((opened.mode & 0o077) !== 0 || (process.getuid && opened.uid !== process.getuid())) {
+    throw new Error('unsafe_private_root');
+  }
 }
 
 /** Verify a host-precreated private directory without opening ancestor
