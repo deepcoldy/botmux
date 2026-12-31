@@ -243,6 +243,25 @@ it('forwards full terminal rawOutput.output even after incremental tool_delta ch
   ];
   expect(blocked[1]).toEqual({ kind: 'tool_result', id: 'tc_blk', result: 'blocked by sandbox policy' });
 
+  // Case 4b: terminal frame carries ACP content but no rawOutput; content is forwarded as-is
+  const contentOnly = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_content', title: 'Print', rawInput: { command: 'echo hi' }, status: 'in_progress' }),
+    ...cot.observe({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc_content',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'hello from content' } }],
+    }),
+  ];
+  expect(contentOnly[1]).toEqual({ kind: 'tool_result', id: 'tc_content', result: 'hello from content' });
+
+  // Case 4c: blocked envelope without an `output` field still surfaces the reason
+  const blockedNoOutput = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_blk2', title: 'Dangerous op', rawInput: { command: 'rm -rf /' }, status: 'in_progress' }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_blk2', status: 'failed', rawOutput: { exitCode: null, blocked: true, reason: 'blocked without output field' } }),
+  ];
+  expect(blockedNoOutput[1]).toEqual({ kind: 'tool_result', id: 'tc_blk2', result: 'blocked without output field' });
+
   // Case 5: oversized output is truncated cleanly and still passes OSC marker validation
   const huge = 'x'.repeat(2000);
   const longEntries = [
