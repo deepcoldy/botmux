@@ -229,6 +229,83 @@ describe('Feishu interactive card table cell & column alignment', () => {
     expect(wideOut).not.toContain('V50');
   });
 
+  it('does not read inherited prototype properties for declared column keys', () => {
+    const inheritedKey = 'botmuxInheritedLeak';
+    Object.defineProperty(Object.prototype, inheritedKey, {
+      value: 'PROTOTYPE_LEAK',
+      configurable: true,
+      enumerable: false,
+      writable: true,
+    });
+    try {
+      const out = extractCardContent(JSON.stringify({
+        schema: '2.0',
+        body: {
+          elements: [{
+            tag: 'table',
+            columns: [
+              { name: inheritedKey, display_name: 'Leak', data_type: 'text' },
+              { name: 'ok', display_name: 'OK', data_type: 'text' },
+            ],
+            rows: [{ ok: 'kept' }],
+          }],
+        },
+      }));
+      expect(out).toBe([
+        '| Leak | OK |',
+        '| --- | --- |',
+        '|  | kept |',
+      ].join('\n'));
+      expect(out).not.toContain('PROTOTYPE_LEAK');
+    } finally {
+      delete (Object.prototype as Record<string, unknown>)[inheritedKey];
+    }
+  });
+
+  it('isolates unclosed code spans per markdown cell and keeps later cell mentions resolvable', () => {
+    const out = extractCardContent(JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'table',
+          columns: [
+            { name: 'a', display_name: 'A', data_type: 'lark_md' },
+            { name: 'b', display_name: 'B', data_type: 'lark_md' },
+          ],
+          rows: [{
+            a: '`unclosed @_user_1',
+            b: '@_user_2 `x`',
+          }],
+        }],
+      },
+    }), undefined, [
+      { key: '@_user_1', id: { open_id: 'ou_1' }, name: 'One' },
+      { key: '@_user_2', id: { open_id: 'ou_2' }, name: 'Two|X' },
+    ] as any);
+
+    expect(out).toBe([
+      '| A | B |',
+      '| --- | --- |',
+      '| `unclosed @One | @Two\\|X `x` |',
+    ].join('\n'));
+  });
+
+  it('keeps a bare key already owned by an explicit mention_key tag literal in prose', () => {
+    const out = extractCardContent(JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'markdown',
+          content: '<at id=ou_1 mention_key=@_user_1></at> and @_user_1',
+        }],
+      },
+    }), undefined, [
+      { key: '@_user_1', id: { open_id: 'ou_1' }, name: 'Scout' },
+    ] as any);
+
+    expect(out).toBe('@Scout and @_user_1');
+  });
+
   it('escapes mention display names with pipes/newlines/backslashes inside table cells while keeping outside prose unescaped and avoiding double-escaping', () => {
     // Cross-app card: sender-scoped IDs pair positionally (Pass 2) + duplicate ID
     // propagation across prose/table boundary + inline fallback text.
