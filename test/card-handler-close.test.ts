@@ -90,6 +90,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   cachedStreamingCardStatus: vi.fn(() => 'idle'),
   cachedStreamCardLabel: vi.fn(() => undefined),
   streamingCardPresentationImageKey: vi.fn(() => undefined),
+  displayableStreamingCardImageKey: vi.fn(() => undefined),
   writableTerminalLinkFor: vi.fn(() => undefined),
   workerHasInitialized: vi.fn(() => true),
   sessionSupportsWebTerminal: vi.fn(() => true),
@@ -127,7 +128,7 @@ vi.mock('../src/core/terminal-url.js', async importOriginal => ({
 }));
 vi.mock('../src/core/dashboard-url.js', async importOriginal => ({
   ...await importOriginal(),
-  buildPlatformDashboardLoginUrl: vi.fn((next: string) => `https://platform.example/open?next=${encodeURIComponent(next)}`),
+  buildPlatformDashboardLoginUrl: vi.fn((next: string) => `https://platform.example/open/machine-1?next=${encodeURIComponent(next)}`),
 }));
 
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
@@ -182,7 +183,7 @@ import {
   updateMessage,
 } from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
-import { sendWorkerSessionInput } from '../src/core/worker-pool.js';
+import { readableTerminalUrlFor, sendWorkerSessionInput } from '../src/core/worker-pool.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { createSessionRotation } from '../src/core/session-rotate.js';
@@ -875,7 +876,17 @@ describe('personal substitute owner-DM streaming card actions', () => {
       context: { open_message_id: ds.streamCardId },
     };
     mutate?.(ds, data);
-    return { ds, result: handleCardAction(data, depsWith(ds), LARK_APP_ID) };
+    return { ds, card, result: handleCardAction(data, depsWith(ds), LARK_APP_ID) };
+  }
+
+  function collectButtons(node: unknown, out: any[] = []): any[] {
+    if (!node || typeof node !== 'object') return out;
+    if ((node as any).tag === 'button') out.push(node);
+    for (const value of Object.values(node as Record<string, unknown>)) {
+      if (Array.isArray(value)) value.forEach(child => collectButtons(child, out));
+      else if (value && typeof value === 'object') collectButtons(value, out);
+    }
+    return out;
   }
 
   it('rejects an ordinary operator who is not the personal owner, then routes close for the owner', async () => {
@@ -944,6 +955,27 @@ describe('personal substitute owner-DM streaming card actions', () => {
     expect(allowedToggle.ds.keysPanelOpen).toBe(true);
   });
 
+  it('keeps the direct terminal URL button when the display panel re-renders', async () => {
+    const { result } = clickOwnerCard('toggle_display', OWNER);
+    const rebuilt = await result;
+    // scheduleCardPatch is a stub that declines the queue, so the handler
+    // returns the rebuilt card JSON directly.
+    const card = (rebuilt as any)?.card ?? rebuilt;
+    const buttons = collectButtons(card);
+    const terminalButtons = buttons.filter(button => button.multi_url);
+    expect(terminalButtons).toHaveLength(1);
+    const href = terminalButtons[0].multi_url.url;
+    const next = new URL(href).searchParams.get('next') ?? href;
+    expect(next).toContain(`twinTurn=${turnId}`);
+    expect(href).not.toContain('viewToken');
+    expect(href).not.toContain('token=');
+    expect(terminalButtons[0].value).toBeUndefined();
+    // The primary row must not fall back to the get_write_link callback; the
+    // explicit callback survives only in the more-actions panel.
+    expect(buttons.filter(button => button.value?.action === 'get_write_link')).toHaveLength(1);
+    expect(buttons[0].multi_url?.url).toBeTruthy();
+  });
+
   it('delivers write-terminal links only through the owner DM', async () => {
     const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
       ds.workerPort = 9123;
@@ -970,6 +1002,21 @@ describe('personal substitute owner-DM streaming card actions', () => {
       personalSubstitute: { enabled: true, targetBotAppId: LARK_APP_ID, targets: [{ openId: ADMIN }] },
     };
     await expect(beforeWrite()).rejects.toThrow('authorization changed');
+  });
+
+  it('does not issue an SSO link from a historical card without a recovery route', async () => {
+    vi.mocked(readableTerminalUrlFor).mockReturnValueOnce('');
+    const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
+      ds.workerPort = 9123;
+      ds.workerToken = 'fixture-write-token';
+    });
+    const result = await allowed.result;
+    expect(result).toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    const cardJson = vi.mocked(sendUserMessage).mock.calls[0][2];
+    expect(cardJson).not.toContain('twinTurn');
+    expect(cardJson).not.toContain('multi_url');
+    expect(cardJson).not.toContain('fixture-write-token');
   });
 
   it('keeps exported terminal text in the owner DM instead of the source chat', async () => {

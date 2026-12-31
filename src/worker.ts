@@ -10286,7 +10286,17 @@ function sessionInputSurfaceSnapshotNow(command: string): SessionRenameSurfaceSn
   const fingerprint = evidence?.viewport ?? '';
   if (!evidence?.viewport.trim()) return { surface: 'unknown', fingerprint };
   try {
-    return { surface: adapter.sessionRenameSurface(evidence, command), fingerprint };
+    let surface = adapter.sessionRenameSurface(evidence, command);
+    // Pending placeholders need positive style evidence even when a cursor is
+    // present: Home can make a real hint-shaped draft look like the native
+    // placeholder. Other cursor-less surfaces keep the older ghost-style path.
+    if (adapter.id === 'traex' && target.captureViewportCells
+      && (evidence.viewport.includes('Context pending') || (surface === 'settled' && !evidence.cursor))) {
+      let cells: ReturnType<NonNullable<typeof target.captureViewportCells>> = null;
+      try { cells = target.captureViewportCells(); } catch { /* Keep the pre-capture verdict. */ }
+      if (cells) surface = adapter.sessionRenameSurface({ ...evidence, cells }, command);
+    }
+    return { surface, fingerprint };
   } catch { return { surface: 'unknown', fingerprint }; }
 }
 
