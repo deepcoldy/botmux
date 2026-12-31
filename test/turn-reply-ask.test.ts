@@ -22,14 +22,29 @@ import { replyMessage, sendMessage, updateMessage, uploadFile } from '../src/im/
 import { observePublishedGroupMessage } from '../src/services/group-context-runtime.js';
 import { bindGroupContextDelivery, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { groupContextEpoch } from '../src/services/group-context-prompt.js';
+import { getSession } from '../src/services/session-store.js';
+import { SuperAgentStore, superAgentDbPath } from '../src/core/superagent/store.js';
+
+const askMockState = vi.hoisted(() => ({
+  botConfig: { larkAppId: 'app', cliId: 'claude-code' } as Record<string, unknown>,
+  getSession: vi.fn(),
+}));
 
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
 vi.mock('../src/im/lark/ask-grant-request.js', () => ({ requestGrantForAskClicker: vi.fn(async () => 'unavailable') }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: () => ({ config: { larkAppId: 'app', cliId: 'claude-code' } }), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({
+  normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
+  getBot: () => ({ config: askMockState.botConfig }), normalizeUsageDisplay: () => 'off',
+  effectiveBotDisplayName: () => 'Worker', getBotBrand: () => 'feishu',
+}));
 vi.mock('../src/im/lark/client.js', () => ({ replyMessage: vi.fn(), sendMessage: vi.fn(), sendUserMessage: vi.fn(), updateMessage: vi.fn(), uploadFile: vi.fn(async () => 'file_key_overflow'), MessageWithdrawnError: class extends Error {} }));
 vi.mock('../src/services/group-context-runtime.js', () => ({ observePublishedGroupMessage: vi.fn() }));
+vi.mock('../src/services/session-store.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/session-store.js')>()),
+  getSession: askMockState.getSession,
+}));
 
 const key = { larkAppId: 'app', sessionId: 'sid', turnId: 'om_turn' };
 const input: CreateAskInput = {
@@ -56,6 +71,9 @@ function bindDispatcher() {
 
 beforeEach(async () => {
   _resetForTest(); vi.clearAllMocks();
+  for (const key of Object.keys(askMockState.botConfig)) delete askMockState.botConfig[key];
+  Object.assign(askMockState.botConfig, { larkAppId: 'app', cliId: 'claude-code' });
+  askMockState.getSession.mockReset().mockReturnValue(undefined);
   dir = mkdtempSync(join(tmpdir(), 'botmux-inline-ask-'));
   config.session.dataDir = dir;
   writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
@@ -122,7 +140,61 @@ async function submitForm(snapshot: PendingAsk, value: Record<string, string>, f
   return response;
 }
 
+function seedSuperAgentTicket(title: string, originChatId: string, originRootMessageId?: string): void {
+  const tickets = new SuperAgentStore(superAgentDbPath(dir));
+  try {
+    tickets.createTicket({
+      routerAppId: 'app', title, status: 'running', originChatId,
+      originMessageId: 'om_origin_message', originRootMessageId, now: 1000,
+    });
+  } finally {
+    tickets.close();
+  }
+}
+async function publishSettledScopeAsk(id: string): Promise<void> {
+  const pending: PendingAsk = {
+    askId: id, nonce: `nonce-${id}`, larkAppId: 'app', sessionId: 'sid',
+    chatId: 'oc_chat', rootMessageId: 'om_root', createdAt: 1000, deadlineAt: 61_000,
+    settled: false, replyCardTarget: { turnId: 'om_turn' }, questions: input.questions,
+  };
+  await publishReplyCardAsk(pending, {
+    kind: 'answered', answers: [['yes']], by: 'ou_owner', comment: null, timedOut: false,
+  });
+}
+
 describe('Ask inside the running reply card', () => {
+  it('keeps SuperAgent scope on the published card after the session moves to a unified home', async () => {
+    Object.assign(askMockState.botConfig, {
+      taskProgressInCard: true,
+      superAgent: { enabled: true, routerSessionMode: 'unified', routerHomeChatId: 'oc_new_home' },
+    });
+    vi.mocked(getSession).mockReturnValue({
+      sessionId: 'sid', larkAppId: 'app', chatId: 'oc_new_home', rootMessageId: 'oc_new_home',
+      scope: 'chat', cliId: 'claude-code', status: 'active',
+    } as NonNullable<ReturnType<typeof getSession>>);
+    seedSuperAgentTicket('PRIVATE NEW-HOME TICKET', 'oc_unrelated_dm');
+
+    await publishSettledScopeAsk('ask-scope-transfer');
+
+    expect(store.read(key)).toMatchObject({ chatId: 'oc_chat', rootId: 'om_root' });
+    expect(updateMessage).toHaveBeenCalled();
+    expect(body).not.toContain('PRIVATE NEW-HOME TICKET');
+  });
+
+  it('does not drop the published Ask root when its session row is missing in per_chat mode', async () => {
+    Object.assign(askMockState.botConfig, {
+      taskProgressInCard: true,
+      superAgent: { enabled: true, routerSessionMode: 'per_chat' },
+    });
+    seedSuperAgentTicket('OTHER THREAD PRIVATE TICKET', 'oc_chat', 'om_other_root');
+
+    await publishSettledScopeAsk('ask-scope-missing-session');
+
+    expect(store.read(key)).toMatchObject({ chatId: 'oc_chat', rootId: 'om_root' });
+    expect(updateMessage).toHaveBeenCalled();
+    expect(body).not.toContain('OTHER THREAD PRIVATE TICKET');
+  });
+
   it('keeps the question binding without journaling the question or answer', async () => {
     const ds = { larkAppId: 'app', chatId: 'oc_chat', replyCardRunningTurnId: 'om_turn',
       session: { sessionId: 'sid', rootMessageId: 'om_root', cliId: 'claude-code', cliSessionId: 'native_ask', workerGeneration: 1 } } as DaemonSession;

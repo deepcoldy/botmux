@@ -696,6 +696,13 @@ function handle(request) {
     respond(request.id, { thread });
     return;
   }
+  // Session hooks as the real server lists them, from its own `-c hooks.…` argument.
+  if (request.method === 'hooks/list') {
+    const command = process.env.FAKE_IGNORE_HOOKS ? undefined
+      : process.argv.map(arg => /^hooks\.PreToolUse=.*?command=("(?:[^"\\]|\\.)*")/.exec(arg)?.[1]).find(Boolean);
+    respond(request.id, { data: [{ hooks: command ? [{ key: 'guard-key', command: JSON.parse(command), source: 'sessionFlags', currentHash: 'guard-hash', trustStatus: 'untrusted', enabled: true }] : [] }] });
+    return;
+  }
   if (request.method === 'thread/compact/start') {
     const threadId = request.params.threadId;
     const turnId = 'compact-test';

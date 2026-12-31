@@ -3,8 +3,10 @@
  *
  * 1. 监听 session_start、agent_end、agent_settled 事件，写入回合边界自定义 marker；
  * 2. 监听 before_agent_start 事件，在 Pi 原生完成资源加载与项目信任决策后，追加 Botmux 系统提示词；
- * 3. 监听 input 事件：Pi 忙时收到的输入要等当前工作结束才写进会话，先写一条已接收 marker。
+ * 3. 监听 input 事件：Pi 忙时收到的输入要等当前工作结束才写进会话，先写一条已接收 marker；
+ * 4. 访客守卫会话（BOTMUX_GUEST_GUARD）里监听 tool_call，每次工具调用先问 Botmux。
  */
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
 export const PI_TURN_BOUNDARY_CUSTOM_TYPE = 'botmux-turn-settled';
@@ -163,7 +165,34 @@ function appendPromptToForcedSystemPrompt(forced, prompt) {
   return forced;
 }
 
+/** Resolves to a refusal, or to undefined when the call may run. */
+function askGuestGuard(payload) {
+  return new Promise((resolve) => {
+    const refuse = (reason) => resolve({ block: true, reason: reason || 'Botmux guest guard could not check this call, so it was not run.' });
+    try {
+      const { hook } = JSON.parse(process.env.BOTMUX_GUEST_GUARD);
+      const child = spawn(hook.cmd, hook.args, { stdio: ['pipe', 'pipe', 'ignore'] });
+      let output = '';
+      child.stdout.on('data', (chunk) => { output += chunk; });
+      child.on('error', () => refuse());
+      child.on('close', (code) => {
+        if (code !== 0) return refuse();
+        if (!output.trim()) return resolve(undefined);
+        try { refuse(JSON.parse(output).reason); } catch { refuse(); }
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(JSON.stringify(payload));
+    } catch { refuse(); }
+  });
+}
+
 export default function registerBotmuxTurnBoundaryExtension(pi) {
+  if (process.env.BOTMUX_GUEST_GUARD !== undefined) {
+    pi.on('tool_call', (event, ctx) => askGuestGuard({
+      tool_name: event.toolName, tool_input: event.input, cwd: process.cwd(), session_id: ctx?.sessionManager?.getSessionId?.(),
+    }));
+  }
+
   let lastStopReason;
   let turnOpeningUserEntryId;
   let entryBaseline = { count: 0, lastId: undefined };

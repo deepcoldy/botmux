@@ -31,6 +31,7 @@ import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { SandboxDriftChip } from '../src/dashboard/web/session-sandbox-drift-chip.js';
 import { runSkillUpdate } from '../src/dashboard/web/skills-page.js';
 import { t } from '../src/dashboard/web/ui.js';
+import { GUEST_TOOL_POLICIES } from '../src/core/guest-tool-policy.js';
 import { DEFAULT_READ_ONLY_TOOLS, READ_ONLY_TOOL_KEYS } from '../src/core/read-only-tool-options.js';
 import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
 
@@ -297,9 +298,9 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
   const options = (view: TestRenderer.ReactTestRenderer) => Object.fromEntries(
     READ_ONLY_TOOL_KEYS.map(key => [key, view.root.findByProps({ 'data-readonly-tool': key }).props.checked]),
   );
-  const policy = (mode: 'off' | 'readonly', source: 'configured' | 'legacy-sandbox' = 'configured') => ({ mode, source });
+  const policy = (mode: 'off' | 'guarded' | 'readonly', source: 'configured' | 'legacy-sandbox' = 'configured') => ({ mode, source });
 
-  it('renders exactly two policy choices and keeps readonly out of the file sandbox', async () => {
+  it('offers every policy and keeps readonly out of the file sandbox', async () => {
     const sandbox = mount(React.createElement(SandboxSection, { bot: bot({ sandboxMode: 'off' }), patchBot: vi.fn() }));
     expect(sandbox.root.findAllByProps({ 'data-action': 'sandbox-mode-readonly' })).toHaveLength(0);
     expect(sandbox.root.findAll(node => String(node.props['data-action']).startsWith('sandbox-mode-'))).toHaveLength(3);
@@ -312,7 +313,8 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     const view = mount(React.createElement(GuestToolPolicySection, {
       bot: bot({ cliId: 'claude-code', sandboxMode: 'off', guestToolPolicy: policy('off') }), patchBot,
     }));
-    expect(view.root.findAll(node => String(node.props['data-action']).startsWith('guest-tool-policy-'))).toHaveLength(2);
+    expect(view.root.findAll(node => String(node.props['data-action']).startsWith('guest-tool-policy-')).map(node => node.props['data-action']))
+      .toEqual(GUEST_TOOL_POLICIES.map(mode => `guest-tool-policy-${mode}`));
     await click(view, 'guest-tool-policy-readonly');
     expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toEqual({ mode: 'readonly', readOnlyTools: DEFAULT_READ_ONLY_TOOLS });
     expect(options(view)).toEqual(DEFAULT_READ_ONLY_TOOLS);
@@ -321,6 +323,43 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     expect(patchBot).toHaveBeenCalledWith('app_a', expect.objectContaining({
       sandboxMode: 'readonly', guestToolPolicy: policy('readonly'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS,
     }));
+  });
+
+  it('offers approvals for any local CLI and says how they are enforced', async () => {
+    const disabled = (view: TestRenderer.ReactTestRenderer) => GUEST_TOOL_POLICIES
+      .filter(mode => view.root.findByProps({ 'data-action': `guest-tool-policy-${mode}` }).props.disabled);
+    const show = (row: Partial<BotDefaultsRow>) => mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ sandboxMode: 'off', guestToolPolicy: policy('guarded'), ...row }), patchBot: vi.fn(),
+    }));
+    const support = (view: TestRenderer.ReactTestRenderer) =>
+      view.root.findAll(node => typeof node.type === 'string' && node.props['data-guest-guard-support'] !== undefined)
+        .map(node => node.props['data-guest-guard-support']);
+    expect(support(show({ cliId: 'claude-code' }))).toEqual(['hook']);
+    expect(disabled(show({ cliId: 'claude-code' }))).toEqual([]);
+    expect(support(show({ cliId: 'claude-code', wrapperCli: 'wrap claude' }))).toEqual(['sandbox']);
+    expect(support(show({ cliId: 'kimi' }))).toEqual(['sandbox']);
+    // Only what cannot work at all is out of reach, and the page says why.
+    const remote = show({ cliId: 'claude-code', backendType: 'remote-runner', guestToolPolicy: policy('off') });
+    expect(disabled(remote)).toEqual(['guarded']);
+    expect(support(remote)).toEqual(['remote_backend']);
+    await click(remote, 'guest-tool-policy-guarded');
+    expect(guestPolicyPuts()).toHaveLength(0);
+    // The daemon knows more about the launch than the row does.
+    expect(support(show({ cliId: 'codex', guestGuard: { ok: false, reason: 'shared_server' } }))).toEqual(['shared_server']);
+  });
+
+  it('asks for consent only when a switch gives visitors more', async () => {
+    responder = call => ({ body: { ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: policy(JSON.parse(call.body!).mode) } });
+    const from = (mode: 'off' | 'guarded' | 'readonly') => mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'oncall', guestToolPolicy: policy(mode) }), patchBot: vi.fn(),
+    }));
+    await click(from('off'), 'guest-tool-policy-guarded');
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toEqual({ mode: 'guarded' });
+    confirmMock.mockResolvedValue(true);
+    await click(from('readonly'), 'guest-tool-policy-guarded');
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(guestPolicyPuts()[1]!.body!)).toEqual({ mode: 'guarded', confirmAccessExpansion: true });
   });
 
   it('sends an explicit all-off preset without reviving defaults or asking for mode consent', async () => {

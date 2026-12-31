@@ -60,6 +60,7 @@ export interface DirectTenantCredential {
   body: any;
   token?: string;
   tokenExpiresIn: number;
+  httpStatus?: number;
 }
 
 export type LarkRequestPreparation =
@@ -209,6 +210,7 @@ export function createLarkRequestExecutor(
           body: result.body,
           token: result.ok ? result.token : undefined,
           tokenExpiresIn: result.expiresIn,
+          httpStatus: result.httpStatus,
         };
       })();
       credentialFlight = flight;

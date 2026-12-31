@@ -33,7 +33,7 @@ export function inheritSessionLaunchConfiguration(source: Session, target: Sessi
     'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
     'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools', 'autoWorktreeFallbackDir',
     // Generic Bot readonly launch authority and the exact frozen tool manifest.
-    'readOnlySessionLane', 'readOnlyTools', 'readOnlyExtensions', 'substituteReadOnly', 'substituteTranscriptDelivery',
+    'readOnlySessionLane', 'readOnlyTools', 'readOnlyExtensions', 'substituteReadOnly', 'guestGuard', 'substituteTranscriptDelivery',
     // Personal-substitute privilege slot is the routing anchor for sessions
     // whose explicit guestToolPolicy leaves readOnlySessionLane unset.
     'personalSubstituteSessionLane',

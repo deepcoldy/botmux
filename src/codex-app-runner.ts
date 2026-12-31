@@ -69,6 +69,7 @@ import { titleBootstrapDigest } from './core/session-title-digest.js';
 import { isDutyTurn } from './utils/duty-turn.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
 import { readProcessStartIdentity } from './utils/process-identity.js';
+import { CODEX_NO_INTERACTIVE_SHELL_ARGS, codexFamilyGuestGuardArgs, trustGuestGuardHook } from './adapters/cli/codex-family-guest-guard.js';
 
 type JsonObject = Record<string, any>;
 
@@ -88,6 +89,7 @@ interface Args {
   resumePinGateDrop?: CodexAppPinGateDrop;
   forkThread?: boolean;
   disableCliBypass?: boolean;
+  guestGuard?: boolean;
   isolatedSubstitute?: boolean;
   botName?: string;
   groupJoinPrompt?: string;
@@ -338,6 +340,7 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--strict-resume') out.strictResume = true;
     else if (key === '--isolated-substitute') out.isolatedSubstitute = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
+    else if (key === '--guest-guard') out.guestGuard = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
     else if (key === '--group-join-prompt' && val !== undefined) { out.groupJoinPrompt = val; i++; }
     else if (key === '--group-join-title-digest' && val !== undefined) { out.groupJoinTitleDigest = val; i++; }
@@ -539,6 +542,7 @@ class AppServerClient {
   constructor(codexBin: string, cwd: string) {
     const serverArgs = ['app-server', '--listen', 'stdio://'];
     if (args.isolatedSubstitute) serverArgs.push('--disable', 'hooks', '--disable', 'plugins', '--disable', 'shell_snapshot');
+    if (args.guestGuard) serverArgs.push(...codexFamilyGuestGuardArgs(), ...CODEX_NO_INTERACTIVE_SHELL_ARGS);
     this.child = spawn(codexBin, serverArgs, {
       cwd,
       // Capability hint for integrations that otherwise send their own cards.
@@ -2476,7 +2480,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
         // restoration (drifting model/provider to the current default). Per-turn
         // overrides are applied on the fresh thread/start below only. Mirrors the
         // RPC engine's resume contract (see codex-rpc-engine.resumeThread).
-        config: { shell_environment_policy: { inherit: 'all' } },
+        config: { shell_environment_policy: { inherit: 'all' }, ...guestGuardConfig },
         developerInstructions: appDeveloperInstructions(args),
         excludeTurns: true,
         // Keep Codex App's rich history in sync with turns created by this
@@ -2576,6 +2580,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
     sandbox: 'danger-full-access',
     config: {
       shell_environment_policy: { inherit: 'all' },
+      ...guestGuardConfig,
       // Per-turn reasoning effort → codex config key (ThreadStartParams accepts an
       // arbitrary config map). Codex 0.146.1 accepts
       // low/medium/high/xhigh/max/ultra, so pass it through unchanged (no downgrade).
@@ -3848,6 +3853,9 @@ function handleInput(data: Buffer): void {
   }
 }
 
+/** Thread config that lets the guest guard hook of the current server run. */
+let guestGuardConfig: Record<string, unknown> = {};
+
 async function initializeAppServer(deadlineAtMs: number): Promise<void> {
   const current = new AppServerClient(args.codexBin, args.cwd);
   client = current;
@@ -3858,6 +3866,10 @@ async function initializeAppServer(deadlineAtMs: number): Promise<void> {
   });
   try {
     await current.initialize(startupRequestTimeout(deadlineAtMs, 'initialize'));
+    if (args.guestGuard) {
+      guestGuardConfig = await trustGuestGuardHook((method, params) => current.request(method, params,
+        { timeoutMs: startupRequestTimeout(deadlineAtMs, method) }), args.cwd);
+    }
   } catch (err) {
     current.close();
     throw err;

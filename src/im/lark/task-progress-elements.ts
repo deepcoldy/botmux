@@ -458,7 +458,9 @@ function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boole
   const branch = isLast ? '└─' : '├─';
   const symbol = childSymbol(child.state);
   const rawTitle = child.title.trim() || (en ? 'Subtask' : '子任务');
-  const safeUrl = child.kind === 'subtopic' && child.url ? sanitizeChildLinkUrl(child.url) : undefined;
+  const safeUrl = (child.kind === 'subtopic' || child.kind === 'superagent') && child.url
+    ? sanitizeChildLinkUrl(child.url)
+    : undefined;
   const titlePart = safeUrl
     ? `[${escapeLinkLabel(rawTitle, maxChars)}](${safeUrl})`
     // Failed rows stay fully legible (red ✕ / 失败 hint already mark them);

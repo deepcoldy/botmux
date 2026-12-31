@@ -286,6 +286,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
 import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
+import { guestGuardSupport } from './guest-guard/support.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -1994,7 +1995,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|guest-approval|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -12210,6 +12211,9 @@ ipcRoute('POST', '/api/sessions/spawn', requireBoundBot(async (req, res) => {
     postBanner,
     ownerOpenId: parsed.value.ownerOpenId,
     ownerUnionId: parsed.value.ownerUnionId,
+    ...(parsed.value.actor === 'owner' ? { caller: {
+      requestLarkAppId: cachedLarkAppId, requestUserOpenId: getStrictOwnerOpenId(cachedLarkAppId), senderType: 'user',
+    } } : {}),
   });
   if (!r.ok) {
     cleanupMaterializedDashboardImages(cachedLarkAppId, attachments);
@@ -12945,6 +12949,10 @@ function productionStewardHostService(): StewardHostService {
     readDaemonOwner: readStewardDaemonOwnerIdentity,
     queryDaemonAck: queryStewardDaemonMessageAck,
     platformCredentialsUrl: () => platformCredentialsUrl({ binding: readStewardPlatformBinding() }),
+    board: {
+      snapshot: query => decisionBoardService?.snapshotForSteward(query),
+      prState: ref => decisionBoardService?.prStateForSteward(ref) ?? Promise.resolve(undefined),
+    },
     platform: {
       sessions: filter => readPlatformOwnerSessions(filter, { binding: readStewardPlatformBinding() }),
       messages: input => readPlatformOwnerSessionMessages(input, { binding: readStewardPlatformBinding() }),
@@ -18476,6 +18484,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
     guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
+    guestGuard: guestGuardSupport(getBot(cachedLarkAppId).config),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -22635,7 +22644,7 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
 }));
 
 // Unified per-Bot visitor tool policy. Body:
-//   { mode: 'off'|'readonly', readOnlyTools?, confirmAccessExpansion? }
+//   { mode: 'off'|'guarded'|'readonly', readOnlyTools?, confirmAccessExpansion? }
 // The retired "tiered" value is rejected on writes; persisted old values are
 // normalized to read-only by the bots.json reader instead.
 ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {

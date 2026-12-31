@@ -899,6 +899,44 @@ it('rejects an app-server that silently ignores isolation before sending input',
   }
 });
 
+describe('guest guard', () => {
+  const startGuarded = async (env: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-guest-guard-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.180.0', 'success', control.bootstrap.path, { extraArgs: ['--guest-guard'], env });
+    return {
+      harness, control, requests: () => readRequests(logPath),
+      stop: async () => { await stopChild(harness.child); await control.close(); rmSync(dir, { recursive: true, force: true }); },
+    };
+  };
+
+  it('starts a thread that trusts the guard hook', async () => {
+    const run = await startGuarded({});
+    try {
+      await waitFor(run.harness, () => run.harness.stdout.includes('Codex App connected.'));
+      run.harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('hello')}\r`);
+      await waitFor(run.harness, () => run.control.finals.length > 0);
+      expect(run.requests().find(r => r.method === 'thread/start')?.params.config).toMatchObject({
+        'hooks.state': { 'guard-key': { enabled: true, trusted_hash: 'guard-hash' } },
+      });
+    } finally { await run.stop(); }
+  });
+
+  it('starts no thread when the app-server did not load the hook', async () => {
+    const run = await startGuarded({ FAKE_IGNORE_HOOKS: '1' });
+    try {
+      expect(await new Promise(resolve => run.harness.child.once('exit', resolve))).toBeGreaterThan(0);
+      expect(run.requests().map(r => r.method)).toContain('hooks/list');
+      expect(run.requests().map(r => r.method)).not.toContain('thread/start');
+    } finally { await run.stop(); }
+  });
+});
+
 it('native persistent fork only submits to the new child', async () => {
   const { requests } = await exerciseRunner({ version: '0.177.4', behavior: 'persistent-fork' });
   expect(requests.filter(r => r.method === 'thread/fork').map(r => r.params.threadId)).toEqual(['parent']);

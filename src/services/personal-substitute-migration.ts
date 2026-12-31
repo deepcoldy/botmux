@@ -140,8 +140,9 @@ export async function migratePersonalSubstitute(
     ? resolveGuestToolPolicy(target, current!).mode
     : target.substituteMode?.readOnlyTools === true ? 'readonly' : 'off';
   const afterMode = resolveGuestToolPolicy(target, normalized).mode;
-  const toolExpansion = afterMode === 'readonly' ? false
-    : !beforeActive || guestToolPolicyChangeRequiresConfirmation(beforeMode, afterMode);
+  const toolExpansion = beforeActive
+    ? guestToolPolicyChangeRequiresConfirmation(beforeMode, afterMode)
+    : afterMode === 'off';
   const beforeAudience: PersonalSubstituteGlobalConfig = currentActive && current ? current : {
     enabled: legacyActive,
     targetBotAppId: target.larkAppId,
