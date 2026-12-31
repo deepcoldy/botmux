@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
   realpathSync, renameSync, rmSync, symlinkSync, type OpenMode, type PathLike,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,7 +23,7 @@ function root(): string {
   roots.push(directory);
   return directory;
 }
-function traverseOnlyLayout(mode = 0o711): { shared: string; ownedHome: string } {
+function traverseOnlyLayout(mode = 0o111): { shared: string; ownedHome: string } {
   const base = root(), shared = join(base, 'shared-homes'), ownedHome = join(shared, 'alice');
   mkdirSync(ownedHome, { recursive: true, mode: 0o700 });
   chmodSync(ownedHome, 0o700);
@@ -106,6 +106,84 @@ describe('private directories below traverse-only ancestors', () => {
     expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, openDirectory)).toThrow(code);
   });
 
+  it.each([
+    { mode: 0o311, label: '0311', code: 'EACCES' }, { mode: 0o311, label: '0311', code: 'EPERM' },
+    { mode: 0o333, label: '0333', code: 'EACCES' }, { mode: 0o333, label: '0333', code: 'EPERM' },
+  ])('keeps the parent barrier strict for a caller-writable $label direct parent ($code)', ({ mode, code }) => {
+    const { ownedHome } = traverseOnlyLayout();
+    chmodSync(ownedHome, mode);
+    traverseOnlyDirectories.push(ownedHome);
+    const created = join(ownedHome, 'new-private'), leaf = join(created, 'leaf');
+    let nestedChecked = false;
+    const openDirectory = openWithFault(path => {
+      if (path !== ownedHome || !existsSync(created)) return;
+      if (!nestedChecked) {
+        nestedChecked = true;
+        // The child already exists inside the overlapping call; its presence
+        // must not erase the missing parent-directory durability barrier.
+        expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, openDirectory)).toThrow(code);
+      }
+      throw injectedError(code);
+    });
+    expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, openDirectory)).toThrow(code);
+    expect(nestedChecked).toBe(true);
+    expect(existsSync(created)).toBe(true);
+    // A retry sees the partially initialized tree as preexisting. A non-private
+    // but caller-writable parent may still own that incomplete creation barrier.
+    expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, openDirectory)).toThrow(code);
+  });
+
+  it.each(['EACCES', 'EPERM'])('retains the pending parent barrier after permissions are revoked (%s)', code => {
+    const { ownedHome } = traverseOnlyLayout();
+    chmodSync(ownedHome, 0o733);
+    traverseOnlyDirectories.push(ownedHome);
+    const created = join(ownedHome, 'new-private'), leaf = join(created, 'leaf');
+    const firstOpen = openWithFault(path => {
+      if (path !== ownedHome || !existsSync(created)) return;
+      chmodSync(ownedHome, 0o111);
+      throw injectedError(code);
+    });
+    expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, firstOpen)).toThrow(code);
+    expect(lstatSync(created).mode & 0o1000).toBe(0o1000);
+
+    let nestedChecked = false;
+    const retryOpen = openWithFault(path => {
+      if (path !== ownedHome) return;
+      if (!nestedChecked) {
+        nestedChecked = true;
+        // A fresh ensure call has no in-memory created set, just like a new
+        // process. Both it and the outer retry must honor the pending marker.
+        expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, retryOpen)).toThrow(code);
+      }
+      throw injectedError(code);
+    });
+    expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, retryOpen)).toThrow(code);
+    expect(nestedChecked).toBe(true);
+    expect(existsSync(leaf)).toBe(false);
+
+    chmodSync(ownedHome, 0o733);
+    expect(() => ensureBytedcliPrivateDirectory(leaf)).not.toThrow();
+    for (const directory of [created, leaf]) expect(lstatSync(directory).mode & 0o7777).toBe(0o700);
+  });
+
+  it.skipIf(!process.getuid || !process.getgid || !process.getgroups).each([
+    { kind: 'other', mode: 0o333 }, { kind: 'group', mode: 0o331 },
+  ])('keeps an unreadable $kind-writable ancestor strict', ({ kind, mode }) => {
+    const { shared, ownedHome } = traverseOnlyLayout();
+    chmodSync(shared, mode);
+    const uid = process.getuid!(), gid = process.getgid!();
+    vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+    if (kind === 'other') {
+      vi.spyOn(process, 'getgid').mockReturnValue(gid + 1);
+      vi.spyOn(process, 'getgroups').mockReturnValue([gid + 1]);
+    }
+    const openDirectory = openWithFault(path => {
+      if (path === shared) throw injectedError('EACCES');
+    });
+    expect(() => ensureBytedcliPrivateDirectory(join(ownedHome, 'private'), fsyncSync, openDirectory))
+      .toThrow('EACCES');
+  });
+
   it.each(['EIO', 'ENOSPC'])('does not mistake an ancestor %s for a permission-only open failure', code => {
     const { shared, ownedHome } = traverseOnlyLayout(), leaf = join(ownedHome, 'private');
     const openDirectory = openWithFault(path => {
@@ -129,7 +207,7 @@ describe('private directories below traverse-only ancestors', () => {
     expect(() => ensureBytedcliPrivateDirectory(leaf, sync, openDirectory)).toThrow('EIO');
   });
 
-  it('completes registry bootstrap, reads, writes, history and rollback below a 0711 ancestor', () => {
+  it('completes registry bootstrap, reads, writes, history and rollback below an unwritable traverse-only ancestor', () => {
     const { shared, ownedHome } = traverseOnlyLayout();
     const privateRoot = join(ownedHome, '.botmux', 'host-authority', 'bytedcli-broker');
     let sharedOpenAttempts = 0;
