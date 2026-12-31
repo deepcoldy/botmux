@@ -6298,7 +6298,45 @@
     ],
     "positional": [],
     "condition": "Closed arguments; CN; isolated native process",
-    "inputFlags": []
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [{ "$op": "coalesce", "args": [{ "$get": ["values", "--follow-up-receipts"] }, ""] }, ""]
+    }
+  },
+  {
+    "id": "slardar.web.chat.get.follow-up-receipts",
+    "path": ["slardar", "web", "chat", "get"],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--thread-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--follow-up-receipts": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+      }
+    },
+    "required": ["--thread-id", "--follow-up-receipts"],
+    "positional": [],
+    "condition": "CN; project only CAT follow-up request and run IDs from human messages",
+    "inputFlags": [],
+    "match": {
+      "$op": "not",
+      "args": [{
+        "$op": "eq",
+        "args": [{ "$op": "coalesce", "args": [{ "$get": ["values", "--follow-up-receipts"] }, ""] }, ""]
+      }]
+    },
+    "validate": {
+      "$op": "eq",
+      "args": [{ "$get": ["values", "--json"] }, "true"]
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "slardar.web.chat.send",

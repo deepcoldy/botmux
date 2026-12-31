@@ -411,6 +411,45 @@ describe('bounded host business execution', () => {
     expect(JSON.stringify(s.audit)).not.toContain('active-secret');
     expect(Buffer.from(result.stdoutBase64, 'base64').toString()).not.toContain('active-secret');
   });
+  it('projects only marked human CAT follow-up receipts from native chat state', async () => {
+    const requestId = '655dd391-04ed-4f38-8880-6a66a1a984ae';
+    const content = `private question\n\nCAT_FOLLOW_UP_ID=${requestId}`;
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+        thread_id: 'thread-123', result: 'private result', messages: [
+          { type: 'ai', content, response_metadata: { run_id: 'ignored-run' } },
+          { type: 'human', content, response_metadata: { run_id: 'matching-run', user_id: 'private user id' } },
+          { type: 'human', content: 'other question\nCAT_FOLLOW_UP_ID=cec63d53-f490-40b7-8bdb-790d7fe17422', response_metadata: { run_id: 'other-run' } },
+        ],
+      } })),
+      stderr: Buffer.from('private stderr'), exitCode: 0,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--follow-up-receipts', requestId]);
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'completed', stderrBase64: '', effectiveIdentity: { kind: 'machine' } });
+    expect(JSON.parse(Buffer.from(result.stdoutBase64, 'base64').toString())).toEqual({
+      status: 'success', data: { thread_id: 'thread-123', follow_up_receipts: [{ request_id: requestId, run_id: 'matching-run' }] },
+      error: null,
+    });
+    expect(s.dispatches[0].argv).toContain('--full');
+    expect(s.dispatches[0].argv).not.toContain('--follow-up-receipts');
+  });
+
+  it('withholds full CAT output even when validation or the native command fails', async () => {
+    for (const exitCode of [0, 1]) {
+      const s = isolated({ run: () => ({
+        stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+          thread_id: 'different-thread', messages: [{ type: 'human', content: 'private question' }],
+        } })),
+        stderr: Buffer.from('private stderr'), exitCode,
+      }) });
+      const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+        '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']);
+      const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+      expect(result).toMatchObject({ errorCode: 'upstream_failed', stdoutBase64: '', stderrBase64: '' });
+    }
+  });
   it('caps daemon reads at sixteen across sessions and permits only sixty-four waiters', async () => {
     let release!: () => void; const gate = new Promise<void>(r => release = r);
     const s = setup({ run: async () => { await gate; return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 }; } });

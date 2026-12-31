@@ -197,6 +197,8 @@ export function resolveBytedcliCustomCommandRule(
     identity: rules.includes('actor') || !rules.includes('machine') ? 'actor' : 'machine' });
 }
 
+export const SLARDAR_CHAT_FOLLOW_UP_RECEIPTS_ID = 'slardar.web.chat.get.follow-up-receipts';
+
 export function resolveBytedcliOperationRule(
   operationId: string, globalPolicy?: BytedcliOperationPolicy, botPolicy?: BytedcliOperationPolicy,
   canonicalArgv?: readonly string[],
@@ -208,9 +210,11 @@ export function resolveBytedcliOperationRule(
   if (!operation || (operation.effect !== 'read' && operation.effect !== 'write')) invalid();
   const globalRule = globalPolicy?.rules[operationId];
   const botRule = botPolicy?.rules[operationId];
+  const inheritedRules = operationId === SLARDAR_CHAT_FOLLOW_UP_RECEIPTS_ID
+    ? [globalPolicy?.rules['slardar.web.chat.get'], botPolicy?.rules['slardar.web.chat.get']] : [];
   const manualRules = canonicalArgv ? [...globalPolicy?.customCommands ?? [], ...botPolicy?.customCommands ?? []]
     .filter(row => bytedcliCustomCommandMatches(row.path, canonicalArgv, bytedcliCommandFlagArity(row))).map(row => row.rule) : [];
-  const rules = [...manualRules, ...(globalRule ? [globalRule] : []), ...(botRule ? [botRule] : [])];
+  const rules = [...manualRules, ...inheritedRules, globalRule, botRule];
   return Object.freeze({ operationId, effect: operation.effect, enabled: !rules.includes('deny'),
     identity: rules.includes('actor') ? 'actor'
       : rules.includes('machine') ? 'machine'

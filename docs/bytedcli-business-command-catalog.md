@@ -22,6 +22,7 @@ CLI 审核版本为 `0.199.0`，目录为 `2026-11-27.2`。原 JSON grammar 保�
 | `slardar.web.data.list.mix-profile` | read；固定 slardar.bytedance.net/mix_h5/production/web/view，一项 UID/DID 精确条件、有限 metrics、一小时/20 行内。 |
 | `slardar.web.flex.config.get.mix-profile` | read。固定 Slardar CN、`mix_h5`、`production` 和 Web，根据一个已保存的 Flex 分析 ID 读取配置。 |
 | `slardar.web.analyze-url`、`slardar.web.chat.check-auth/get/send` | analyze-url/check-auth/get 为 read；send 创建或续问 CAT 任务，为 write。URL 仅审核 origin，chat 限定 thread/input/stream。 |
+| `slardar.web.chat.get.follow-up-receipts` | read。托管 `chat get --follow-up-receipts <request-id>` 继承 chat get 的身份规则，只返回指定线程内匹配该请求 ID 的 run ID。 |
 | `libra.layer.get`、`libra.experiment.list/get-batch` | read；明确 layer/app/flight，列表至多 100 行。 |
 | `tos.upload-object.c4-report` | write；bucket 20001326，key 以 c4_config_checker_res/ 开头，timeout 30000，仅 Agent 二进制文件快照。 |
 | `bits.release.search`、`bits.pipeline`、`bits.pipelines.vars` | read；明确 workspace/pipeline 与有限分页、run-seq。 |

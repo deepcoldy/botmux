@@ -18,7 +18,7 @@ import { maskCredentialShapes } from './stuck-page-catalog.js';
 import { CREDENTIAL_TOKEN_PATTERNS, isJwtRun, redactJwtRuns, replaceDotRuns } from './credential-shapes.js';
 import { logger } from '../utils/logger.js';
 import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
-import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
+import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule, SLARDAR_CHAT_FOLLOW_UP_RECEIPTS_ID } from './bytedcli-operation-policy-config.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
 import { bytedcliAuditCommand } from './bytedcli-audit-command.js';
@@ -205,6 +205,29 @@ function nativeFailureDiagnostics(stdout: Buffer, streaming: boolean): BytedcliU
   } catch {
     return undefined;
   }
+}
+
+function slardarFollowUpReceipts(stdout: Buffer, threadId: string, requestId: string): Buffer {
+  try {
+    const envelope = JSON.parse(stdout.toString('utf8'));
+    const data = envelope?.data;
+    if (envelope?.status === 'success' && data?.thread_id === threadId && Array.isArray(data.messages)) {
+      const runIds = new Set<string>();
+      const suffix = `\nCAT_FOLLOW_UP_ID=${requestId}`;
+      for (const message of data.messages) {
+        const role = message?.type ?? message?.role;
+        if ((role !== 'human' && role !== 'user')
+          || typeof message.content !== 'string' || !message.content.endsWith(suffix)) continue;
+        const runId = message.response_metadata?.run_id;
+        if (typeof runId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(runId)) runIds.add(runId);
+      }
+      return Buffer.from(JSON.stringify({
+        status: 'success', data: { thread_id: threadId,
+          follow_up_receipts: [...runIds].map(runId => ({ request_id: requestId, run_id: runId })) }, error: null,
+      }));
+    }
+  } catch { /* A malformed reply cannot provide receipts. */ }
+  throw new BytedcliBrokerError('upstream_failed');
 }
 
 const GLOBAL_OUTPUT_LIMIT = 128 * 1024 * 1024;
@@ -613,6 +636,19 @@ export class BytedcliExecutor {
         try { writeFileSync(fd, bytes); } finally { closeSync(fd); } return path;
       };
       let argv = [...request.operation.argv]; let inputBytes = 0;
+      const isSlardarReceiptRead = request.operation.id === SLARDAR_CHAT_FOLLOW_UP_RECEIPTS_ID;
+      let slardarReceipt: { threadId: string; requestId: string } | undefined;
+      if (isSlardarReceiptRead) {
+        const threadArg = argv.indexOf('--thread-id');
+        const receiptArg = argv.indexOf('--follow-up-receipts');
+        const threadId = threadArg >= 0 ? argv[threadArg + 1] : undefined;
+        const requestId = receiptArg >= 0 ? argv[receiptArg + 1] : undefined;
+        if (!threadId || !requestId || api || git) {
+          throw new BytedcliBrokerError('unsupported_operation');
+        }
+        slardarReceipt = { threadId, requestId };
+        argv.splice(receiptArg, 2, '--full');
+      }
       for (let index = 0; index < request.operation.stagedInputs.length; index++) {
         const input = request.operation.stagedInputs[index]!;
         const bytes = decodeBytedcliBase64(input.dataBase64, request.operation.inputLimitBytes - inputBytes); inputBytes += bytes.length;
@@ -692,8 +728,8 @@ export class BytedcliExecutor {
       enterStage('output_validation');
       const failureDiagnostics = result.exitCode !== 0 && !api && !git && argv.includes('--json')
         ? nativeFailureDiagnostics(result.stdout, argv.includes('--stream')) : undefined;
-      if (isBytedcliWriteLike(request.operation.effect) && result.exitCode !== 0
-        && !(git && (result as GitPushHostResult).writeRejected)) {
+      if (result.exitCode !== 0 && (isSlardarReceiptRead
+        || (isBytedcliWriteLike(request.operation.effect) && !(git && (result as GitPushHostResult).writeRejected)))) {
         throw new BytedcliBrokerError('upstream_failed', failureDiagnostics);
       }
       if (result.stdout.length + result.stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
@@ -704,7 +740,10 @@ export class BytedcliExecutor {
       }
       await bounded(this.check(active)); const current = await bounded(lease.stillCurrent()); if (current) throw new BytedcliBrokerError(current);
       if (cli && !cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
-      const stdout = redactBytedcliOutput(result.stdout, [lease.jwt]); const stderr = redactBytedcliOutput(result.stderr, [lease.jwt]);
+      const output = slardarReceipt
+        ? slardarFollowUpReceipts(result.stdout, slardarReceipt.threadId, slardarReceipt.requestId) : result.stdout;
+      const stdout = redactBytedcliOutput(output, [lease.jwt]);
+      const stderr = isSlardarReceiptRead ? Buffer.alloc(0) : redactBytedcliOutput(result.stderr, [lease.jwt]);
       if (stdout.length + stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
       const upstream = failureDiagnostics && redactUpstreamDiagnostics(failureDiagnostics, [lease.jwt]);
       const response: BytedcliExecResponse = Object.freeze({ schema: BYTEDCLI_EXEC_SCHEMA, requestId: request.requestId,

@@ -60,6 +60,7 @@ export const businessCases: [string, 'read' | 'write', string[]][] = [
   ['iam.permission.apply.submit', 'write', ['iam', 'permission', 'apply', '--permission', 'argos.streamlog.view', '--psm', 'ecom.market.udc_dump', '--role', 'argos.viewer.cn', '--reason', '诊断', '--yes']],
   ['slardar.web.chat.check-auth', 'read', ['slardar', 'web', 'chat', 'check-auth']],
   ['slardar.web.chat.get', 'read', ['slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123']],
+  ['slardar.web.chat.get.follow-up-receipts', 'read', ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']],
   ['slardar.web.chat.send', 'write', ['slardar', 'web', 'chat', 'send', '--input', '查询页面异常', '--stream']],
   ['slardar.web.flex.config.get.mix-profile', 'read', ['--json', '--site', 'cn', 'slardar', 'web', 'flex', 'config', 'get', '--bid', 'mix_h5', '--env', 'production', '--id', 'saved-analysis']],
   ['libra.layer.get', 'read', ['libra', 'layer', 'get', '--layer-id', '123']],
@@ -93,6 +94,22 @@ describe('selected business signatures', () => {
     expect(() => parse(argv.map(value => value === 'production' ? 'staging' : value))).toThrow();
     expect(parse(argv.map(value => value === 'mix_h5' ? 'other-project' : value)).effect).toBe('unknown');
     expect(parse(argv.map(value => value === 'get' ? 'save' : value)).effect).toBe('unknown');
+  });
+  it('applies the chat get identity rules to follow-up receipts without enabling raw messages', () => {
+    const id = 'slardar.web.chat.get.follow-up-receipts';
+    const argv = businessCases.find(([operationId]) => operationId === id)![2];
+    for (const rule of ['actor', 'deny'] as const) {
+      const policy = parseBytedcliOperationPolicy({
+        schema: 'botmux.bytedcli-operation-policy.v2', cliVersion: '0.199.0', catalogVersion: '2026-11-27.2',
+        rules: { 'slardar.web.chat.get': rule },
+      });
+      expect(resolveBytedcliOperationRule(id, policy)).toMatchObject(
+        rule === 'actor' ? { enabled: true, identity: 'actor' } : { enabled: false },
+      );
+    }
+    expect(() => parse([...argv.slice(0, -2), '--full'])).toThrow();
+    expect(() => parse([...argv.slice(0, -1), 'arbitrary-input'])).toThrow();
+    expect(() => parse(argv.filter(arg => arg !== '--json'))).toThrow();
   });
   it('preserves binary Agent input snapshots for TOS and never reads a host path', () => {
     const argv = ['tos', 'upload-object', '--bucket-id', '20001326', '--key', 'c4_config_checker_res/report.md', '--file', 'agent-file', '--timeout-ms', '30000'];
