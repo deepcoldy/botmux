@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createTraexAdapter, TRAEX_SPINNER_LABELS, traexQueuedTypeAheadVisible, traexScreenShowsNoPendingInput } from '../src/adapters/cli/traex.js';
 import {
+  TRAEX_EMPTY_COMPOSER_HINTS,
   traexActiveEmptyComposerReady,
   traexViewportFooterBusy,
   traexRestoredComposerReady,
@@ -9,6 +10,7 @@ import {
   traexSessionRenameSurface,
   traexModelPickerPage,
 } from '../src/adapters/cli/traex-footer.js';
+import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
 
 const adapter = createTraexAdapter('/bin/traex');
 /** The worker's real entry point: full authoritative viewport via getter. */
@@ -411,6 +413,15 @@ function pendingViewport(options: {
   return [...above, RULE, composer, RULE, contextRow, hintRow].join('\n');
 }
 
+function pendingNativePlaceholderEvidence(screen: string) {
+  const rows = screen.split('\n');
+  const y = rows.findIndex(row => /^[›❯](?:[ \t]|$)/.test(row));
+  const prompt = rows[y]!;
+  const hint = prompt.slice(1).trim();
+  const styled = screen.replace(prompt, `❯ \x1b[2m${hint}\x1b[0m`);
+  return { cursor: { x: 2, y }, cells: parseCapturedScreenRows(styled) };
+}
+
 describe('TraeX Context pending after session restore', () => {
   it.each([
     ['bare hint row', PENDING_BARE_HINT],
@@ -420,8 +431,61 @@ describe('TraeX Context pending after session restore', () => {
     expect(traexRestoredComposerReady(screen)).toBe(true);
     expect(traexRestoredComposerReady(screen, { requireThreadReady: true })).toBe(true);
     expect(traexScreenShowsNoPendingInput(screen)).toBe(true);
-    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND)).toBe('settled');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, pendingNativePlaceholderEvidence(screen))).toBe('settled');
     expect(traexComposerHoldsInput(screen, 'please continue')).toBe(false);
+  });
+
+  it('fails closed when a non-empty pending hint has no positive placeholder evidence', () => {
+    const screen = pendingViewport();
+    const cursor = { x: 2, y: screen.split('\n').findIndex(row => row.startsWith('❯')) };
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND)).toBe('blocked');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, { cursor })).toBe('blocked');
+  });
+
+  it.each([...TRAEX_EMPTY_COMPOSER_HINTS].filter(Boolean))(
+    'keeps a real draft identical to the native hint blocked: %s',
+    hint => {
+      const screen = pendingViewport({ composer: `❯ ${hint}` });
+      const cursor = {
+        x: 2 + hint.length,
+        y: screen.split('\n').findIndex(row => row === `❯ ${hint}`),
+      };
+      expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, { cursor })).toBe('blocked');
+    },
+  );
+
+  it('uses SGR evidence for a hint-shaped draft when no cursor is available', () => {
+    const hint = 'Explain this codebase';
+    const prompt = `❯ ${hint}`;
+    const screen = pendingViewport({ composer: prompt });
+    const dim = screen.replace(prompt, `❯ \x1b[2m${hint}\x1b[0m`);
+    const inverseCursor = screen.replace(prompt, `❯ \x1b[7mE\x1b[27m\x1b[2m${hint.slice(1)}\x1b[0m`);
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(dim),
+    })).toBe('settled');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(inverseCursor),
+    })).toBe('settled');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(screen),
+    })).toBe('blocked');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(dim.replace(hint, `${hint.slice(0, 7)}\x1b[0m${hint.slice(7)}`)),
+    })).toBe('blocked');
+  });
+
+  it('requires positive proof only for pending, preserving the percentage-footer fallback', () => {
+    const hint = 'Explain this codebase';
+    const prompt = `❯ ${hint}`;
+    const pending = pendingViewport({ composer: prompt });
+    const cursor = { x: 2, y: pending.split('\n').findIndex(row => row === prompt) };
+    expect(traexSessionRenameSurface(pending, PENDING_RENAME_COMMAND, {
+      cursor, cells: parseCapturedScreenRows(pending),
+    })).toBe('blocked');
+    const percentage = pending.replace('Context pending', 'Context 99% left');
+    expect(traexSessionRenameSurface(percentage, PENDING_RENAME_COMMAND, {
+      cursor, cells: parseCapturedScreenRows(percentage),
+    })).toBe('settled');
   });
 
   it('admits type-ahead on a working turn whose footer still shows pending', () => {
