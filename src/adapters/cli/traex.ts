@@ -845,7 +845,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // the user asked for. Future rewrites cannot weaken the live UUID+baseline
     // receipt proof.
     buildSessionRenameCommand: (title) => `/rename ${title.replaceAll('@', '＠')}`,
-    sessionRenameSurface: ({ viewport }, command) => traexSessionRenameSurface(viewport, command),
+    sessionRenameSurface: ({ viewport, cursor, cells }, command) => traexSessionRenameSurface(viewport, command, { cursor, cells }),
     watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(
       join(traeHome(), 'cli', 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
     ),

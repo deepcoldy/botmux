@@ -112,11 +112,18 @@ export const TRAEX_CONTEXT_PERCENT_SOURCE = '\\d+% (?:left|used|unused)';
  * 0.223.0 `unused` rename. Deliberately excludes `used`: bare `N% used` is
  * common disk/memory transcript output, and the anchored footer predicates
  * (which carry full geometry) still accept `used` via
- * {@link TRAEX_CONTEXT_PERCENT_SOURCE}. */
+ * {@link TRAEX_CONTEXT_PERCENT_SOURCE}. `pending` is likewise excluded: it is the
+ * post-resume "usage not returned yet" cell and is only trustworthy in the
+ * geometry-anchored live footer below the composer, never from a bare byte
+ * stream (transcript text can quote it). */
 export const TRAEX_CONTEXT_READY_METER_SOURCE = '\\d+% (?:left|unused)';
-/** The full Context cell, including the pre-usage empty-session dash marker.
- * Captures show three dash glyphs: U+2014 (—), U+2013 (–) and ASCII '-'. */
-export const TRAEX_CONTEXT_CELL_SOURCE = `Context (?:${TRAEX_CONTEXT_PERCENT_SOURCE}|[—–-])`;
+/** The full Context cell, including the pre-usage empty-session dash marker
+ * and the post-resume `pending` state (usage not returned yet). Captures show
+ * three dash glyphs: U+2014 (—), U+2013 (–) and ASCII '-'. The `pending` label
+ * is exact lowercase as rendered by TraeX (verified in the 0.225.0 binary).
+ * This is a cell BODY only: {@link MODEL_CONTEXT_ROW} supplies the live-footer
+ * geometry anchor, so the word itself cannot match transcript/draft text. */
+export const TRAEX_CONTEXT_CELL_SOURCE = `Context (?:${TRAEX_CONTEXT_PERCENT_SOURCE}|pending|[—–-])`;
 /** Full model/context status row in the live footer geometry. */
 const MODEL_CONTEXT_ROW = new RegExp(
   `^[ \\t]*\\S[^│\\r\\n]* · (?:[^│\\r\\n]* · )?${TRAEX_CONTEXT_CELL_SOURCE}(?: · [^\\r\\n]*)?[ \\t]*$`,
@@ -277,12 +284,65 @@ function traexRenameDialogVisible(screen: string): boolean {
  * owns the input focus and must never time out into delivery. `unknown` preserves
  * the receipt-based fallback for future native footer layouts.
  */
-export function traexSessionRenameSurface(screen: string, command: string): SessionRenameSurface {
+export interface TraexSessionSurfaceEvidence {
+  cursor?: { x: number; y: number };
+  cells?: readonly ScreenRow[] | null;
+}
+
+type TraexHintComposerInputState = 'empty' | 'draft' | 'unknown';
+
+/** A native hint can be identical to real input after Tab or Home. Existing
+ * footers retain their screen-only legacy fallback, but the newly admitted
+ * `Context pending` state must not turn that ambiguity into write permission:
+ * non-empty pending hints require positive dim-placeholder evidence. */
+function traexContextCellIsPending(row: string | undefined): boolean {
+  return !!row && /(?:^| · )Context pending(?= · |[ \t]*$)/.test(row);
+}
+
+export function traexHintComposerInputState(
+  { rows, composer }: Pick<ComposerFooterLayout, 'rows' | 'composer'>,
+  evidence: TraexSessionSurfaceEvidence,
+  contextRow?: string,
+): TraexHintComposerInputState {
+  if (!rows[composer]!.slice(1).trim()) return 'empty';
+  const requirePositiveEmpty = traexContextCellIsPending(contextRow);
+  const cursor = evidence.cursor;
+  if (cursor && cursor.y === composer && cursor.x > 2) return 'draft';
+  // Do not change legacy percentage/dash behavior: those surfaces may show a
+  // non-dim native placeholder. Only the newly admitted pending state requires
+  // positive dim-placeholder proof.
+  if (!requirePositiveEmpty) return 'empty';
+  const cells = evidence.cells;
+  if (cells?.length) {
+    const offset = alignedCellIndex(rows, composer, composer + 1, cells);
+    if (offset === undefined) return 'unknown';
+    const row = cells[composer + offset]!;
+    for (let x = 1; x < row.length; x++) {
+      const cell = row[x]!;
+      if (!cell.ch.trim()) continue;
+      // The native cursor is inverse even when it sits on a dim placeholder.
+      if (cell.inverse && !cell.dim) continue;
+      if (!cell.dim) return 'draft';
+    }
+    return 'empty';
+  }
+  return 'unknown';
+}
+
+export function traexSessionRenameSurface(
+  screen: string,
+  command: string,
+  evidence: TraexSessionSurfaceEvidence = {},
+): SessionRenameSurface {
   if (traexModelPickerPage(screen) || traexRenameDialogVisible(screen) || traexQuestionFlowVisible(screen)
     || detectCodexChoiceModal(screen)) {
     return 'blocked';
   }
-  if (traexRestoredComposerReady(screen)) return 'settled';
+  const layout = composerFooterLayout(screen);
+  if (layout && composerFooterIsReady(layout, {})) {
+    const contextRow = layout.footer.find(row => traexContextCellIsPending(row));
+    return traexHintComposerInputState(layout, evidence, contextRow) === 'empty' ? 'settled' : 'blocked';
+  }
   // Dialogs and actual composer content outrank busy chrome: a running turn
   // can coexist with a draft, paste chip or half-typed /rename.
   const draft = traexComposerDraft(screen, { allowBusy: true, requireThreadReady: false });
@@ -370,7 +430,9 @@ export function traexDimSuggestionMasksDraft(screen: string, cells: readonly Scr
  * Fresh 0.211 startup and resume can paint an initialized composer without
  * the old model/directory banner. Only the bottom input surface and its
  * model/context footer can prove initialization. Context — is the native
- * empty-session footer before token usage exists.
+ * empty-session footer before token usage exists; a restored session can
+ * briefly render `Context pending` until usage is returned. Both are
+ * usage-unknown cells accepted only in the live footer geometry.
  * The worker supplies an authoritative rendered viewport, never raw PTY bytes.
  */
 export function traexRestoredComposerReady(screen: string, opts: TraexComposerReadyOptions = {}): boolean {
@@ -391,6 +453,24 @@ interface TraexComposerReadyOptions {
 }
 
 type ComposerFooterLayout = NonNullable<ReturnType<typeof composerFooterLayout>>;
+
+/** Shared input-safety guard for the ordinary footer and the terminal-session
+ * cursor probe. `rows` are ANSI-stripped and `composer` is the live prompt row.
+ * The model cell rejects only a loading model, never a cwd named "loading";
+ * login can be taller than the nearby live region, while activity is scoped to
+ * the live rows beside the composer so quoted transcript examples do not block. */
+export function traexComposerSurfaceSafetyBlocked(
+  rows: readonly string[],
+  composer: number,
+  modelStatusRow: string | undefined,
+  opts: { allowBusy?: boolean } = {},
+): boolean {
+  if (modelStatusRow && /\bloading\b/i.test(modelStatusRow.split(' · ', 1)[0]!)) return true;
+  if (rows.slice(0, composer).some(row => /^(?:Sign in\b|Press (?:enter|return) to open (?:the )?browser\b|(?:waiting for|awaiting) authori[sz]ation\b)/i.test(row))) return true;
+  if (opts.allowBusy === true) return false;
+  const live = rows.slice(Math.max(0, composer - 3), composer + 1).join('\n');
+  return /(?:model|directory):[ \t]*loading\b|Resuming session|esc to interr?upt|Queued for (?:capacity|next turn)|(?:^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\b|Too many (?:current )?requests(?: right now)?\. (?:You're in the queue|Your queue position is))/im.test(live);
+}
 
 function composerFooterIsReady(
   { rows, composer, footer, hasBottomRule }: ComposerFooterLayout,
@@ -472,23 +552,18 @@ function composerFooterIsReady(
   if (!reportedIdleFooter && !repositoryNotice && !shortcutOnlyFooter
     && !MODEL_CONTEXT_ROW.test(footer[0]!)
     && !TRUNCATED_STATUS_ROW.test(footer[0]!)) return false;
-  // Only the model cell is initialization evidence; a cwd named "loading"
-  // in a later footer cell must not strand an otherwise initialized prompt.
-  if (!repositoryNotice && /\bloading\b/i.test(footer[0]!.split(' · ', 1)[0]!)) return false;
   // approval_policy=never and custom permission profiles (e.g. a managed
   // qdh-topic profile) omit the standard permission label, so the second
   // footer row is a bare hint row; on a narrow pane the hint tokens are
   // dropped entirely and only the width-degraded warning indicator remains.
   if (!reportedIdleFooter && footer.length === 2 && !hintOnlyRow.test(footer[1]!) && !WARNING_ONLY_ROW.test(footer[1]!)
     && !/^[ \t]*(?:[☢▧] )?(?:Full Access|Read Only|Auto Mode|Workspace Edit|Auto|Default)[^\r\n]* · (?:\? for shortcuts|← for agents)/.test(footer[1]!)) return false;
-  // A login banner can be taller than the nearby live-status region. Inspect
-  // all rows above the composer for native login prompts, but do not treat
-  // a transcript sentence mentioning login as an active input owner.
-  if (rows.slice(0, composer).some(row => /^(?:Sign in\b|Press (?:enter|return) to open (?:the )?browser\b|(?:waiting for|awaiting) authori[sz]ation\b)/i.test(row))) return false;
-  // Check the live area above the composer, not stale quoted transcript rows.
-  const live = rows.slice(Math.max(0, composer - 3), composer + 1).join('\n');
-  return opts.allowBusy === true
-    || !/(?:model|directory):[ \t]*loading\b|Resuming session|esc to interr?upt|Queued for (?:capacity|next turn)|(?:^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\b|Too many (?:current )?requests(?: right now)?\. (?:You're in the queue|Your queue position is))/im.test(live);
+  return !traexComposerSurfaceSafetyBlocked(
+    rows,
+    composer,
+    repositoryNotice ? undefined : footer[0],
+    { allowBusy: opts.allowBusy === true },
+  );
 }
 
 // ---------------------------------------------------------------------------
