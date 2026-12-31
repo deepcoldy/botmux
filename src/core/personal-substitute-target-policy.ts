@@ -1,5 +1,6 @@
 import type { BotConfig } from '../bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { guestGuardSupport } from './guest-guard/support.js';
 import { substituteReadOnlySupportReason } from './substitute-mode-policy.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { supportsTranscriptReplyDeliveryForBot } from './zero-prompt-support.js';
@@ -7,10 +8,16 @@ import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 
 // Codex App delivers a signed runner final without a file transcript. Only
 // admit that exception for isolated substitutes, never ordinary CLI sessions.
-export function supportsSubstituteDelivery(bot: Pick<BotConfig, 'cliId' | 'sandbox'>, readOnly: boolean): boolean {
-  return bot.cliId === 'codex-app'
-    ? readOnly && bot.sandbox !== 'scratch'
-    : supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox });
+export function supportsSubstituteDelivery(
+  bot: Pick<BotConfig, 'cliId' | 'sandbox' | 'guestToolPolicy' | 'wrapperCli' | 'cliLaunchMode' | 'backendType'>,
+  restricted: boolean,
+): boolean {
+  if (bot.cliId === 'codex-app') return restricted && bot.sandbox !== 'scratch';
+  // Guests of a CLI without a tool hook run in the file sandbox, whatever the
+  // Bot's own setting: their replies have to be readable from outside it.
+  const support = restricted && bot.guestToolPolicy === 'guarded' ? guestGuardSupport(bot) : undefined;
+  const sandbox = support?.ok && support.enforcement === 'sandbox' ? 'oncall' : bot.sandbox;
+  return supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox });
 }
 
 export type PersonalSubstituteTargetValidation =
@@ -39,8 +46,13 @@ export function validatePersonalSubstituteTargetBot(
     }
     const restricted = personal.readOnlyTools !== false;
     if (restricted) {
-      const unsupported = substituteReadOnlySupportReason(bot);
-      if (unsupported) return { ok: false, error: `personalSubstitute_read_only_${unsupported}` };
+      if (personal.effectiveGuestToolPolicy === 'guarded') {
+        const support = guestGuardSupport(bot);
+        if (!support.ok) return { ok: false, error: `personalSubstitute_guest_guard_${support.reason}` };
+      } else {
+        const unsupported = substituteReadOnlySupportReason(bot);
+        if (unsupported) return { ok: false, error: `personalSubstitute_read_only_${unsupported}` };
+      }
     }
     if (!supportsSubstituteDelivery(bot, restricted)) {
       return { ok: false, error: 'personalSubstitute_transcript_unsupported' };

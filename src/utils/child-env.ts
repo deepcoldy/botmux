@@ -865,6 +865,9 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Being on this list also means tmuxEnv()/scrubTmuxServerGlobalEnv() strip them
   // when unset — so a stale value cannot leak into a NON-sandboxed pane.
   'BOTMUX_READ_ISOLATION',
+  // Marks a guarded guest session. Hooks installed in a user-wide file do
+  // nothing without it, so a pane that lost it would run unguarded.
+  'BOTMUX_GUEST_GUARD',
   // Current hosted/direct transport verdict; tmux/zellij must not drop it.
   'BOTMUX_LARK_HOSTED',
   // Optional non-secret loopback port range consumed by lark-tool-runner. This
@@ -887,6 +890,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy snapshot for a sandboxed `botmux send`.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
+  'BOTMUX_GUEST_TOOL_POLICY',
   // Spawn-time replyDelivery ('send' | 'transcript') this pane's prompt was
   // built with. `botmux send` only uses it to word its post-send hint; a
   // missing value falls back to the send-mode wording.
@@ -1081,6 +1085,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // Per-session read-isolation / apiOnly / sandbox verdicts (worker-owned).
   'BOTMUX_READ_ISOLATION',
   'BOTMUX_READ_ISOLATED',
+  'BOTMUX_GUEST_GUARD',
   'BOTMUX_LARK_HOSTED',
   'BOTMUX_API_ONLY',
   'IS_SANDBOX',
@@ -1097,6 +1102,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy, from the worker's init snapshot per session.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
+  'BOTMUX_GUEST_TOOL_POLICY',
   // Per-session replyDelivery, from the worker's init snapshot per spawn.
   'BOTMUX_REPLY_DELIVERY',
   // Spawn-time normalized reply style; unset/scrub at every session boundary to

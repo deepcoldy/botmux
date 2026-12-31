@@ -27,6 +27,7 @@ export interface SubstituteReadOnlySessionMarker extends SubstituteReadOnlyTurnP
 export function freezeSubstituteSessionPolicy(
   session: {
     substituteReadOnly?: SubstituteReadOnlySessionMarker;
+    guestGuard?: SubstituteReadOnlySessionMarker;
     personalSubstituteSessionLane?: import('./personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
     substituteTranscriptDelivery?: boolean;
     substituteOwnerSession?: boolean;
@@ -35,6 +36,7 @@ export function freezeSubstituteSessionPolicy(
   },
   trigger: {
     readOnly?: SubstituteReadOnlyTurnPolicy;
+    guestGuard?: SubstituteReadOnlyTurnPolicy;
     personalSubstitute?: true;
     sessionLane?: import('./personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
     replyAsOwner?: boolean;
@@ -44,6 +46,7 @@ export function freezeSubstituteSessionPolicy(
 ): void {
   if (!trigger) return;
   if (trigger.readOnly) session.substituteReadOnly = { schemaVersion: 1, ...trigger.readOnly };
+  if (trigger.guestGuard) session.guestGuard = { schemaVersion: 1, ...trigger.guestGuard };
   if (trigger.personalSubstitute && trigger.sessionLane) {
     session.personalSubstituteSessionLane = trigger.sessionLane;
   }

@@ -78,6 +78,13 @@ function start(pid: number, procRoot: string): string | undefined {
   catch { return undefined; }
 }
 
+/** The server as the runner starts it, optionally with config overrides. */
+function isRunnerAppServer(argv: readonly string[]): boolean {
+  const [, command, listen, address, ...overrides] = argv;
+  return command === 'app-server' && listen === '--listen' && address === 'stdio://'
+    && overrides.length % 2 === 0 && overrides.every((arg, index) => index % 2 === 1 || arg === '-c');
+}
+
 /** Capture the actual native app-server behind the npm launcher, before model
  * input is admitted. Kernel ancestry and the inherited RPC stdio pair bind the
  * native process to the child the trusted runner spawned; argv alone is not a
@@ -100,7 +107,7 @@ export function captureCodexAppProcessIdentity(
         const engineProcStart = start(enginePid, procRoot);
         if (!engineProcStart || !isCodexEngine(enginePid, procRoot)) continue;
         const args = argv(enginePid, procRoot);
-        if (args?.length !== 4 || args[1] !== 'app-server' || args[2] !== '--listen' || args[3] !== 'stdio://') continue;
+        if (!args || !isRunnerAppServer(args)) continue;
         if (!endpoints.every((fd, index) => stdio(enginePid, index, procRoot) === fd)) continue;
         if (start(enginePid, procRoot) !== engineProcStart) return undefined;
         candidates.push({ launcherPid, launcherProcStart, enginePid, engineProcStart });
@@ -147,8 +154,7 @@ export function readDarwinCodexAppThread(
   // A second upgrade may replace .prev while this signed runner is busy.
   if (runner.unlinked && (command?.execPath !== runnerExecutable || args[0] !== runnerExecutable)) return;
   const npmEntry = args[4] === '--codex-bin' ? args[5] : undefined;
-  return readDarwinCodexChildThread(runner, (_, argv) =>
-    argv.length === 4 && argv[1] === 'app-server' && argv[2] === '--listen' && argv[3] === 'stdio://', readLiveThread, npmEntry);
+  return readDarwinCodexChildThread(runner, (_, argv) => isRunnerAppServer(argv), readLiveThread, npmEntry);
 }
 
 /** Both the App runner and a configured Node launcher must still own the

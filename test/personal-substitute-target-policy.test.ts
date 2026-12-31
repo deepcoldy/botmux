@@ -53,6 +53,16 @@ describe('personal substitute target policy', () => {
     expect(validatePersonalSubstituteTargetBot(bot({ guestToolPolicy: 'off' }), personal())).toEqual({ ok: true });
   });
 
+  it('accepts the approval policy wherever its tools run on this machine', () => {
+    const guarded = (patch: Record<string, unknown>) =>
+      validatePersonalSubstituteTargetBot(bot({ guestToolPolicy: 'guarded', ...patch }), personal());
+    for (const cliId of ['claude-code', 'codex', 'opencode', 'pi']) expect(guarded({ cliId }), cliId).toEqual({ ok: true });
+    expect(guarded({ backendType: 'remote-runner' })).toMatchObject({ ok: false });
+    // Without a hook its guests sit in a sandbox the reply cannot be read out of.
+    expect(guarded({ cliId: 'hermes' })).toEqual({ ok: false, error: 'personalSubstitute_transcript_unsupported' });
+    expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'hermes' }), personal({ readOnlyTools: false }))).toEqual({ ok: true });
+  });
+
   it('checks read-only and transcript support independently', () => {
     expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'codex' }), personal()))
       .toEqual({ ok: false, error: 'personalSubstitute_read_only_cli_unsupported' });

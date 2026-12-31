@@ -177,14 +177,13 @@ import {
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
 import {
-  legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
   personalSubstituteSessionRoutingAnchor,
 } from '../../core/personal-substitute-session-lane.js';
 import {
   botReadOnlySessionRoutingAnchor,
 } from '../../core/bot-read-only-admission.js';
-import { resolveRoutingBotReadOnly, substituteRoutingReadOnly } from '../../core/bot-read-only-routing.js';
+import { ownsVisibleAnchor, resolveRoutingBotReadOnly, substituteRoutingReadOnly } from '../../core/bot-read-only-routing.js';
 import {
   personalSubstituteMessageDedup,
   type PersonalSubstituteMessageDedupClaim,
@@ -12596,12 +12595,8 @@ export function createLarkEventDispatcherRuntime(
         // Keep an external-disabled candidate on the read-only slot; daemon
         // admission remains the authority that silently refuses the turn.
         const readOnly = evidence.ownerBang === true || !admission.allow || admission.readOnly;
-        substituteTrigger.sessionLane = personalSubstituteSessionLaneForReadOnly(
-          readOnly,
-          legacyPersonalSubstituteOwnerOnlyForScene(
-            substituteCfg.personalSubstitute,
-            evidence.chatType,
-          ),
+        substituteTrigger.sessionLane = personalSubstituteSessionLaneForTurn(
+          readOnly, substituteCfg.personalSubstitute, evidence.chatType,
         );
       }
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
@@ -12609,6 +12604,7 @@ export function createLarkEventDispatcherRuntime(
       let bareCommandRequestedFingerprint: string | undefined;
       const bareCommandPolicyFingerprint = (mode: typeof substituteCfg) => JSON.stringify({
         readOnlyTools: mode?.personalSubstitute?.readOnlyTools !== false,
+        guestToolPolicy: mode?.personalSubstitute?.effectiveGuestToolPolicy ?? null,
         allowExternal: mode?.personalSubstitute?.allowExternal === true,
         transport: mode?.personalSubstitute?.transport ?? null,
         inboundTransport: mode?.personalSubstitute?.inboundTransport ?? null,
@@ -12624,6 +12620,8 @@ export function createLarkEventDispatcherRuntime(
         unionId: sender?.sender_id?.union_id,
         senderType: sender?.sender_type,
       });
+      // Whether the bot is a participant here at all, in anyone's session.
+      const ownsTopic = (at: string) => ownsVisibleAnchor(at, exact => handlers.isSessionOwner?.(exact, larkAppId) ?? false);
       const sessionOwnershipAnchor = () => {
         const lane = substituteTrigger?.personalSubstitute === true
           ? substituteTrigger.sessionLane
@@ -12719,10 +12717,7 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[personal-substitute:${larkAppId}] external chat disabled for bare command; dropping msg=${messageId}`);
           return;
         }
-        bareCommandSessionLane = personalSubstituteSessionLaneForReadOnly(
-          admission.readOnly,
-          legacyPersonalSubstituteOwnerOnlyForScene(currentPolicy, 'group'),
-        );
+        bareCommandSessionLane = personalSubstituteSessionLaneForTurn(admission.readOnly, currentPolicy, 'group');
         bareCommandTrust = trust;
       }
       const isolateSubstituteTopics = substituteChatMode === 'group'
@@ -12766,7 +12761,7 @@ export function createLarkEventDispatcherRuntime(
         ? larkThreadReply(message)?.rootMessageId
         : undefined;
       const ownsTopicLeaseRootForAlias = !!topicLeaseRootForAlias
-        && (handlers.isSessionOwner?.(topicLeaseRootForAlias, larkAppId) ?? false);
+        && ownsTopic(topicLeaseRootForAlias);
       const topicLeaseForAlias = isAllowed
         && !!topicLeaseRootForAlias
         && ownsTopicLeaseRootForAlias
@@ -12843,7 +12838,7 @@ export function createLarkEventDispatcherRuntime(
           yieldToImportedTopicHandler = true;
         } else if (handoff) {
           let continuesRoot = (mentionModeForAlias !== 'always' || topicLeaseForAlias)
-            && (handlers.isSessionOwner?.(rootId, larkAppId) ?? false);
+            && ownsTopic(rootId);
           if (!continuesRoot && mentionModeForAlias !== 'always') {
             aliasForRoot = handlers.resolveReplyThreadAlias?.(rootId, chatId, larkAppId) ?? null;
             continuesRoot = !!aliasForRoot;
@@ -12895,7 +12890,7 @@ export function createLarkEventDispatcherRuntime(
           && !substituteTrigger
           && isSoloGroupMentionBypassEnabled(larkAppId, chatId)
           && ['chat', 'shared'].includes(resolveRegularGroupMode(larkAppId, chatId))
-          && !(handlers.isSessionOwner?.(unmentionedThreadReply!.rootMessageId, larkAppId) ?? false)) {
+          && !ownsTopic(unmentionedThreadReply!.rootMessageId)) {
         const mentionsOther = mentionsAnotherMember(larkAppId, message)
           && await mentionsOtherInChat();
         if (!mentionsOther) {
@@ -13494,7 +13489,7 @@ export function createLarkEventDispatcherRuntime(
           const alias = handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null;
           const aliasAnchor = alias ? (alias.anchor ?? alias.chatId) : undefined;
           if (alias && aliasAnchor
-              && (handlers.isSessionOwner?.(aliasAnchor, larkAppId) ?? false)
+              && ownsTopic(aliasAnchor)
               && await getChatMode(larkAppId, chatId, { forceRefresh: true }) === 'group') {
             routing.scope = 'chat';
             routing.anchor = aliasAnchor;
@@ -13772,10 +13767,7 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[personal-substitute:${larkAppId}] external chat disabled after bare command ownership probes; dropping msg=${messageId}`);
           return;
         }
-        const currentLane = personalSubstituteSessionLaneForReadOnly(
-          admission.readOnly,
-          legacyPersonalSubstituteOwnerOnlyForScene(currentPolicy, 'group'),
-        );
+        const currentLane = personalSubstituteSessionLaneForTurn(admission.readOnly, currentPolicy, 'group');
         if (currentLane !== bareCommandSessionLane
             || trust.external !== bareCommandTrust.external || trust.trust !== bareCommandTrust.trust) {
           // The ownership probes already used the early lane. Do not dispatch a
