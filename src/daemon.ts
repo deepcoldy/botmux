@@ -51291,6 +51291,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     sendCard: (chatId, cardJson, uuid) => sendMessage(cfg.larkAppId, chatId, cardJson, 'interactive', uuid),
     getBrand: () => getBotBrand(cfg.larkAppId),
     getChatMode: chatId => getChatMode(cfg.larkAppId, chatId),
+    getChatName: async chatId => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS);
+      });
+      try {
+        return await Promise.race([
+          getChatNameAndMode(cfg.larkAppId, chatId).then(info => info.name ?? undefined, () => undefined),
+          timeout,
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
     getRegularGroupMode: chatId => resolveRegularGroupMode(cfg.larkAppId, chatId),
     createWorkerGroup: async input => {
       const ownerOpenId = input.ownerOpenId || getDashboardAdminOpenIds(cfg.larkAppId)[0];

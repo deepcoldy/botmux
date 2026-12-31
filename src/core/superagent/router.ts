@@ -28,6 +28,7 @@ import {
 } from './model.js';
 import { chatAppLink, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
+import { neutralizeLarkAtTags } from '../../services/send-policy.js';
 
 export interface SuperAgentResolvedAttachments {
   count: number;
@@ -238,6 +239,59 @@ export function decideSuperAgentInboundRoute(input: {
 
 function escapeInline(text: string): string {
   return text.replace(/[\r\n|]+/g, ' ').trim();
+}
+
+/**
+ * 为 at 检测构造一次、非递归的实体解码副本。不能用连续 replace 形成二次解码：
+ * `&amp;lt;at` 在本轮只会变成可见的 `&lt;at`，不能被误判成原生控件。
+ */
+function decodeCardEntitiesForAtDetection(text: string): string {
+  const named = new Map<string, string>([
+    ['lt', '<'], ['gt', '>'], ['amp', '&'], ['quot', '"'], ['apos', "'"],
+    ['nbsp', '\u00a0'], ['ensp', '\u2002'], ['emsp', '\u2003'], ['tab', '\t'], ['newline', '\n'],
+  ]);
+  return text.replace(/&(?:#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]+);/giu, token => {
+    const body = token.slice(1, -1);
+    if (body.startsWith('#')) {
+      const radix = body[1]?.toLowerCase() === 'x' ? 16 : 10;
+      const digits = body.slice(radix === 16 ? 2 : 1);
+      const codePoint = Number.parseInt(digits, radix);
+      return Number.isFinite(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : '';
+    }
+    return named.get(body.toLowerCase()) ?? token;
+  });
+}
+
+/**
+ * 中和用户可控文本里的原生 at 提及控件。飞书卡片 Markdown 会先做一次 HTML
+ * 实体解码再识别 `<at>`，所以不能只对 `&lt;at` 做单一正则：数字实体可有前导零，
+ * 标签名本身也可写成 `&lt;&#97;t` 或 `<&#97;t`。
+ *
+ * 常见原始形式先复用 send-policy 的全角中和；若解码副本仍能识别 at，则保守地
+ * 把其余原始/编码左尖括号都换成全角。该降级只影响仍含攻击形态的消息；
+ * 未触发时普通 Markdown、链接 URL 中的 `&` 与非 at 标签均原样保留。
+ */
+function neutralizeLarkAtControls(text: string): string {
+  const neutralized = neutralizeLarkAtTags(text);
+  if (!/<\/?at(?:\s|>|\/)/iu.test(decodeCardEntitiesForAtDetection(neutralized))) return neutralized;
+  return neutralized.replace(/<|&(?:lt|#0*60|#x0*3c);/giu, '＜');
+}
+
+/**
+ * 来源群名进入卡片 Markdown 链接标签：先中和 at 控件，再把剩余尖括号全部换成
+ * 全角（避免实体二次解码还原任意 HTML 标签），最后转义链接标签结构字符。
+ * `escapeInline` 只处理换行/竖线，群名仍可含 `](https://…)` 闭合链接目标。
+ */
+function escapeCardInline(text: string): string {
+  return neutralizeLarkAtControls(escapeInline(text))
+    .replace(/</g, '＜')
+    .replace(/>/g, '＞')
+    // 最后转义 &：残余的 &lt;font&gt; 等实体经一次解码只会还原成可见文本，
+    // 不能重新变成 HTML 标签；at 控件已在前面中和。
+    .replace(/&/g, '&amp;')
+    .replace(/[\\[\]]/g, ch => `\\${ch}`);
 }
 
 /**
@@ -544,6 +598,112 @@ export function buildSuperAgentThreadJumpMarkdown(
     return `[🔗 打开子任务群](${chatAppLink(ticket.workerChatId, brand)})`;
   }
   return '';
+}
+
+const SEED_BRIEF_COLLAPSE_THRESHOLD = 400;
+const SEED_BRIEF_PREVIEW_CHARS = 250;
+const MIRROR_BODY_COLLAPSE_THRESHOLD = 400;
+const MIRROR_BODY_PREVIEW_CHARS = 250;
+
+function buildCollapsibleBodyElements(
+  rawContent: string,
+  collapseThreshold: number,
+  previewChars: number,
+  expandLabel: string,
+): Array<Record<string, unknown>> {
+  const normalized = neutralizeLarkAtControls(normalizeCardMarkdown(rawContent));
+  if (!normalized) return [];
+  if (normalized.length <= collapseThreshold) {
+    return [{ tag: 'markdown', content: normalized }];
+  }
+  return [
+    { tag: 'markdown', content: truncateMarkdown(normalized, previewChars) },
+    {
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: {
+        title: { tag: 'markdown', content: `<font color='grey'>${expandLabel}（共 ${normalized.length} 字）</font>` },
+        icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined' },
+        icon_position: 'right',
+        icon_expanded_angle: -180,
+      },
+      border: { color: 'grey', corner_radius: '5px' },
+      padding: '8px 8px 8px 8px',
+      elements: [{ tag: 'markdown', content: normalized }],
+    },
+  ];
+}
+
+/** 构造子工单话题根消息的飞书 JSON 2.0 卡片（替代纯文本种子，支持 Markdown 排版、超长折叠与可读来源链接）。 */
+export function buildSuperAgentSeedCard(input: {
+  ticketId: string;
+  title: string;
+  brief: string;
+  originChatId: string;
+  originChatName?: string;
+  brand?: Brand;
+}): string {
+  const brand = input.brand ?? 'feishu';
+  const bodyElements = buildCollapsibleBodyElements(
+    input.brief,
+    SEED_BRIEF_COLLAPSE_THRESHOLD,
+    SEED_BRIEF_PREVIEW_CHARS,
+    '展开完整任务说明',
+  );
+  const readableOriginName = input.originChatName?.trim();
+  const safeOriginName = readableOriginName ? escapeCardInline(readableOriginName) : '';
+  const originLink = /^oc_[A-Za-z0-9_-]{1,128}$/.test(input.originChatId)
+    ? `来源：[🔗 ${safeOriginName || '打开来源会话'}](${chatAppLink(input.originChatId, brand)})`
+    : (safeOriginName ? `<font color='grey'>来源：${safeOriginName}</font>` : '');
+  const footerParts = [
+    ...(originLink ? [originLink] : []),
+    `<font color='grey'>Super-Agent 子任务</font>`,
+  ];
+  const elements: Array<Record<string, unknown>> = [
+    ...bodyElements,
+    ...(bodyElements.length > 0 ? [{ tag: 'hr' }] : []),
+    { tag: 'markdown', content: footerParts.join(' ｜ ') },
+  ];
+  return JSON.stringify({
+    schema: '2.0',
+    config: {},
+    header: {
+      title: { tag: 'plain_text', content: `🧵 ${input.ticketId} · ${escapeInline(input.title)}` },
+      template: 'blue',
+    },
+    body: {
+      direction: 'vertical',
+      elements,
+    },
+  });
+}
+
+/** 构造主入口直通 / Router 追投 / 中途桥接在子话题内镜像留痕的飞书 JSON 2.0 轻量卡片。 */
+export function buildSuperAgentMirrorCard(input: {
+  ticketId: string;
+  label: string;
+  body: string;
+  senderName?: string;
+}): string {
+  const who = input.senderName?.trim() ? `（${escapeInline(input.senderName.trim())}）` : '';
+  const bodyElements = buildCollapsibleBodyElements(
+    input.body,
+    MIRROR_BODY_COLLAPSE_THRESHOLD,
+    MIRROR_BODY_PREVIEW_CHARS,
+    '展开完整内容',
+  );
+  return JSON.stringify({
+    schema: '2.0',
+    config: {},
+    header: {
+      title: { tag: 'plain_text', content: `↪ ${escapeInline(input.label)} · ${input.ticketId}${who}` },
+      template: 'grey',
+    },
+    body: {
+      direction: 'vertical',
+      elements: bodyElements.length > 0 ? bodyElements : [{ tag: 'markdown', content: `<font color='grey'>（无正文）</font>` }],
+    },
+  });
 }
 
 /** 构造全局入口的「已路由/新建子线程」飞书 JSON 2.0 卡片（带直达子话题/新群深链）。 */

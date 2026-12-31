@@ -60,6 +60,9 @@ function armOwnerDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
           substituteOwnerPolicy: {
             personal: true,
             personalOwner: { openId: OWNER, unionId: UNION },
+            // This suite renders an actual owner-DM card; after the source-group
+            // routing split, a bare personal policy alone is not owner-DM proof.
+            ownerDmCard: { chatType: 'p2p' },
           },
         },
       },
@@ -93,6 +96,14 @@ describe('ownerDmCardTerminalUrlFor', () => {
     expect(url).not.toContain('viewToken');
     expect(url).not.toContain('token=');
     expect(url).not.toContain('read-secret');
+  });
+
+  it('does not treat a bare personal policy as owner-DM routing evidence', () => {
+    const ds = armOwnerDs();
+    delete ds.session.replyTargets![TURN].substituteOwnerPolicy!.ownerDmCard;
+    const fallback = 'https://terminal.example/s/sess-owner?viewToken=read-secret';
+    expect(ownerDmCardTerminalUrlFor(ds, fallback)).toBe(fallback);
+    expect(loginUrlCalls).toEqual([]);
   });
 
   it.each([false, true])('requires a live or recoverable route before issuing SSO (frozen=%s)', frozen => {
@@ -167,6 +178,7 @@ describe('ownerDmCardTerminalUrlFor', () => {
             substituteOwnerPolicy: {
               personal: true,
               personalOwner: { openId: OWNER, unionId: UNION },
+              ownerDmCard: { chatType: 'p2p' },
             },
           },
         },
@@ -212,6 +224,7 @@ describe('ownerDmCardTerminalUrlFor', () => {
             substituteOwnerPolicy: {
               personal: true,
               personalOwner: { openId: OWNER, unionId: UNION },
+              ownerDmCard: { chatType: 'p2p' },
             },
           },
         },

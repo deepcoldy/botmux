@@ -394,6 +394,7 @@ botmux autostart status   # 查看状态
 | `botmux goal run <目标>` | 在命令行无头跑一个目标，`--json` 输出结果 | [Workflow](/workflow) |
 | `botmux create-group --bot <名称> [--bot ...]` | 用一个或多个机器人新建飞书群 | [多机器人](/multi-bot) |
 | `botmux board ...` | 决策看板（只有管家机器人的会话可用） | [决策看板](/decision-board) |
+| `botmux steward snapshot\|digest [--view ...] [--all-machines] [--include-pr] [--json]` | 管家只读、0-Token 任务完成度快照；`steward sessions` / `session-messages` 提供同套白名单会话读取 | [决策看板](/decision-board) |
 | `botmux owner-board boards\|list\|show\|decide --bot <appId>` | 本机其他工具读管家的决策看板、替你提交决定（JSON） | [决策看板](/decision-board) |
 | `botmux whiteboard ...` | 本地项目白板 | [白板](/whiteboard) |
 

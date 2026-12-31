@@ -12,11 +12,12 @@ import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, delive
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import ts from 'typescript';
+import type ts from 'typescript';
+import { compiledSlice, typescript } from './source-slices.js';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
@@ -473,7 +474,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
 //
 // The real source file is immutable for a normal test process — the one test
 // that "writes" worker-pool.ts does so through memfs and seeds the identical
-// captured content — so the parsed SourceFile and the compiled wrapper
+// captured content — so the parsed SourceFile, the compiled slices
+// (source-slices.ts, shared across the processes of one run) and the wrapper
 // factories are safe to share. Each load still builds a fresh scope Proxy and
 // invokes the cached factory, so the extracted closure is a fresh per-scope
 // function and fixture isolation is unchanged.
@@ -481,22 +483,12 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
 const WORKER_POOL_SOURCE_PATH = fileURLToPath(
   new URL('../../src/core/worker-pool.ts', import.meta.url),
 );
-let workerPoolSourceFile: ts.SourceFile | undefined;
 const workerPoolFunctionFactories = new Map<string, (scope: Record<string, any>) => any>();
 const workerPoolClosureFactories = new Map<string, (scope: Record<string, any>) => any>();
 
-/** Cached TS AST of src/core/worker-pool.ts shared by every source-slice loader. */
-export function getWorkerPoolSourceFile(): ts.SourceFile {
-  if (!workerPoolSourceFile) {
-    workerPoolSourceFile = ts.createSourceFile(
-      'worker-pool.ts',
-      readFileSync(WORKER_POOL_SOURCE_PATH, 'utf8'),
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
-  }
-  return workerPoolSourceFile;
+/** Compiled JavaScript for a slice of worker-pool.ts; `key` identifies the slice. */
+export function workerPoolSlice(key: string, compile: (source: ts.SourceFile) => string): string {
+  return compiledSlice(WORKER_POOL_SOURCE_PATH, key, module => compile(module.ast));
 }
 
 function createPoolScopeProxy(scope: Record<string, any>): Record<string, any> {
@@ -510,12 +502,14 @@ function createPoolScopeProxy(scope: Record<string, any>): Record<string, any> {
 function getPoolFunctionFactory(name: string): (scope: Record<string, any>) => any {
   let factory = workerPoolFunctionFactories.get(name);
   if (!factory) {
-    const source = getWorkerPoolSourceFile();
-    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
-    if (!declaration) throw new Error(`Missing pool function: ${name}`);
-    const compiled = ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-    }).outputText;
+    const compiled = workerPoolSlice(`function:${name}`, source => {
+      const ts = typescript();
+      const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+      if (!declaration) throw new Error(`Missing pool function: ${name}`);
+      return ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+      }).outputText;
+    });
     factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
       scope: Record<string, any>,
     ) => any;
@@ -535,17 +529,19 @@ export function loadWorkerPoolFunction<T extends (...args: any[]) => any>(
 export function loadWorkerPoolClosure<T extends (...args: any[]) => any>(name: string, scope: Record<string, any>): T {
   let factory = workerPoolClosureFactories.get(name);
   if (!factory) {
-    const source = getWorkerPoolSourceFile();
-    let declaration: ts.VariableDeclaration | undefined;
-    const visit = (node: ts.Node): void => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
-    if (!declaration) throw new Error(`Missing pool closure: ${name}`);
-    const compiled = ts.transpileModule(`const ${declaration.getText(source)};`, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-    }).outputText;
+    const compiled = workerPoolSlice(`closure:${name}`, source => {
+      const ts = typescript();
+      let declaration: ts.VariableDeclaration | undefined;
+      const visit = (node: ts.Node): void => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      if (!declaration) throw new Error(`Missing pool closure: ${name}`);
+      return ts.transpileModule(`const ${declaration.getText(source)};`, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+      }).outputText;
+    });
     factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
       scope: Record<string, any>,
     ) => any;

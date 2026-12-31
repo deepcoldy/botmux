@@ -1,25 +1,25 @@
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import ts from 'typescript';
+import type ts from 'typescript';
+import { compiledSlice, typescript } from './source-slices.js';
 
-let parsed: ts.SourceFile | undefined;
-
-function daemonSourceFile(): ts.SourceFile {
-  parsed ??= ts.createSourceFile(
-    'daemon.ts',
-    readFileSync(join(process.cwd(), 'src/daemon.ts'), 'utf8'),
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  return parsed;
+function daemonSourcePath(): string {
+  return join(process.cwd(), 'src/daemon.ts');
 }
 
 function transpiledDaemonFunction(
   name: string,
   until?: { needle: string; returnSource: string },
 ): string {
-  const source = daemonSourceFile();
+  return compiledSlice(daemonSourcePath(), `function:${JSON.stringify([name, until?.needle, until?.returnSource])}`,
+    module => compileDaemonFunction(name, until, module.ast));
+}
+
+function compileDaemonFunction(
+  name: string,
+  until: { needle: string; returnSource: string } | undefined,
+  source: ts.SourceFile,
+): string {
+  const ts = typescript();
   const declaration = source.statements.find((statement): statement is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name);
   if (!declaration) throw new Error(`Missing daemon function: ${name}`);
