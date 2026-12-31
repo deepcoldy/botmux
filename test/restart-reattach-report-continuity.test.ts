@@ -1265,10 +1265,11 @@ describe('historical follow-up reply delivery', () => {
     });
     expect(effects).toEqual(['deliver', 'ack']);
   });
-  function realHistoricalReplyHarness(overrides: Record<string, unknown> = {}) {
+  function realHistoricalReplyHarness(overrides: Record<string, unknown> = {},
+    session: Record<string, unknown> = { sessionId: 's', status: 'active', cliId: 'claude-code' }) {
     const effects: string[] = [];
     const deliveryReceipts: unknown[] = [];
-    const ds: any = { larkAppId: 'a', chatId: 'oc_c', adoptedFrom: {}, session: { sessionId: 's', status: 'active', cliId: 'claude-code' } };
+    const ds: any = { larkAppId: 'a', chatId: 'oc_c', adoptedFrom: {}, session };
     const worker: any = { connected: true, killed: false, send: (msg: unknown) => {
       deliveryReceipts.push(msg);
       effects.push('worker-delivery-receipt');
@@ -1336,6 +1337,25 @@ describe('historical follow-up reply delivery', () => {
     await pending;
     expect(effects).toEqual(['post-start', 'post-resolve', 'carrier', 'receipt', 'worker-delivery-receipt', 'drain-finished', 'ack']);
     expect(deliveryReceipts).toEqual([{ type: 'absorbed_reply_delivered', turnId: 'om_fold', replyUuid: 'a1' }]);
+  });
+
+  it.each([
+    ['posts a retired worker\'s reply once a host check allowed it', false, 'active', 'active', false],
+    ['posts a retired worker\'s reply to a session that was already closed before the host check', false, 'closed', 'closed', false],
+    ['drops a retired worker\'s reply when the session closes during a host check', false, 'active', 'closed', true],
+    ['keeps a reply replayable when its session changed hands during a host check', true, 'active', 'active', true],
+  ])('%s', async (_label, ownedAtStart, statusBefore, statusAfter, dropped) => {
+    let owned = ownedAtStart;
+    const session = { sessionId: 's', status: statusBefore, cliId: 'claude-code' };
+    const { effects, handle, message } = realHistoricalReplyHarness({
+      ownsLifecycleMutation: () => owned,
+      checkOutboundText: async () => { await Promise.resolve(); owned = false; session.status = statusAfter; return { text: 'checked', blocked: false }; },
+      scopedReply: async () => { effects.push('post'); return 'om_reply'; },
+    }, session);
+    if (dropped) await expect(handle(message)).rejects.toThrow();
+    else await handle(message);
+    expect(effects.includes('post')).toBe(!dropped);
+    expect(effects.includes('ack')).toBe(!dropped);
   });
 
   it('does not acknowledge a historical reply whose delivery did not complete', async () => {

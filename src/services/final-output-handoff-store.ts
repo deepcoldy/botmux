@@ -195,7 +195,11 @@ export interface StoredFinalOutput extends FinalOutputSnapshot {
   leaseUntil?: number;
   messageId?: string;
   reason?: string;
-  transport?: { content: string; msgType: string; providerUuid: string };
+  /** Rendered provider bytes stay immutable once checked, except that a still
+   * pre-effect unchecked card may be upgraded when a gate is added before retry. */
+  transport?: { content: string; msgType: string; providerUuid: string; outboundChecked?: boolean };
+  /** Raw text produced by the outbound.submit verdict, before card rendering. */
+  outboundCheck?: { content: string; msgType: string; providerUuid: string };
   firstAttemptAt?: number;
 }
 
@@ -326,10 +330,32 @@ export class FinalOutputHandoffStore {
     return this.transaction(() => {
       if (!this.owns(id, claim, now)) throw new Error('final_output_attempt_stale');
       const record = this.read(id)!;
-      if (record.transport) return record.transport;
+      if (record.transport) {
+        if (record.transport.outboundChecked === true || proposed.outboundChecked !== true) return record.transport;
+        // An old, unchecked card must not outvote a newly configured deny or
+        // replacement. Only a record that never reached the provider is safe to
+        // upgrade; an attempting POST stays ambiguous rather than changing bytes.
+        if (record.state !== 'prepared' || record.firstAttemptAt !== undefined) throw new Error('final_output_gate_conflict');
+        record.transport = { ...proposed };
+        this.db.prepare('UPDATE final_outputs SET value=? WHERE id=? AND claim=?').run(JSON.stringify(record), id, claim);
+        return record.transport;
+      }
       record.transport = { ...proposed };
       this.db.prepare('UPDATE final_outputs SET value=? WHERE id=? AND claim=?').run(JSON.stringify(record), id, claim);
       return record.transport;
+    });
+  }
+  readOutboundCheck(id: string): NonNullable<StoredFinalOutput['outboundCheck']> | undefined {
+    return this.read(id)?.outboundCheck;
+  }
+  freezeOutboundCheck(id: string, claim: string, proposed: NonNullable<StoredFinalOutput['outboundCheck']>, now = Date.now()): NonNullable<StoredFinalOutput['outboundCheck']> {
+    return this.transaction(() => {
+      if (!this.owns(id, claim, now)) throw new Error('final_output_attempt_stale');
+      const record = this.read(id)!;
+      if (record.outboundCheck) return record.outboundCheck;
+      record.outboundCheck = { ...proposed };
+      this.db.prepare('UPDATE final_outputs SET value=? WHERE id=? AND claim=?').run(JSON.stringify(record), id, claim);
+      return record.outboundCheck;
     });
   }
   /** Replace a frozen interactive card transport after Lark deterministically
@@ -350,7 +376,8 @@ export class FinalOutputHandoffStore {
       if (record.transport && !allowedPreviousMsgTypes.includes(record.transport.msgType)) {
         return record.transport;
       }
-      record.transport = { ...next };
+      const outboundChecked = record.transport?.outboundChecked ?? next.outboundChecked;
+      record.transport = { ...next, ...(outboundChecked === true ? { outboundChecked: true } : {}) };
       this.db.prepare('UPDATE final_outputs SET value=? WHERE id=? AND claim=?').run(JSON.stringify(record), id, claim);
       return record.transport;
     });

@@ -2582,6 +2582,7 @@ export const messages: Record<string, string> = {
   'worker.final_output_content_audit_blocked_unredacted': '⚠️ This turn\'s reply contains content that Lark flagged as sensitive (error {code}). The flagged part could not be located for automatic masking, so it was not posted to the chat. The full reply remains in the web terminal.',
   'worker.final_output_content_audit_redacted_note': 'Some content was automatically masked',
   'worker.final_output_card_rejected': '⚠️ Lark rejected this reply card (error {code}). Automatic redelivery has stopped; the conversation can continue. The full answer remains in the web terminal. Open it to read the answer or ask for a plain-text resend.',
+  'worker.outbound_check_blocked': '🚫 This reply was withheld by a check on the host and was not sent.',
   'worker.bridge_restored_turn_notice': '⚠️ This turn was interrupted by a botmux restart. Below is the output recovered from the terminal transcript (may be incomplete):',
   'card.restored_turn_notice': '⚠️ Reply to the turn from {time} ("{excerpt}"): botmux restarted while it ran, so this was recovered from the terminal transcript and may be incomplete.',
   'card.restored_turn_notice_no_excerpt': '⚠️ Reply to the turn from {time}: botmux restarted while it ran, so this was recovered from the terminal transcript and may be incomplete.',

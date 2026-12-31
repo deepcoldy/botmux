@@ -7,7 +7,7 @@ Hook 分两种：
 | 类型 | 写法 | botmux 会不会等它 | 适合做什么 |
 |------|------|------------------|-----------|
 | 通知（默认） | 不写 `mode`，或 `"mode": "async"` | 不等。命令失败、超时、不存在都只写日志，不影响收发消息 | 推送通知、审计、统计、触发外部流程 |
-| 裁决（闸） | `"mode": "sync"`，只有 `prompt.submit`、`chat.bot_added` 支持 | 等它给出「放行 / 拒绝」 | 消息进 CLI 前做权限或内容校验；决定入群后是否自动开工 |
+| 裁决（闸） | `"mode": "sync"`，只有 `prompt.submit`、`chat.bot_added`、`outbound.submit` 支持 | 等它给出「放行 / 拒绝」 | 消息进 CLI 前做权限或内容校验；决定入群后是否自动开工；自动转发的回复发出前做检查 |
 
 ## 5 分钟上手：把事件写进本地日志
 
@@ -42,7 +42,7 @@ Hook 分两种：
 
 改 `hooks.json` **不用重启 daemon**：每次触发事件时 botmux 都会检查文件，内容变了就自动重新读取。
 
-> 源码仓库的 `examples/hooks/` 里还有现成示例：`echo-to-log.sh`（写日志）、`osascript-notify.sh`（macOS 通知中心）、`http-webhook.sh`（转发到 HTTP 地址）、`prompt-gate.sh`（同步闸）。npm 安装包里不带这个目录，需要的话从 GitHub 仓库复制。
+> 源码仓库的 `examples/hooks/` 里还有现成示例：`echo-to-log.sh`（写日志）、`osascript-notify.sh`（macOS 通知中心）、`http-webhook.sh`（转发到 HTTP 地址）、`prompt-gate.sh`（同步闸）、`outbound-gate.sh`（出站闸）。npm 安装包里不带这个目录，需要的话从 GitHub 仓库复制。
 
 ## 配置写在哪
 
@@ -73,7 +73,7 @@ Hook 分两种：
 | `event` | 是 | 订阅的事件名，见下面的「事件一览」。写错的条目会被忽略 |
 | `command` | 是 | 要执行的命令，可以带参数（支持引号）。**不经 shell**，见下文「执行环境」 |
 | `timeoutMs` | 否 | 超时毫秒数，默认 `5000`。超时先对整个进程组发 `SIGTERM`，250ms 后一律对整个进程组发 `SIGKILL`（外层包装脚本已退出也照发，忽略 `SIGTERM` 的子进程同样会被杀） |
-| `mode` | 否 | `async`（默认，通知）或 `sync`（裁决）。`sync` 只对 `prompt.submit`、`chat.bot_added` 有效，写在其它事件上会被当成 `async`，日志里有告警 |
+| `mode` | 否 | `async`（默认，通知）或 `sync`（裁决）。`sync` 只对 `prompt.submit`、`chat.bot_added`、`outbound.submit` 有效，写在其它事件上会被当成 `async`，日志里有告警 |
 | `onError` | 否 | 只对 `sync` 有用：hook 自己出故障（超时、找不到命令、崩溃）时怎么办。默认 `allow`（放行），可改 `deny`（拒绝） |
 | `filter.larkAppId` | 否 | 只对某个（或某几个）Bot 应用生效。字符串或数组 |
 | `filter.chatId` | 否 | 只对某个（或某几个）群生效。字符串或数组 |
@@ -89,6 +89,7 @@ Hook 分两种：
 | `topic.new` | 收到新话题或新的 @ 消息 | `messageId`、`senderOpenId`、`senderType`、`msgType`、`content` |
 | `thread.reply` | 已有话题里收到回复 | `messageId`、`rootId`、`parentId`、`senderOpenId`、`senderType`、`msgType`、`sessionId`、`content` |
 | `prompt.submit` | 消息通过内置权限检查、**即将交给 CLI 之前**。可当通知，也可当闸 | `messageId`、`senderOpenId`、`senderUnionId`、`memberUnionId`、`botSender`、`talkReason`、`content`、`attachments` |
+| `outbound.submit` | botmux 自动转发一段回复**之前**。可当通知，也可当闸，见[出站闸](#出站闸自动转发的回复发出前先过你的检查) | `outputKind`、`turnId`、`sessionId`、`content` |
 | `outbound.send` | botmux 发出一条普通消息之后 | `messageId`、`msgType`、`uuid`、`content` |
 | `outbound.reply` | botmux 在话题里回复之后 | `messageId`、`replyId`、`msgType`、`replyInThread`、`uuid`、`content` |
 | `schedule.fired` | 一次定时任务检查并提交结束（成功、跳过或出错） | `id`、`name`、`schedule`、`status`、`error`、`rootMessageId`、`runAt`；多群任务另有 `chatIds` |
@@ -152,9 +153,9 @@ Hook 分两种：
 
 以后可能会增加新的 `reason`，脚本里请给未知值留一个默认分支。
 
-### outbound 事件不能用来拦截
+### `outbound.send` / `outbound.reply` 不能用来拦截
 
-`outbound.send` / `outbound.reply` 是在飞书**已经发送成功之后**才触发的，那时消息已在群里。所以它们不支持 `sync`，只能做通知。
+`outbound.send` / `outbound.reply` 是在飞书**已经发送成功之后**才触发的，那时消息已在群里。所以它们不支持 `sync`，只能做通知。要在发出前拦，用 `outbound.submit`。
 
 ## 同步闸：消息进 CLI 前先过你的检查
 
@@ -276,6 +277,58 @@ JSON
 - 手动强制开工的入口不走这道闸。
 
 只想给某个 Bot 单独配一条入群脚本（不经模型、直接执行）时，用 bots.json 的 `groupJoinCommand` 更方便，在 Dashboard「Bot 配置 → 主动开工」里就能改，超时 10 分钟。
+
+## 出站闸：自动转发的回复发出前先过你的检查
+
+CLI 每轮最后直接输出的那段话，是 botmux 从会话记录里取出来转发的，不经过 CLI，所以 CLI 自己的钩子看不到它。给 `outbound.submit` 配一条 `sync` hook，就能在它发出前检查：拦密钥、内部链接，或者把某些内容替换掉。
+
+```json
+[
+  {
+    "event": "outbound.submit",
+    "mode": "sync",
+    "command": "/root/bin/outbound-gate.sh",
+    "timeoutMs": 3000,
+    "onError": "allow"
+  }
+]
+```
+
+stdin 收到的 JSON 里，`content` 是完整正文（不截断），`outputKind` 是 `final`（一轮的最终答复）或 `follow_up`（一轮还没结束时先发的跟进回复），另有 `larkAppId`、`sessionId`、`chatId`、`turnId`。只想管某个 Bot 或某个群，用 `filter.larkAppId` / `filter.chatId`。**不要**用 `filter.senderOpenId`：这个事件没有发送者，永远不会匹配。
+
+stdout 必须整段是一个 JSON 对象：
+
+| 输出 | 结果 |
+|------|------|
+| `{"decision":"allow"}` | 原样发出 |
+| `{"decision":"allow","content":"换成这段"}` | 发这段，不发原文。`content` 必须是非空字符串 |
+| `{"decision":"deny","reason":"命中的规则名"}` | 不发原文，聊天里只留一句「这条回复未通过本机检查，已拦下，没有发送。」。`reason` 只写进 daemon 日志，请写规则名，不要抄原文 |
+| 其它情况：超时、找不到命令、崩溃、没有输出、不是上面的格式 | 按 `onError`：默认 `allow`，原文照发并记日志；写 `"onError": "deny"` 就按拦下处理 |
+
+和 `prompt.submit` 不同，这里**不看退出码**：脚本崩溃也是非 0 退出，不能当成「拒绝」。
+
+要点：
+
+- 被拦下的那一轮照常结束，不会卡住，也不会反复重发。同一段回复发送失败重试时沿用第一次的结论，不再问第二遍。daemon 重启后重发时，只有留有投递记录的最终答复沿用原结论；没有记录的（如中途的跟进回复）会重新问一次。
+- 配了多条时按顺序执行，后一条拿到的是前一条替换后的正文；第一条 `deny` 之后的不再执行。
+- 检查的耗时直接加在回复上，建议 1–3 秒。一次检查里所有 hook 加起来最多 15 秒，超时按它自己的 `onError` 处理；即使超时前 stdout 已写出完整 JSON，也不采纳那次超时调用的裁决。
+- 用本人身份代答的轮次被拦下时，不会以本人名义发那句提示，由机器人按「代答失败」处理。
+- 正文不写日志；这个事件的脚本（包括当通知用的 `async`）往 stderr 写的内容也不写日志。
+- 只能在运行 botmux 的机器上配置，聊天里的人改不到。`hooks.json` 整份解析失败时所有 hook 都不生效，这道闸也一样，改完看一眼日志。
+
+**哪些不经过这道闸：**
+
+| 出口 | 说明 |
+|------|------|
+| `botmux send` | 是会话里执行的命令，用 CLI 自己的钩子（如 Claude Code 的 PreToolUse）检查。多数 CLI 默认用它发最终答复，见 [bots.json](/bots-json) 的 `replyDelivery` |
+| 终端状态卡 | 展开输出后是终端截图，还能导出文字，最终答复也在里面。不想露出就设 `disableStreamingCard: true` |
+| 思考过程（CoT）、动态单卡和状态卡里的进展 | 模型在答完之前写的话会实时显示。可设 `cotEnabled: false`、`replyCardMode: "legacy"`（默认）、`followUpReply: false`（默认） |
+| `/btw` 的回答、接管会话时带出的上一轮对话、从终端同步来的提问原文 | 不检查 |
+| 通过 HTTP 触发的轮次 | 结果返回给调用方，不进聊天 |
+| 单轮结果接口（[`turnResults`](/turn-results)，默认关） | 本机程序带签名读取，不进聊天；返回的是模型原文，被拦下或替换的那一轮也一样 |
+| 会议（VC）接收会话 | 内容来自会议里的外部人员，按约定不交给任何 hook，`sync` 和 `async` 都不会触发，回复照常发出 |
+
+源码仓库的 `examples/hooks/outbound-gate.sh` 可以直接拿来改。
 
 ## 执行环境
 

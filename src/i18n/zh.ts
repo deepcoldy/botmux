@@ -2580,6 +2580,7 @@ export const messages: Record<string, string> = {
   'worker.final_output_content_audit_blocked_unredacted': '⚠️ 本轮回复含有被飞书判定为敏感的内容（错误码 {code}），没能自动定位到需要打码的部分，消息没能发到群里。完整回复保留在 Web 终端中，可以打开查看。',
   'worker.final_output_content_audit_redacted_note': '部分内容已自动打码',
   'worker.final_output_card_rejected': '⚠️ 本轮回复卡片被飞书拒收（错误码 {code}）。已停止重复回传，会话仍可继续使用。完整回答保留在 Web 终端中，可打开查看或要求以纯文字重新发送。',
+  'worker.outbound_check_blocked': '🚫 这条回复未通过本机检查，已拦下，没有发送。',
   'worker.bridge_restored_turn_notice': '⚠️ 本轮曾因 botmux 重启中断，以下是从终端记录恢复的该轮输出（可能不完整）：',
   'card.restored_turn_notice': '⚠️ 这是 {time}「{excerpt}」那一轮的回复：这一轮中途 botmux 重启过，以下内容从终端记录恢复，可能不完整。',
   'card.restored_turn_notice_no_excerpt': '⚠️ 这是 {time} 那一轮的回复：这一轮中途 botmux 重启过，以下内容从终端记录恢复，可能不完整。',
