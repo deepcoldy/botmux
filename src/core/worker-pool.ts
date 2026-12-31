@@ -323,6 +323,7 @@ import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { personalFinalFormat } from './personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
 import { reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
+import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT, type CheckedText } from './outbound-check.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
@@ -3378,7 +3379,8 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, settled.receipt.messageId);
             recordBotRoundEffectiveReply(ds, turnId, settled.receipt.messageId);
             noteFinalOutputReceipt(ds, turnId,
-              { text: settled.receipt.owner === REUSED_IM_FINAL_RECEIPT ? undefined : content },
+              { text: settled.receipt.owner === REUSED_IM_FINAL_RECEIPT ? undefined
+                : journal.readTransport(settled.id, OUTBOUND_CHECK_TRANSPORT)?.content ?? content },
               { exactAttempt: { dispatchAttempt } });
             // A worker-less session in the same daemon can still own this exact
             // in-memory hold. After a daemon restart the CoT and hold are gone;
@@ -37919,7 +37921,9 @@ function setupWorkerHandlers(
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, record.receipt.messageId);
             recordBotRoundEffectiveReply(ds, turnId, record.receipt.messageId);
           }
-          noteFinalOutputReceipt(ds, turnId, { text: reusedImFinal ? undefined : content },
+          // What was posted, not what the model wrote: this text is relayed onwards.
+          noteFinalOutputReceipt(ds, turnId, { text: reusedImFinal ? undefined
+            : completionJournal.readTransport(record.id, OUTBOUND_CHECK_TRANSPORT)?.content ?? content },
             { exactAttempt: { dispatchAttempt: record.output.dispatchAttempt } });
           // A delivered reply alone is not terminal evidence. Only an exact hold
           // or the registered completed turn may settle the reaction.
@@ -48617,19 +48621,24 @@ function setupWorkerHandlers(
         // the loss-prevention carrier for a held answer about to be cleared, so
         // it remains automatic even in explicit send mode with followUpReply off.
         // Ordinary pre-tool progress always follows followUpReply.
-        let followUpReply = false;
-        try { followUpReply = getBot(ds.larkAppId).config.followUpReply === true; } catch { /* bot gone */ }
-        const backgroundPromptInjection = backgroundProgress ? sessionPromptInjection(ds) : undefined;
-        const backgroundReplyAllowed = backgroundProgress && shouldEmitAntigravityBackgroundReply({
-          adoptMode: ds.adoptedFrom != null || ds.session.adoptedFrom != null,
-          zeroPrompt: backgroundPromptInjection === 'none',
-          replyDelivery: effectiveReplyDelivery(ds.larkAppId, effectiveCliId, backgroundPromptInjection, {
-            sessionSandbox: ds.session.sandbox,
-            sessionEnv: ds.initConfig,
-          }),
-          followUpReply,
-          preservedFinal: msg.antigravityPreservedFinal === true,
-        });
+        const followUpReplyEnabled = () => {
+          try { return getBot(ds.larkAppId).config.followUpReply === true; } catch { return false; }
+        };
+        const backgroundReplyAllowedNow = (followUp: boolean) => {
+          const promptInjection = sessionPromptInjection(ds);
+          return shouldEmitAntigravityBackgroundReply({
+            adoptMode: ds.adoptedFrom != null || ds.session.adoptedFrom != null,
+            zeroPrompt: promptInjection === 'none',
+            replyDelivery: effectiveReplyDelivery(ds.larkAppId, effectiveCliId, promptInjection, {
+              sessionSandbox: ds.session.sandbox,
+              sessionEnv: ds.initConfig,
+            }),
+            followUpReply: followUp,
+            preservedFinal: msg.antigravityPreservedFinal === true,
+          });
+        };
+        const followUpReply = followUpReplyEnabled();
+        const backgroundReplyAllowed = backgroundProgress && backgroundReplyAllowedNow(followUpReply);
         if (backgroundProgress ? !backgroundReplyAllowed : !followUpReply) {
           // No POST intent exists on this policy-gated path. Avoid creating a
           // durable tombstone that could block a much later preserved final;
@@ -48686,10 +48695,64 @@ function setupWorkerHandlers(
             break;
           }
         }
+        const skipPersonalAbsorbedReply = () => {
+          if (!isPersonalSubstituteTurn(ds, msg.turnId)) return false;
+          // Standalone progress/final carriers belong to the public source chat.
+          // Release Antigravity's preview barrier without claiming delivery; the
+          // authoritative owner-authored final still follows its existing path.
+          if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
+            type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
+          });
+          return true;
+        };
+        if (skipPersonalAbsorbedReply()) break;
         const loc = localeForBot(ds.larkAppId);
         // Cut at the cap the worker uses to decide what it may leave out of the
         // host turn's final: only a reply posted whole is.
-        const text = backgroundProgress ? backgroundIdentity.text : msg.answer;
+        let text = backgroundProgress ? backgroundIdentity.text : msg.answer;
+        const checking = checkOutboundText(ds, msg.turnId, 'follow_up', text);
+        // Reserve worker-message order before the first await. Otherwise a slow
+        // old check can acquire a newer epoch and post after a fast new reply.
+        const needsProgressOrder = msg.progress === true && (backgroundProgress || checking !== undefined);
+        const reservedProgress = needsProgressOrder
+          ? beginProgressDelivery(ds, msg.turnId, msg.dispatchAttempt) : undefined;
+        if (needsProgressOrder && !reservedProgress) {
+          if (backgroundProgress) skipBackgroundDelivery();
+          break;
+        }
+        if (checking) {
+          // A retired worker's late reply never owned the session; only a change
+          // during the wait means this reply no longer belongs where it would go.
+          const owned = ownsLifecycleMutation();
+          const open = ds.session.status !== 'closed';
+          const home = `${ds.chatId}:${sessionAnchorId(ds)}`;
+          // Graceful shutdown waits for this reply from here on. Release only after
+          // the synchronous code below has registered the delivery itself.
+          const finishCheck = msg.progress && !backgroundProgress ? undefined : beginFinalOutputDelivery(ds, msg.turnId);
+          try { text = (await checking).text; }
+          finally { if (finishCheck) queueMicrotask(finishCheck); }
+          if ((owned && !ownsLifecycleMutation()) || (open && ds.session.status === 'closed')
+            || `${ds.chatId}:${sessionAnchorId(ds)}` !== home) {
+            if (!finishCheck) break;
+            throw new Error('Follow-up reply delivery did not complete');
+          }
+          if (reservedProgress && !progressDeliveryIsCurrent(ds, reservedProgress)) {
+            // A background producer must learn that its old UUID was superseded;
+            // otherwise an unacknowledged retry can later become the newest one.
+            if (backgroundProgress) skipBackgroundDelivery();
+            break;
+          }
+          if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+            skipBackgroundDelivery();
+            break;
+          }
+          if (backgroundProgress) {
+            if (!backgroundReplyAllowedNow(followUpReplyEnabled())) {
+              skipBackgroundDelivery(false);
+              break;
+            }
+          } else if (!followUpReplyEnabled()) break;
+        }
         const answer = text.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : text;
@@ -48726,17 +48789,6 @@ function setupWorkerHandlers(
         const replyTarget = isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
           ? undefined
           : frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.turnId)).target;
-        const skipPersonalAbsorbedReply = () => {
-          if (!isPersonalSubstituteTurn(ds, msg.turnId)) return false;
-          // Standalone progress/final carriers belong to the public source chat.
-          // Release Antigravity's preview barrier without claiming delivery; the
-          // authoritative owner-authored final still follows its existing path.
-          if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
-            type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
-          });
-          return true;
-        };
-        if (skipPersonalAbsorbedReply()) break;
         const backgroundReceipt = backgroundProgress
           ? beginAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid, msg.antigravityPreservedFinal === true) : undefined;
         const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, backgroundReceipt?.replyUuid ?? msg.replyUuid);
@@ -48744,7 +48796,7 @@ function setupWorkerHandlers(
           // Progress is best effort: the turn's final does not wait for it,
           // nor does a graceful shutdown. A newer progress or the exact turn
           // terminal supersedes every older queued retry.
-          const progressDelivery = beginProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
+          const progressDelivery = reservedProgress ?? beginProgressDelivery(ds, msg.turnId, msg.dispatchAttempt);
           if (!progressDelivery) break;
           const stillWanted = () => {
             if (!progressDeliveryIsCurrent(ds, progressDelivery)) return false;
@@ -48787,14 +48839,26 @@ function setupWorkerHandlers(
               if (backgroundProgress) return deliverAntigravityBackgroundCarriers(ds, backgroundIdentity,
                 backgroundReceipt?.replyUuid ?? msg.replyUuid,
                 (body, kind, turnId, options) => scopedReply(body, kind, turnId, { ...options, ...(replyTarget ? { replyTarget } : {}) }),
-                ownsLifecycleMutation, false, backgroundState);
+                ownsLifecycleMutation, false, backgroundState, text);
               const messageId = await scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) });
               return messageId;
             },
-            ownsLifecycleMutation,
+            backgroundProgress
+              ? () => ownsLifecycleMutation()
+                && (!reservedProgress || progressDeliveryIsCurrent(ds, reservedProgress))
+                && backgroundReplyAllowedNow(followUpReplyEnabled())
+              : ownsLifecycleMutation,
             (attempt, err) => logger.warn(`[${t}] Follow-up reply attempt ${attempt} failed: ${err instanceof Error ? err.message : String(err)}`),
           );
           if (!result.delivered) {
+            if (backgroundProgress && reservedProgress && !progressDeliveryIsCurrent(ds, reservedProgress)) {
+              skipBackgroundDelivery();
+              break;
+            }
+            if (backgroundProgress && ownsLifecycleMutation() && !backgroundReplyAllowedNow(followUpReplyEnabled())) {
+              skipBackgroundDelivery();
+              break;
+            }
             logger.error(`[${t}] Gave up delivering follow-up reply for turn ${msg.turnId.substring(0, 8)}`);
             // A contract-deferred reply must stay replayable. The outer handler
             // acknowledges it only after this delivery has actually completed.
@@ -48807,7 +48871,7 @@ function setupWorkerHandlers(
             recordTurnTerminalCarrier(ds, msg.turnId, { messageId: result.value, kind: 'non_patchable', responseKind: 'final' });
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, result.value);
             recordBotRoundEffectiveReply(ds, msg.turnId, result.value);
-            noteFinalOutputReceipt(ds, msg.turnId, { text: msg.answer });
+            noteFinalOutputReceipt(ds, msg.turnId, { text });
           }
           // IPC arrival is not delivery. Only the successful POST lets the
           // producer exclude this text from its host final. Address the exact
@@ -50314,6 +50378,8 @@ async function deliverAntigravityBackgroundCarriers(
   owns: () => boolean,
   final = false,
   state: AntigravityBackgroundCarrierState = {},
+  /** What to post; identity.text stays the producer's own text, which keys the receipt. */
+  checkedText = identity.text,
 ): Promise<string> {
   const sessionId = state.snapshot ? state.snapshot.sessionId : ds.session.sessionId;
   const path = antigravityBackgroundDeliveryPath(config.session.dataDir, sessionId);
@@ -50338,7 +50404,7 @@ async function deliverAntigravityBackgroundCarriers(
   // Fail the normal output attempt explicitly instead of hanging execution or
   // falsely acknowledging delivery. Its durable output result remains retryable.
   const canonicalUuid = record?.replyUuid ?? replyUuid;
-  const text = withoutReplySecrets(ds.larkAppId, identity.text);
+  const text = withoutReplySecrets(ds.larkAppId, checkedText);
   // final 接管时没有预览卡，首次投递生成一次，后续沿用同一份 JSON。
   if (!state.snapshot) {
     const loc = localeForBot(ds.larkAppId);
@@ -52117,6 +52183,7 @@ function deliverFinalOutput(
     adaptiveBubble?: { msgType: string; content: string } | null;
     plainTextFallback?: CardPlainTextFallbackState;
     hadUncertainCardAttempt?: boolean;
+    outbound?: CheckedText;
   } = { omitImages: false },
   handoff?: HandoffDeliveryContext,
   outputControl?: OutputDeliveryControl,
@@ -52620,6 +52687,7 @@ function deliverFinalOutput(
     if (handoff && !handoff.auxiliary) {
       const transport = handoff.store.freezeTransport(handoff.record.intentId, handoff.record.claim!, {
         content, msgType: msgType ?? 'interactive', providerUuid: opts?.uuid ?? bridgeFinalOutputUuid(ds, msg),
+        ...(imageFallback.outbound ? { outboundChecked: true } : {}),
       });
       // Both layouts represent one publication. Normalizing the fingerprint
       // lets the same ledger fence survive a crash after the handoff switches
@@ -52677,20 +52745,20 @@ function deliverFinalOutput(
       && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text'
         // An answer sent apart from a unified card may already have a frozen
         // diagram even if the bot settings changed before this attempt.
-        || (standaloneCard && (fullWidthMermaidCard(content) !== content || outputControl.readTransport?.(`${prefix}:images`))))) {
+        || (standaloneCard && (fullWidthMermaidCard(content) !== content || outputControl.readTransport?.(outboundTransportKey(`${prefix}:images`)))))) {
       // Keep the frozen full-width variant across retries and daemon restarts.
       // Reusing the initial transport key would replay the rejected layout.
       if ((msgType ?? 'interactive') === 'interactive') {
-        if (outputControl.readTransport?.(`${prefix}:omit-images`)) imageFallback.omitImages = true;
-        else if (outputControl.readTransport?.(`${prefix}:mermaid-full-width`)) imageFallback.mermaidFullWidth = true;
+        if (outputControl.readTransport?.(outboundTransportKey(`${prefix}:omit-images`))) imageFallback.omitImages = true;
+        else if (outputControl.readTransport?.(outboundTransportKey(`${prefix}:mermaid-full-width`))) imageFallback.mermaidFullWidth = true;
       }
       const variant = imageFallback.omitImages ? 'omit-images' : imageFallback.mermaidFullWidth ? 'mermaid-full-width' : 'images';
-      const transportKey = msgType === 'text' ? prefix : `${prefix}:${variant}`;
+      const transportKey = outboundTransportKey(msgType === 'text' ? prefix : `${prefix}:${variant}`);
       const transport = outputControl.freezeTransport(transportKey,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
       saveFullWidth = body => {
-        outputControl.freezeTransport(`${prefix}:mermaid-full-width`, { ...transport, content: body });
+        outputControl.freezeTransport(outboundTransportKey(`${prefix}:mermaid-full-width`), { ...transport, content: body });
         legacyFinalTransportContent = body;
       };
       if (transport.msgType === 'interactive') legacyFinalTransportContent = transport.content;
@@ -52719,6 +52787,39 @@ function deliverFinalOutput(
     return standaloneCard ? replyWithMermaidWidthFallback(content, send, imageFallback, saveFullWidth) : send(content);
   };
   const ownsOpenSession = () => { assertProtectedFinalOpen(); return isStillOwned() && ds.session.status !== 'closed'; };
+  const handoffOutboundJournal: Parameters<typeof checkOutboundText>[4] = handoff && !handoff.auxiliary ? {
+    readTransport: key => {
+      if (key !== OUTBOUND_CHECK_TRANSPORT) return undefined;
+      if (!handoff.control.owns()) throw new Error('output_transport_authority_changed');
+      return handoff.store.readOutboundCheck(handoff.record.intentId);
+    },
+    freezeTransport: (key, proposed) => {
+      if (key !== OUTBOUND_CHECK_TRANSPORT) throw new Error('unsupported_handoff_outbound_transport');
+      if (!handoff.control.owns()) throw new Error('output_transport_authority_changed');
+      return handoff.store.freezeOutboundCheck(handoff.record.intentId, handoff.record.claim!, proposed);
+    },
+  } : undefined;
+  let outboundBlocked = false;
+  /** The host's outbound.submit gate, asked once per output. A no-op unless configured. */
+  const checkOutbound = async (text: string): Promise<string> => {
+    const hadCheckedVerdict = imageFallback.outbound !== undefined;
+    const checking = imageFallback.outbound ?? checkOutboundText(ds, msg.turnId, 'final', text, outputControl ?? handoffOutboundJournal);
+    if (!checking) return text;
+    const checked = imageFallback.outbound = await checking;
+    if (!ownsOpenSession()) throw new Error('Final output ownership changed or session closed');
+    if (!hadCheckedVerdict) {
+      // These caches contain unchecked presentation bytes. Rebuild them from the
+      // first real verdict; uncertainty/fencing flags are deliberately retained.
+      imageFallback.adaptiveBubble = undefined;
+      imageFallback.plainTextFallback = undefined;
+      imageFallback.background = undefined;
+    }
+    outboundBlocked = checked.blocked;
+    return checked.text;
+  };
+  // A pre-existing unchecked transport must not override a newly saved verdict.
+  // Checked outputs use their own key family on every retry and after restart.
+  const outboundTransportKey = (key: string): string => imageFallback.outbound ? `${key}:outbound-check` : key;
   let followedThreadWaitDeadline: number | undefined;
   const runDeliveryAttempt = async () => {
     if (!isStillOwned()) {
@@ -52744,7 +52845,7 @@ function deliverFinalOutput(
       if (docTurn) {
         // 嵌套回复到用户那条评论 thread（已挂在其下，无需再 ↪ 前缀）。这是兜底路径
         // （模型没显式 botmux send），默认 @ 回原评论人，仅首块加。
-        const chunks = chunkCommentText(sanitizeLocalAddressText(withoutReplySecrets(ds.larkAppId, msg.content),
+        const chunks = chunkCommentText(sanitizeLocalAddressText(withoutReplySecrets(ds.larkAppId, await checkOutbound(msg.content)),
           localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)));
         for (let i = 0; i < chunks.length; i++) {
           if (!isStillOwned()) { onComplete?.(false); return; }
@@ -52934,6 +53035,7 @@ function deliverFinalOutput(
         }
         visibleAssistantText = controlledOutput.content;
       }
+      visibleAssistantText = await checkOutbound(visibleAssistantText);
       // Meeting-derived text is untrusted card markdown. A model-authored
       // native <at> tag and the ordinary owner footer would both create a
       // second addressing side effect outside the action ledger.
@@ -53351,8 +53453,9 @@ function deliverFinalOutput(
       if (imageFallback.adaptiveBubble === undefined) {
         const uuid = outputControl?.publicationUuid;
         const frozen = uuid && outputControl?.record.sink.kind === 'im'
-          ? outputControl.readTransport?.(`text:${uuid}`) ?? outputControl.readTransport?.(`post:${uuid}:images`)
-            ?? outputControl.readTransport?.(`interactive:${uuid}:images`) : undefined;
+          ? outputControl.readTransport?.(outboundTransportKey(`text:${uuid}`))
+            ?? outputControl.readTransport?.(outboundTransportKey(`post:${uuid}:images`))
+            ?? outputControl.readTransport?.(outboundTransportKey(`interactive:${uuid}:images`)) : undefined;
         imageFallback.adaptiveBubble = frozen
           ? (frozen.msgType === 'text' || frozen.msgType === 'post' ? frozen : null)
           : adaptiveRepliesEnabled(getBot(ds.larkAppId).config)
@@ -53527,6 +53630,8 @@ function deliverFinalOutput(
         throw new SubstituteOwnerSendError('turn_policy_unavailable');
       }
       const substituteOwnerTurn = substituteOwnerDecision === 'required';
+      // Never post the withheld notice under a person's name; the Bot reports it.
+      if (substituteOwnerTurn && outboundBlocked) throw new SubstituteOwnerSendError('outbound_check_blocked');
       const ownerPolicy = substituteOwnerTurn ? personalReplyPolicy(
         ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
         renderSnapshot, msg.durationMs ?? native?.durationMs ?? recoveredDuration,
@@ -53574,7 +53679,7 @@ function deliverFinalOutput(
           if (!ownsOpenSession()) { onComplete?.(false); return; }
           const file = { msgType: 'file', content: JSON.stringify({ file_key: fileState.key }),
             providerUuid: deliveryReplyOptions.uuid };
-          const frozen = outputControl?.freezeTransport('minimax-reply-file', file) ?? file;
+          const frozen = outputControl?.freezeTransport(outboundTransportKey('minimax-reply-file'), file) ?? file;
           providerOutput = { ...canonicalOutput, content: frozen.content, msgType: frozen.msgType };
         }
       }
@@ -53661,7 +53766,7 @@ function deliverFinalOutput(
         ? await deliverAntigravityBackgroundCarriers(ds, backgroundRecovery, msg.antigravityBackgroundReplyUuid!,
             (body, kind, turnId, options) => scopedReply(body, kind, turnId,
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
-            ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }) : undefined;
+            ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }, visibleAssistantText) : undefined;
       const { replyCardFinalAsNewMessageAfterMs } = getBot(ds.larkAppId).config;
       const answerOnReplyCard = !managedReceiver && !staticOwnerReply && (!msg.kind || msg.kind === 'bridge') && msg.turnFailed !== true
         && replyCardModeFor(ds, msg.turnId) !== 'legacy';
@@ -53743,15 +53848,16 @@ function deliverFinalOutput(
       // lost acknowledgement or crash recovery).
       let activePlainTextFallback: CardPlainTextFallbackState | undefined = imageFallback.plainTextFallback;
       if (!activePlainTextFallback && plainTextFallbackAllowed) {
-        if (handoff && !handoff.auxiliary && handoff.record.transport?.msgType === 'text') {
+        if (handoff && !handoff.auxiliary && handoff.record.transport?.msgType === 'text'
+          && (!imageFallback.outbound || handoff.record.transport.outboundChecked === true)) {
           activePlainTextFallback = {
             text: handoff.record.transport.content,
             uuid: handoff.record.transport.providerUuid,
             mentionsIncluded: parseFrozenMentions(handoff.record.transport.content),
           };
         } else if (outputControl?.record.sink.kind === 'im') {
-          const recoveredTransport = outputControl.readTransport?.(`text:${fallbackMentionlessUuid}`)
-            ?? outputControl.readTransport?.(`text:${fallbackTextUuid}`);
+          const recoveredTransport = outputControl.readTransport?.(outboundTransportKey(`text:${fallbackMentionlessUuid}`))
+            ?? outputControl.readTransport?.(outboundTransportKey(`text:${fallbackTextUuid}`));
           if (recoveredTransport?.msgType === 'text') {
             const fromUnifiedCard = !answerApart && !handoff && (!msg.kind || msg.kind === 'bridge') && replyCardModeFor(ds, msg.turnId) !== 'legacy';
             activePlainTextFallback = {

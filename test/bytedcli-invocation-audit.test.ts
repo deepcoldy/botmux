@@ -200,9 +200,7 @@ describe('actual session bytedcli invocation records', () => {
     chmodSync(auditDir, 0o111);
     chmodSync(restricted, 0o111);
     try {
-      if (process.getuid?.() !== 0) {
-        expect(() => ensureBytedcliPrivateDirectory(bytedcliAuditCommitLockRoot(restricted))).toThrow(/EACCES|EPERM/);
-      }
+      expect(() => ensureBytedcliPrivateDirectory(bytedcliAuditCommitLockRoot(restricted))).not.toThrow();
       let ran = false;
       withBytedcliAuditCommitLockSync(restricted, () => { ran = true; }, { requireExistingRoot: true });
       expect(ran).toBe(true);

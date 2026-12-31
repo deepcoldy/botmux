@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { OUTBOUND_CHECK_TRANSPORT } from '../src/core/outbound-check.js';
 import { UniversalOutputHandoff, outputSnapshot, type OutputHandoffReceipt } from '../src/services/universal-output-handoff.js';
 import { WorkerOutputJournal } from '../src/services/worker-output-journal.js';
 import { OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt } from '../src/services/output-delivery-journal.js';
@@ -843,7 +844,7 @@ describe('native and generic settlement contracts', () => {
   it.each(['before send', 'after Feishu accepted', 'after worker-only persistence',
     'after worker-only persistence with background hold', 'without original execution proof',
     'wrong turn', 'wrong attempt', 'originless journal', 'transient store fault', 'with only a routing label',
-    'with an already rejected routing label'] as const)(
+    'with an already rejected routing label', 'with its text replaced by a host check'] as const)(
     'reopens a scoped final %s without rerunning the model or inventing a receipt', async crash => {
       vi.useFakeTimers();
       const dir = directory();
@@ -881,6 +882,9 @@ describe('native and generic settlement contracts', () => {
       let loseResponse = crash === 'after Feishu accepted';
       const deliverFinalOutput = vi.fn((_ds, msg, _tag, _attempt, done, _owns, route, _unused, _initiator, _legacy, _effect, control) => {
         received.set(control.publicationUuid, { content: msg.content, target: route });
+        if (crash === 'with its text replaced by a host check') {
+          control.freezeTransport(OUTBOUND_CHECK_TRANSPORT, { content: 'checked text', msgType: 'allowed', providerUuid: '' });
+        }
         if (loseResponse) { loseResponse = false; done(false); return; }
         done(true, 'om_original_answer');
       });
@@ -994,7 +998,8 @@ describe('native and generic settlement contracts', () => {
       expect([...received.values()]).toEqual([{ content: snapshot.output.content, target }]);
       expect(deliverFinalOutput).toHaveBeenCalledTimes(crash === 'after Feishu accepted' ? 2 : 1);
       expect(noteFinalOutputReceipt).toHaveBeenCalledWith(ds, output.turnId,
-        { text: snapshot.output.content }, { exactAttempt: { dispatchAttempt: 2 } });
+        { text: crash === 'with its text replaced by a host check' ? 'checked text' : snapshot.output.content },
+        { exactAttempt: { dispatchAttempt: 2 } });
       if (crash === 'after worker-only persistence with background hold') {
         expect(finalizeCotMessage).not.toHaveBeenCalled();
         expect([...ds.requiredReplyCotHolds!.values()]).toEqual([expect.objectContaining({

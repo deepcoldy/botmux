@@ -7,7 +7,7 @@ There are two kinds of hooks:
 | Kind | How to write it | Does botmux wait? | Good for |
 |------|-----------------|-------------------|----------|
 | Notification (default) | Omit `mode`, or `"mode": "async"` | No. Failures, timeouts, or a missing command only go to the log and never affect messaging | Push notifications, auditing, metrics, kicking off external flows |
-| Gate | `"mode": "sync"`, only on `prompt.submit` and `chat.bot_added` | Yes, it waits for "allow / deny" | Permission or content checks before a message reaches the CLI; deciding whether to auto-start after joining a group |
+| Gate | `"mode": "sync"`, only on `prompt.submit`, `chat.bot_added` and `outbound.submit` | Yes, it waits for "allow / deny" | Permission or content checks before a message reaches the CLI; deciding whether to auto-start after joining a group; checking automatically forwarded replies before they go out |
 
 ## 5-minute start: log events to a local file
 
@@ -42,7 +42,7 @@ There are two kinds of hooks:
 
 Editing `hooks.json` **does not require a daemon restart**: botmux checks the file whenever an event fires and reloads it when it changes.
 
-> The source repo's `examples/hooks/` has ready-made examples: `echo-to-log.sh` (log), `osascript-notify.sh` (macOS Notification Center), `http-webhook.sh` (forward to an HTTP endpoint), `prompt-gate.sh` (sync gate). The npm package does not include this directory; copy them from the GitHub repo if you need them.
+> The source repo's `examples/hooks/` has ready-made examples: `echo-to-log.sh` (log), `osascript-notify.sh` (macOS Notification Center), `http-webhook.sh` (forward to an HTTP endpoint), `prompt-gate.sh` (sync gate), `outbound-gate.sh` (outbound gate). The npm package does not include this directory; copy them from the GitHub repo if you need them.
 
 ## Where the config lives
 
@@ -73,7 +73,7 @@ The content is an array; each item is one hook. You can attach several hooks to 
 | `event` | Yes | Event to subscribe to; see "Events" below. Entries with an unknown event are ignored |
 | `command` | Yes | Command to run, with arguments (quotes supported). **No shell**; see "Execution environment" below |
 | `timeoutMs` | No | Timeout in ms, default `5000`. On timeout botmux sends `SIGTERM` to the whole process group, then unconditionally sends `SIGKILL` to that group 250ms later (including when a wrapper already exited; children ignoring `SIGTERM` are killed too) |
-| `mode` | No | `async` (default, notification) or `sync` (gate). `sync` only works on `prompt.submit` and `chat.bot_added`; on other events it is treated as `async` with a warning in the log |
+| `mode` | No | `async` (default, notification) or `sync` (gate). `sync` only works on `prompt.submit`, `chat.bot_added` and `outbound.submit`; on other events it is treated as `async` with a warning in the log |
 | `onError` | No | Only for `sync`: what to do when the hook itself breaks (timeout, command not found, crash). Default `allow`; can be `deny` |
 | `filter.larkAppId` | No | Only for one (or several) Bot apps. String or array |
 | `filter.chatId` | No | Only for one (or several) chats. String or array |
@@ -89,6 +89,7 @@ All conditions in `filter` must **match together**; an array inside one conditio
 | `topic.new` | A new topic or new @mention arrives | `messageId`, `senderOpenId`, `senderType`, `msgType`, `content` |
 | `thread.reply` | A reply arrives in an existing topic | `messageId`, `rootId`, `parentId`, `senderOpenId`, `senderType`, `msgType`, `sessionId`, `content` |
 | `prompt.submit` | A message has passed the built-in permission checks and is **about to be handed to the CLI**. Works as a notification or a gate | `messageId`, `senderOpenId`, `senderUnionId`, `memberUnionId`, `botSender`, `talkReason`, `content`, `attachments` |
+| `outbound.submit` | **Before** botmux forwards a reply on its own. Works as a notification or a gate, see [Outbound gate](#outbound-gate-check-forwarded-replies-before-they-go-out) | `outputKind`, `turnId`, `sessionId`, `content` |
 | `outbound.send` | After botmux sends a regular message | `messageId`, `msgType`, `uuid`, `content` |
 | `outbound.reply` | After botmux replies in a topic | `messageId`, `replyId`, `msgType`, `replyInThread`, `uuid`, `content` |
 | `schedule.fired` | A scheduled-task check and submit has finished (ok, skipped, or error) | `id`, `name`, `schedule`, `status`, `error`, `rootMessageId`, `runAt`; multi-chat tasks also carry `chatIds` |
@@ -152,9 +153,9 @@ A skip doesn't use up a repeat and doesn't delete the task. A skipped one-shot t
 
 New `reason` values may be added later; give unknown values a default branch in your script.
 
-### Outbound events can't block anything
+### `outbound.send` / `outbound.reply` can't block anything
 
-`outbound.send` / `outbound.reply` fire **after** Feishu has accepted the message, so it's already in the chat. They don't support `sync` and are notifications only.
+`outbound.send` / `outbound.reply` fire **after** Feishu has accepted the message, so it's already in the chat. They don't support `sync` and are notifications only. To check text before it goes out, use `outbound.submit`.
 
 ## Sync gate: run your check before a message reaches the CLI
 
@@ -276,6 +277,58 @@ Key points:
 - Manual force-start entry points skip this gate.
 
 To give one Bot its own join script (runs directly, no model), `groupJoinCommand` in bots.json is simpler; edit it in the Dashboard under Bot Config → Proactive Start. Its timeout is 10 minutes.
+
+## Outbound gate: check forwarded replies before they go out
+
+The last thing a CLI prints in a turn is read from its session transcript and forwarded by botmux. It never passes through the CLI, so the CLI's own hooks can't see it. Add a `sync` hook on `outbound.submit` to check it first: stop secrets or internal links, or replace part of the text.
+
+```json
+[
+  {
+    "event": "outbound.submit",
+    "mode": "sync",
+    "command": "/root/bin/outbound-gate.sh",
+    "timeoutMs": 3000,
+    "onError": "allow"
+  }
+]
+```
+
+In the JSON on stdin, `content` is the full text (never truncated) and `outputKind` is `final` (a turn's final answer) or `follow_up` (a reply posted before the turn ends). It also has `larkAppId`, `sessionId`, `chatId`, and `turnId`. To limit it to one Bot or chat, use `filter.larkAppId` / `filter.chatId`. **Don't** use `filter.senderOpenId`: this event has no sender, so it would never match.
+
+stdout must be exactly one JSON object:
+
+| Output | Result |
+|--------|--------|
+| `{"decision":"allow"}` | Sent unchanged |
+| `{"decision":"allow","content":"this instead"}` | Sends this text, not the original. `content` must be a non-empty string |
+| `{"decision":"deny","reason":"name of the rule"}` | The original is not sent; the chat only gets "This reply was withheld by a check on the host and was not sent." `reason` goes to the daemon log only, so name the rule rather than quoting the text |
+| Anything else: timeout, command not found, crash, no output, any other format | Follows `onError`: by default `allow`, which sends the original and logs it; `"onError": "deny"` withholds it |
+
+Unlike `prompt.submit`, the **exit code is ignored**: a crashing script also exits non-zero, and that must not count as "deny".
+
+Notes:
+
+- A withheld turn ends normally: it doesn't hang and isn't sent again. When a failed send is retried, the first verdict is reused and the hook isn't asked again. After a daemon restart, only final answers with a saved delivery record keep their verdict; replies without one (such as mid-turn follow-ups) are checked again.
+- Several hooks run in order, each receiving the text the previous one produced; hooks after the first `deny` don't run.
+- The check delays the reply. Aim for 1–3 s. All hooks together get at most 15 s per check; a timeout follows that hook's `onError`, and even a complete JSON verdict written before the timeout is not accepted from the timed-out invocation.
+- When a reply sent under a person's own identity is withheld, the notice is not posted in that person's name; the Bot reports it as a failed delivery.
+- The text is never logged, and neither is anything a script for this event writes to stderr (`async` notifications included).
+- It can only be configured on the machine running botmux, never from a chat. If `hooks.json` fails to parse, no hook in it runs, this gate included, so check the log after editing.
+
+**What does not pass through this gate:**
+
+| Path | Notes |
+|------|-------|
+| `botmux send` | A command run inside the session. Check it with the CLI's own hooks (such as Claude Code's PreToolUse). Most CLIs send final answers this way by default, see `replyDelivery` in [bots.json](/en/bots-json) |
+| Terminal status card | Expanded output is a screenshot of the terminal and can be exported as text, final answer included. Set `disableStreamingCard: true` to avoid that |
+| Thinking process (CoT), and progress inside the unified card or the status card | Text the model writes before it finishes is shown live. Use `cotEnabled: false`, `replyCardMode: "legacy"` (default), and `followUpReply: false` (default) |
+| `/btw` answers, the previous exchange shown when adopting a session, and prompts mirrored from the terminal | Not checked |
+| Turns triggered over HTTP | The result goes back to the caller, not to a chat |
+| The turn result endpoint ([`turnResults`](/en/turn-results), off by default) | Read by signed programs on the same machine, not posted to a chat. It returns the model's original text, even for a turn that was withheld or replaced |
+| Meeting (VC) receiver sessions | Their content comes from outside meeting participants and is never handed to hooks, `sync` or `async`. Replies are sent as usual |
+
+`examples/hooks/outbound-gate.sh` in the source repo is a good starting point.
 
 ## Execution environment
 

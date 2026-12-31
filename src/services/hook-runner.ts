@@ -14,6 +14,7 @@ export const HOOK_EVENTS = [
   'topic.new',
   'thread.reply',
   'prompt.submit',
+  'outbound.submit',
   'outbound.send',
   'outbound.reply',
   'schedule.fired',
@@ -35,7 +36,7 @@ export type HookEvent = typeof HOOK_EVENTS[number];
  * "this hook can block" to the operator. Those degrade to async with a warning
  * rather than silently pretending to gate — see `loadHookConfigs`.
  */
-export const GATE_EVENTS: readonly HookEvent[] = ['prompt.submit', 'chat.bot_added'] as const;
+export const GATE_EVENTS: readonly HookEvent[] = ['prompt.submit', 'chat.bot_added', 'outbound.submit'] as const;
 
 export function isGateEvent(event: HookEvent): boolean {
   return GATE_EVENTS.includes(event);
@@ -657,7 +658,8 @@ function runHooksFireAndForget(
     const tag = `${event}[${i}] (${hook.command.slice(0, 60)})`;
     void runHookCommand(hook, hookPayload, { fireAndForget: true }).then(result => {
       if (!result.ok) {
-        logger.warn(`[hooks] ${tag} failed: ${result.error ?? `code=${result.code} signal=${result.signal ?? 'none'}`}`);
+        logger.warn(`[hooks] ${tag} failed: ${event === 'outbound.submit' ? outboundHookFailure(result)
+          : result.error ?? `code=${result.code} signal=${result.signal ?? 'none'}`}`);
       } else {
         logger.debug(`[hooks] ${tag} completed`);
       }
@@ -796,7 +798,7 @@ const GATE_REASON_LIMIT = 300;
 
 function parseHookVerdict(
   stdout: string | undefined,
-): { decision: 'allow' | 'deny'; reason?: string; handled?: true } | null {
+): { decision: 'allow' | 'deny'; reason?: string; handled?: true; content?: unknown } | null {
   if (!stdout) return null;
   const text = stdout.trim();
   if (!text) return null;
@@ -817,7 +819,13 @@ function parseHookVerdict(
     ? rec.reason.trim().slice(0, GATE_REASON_LIMIT)
     : undefined;
   // 只认布尔 true：这一位会让用户看不到提示，写错类型时宁可照旧提示。
-  return { decision, reason, ...(decision === 'deny' && rec.handled === true ? { handled: true as const } : {}) };
+  return {
+    decision,
+    reason,
+    ...(decision === 'deny' && rec.handled === true ? { handled: true as const } : {}),
+    // Only the outbound gate reads this: a replacement body for an allowed message.
+    ...(decision === 'allow' && rec.content !== undefined ? { content: rec.content } : {}),
+  };
 }
 
 /** 单个 sync hook 的裁决。不抛异常。 */
@@ -936,6 +944,100 @@ export async function evaluatePromptGate(
   }
 }
 
+// ─── Outbound gate (`outbound.submit`) ──────────────────────────────────────
+
+/** For all hooks together: graceful shutdown waits 20s for a reply being sent. */
+const OUTBOUND_GATE_BUDGET_MS = 15_000;
+/** JSON can expand one input character to a six-character \\uXXXX escape. Cover
+ * an 8 MiB replacement at that worst case, plus the verdict envelope. */
+const OUTBOUND_GATE_STDOUT_LIMIT = 6 * 8 * 1024 * 1024 + 64_000;
+
+export type OutboundGateBody = {
+  /** What is being sent: a turn's final answer, or a follow-up reply posted mid-turn. */
+  outputKind: 'final' | 'follow_up';
+  content: string;
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  turnId: string;
+};
+
+export type OutboundGateDecision =
+  | { allowed: true; content: string }
+  | { allowed: false };
+
+function outboundGateHooks(body: OutboundGateBody): HookConfig[] {
+  return loadHookConfigs().filter(hook => hook.event === 'outbound.submit'
+    && filterMatches(hook.filter, { ...body, event: 'outbound.submit' }));
+}
+
+/** Why an `outbound.submit` hook failed, without its stderr: that may quote the text. */
+function outboundHookFailure(result: HookRunResult): string {
+  return result.timedOut ? 'timed out'
+    : typeof result.code === 'number' ? `exit code ${result.code}`
+      : result.signal ? `killed by ${result.signal}` : result.error ?? 'could not run';
+}
+
+export function hasOutboundHook(body: OutboundGateBody): boolean {
+  return outboundGateHooks(body).length > 0;
+}
+
+export function hasOutboundSyncHook(body: OutboundGateBody): boolean {
+  return outboundGateHooks(body).some(hook => hook.mode === 'sync');
+}
+
+/** Async-only subscriptions are notifications, never an allow verdict. */
+export function notifyOutboundObservers(body: OutboundGateBody): void {
+  const observers = outboundGateHooks(body).filter(hook => hook.mode !== 'sync');
+  if (observers.length === 0) return;
+  const payload: HookPayload = { ...body, event: 'outbound.submit', emittedAt: new Date().toISOString() };
+  runHooksFireAndForget('outbound.submit', payload, observers);
+}
+
+/**
+ * Ask every matching sync `outbound.submit` hook about text the daemon is about
+ * to post. A replacement is handed to the next hook; the first deny wins.
+ *
+ * Unlike `prompt.submit` there is no exit-code fallback: a crashed script also
+ * exits non-zero, and here that must follow `onError` instead of withholding the
+ * answer. Never throws. Neither the body nor the hook's stderr (which may quote
+ * it) is logged.
+ */
+export async function evaluateOutboundGate(body: OutboundGateBody): Promise<OutboundGateDecision> {
+  let content = body.content;
+  const where = `session=${body.sessionId.substring(0, 8)} turn=${body.turnId.substring(0, 12)}`;
+  const matching = outboundGateHooks(body);
+  const payload: HookPayload = { ...body, event: 'outbound.submit', emittedAt: new Date().toISOString() };
+  const observers = matching.filter(hook => hook.mode !== 'sync');
+  if (observers.length > 0) runHooksFireAndForget('outbound.submit', payload, observers);
+  const deadline = Date.now() + OUTBOUND_GATE_BUDGET_MS;
+  for (const hook of matching) {
+    if (hook.mode !== 'sync') continue;
+    const source = hook.command.slice(0, 60);
+    const timeoutMs = Math.min(timeoutFor(hook), deadline - Date.now());
+    const result: HookRunResult = timeoutMs <= 0 ? { ok: false, timedOut: true }
+      : await runHookCommand({ ...hook, timeoutMs }, prepareHookPayload(hook, { ...payload, content }),
+        { captureStdout: true, stdoutLimit: OUTBOUND_GATE_STDOUT_LIMIT })
+        .catch((err: any): HookRunResult => ({ ok: false, error: err?.message ?? String(err) }));
+    // A timeout follows onError even if stdout already contains a complete
+    // verdict: the invocation did not finish within the operator's budget.
+    const verdict = result.timedOut ? null : parseHookVerdict(result.stdout);
+    if (verdict?.decision === 'deny') {
+      logger.info(`[hooks] gate outbound.submit DENIED by ${source} (${where})${verdict.reason ? `: ${verdict.reason}` : ''}`);
+      return { allowed: false };
+    }
+    if (verdict && verdict.content === undefined) continue;
+    if (typeof verdict?.content === 'string' && verdict.content.trim()) {
+      content = verdict.content;
+      logger.info(`[hooks] gate outbound.submit replaced the text (${where}, by ${source})`);
+      continue;
+    }
+    const failOpen = hook.onError !== 'deny';
+    logger.warn(`[hooks] gate ${source} gave no valid verdict for outbound.submit (${where}): ${outboundHookFailure(result)} → onError=${failOpen ? 'allow' : 'deny'}`);
+    if (!failOpen) return { allowed: false };
+  }
+  return { allowed: true, content };
+}
 
 const HOOK_FORWARD_FETCH_TIMEOUT_MS = 2_000;
 
