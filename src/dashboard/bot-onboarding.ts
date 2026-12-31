@@ -39,6 +39,7 @@ import {
   isDeterministicBotCapabilityFailure,
   isNetworkLikeError,
   manualOnboardingErrorCodeForKind,
+  sanitizeLarkNetworkDetail,
   sanitizeLarkSetupText,
   type LarkNetworkFailureSubtype,
 } from '../setup/lark-setup-feedback.js';
@@ -2114,34 +2115,56 @@ export class BotOnboardingManager {
   ): void {
     const secrets = [appSecret, ...extraSecrets];
     const mappedError = manualOnboardingErrorCodeForKind(failure.error);
-    const sanitizedDetail = typeof failure.detail === 'string' && failure.detail.trim()
-      ? sanitizeLarkSetupText(failure.detail, secrets)
+    const isNetwork = failure.error === 'network';
+    const derivedNet = isNetwork && !failure.networkSubtype
+      ? classifyLarkNetworkError(
+        { message: `${failure.message ?? ''} ${failure.detail ?? ''}` },
+        { httpStatus: failure.httpStatus },
+      )
       : undefined;
-    const rawMessage = typeof failure.message === 'string' && failure.message.trim()
-      ? sanitizeLarkSetupText(failure.message, secrets)
-      : '';
-    const message = rawMessage || formatLarkSetupFailureFeedback({
-      kind: failure.error === 'invalid_credentials'
-        || failure.error === 'bot_feature_disabled'
-        || failure.error === 'platform_policy'
-        || failure.error === 'api_refused'
-        || failure.error === 'network'
-        ? failure.error
-        : 'unknown',
-      brand,
-      apiCode: failure.apiCode,
-      detail: sanitizedDetail,
-      networkSubtype: failure.networkSubtype,
-      httpStatus: failure.httpStatus,
-      posixCode: failure.posixCode,
-      budgetMs: failure.budgetMs,
-      nonJsonResponse: failure.nonJsonResponse,
-    }, 'zh');
+    const networkSubtype = isNetwork ? (failure.networkSubtype ?? derivedNet?.subtype) : failure.networkSubtype;
+    const httpStatus = failure.httpStatus ?? derivedNet?.httpStatus;
+    const posixCode = failure.posixCode ?? derivedNet?.posixCode;
+    const sanitizedDetail = isNetwork
+      ? sanitizeLarkNetworkDetail(failure.detail, {
+          networkSubtype,
+          httpStatus,
+          posixCode,
+          budgetMs: failure.budgetMs,
+        })
+      : (typeof failure.detail === 'string' && failure.detail.trim()
+        ? sanitizeLarkSetupText(failure.detail, secrets)
+        : undefined);
+    const message = isNetwork
+      ? formatLarkSetupFailureFeedback({
+          kind: 'network',
+          brand,
+          networkSubtype,
+          httpStatus,
+          posixCode,
+          budgetMs: failure.budgetMs,
+        }, 'zh')
+      : ((typeof failure.message === 'string' && failure.message.trim()
+          ? sanitizeLarkSetupText(failure.message, secrets)
+          : '')
+        || formatLarkSetupFailureFeedback({
+          kind: failure.error === 'invalid_credentials'
+            || failure.error === 'bot_feature_disabled'
+            || failure.error === 'platform_policy'
+            || failure.error === 'api_refused'
+            ? failure.error
+            : 'unknown',
+          brand,
+          apiCode: failure.apiCode,
+          detail: sanitizedDetail,
+          httpStatus,
+          nonJsonResponse: failure.nonJsonResponse,
+        }, 'zh'));
     logger.warn(
       `[bot-onboarding] manual setup failed (${appId}, brand=${brand}, step=${step}, error=${mappedError}`
         + `${failure.apiCode !== undefined ? `, code=${failure.apiCode}` : ''}`
-        + `${failure.httpStatus !== undefined ? `, http=${failure.httpStatus}` : ''}`
-        + `${failure.networkSubtype ? `, net=${failure.networkSubtype}` : ''})`,
+        + `${httpStatus !== undefined ? `, http=${httpStatus}` : ''}`
+        + `${networkSubtype ? `, net=${networkSubtype}` : ''})`,
     );
     this.patch(id, {
       status: 'failed',
@@ -2149,9 +2172,9 @@ export class BotOnboardingManager {
       message,
       ...(sanitizedDetail ? { errorDetail: sanitizedDetail } : {}),
       ...(failure.apiCode !== undefined ? { apiCode: failure.apiCode } : {}),
-      ...(failure.networkSubtype ? { networkSubtype: failure.networkSubtype } : {}),
-      ...(failure.httpStatus !== undefined ? { httpStatus: failure.httpStatus } : {}),
-      ...(failure.posixCode ? { posixCode: failure.posixCode } : {}),
+      ...(networkSubtype ? { networkSubtype } : {}),
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(posixCode ? { posixCode } : {}),
       ...(failure.nonJsonResponse ? { nonJsonResponse: true } : {}),
     });
   }
@@ -2327,11 +2350,17 @@ export class BotOnboardingManager {
         if (this.isCancelled(id)) return;
         if (isNetworkLikeError(err)) {
           const net = classifyLarkNetworkError(err);
+          const safeDetail = sanitizeLarkNetworkDetail(net.detail, {
+            networkSubtype: net.subtype,
+            httpStatus: net.httpStatus,
+            posixCode: net.posixCode,
+          });
           botCapabilityWarning = {
             error: manualOnboardingErrorCodeForKind('network'),
+            networkSubtype: net.subtype,
             ...(net.httpStatus !== undefined ? { httpStatus: net.httpStatus } : {}),
             ...(net.posixCode ? { posixCode: net.posixCode } : {}),
-            ...(net.detail ? { detail: sanitizeLarkSetupText(net.detail, [appSecret, ...probeSecrets]) } : {}),
+            ...(safeDetail ? { detail: safeDetail } : {}),
           };
         } else {
           botCapabilityWarning = { error: manualOnboardingErrorCodeForKind('unknown') };
@@ -2351,9 +2380,17 @@ export class BotOnboardingManager {
           );
           return;
         }
-        const sanitizedDetail = typeof botProbe.detail === 'string' && botProbe.detail.trim()
-          ? sanitizeLarkSetupText(botProbe.detail, [appSecret, ...probeSecrets])
-          : undefined;
+        const isNetWarning = botProbe.error === 'network';
+        const sanitizedDetail = isNetWarning
+          ? sanitizeLarkNetworkDetail(botProbe.detail, {
+              networkSubtype: botProbe.networkSubtype,
+              httpStatus: botProbe.httpStatus,
+              posixCode: botProbe.posixCode,
+              budgetMs: botProbe.budgetMs,
+            })
+          : (typeof botProbe.detail === 'string' && botProbe.detail.trim()
+            ? sanitizeLarkSetupText(botProbe.detail, [appSecret, ...probeSecrets])
+            : undefined);
         botCapabilityWarning = {
           error: manualOnboardingErrorCodeForKind(botProbe.error),
           ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),

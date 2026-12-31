@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -25,6 +25,7 @@ import {
   classifyLarkApiFailureBody,
   classifyLarkNetworkError,
   formatLarkSetupFailureFeedback,
+  sanitizeHostedProxyErrorCode,
   sanitizeLarkSetupText,
 } from '../src/setup/lark-setup-feedback.js';
 import { findInvalidFleetCredentials } from '../src/setup/local-bot.js';
@@ -109,6 +110,94 @@ describe('sanitizeLarkSetupText & network classification', () => {
     const cleaned = sanitizeLarkSetupText('Access denied due to security policy (sec)', ['sec']);
     expect(cleaned).toContain('security');
     expect(cleaned).toContain('([REDACTED])');
+  });
+
+  it('redacts bare hostnames, portless IPv4, single-label hosts, and IPv6 addresses while keeping benign text intact', () => {
+    const raw =
+      'connect proxy.corp.invalid failed; bare 10.20.30.40 and 2001:db8::1 and [::1]:8080 '
+      + 'and [fe80::1%eth0]:3128 and ::ffff:10.20.30.40 and 2001:0db8:85a3:0000:0000:8a2e:0370:7334 '
+      + 'and corp-proxy:3128 and via squid failed; proxy_host=egress01; host=localhost.';
+    const cleaned = sanitizeLarkSetupText(raw);
+    for (const leaked of [
+      'proxy.corp.invalid',
+      '10.20.30.40',
+      '2001:db8::1',
+      '::1',
+      'fe80::1',
+      '2001:0db8:85a3',
+      'corp-proxy',
+      'squid',
+      'egress01',
+      'localhost',
+    ]) {
+      expect(cleaned, `must redact ${leaked}`).not.toContain(leaked);
+    }
+    expect(cleaned).toContain('[REDACTED_HOST]');
+    expect(cleaned).toContain('[REDACTED_ADDR]');
+
+    const trailing = sanitizeLarkSetupText(
+      'Failed reaching proxy.corp.invalid. Cannot reach 10.20.30.40. 2001:db8::1: refused. via corp-proxy.',
+    );
+    expect(trailing).not.toContain('proxy.corp.invalid');
+    expect(trailing).not.toContain('10.20.30.40');
+    expect(trailing).not.toContain('2001:db8::1');
+    expect(trailing).not.toContain('corp-proxy');
+
+    const benign = 'Access denied due to platform policy. Error at 12:34:56 (code:10019) for a-very-long-app-name missing im:message.group_msg';
+    expect(sanitizeLarkSetupText(benign)).toBe(benign);
+  });
+
+  it('allowlists only known machine-readable hosted proxy error codes and rejects single-label hostnames', () => {
+    expect(sanitizeHostedProxyErrorCode('upstream_unavailable')).toBe('upstream_unavailable');
+    expect(sanitizeHostedProxyErrorCode('UPSTREAM_BAD_GATEWAY')).toBe('upstream_bad_gateway');
+    expect(sanitizeHostedProxyErrorCode('proxy_rate_limited')).toBe('proxy_rate_limited');
+    expect(sanitizeHostedProxyErrorCode('denied')).toBe('denied');
+    for (const unsafe of [
+      'proxy.corp.invalid',
+      'corp-proxy',
+      'corp_proxy',
+      'squid01',
+      '10.20.30.40',
+      '[2001:db8::1]',
+      '::1',
+      'connect proxy.corp.invalid failed',
+    ]) {
+      expect(sanitizeHostedProxyErrorCode(unsafe), `must reject ${unsafe}`).toBeUndefined();
+    }
+  });
+
+  it('classifies HTTP 408 as timeout (never gateway or api_refused) with or without structured error body', () => {
+    expect(classifyLarkNetworkError(new SyntaxError('non-json'), { httpStatus: 408 })).toEqual({
+      subtype: 'timeout',
+      httpStatus: 408,
+      detail: 'HTTP 408',
+    });
+    expect(classifyLarkNetworkError(new Error('Request timed out'), { httpStatus: 408, budgetMs: 10_000 })).toEqual({
+      subtype: 'timeout',
+      httpStatus: 408,
+      detail: 'HTTP 408',
+    });
+    expect(classifyLarkApiFailureBody({ message: 'Request Timeout' }, { brand: 'feishu', httpStatus: 408 })).toMatchObject({
+      kind: 'network',
+      networkSubtype: 'timeout',
+      httpStatus: 408,
+      detail: 'HTTP 408',
+    });
+    const withCode408 = classifyLarkApiFailureBody(
+      { code: 408, msg: 'Request Timeout via corp-proxy 10.20.30.40' },
+      { brand: 'lark', httpStatus: 408, locale: 'en' },
+    );
+    expect(withCode408).toMatchObject({
+      kind: 'network',
+      networkSubtype: 'timeout',
+      httpStatus: 408,
+      detail: 'HTTP 408',
+    });
+    expect(withCode408.message).toContain('Timed out');
+    expect(withCode408.message).toContain('HTTP 408');
+    expect(withCode408.message).not.toContain('gateway');
+    expect(withCode408.message).not.toContain('corp-proxy');
+    expect(withCode408.message).not.toContain('10.20.30.40');
   });
 
   it('classifies proxy, TLS, DNS, gateway, timeout, and connection failures without leaking proxy addresses', () => {
@@ -312,6 +401,216 @@ describe('validateCredentials & probeManualBotCapability diagnostics', () => {
       const r3 = await validateCredentials('cli_hosted1', SYNTHETIC_SECRET, 'feishu', hostedOpts);
       expect(r3).toMatchObject({ ok: false, error: 'invalid_credentials', httpStatus: 401 });
       if (!r3.ok) expect(r3.message).not.toContain('21001');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(done => server.close(() => done()));
+    }
+  });
+
+  it('classifies HTTP 408 responses (non-JSON, JSON without code, JSON with code 408) as timeout on both token check and bot probe', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response('408 Request Timeout via corp-proxy', { status: 408 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ message: 'Request Timeout' }), { status: 408 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 408, msg: 'Request Timeout from 10.20.30.40' }), { status: 408 })));
+
+    for (const label of ['non-json', 'json-no-code', 'json-code-408']) {
+      const r = await validateCredentials('cli_t408', SYNTHETIC_SECRET, 'feishu');
+      expect(r, label).toMatchObject({
+        ok: false,
+        error: 'network',
+        networkSubtype: 'timeout',
+        httpStatus: 408,
+        detail: 'HTTP 408',
+      });
+      if (!r.ok) {
+        expect(r.budgetMs, label).toBeUndefined();
+        expect(r.message, label).toContain('超时');
+        expect(r.message, label).toContain('HTTP 408');
+        expect(r.message, label).not.toContain('网关');
+        expect(r.message, label).not.toContain('corp-proxy');
+        expect(r.message, label).not.toContain('10.20.30.40');
+      }
+    }
+
+    const probeFetch = vi.fn()
+      .mockResolvedValueOnce(new Response('Request Timeout', { status: 408 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 408, msg: 'Request Timeout' }), { status: 408 }));
+    for (const label of ['probe-non-json', 'probe-json']) {
+      const r = await probeManualBotCapability('cli_t408', SYNTHETIC_SECRET, 'lark', {
+        tenantAccessToken: SYNTHETIC_TOKEN,
+        fetchFn: probeFetch,
+      });
+      expect(r, label).toMatchObject({
+        ok: false,
+        error: 'network',
+        networkSubtype: 'timeout',
+        httpStatus: 408,
+      });
+    }
+  });
+
+  it('preserves hosted HTTP 401/403 invalid_credentials startup blocking with unknown codes or proxy headers, blocks single-label proxy echo, and classifies hosted HTTP 408 as timeout', async () => {
+    let mode:
+      | '401_unknown'
+      | '403_unknown'
+      | '403_proxy_hdr'
+      | '503_singlelabel_proxy'
+      | '503_raw_proxy'
+      | '503_allowlisted_proxy'
+      | '408_json_code'
+      | '408_json_nocode'
+      | '408_text' = '401_unknown';
+    const server = createServer((req, res) => {
+      if (!req.url?.includes('/open-apis/bot/v3/info/')) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (mode === '401_unknown') {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 10019, msg: 'hosted token rejected via proxy.corp.invalid' }));
+      } else if (mode === '403_unknown') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 99999, msg: 'hosted access denied' }));
+      } else if (mode === '403_proxy_hdr') {
+        res.writeHead(403, {
+          'content-type': 'application/json',
+          'x-botmux-proxy-error': 'denied',
+        });
+        res.end(JSON.stringify({ code: 10019, msg: 'denied' }));
+      } else if (mode === '503_singlelabel_proxy') {
+        res.writeHead(503, {
+          'content-type': 'application/json',
+          'x-botmux-proxy-error': 'corp-proxy',
+        });
+        res.end(JSON.stringify({ code: 503, msg: 'unavailable' }));
+      } else if (mode === '503_raw_proxy') {
+        res.writeHead(503, {
+          'content-type': 'application/json',
+          'x-botmux-proxy-error': 'connect proxy.corp.invalid failed; 10.20.30.40 [2001:db8::1] corp-proxy',
+        });
+        res.end(JSON.stringify({ code: 503, msg: 'unavailable' }));
+      } else if (mode === '503_allowlisted_proxy') {
+        res.writeHead(503, {
+          'content-type': 'application/json',
+          'x-botmux-proxy-error': 'upstream_unavailable',
+        });
+        res.end(JSON.stringify({ code: 503, msg: 'unavailable' }));
+      } else if (mode === '408_json_code') {
+        res.writeHead(408, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 408, msg: 'Request Timeout' }));
+      } else if (mode === '408_json_nocode') {
+        res.writeHead(408, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Request Timeout' }));
+      } else {
+        res.writeHead(408, { 'content-type': 'text/plain' });
+        res.end('Request Timeout');
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as { port: number }).port;
+    const hostedOpts = {
+      larkTransport: {
+        mode: 'hosted' as const,
+        platformUrl: `http://127.0.0.1:${port}`,
+        hostedBotId: HOSTED_BOT_ID,
+      },
+      hostedTransport: {
+        credentialProvider: async () => ({ hbt: HOSTED_HBT, hostedBotId: HOSTED_BOT_ID }),
+        generationProvider: async () => ({ generation: HOSTED_GENERATION, incarnation: HOSTED_INCARNATION }),
+        allowLoopbackHttp: true,
+      },
+    };
+    const hostedCredFile = join(tmpDir, 'hosted-cred.json');
+    writeFileSync(
+      hostedCredFile,
+      JSON.stringify({
+        hbt: HOSTED_HBT,
+        hostedBotId: HOSTED_BOT_ID,
+        generation: HOSTED_GENERATION,
+        incarnation: HOSTED_INCARNATION,
+      }),
+      { mode: 0o600 },
+    );
+    chmodSync(hostedCredFile, 0o600);
+    const hostedBotConfig = {
+      larkAppId: 'cli_hosted_preflight',
+      larkAppSecret: '',
+      larkTransport: {
+        mode: 'hosted' as const,
+        platformUrl: 'https://platform.example.invalid',
+        hostedBotId: HOSTED_BOT_ID,
+        credentialRef: hostedCredFile,
+      },
+    };
+
+    try {
+      for (const m of ['401_unknown', '403_unknown', '403_proxy_hdr'] as const) {
+        mode = m;
+        const r = await validateCredentials('cli_hosted_preflight', SYNTHETIC_SECRET, 'feishu', hostedOpts);
+        expect(r, m).toMatchObject({ ok: false, error: 'invalid_credentials' });
+        if (!r.ok) {
+          expect(r.message, m).not.toContain('proxy.corp.invalid');
+          expect(r.message, m).not.toContain(HOSTED_HBT);
+        }
+        const invalid = await findInvalidFleetCredentials([hostedBotConfig], {
+          validate: (appId, secret, brand) => validateCredentials(appId, secret, brand, hostedOpts),
+          brandOf: () => 'feishu',
+        });
+        expect(invalid, `startup preflight must block on ${m}`).toHaveLength(1);
+        expect(invalid[0]?.appId).toBe('cli_hosted_preflight');
+        expect(invalid[0]?.reason).toContain('无效');
+      }
+
+      for (const m of ['503_singlelabel_proxy', '503_raw_proxy'] as const) {
+        mode = m;
+        const rawProxy = await validateCredentials('cli_hosted_preflight', SYNTHETIC_SECRET, 'feishu', hostedOpts);
+        expect(rawProxy, m).toMatchObject({
+          ok: false,
+          error: 'network',
+          networkSubtype: 'proxy',
+          httpStatus: 503,
+          detail: 'proxy_error',
+          message: 'hosted proxy error: proxy_error',
+        });
+        const serialized = JSON.stringify(rawProxy);
+        expect(serialized, m).not.toContain('corp-proxy');
+        expect(serialized, m).not.toContain('proxy.corp.invalid');
+        expect(serialized, m).not.toContain('10.20.30.40');
+        expect(serialized, m).not.toContain('2001:db8::1');
+      }
+
+      mode = '503_allowlisted_proxy';
+      const allowProxy = await validateCredentials('cli_hosted_preflight', SYNTHETIC_SECRET, 'feishu', hostedOpts);
+      expect(allowProxy).toMatchObject({
+        ok: false,
+        error: 'network',
+        networkSubtype: 'proxy',
+        httpStatus: 503,
+        detail: 'upstream_unavailable',
+        message: 'hosted proxy error: upstream_unavailable',
+      });
+      const proxyStartupWarnings: string[] = [];
+      const proxyInvalid = await findInvalidFleetCredentials([hostedBotConfig], {
+        validate: (appId, secret, brand) => validateCredentials(appId, secret, brand, hostedOpts),
+        brandOf: () => 'feishu',
+        warn: line => proxyStartupWarnings.push(line),
+      });
+      expect(proxyInvalid).toEqual([]);
+      expect(proxyStartupWarnings.length).toBeGreaterThan(0);
+
+      for (const m of ['408_json_code', '408_json_nocode', '408_text'] as const) {
+        mode = m;
+        const r408 = await validateCredentials('cli_hosted_preflight', SYNTHETIC_SECRET, 'feishu', hostedOpts);
+        expect(r408, m).toMatchObject({
+          ok: false,
+          error: 'network',
+          networkSubtype: 'timeout',
+          httpStatus: 408,
+          detail: 'HTTP 408',
+        });
+      }
     } finally {
       server.closeAllConnections();
       await new Promise<void>(done => server.close(() => done()));
@@ -544,6 +843,106 @@ describe('BotOnboardingManager.runManual end-to-end failure classification and r
       expect(serialized, scenario.name).not.toContain('proxy-pass-99');
       expect(serialized, scenario.name).not.toContain('Portal Sign-In');
       expect(existsSync(botsJsonPath), scenario.name).toBe(false);
+    }
+  });
+
+  it('never leaks raw proxy hostnames, portless IPs, single-label hosts, or IPv6 into Dashboard failure or warning snapshots and classifies HTTP 408 as timeout', async () => {
+    const rawProxyMgr = new BotOnboardingManager({
+      botsJsonPath,
+      validateCredentials: async () => ({
+        ok: false,
+        error: 'network',
+        networkSubtype: 'proxy',
+        detail: 'connect proxy.corp.invalid failed via corp-proxy 10.20.30.40 [2001:db8::1]',
+        message: 'hosted proxy error: connect proxy.corp.invalid failed via corp-proxy 10.20.30.40 [2001:db8::1]',
+      }),
+      detectUnusableOwners: async () => [],
+    });
+    const proxyJob = rawProxyMgr.start({
+      registrationMode: 'manual',
+      brand: 'feishu',
+      appId: 'cli_rawproxy1',
+      appSecret: SYNTHETIC_SECRET,
+      allowedUsers: ['owner@example.com'],
+      cliId: 'claude-code',
+      workingDir: tmpDir,
+    });
+    await proxyJob.done;
+    const proxySnap = rawProxyMgr.get(proxyJob.id)!;
+    expect(proxySnap.status).toBe('failed');
+    expect(proxySnap.error).toBe(MANUAL_LARK_SETUP_ERRORS.network);
+    expect(proxySnap.networkSubtype).toBe('proxy');
+    expect(proxySnap.errorDetail).toBe('proxy_error');
+    const proxySerialized = JSON.stringify(proxySnap);
+    for (const leaked of ['proxy.corp.invalid', 'corp-proxy', '10.20.30.40', '2001:db8::1', SYNTHETIC_SECRET]) {
+      expect(proxySerialized).not.toContain(leaked);
+    }
+
+    // Thrown proxy error during optional bot-info probe records sanitized warning with networkSubtype
+    const warnMgr = new BotOnboardingManager({
+      botsJsonPath,
+      validateCredentials: async () => ({
+        ok: true,
+        tenantAccessToken: SYNTHETIC_TOKEN,
+        tokenExpiresIn: 7200,
+      }),
+      probeBotCapability: async () => {
+        throw new Error('proxy connect failed via corp-proxy 10.20.30.40 [2001:db8::1]');
+      },
+      detectUnusableOwners: async () => [],
+      startBotLive: vi.fn(async () => ({ ok: true })),
+    });
+    const warnJob = warnMgr.start({
+      registrationMode: 'manual',
+      brand: 'feishu',
+      appId: 'cli_warnproxy1',
+      appSecret: SYNTHETIC_SECRET,
+      allowedUsers: ['owner@example.com'],
+      cliId: 'claude-code',
+      workingDir: tmpDir,
+    });
+    await warnJob.done;
+    const warnSnap = warnMgr.get(warnJob.id)!;
+    expect(warnSnap.status).toBe('completed');
+    expect(warnSnap.botCapabilityWarning).toMatchObject({
+      error: MANUAL_LARK_SETUP_ERRORS.network,
+      networkSubtype: 'proxy',
+      detail: 'proxy_error',
+    });
+    for (const leaked of ['corp-proxy', '10.20.30.40', '2001:db8::1', SYNTHETIC_SECRET, SYNTHETIC_TOKEN]) {
+      expect(JSON.stringify(warnSnap)).not.toContain(leaked);
+    }
+
+    // Clean bots.json before testing HTTP 408 failure
+    rmSync(botsJsonPath, { force: true });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 408, msg: 'Request Timeout via corp-proxy 10.20.30.40' }), { status: 408 }),
+    ));
+    const timeoutMgr = new BotOnboardingManager({
+      botsJsonPath,
+      detectUnusableOwners: async () => [],
+    });
+    const timeoutJob = timeoutMgr.start({
+      registrationMode: 'manual',
+      brand: 'lark',
+      appId: 'cli_dash408',
+      appSecret: SYNTHETIC_SECRET,
+      allowedUsers: ['owner@example.com'],
+      cliId: 'claude-code',
+      workingDir: tmpDir,
+    });
+    await timeoutJob.done;
+    const timeoutSnap = timeoutMgr.get(timeoutJob.id)!;
+    expect(timeoutSnap.status).toBe('failed');
+    expect(timeoutSnap.error).toBe(MANUAL_LARK_SETUP_ERRORS.network);
+    expect(timeoutSnap.networkSubtype).toBe('timeout');
+    expect(timeoutSnap.httpStatus).toBe(408);
+    expect(JSON.stringify(timeoutSnap)).not.toContain('corp-proxy');
+    expect(JSON.stringify(timeoutSnap)).not.toContain('10.20.30.40');
+    for (const locale of ['zh', 'en'] as const) {
+      ui.t = createDashboardTranslator(locale);
+      const desc = manualFailureDescription(timeoutSnap);
+      expect(desc).toBe(t('botOnboarding.manualFailedDescNetworkTimeout', { service: t('botOnboarding.serviceLark') }));
     }
   });
 

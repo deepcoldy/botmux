@@ -30,6 +30,7 @@ import {
   formatLarkSetupFailureFeedback,
   isGatewayOrProxyHttpStatus,
   isNetworkLikeError,
+  sanitizeHostedProxyErrorCode,
   type LarkCredentialFailureKind,
   type LarkNetworkFailureSubtype,
 } from './lark-setup-feedback.js';
@@ -441,22 +442,9 @@ export async function validateCredentials(
     const isAbort = err?.name === 'AbortError' || ac.signal.aborted;
     if (hosted) {
       const classified = classifyLarkRequestError(err);
-      if (classified.proxyError) {
-        // The hosted proxy error field can carry a raw proxy host/IP. Preserve
-        // only short machine codes; never echo arbitrary proxy diagnostic text.
-        const rawProxyError = classified.proxyError.trim();
-        const safeProxyError = /^[A-Za-z0-9_-]{1,64}$/.test(rawProxyError)
-          ? rawProxyError
-          : 'proxy_error';
-        return {
-          ok: false,
-          error: 'network',
-          networkSubtype: 'proxy',
-          ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
-          detail: safeProxyError,
-          message: `hosted proxy error: ${safeProxyError}`,
-        };
-      }
+      // Preserve baseline hosted preflight security policy: HTTP 401/403 always
+      // means invalid hosted credentials (blocking `botmux start`), even if an
+      // edge error body includes an unknown non-zero code or proxy header.
       if (classified.status === 401 || classified.status === 403) {
         return {
           ok: false,
@@ -468,6 +456,19 @@ export async function validateCredentials(
             brand,
             httpStatus: classified.status,
           }, 'zh'),
+        };
+      }
+      if (classified.proxyError) {
+        // The hosted proxy error field can carry a raw proxy host/IP. Preserve
+        // only allowlisted machine codes; never echo arbitrary or single-label host text.
+        const safeProxyError = sanitizeHostedProxyErrorCode(classified.proxyError) ?? 'proxy_error';
+        return {
+          ok: false,
+          error: 'network',
+          networkSubtype: 'proxy',
+          ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
+          detail: safeProxyError,
+          message: `hosted proxy error: ${safeProxyError}`,
         };
       }
       const hostedBody = err?.response?.data;

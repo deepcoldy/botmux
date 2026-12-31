@@ -1849,7 +1849,8 @@ function formatSetupCheckFailureMessage(
     || kind === 'network'
     || kind === 'unknown';
   if (knownKind && (
-    failure.apiCode !== undefined
+    kind === 'network'
+    || failure.apiCode !== undefined
     || failure.networkSubtype !== undefined
     || failure.httpStatus !== undefined
     || failure.detail !== undefined
@@ -1860,7 +1861,9 @@ function formatSetupCheckFailureMessage(
       kind,
       brand,
       apiCode: failure.apiCode,
-      detail: failure.detail ? sanitizeLarkSetupText(failure.detail, secrets) : undefined,
+      detail: kind === 'network'
+        ? undefined
+        : (failure.detail ? sanitizeLarkSetupText(failure.detail, secrets) : undefined),
       networkSubtype: failure.networkSubtype,
       httpStatus: failure.httpStatus,
       posixCode: failure.posixCode,

@@ -71,6 +71,26 @@ const BOT_FEATURE_DISABLED_API_CODES: ReadonlySet<number> = new Set([
 const SAFE_POSIX_CODE_RE =
   /^(?:E(?:CONNREFUSED|CONNRESET|TIMEDOUT|NOTFOUND|HOSTUNREACH|NETUNREACH|PIPE|CONNABORTED|AI_[A-Z0-9_]+)|UND_ERR_[A-Z0-9_]+)$/;
 
+const SAFE_HOSTED_PROXY_ERROR_CODES: ReadonlySet<string> = new Set([
+  'upstream_unavailable',
+  'upstream_bad_gateway',
+  'upstream_timeout',
+  'proxy_rate_limited',
+  'proxy_error',
+  'device_flow_unsupported',
+  'denied',
+  'rate_limited',
+  'bad_gateway',
+  'service_unavailable',
+  'gateway_timeout',
+  'timeout',
+  'unavailable',
+  'unauthorized',
+  'forbidden',
+]);
+
+const SAFE_TIMEOUT_DETAIL_RE = /^timeout \(>\d{1,7}ms\)$/;
+
 const TIMEOUT_PATTERN =
   /ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT|ERR_TIMED_OUT|ECONNABORTED|TimeoutError|AbortError|\btimed out\b/i;
 const PROXY_PATTERN =
@@ -86,17 +106,142 @@ const CONNECTION_PATTERN =
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]+/g;
 const MAX_SANITIZED_TEXT_LEN = 160;
 
+const IPV4_OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const IPV4_WITH_OPTIONAL_PORT_RE = new RegExp(
+  `(?<![A-Za-z0-9_.])(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}(?::\\d{1,5})?(?![A-Za-z0-9_]|\\.[A-Za-z0-9_])`,
+  'g',
+);
+const BRACKETED_IPV6_RE =
+  /\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F.:]*(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?/g;
+const BARE_IPV6_RE = new RegExp(
+  '(?<![A-Za-z0-9_:])(?:'
+    + '(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}'
+    + `|(?:[0-9a-fA-F]{1,4}:){6}(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`
+    + `|(?:[0-9a-fA-F]{1,4}:){1,6}:(?:(?:[0-9a-fA-F]{1,4}:){0,5}(?:(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}|[0-9a-fA-F]{1,4}))?`
+    + `|::(?:(?:[0-9a-fA-F]{1,4}:){0,5}(?:(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}|[0-9a-fA-F]{1,4}))?`
+    + ')(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9_]|:[0-9a-fA-F:])',
+  'g',
+);
+const SINGLE_LABEL_HOST_PORT_RE =
+  /(?<![A-Za-z0-9_@.:/-])([a-z][a-z0-9_-]{1,62}):(\d{2,5})(?![A-Za-z0-9_:-]|\.[A-Za-z0-9_-])/gi;
+const NON_HOST_COLON_LABELS: ReadonlySet<string> = new Set([
+  'code', 'errcode', 'status', 'errno', 'http', 'https', 'line', 'col', 'column',
+  'step', 'retry', 'attempt', 'timeout', 'ms', 'pid', 'id', 'uid', 'gid',
+  'version', 'port', 'count', 'index', 'size', 'len', 'length', 'limit',
+  'offset', 'max', 'min', 'ttl', 'expire', 'expires',
+]);
+const BARE_HOSTNAME_TLDS: ReadonlySet<string> = new Set([
+  'com', 'net', 'org', 'io', 'co', 'cn', 'ai', 'app', 'dev', 'cloud', 'edu',
+  'gov', 'info', 'biz', 'me', 'uk', 'de', 'jp', 'sg', 'hk', 'tw', 'us', 'eu',
+  'fr', 'au', 'ca', 'kr', 'in', 'ru', 'br', 'nl', 'ch', 'se', 'xyz', 'top',
+  'site', 'online', 'tech', 'run', 'gg', 'cc', 'tv', 'pro', 'int',
+  'local', 'localhost', 'internal', 'invalid', 'example', 'test', 'corp', 'lan',
+  'home', 'arpa', 'intranet', 'private', 'proxy', 'localdomain', 'svc',
+  'cluster', 'mesh', 'vpc', 'intra', 'office', 'dmz', 'edge', 'prod', 'staging',
+]);
+const BARE_DOTTED_HOST_RE =
+  /(?<![A-Za-z0-9_:/.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})(?![A-Za-z0-9_:-]|\.[A-Za-z0-9_-])/gi;
+const PROXY_NAMED_SINGLE_HOST_RE =
+  /(?<![A-Za-z0-9_.-])((?:[a-z0-9]+[-_])+proxy(?:[-_][a-z0-9]+)*|proxy(?:[-_][a-z0-9]+|\d+))(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
+const NON_HOST_PROXY_KEYS: ReadonlySet<string> = new Set([
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+  'proxy_host', 'proxy-host', 'proxy_server', 'proxy-server',
+  'proxy_addr', 'proxy-addr', 'proxy_url', 'proxy-url',
+  'proxy_port', 'proxy-port', 'proxy_auth', 'proxy-auth',
+  'proxy_connection', 'proxy-connection', 'proxy-authorization',
+  ...SAFE_HOSTED_PROXY_ERROR_CODES,
+]);
+const HOST_KV_RE =
+  /\b(proxy_host|proxy-host|proxy_server|proxy-server|proxy_addr|proxy-addr|http_proxy|https_proxy|all_proxy|no_proxy|hostname|proxy|host|upstream|gateway|endpoint)\s*=\s*("[^"]*"|'[^']*'|[^\s,;)\]}]+)/gi;
+const CONTEXTUAL_HOST_AFTER_RE =
+  /\b(proxy_host|proxy-host|proxy_server|proxy-server|proxy_addr|proxy-addr|proxy|connect(?:ing|ed)?(?:\s+to)?|via|through|tunnel(?:ing)?(?:\s+to)?|upstream|gateway|host|resolve|resolving|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(\s*:\s*|\s+)([a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
+const CONTEXTUAL_HOST_BEFORE_RE =
+  /(?<![A-Za-z0-9_.-])([a-z][a-z0-9_-]{1,62})(\s+(?:unreachable|refused|timed\s+out))\b/gi;
+const NON_HOST_PROSE_WORDS: ReadonlySet<string> = new Set([
+  'feishu', 'lark', 'open', 'api', 'app', 'bot', 'server', 'service', 'platform',
+  'network', 'internet', 'proxy', 'gateway', 'upstream', 'endpoint', 'host',
+  'target', 'remote', 'client', 'socket', 'port', 'tls', 'ssl', 'http', 'https',
+  'dns', 'the', 'a', 'an', 'this', 'that', 'your', 'our', 'my', 'to', 'from',
+  'for', 'with', 'by', 'at', 'in', 'on', 'of', 'due', 'not', 'no', 'is', 'was',
+  'were', 'be', 'failed', 'fail', 'error', 'refused', 'rejected', 'denied',
+  'timeout', 'timed', 'reset', 'closed', 'aborted', 'unreachable', 'unavailable',
+  'required', 'auth', 'authentication', 'authorization', 'connection', 'connect',
+  'connecting', 'tunnel', 'tunneling', 'certificate', 'handshake', 'policy',
+  'security', 'status', 'code', 'invalid', 'unknown', 'unexpected', 'response',
+  'request', 'check', 'retry', 'again', 'and', 'or', 'but',
+  ...SAFE_HOSTED_PROXY_ERROR_CODES,
+]);
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Allowlist machine-readable hosted proxy error codes so arbitrary upstream
+ * `x-botmux-proxy-error` text (including single-label proxy hostnames, bare
+ * FQDNs, and IPs) is never echoed.
+ */
+export function sanitizeHostedProxyErrorCode(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || !SAFE_HOSTED_PROXY_ERROR_CODES.has(normalized)) return undefined;
+  return normalized;
+}
+
+/**
+ * Reduce network failure details to strictly allowlisted tokens (HTTP status,
+ * POSIX code, timeout budget, or allowlisted hosted proxy error code).
+ */
+export function sanitizeLarkNetworkDetail(
+  detail: string | undefined,
+  opts: {
+    networkSubtype?: LarkNetworkFailureSubtype;
+    httpStatus?: number;
+    posixCode?: string;
+    budgetMs?: number;
+  } = {},
+): string | undefined {
+  if (opts.httpStatus !== undefined && isGatewayOrProxyHttpStatus(opts.httpStatus)) {
+    return `HTTP ${opts.httpStatus}`;
+  }
+  if (opts.networkSubtype === 'proxy') {
+    return sanitizeHostedProxyErrorCode(detail) ?? 'proxy_error';
+  }
+  if (opts.posixCode && SAFE_POSIX_CODE_RE.test(opts.posixCode)) {
+    return opts.posixCode;
+  }
+  if (opts.networkSubtype === 'timeout') {
+    if (typeof opts.budgetMs === 'number' && Number.isFinite(opts.budgetMs) && opts.budgetMs > 0) {
+      return `timeout (>${opts.budgetMs}ms)`;
+    }
+    if (typeof detail === 'string' && SAFE_TIMEOUT_DETAIL_RE.test(detail.trim())) {
+      return detail.trim();
+    }
+    return 'timeout';
+  }
+  if (typeof detail === 'string') {
+    const trimmed = detail.trim();
+    if (SAFE_POSIX_CODE_RE.test(trimmed)) return trimmed;
+    const proxyCode = sanitizeHostedProxyErrorCode(trimmed);
+    if (proxyCode) return proxyCode;
+  }
+  if (opts.networkSubtype === 'tls') return 'tls_error';
+  if (opts.networkSubtype === 'dns') return 'dns_error';
+  return undefined;
+}
+
+/**
+ * Network-class HTTP statuses: proxy auth (407), request timeout (408), and
+ * upstream gateway failures (5xx).
+ */
 export function isGatewayOrProxyHttpStatus(status: number | undefined): boolean {
   return status === 407 || status === 408 || (typeof status === 'number' && status >= 500 && status <= 599);
 }
 
 /**
- * Strip secrets, tokens, URLs/proxy addresses, HTML tags, and control characters
- * from diagnostic text before surfacing to users or logs.
+ * Strip secrets, tokens, URLs/proxy addresses, bare hostnames, IPv4/IPv6
+ * literals, HTML tags, and control characters from diagnostic text before
+ * surfacing to users or logs.
  */
 export function sanitizeLarkSetupText(
   raw: string,
@@ -126,9 +271,39 @@ export function sanitizeLarkSetupText(
     .replace(/\bhbt[-_][A-Za-z0-9._-]{6,}\b/g, '[REDACTED]')
     .replace(/\b[tu]-[A-Za-z0-9]{12,}\b/g, '[REDACTED]')
     .replace(/\b(?:https?|socks(?:4a?|5h?)?):\/\/[^\s,;'")\]}>]+/gi, '[REDACTED_URL]')
-    .replace(/\b[^\s:@/]+:[^\s@/]+@[A-Za-z0-9.-]+(?::\d+)?\b/g, '[REDACTED_HOST]')
-    .replace(/\b(?:[a-z0-9-]+\.)+[a-z]{2,24}:\d{2,5}\b/gi, '[REDACTED_HOST]')
-    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, '[REDACTED_ADDR]')
+    .replace(/\b[^\s:@/]+:[^\s@/]+@(?:\[[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?\]|[A-Za-z0-9.-]+)(?::\d+)?(?![A-Za-z0-9_.-])/g, '[REDACTED_HOST]')
+    .replace(BRACKETED_IPV6_RE, '[REDACTED_ADDR]')
+    .replace(BARE_IPV6_RE, '[REDACTED_ADDR]')
+    .replace(IPV4_WITH_OPTIONAL_PORT_RE, '[REDACTED_ADDR]')
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}:\d{1,5}\b/gi, '[REDACTED_HOST]')
+    .replace(SINGLE_LABEL_HOST_PORT_RE, (full, host: string, port: string) => {
+      const portNum = Number(port);
+      if (portNum < 1 || portNum > 65535 || NON_HOST_COLON_LABELS.has(host.toLowerCase())) {
+        return full;
+      }
+      return '[REDACTED_HOST]';
+    })
+    .replace(HOST_KV_RE, '$1=[REDACTED_HOST]')
+    .replace(BARE_DOTTED_HOST_RE, (full, host: string) => {
+      const lower = host.toLowerCase();
+      const tld = lower.slice(lower.lastIndexOf('.') + 1);
+      if (BARE_HOSTNAME_TLDS.has(tld) || lower.includes('-')) {
+        return '[REDACTED_HOST]';
+      }
+      return full;
+    })
+    .replace(PROXY_NAMED_SINGLE_HOST_RE, (full, token: string) => (
+      NON_HOST_PROXY_KEYS.has(token.toLowerCase()) ? full : '[REDACTED_HOST]'
+    ))
+    .replace(CONTEXTUAL_HOST_AFTER_RE, (full, prefix: string, sep: string, candidate: string) => {
+      if (NON_HOST_PROSE_WORDS.has(candidate.toLowerCase())) return full;
+      return `${prefix}${sep}[REDACTED_HOST]`;
+    })
+    .replace(CONTEXTUAL_HOST_BEFORE_RE, (full, candidate: string, suffix: string) => {
+      if (NON_HOST_PROSE_WORDS.has(candidate.toLowerCase())) return full;
+      return `[REDACTED_HOST]${suffix}`;
+    })
+    .replace(/\blocalhost\b/gi, '[REDACTED_HOST]')
     .replace(/<[^>]{1,120}>/g, ' ')
     .replace(CONTROL_CHAR_RE, ' ')
     .replace(/\s+/g, ' ')
@@ -207,11 +382,15 @@ export function classifyLarkNetworkError(
   const signals = extractErrorSignals(err, opts.httpStatus);
   const { combined, httpStatus, posixCode } = signals;
 
-  if (opts.isAbort || TIMEOUT_PATTERN.test(combined)) {
+  if (opts.isAbort || httpStatus === 408 || TIMEOUT_PATTERN.test(combined)) {
+    const fromHttp408 = httpStatus === 408 && !opts.isAbort;
     return {
       subtype: 'timeout',
+      ...(httpStatus === 408 ? { httpStatus: 408 } : {}),
       ...(posixCode ? { posixCode } : {}),
-      detail: opts.budgetMs ? `timeout (>${opts.budgetMs}ms)` : (posixCode ?? 'timeout'),
+      detail: fromHttp408
+        ? 'HTTP 408'
+        : (opts.budgetMs ? `timeout (>${opts.budgetMs}ms)` : (posixCode ?? 'timeout')),
     };
   }
   if (httpStatus === 407 || PROXY_PATTERN.test(combined)) {
@@ -229,13 +408,6 @@ export function classifyLarkNetworkError(
       subtype: 'dns',
       ...(posixCode ? { posixCode } : {}),
       detail: posixCode ?? 'dns_error',
-    };
-  }
-  if (httpStatus === 408) {
-    return {
-      subtype: 'timeout',
-      httpStatus,
-      detail: `HTTP ${httpStatus}`,
     };
   }
   if (typeof httpStatus === 'number' && httpStatus >= 500 && httpStatus <= 599) {
@@ -437,6 +609,14 @@ export function classifyLarkApiFailureBody(
       apiCode,
       detail: cleanMsg ? `${cleanMsg} (code=${apiCode})` : `code=${apiCode}`,
     };
+  } else if (httpStatus === 408) {
+    info = {
+      kind: 'network',
+      brand,
+      networkSubtype: 'timeout',
+      httpStatus: 408,
+      detail: 'HTTP 408',
+    };
   } else if (apiCode !== undefined && apiCode !== 0) {
     info = {
       kind: 'api_refused',
@@ -445,11 +625,7 @@ export function classifyLarkApiFailureBody(
       detail: cleanMsg ? `${cleanMsg} (code=${apiCode})` : `code=${apiCode}`,
     };
   } else if (isGatewayOrProxyHttpStatus(httpStatus)) {
-    const networkSubtype: LarkNetworkFailureSubtype = httpStatus === 407
-      ? 'proxy'
-      : httpStatus === 408
-        ? 'timeout'
-        : 'gateway';
+    const networkSubtype: LarkNetworkFailureSubtype = httpStatus === 407 ? 'proxy' : 'gateway';
     info = {
       kind: 'network',
       brand,
