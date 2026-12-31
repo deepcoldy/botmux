@@ -254,7 +254,7 @@ function writeDeliveryState(dataDir: string, larkAppId: string, data: FileShape,
   try {
     writeFile(dataDir, larkAppId, data);
   } catch (error) {
-    if (!isDefaultChatWatch(watch)) throw error;
+    if (!watch.autoSubRollbackId && !isDefaultChatWatch(watch)) throw error;
     writeFile(dataDir, larkAppId, data);
   }
 }
@@ -315,7 +315,9 @@ export function settleDocAutoSubscription(
   if (current?.autoSubRollbackId !== sub.autoSubRollbackId) return;
   if (action === 'confirm') delete current.autoSubRollbackId;
   else delete data[sub.fileToken];
-  writeDeliveryState(dataDir, larkAppId, data, current);
+  // The original registration retains its ID even after confirmation has
+  // removed it from the snapshot being written.
+  writeDeliveryState(dataDir, larkAppId, data, sub);
 }
 
 /**
