@@ -135,6 +135,8 @@ import {
   streamCardLabel,
 } from '../src/core/worker-pool.js';
 import { beginDelivery } from '../src/core/message-delivery.js';
+import { attestSessionProcessLoopbackPeer } from '../src/core/current-actor-attestation.js';
+import { logger } from '../src/utils/logger.js';
 import { createWorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/core/workflow-node-daemon.js';
 import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding, revokeWorkflowHandoff } from '../src/core/workflow-handoff-binding.js';
 import { updateSession } from '../src/services/session-store.js';
@@ -1442,6 +1444,28 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.ds.replyExecutionStarts?.get(key)).toMatchObject({ startedAtMs: 1_000_000 });
     h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: wakeTurn, status: 'completed' });
     await vi.waitFor(() => expect(h.ds.replyExecutionStarts?.get(key)).toMatchObject({ completed: true }));
+  });
+
+  it('names a CLI attestation without a start time in the log; it is no process root', () => {
+    const h = setup('p2p', 'claude-code');
+    h.worker.pid = process.pid;
+    const warn = vi.spyOn(logger, 'warn');
+    const refusal = (): string | undefined => {
+      let why: string | undefined;
+      attestSessionProcessLoopbackPeer({ sessionId: 'sid-notice', peer: { pid: 1, procStart: '1' },
+        findSession: () => h.ds, onRefusal: reason => { why = reason; } });
+      return why;
+    };
+    const attest = (cli: object) => h.worker.emit('message',
+      { type: 'local_process_attestation', backendType: 'tmux', cliSpawnGeneration: 1, ...cli });
+    try {
+      attest({ cliPid: 777, cliProcStart: '1.000001' });
+      expect(refusal()).toContain('cli pid 777 start mismatch');
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('without its start time'));
+      attest({ cliPid: 888 });
+      expect(refusal()).toBe('no complete cli or engine attestation');
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('names pid 888 without its start time (previous pid 777)'));
+    } finally { warn.mockRestore(); }
   });
 
   it('turn_terminal stops future alerts even without a final IM reply', async () => {
