@@ -150,6 +150,35 @@ function readCpuTimes() {
   return constrainCpuTimes({ idle, total, cpus: visible }, quota);
 }
 
+/**
+ * How many CPUs this process can really use: its affinity, cut down to the cgroup quota.
+ * An unknown quota (`undefined`) counts as none, so nothing that needs spare CPUs starts.
+ */
+export function usableCpuCount(visible, quota) {
+  if (quota === undefined) return 0;
+  return quota === null ? visible : Math.min(visible, quota);
+}
+
+/**
+ * Extra lanes this machine may open at all.
+ *
+ * Idle time alone is not enough on a small runner. With extra lanes, 5 of 14 shards on
+ * 8-CPU slots failed, in assorted files, against 1 of 114 with a fixed count; on 16-CPU
+ * slots none of 26 did. Below the limit the pool is exactly the fixed one.
+ */
+export const MIN_CPUS_FOR_EXTRA_LANES = 12;
+export function extraLanesFor(usableCpus, lanes) {
+  return usableCpus >= MIN_CPUS_FOR_EXTRA_LANES ? lanes : 0;
+}
+
+/** {@link usableCpuCount} of the running process. */
+export function readUsableCpuCount() {
+  let visible = cpus().length;
+  if (process.platform !== 'linux') return visible;
+  try { visible = parseAllowedCpus(readFileSync('/proc/self/status', 'utf8'))?.size ?? visible; } catch { /* keep all */ }
+  try { return usableCpuCount(visible, readCpuQuota()); } catch { return 0; }
+}
+
 const pause = ms => new Promise(done => { setTimeout(done, ms); });
 
 /**

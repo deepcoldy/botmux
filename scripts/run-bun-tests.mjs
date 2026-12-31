@@ -46,7 +46,7 @@ import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { resolveTmuxBinary, reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
 import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, loadBunShardTimings, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
-import { createLaneController } from './bun-test-lanes.mjs';
+import { createLaneController, extraLanesFor, readUsableCpuCount } from './bun-test-lanes.mjs';
 import { createDurationWeigher } from './duration-shards.mjs';
 import {
   allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFilesByDuration,
@@ -637,11 +637,13 @@ const concurrency = hasOwnConcurrency
   : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
 // Lanes on top of `concurrency`, open only while the CPUs are measurably idle
 // (bun-test-lanes.mjs). An explicit concurrency is an exact number: no extra lanes.
-const EXTRA_LANES = { extraLanes: hasOwnConcurrency ? 0 : 6, openAt: 0.25, closeAt: 0.07 };
+// Small runners never get any: see extraLanesFor.
+const usableCpus = hasOwnConcurrency ? 0 : readUsableCpuCount();
+const EXTRA_LANES = { extraLanes: extraLanesFor(usableCpus, 6), openAt: 0.25, closeAt: 0.07 };
 // The serial-after files used 0.38 of a CPU on average, one at a time, for a quarter of
 // every shard. What broke them was a herd of cold starts on a saturated runner: they may
 // overlap each other, but only while well over half of the machine is idle.
-const SERIAL_AFTER_EXTRA_LANES = { extraLanes: hasOwnConcurrency ? 0 : 2, openAt: 0.6, closeAt: 0.3 };
+const SERIAL_AFTER_EXTRA_LANES = { extraLanes: extraLanesFor(usableCpus, 2), openAt: 0.6, closeAt: 0.3 };
 
 let targetSelectionSkipped = [];
 let runnable;
