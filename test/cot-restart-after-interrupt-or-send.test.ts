@@ -32,12 +32,27 @@ const makeDs = (over: any = {}): any => ({
 });
 
 let cotSeq = 0;
+let gate: { marker: string; resolve: () => void; promise: Promise<void> } | null = null;
+function armGate(marker: string): void {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => { resolve = r; });
+  gate = { marker, resolve, promise };
+}
+function releaseGate(): void {
+  const current = gate;
+  gate = null;
+  current?.resolve();
+}
 beforeEach(() => {
   cotSeq = 0;
+  gate = null;
   request.mockReset().mockImplementation(async (req: any) => {
     if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
       cotSeq += 1;
       return { code: 0, data: { cot_id: `cot_${cotSeq}`, message_id: `om_cot_${cotSeq}` } };
+    }
+    if (req.method === 'PUT' && gate && JSON.stringify(req.data?.events ?? []).includes(gate.marker)) {
+      await gate.promise;
     }
     return { code: 0, data: {} };
   });
@@ -166,5 +181,38 @@ describe('CoT restart after same-topic interruption or multi-file send', () => {
 
     expect(createdCotIds()).toEqual(['cot_1', 'cot_2']);
     expect(putEventsFor('cot_2').some(e => e.type === 'TEXT_MESSAGE_CONTENT' && e.content.delta.includes('new turn work'))).toBe(true);
+  });
+
+  it('does not replay a batch whose append is in flight when rotation lands mid-PUT', async () => {
+    const ds = makeDs();
+    const e1: any = { kind: 'text', text: '第一批内容' };
+    const e2: any = { kind: 'text', text: '在途批次内容' };
+    const e3: any = { kind: 'text', text: '中断之后的新内容' };
+
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn6', entries: [e1] });
+    await flush();
+
+    // The next cumulative batch is blocked inside its PUT until released.
+    armGate('在途批次内容');
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn6', entries: [e1, e2] });
+    await flush(5);
+    expect(gate).not.toBeNull();
+
+    // A same-topic message interrupts while that append is in flight.
+    expect(rotateCotMessageForInterruption(ds, { turnId: 'om_turn6', reason: 'same_topic_message' })).toBe(true);
+    releaseGate();
+    await flush(30);
+
+    // The next snapshot adds genuinely new e3; bubble #2 must start at e3 and
+    // must not replay e2, which was already appended to bubble #1.
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn6', entries: [e1, e2, e3] });
+    await flush(30);
+
+    expect(createdCotIds()).toEqual(['cot_1', 'cot_2']);
+    const cot2Text = putEventsFor('cot_2')
+      .filter(e => e.type === 'TEXT_MESSAGE_CONTENT')
+      .map(e => e.content.delta);
+    expect(cot2Text.some(delta => delta.includes('在途批次内容'))).toBe(false);
+    expect(cot2Text.some(delta => delta.includes('中断之后的新内容'))).toBe(true);
   });
 });

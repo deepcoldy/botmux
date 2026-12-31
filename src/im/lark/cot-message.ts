@@ -361,8 +361,12 @@ export function rotateCotMessageForInterruption(
     counts.delete(oldest);
   }
 
-  const watermark = state.sentCount;
-  const nextOffset = (state.nodeOffset ?? 0) + Math.max(state.reservedCount ?? 0, state.sentCount);
+  // `reservedCount` is the frontier of the batch whose append is in flight
+  // (set synchronously before the await). Rotation can land while that PUT is
+  // still pending, so the watermark must include it; otherwise the next
+  // cumulative snapshot replays that batch into the lazily created bubble #2.
+  const watermark = Math.max(state.sentCount, state.reservedCount ?? 0);
+  const nextOffset = (state.nodeOffset ?? 0) + watermark;
   pendingCotRotations.set(ds, {
     turnKey: state.turnKey,
     turnId: state.turnId,
