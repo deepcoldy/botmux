@@ -280,16 +280,17 @@ describe('daemon close barrier used by botmux delete', () => {
     }
   });
 
-  it('keeps a document watch when one comment-thread session closes', async () => {
+  it.each(['comment thread', 'default group'])('keeps a document watch when its %s session closes', async kind => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-doc-thread-close-'));
     tempDirs.push(dataDir);
     const previousDataDir = config.session.dataDir;
     config.session.dataDir = dataDir;
     sessionStore.init('app-doc-thread-close');
     const fileToken = 'doc-thread-close';
-    const watchAnchor = docSubsStore.docWatchAnchor(fileToken);
+    const watchAnchor = kind === 'default group' ? 'oc_doc_group' : docSubsStore.docWatchAnchor(fileToken);
     docSubsStore.putDocSubscription(dataDir, 'app-doc-thread-close', {
       fileToken,
+      routeKind: kind === 'default group' ? 'default-chat' : undefined,
       fileType: 'docx',
       sessionAnchor: watchAnchor,
       scope: 'chat',
@@ -301,11 +302,18 @@ describe('daemon close barrier used by botmux delete', () => {
     const unsubscribe = vi.spyOn(docComment, 'unsubscribeDocFile');
 
     try {
-      const commentAnchor = docSubsStore.docCommentThreadAnchor(fileToken, 'comment-1');
+      const commentAnchor = kind === 'default group' ? watchAnchor : docSubsStore.docCommentThreadAnchor(fileToken, 'comment-1');
       const session = sessionStore.createSession(commentAnchor, commentAnchor, 'doc comment thread', 'group');
       session.larkAppId = 'app-doc-thread-close';
       session.scope = 'chat';
       sessionStore.updateSession(session);
+      const watch = docSubsStore.getDocSubscription(dataDir, session.larkAppId, fileToken)!;
+      docSubsStore.putDocSubscription(dataDir, session.larkAppId, {
+        ...watch, routeKind: undefined, fileToken: 'explicit', sessionAnchor: commentAnchor, chatId: commentAnchor, sessionId: session.sessionId,
+      });
+      docSubsStore.putDocSubscription(dataDir, session.larkAppId, {
+        ...watch, routeKind: undefined, fileToken: 'legacy', sessionAnchor: commentAnchor, chatId: commentAnchor,
+      });
       const ds = {
         session,
         worker: null,
@@ -325,6 +333,8 @@ describe('daemon close barrier used by botmux delete', () => {
 
       await expect(workerPool.closeSession(session.sessionId)).resolves.toMatchObject({ ok: true });
 
+      expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', 'explicit')).toBeNull();
+      expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', 'legacy')).toBeNull();
       expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', fileToken)).toMatchObject({
         sessionAnchor: watchAnchor,
         managedBy: 'watch-comment',

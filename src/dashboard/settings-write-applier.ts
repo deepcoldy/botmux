@@ -435,8 +435,9 @@ export type ApplySettingsWriteError =
   | `personalSubstitute_${string}`
   | 'invalid_personalSubstitute'
   | 'invalid_personalSubstitute_dmReplyMode'
-  | 'invalid_personalSubstitute_progressReminderSec'
   | 'invalid_personalSubstitute_replyFormat'
+  | 'invalid_personalSubstitute_nativeP2pReactionEmoji'
+  | 'invalid_personalSubstitute_nativeP2pDoneReactionEmoji'
   | 'personalSubstitute_self_chat_signature_required'
   | 'personalSubstitute_unprefixed_internal_required'
   | 'invalid_codexNotifier_enabled'
@@ -1127,7 +1128,6 @@ export async function applySettingsWrite(
     delete incoming.effectiveGuestToolPolicy;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
-    if (incoming.progressReminderSec === null) return { ok: false, error: 'invalid_personalSubstitute_progressReminderSec' };
     if (incoming.replyFormat === null) return { ok: false, error: 'invalid_personalSubstitute_replyFormat' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
     // latest raw block in the write lock. Unknown keys from the REQUEST are
@@ -1178,8 +1178,7 @@ export async function applySettingsWrite(
         // Managed activation generations are restored/advanced above from the
         // latest locked block. A form null is not authority to reset cursors.
         if (key === 'nativeP2pEpoch' || key === 'nativeGroupEpoch') continue;
-        if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
-            || key === 'customPrompt') && value === '')) {
+        if (value === null || (key === 'customPrompt' && value === '')) {
           delete merged[key];
         }
       }

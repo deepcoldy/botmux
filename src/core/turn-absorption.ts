@@ -7,6 +7,7 @@
  * pulling in the reply-target/session-store module graph. The coverage and
  * folding verdicts below add reply-destination and ledger evidence on top.
  */
+import type { CodexAppDeliverySink } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { isHttpVirtualSession } from './types.js';
 import { parseReplyMessageTarget } from './reply-message.js';
@@ -66,6 +67,7 @@ type ChatDestinationDs = Pick<
   | 'pendingWaitPromises'
   | 'asyncTriggerResults'
   | 'settledHttpTerminalTurns'
+  | 'suppressedFinalOutputTurns'
   | 'acceptedInputTurns'
   | 'settledInputTurns'
 > & { chatId?: string };
@@ -76,17 +78,226 @@ type TurnDestinationEvidence =
   | { kind: 'evicted' }
   | { kind: 'absent' };
 
-function isProgramOnlySinkTurn(ds: ChatDestinationDs, turnId: string): boolean {
-  // Mirrors the HTTP/wait/async/duty exclusions in the final-output path and
-  // `isTurnOutcomeExcluded`: these turns' output is resolved to a program caller
-  // or private guidance record, never posted to the bound public Lark chat. Duty
-  // turns are identified by stable id even after their waiter timed out or the
-  // daemon restarted (only durable late-guidance records remain).
-  return isDutyTurn(turnId)
-    || isDutyOwnerTurn(turnId)
-    || !!ds.pendingWaitPromises?.has(turnId)
-    || !!ds.asyncTriggerResults?.has(turnId)
-    || !!ds.settledHttpTerminalTurns?.has(turnId);
+type LedgerEntry = NonNullable<DaemonSession['session']['codexAppDispatchLedger']>[number];
+type ReplyContext = NonNullable<DaemonSession['session']['turnReplyContexts']>[string];
+type DeliverySinkHistory = NonNullable<ReplyContext['deliverySinkByAttempt']>;
+
+const TURN_LEVEL_SINK_KEY = 'turn';
+const LEGACY_ATTEMPT_SINK_KEY = 'legacy';
+
+function sinkKey(dispatchAttempt: number | undefined): string {
+  return dispatchAttempt === undefined ? LEGACY_ATTEMPT_SINK_KEY : String(dispatchAttempt);
+}
+
+interface SinkHistoryState {
+  history: DeliverySinkHistory;
+  order: string[];
+}
+
+function sinkHistoryState(
+  turnId: string,
+  context: ReplyContext,
+  previousLedger?: readonly LedgerEntry[],
+): SinkHistoryState {
+  const history: DeliverySinkHistory = { ...(context.deliverySinkByAttempt ?? {}) };
+  let summaryKey: string | undefined;
+  if (context.deliverySink) {
+    summaryKey = context.deliverySinkAttempt !== undefined
+      ? sinkKey(context.deliverySinkAttempt)
+      : context.deliverySinkOrder?.at(-1)
+        ?? (previousLedger?.some(entry => entry.turnId === turnId && entry.dispatchAttempt === undefined)
+          ? LEGACY_ATTEMPT_SINK_KEY
+          : TURN_LEVEL_SINK_KEY);
+    history[summaryKey] ??= context.deliverySink;
+  }
+  const order = [...(context.deliverySinkOrder ?? [])];
+  for (const key of Object.keys(history).sort((a, b) => sinkHistoryOrder(a) - sinkHistoryOrder(b))) {
+    if (!order.includes(key)) order.push(key);
+  }
+  if (summaryKey && history[summaryKey]) {
+    const index = order.indexOf(summaryKey);
+    if (index >= 0) order.splice(index, 1);
+    order.push(summaryKey);
+  }
+  return { history, order };
+}
+
+function sinkHistoryOrder(key: string): number {
+  if (key === TURN_LEVEL_SINK_KEY) return -2;
+  if (key === LEGACY_ATTEMPT_SINK_KEY) return -1;
+  const attempt = Number(key);
+  return Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : -3;
+}
+
+function normalizedSinkOrder(history: DeliverySinkHistory, order: readonly string[]): string[] {
+  const normalized = [...new Set(order.filter(key => history[key] !== undefined))];
+  for (const key of Object.keys(history).sort((a, b) => sinkHistoryOrder(a) - sinkHistoryOrder(b))) {
+    if (!normalized.includes(key)) normalized.push(key);
+  }
+  return normalized;
+}
+
+function latestSinkInHistory(
+  history: DeliverySinkHistory,
+  order: readonly string[],
+): { sink: CodexAppDeliverySink; attempt?: number } | undefined {
+  const key = normalizedSinkOrder(history, order).at(-1);
+  if (!key) return undefined;
+  const attempt = sinkHistoryOrder(key) >= 0 ? Number(key) : undefined;
+  return { sink: history[key]!, ...(attempt !== undefined ? { attempt } : {}) };
+}
+
+function applySinkHistory(context: ReplyContext, state: SinkHistoryState): void {
+  const latest = latestSinkInHistory(state.history, state.order);
+  if (!latest) {
+    delete context.deliverySinkByAttempt;
+    delete context.deliverySinkOrder;
+    delete context.deliverySink;
+    delete context.deliverySinkAttempt;
+    return;
+  }
+  context.deliverySinkByAttempt = state.history;
+  context.deliverySinkOrder = normalizedSinkOrder(state.history, state.order);
+  context.deliverySink = latest.sink;
+  if (latest.attempt === undefined) delete context.deliverySinkAttempt;
+  else context.deliverySinkAttempt = latest.attempt;
+}
+
+export interface TurnDeliverySinkSnapshot {
+  deliverySink?: CodexAppDeliverySink;
+  deliverySinkAttempt?: number;
+  deliverySinkByAttempt?: DeliverySinkHistory;
+  deliverySinkOrder?: string[];
+}
+
+export function snapshotTurnDeliverySink(ds: ChatDestinationDs, turnId: string): TurnDeliverySinkSnapshot {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  return {
+    ...(context?.deliverySink !== undefined ? { deliverySink: context.deliverySink } : {}),
+    ...(context?.deliverySinkAttempt !== undefined ? { deliverySinkAttempt: context.deliverySinkAttempt } : {}),
+    ...(context?.deliverySinkByAttempt !== undefined
+      ? { deliverySinkByAttempt: { ...context.deliverySinkByAttempt } }
+      : {}),
+    ...(context?.deliverySinkOrder !== undefined
+      ? { deliverySinkOrder: [...context.deliverySinkOrder] }
+      : {}),
+  };
+}
+
+export function restoreTurnDeliverySink(
+  ds: ChatDestinationDs,
+  turnId: string,
+  snapshot: TurnDeliverySinkSnapshot,
+): void {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (!context) return;
+  delete context.deliverySink;
+  delete context.deliverySinkAttempt;
+  delete context.deliverySinkByAttempt;
+  delete context.deliverySinkOrder;
+  if (snapshot.deliverySink !== undefined) context.deliverySink = snapshot.deliverySink;
+  if (snapshot.deliverySinkAttempt !== undefined) context.deliverySinkAttempt = snapshot.deliverySinkAttempt;
+  if (snapshot.deliverySinkByAttempt !== undefined) {
+    context.deliverySinkByAttempt = { ...snapshot.deliverySinkByAttempt };
+  }
+  if (snapshot.deliverySinkOrder !== undefined) {
+    context.deliverySinkOrder = [...snapshot.deliverySinkOrder];
+  }
+}
+
+export function resolveTurnDeliverySink(
+  ds: ChatDestinationDs,
+  turnId: string,
+  dispatchAttempt?: number,
+): CodexAppDeliverySink | 'unknown' {
+  const armedThrough = dispatchAttempt !== undefined
+    ? ds.suppressedFinalOutputTurns?.get(turnId)
+    : undefined;
+  if (armedThrough !== undefined && dispatchAttempt! <= armedThrough) return 'suppressed';
+
+  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return 'http_wait';
+  if (ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
+  if (ds.asyncTriggerResults?.has(turnId)) return 'http_async';
+  if (ds.settledHttpTerminalTurns?.has(turnId)) return 'http_wait';
+
+  const entries = ds.session.codexAppDispatchLedger?.filter(entry => entry.turnId === turnId) ?? [];
+  let ledgerEntry: LedgerEntry | undefined;
+  if (dispatchAttempt !== undefined) {
+    ledgerEntry = entries.find(entry => entry.dispatchAttempt === dispatchAttempt);
+  } else if (entries.length > 0) {
+    // Ledger order is acceptance order. An attempt-less accept may legitimately
+    // follow a numeric attempt, so attempt numbers alone cannot order recency.
+    ledgerEntry = entries.at(-1);
+  }
+  if (ledgerEntry) return ledgerEntry.deliverySink ?? 'lark';
+
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (dispatchAttempt !== undefined) {
+    const history = context?.deliverySinkByAttempt;
+    const historicalSink = history?.[sinkKey(dispatchAttempt)];
+    if (historicalSink) return historicalSink;
+    if (history && Object.keys(history).length > 0) return 'unknown';
+    if (context?.deliverySink && (context.deliverySinkAttempt === undefined
+      || context.deliverySinkAttempt === dispatchAttempt)) {
+      return context.deliverySink;
+    }
+    return 'unknown';
+  }
+  if (context?.deliverySinkByAttempt) {
+    const state = sinkHistoryState(turnId, context);
+    const latest = latestSinkInHistory(state.history, state.order);
+    if (latest) return latest.sink;
+  }
+  return context?.deliverySink ?? 'unknown';
+}
+
+export function isProgramOnlySinkTurn(
+  ds: ChatDestinationDs,
+  turnId: string,
+  dispatchAttempt?: number,
+): boolean {
+  const sink = resolveTurnDeliverySink(ds, turnId, dispatchAttempt);
+  return sink !== 'lark' && sink !== 'unknown';
+}
+
+/** Record one accepted attempt without discarding older durable evidence. */
+export function recordTurnDeliverySink(
+  ds: ChatDestinationDs,
+  turnId: string,
+  sink: CodexAppDeliverySink,
+  dispatchAttempt?: number,
+): void {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (!context) return;
+  const state = sinkHistoryState(turnId, context);
+  const key = sinkKey(dispatchAttempt);
+  state.history[key] = sink;
+  state.order = [...state.order.filter(candidate => candidate !== key), key];
+  applySinkHistory(context, state);
+}
+
+/** Reconcile history with the remaining ledger after cancellation. The rollback
+ * identity is an object so an attempt-less legacy dispatch can be removed too. */
+export function syncTurnDeliverySinkFromLedger(
+  ds: ChatDestinationDs,
+  turnId: string,
+  rollback?: { dispatchAttempt?: number; previousLedger?: readonly LedgerEntry[] },
+): void {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (!context) return;
+  const state = sinkHistoryState(turnId, context, rollback?.previousLedger);
+  if (rollback) {
+    const key = sinkKey(rollback.dispatchAttempt);
+    delete state.history[key];
+    state.order = state.order.filter(candidate => candidate !== key);
+  }
+  const entries = ds.session.codexAppDispatchLedger?.filter(entry => entry.turnId === turnId) ?? [];
+  for (const entry of entries) {
+    const key = sinkKey(entry.dispatchAttempt);
+    state.history[key] = entry.deliverySink ?? 'lark';
+    state.order = [...state.order.filter(candidate => candidate !== key), key];
+  }
+  applySinkHistory(context, state);
 }
 
 /** Positive admission/settlement evidence for the current worker generation.
@@ -135,14 +346,29 @@ export function sameChatReplyDestination(
   ds: ChatDestinationDs,
   hostTurnId: string,
   memberTurnId: string,
+  options: { hostDispatchAttempt?: number; memberDispatchAttempt?: number } = {},
 ): boolean {
   if (ds.scope === 'thread') return true;
   if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
-  const hostProgramOnly = isProgramOnlySinkTurn(ds, hostTurnId);
-  const memberProgramOnly = isProgramOnlySinkTurn(ds, memberTurnId);
-  // A program-only HTTP turn addresses the caller, not the public group; it
-  // can never be the successor destination for a public IM turn (or vice versa).
-  if (hostProgramOnly !== memberProgramOnly) return false;
+  const hostSink = resolveTurnDeliverySink(ds, hostTurnId, options.hostDispatchAttempt);
+  const memberSink = resolveTurnDeliverySink(ds, memberTurnId, options.memberDispatchAttempt);
+  const sinkCompatible = (a: CodexAppDeliverySink | 'unknown', b: CodexAppDeliverySink | 'unknown'): boolean => {
+    if (a === b) return true;
+    // Unknown may be a legacy public turn, so it remains compatible only with
+    // another unknown/public sink — never with a proven non-Lark consumer.
+    if (a === 'unknown') return b === 'lark';
+    if (b === 'unknown') return a === 'lark';
+    return false;
+  };
+  // An explicitly selected attempt must have exact evidence. A newer summary or
+  // a different attempt's ledger entry must never stand in for it.
+  if ((options.hostDispatchAttempt !== undefined && hostSink === 'unknown')
+    || (options.memberDispatchAttempt !== undefined && memberSink === 'unknown')) {
+    return false;
+  }
+  if (!sinkCompatible(hostSink, memberSink)) return false;
+  const hostProgramOnly = hostSink !== 'lark' && hostSink !== 'unknown';
+  const memberProgramOnly = memberSink !== 'lark' && memberSink !== 'unknown';
   const host = resolveTurnDestination(ds, hostTurnId);
   const member = resolveTurnDestination(ds, memberTurnId);
   if (host.kind === 'invalid' || member.kind === 'invalid') return false;

@@ -258,6 +258,10 @@ export const messages: Record<string, string> = {
   'idle_compact.notice.refused_busy': '⏲️ Session idle for {minutes} min, but in {attempts} attempt(s) the CLI was never idle enough to type into (other input going in, restarting or not ready yet), so auto-compact was skipped this time.',
   'idle_compact.notice.refused_unknown': '⏲️ Session idle for {minutes} min, but the CLI did not accept the automatic /compact (it could not confirm the input box was safe to type into), so nothing was compacted this time.',
   'idle_compact.notice.interrupted': '⏲️ Session idle for {minutes} min, but the automatic /compact was interrupted (cancelled or failed), so nothing was compacted this time.',
+  'compact_status.card.title': '🗜️ Compacting context',
+  'compact_status.card.compacting': 'Compacting the conversation context… this message updates itself when it finishes. If it does not update, the compaction was interrupted.',
+  'compact_status.card.completed': '✅ Context compaction finished.',
+  'compact_status.card.interrupted': '⚠️ The compaction did not finish (interrupted or timed out). The session is still usable.',
   'help.idlecompact': '/idlecompact [on|off|minutes] - Idle auto-compact for this session: send /compact after N idle minutes (default 55, 1–59); no argument shows status (Claude Code / Codex on tmux only)',
   'cmd.idlecompact.status_on': '⏲️ Idle auto-compact: on (/compact after {minutes} idle min; skipped below {min}k context tokens). `/idlecompact off` to turn off.',
   'cmd.idlecompact.status_off': '⏲️ Idle auto-compact: off. `/idlecompact on` to enable (default {minutes} idle min), or `/idlecompact <minutes>` for 1–59 min.',
@@ -329,6 +333,16 @@ export const messages: Record<string, string> = {
   'card.status.idle_silent': '✓ Turn ended (AI determined no reply was needed) · Awaiting input',
   'card.status.idle_failed': 'Failed',
   'card.status.idle_completed': '✓ Turn ended · Awaiting input',
+  'card.status.idle_owner_delivered': '✓ Replied as the owner',
+  'card.status.idle_owner_delivery_failed': 'Owner reply failed: {reason}',
+  'card.substitute_owner.source_p2p': 'DM · {name}',
+  'card.substitute_owner.source_group': 'Group · {chat} ({sender})',
+  'card.substitute_owner.unknown_peer': 'unknown sender',
+  'card.substitute_owner.unknown_chat': 'unnamed group',
+  'card.substitute_owner.no_question_summary': 'no text question summary',
+  'card.substitute_owner.question': 'Question: {question}',
+  'card.substitute_owner.denied': 'Only the AI Twin owner may operate this card, or the card has expired',
+  'card.action.owner_terminal_link': 'Only this turn’s owner can open the Web terminal. The link contains no terminal access token.',
   'card.status.background_wait': '⏳ Main turn ended · background tasks running ({count})',
   'card.status.scheduled_timer_wait': '⏳ Waiting on timer ({count}) · input ready',
   'card.status.recovery_wait': '⏳ Upstream unavailable · auto-continuing at {at}',
@@ -719,6 +733,7 @@ export const messages: Record<string, string> = {
   'card.quote.toast_no_session': 'No active session here to read the topic into.',
   'card.quote.toast_empty_topic': 'That topic has no readable text messages.',
   'card.quote.toast_busy': 'The session is still working on the previous message; try again once it is idle.',
+  'card.quote.toast_already_submitted': 'This instruction has already been submitted.',
   // Promise only what the code checks: this branch fires when no chatId could
   // be resolved. A p2p chat HAS a real chatId, so it never lands here — a DM
   // simply has no 话题 and falls through to card.quote.empty. The former
@@ -729,6 +744,7 @@ export const messages: Record<string, string> = {
   // Used when the FETCH itself hit the cap: the real total is unavailable, so
   // never print a number derived from the fetch limit.
   'cmd.quote.injected_truncated_unknown': '📖 Read topic "{title}" into this session: it has more than {count} messages; only the latest {count} were included (the number of older ones is unknown).',
+  'cmd.quote.injected_partial': '📖 Read the latest {count} already-fetched messages from topic "{title}" into this session (an older page failed to load, so earlier history has a gap; run /quote again later to retry).',
 
   // ─── /relay picker card (pull mode) ─────────────────────────────────────
   'card.relay.title': '📋 Pick a session to relay into this chat',
@@ -958,9 +974,6 @@ export const messages: Record<string, string> = {
   'cmd.substitute.blocked': '⚠️ This group is on the substitute block-list in the bot configuration; substitute never fires here and /substitute on cannot enable it.',
   'cmd.substitute.owner_only': '⚠️ Only owner/allowedUsers can change substitute mode.',
   'cmd.substitute.usage': 'Usage: @me /substitute status | on | off',
-  'cmd.personalSubstitute.owner_only': '⚠️ Only the configured personal-substitute owner can pause or resume owner-identity replies.',
-  'cmd.personalSubstitute.paused': '⏸️ Personal owner-identity replies are paused in this chat. Explicit trigger prefixes cannot bypass this pause.',
-  'cmd.personalSubstitute.resumed': '▶️ Personal owner-identity replies resumed in this chat. Trigger, presence and external-chat rules still apply.',
   'cmd.personalSubstitute.platform_p2p_unsupported': 'The Bot receives group messages only. To handle human DMs, select the independent inbound plugin in settings and keep platform sending.',
   'cmd.stop.sent': '⏹ Stop signal sent (^C), session kept alive',
   'cmd.stop.waiting': '⏳ The session is still starting: the current message is withdrawn and will not run; if the CLI already has it, it is stopped once it starts',
@@ -1386,6 +1399,8 @@ export const messages: Record<string, string> = {
   'cmd.watch.started': '✅ Now watching comments on doc {title}… ({mode}).\nComments feed into this session and AI replies go back into the original comment thread.',
   'cmd.watch.started_moved': '✅ Now watching comments on doc {title}… ({mode}).\n⚠️ This doc was bound to another session and is now rebound to this one.',
   'cmd.watch.started_lazy': '✅ Registered a comment watch for doc {title}… ({mode}).\nNo session is bound yet. Botmux will create a doc-native session and start the CLI when the first matching comment arrives.',
+  'cmd.watch.started_group': '✅ Registered a comment watch for doc {title}… ({mode}).\nThe assigned group session handles comments and replies in the original comment thread. Botmux retries until the group session is active.',
+  'cmd.watch.started_kept': '✅ Updated the comment watch for doc {title}… ({mode}) and kept its current session binding.',
   'cmd.watch.prewarming': 'Starting and warming the AI session now: it will read the document, build meeting context, and then wait for comments.',
   'cmd.watch.project_optional_session': 'No project is bound to this session. To use local code in answers, send `/cd <project directory>`; otherwise Botmux will answer from the document only.',
   'cmd.watch.project_optional_lazy': 'No project is bound to this watch. It will answer from the document only; rerun with `--dir <project directory>` if local code is needed.',
@@ -1628,6 +1643,7 @@ export const messages: Record<string, string> = {
   'config.label.claudeAdvisorButton': 'Advisor picker',
   'config.label.claudeAdvisorButtonModel': 'Advisor model when on',
   'config.label.streamingCardAutoTitle': 'Use auto-summarized live card title',
+  'config.label.streamingCardSharedTopicAiTitle': 'AI-summarize each topic in shared sessions',
   'config.label.pinStreamingCard': 'Pin live card',
   'config.label.usageDisplay': 'Usage display',
   'config.label.showUsageQuota': 'Show account quota (5h / 7d)',
@@ -2137,6 +2153,9 @@ export const messages: Record<string, string> = {
   'ai.cursor.background_task_note': 'Cursor turns a shell command that outlives its wait limit into a background task; when it completes, Cursor injects a synthetic prompt like "Briefly inform the user about the task result and perform any follow-up actions" and starts a new turn — that is NOT a new message from the Lark user. When you receive it: if the result is already covered by an earlier reply or carries nothing new for the user, do not `botmux send` again — make the final assistant message just the single word `BOTMUX_NOTHING_TO_SEND`; only send one progress message when the result is genuinely new information (e.g. the final verdict of a build/test). Prefer waiting for commands synchronously (raise the wait limit as needed) instead of letting them fall into the background.',
   'ai.cursor.background_task_note_transcript': 'Cursor turns a shell command that outlives its wait limit into a background task; when it completes, Cursor injects a synthetic prompt like "Briefly inform the user about the task result and perform any follow-up actions" and starts a new turn — that is NOT a new message from the Lark user. When you receive it: if the result is already covered by an earlier reply or carries nothing new for the user, make the final assistant message just the single word `BOTMUX_NOTHING_TO_SEND`; only answer briefly when the result is genuinely new information (e.g. the final verdict of a build/test). Prefer waiting for commands synchronously (raise the wait limit as needed) instead of letting them fall into the background.',
   'ai.claude.background_task_note_transcript': 'When a background task (a `run_in_background` command, a background Agent, a Monitor) finishes or emits an event, Claude Code injects a background-task notification and starts a new turn — that is NOT a new message from the Lark user, but that turn\'s final assistant message is still forwarded to Lark. For routine events (still running, a monitor restarted, an interim state with no new verdict) make the final assistant message just the single word `BOTMUX_NOTHING_TO_SEND`; only answer briefly when the result is genuinely new information (e.g. the final verdict of a build/test). If the task cannot continue without user input, authorization, or a decision, prefer the native AskUserQuestion tool. Without a question tool, write the blocker and required action in the final reply and append `BOTMUX_NEEDS_INPUT` on a separate last line; the reply is delivered as a normal message without displaying the marker. Never use it for routine waiting. If you already sent the request with `--attention`, do not emit this marker too; use the existing silence rule to avoid duplication.',
+  // silentTurnRecheck: ask once more about a directly addressed turn judged silent; {name} {turnId} required
+  'ai.silent_recheck': '[BOTMUX_SILENT_RECHECK] You just ended a turn with BOTMUX_NOTHING_TO_SEND, so the sender received nothing. That message ({turnId}) was sent directly to you by {name}; you did not merely overhear it. Look at it again: if it needs a reply, send it now with botmux send --response-kind final --mention-back; if it truly needs none, make the final reply just BOTMUX_NOTHING_TO_SEND and you will not be asked again. Do not redo completed work or mention this reminder to the sender.',
+  'ai.silent_recheck_transcript': '[BOTMUX_SILENT_RECHECK] You just ended a turn with BOTMUX_NOTHING_TO_SEND, so the sender received nothing. That message ({turnId}) was sent directly to you by {name}; you did not merely overhear it. Look at it again: if it needs a reply, write it now in your final reply; if it truly needs none, make the final reply just BOTMUX_NOTHING_TO_SEND and you will not be asked again. Do not redo completed work or mention this reminder to the sender.',
   'ai.bridge.attachments_label': '[Attachments]',
   'ai.bridge.mentions_label': '[@Mentions]',
 

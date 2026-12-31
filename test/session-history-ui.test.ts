@@ -807,6 +807,54 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(count()).toEqual(['1']);
   });
 
+  it.each(['before', 'after'] as const)('reconciles my add when another user removes the same emoji (%s the POST resolves)', async when => {
+    stubBrowserWindow();
+    let accept!: (response: Response) => void;
+    const fetchMock = vi.fn((_url: string, _options: RequestInit) => new Promise<Response>(resolve => { accept = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', name: 'Actor' },
+    };
+    const render = (id: string, type = 'user') => React.createElement(FeishuHistoryView, {
+      sessionId: 'sess-swap', userBridge: bridge,
+      messages: [{
+        messageId: 'om_swap', msgType: 'text', content: 'review',
+        reactions: [
+          { emojiType: 'DONE', count: 1, operators: [{ id, type }] },
+          { emojiType: 'OK', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] },
+        ],
+      }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render('ou_other')); });
+    const pill = () => renderer!.root.findAllByType('button').find(
+      button => button.props.className?.includes('fh-reaction-pill'),
+    )!;
+    const hydrate = async (id: string, type?: string) => act(async () => { renderer!.update(render(id, type)); });
+    const finish = async () => act(async () => { accept(Response.json({ ok: true })); });
+
+    await act(async () => { pill().props.onClick(); });
+    if (when === 'before') {
+      await hydrate('ou_actor');
+      expect(pill().props.disabled).toBe(true);
+      await finish();
+    } else {
+      await finish();
+      await hydrate('ou_other'); // Still stale. My other emoji does not confirm this one.
+      expect(pill().props.disabled).toBe(true);
+      await hydrate('ou_actor', 'app'); // The operator must be a user.
+      expect(pill().props.disabled).toBe(true);
+      await hydrate('ou_actor');
+    }
+    expect(pill().findByProps({ className: 'fh-reaction-count' }).children).toEqual(['1']);
+    expect(pill().props['aria-pressed']).toBe(true);
+    expect(pill().props.disabled).toBe(false);
+    await act(async () => { pill().props.onClick(); });
+    expect(fetchMock.mock.calls.map(([, opts]) => JSON.parse(String(opts.body)).action)).toEqual(['add', 'remove']);
+    await finish();
+  });
+
   it('still toggles remove by exact ou_ operator match when the bridge reports an ou_ id', async () => {
     stubBrowserWindow();
     const fetchMock = vi.fn(async () => Response.json({ ok: true }));

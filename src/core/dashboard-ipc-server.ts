@@ -79,6 +79,7 @@ import { normalizeCodexProfile, scanCodexProfiles, validateCodexProfile, CodexPr
 import { REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
+import { applySharedTopicTitle, resolveSharedTopicRootId } from './cli-auto-title.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
 import { StewardHostService, StewardRequestError, type StewardLocalDaemon } from './steward/service.js';
 import {
@@ -699,7 +700,7 @@ import {
   removeDocSubscription,
   setCommentTriggerMode,
   setDocCommentPollCursor,
-  docWatchAnchor,
+  docWatchRoute,
   isDocNativeWatchSubscription,
   isPollingDocTriggerMode,
   docWatchModeGate,
@@ -14069,6 +14070,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/rename', async (req, res, params) => 
   const source = normalizeSessionTitleSource(body.source, 'dashboard');
   const updated = updateSessionTitle(session, title, source);
   if (!updated.ok) return jsonRes(res, 400, { ok: false, error: updated.error });
+  if (active && (source === 'agent' || source === 'user' || source === 'dashboard')) {
+    const sharedTopicRootId = resolveSharedTopicRootId(session, active.currentTurnId);
+    if (sharedTopicRootId) {
+      const topicApplied = applySharedTopicTitle(session, sharedTopicRootId, updated.title, 'manual');
+      if (topicApplied.changed) sessionStore.updateSession(session);
+    }
+  }
   if (active) scheduleStreamingCardTitlePatch(active);
   const localSourceMetadata = isCoreOnlyProcess() && typeof req.headers[EXPECTED_CORE_BOOT_HEADER] === 'string';
   const agentSync = active && !localSourceMetadata
@@ -17683,13 +17691,14 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     return jsonRes(res, 400, { ok: false, error: 'invalid_file_token' });
   }
 
+  // Read the binding after the network call so a concurrent manual watch wins.
+  const title = await fetchDocTitle(cachedLarkAppId, file);
   const existing = getDocSubscription(config.session.dataDir, cachedLarkAppId, file.fileToken);
   // ⚠️ 已绑**真实飞书会话**（话题/群）的订阅必须保住（F3）。文档原生 watch 用内部
   // anchor（旧 `doc:<token>` 或新 `doc:<token>:watch`），由 isDocNativeWatchSubscription
   // 统一识别；除此之外（真实 om_/oc_ 绑定）一律沿用，本次登记只改可配置部分。否则
   // 用户「改一下工作目录」就会把评论落点从群话题搬到独立文档会话，且界面无提示。
   const keepsExistingBinding = !!existing && !isDocNativeWatchSubscription(existing);
-  const watchAnchor = docWatchAnchor(file.fileToken);
 
   const reuseBaseline = isPollingDocTriggerMode(mode)
     && existing?.managedBy === 'watch-comment'
@@ -17708,10 +17717,7 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
   const subscription: DocSubscription = {
     fileToken: file.fileToken,
     fileType: file.fileType,
-    sessionAnchor: keepsExistingBinding ? existing!.sessionAnchor : watchAnchor,
-    sessionId: keepsExistingBinding ? existing!.sessionId : undefined,
-    scope: keepsExistingBinding ? existing!.scope : 'chat',
-    chatId: keepsExistingBinding ? existing!.chatId : watchAnchor,
+    ...docWatchRoute(file.fileToken, getBot(cachedLarkAppId).config.docCommentDefaultChatId, existing),
     commentTriggerMode: mode,
     managedBy: 'watch-comment',
     // 沿用原绑定时也沿用原 ownerOpenId（它会被 auto-create session 当 session owner）；
@@ -17729,7 +17735,6 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     autoCreatedBy: existing?.autoCreatedBy,
     autoCreatedAt: existing?.autoCreatedAt,
   };
-  const title = await fetchDocTitle(cachedLarkAppId, file);
   if (title) subscription.docTitle = title;
   else if (existing?.docTitle) subscription.docTitle = existing.docTitle;
 
@@ -18547,9 +18552,11 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     claudeEffortApplyNow: cardPrefs.claudeEffortApplyNow,
     claudeAdvisorButton: cardPrefs.claudeAdvisorButton,
     streamingCardAutoTitle: cardPrefs.streamingCardAutoTitle,
+    streamingCardSharedTopicAiTitle: cardPrefs.streamingCardSharedTopicAiTitle,
     pinStreamingCard: cardPrefs.pinStreamingCard,
     silentTurnReactions: cardPrefs.silentTurnReactions,
     silentTurnReceipt: cardPrefs.silentTurnReceipt,
+    silentTurnRecheck: cardPrefs.silentTurnRecheck,
     receivedReactionEmoji: cardPrefs.receivedReactionEmoji,
     doneReactionEmoji: cardPrefs.doneReactionEmoji,
     suppressResumeSuccessNotice: cardPrefs.suppressResumeSuccessNotice,
@@ -18630,6 +18637,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     promptCache: (() => { try { return getBot(cachedLarkAppId).config.promptCache ?? null; } catch { return null; } })(),
     providerRecovery: (() => { try { return getBot(cachedLarkAppId).config.providerRecovery ?? null; } catch { return null; } })(),
     docSubscribeDefaultMode: cardPrefs.docSubscribeDefaultMode,
+    docCommentDefaultChatId: cardPrefs.docCommentDefaultChatId,
     summaryMemory: cardPrefs.summaryMemory,
     summaryMemoryPath: cardPrefs.summaryMemoryPath,
     restrictGrantCommands: grantPrefs.restrictGrantCommands,
@@ -18875,7 +18883,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
     reactionEventTrigger?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; adaptiveReplies?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; streamingCardSharedTopicAiTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; silentTurnRecheck?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; adaptiveReplies?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; topicStartConfirm?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
@@ -18883,6 +18891,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
     sessionHistoryLinkInCard?: unknown;
     regularGroupReplyMode?: unknown; regularGroupMentionMode?: unknown; docSubscribeDefaultMode?: unknown;
+    docCommentDefaultChatId?: unknown;
     chatManagerEnabled?: unknown;
     chatManagerSharedTopic?: unknown;
     overloadAlert?: unknown; summaryMemory?: unknown; summaryMemoryPath?: unknown;
@@ -18908,7 +18917,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
     reactionEventTrigger?: import('../im/lark/reaction-event.js').ReactionEventTriggerConfig | null;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; adaptiveReplies?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; streamingCardSharedTopicAiTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; silentTurnRecheck?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; adaptiveReplies?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; topicStartConfirm?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
@@ -18917,6 +18926,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     sessionHistoryLinkInCard?: boolean;
     regularGroupReplyMode?: ChatReplyMode; regularGroupMentionMode?: 'always' | 'topic' | 'never' | 'ambient';
     docSubscribeDefaultMode?: 'mention-only' | 'all';
+    docCommentDefaultChatId?: string;
     chatManagerEnabled?: boolean;
     chatManagerSharedTopic?: boolean;
     overloadAlert?: boolean; summaryMemory?: boolean; summaryMemoryPath?: string;
@@ -18983,6 +18993,12 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     }
     patch.streamingCardAutoTitle = body.streamingCardAutoTitle;
   }
+  if (body.streamingCardSharedTopicAiTitle !== undefined) {
+    if (typeof body.streamingCardSharedTopicAiTitle !== 'boolean') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_streaming_card_shared_topic_ai_title' });
+    }
+    patch.streamingCardSharedTopicAiTitle = body.streamingCardSharedTopicAiTitle;
+  }
   if (Array.isArray(body.hiddenStreamingCardButtons)
       && body.hiddenStreamingCardButtons.every(isStreamingCardButtonId)) {
     patch.hiddenStreamingCardButtons = normalizeHiddenStreamingCardButtons(body.hiddenStreamingCardButtons) ?? [];
@@ -18993,6 +19009,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.botToBotSameDir === 'boolean') patch.botToBotSameDir = body.botToBotSameDir;
   if (typeof body.silentTurnReactions === 'boolean') patch.silentTurnReactions = body.silentTurnReactions;
   if (typeof body.silentTurnReceipt === 'boolean') patch.silentTurnReceipt = body.silentTurnReceipt;
+  if (typeof body.silentTurnRecheck === 'boolean') patch.silentTurnRecheck = body.silentTurnRecheck;
   for (const key of REACTION_EMOJI_KEYS) {
     if (body[key] === undefined) continue;
     const parsed = parseReactionEmoji(body[key]);
@@ -19159,6 +19176,12 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }
   if (body.docSubscribeDefaultMode === 'mention-only' || body.docSubscribeDefaultMode === 'all') {
     patch.docSubscribeDefaultMode = body.docSubscribeDefaultMode;
+  }
+  if (body.docCommentDefaultChatId !== undefined) {
+    if (typeof body.docCommentDefaultChatId !== 'string') {
+      return jsonRes(res, 400, { ok: false, error: 'invalid_doc_comment_default_chat_id' });
+    }
+    patch.docCommentDefaultChatId = body.docCommentDefaultChatId.trim();
   }
   if (Object.keys(patch).length === 0) return jsonRes(res, 400, { ok: false, error: 'no_valid_fields' });
 

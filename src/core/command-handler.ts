@@ -9,6 +9,7 @@ import { validCodexAppSideQuestion } from '../services/codex-app-side-question.j
 import { markCodexAppBtwQuotaDispatched, settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { replyTargetKey } from './reply-target.js';
+import { applySharedTopicTitle, resolveSharedTopicRootId } from './cli-auto-title.js';
 import { noteReplyCardTurnStarted } from './reply-card-turn-start.js';
 import { resolveSessionLaunchEffort, resolveSessionLaunchModel, resolveSessionModelPinView } from './session-model.js';
 import { resolveQoderModelId } from '../services/qoder-models.js';
@@ -184,9 +185,10 @@ import { parseDocWatchCommand } from './doc-watch-command.js';
 import { parseVcMeetingPrepareCommand } from './vc-meeting-prepare-command.js';
 import { latestDocCommentPollCursor } from './doc-comment-poller.js';
 import {
-  docWatchAnchor, putDocSubscription, removeDocSubscription, listDocSubscriptionsForSession, listAllDocSubscriptions, getDocSubscription, isPollingDocTriggerMode,
+  docWatchRoute, isDocNativeWatchSubscription, putDocSubscription, removeDocSubscription, listDocSubscriptionsForSession, listAllDocSubscriptions, getDocSubscription, isPollingDocTriggerMode,
   type CommentTriggerMode, type DocSubscription,
 } from '../services/doc-subs-store.js';
+import { isDefaultChatWatch } from './doc-comment-routing.js';
 import {
   findVcMeetingPreparationByChat,
   getVcMeetingPreparation,
@@ -3481,6 +3483,12 @@ function normalizeQoderModeInput(raw: string): import('../services/qoder-acp.js'
   }
 }
 
+function docWatchReceipt(sub: DocSubscription, inSession: boolean, rebound: boolean): string {
+  if (inSession) return rebound ? 'cmd.watch.started_moved' : 'cmd.watch.started';
+  if (isDefaultChatWatch(sub)) return 'cmd.watch.started_group';
+  return isDocNativeWatchSubscription(sub) ? 'cmd.watch.started_lazy' : 'cmd.watch.started_kept';
+}
+
 export async function handleCommand(
   cmd: string,
   rootId: string,
@@ -5620,6 +5628,14 @@ export async function handleCommand(
         if (!updated.ok) {
           await sessionReply(rootId, t('cmd.rename.usage', undefined, loc));
           break;
+        }
+        const sharedTopicRootId = ds.session.scope === 'chat'
+          ? ((message.rootId && !message.rootId.startsWith('oc_') ? message.rootId : undefined)
+            ?? resolveSharedTopicRootId(ds.session, ds.currentTurnId))
+          : undefined;
+        if (sharedTopicRootId) {
+          const topicApplied = applySharedTopicTitle(ds.session, sharedTopicRootId, updated.title, 'manual');
+          if (topicApplied.changed) sessionStore.updateSession(ds.session);
         }
         scheduleStreamingCardTitlePatch(ds);
         const agentSync = requestAgentSessionRename(ds, updated.title);
@@ -8169,26 +8185,19 @@ export async function handleCommand(
         const botCfg = getBot(larkAppId).config;
         try {
           const file = await resolveDocFile(larkAppId, request.docRef);
-          const existing = getDocSubscription(dataDir, larkAppId, file.fileToken);
+          const fetchedTitle = await fetchDocTitle(larkAppId, file);
+          let existing = getDocSubscription(dataDir, larkAppId, file.fileToken);
           const mode: CommentTriggerMode = request.requestedMode
             ?? (botCfg.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
-          const anchor = ds ? sessionAnchorId(ds) : docWatchAnchor(file.fileToken);
-          // Existing chat/thread sessions own their project binding. A watch
-          // without an explicit --dir inherits that binding; session-less
-          // document watches keep their own stored/mapped directory fallback.
-          const effectiveDir = ds
-            ? (validatedDir ?? ds.workingDir ?? ds.session.workingDir)
-            : (validatedDir ?? existing?.workingDir ?? botCfg.docRepoMap?.[file.fileToken]);
           let pollCursorAt: number | undefined;
           let pollCursorReplyId: string | undefined;
           let pollBaselineReady: boolean | undefined;
           if (isPollingDocTriggerMode(mode)) {
             // 轮询模式（all / owner-mention）共用游标基线；在两种轮询模式之间互切可
             // 直接复用，从 mention-only 切进来才需要新建/置待建。
-            const canReuseBaseline = existing?.managedBy === 'watch-comment'
+            if (existing?.managedBy === 'watch-comment'
               && isPollingDocTriggerMode(existing.commentTriggerMode)
-              && existing.pollBaselineReady === true;
-            if (canReuseBaseline) {
+              && existing.pollBaselineReady === true) {
               pollCursorAt = existing.pollCursorAt;
               pollCursorReplyId = existing.pollCursorReplyId;
               pollBaselineReady = true;
@@ -8203,15 +8212,22 @@ export async function handleCommand(
                 pollBaselineReady = false;
                 logger.warn(`[${logTag}] /watch-comment baseline failed for ${file.fileToken.slice(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
               }
+              existing = getDocSubscription(dataDir, larkAppId, file.fileToken);
             }
           }
+          // Preserve the legacy session-less command when no default is set,
+          // including its ability to move an explicit watch back to doc-native.
+          const keepRoute = !!botCfg.docCommentDefaultChatId || (!!existing && isDefaultChatWatch(existing));
+          const route = ds
+            ? { sessionAnchor: sessionAnchorId(ds), sessionId: ds.session.sessionId, scope: ds.scope, chatId: ds.chatId }
+            : docWatchRoute(file.fileToken, botCfg.docCommentDefaultChatId, keepRoute ? existing : undefined);
+          const effectiveDir = ds
+            ? (validatedDir ?? ds.workingDir ?? ds.session.workingDir)
+            : (validatedDir ?? existing?.workingDir ?? botCfg.docRepoMap?.[file.fileToken]);
           const subscription: DocSubscription = {
             fileToken: file.fileToken,
             fileType: file.fileType,
-            sessionAnchor: anchor,
-            sessionId: ds?.session.sessionId,
-            scope: ds?.scope ?? 'chat',
-            chatId: ds?.chatId ?? anchor,
+            ...route,
             commentTriggerMode: mode,
             managedBy: 'watch-comment',
             ownerOpenId: message.senderId,
@@ -8221,20 +8237,20 @@ export async function handleCommand(
             pollBaselineReady,
             createdAt: existing?.createdAt ?? Date.now(),
           };
-          // 标题快照 best-effort，取不到留 undefined。放 put 前一起写省一次盘写。
-          const fetchedTitle = await fetchDocTitle(larkAppId, file);
           if (fetchedTitle) subscription.docTitle = fetchedTitle;
           else if (existing?.docTitle) subscription.docTitle = existing.docTitle;
           // inheritRuntime：重登记延续投递计数/最近结局；溯源三字段刻意不传——owner
           // 主动 /watch-comment 意味着这条不再是陌生人 @ 出来的 auto-sub。
           const { previous } = putDocSubscription(dataDir, larkAppId, subscription, { inheritRuntime: true });
-          const rebound = previous && previous.sessionAnchor !== anchor;
-          let replyText = t(!ds ? 'cmd.watch.started_lazy' : rebound ? 'cmd.watch.started_moved' : 'cmd.watch.started', {
+          const rebound = previous && previous.sessionAnchor !== route.sessionAnchor;
+          let replyText = t(docWatchReceipt(subscription, !!ds, !!rebound), {
             title: file.fileToken.slice(0, 12),
             mode: modeLabel(mode),
           }, loc);
           if (effectiveDir) replyText += `\n📂 ${t('cmd.watch.working_dir', { dir: scrubCommandReceipt(effectiveDir, effectiveDir) }, loc)}`;
-          else replyText += `\n\n${t(ds ? 'cmd.watch.project_optional_session' : 'cmd.watch.project_optional_lazy', undefined, loc)}`;
+          else if (ds || isDocNativeWatchSubscription(subscription)) {
+            replyText += `\n\n${t(ds ? 'cmd.watch.project_optional_session' : 'cmd.watch.project_optional_lazy', undefined, loc)}`;
+          }
           if (ds && deps.prewarmDocCommentSession) {
             try {
               await deps.prewarmDocCommentSession(ds, subscription);
@@ -8245,7 +8261,7 @@ export async function handleCommand(
             }
           }
           await sessionReply(rootId, replyText);
-          logger.info(`[${logTag}] /watch-comment → ${file.fileType}:${file.fileToken.slice(0, 12)} mode=${mode}${effectiveDir ? ` wd=${effectiveDir}` : ''}${rebound ? ' (rebound)' : ''}${ds ? '' : ' (doc-native lazy session)'}`);
+          logger.info(`[${logTag}] /watch-comment → ${file.fileType}:${file.fileToken.slice(0, 12)} mode=${mode}${effectiveDir ? ` wd=${effectiveDir}` : ''}${rebound ? ' (rebound)' : ''} anchor=${route.sessionAnchor.slice(0, 12)}`);
         } catch (err) {
           await sessionReply(rootId, t('cmd.watch.failed', { err: err instanceof Error ? err.message : String(err) }, loc));
         }
@@ -10452,7 +10468,13 @@ export async function handleCommand(
           await sessionReply(rootId, t('card.quote.toast_failed', { error: err instanceof Error ? err.message : String(err) }, loc));
           break;
         }
-        const followUpToken = followUpText ? stashQuoteFollowUp(followUpText) : '';
+        const followUpToken = followUpText
+          ? stashQuoteFollowUp(followUpText, {
+              larkAppId: appId,
+              sessionId: ds?.session.sessionId,
+              invokerOpenId: operatorOpenId,
+            })
+          : '';
         const { buildQuotePickerCard } = await import('../im/lark/card-builder.js');
         const card = buildQuotePickerCard(
           topics, chatId, rootId, operatorOpenId, loc, undefined, followUpToken, 'public',

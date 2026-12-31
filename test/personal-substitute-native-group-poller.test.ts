@@ -145,7 +145,7 @@ function persistedThreadIds(store: PersonalSubstituteNativeP2pStore, chatId: str
 }
 
 describe('native group adaptive polling', () => {
-  it('uses one Top-20 page, excludes Bot/managed/scope chats, and routes only user senders through admission', async () => {
+  it('uses one Top-20 page, excludes Bot and managed chats, and routes only user senders through admission', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
     const membership = new PersonalSubstituteNativeGroupMembership({
       larkAppId: APP,
@@ -168,7 +168,6 @@ describe('native group adaptive polling', () => {
             { chat_id: 'oc_topic', chat_mode: 'topic', external: false },
             { chat_id: 'oc_bot', chat_mode: 'group', external: false },
             { chat_id: 'oc_managed', chat_mode: 'group', external: false },
-            { chat_id: 'oc_excluded', chat_mode: 'group', external: false },
             { chat_id: 'oc_direct', chat_mode: 'p2p', external: false },
           ],
           has_more: true,
@@ -192,14 +191,12 @@ describe('native group adaptive polling', () => {
     }, {
       membership,
       managedChatIds: () => new Set(['oc_managed']),
-      readMode: () => nativeMode({ excludedChats: ['oc_excluded'] }),
     }));
     poller.start();
     try {
       await eventually(() => expect(delivered.map(message => message.openMessageId)).toEqual(['om_owner', 'om_guest']));
       expect(messageChats).not.toContain('oc_bot');
       expect(messageChats).not.toContain('oc_managed');
-      expect(messageChats).not.toContain('oc_excluded');
       expect(messageChats).not.toContain('oc_direct');
       expect(persistedChatIds(store)).toEqual(['oc_group', 'oc_topic']);
       expect(discoveryTokens.every(token => token === null)).toBe(true);
@@ -423,34 +420,6 @@ describe('native group adaptive polling', () => {
     expect(delivered).toEqual(['om_first']);
   });
 
-  it('defers an interrupted chat after its allowlist scope is revoked without settling it', async () => {
-    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
-    store.ensureOwner(APP, 'ou_owner', 0, NOW);
-    store.registerDiscoveredChats({
-      larkAppId: APP, ownerOpenId: 'ou_owner', discoveredAtMs: NOW,
-      chats: [{ chatId: 'oc_revoked', chatMode: 'group', isExternal: false }],
-    });
-    store.claimMessage(APP, 'ou_owner', 'oc_revoked', 'om_pending');
-    const get = vi.fn(async (urlText: string) => {
-      const url = new URL(urlText);
-      if (!url.pathname.endsWith('/chats')) throw new Error('revoked interrupted chat must not be read');
-      return { status: 200, json: { code: 0, data: { items: [], has_more: false } } };
-    });
-    const recordSettlement = vi.fn();
-    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {
-      throw new Error('revoked interrupted chat must not be delivered');
-    }, {
-      readMode: () => nativeMode({ chatScope: 'allowlist', chats: [] }),
-      recordPersistedSettlement: recordSettlement,
-    }));
-    poller.start();
-    await new Promise(resolve => setTimeout(resolve, 30));
-    await poller.stop();
-    expect(get).toHaveBeenCalled();
-    expect(recordSettlement).not.toHaveBeenCalled();
-    expect(store.cursor(APP, 'ou_owner', 'oc_revoked')?.pendingMessageIds.has('om_pending')).toBe(true);
-  });
-
   it('aborts a hung delivery during stop without recording a conclusive settlement', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
     let release!: () => void;
@@ -480,80 +449,6 @@ describe('native group adaptive polling', () => {
     expect(stopped).toBe(true);
     expect(recordSettlement).not.toHaveBeenCalled();
     expect(store.cursor(APP, 'ou_owner', 'oc_group')?.pendingMessageIds.has('om_hung')).toBe(true);
-  });
-
-  it('applies owner echo, pause, presence and resume through admission without constructing owner turns', async () => {
-    const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
-    let paused = false;
-    let ownerSpokeAt: number | undefined;
-    const handled: string[] = [];
-    const deliver = createPersonalSubstituteInboundDelivery({
-      larkAppId: APP,
-      resolveMode: () => nativeMode({
-        ownerPresencePauseMinutes: 30,
-        pauseCommand: '/pause',
-        resumeCommand: '/resume',
-        explicitPrefixBypassesPresencePause: true,
-      }),
-      ownsSession: () => false,
-      handleNewTopic: async (_data, ctx) => {
-        handled.push(ctx.messageId);
-        ctx.ingressAdmission.admitted = true;
-      },
-      handleThreadReply: async (_data, ctx) => {
-        handled.push(ctx.messageId);
-        ctx.ingressAdmission.admitted = true;
-      },
-      admissionDeps: {
-        dedup: new PersonalSubstituteMessageDedupLedger(),
-        isKnownOwnerEcho: (_chatIds, messageIds) => messageIds.includes('om_platform_echo'),
-        isPaused: () => paused,
-        ownerSpokeAt: () => ownerSpokeAt,
-        noteOwnerSpoke: (_chatIds, at) => { ownerSpokeAt = at; },
-        setPaused: (_chatIds, value) => { paused = value; },
-        now: () => NOW + 10,
-      },
-    });
-    const guest = (id: string, createdAtMs: number) => ({
-      ...rawMessage(id, '/ai hello', 'oc_group', { createdAtMs }),
-      mentions: [{ key: '@_user_1', name: 'Owner', id: { open_id: OWNER.openId, union_id: OWNER.unionId } }],
-    });
-    let providerItems: any[] = [
-      rawMessage('om_platform_echo', '/pause', 'oc_group', { createdAtMs: NOW + 1, senderOpenId: OWNER.openId }),
-      rawMessage('om_owner_pause', '/pause', 'oc_group', { createdAtMs: NOW + 2, senderOpenId: OWNER.openId }),
-      guest('om_guest_while_paused', NOW + 3),
-    ];
-    const get = vi.fn(async (urlText: string) => {
-      const url = new URL(urlText);
-      return url.pathname.endsWith('/chats')
-        ? { status: 200, json: { code: 0, data: {
-          items: [{ chat_id: 'oc_group', chat_mode: 'group', external: false }], has_more: false,
-        } } }
-        : { status: 200, json: { code: 0, data: { items: providerItems, has_more: false } } };
-    });
-    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, deliver));
-    poller.start();
-    try {
-      await eventually(() => {
-        expect(paused).toBe(true);
-        expect(store.cursor(APP, OWNER.openId, 'oc_group')?.settledMessageIds.has('om_guest_while_paused')).toBe(true);
-      });
-      // The platform echo at +1 neither pauses nor records presence; the real
-      // owner command at +2 does both, and the guest question creates no turn.
-      expect(ownerSpokeAt).toBe(NOW + 2);
-      expect(handled).toEqual([]);
-
-      providerItems = [
-        ...providerItems,
-        rawMessage('om_owner_resume', '/resume', 'oc_group', { createdAtMs: NOW + 4, senderOpenId: OWNER.openId }),
-        guest('om_guest_after_resume', NOW + 5),
-      ];
-      await eventually(() => expect(handled).toEqual(['om_guest_after_resume']));
-      expect(paused).toBe(false);
-      expect(ownerSpokeAt).toBe(NOW + 4);
-    } finally {
-      await poller.stop();
-    }
   });
 
   it('caps a noisy chat at ten deliveries per tick and resumes its continuation', async () => {
@@ -821,8 +716,6 @@ describe('native group REST mention identity and owner self-trigger', () => {
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(),
         isKnownOwnerEcho: () => false,
-        isPaused: () => false,
-        ownerSpokeAt: () => undefined,
         ...depsPatch,
       },
     });
@@ -901,10 +794,6 @@ describe('native group REST mention identity and owner self-trigger', () => {
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
       expect(handled[0].substituteTrigger.sessionLane).toBe('unrestricted');
       expect(handled[0].nativeGroupSubstituteInbound).toBe(true);
-      expect(handled[0].substituteTrigger.personalEvidence?.bridge?.selfPresence).toEqual({
-        at: NOW + 1,
-        previous: undefined,
-      });
       await settled(store, ['om_rest_owner_bot']);
     } finally {
       await poller.stop();
@@ -996,6 +885,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
     try {
       await eventually(() => expect(handled).toHaveLength(1));
       expect(seen[0]!.mentions).toEqual([{ openId: OWNER.openId, name: OWNER.name }]);
+      expect(seen[0]!.postContent).toBe(postContent);
       expect(seen[0]!.text).toBe(`@${OWNER.name} /bot hello`);
       expect(handled[0].substituteTrigger.promptText).toBe('hello');
       await settled(store, ['om_post_at']);
@@ -1037,7 +927,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
     });
     const { store, handled, poller } = await startWith([
       restMessage('om_text_phantom_at', '', { content, mentions: [] }),
-    ], { chatScope: 'allowlist', chats: ['oc_group'] });
+    ]);
     try {
       await settled(store, ['om_text_phantom_at']);
       expect(handled).toHaveLength(0);
@@ -1183,7 +1073,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
-  it('accepts an allowlisted external group under tiered access as read-only', async () => {
+  it('accepts an external group under tiered access as read-only', async () => {
     const raw = restMessage('om_external_tiered', '@_user_1 /bot hello', {
       mentions: [REST_OWNER_MENTION],
     });
@@ -1191,8 +1081,6 @@ describe('native group REST mention identity and owner self-trigger', () => {
     const { store, handled, poller } = await startWith([raw], {
       tieredAccessEnabled: true,
       allowExternal: true,
-      chatScope: 'allowlist',
-      chats: ['oc_group'],
     });
     try {
       await eventually(() => expect(handled).toHaveLength(1));
@@ -1211,8 +1099,6 @@ describe('native group REST mention identity and owner self-trigger', () => {
     const { store, handled, poller } = await startWith([raw], {
       tieredAccessEnabled: true,
       allowExternal: false,
-      chatScope: 'allowlist',
-      chats: ['oc_group'],
     });
     try {
       await settled(store, ['om_external_tiered_denied']);
@@ -1233,7 +1119,7 @@ describe('native group REST mention identity and owner self-trigger', () => {
       tieredAccessEnabled: true,
       targets: [
         { openId: OWNER.openId },
-        { openId: OWNER.openId, userId: 'u_b' },
+        { openId: OWNER.openId, userId: OWNER.userId },
       ],
     });
     try {
@@ -1405,7 +1291,7 @@ describe('native group reply anchors', () => {
       handleThreadReply: vi.fn(),
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
-        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+        now: () => NOW,
       },
     });
     await deliver(opening, { nativeGroup: true, self: OWNER, ownerOutboundEcho: false });
@@ -1454,7 +1340,7 @@ describe('native group reply anchors', () => {
       handleThreadReply: vi.fn(),
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
-        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+        now: () => NOW,
       },
     });
     await deliver(inbound(chatMode), { nativeGroup: true, self: OWNER, ownerOutboundEcho: false });
@@ -1481,7 +1367,7 @@ describe('native group reply anchors', () => {
       handleThreadReply,
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
-        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+        now: () => NOW,
       },
     });
     await deliver(malformed, { nativeGroup: true, self: OWNER, ownerOutboundEcho: false });
@@ -1503,7 +1389,7 @@ describe('native group reply anchors', () => {
       handleThreadReply: vi.fn(),
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
-        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+        now: () => NOW,
       },
     });
     const plugin = () => deliver(inbound('group'), { self: OWNER, pluginId: 'reader' });
@@ -1549,7 +1435,7 @@ describe('native group reply anchors', () => {
       handleThreadReply: vi.fn(),
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
-        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW,
+        now: () => NOW,
       },
     });
     await pluginDelivery(original, { self: OWNER, pluginId: 'reader' });
@@ -1569,7 +1455,7 @@ describe('native group reply anchors', () => {
       },
       admissionDeps: {
         dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
-        isPaused: () => false, ownerSpokeAt: () => undefined, now: () => NOW + 20,
+        now: () => NOW + 20,
       },
     });
     const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');

@@ -680,7 +680,7 @@ describe('target daemon consumes signed message authority', () => {
     const { configuredCliExecutionMode } = await import('../src/core/cli-execution-mode.js');
     const { resolveNativeScheduledControlActor } = await import('../src/core/scheduled-control-actor.js');
     const { deliverDispatchWithUser, resolveDispatchUser, dispatchCallerFromReply } = await import('../src/core/dispatch-user-delegation.js');
-    const { pickTurnReplyTarget, registryTurnMayAuthenticateHuman, isHumanInboundTurnId } = await import('../src/core/reply-target.js');
+    const { pickTurnReplyTarget, registryTurnMayAuthenticateHuman, isHumanInboundTurnId, isPersonalSubstituteTurn } = await import('../src/core/reply-target.js');
     const { resolveScheduledRunIdentity } = await import('../src/core/schedule-identity-claim.js');
     const { isTalkerScheduledTask, authorizeTalkerScheduleRun, talkerSchedulePolicy, talkerScheduleChatType, effectiveTalkerSchedulePolicy } = await import('../src/core/schedule-talker.js');
     const { buildUntilDoneRunPrompt, isAutoCompletedSchedule } = await import('../src/services/schedule-until-done.js');
@@ -792,7 +792,7 @@ describe('target daemon consumes signed message authority', () => {
         const openId = session.identityPrincipalOpenId;
         return openId && scopeValues.canOperate(appId, chatId, openId) ? openId : undefined;
       },
-      noteSessionPrincipal: vi.fn(), startSessionPrincipal, isHumanInboundTurnId,
+      noteSessionPrincipal: vi.fn(), startSessionPrincipal, isHumanInboundTurnId, isPersonalSubstituteTurn,
       isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone, admitSubstituteRoute,
       scheduleStore: { effectiveScheduleChatIds: (task: any) => task.chatIds ?? [task.chatId] },
       // The PR routed prepareScheduledTurnCliIdentity through the execution
@@ -810,6 +810,9 @@ describe('target daemon consumes signed message authority', () => {
       sessionStore: { updateSession: vi.fn(), listSessions: () => [] },
       // noteTurnReceived's reaction bookkeeping: a card-on session stops there.
       startTurnReceivedReaction: () => undefined,
+      // This harness isolates identity; background-reaction deferral cleanup is
+      // not under test and must not pull the full worker-pool module graph.
+      reconcileDeferredBackgroundReactionsOnAdmission: () => {},
       // This harness isolates identity; Oncall acceptance has no configured source.
       registerOncallTurn: () => {},
       // noteTurnReceived records admission time for the Codex family; bind the

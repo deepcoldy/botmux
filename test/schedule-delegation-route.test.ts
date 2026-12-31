@@ -110,6 +110,8 @@ function harness(overrides: Record<string, unknown> = {}) {
     isSilentMessageListenerSession, messageListenerSendBlocked,
     getMessageChatId: vi.fn(async (_app: string, messageId: string) =>
       messageId === 'om_foreign_root' ? 'oc_other_chat' : 'oc_chat'),
+    getChatRoutingFacts: vi.fn(async (): Promise<{ external: boolean; mode: 'group' | 'p2p' }> =>
+      ({ external: false, mode: 'group' })),
     dispatchUserForTurn: async () => ({
       domain: 'botmux.dispatch-user.v2', deliveryId: 'delivery-1', messageId: turnId,
       sourceSessionId: 'source-session', sourceAppId: 'cli_source', sourceTurnId: 'om_human',
@@ -425,6 +427,85 @@ describe('delegated schedule add route', () => {
       id: 'a1b2c3d4', larkAppId: 'cli_target',
     }));
     expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
+  it('resolves a missing host-terminal chatType from the target chat so a p2p task is not group', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'p2p' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect((await h.run()).status).toBe(201);
+    expect(h.scope.getChatRoutingFacts).toHaveBeenCalledWith('cli_target', 'oc_chat');
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.objectContaining({ chatType: 'p2p' }));
+  });
+
+  it('does not look up a host-terminal chatType that the caller supplied', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.body.task.chatType = 'p2p';
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'group' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect((await h.run()).status).toBe(201);
+    expect(h.scope.getChatRoutingFacts).not.toHaveBeenCalled();
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.objectContaining({ chatType: 'p2p' }));
+  });
+
+  it('leaves group chatType omitted so legacy fixed-id host replays keep the same hash', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'group' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect((await h.run()).status).toBe(201);
+    expect(h.scope.getChatRoutingFacts).toHaveBeenCalledWith('cli_target', 'oc_chat');
+    const created = h.scope.scheduler.addTask.mock.calls[0][0];
+    expect(created.chatType).toBeUndefined();
+  });
+
+  it.each([
+    ['multiple targets', ['oc_dm', 'oc_group'], 'oc_chat'],
+    ['one mismatched target', ['oc_other'], 'oc_chat'],
+  ] as const)('rejects %s before chat lookup or persistence', async (_label, chatIds, chatId) => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.body.task.chatId = chatId;
+    h.body.task.chatIds = [...chatIds];
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'p2p' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect(await h.run()).toMatchObject({ status: 400, value: { error: 'schedule_delegation_scope_invalid' } });
+    expect(h.scope.getChatRoutingFacts).not.toHaveBeenCalled();
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps the legacy group default when the host-terminal chatType lookup fails', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.scope.getChatRoutingFacts = vi.fn(async () => { throw new Error('chat_facts_unknown'); });
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect((await h.run()).status).toBe(201);
+    const created = h.scope.scheduler.addTask.mock.calls[0][0];
+    expect(created.chatType).toBeUndefined();
+    expect(h.scope.logger.warn).toHaveBeenCalledWith(expect.stringContaining('chatType lookup failed'));
+  });
+
+  it('does not query chat facts for the virtual personal-delivery chat id', async () => {
+    const h = harness({ sessionId: '' });
+    h.scope.findActiveBySessionId = () => undefined;
+    h.scope.isTrustedHostIpcRequest = () => true;
+    h.body.task.executionPosition = 'top-level';
+    h.body.task.chatId = SCHEDULE_PRIVATE_CHAT_ID;
+    h.body.task.resultDelivery = { users: ['ou_recipient'], chats: [] };
+    h.scope.getChatRoutingFacts = vi.fn(async () => ({ external: false, mode: 'p2p' as const }));
+    h.scope.scheduler.addTask = vi.fn((value: unknown) => value);
+    expect((await h.run()).status).toBe(201);
+    expect(h.scope.getChatRoutingFacts).not.toHaveBeenCalled();
+    const created = h.scope.scheduler.addTask.mock.calls[0][0];
+    expect(created.chatId).toBe(SCHEDULE_PRIVATE_CHAT_ID);
+    expect(created.chatType).toBeUndefined();
   });
 });
 

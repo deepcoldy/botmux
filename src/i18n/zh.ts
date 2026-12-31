@@ -261,6 +261,10 @@ export const messages: Record<string, string> = {
   'idle_compact.notice.refused_busy': '⏲️ 会话已闲置 {minutes} 分钟，但试了 {attempts} 次 CLI 都不在可写入的空闲状态（正在写入别的输入、重启或尚未就绪），本次未自动压缩。',
   'idle_compact.notice.refused_unknown': '⏲️ 会话已闲置 {minutes} 分钟，但 CLI 没有接受这次自动 /compact（没能确认输入框可以安全写入），本次未自动压缩。',
   'idle_compact.notice.interrupted': '⏲️ 会话已闲置 {minutes} 分钟，但本次自动 /compact 被中断（取消或出错），未执行压缩。',
+  'compact_status.card.title': '🗜️ 压缩上下文',
+  'compact_status.card.compacting': '正在压缩上下文…压缩完成后这条消息会自动更新；若长时间没有更新，说明压缩被中断了。',
+  'compact_status.card.completed': '✅ 上下文压缩完成。',
+  'compact_status.card.interrupted': '⚠️ 压缩没有完成（被中断或超时），会话仍然可以继续使用。',
   'help.idlecompact': '/idlecompact [on|off|分钟] - 本会话闲置自动压缩：闲置 N 分钟（默认 55，1–59）后自动 /compact；不带参数查看状态（仅 Claude Code / tmux 后端 Codex）',
   'cmd.idlecompact.status_on': '⏲️ 闲置自动压缩：开（闲置 {minutes} 分钟后自动 /compact；上下文低于 {min}k tokens 时跳过）。`/idlecompact off` 关闭。',
   'cmd.idlecompact.status_off': '⏲️ 闲置自动压缩：关。`/idlecompact on` 开启（默认闲置 {minutes} 分钟），或 `/idlecompact <分钟>` 指定 1–59 分钟。',
@@ -332,6 +336,16 @@ export const messages: Record<string, string> = {
   'card.status.idle_silent': '✓ 本轮已结束（AI 判断无需回复） · 等待输入',
   'card.status.idle_failed': '执行失败',
   'card.status.idle_completed': '✓ 本轮已结束 · 等待输入',
+  'card.status.idle_owner_delivered': '✓ 已以本人身份回复',
+  'card.status.idle_owner_delivery_failed': '代发失败：{reason}',
+  'card.substitute_owner.source_p2p': '私聊 · {name}',
+  'card.substitute_owner.source_group': '群聊 · {chat}（{sender}）',
+  'card.substitute_owner.unknown_peer': '对方',
+  'card.substitute_owner.unknown_chat': '未命名群聊',
+  'card.substitute_owner.no_question_summary': '无文字提问摘要',
+  'card.substitute_owner.question': '提问：{question}',
+  'card.substitute_owner.denied': '仅 AI 分身机主本人可操作，或卡片已失效',
+  'card.action.owner_terminal_link': '仅本轮机主可打开 Web 终端；链接不包含终端访问令牌。',
   'card.status.background_wait': '⏳ 主回合已结束 · 后台子任务运行中（{count}）',
   'card.status.scheduled_timer_wait': '⏳ 定时等待中（{count}） · 可随时输入',
   'card.status.recovery_wait': '⏳ 上游暂不可用 · 预计 {at} 自动续跑',
@@ -721,6 +735,7 @@ export const messages: Record<string, string> = {
   'card.quote.toast_no_session': '当前话题没有活跃会话，无法把内容读进去。',
   'card.quote.toast_empty_topic': '这个话题里没有可读取的文本消息。',
   'card.quote.toast_busy': '会话正在处理上一条消息，请等它空闲后再读取。',
+  'card.quote.toast_already_submitted': '该指令已提交，请勿重复确认。',
   // 文案只承诺代码真正检查的东西：这里只判 chatId 是否解析得到（p2p 也有真实
   // chatId，因此进不了这条分支）。单聊不会报错，只是没有话题，最终落到
   // card.quote.empty。原文案写「只能在群聊里使用」，是代码没有实现的承诺。
@@ -729,6 +744,7 @@ export const messages: Record<string, string> = {
   'cmd.quote.injected_truncated': '📖 已把话题「{title}」读进本会话：共 {total} 条，因长度限制只放入最近 {count} 条（较早的 {dropped} 条未包含）。',
   // 取数本身被上限截断时用这条：真实总条数拿不到，绝不能报一个由取数上限推出的数字。
   'cmd.quote.injected_truncated_unknown': '📖 已把话题「{title}」读进本会话：该话题超过 {count} 条，只放入了最近 {count} 条，更早的未包含（更早的条数未知）。',
+  'cmd.quote.injected_partial': '📖 已把话题「{title}」已取到的最近 {count} 条消息读进本会话（拉取更早消息页时失败，更早历史存在缺口；可稍后重新执行 /quote 补读）。',
 
   // ─── /relay picker card (pull mode) ─────────────────────────────────────
   'card.relay.title': '📋 选择要接力到本群的会话',
@@ -956,9 +972,6 @@ export const messages: Record<string, string> = {
   'cmd.substitute.blocked': '⚠️ 当前群已被 bot 配置加入替身黑名单，替身不会在此触发，/substitute on 也无法开启。',
   'cmd.substitute.owner_only': '⚠️ 只有 owner/allowedUsers 可以修改替身模式开关。',
   'cmd.substitute.usage': '用法：@我 /substitute status｜on｜off',
-  'cmd.personalSubstitute.owner_only': '⚠️ 只有配置的个人替身本人可以暂停或恢复本人代答。',
-  'cmd.personalSubstitute.paused': '⏸️ 已暂停本会话的个人替身本人代答。显式触发前缀也不会绕过此暂停。',
-  'cmd.personalSubstitute.resumed': '▶️ 已恢复本会话的个人替身本人代答；其它触发、静默和外群规则仍然生效。',
   'cmd.personalSubstitute.platform_p2p_unsupported': '当前分身通过 Bot 接收群消息，暂不支持个人私聊。可在管理台将收件来源改为独立收件插件，并保留平台发送。',
   'cmd.stop.sent': '⏹ 已发送停止信号（^C），会话保留',
   'cmd.stop.waiting': '⏳ 会话还在启动：当前这条会撤下、不再执行；已经交给 CLI 的，等它开跑就停',
@@ -1383,6 +1396,8 @@ export const messages: Record<string, string> = {
   'cmd.watch.started': '✅ 已开始监听文档 {title}… 的评论（{mode}）。\n评论会喂进本会话，AI 回复会发回原评论讨论串。',
   'cmd.watch.started_moved': '✅ 已开始监听文档 {title}… 的评论（{mode}）。\n⚠️ 该文档原先绑定另一条会话，现已改绑到本会话。',
   'cmd.watch.started_lazy': '✅ 已登记监听文档 {title}… 的评论（{mode}）。\n当前没有绑定会话；首条符合条件的评论到来时自动创建文档会话并启动 CLI。',
+  'cmd.watch.started_group': '✅ 已登记监听文档 {title}… 的评论（{mode}）。\n评论交给绑定群的已有群会话处理，回复发回原评论串。群会话未启动时会等待并重试。',
+  'cmd.watch.started_kept': '✅ 已更新文档 {title}… 的评论监听（{mode}），保留原有会话绑定。',
   'cmd.watch.prewarming': '正在启动并预热 AI 会话：AI 会先读取文档、建立会议上下文，然后进入评论待命状态。',
   'cmd.watch.project_optional_session': '当前会话未绑定项目。是否需要结合本地代码回答？需要时发送 `/cd <项目目录>`；不操作则默认仅根据文档内容回答。',
   'cmd.watch.project_optional_lazy': '当前监听未绑定项目。默认仅根据文档内容回答；需要结合本地代码时，请重新执行并添加 `--dir <项目目录>`。',
@@ -1625,6 +1640,7 @@ export const messages: Record<string, string> = {
   'config.label.claudeAdvisorButton': 'Advisor 选项',
   'config.label.claudeAdvisorButtonModel': 'Advisor 开启时的模型',
   'config.label.streamingCardAutoTitle': '实时卡片使用自动总结标题',
+  'config.label.streamingCardSharedTopicAiTitle': '共享会话按新话题自动 AI 总结标题',
   'config.label.pinStreamingCard': '置顶实时卡片',
   'config.label.usageDisplay': '用量显示位置',
   'config.label.showUsageQuota': '显示账号额度（5h / 7d）',
@@ -2129,6 +2145,9 @@ export const messages: Record<string, string> = {
   'ai.cursor.background_task_note': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，不要再 botmux send，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才发一条 progress。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
   'ai.cursor.background_task_note_transcript': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
   'ai.claude.background_task_note_transcript': '后台任务（`run_in_background` 的命令、后台 Agent、Monitor）结束或产生事件时，Claude Code 会注入一条后台任务通知再开一轮——它不是飞书用户的新消息，但这一轮的最终 assistant message 会照常转发到飞书。例行事件（仍在运行、监视器重启、无新结论的中间状态）让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。若必须等用户输入、授权或拍板才能继续，优先用原生 AskUserQuestion；不用提问工具时，在写清卡点和所需操作的最终回复末尾另起一行输出 `BOTMUX_NEEDS_INPUT`，该回复会作为普通消息送达且标记不会显示。不要把该标记用于例行等待；已经用 `--attention` 发出求助时不要再用它，按既有静默规则避免重复。',
+  // silentTurnRecheck：真人直接发来的一轮被判静默后，再问一次；{name} {turnId} 必填
+  'ai.silent_recheck': '[BOTMUX_SILENT_RECHECK] 你刚才以 BOTMUX_NOTHING_TO_SEND 结束了一轮，对方什么都没收到。那条消息（{turnId}）是 {name} 直接发给你的，不是旁听到的。请再看一遍它：要回，就现在用 botmux send --response-kind final --mention-back 回；确认真的不用回，最终回复只输出 BOTMUX_NOTHING_TO_SEND，不会再问。已经做完的操作不要重做，也不要向对方提起这次提醒。',
+  'ai.silent_recheck_transcript': '[BOTMUX_SILENT_RECHECK] 你刚才以 BOTMUX_NOTHING_TO_SEND 结束了一轮，对方什么都没收到。那条消息（{turnId}）是 {name} 直接发给你的，不是旁听到的。请再看一遍它：要回，就现在把答复写在最终回复里；确认真的不用回，最终回复只输出 BOTMUX_NOTHING_TO_SEND，不会再问。已经做完的操作不要重做，也不要向对方提起这次提醒。',
   'ai.bridge.attachments_label': '[附件]',
   'ai.bridge.mentions_label': '[@提及]',
 

@@ -50,7 +50,7 @@ vi.mock('../src/core/turn-cli-identity.js', async () => {
 });
 
 import { personalSubstituteReactions } from '../src/core/personal-substitute-reactions.js';
-import * as bridgeGateway from '../src/core/plugins/im-user-bridge/gateway.js';
+import * as ownerBotUserSend from '../src/core/owner-bot-user-send.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
@@ -678,27 +678,36 @@ describe('turn reaction screen_update behavioral gate', () => {
     const worker = makeFakeWorker();
     const ds = makeDs({ session, worker, workerPort: 9999 });
     const turnId = 'om_personal_' + status;
-    const react = vi.fn(async (_platform, _payload, opts) => {
-      opts.onDispatch?.();
-      return { ok: true, pluginId: 'fixture', reactionId: 'rx_created' };
+    const ops: Array<[string, string]> = [];
+    const addSpy = vi.spyOn(ownerBotUserSend, 'addOwnerReactionViaPrivateBot').mockImplementation(async input => {
+      ops.push(['add', input.emojiType]);
+      return { ok: true, reactionId: 'rx_created' };
     });
-    const gateway = vi.spyOn(bridgeGateway, 'createImUserBridgeGateway').mockReturnValue({ react } as unknown as bridgeGateway.ImUserBridgeGateway);
+    const delSpy = vi.spyOn(ownerBotUserSend, 'deleteOwnerReactionViaPrivateBot').mockImplementation(async input => {
+      ops.push(['remove', input.reactionId]);
+      return { ok: true };
+    });
     try {
       __testOnly_setupWorkerHandlers(ds, worker);
       personalSubstituteReactions.begin(APP, ds.chatId, turnId, {
-        personal: true, transport: 'platform', personalBridge: { providerChatId: ds.chatId, source: {
-          chatType: 'group', messageId: turnId, internal: true, reactionPluginId: 'fixture',
-        } },
+        personal: true,
+        transport: 'platform',
+        personalOwner: { openId: 'ou_owner_fixture' },
+        personalBridge: {
+          providerChatId: ds.chatId,
+          source: { chatType: 'group', messageId: turnId, internal: true },
+        },
       }, session.sessionId);
       await flush();
       worker.emit('message', { type: 'turn_terminal', sessionId: session.sessionId, turnId, status });
       await flush();
-      expect(react.mock.calls.map(([, p]) => [p.action, p.emojiType, p.reactionId])).toEqual([
-        ['add', 'OnIt', undefined], ['remove', 'OnIt', 'rx_created'],
-      ]);
+      expect(ops).toEqual([['add', 'Get'], ['remove', 'rx_created']]);
       expect(mocks.addReaction).not.toHaveBeenCalled();
       expect(mocks.removeReaction).not.toHaveBeenCalled();
-    } finally { gateway.mockRestore(); }
+    } finally {
+      addSpy.mockRestore();
+      delSpy.mockRestore();
+    }
   });
 
   it('delivered partial output never becomes DONE', async () => {
@@ -894,6 +903,431 @@ describe('turn reaction screen_update behavioral gate', () => {
       expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_b', 'DONE');
     });
     expect(ds.pendingAckReactions).toEqual([]);
+  });
+
+  it.each(['working-edge', 'idle-continuation'] as const)(
+    'clean identified new turn after a background deferral settles its ack (%s)',
+    async shape => {
+      const worker = makeFakeWorker();
+      const ds = makeDs({
+        worker, workerPort: 9999, lastScreenStatus: 'working',
+        activeTurnId: 'turn_a', currentTurnId: 'turn_a',
+      });
+      __testOnly_setupWorkerHandlers(ds, worker);
+      await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+      // Turn A ends while a background task is still running.
+      worker.emit('message', {
+        type: 'screen_update', content: 'A idle', status: 'idle',
+        backgroundTasks: 1, turnId: 'turn_a',
+      });
+      await flush();
+      expect(ds.turnReactionsDeferredForBackground?.ackMessageIds).toEqual(['om_a']);
+
+      // Two plain text turns with no background task. Production frames carry
+      // the current capture turn id (currentBotmuxTurnId); the snapshot keeps
+      // protecting A while B's own receipt settles independently.
+      for (const [messageId, turnId] of [['om_b', 'turn_b'], ['om_c', 'turn_c']] as const) {
+        await noteTurnReceived(ds, messageId, undefined, undefined, turnId);
+        ds.currentTurnId = turnId;
+        if (shape === 'working-edge') {
+          worker.emit('message', { type: 'screen_update', content: 'working', status: 'working', turnId });
+        }
+        worker.emit('message', { type: 'screen_update', content: 'answer', status: 'idle', turnId });
+        await flush();
+        expect(mocks.addReaction).toHaveBeenCalledWith(APP, messageId, 'DONE');
+        expect(mocks.removeReaction).toHaveBeenCalledWith(APP, messageId, `rid_${messageId}`);
+      }
+      expect(ds.pendingAckReactions).toEqual([]);
+      expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+    },
+  );
+
+  it('anonymous old background-wake frame does not settle an admitted-but-unstarted type-ahead turn', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker, workerPort: 9999, lastScreenStatus: 'working',
+      activeTurnId: 'turn_a', currentTurnId: 'turn_a',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    worker.emit('message', {
+      type: 'screen_update', content: 'A idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+
+    // Type-ahead B is admitted and beginNewTurn advanced currentTurnId, but its
+    // own working frame has not been sampled. An anonymous A wake frame with
+    // background count must not DONE B (same boundary as shouldRebind).
+    await noteTurnReceived(ds, 'om_b', undefined, undefined, 'turn_b');
+    ds.currentTurnId = 'turn_b';
+    worker.emit('message', { type: 'screen_update', content: 'A wake working', status: 'working', backgroundTasks: 1 });
+    worker.emit('message', { type: 'screen_update', content: 'A wake idle', status: 'idle', backgroundTasks: 1 });
+    await flush();
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a', 'om_b']);
+    expect(ds.turnReactionsDeferredForBackground?.ackMessageIds).toEqual(['om_a']);
+
+    // The zero-count drain frame (still anonymous) releases A's snapshot but
+    // must not use A's drain as proof that B's turn finished.
+    worker.emit('message', { type: 'screen_update', content: 'A drained', status: 'idle' });
+    await flush();
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_b']);
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+
+    // B's own identified idle edge settles B.
+    worker.emit('message', { type: 'screen_update', content: 'B answer', status: 'working', turnId: 'turn_b' });
+    worker.emit('message', { type: 'screen_update', content: 'B idle', status: 'idle', turnId: 'turn_b' });
+    await flush();
+    expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions).toEqual([]);
+  });
+
+  it('outcome-based CLI does not settle a receipt from an idle continuation before terminal', async () => {
+    getBot(APP).config.cliId = 'traex';
+    const session = sessionStore.createSession('oc_x', 'om_root', 'outcome idle', 'group', 'chat');
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      session, worker, workerPort: 9999, lastScreenStatus: 'idle',
+      currentTurnId: 'turn_t',
+      pendingAckReactions: [{ messageId: 'om_t', reactionId: 'rid_t', turnId: 'turn_t' }],
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'screen_update', content: 'idle', status: 'idle', turnId: 'turn_t' });
+    await flush();
+    expect(mocks.removeReaction).not.toHaveBeenCalledWith(APP, 'om_t', 'rid_t');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_t', 'DONE');
+    expect(ds.pendingAckReactions).toHaveLength(1);
+  });
+
+  it('turn_terminal without background wait releases a stale deferral on a screen-edge CLI', async () => {
+    const session = sessionStore.createSession('oc_x', 'om_root', 'terminal release', 'group', 'chat');
+    const worker = makeFakeWorker();
+    const ds = makeDs({ session, worker, workerPort: 9999, lastScreenStatus: 'working' });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    worker.emit('message', {
+      type: 'screen_update', content: 'idle', status: 'idle', backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+    expect(ds.turnReactionsDeferredForBackground).toBeTruthy();
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: session.sessionId,
+      turnId: 'turn_a', status: 'completed',
+    });
+    await flush();
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+    expect(ds.pendingAckReactions).toEqual([]);
+    expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_a', 'rid_om_a');
+  });
+
+  it('turn_terminal with background tasks keeps the deferred reaction batch', async () => {
+    const session = sessionStore.createSession('oc_x', 'om_root', 'terminal hold', 'group', 'chat');
+    const worker = makeFakeWorker();
+    const ds = makeDs({ session, worker, workerPort: 9999, lastScreenStatus: 'working' });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    worker.emit('message', {
+      type: 'screen_update', content: 'idle', status: 'idle', backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: session.sessionId,
+      turnId: 'turn_a', status: 'completed', backgroundTasks: 1,
+    });
+    await flush();
+    expect(ds.turnReactionsDeferredForBackground?.ackMessageIds).toEqual(['om_a']);
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a']);
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+  });
+
+  it('terminal outcome for an older turn must not settle a batch rebound by a newer turn', async () => {
+    const session = sessionStore.createSession('oc_x', 'om_root', 'terminal rebind', 'group', 'chat');
+    const worker = makeFakeWorker();
+    const ds = makeDs({ session, worker, workerPort: 9999, lastScreenStatus: 'working' });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    worker.emit('message', {
+      type: 'screen_update', content: 'A idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+    const capturedBatch = ds.turnReactionsDeferredForBackground;
+    expect(capturedBatch).toBeTruthy();
+
+    // A's terminal starts the async outcome/delivery drain. Before it resolves,
+    // type-ahead B starts and rebinds the deferred batch to include both acks.
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: session.sessionId,
+      turnId: 'turn_a', status: 'completed',
+    });
+    await noteTurnReceived(ds, 'om_b', undefined, undefined, 'turn_b');
+    ds.currentTurnId = 'turn_b';
+    worker.emit('message', {
+      type: 'screen_update', content: 'B working', status: 'working',
+      backgroundTasks: 1, turnId: 'turn_b',
+    });
+    worker.emit('message', {
+      type: 'screen_update', content: 'B idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_b',
+    });
+    expect(ds.turnReactionsDeferredForBackground?.ackMessageIds).toEqual(['om_a', 'om_b']);
+
+    await flush();
+    // The old terminal's outcome must not DONE B while B's batch is rebound and
+    // its background wait is still active.
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toContain('om_b');
+    expect(ds.turnReactionsDeferredForBackground).not.toBe(capturedBatch);
+  });
+
+  it('turn_terminal with authorityHeldForBackground keeps the deferred batch', async () => {
+    const session = sessionStore.createSession('oc_x', 'om_root', 'terminal authority hold', 'group', 'chat');
+    const worker = makeFakeWorker();
+    const ds = makeDs({ session, worker, workerPort: 9999, lastScreenStatus: 'working' });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    worker.emit('message', {
+      type: 'screen_update', content: 'idle', status: 'idle', backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: session.sessionId,
+      turnId: 'turn_a', status: 'completed', authorityHeldForBackground: true,
+    });
+    await flush();
+    expect(ds.turnReactionsDeferredForBackground?.ackMessageIds).toEqual(['om_a']);
+  });
+
+  it('old terminal callback must not DONE a deferred ack after worker ownership changes during drain', async () => {
+    const worker = makeFakeWorker();
+    const session = sessionStore.createSession('oc_x', 'om_root', 'drain-owner', 'group', 'chat');
+    const ds = makeDs({
+      session, worker, workerPort: 9999, lastScreenStatus: 'working',
+      currentTurnId: 'turn_a', activeTurnId: 'turn_a',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    ds.session.turnDeliveryBlocks = { turn_a: { resolvedBy: 'agent', resolvedByHuman: false } } as never;
+    ds.agentAttention = { kind: 'blocked', reason: 'r', at: Date.now(), source: 'agent', turnId: 'turn_a' };
+    worker.emit('message', {
+      type: 'screen_update', content: 'A idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+    const capturedLatch = ds.turnReactionsDeferredForBackground;
+    expect(capturedLatch?.ackMessageIds).toEqual(['om_a']);
+
+    // The terminal outcome drain is still pending when the session worker is
+    // replaced (same generation, so the generation guard alone cannot tell).
+    const release = beginFinalOutputDelivery(ds, 'turn_a');
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: session.sessionId, turnId: 'turn_a', status: 'completed',
+    });
+    ds.worker = makeFakeWorker();
+    release();
+    // The attention is cleared by the outcome callback before the reaction
+    // helper runs; wait on it so the negative assertions are not vacuous.
+    await vi.waitFor(() => expect(ds.agentAttention).toBeUndefined());
+
+    expect(mocks.removeReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'rid_om_a');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a']);
+    expect(ds.turnReactionsDeferredForBackground).toBe(capturedLatch);
+  });
+
+  it('stale terminal callback must not clear the latch created by the replacement worker generation', async () => {
+    const worker = makeFakeWorker();
+    const session = sessionStore.createSession('oc_x', 'om_root', 'drain-newgen', 'group', 'chat');
+    const ds = makeDs({
+      session, worker, workerPort: 9999, lastScreenStatus: 'working',
+      currentTurnId: 'turn_a', activeTurnId: 'turn_a',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    ds.session.turnDeliveryBlocks = { turn_a: { resolvedBy: 'agent', resolvedByHuman: false } } as never;
+    ds.agentAttention = { kind: 'blocked', reason: 'r', at: Date.now(), source: 'agent', turnId: 'turn_a' };
+    worker.emit('message', {
+      type: 'screen_update', content: 'A idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+    const release = beginFinalOutputDelivery(ds, 'turn_a');
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: session.sessionId, turnId: 'turn_a', status: 'completed',
+    });
+
+    // Replacement generation starts and its own background edge builds a new
+    // latch while the old terminal's drain is still unresolved.
+    const replacement = makeFakeWorker();
+    ds.workerGeneration = (ds.workerGeneration ?? 1) + 1;
+    ds.worker = replacement;
+    __testOnly_setupWorkerHandlers(ds, replacement);
+    await noteTurnReceived(ds, 'om_b', undefined, undefined, 'turn_b');
+    ds.currentTurnId = 'turn_b';
+    replacement.emit('message', {
+      type: 'screen_update', content: 'B working', status: 'working', turnId: 'turn_b',
+    });
+    replacement.emit('message', {
+      type: 'screen_update', content: 'B idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_b',
+    });
+    await flush();
+    const newLatch = ds.turnReactionsDeferredForBackground;
+    expect(newLatch).toBeTruthy();
+    expect(newLatch?.workerGeneration).toBe(ds.workerGeneration);
+
+    release();
+    await vi.waitFor(() => expect(ds.agentAttention).toBeUndefined());
+
+    expect(ds.turnReactionsDeferredForBackground).toBe(newLatch);
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+  });
+
+  it('releases a stale background deferral at admission once all background signals are clear', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker, workerPort: 9999, lastScreenStatus: 'working',
+      currentTurnId: 'turn_a', activeTurnId: 'turn_a',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    worker.emit('message', {
+      type: 'screen_update', content: 'A idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+    expect(ds.turnReactionsDeferredForBackground?.ackMessageIds).toEqual(['om_a']);
+
+    // The completion projection is clear (aggregate count, held CoT and last
+    // frame hold flag all gone, session idle) without another frame reaching
+    // the per-frame settle. Admission reconciles before the new ack is pushed.
+    ds.backgroundTaskCount = undefined;
+    ds.cotHeldForBackground = undefined;
+    ds.lastScreenCotHoldForBackground = false;
+    await noteTurnReceived(ds, 'om_b', undefined, undefined, 'turn_b');
+    await flush();
+
+    expect(ds.turnReactionsDeferredForBackground).toBeUndefined();
+    expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_a', 'rid_om_a');
+    expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+    // The new ack is registered after the snapshot release and stays pending.
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_b']);
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+  });
+
+  it.each([
+    ['background count still reported', (d: DaemonSession) => { d.backgroundTaskCount = 1; }],
+    ['last frame still carries the CoT hold', (d: DaemonSession) => {
+      d.backgroundTaskCount = undefined;
+      d.lastScreenCotHoldForBackground = true;
+    }],
+    ['session is still working', (d: DaemonSession) => { d.lastScreenStatus = 'working'; }],
+  ] as const)('keeps the deferral at admission while %s', async (_label, mutate) => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker, workerPort: 9999, lastScreenStatus: 'working',
+      currentTurnId: 'turn_a', activeTurnId: 'turn_a',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_a', undefined, undefined, 'turn_a');
+    worker.emit('message', {
+      type: 'screen_update', content: 'A idle', status: 'idle',
+      backgroundTasks: 1, turnId: 'turn_a',
+    });
+    await flush();
+    mutate(ds);
+
+    await noteTurnReceived(ds, 'om_b', undefined, undefined, 'turn_b');
+    await flush();
+
+    expect(ds.turnReactionsDeferredForBackground?.ackMessageIds).toEqual(['om_a']);
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a', 'om_b']);
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+  });
+
+  it('does not settle an anonymous idle-continuation frame for an admitted but unstarted turn', async () => {
+    // Admission advances currentTurnId before the turn's own working frame is
+    // sampled; a stale anonymous idle viewport update is not completion evidence.
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker, workerPort: 9999, lastScreenStatus: 'idle', currentTurnId: 'turn_b',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_b', undefined, undefined, 'turn_b');
+
+    worker.emit('message', { type: 'screen_update', content: 'stale idle', status: 'idle' });
+    await flush();
+
+    expect(mocks.removeReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'rid_om_b');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_b']);
+  });
+
+  it.each([
+    ['a background count', { backgroundTasks: 1 }],
+    ['a CoT hold flag', { cotHoldForBackground: true }],
+  ] as const)('identified idle continuation keeps the ack while %s is active', async (_label, extra) => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker, workerPort: 9999, lastScreenStatus: 'idle', currentTurnId: 'turn_b',
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+    await noteTurnReceived(ds, 'om_b', undefined, undefined, 'turn_b');
+
+    worker.emit('message', {
+      type: 'screen_update', content: 'idle', status: 'idle', turnId: 'turn_b', ...extra,
+    });
+    await flush();
+
+    expect(mocks.removeReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'rid_om_b');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_b']);
+  });
+
+  it.each([
+    ['a different current turn', { turn: 'turn_other', frame: {} }],
+    ['background work still reported', { turn: 'turn_a', frame: { backgroundTasks: 1 } }],
+  ] as const)('does not settle an anonymous idle-continuation frame for %s', async (_label, spec) => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker, workerPort: 9999, lastScreenStatus: 'idle',
+      currentTurnId: spec.turn,
+      pendingAckReactions: [{ messageId: 'om_a', reactionId: 'rid_om_a', turnId: 'turn_a' }],
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', { type: 'screen_update', content: 'done', status: 'idle', ...spec.frame });
+    await flush();
+
+    expect(mocks.removeReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'rid_om_a');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a']);
+  });
+
+  it('does not settle an older ack from an anonymous idle-continuation frame when currentTurnId is stale', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeDs({
+      worker, workerPort: 9999, lastScreenStatus: 'idle',
+      currentTurnId: 'turn_a',
+      pendingAckReactions: [
+        { messageId: 'om_a', reactionId: 'rid_om_a', turnId: 'turn_a' },
+        { messageId: 'om_b', reactionId: 'rid_om_b', turnId: 'turn_b' },
+      ],
+    });
+    __testOnly_setupWorkerHandlers(ds, worker);
+
+    worker.emit('message', { type: 'screen_update', content: 'done', status: 'idle' });
+    await flush();
+
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_a', 'DONE');
+    expect(mocks.addReaction).not.toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a', 'om_b']);
   });
 
   it.each(['progress', 'diagnostic', 'answer', 'legacy', 'silent'] as const)('structured terminal classifies %s delivery before finishing reactions', async kind => {

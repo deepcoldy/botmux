@@ -33,7 +33,6 @@ import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
   personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pOwner as personalSubstituteNativeGroupOwner,
-  personalSubstituteScopeRejection,
 } from './personal-substitute-config.js';
 import { PersonalSubstituteNativeGroupMembership } from './personal-substitute-native-group-membership.js';
 import { ownerSendReady, probeLarkCapabilities } from '../platform/lark-capabilities-client.js';
@@ -549,9 +548,8 @@ export class PersonalSubstituteNativeGroupPoller {
       const chatMode = item?.chat_mode;
       if (!item || (chatMode !== 'group' && chatMode !== 'topic') || !chatId?.startsWith('oc_')
           || typeof item.external !== 'boolean' || seenChatIds.has(chatId) || excludedChatIds.has(chatId)) continue;
-      // Scope and explicit exclusions are applied before cursor registration or
-      // message reads, not after a message has already reached admission.
-      if (personalSubstituteScopeRejection(active.mode.personalSubstitute, 'group', chatId, [chatId])) continue;
+      // Bot membership and managed-chat exclusions are applied before cursor
+      // registration or message reads, not after a message reaches admission.
       seenChatIds.add(chatId);
       chats.push({
         chatId,
@@ -582,8 +580,7 @@ export class PersonalSubstituteNativeGroupPoller {
       && Number.isSafeInteger(hint.activeAtMs) && hint.activeAtMs >= 0
       && discoveredAtMs <= hint.activeAtMs + this.threadActiveTtlMs
       && (!hint.threadId || isNativeTopicId(hint.threadId))
-      && !excludedChatIds.has(hint.chatId)
-      && !personalSubstituteScopeRejection(active.mode.personalSubstitute, 'group', hint.chatId, [hint.chatId]));
+      && !excludedChatIds.has(hint.chatId));
     const metadata: NativeP2pChatMetadata[] = hints.flatMap(hint =>
       (hint.chatMode === 'group' || hint.chatMode === 'topic') && typeof hint.isExternal === 'boolean'
         ? [{
@@ -716,6 +713,7 @@ export class PersonalSubstituteNativeGroupPoller {
         sender: { ...sender, isSelf: self },
         mentions,
         text,
+        ...(messageType === 'post' ? { postContent: content } : {}),
         hasAttachments: (messageType !== 'text' && messageType !== 'post')
           || /["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(content),
         createdAtMs,
@@ -737,24 +735,22 @@ export class PersonalSubstituteNativeGroupPoller {
       recordNativeGroupSettlement(this.options.larkAppId, chat, message, dirname(this.store.filename))))(chatId, messageId);
   }
 
-  private async currentExclusions(active: ActiveNativeGroupConfig, signal: AbortSignal): Promise<ReadonlySet<string>> {
+  private async currentExclusions(signal: AbortSignal): Promise<ReadonlySet<string>> {
     const botChatIds = await this.membership.snapshot(signal);
     return new Set([
       ...botChatIds,
       ...(this.options.managedChatIds?.() ?? []),
-      ...(active.mode.personalSubstitute.excludedChats ?? []),
     ]);
   }
 
   private async chatExcluded(active: ActiveNativeGroupConfig, chatId: string, signal: AbortSignal): Promise<boolean> {
-    // Config, Bot membership and managed-session authority can all change while
-    // discovery or a previous delivery is awaiting. Re-read them before every
-    // durable claim so a newly excluded chat is deferred, never settled.
+    // Bot membership and managed-session authority can change while discovery or
+    // a previous delivery is awaiting. Re-read them before every durable claim
+    // so a newly excluded chat is deferred, never settled.
     this.reconcile();
     if (signal.aborted || this.active !== active) return true;
-    const excluded = await this.currentExclusions(active, signal);
-    return signal.aborted || excluded.has(chatId)
-      || personalSubstituteScopeRejection(active.mode.personalSubstitute, 'group', chatId, [chatId]) !== undefined;
+    const excluded = await this.currentExclusions(signal);
+    return signal.aborted || excluded.has(chatId);
   }
 
   private discoverThread(
@@ -1091,8 +1087,7 @@ export class PersonalSubstituteNativeGroupPoller {
       this.maxActiveThreadsPerChat,
     ).filter(container => {
       const chatId = container.chat.chatId;
-      if (!container.chat.chatMode || excludedChatIds.has(chatId)
-          || personalSubstituteScopeRejection(active.mode.personalSubstitute, 'group', chatId, [chatId])) return false;
+      if (!container.chat.chatMode || excludedChatIds.has(chatId)) return false;
       const retry = this.threadRetries.get(`${chatId}:${container.thread.threadId}`);
       return !retry || retry.retryAt <= observedAtMs;
     }).sort((left, right) => {
@@ -1149,27 +1144,25 @@ export class PersonalSubstituteNativeGroupPoller {
     // Authorization precedes first baseline creation: enabling while still
     // unauthorized must not make the later first authorized round replay a gap.
     this.store.ensureOwner(this.options.larkAppId, active.owner.openId, active.epoch, this.now());
-    const excludedChatIds = await this.currentExclusions(active, signal);
+    const excludedChatIds = await this.currentExclusions(signal);
     if (signal.aborted) return 0;
     const discovered = await this.discoverChats(active, auth, roundStartedAtMs, excludedChatIds, signal);
-    // Discovery itself can yield while Bot membership, a managed session or the
-    // allowlist changes. Revalidate before any chat is scheduled.
+    // Discovery itself can yield while Bot membership or a managed session
+    // changes. Revalidate before any chat is scheduled.
     this.reconcile();
     if (signal.aborted || this.active !== active) return 0;
-    const liveExcludedChatIds = await this.currentExclusions(active, signal);
+    const liveExcludedChatIds = await this.currentExclusions(signal);
     const { hints: threadHints, resolutionChats } = this.registerThreadHints(
       active, roundStartedAtMs, liveExcludedChatIds,
     );
-    const activeWindow = discovered.filter(chat => !liveExcludedChatIds.has(chat.chatId)
-      && !personalSubstituteScopeRejection(active.mode.personalSubstitute, 'group', chat.chatId, [chat.chatId]));
+    const activeWindow = discovered.filter(chat => !liveExcludedChatIds.has(chat.chatId));
     const currentRanks = new Map(activeWindow.map((chat, rank) => [chat.chatId, rank]));
     const rankChanged = currentRanks.size !== this.previousActiveRanks.size
       || [...currentRanks].some(([chatId, rank]) => this.previousActiveRanks.get(chatId) !== rank)
       || [...this.previousActiveRanks.keys()].some(chatId => !currentRanks.has(chatId));
     const interrupted = [
       ...this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId)
-        .filter((chat): chat is NativeGroupChat => !liveExcludedChatIds.has(chat.chatId) && chat.chatMode !== undefined
-          && !personalSubstituteScopeRejection(active.mode.personalSubstitute, 'group', chat.chatId, [chat.chatId])),
+        .filter((chat): chat is NativeGroupChat => !liveExcludedChatIds.has(chat.chatId) && chat.chatMode !== undefined),
       // A root-only local Session may be the only remaining evidence of an
       // active thread. Schedule a bounded chat read to resolve omt_ even when
       // this chat is absent from the provider's active-first discovery page.

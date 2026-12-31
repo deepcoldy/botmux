@@ -565,8 +565,7 @@ export async function updateTurnReplyCard(
       text = sanitizeLocalAddressText(text, localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       const file = join(store.directory, `${store.id(key)}-reply.md`);
       atomicWriteFileSync(file, text, { mode: 0o600, followTargetSymlink: false });
-      const fileKey = await uploadFile(ds.larkAppId, file);
-      beforeEffect();
+      const fileKey = await uploadFile(ds.larkAppId, file, { beforeWrite: beforeEffect });
       beforeEffect();
       const content = JSON.stringify({ file_key: fileKey });
       const messageId = await send(content, 'file', uuid, beforeEffect);
@@ -1382,7 +1381,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       const file = join(store.directory, `${store.id(record)}-reply.md`);
       atomicWriteFileSync(file, text, { mode: 0o600, followTargetSymlink: false });
       beforeEffect();
-      const fileKey = await uploadFile(record.larkAppId, file);
+      const fileKey = await uploadFile(record.larkAppId, file, { beforeWrite: beforeEffect });
       beforeEffect();
       const content = JSON.stringify({ file_key: fileKey });
       return record.rootId?.startsWith('om_') && record.rootId !== record.chatId

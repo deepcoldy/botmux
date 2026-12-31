@@ -4,7 +4,8 @@ import { groupContextSharingStatus } from '../../src/services/group-context-sett
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
 import { privateReplyEnabled } from '../../src/core/private-reply.js';
-import { fallbackTurnId } from '../../src/core/reply-target.js';
+import { fallbackTurnId, isPersonalSubstituteTurn } from '../../src/core/reply-target.js';
+import { personalSubstituteOwnerDmTarget } from '../../src/core/personal-substitute-owner-dm-card.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
@@ -38,6 +39,7 @@ import { isStructuredNoticeProtocolMessage } from '../../src/services/structured
 import { hasProvenHandoffActor, resolveFinalOutputHandoffActor } from '../../src/services/final-output-handoff-store.js';
 import { nativeFinalPublicationContent } from '../../src/services/output-delivery-journal.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
+import { isLarkOutboundCancelledError, LarkOutboundCancelledError } from '../../src/im/lark/outbound-cancel.js';
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
 import {
@@ -63,6 +65,12 @@ import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-stor
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import {
+  recordTurnDeliverySink,
+  restoreTurnDeliverySink,
+  snapshotTurnDeliverySink,
+  syncTurnDeliverySinkFromLedger,
+} from '../../src/core/turn-absorption.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
@@ -162,6 +170,10 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'noteDeliveryAdmissionAttempt') return noteDeliveryAdmissionAttempt;
   if (key === 'rollbackDeliveryAdmissionAttempt') return rollbackDeliveryAdmissionAttempt;
   if (key === 'confirmDeliveryAdmission') return confirmDeliveryAdmission;
+  if (key === 'recordTurnDeliverySink') return recordTurnDeliverySink;
+  if (key === 'snapshotTurnDeliverySink') return snapshotTurnDeliverySink;
+  if (key === 'restoreTurnDeliverySink') return restoreTurnDeliverySink;
+  if (key === 'syncTurnDeliverySinkFromLedger') return syncTurnDeliverySinkFromLedger;
   // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
   // scopes that do not model a restart have none in flight.
   if (key === 'isSessionRestartInFlight') return () => false;
@@ -260,6 +272,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
   if (key === 'fallbackTurnId') return fallbackTurnId;
+  if (key === 'isPersonalSubstituteTurn') return isPersonalSubstituteTurn;
+  if (key === 'personalSubstituteOwnerDmTarget') return personalSubstituteOwnerDmTarget;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
@@ -349,6 +363,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'checkFinalOnlyRouterDelivery') return checkFinalOnlyRouterDelivery;
   if (key === 'nativeFinalPublicationContent') return nativeFinalPublicationContent;
   if (key === 'ProtectedResultStore') return ProtectedResultStore;
+  if (key === 'LarkOutboundCancelledError') return LarkOutboundCancelledError;
+  if (key === 'isLarkOutboundCancelledError') return isLarkOutboundCancelledError;
   // #5563: the plugin_result_delivery slice computes host readProtection via
   // these policy helpers; source slicing erases the module import, so wire the
   // real bindings instead of falling back to globalThis (undefined call hung

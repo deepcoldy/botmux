@@ -2100,6 +2100,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(webhookRes.ok).toBe(true);
       expect(incumbent.session.turnReplyContexts?.[webhookRes.triggerId!]).toEqual({
         target: { mode: 'thread', rootMessageId: 'om_webhook_seed' },
+        deliverySink: 'lark',
       });
       expect(incumbent.session.replyThreadAliases?.om_webhook_seed).toBeDefined();
 

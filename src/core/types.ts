@@ -53,6 +53,8 @@ export interface FrozenCard {
   /** 冻结时的 idle 卡头标签：'silent' = 判定无需回复；'completed' = transcript
    *  模式下最终回复卡已投递。新写入以此为准，`silentIdle` 仅为读旧盘保留。 */
   idleLabel?: 'silent' | 'completed' | 'failed';
+  /** Exact owner-authored delivery outcome captured when this card was frozen. */
+  ownerDelivery?: { status: 'delivered' | 'failed'; reason?: string };
 }
 
 /** Resolve effective display mode for a frozen card.
@@ -826,7 +828,14 @@ export interface DaemonSession {
     pendingReactionId?: Promise<string | undefined>;
     owns?: () => boolean;
     turnId?: string;
+    /** Frozen private-Bot owner reaction policy snapshot so settlement/cleanup
+     *  never falls back to Bot identity even if replyTargets evicts the turn. */
+    nativePolicy?: { openId: string; unionId?: string; emojiType: string; doneEmojiType: string | null };
   }>;
+  /** In-memory proof of confirmed owner-final delivery for native personal-substitute
+   *  turns (non-failed, non-cancelled, non-empty). Used to prevent screen-only
+   *  idle edges from adding a DONE reaction without a delivered reply. */
+  deliveredNativeOwnerTurns?: Set<string>;
   /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
    *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
    *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so
@@ -940,6 +949,10 @@ export interface DaemonSession {
     dispatchAttempt?: number;
     workerGeneration: number;
   };
+  /** Last raw screen frame's cotHoldForBackground, used to avoid releasing a
+   * background-reaction deferral at new-turn admission while a Monitor hold is
+   * still being reported. Transient presentation state. */
+  lastScreenCotHoldForBackground?: boolean;
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {
@@ -1061,6 +1074,16 @@ export interface DaemonSession {
    *  Read at turn_terminal to decide whether a deliberately-silent turn owes an
    *  auto receipt. In-memory only: a daemon restart mid-turn skips the receipt. */
   turnExplicitMentions?: Set<string>;
+  /** Turns a person addressed to this bot directly: an @, or a DM with it.
+   *  An un-@'d topic message does not count: several bots in that topic may
+   *  all receive it. Written next to turnExplicitMentions, so
+   *  only model turns of inbound IM messages are in it; a stop drops it. Read
+   *  by silentTurnRecheck (core/silent-turn-recheck.ts). In-memory only. */
+  directlyAddressedTurns?: Set<string>;
+  /** The session's latest silent-turn recheck (silentTurnRecheck). Until its turn
+   *  is submitted, `cancel` drops it; once `abandoned`, its identity preparation
+   *  must not publish. In-memory only. */
+  silentRecheck?: { turnId: string; abandoned: () => boolean; cancel: () => void };
   /** Set when the LAST completed turn ended as deliberate silence (worker
    *  terminal outputDisposition 'nothing_to_send'). Drives the idle-card label
    *  「已处理 · 判定无需回复」 instead of 「等待输入」 so users can tell "chose
@@ -1071,6 +1094,16 @@ export interface DaemonSession {
    *  idle 时卡头显示「已完成」而非「等待输入」。清理点与 `silentIdleTurnId`
    *  完全一致（每个新轮次入口）。内存态，不落盘。 */
   completedIdleTurnId?: string;
+  /** Exact personal-owner delivery outcome for the current owner-DM live card.
+   * Set only after the owner-authored final send settles, never from CLI idle. */
+  personalOwnerDmDelivery?: {
+    turnId: string;
+    status: 'delivered' | 'failed';
+    reason?: string;
+    ownerOpenId: string;
+    cardId?: string;
+    cardNonce?: string;
+  };
   failedIdleTurnId?: string;
   /** Last user-visible output carrier observed for each in-flight turn. The
    *  worker reconstructs explicit-send entries from the durable turn-sends

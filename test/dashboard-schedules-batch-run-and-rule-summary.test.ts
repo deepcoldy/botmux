@@ -519,6 +519,62 @@ describe('Schedules UX: rule summaries, batch run, hidden-selection safety, and 
     expect(root.findByProps({ 'data-batch-op': 'delete' }).props.disabled).toBe(false);
   });
 
+  it('keeps overlapping manual runs pending independently and blocks a batch containing the same task', async () => {
+    const rows = ['alpha', 'beta', 'gamma'].map(id => ({
+      id, name: id, schedule: '0 9 * * *', parsed: { kind: 'cron' as const, display: 'daily' },
+      enabled: true, lastStatus: 'ok' as const, larkAppId: 'cli_bot_a',
+    }));
+    store.replaceSnapshot([], rows, 'Asia/Shanghai');
+    let now = 0;
+    vi.stubGlobal('performance', { now: () => now });
+    const runs: string[] = [];
+    const replies: Array<(response: Response) => void> = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (!url.endsWith('/run')) return fetchMock(url);
+      runs.push(url);
+      return new Promise<Response>(resolve => replies.push(resolve));
+    });
+    await act(async () => { renderer = TestRenderer.create(createElement(SchedulesPage)); });
+    const root = renderer!.root;
+    const row = (id: string) => root.findAllByProps({ 'data-id': id })[0]!;
+    const run = (id: string) => row(id).findByProps({ 'data-op': 'run' });
+    const batch = () => root.findByProps({ 'data-batch-op': 'run' });
+    act(() => root.findByProps({ 'data-action': 'select-all-visible' }).props.onClick());
+
+    act(() => {
+      run('alpha').props.onClick();
+      run('beta').props.onClick();
+    });
+    expect(run('alpha').props.disabled).toBe(true);
+    expect(run('beta').props.disabled).toBe(true);
+    expect(run('gamma').props.disabled).toBe(false);
+    expect(batch().props.disabled).toBe(true);
+    // A late activation may reach the handler even with the button disabled.
+    await act(async () => {
+      run('alpha').props.onClick();
+      batch().props.onClick();
+    });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(runs).toEqual(['/api/schedules/alpha/run', '/api/schedules/beta/run']);
+
+    now += 60_000;
+    await act(async () => { replies[0]!(Response.json({ ok: false })); });
+    expect(run('alpha').props.disabled).toBe(false);
+    expect(run('beta').props.disabled).toBe(true);
+    expect(batch().props.disabled).toBe(true);
+    await act(async () => { replies[1]!(Response.json({ ok: true })); });
+    expect(batch().props.disabled).toBe(false);
+    await act(async () => {
+      batch().props.onClick();
+      // The inverse race must be guarded before the confirmation is resolved.
+      run('alpha').props.onClick();
+    });
+    expect(runs.slice(2).sort()).toEqual([
+      '/api/schedules/alpha/run', '/api/schedules/beta/run', '/api/schedules/gamma/run',
+    ]);
+    await act(async () => { for (const reply of replies.slice(2)) reply(Response.json({ ok: true })); });
+  });
+
   it('claims a batch before confirmation and releases it after completion', async () => {
     store.replaceSnapshot([], [
       { id: 'double-1', name: 'One', schedule: '0 9 * * *', parsed: { kind: 'cron', display: '0 9 * * *' }, enabled: true, lastStatus: 'ok', larkAppId: 'cli_bot_a' },

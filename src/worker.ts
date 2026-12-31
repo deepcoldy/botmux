@@ -232,6 +232,8 @@ import { buildCloseResultMessage, normalizeDestroyResult, mayRestoreWriteAdmissi
 import { isRemoteBackendType, killOwnedPersistentBackendTarget as retireOwnedPersistentBackendTarget, killPersistentBackendTarget as retirePersistentBackendTarget, killPersistentSession as retirePersistentSession, probePersistentBackendTarget, probePersistentBackendTargetAfterKill, probePersistentSession, resolvePersistentBackendTarget, shouldRejectPersistentPostKillProbe, type PersistentBackendType } from './core/persistent-backend.js';
 import { finalizeRawCommandDelivery, typeRawCommandLine, writeRawCommandLine } from './core/raw-command-writer.js';
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from './core/local-passthrough-turn.js';
+import { CompactPassthroughTurnTracker, isCompactPassthroughSupported } from './core/compact-passthrough-turn.js';
+import { isHumanInboundTurnId } from './core/reply-target.js';
 import { isCompactCommandContent, isLocalCliCommand } from './core/passthrough-commands.js';
 import {
   decodeTerminalWriteFrameSource,
@@ -793,7 +795,14 @@ import { startCursorCot, stopAllCursorCot, stopCursorCot, type CursorCotEntry } 
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
 import { KimiActivityObserver } from './services/kimi-cot.js';
 import { findAntigravityConversationIdByPid, findAttestedAntigravityConversationId } from './services/antigravity-discovery.js';
-import { AntigravitySessionLog } from './services/antigravity-session-fork.js';
+import { AntigravitySessionLog, antigravitySessionLogPath } from './services/antigravity-session-fork.js';
+import {
+  AntigravityStartupAuthRetryController,
+  captureAntigravityStartupAuthLogBaseline,
+  classifyAntigravityStartupAuthLog,
+  readAntigravityStartupAuthLogSegment,
+  type AntigravityStartupAuthLogBaseline,
+} from './services/antigravity-startup-auth-recovery.js';
 import {
   AntigravityNativeQuotaLog,
   AntigravityTurnWriteWatermarks,
@@ -7206,6 +7215,105 @@ let startupBlocker: {
   notifiedKeys: Set<string>;
 } | null = null;
 
+const antigravityStartupAuthRetry = new AntigravityStartupAuthRetryController();
+let antigravityStartupAuthLogBaseline: AntigravityStartupAuthLogBaseline | undefined;
+let antigravityStartupAuthRetryTimer: ReturnType<typeof setTimeout> | undefined;
+let antigravityStartupAuthRetryTimerGeneration = -1;
+
+function clearAntigravityStartupAuthRetryTimer(): void {
+  if (antigravityStartupAuthRetryTimer === undefined) return;
+  clearTimeout(antigravityStartupAuthRetryTimer);
+  antigravityStartupAuthRetryTimer = undefined;
+  antigravityStartupAuthRetryTimerGeneration = -1;
+}
+
+/** Antigravity startup sign-in page caused by a transient network failure
+ *  during the cached-token refresh: terminate this cold start and respawn
+ *  with backoff. Returns true while a retry is pending (keep holding input and
+ *  suppress the sign-in notice); false lets the normal login blocker surface. */
+function maybeRetryAntigravityStartupAuth(source: string): boolean {
+  if (lastInitConfig?.cliId !== 'antigravity' || lastInitConfig.adoptMode) return false;
+  // A shared agy server (agy-connect / app-server endpoint) is owned by more
+  // than this session and restartCliProcess deliberately rejects a restart
+  // without restartSharedClient; the normal login card must stay visible.
+  if (lastInitConfig.sharedServer || lastInitConfig.existingAppServerEndpoint) return false;
+  if (!antigravityStartupAuthLogBaseline || cliRestartInProgress || closeRequested) return false;
+  const generation = cliSpawnGeneration;
+  if (antigravityStartupAuthRetryTimer !== undefined && antigravityStartupAuthRetryTimerGeneration === generation) {
+    return true;
+  }
+  const decision = antigravityStartupAuthRetry.evaluate({
+    generation,
+    logText: readAntigravityStartupAuthLogSegment(antigravityStartupAuthLogBaseline),
+  });
+  if (decision.action === 'hold_scheduled') return true;
+  if (decision.action === 'allow_blocker') {
+    if (decision.first) {
+      if (decision.reason === 'exhausted') {
+        log(`Antigravity startup auth transient network failure persisted after ${decision.attempts ?? 0} retries; showing the sign-in page`);
+      } else if (decision.reason !== 'no_evidence') {
+        log(`Antigravity startup sign-in page is not a transient network failure (${decision.reason}${decision.evidence ? `: ${decision.evidence}` : ''}); showing the sign-in page`);
+      }
+    }
+    return false;
+  }
+  log(`Antigravity startup sign-in page after transient network auth failure (${source}: ${decision.evidence ?? 'network error'}); terminating cold start and retrying in ${decision.delayMs}ms (retry ${decision.attempt}/${decision.maxAttempts})`);
+  antigravityStartupAuthRetryTimerGeneration = generation;
+  antigravityStartupAuthRetryTimer = setTimeout(() => {
+    antigravityStartupAuthRetryTimer = undefined;
+    antigravityStartupAuthRetryTimerGeneration = -1;
+    if (closeRequested || cliRestartInProgress || cliSpawnGeneration !== generation) return;
+    if (!freshCliNeverReady()) return;
+    if (!antigravityStartupAuthLogBaseline) return;
+    // The user may have started the interactive OAuth flow (or the dialog may
+    // have changed) during the backoff. Re-validate against the newest log and
+    // viewport before killing the process.
+    const latestVerdict = classifyAntigravityStartupAuthLog(
+      readAntigravityStartupAuthLogSegment(antigravityStartupAuthLogBaseline),
+    );
+    if (!latestVerdict.retryable) {
+      const terminal = latestVerdict.reason !== 'no_evidence';
+      antigravityStartupAuthRetry.cancelPending(generation, terminal);
+      if (terminal) {
+        log(`Antigravity startup auth retry cancelled before restart (${latestVerdict.reason}${latestVerdict.evidence ? `: ${latestVerdict.evidence}` : ''}); showing the sign-in page`);
+      }
+      return;
+    }
+    if (backendScreenEvidenceIsAuthoritativeForMutation()) {
+      const screenBackend = backend;
+      if (screenBackend) {
+        let screen = '';
+        let screenCaptured = false;
+        try {
+          screen = captureBackendScreen(screenBackend);
+          screenCaptured = true;
+        } catch { screenCaptured = false; }
+        // A failed capture is inconclusive; the fresh log verdict still stands.
+        if (screenCaptured
+          && detectCliStartupBlocker(screen, lastInitConfig?.cliId)?.rule !== 'antigravity-login') {
+          antigravityStartupAuthRetry.cancelPending(generation, false);
+          log('Antigravity startup auth retry cancelled: login screen no longer present');
+          return;
+        }
+      }
+    }
+    void restartCliProcess('antigravity startup auth transient network failure', {
+      immediate: true,
+      preservePending: true,
+      preserveUnwrittenInputsOnFailure: true,
+      skipRestartBudget: true,
+    }).then(() => {
+      // A restart that is rejected before bumping the spawn generation (e.g.
+      // shared/adopt mode) must not leave the generation permanently pending.
+      if (cliSpawnGeneration === generation) {
+        antigravityStartupAuthRetry.cancelPending(generation, false);
+      }
+    }).catch(() => { /* restartCliProcess handles its own fatal path */ });
+  }, decision.delayMs);
+  antigravityStartupAuthRetryTimer.unref?.();
+  return true;
+}
+
 function startupUpgradeHint(): string {
   const upgrade = lastInitConfig?.cliUpgrade;
   return upgrade
@@ -7242,6 +7350,13 @@ function probeStartupBlocker(source: string): CliStartupBlocker | null {
   if (!blocker) {
     if (current) current.visible = false;
     return null;
+  }
+  if (blocker.kind === 'login' && maybeRetryAntigravityStartupAuth(source)) {
+    const retryState = current ?? { generation: cliSpawnGeneration, blocker, visible: true, notifiedKeys: new Set<string>() };
+    retryState.blocker = blocker;
+    retryState.visible = true;
+    startupBlocker = retryState;
+    return blocker;
   }
   const state = current ?? { generation: cliSpawnGeneration, blocker, visible: true, notifiedKeys: new Set<string>() };
   state.blocker = blocker;
@@ -8424,6 +8539,10 @@ function handleSessionReadySignal(msg: { source?: string; requestId?: string }):
   if (msg.source === 'compact') {
     bridgeBlindTurnWatch.noteCompactionFinished();
     if (idleCompaction && idleCompaction.finishedAt === undefined) idleCompaction.finishedAt = Date.now();
+    // The compaction is over: close the `/compact` round that started it.
+    // A passthrough that answers with content is never tracked here, so this
+    // can only settle a real compaction round.
+    settleCompletedCompactPassthroughTurns();
   }
   // Claude-family SessionStart hooks run in parallel. This signal proves
   // the startup selector is behind us, but a slower project hook can still
@@ -10898,6 +11017,160 @@ function recoverSessionRenameAfterPersistentReattach(item?: PendingCliInput): bo
  * and come through this same function after the prompt returns. */
 const localPassthroughTurnTracker = new LocalPassthroughTurnTracker();
 
+/**
+ * The pending `/compact` passthrough turns of this worker.
+ *
+ * A `/compact` reaches the model and rewrites the CLI's transcript, but it
+ * produces no assistant reply — so no ordinary terminal ever arrives and the
+ * reply card would stay in "working" until the next user turn superseded it
+ * (and after a daemon restart it surfaced as a failed task). The completion
+ * evidence is Claude's SessionStart hook with `source=compact`, which
+ * {@link settleCompletedCompactPassthroughTurns} consumes.
+ */
+const compactPassthroughTurnTracker = new CompactPassthroughTurnTracker();
+
+/**
+ * How long a `/compact` turn may wait for the compaction-complete signal
+ * before it is failed. A real compaction takes seconds; the bound only exists
+ * so a lost hook cannot leave the card on "working" forever.
+ */
+const COMPACT_PASSTHROUGH_TIMEOUT_MS = 5 * 60_000;
+
+let compactPassthroughTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Arm the bounded wait for the compaction-complete signal. The timer follows
+ *  the EARLIEST pending deadline: arming a later round must not push an older
+ *  round's five-minute bound (takeExpired judges each entry by its own armedAt). */
+function armCompactPassthroughTimeout(): void {
+  if (compactPassthroughTimeoutTimer) clearTimeout(compactPassthroughTimeoutTimer);
+  const now = Date.now();
+  let delayMs = COMPACT_PASSTHROUGH_TIMEOUT_MS;
+  for (const item of compactPassthroughTurnTracker.peek()) {
+    const remaining = item.armedAtMs + COMPACT_PASSTHROUGH_TIMEOUT_MS - now;
+    if (remaining < delayMs) delayMs = remaining;
+  }
+  if (delayMs < 0) delayMs = 0;
+  compactPassthroughTimeoutTimer = setTimeout(() => {
+    compactPassthroughTimeoutTimer = null;
+    failExpiredCompactPassthroughTurns();
+  }, delayMs);
+  compactPassthroughTimeoutTimer.unref?.();
+}
+
+function clearCompactPassthroughTimeout(): void {
+  if (compactPassthroughTimeoutTimer) clearTimeout(compactPassthroughTimeoutTimer);
+  compactPassthroughTimeoutTimer = null;
+}
+
+/**
+ * Drain human rounds before a CLI generation is torn down (in-process restart /
+ * kill): the replacement generation's signals can never settle these entries,
+ * so without a terminal the reply card stays "working" forever. Maintenance
+ * markers are silent and are owned by the daemon status card.
+ */
+function drainPendingCompactPassthroughTurnsOnTeardown(reason: string): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
+  const pending = compactPassthroughTurnTracker.peek();
+  for (const entry of pending) {
+    if (!entry.human) continue;
+    emitTurnTerminal(entry.turnId, 'ambiguous', reason, entry.dispatchAttempt);
+  }
+  compactPassthroughTurnTracker.clear();
+  clearCompactPassthroughTimeout();
+}
+
+/**
+ * Arm a pending `/compact` turn after its bytes reached the CLI. Only the
+ * `/compact` command itself is tracked: a passthrough that answers with
+ * content (`/review`, `/btw`, custom commands) must never be settled by a
+ * compaction signal.
+ */
+function armCompactPassthroughTurn(
+  msg: Extract<DaemonToWorker, { type: 'raw_input' }>,
+  writeGeneration: number,
+  targetBackend: SessionBackend,
+): void {
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  if (writeGeneration !== currentGeneration) return;
+  if (typeof backend !== 'undefined' && backend !== targetBackend) return;
+  const isRemote = typeof effectiveBackendType === 'string' && isRemoteBackendType(effectiveBackendType);
+  const runnerFramed = typeof cliAdapter !== 'undefined' && cliAdapter?.runnerFramedInput === true;
+  if (!isCompactPassthroughSupported({
+    content: msg.content,
+    turnId: msg.turnId,
+    cliId: lastInitConfig?.cliId,
+    isRemoteBackend: isRemote,
+    runnerFramedInput: runnerFramed,
+  })) {
+    return;
+  }
+  // Maintenance rounds (auto-compact:…) never get a worker terminal, but they
+  // must occupy their FIFO position so the completion signal is attributed to
+  // the oldest actual compaction, not the oldest human one. The card-button
+  // round mints a `compact-<uuid>` id (not a Lark message id) but is an
+  // authenticated human action and carries the explicit compactCardAction flag.
+  const human = (typeof msg.turnId === 'string' && isHumanInboundTurnId(msg.turnId))
+    || msg.compactCardAction === true;
+  const evicted = compactPassthroughTurnTracker.arm({
+    turnId: msg.turnId!,
+    cliSpawnGeneration: writeGeneration,
+    armedAtMs: Date.now(),
+    human,
+  });
+  for (const entry of evicted) {
+    if (!entry.human) continue;
+    // The bytes may have reached the CLI. Never guess success merely because
+    // the defensive in-memory bound displaced the turn.
+    emitTurnTerminal(entry.turnId, 'ambiguous', 'compact_passthrough_tracking_overflow', entry.dispatchAttempt);
+  }
+  armCompactPassthroughTimeout();
+}
+
+/**
+ * Settle the `/compact` turns the compaction-complete signal closes.
+ * Claude's SessionStart hook reports `source=compact` once the compaction
+ * finished; that is the only evidence that the round is really over.
+ */
+function settleCompletedCompactPassthroughTurns(): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
+  if (compactPassthroughTurnTracker.peek().length === 0) return;
+  const currentGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+  const completed = compactPassthroughTurnTracker.takeCompleted({
+    cliSpawnGeneration: currentGeneration,
+    alreadySettled: (turnId, dispatchAttempt) =>
+      typeof turnTerminalEmitted === 'function' && turnTerminalEmitted(turnId, dispatchAttempt),
+  });
+  if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
+  else armCompactPassthroughTimeout();
+  for (const entry of completed) {
+    if (!entry.human) {
+      log(`Compaction signal consumed by a daemon maintenance round ${entry.turnId.slice(0, 12)}; no worker terminal`);
+      continue;
+    }
+    log(`Compaction finished; settling the /compact turn ${entry.turnId.slice(0, 12)}`);
+    emitTurnTerminal(entry.turnId, 'completed', undefined, entry.dispatchAttempt, 'nothing_to_send');
+  }
+}
+
+/** Fail the `/compact` turns whose completion signal never arrived. */
+function failExpiredCompactPassthroughTurns(): void {
+  if (typeof compactPassthroughTurnTracker === 'undefined') return;
+  if (compactPassthroughTurnTracker.peek().length === 0) return;
+  const expired = compactPassthroughTurnTracker.takeExpired(Date.now(), COMPACT_PASSTHROUGH_TIMEOUT_MS);
+  if (expired.length === 0) {
+    // Still waiting: keep the bounded wait alive for the remaining turns.
+    armCompactPassthroughTimeout();
+    return;
+  }
+  if (compactPassthroughTurnTracker.peek().length === 0) clearCompactPassthroughTimeout();
+  else armCompactPassthroughTimeout();
+  for (const entry of expired) {
+    if (!entry.human) continue; // daemon maintenance rounds are closed by the daemon status card
+    log(`Compaction did not report back within ${COMPACT_PASSTHROUGH_TIMEOUT_MS}ms; failing the /compact turn ${entry.turnId.slice(0, 12)}`);
+    emitTurnTerminal(entry.turnId, 'failed', 'compact_passthrough_timeout', entry.dispatchAttempt);
+  }
+}
+
 interface LocalPassthroughClaudePreStartEvidence {
   readonly turnId: string;
   readonly cliGeneration: number;
@@ -11263,6 +11536,11 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         idleDetector?.reset({ inputCycle: true });
         if (typeof armLocalPassthroughTurn === 'function') {
           armLocalPassthroughTurn(msg, writeGeneration, targetBackend, claudePreStart);
+        }
+        if (typeof armCompactPassthroughTurn === 'function') {
+          // A `/compact` writes no assistant reply, so it needs the compaction
+          // signal to close its turn (see settleCompletedCompactPassthroughTurns).
+          armCompactPassthroughTurn(msg, writeGeneration, targetBackend);
         }
         // `deliverRawInput` already advanced `currentBotmuxTurnId`, which
         // invalidates any prior turn's probe timer. If Antigravity kept an
@@ -26088,9 +26366,24 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     const needsInputProtocolEligible = (monitorWakeDeliveryCandidate && monitorNeedsInputDeliveryAllowed)
       || (!adoptMode && lastInitConfig?.apiOnly !== true && replyDeliveryMode() === 'transcript'
         && turn.isBackgroundWake === true && turn.backgroundWakeUnrouted !== true);
-    const needsInputFinal = needsInputProtocolEligible
+    // Stripping the protocol trailer is a presentation rule for every
+    // user-visible IM turn regardless of reply delivery mode (ordinary
+    // Lark/avatar turns included), independent of whether the trailer
+    // authorizes a fold bypass. Adopt and apiOnly sessions keep their
+    // historical raw-text contract.
+    const needsInputTrailerStripped = !adoptMode
+      && lastInitConfig?.apiOnly !== true;
+    // Eligible wakes also parse for the delivery-authority flag; presentation
+    // stripping parses everywhere else above.
+    const needsInputTrailerParsed = needsInputProtocolEligible || needsInputTrailerStripped;
+    const needsInputTrailer = needsInputTrailerParsed
       ? parseTrailingBridgeNeedsInput(assistantText)
       : { needsInput: false, content: assistantText };
+    // The needsInput authority (forwardLocalFinal / fold release) stays gated by
+    // needsInputProtocolEligible; only the stripped content is shared broadly.
+    const needsInputFinal = needsInputProtocolEligible
+      ? needsInputTrailer
+      : { needsInput: false, content: needsInputTrailer.content };
     if (assistantText.length === 0) {
       // All this turn said went out live as replies to the messages folded
       // into it: that is its output, so it settles as answered, with no final.
@@ -26179,10 +26472,14 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     // only channel, and it may legitimately output that literal string as
     // content — shouldSuppressBridgeEmit(adoptMode) already refuses to interpret
     // the sentinel, so stripping here would break that contract.
-    const postText = bridgePostText(needsInputFinal.needsInput ? needsInputFinal.content : assistantText, adoptMode);
-    if (needsInputProtocolEligible && !needsInputFinal.needsInput && needsInputFinal.content !== assistantText) {
+    const postText = bridgePostText(needsInputFinal.content, adoptMode);
+    if (needsInputTrailerParsed
+      && needsInputTrailer.content !== assistantText
+      && postText.trim().length === 0) {
       // A recognised bare control line carries no user-visible request. It does
-      // not authorise the needs-input bypass, but must never leak as chat text.
+      // not authorise the needs-input bypass for a non-eligible turn, but must
+      // never leak as chat text; record positive silence so the terminal is not
+      // misclassified as boundary-unobserved.
       nothingToSendTurns.add(turn);
       continue;
     }
@@ -44309,6 +44606,13 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // idle throughout. Before any flush below: a submit's reset() disarms it.
   idleDetector?.adoptPromptReady();
   isPromptReady = true;
+  if (typeof antigravityStartupAuthRetry !== 'undefined') {
+    const startupAuthRetries = antigravityStartupAuthRetry.notePromptReady();
+    if (startupAuthRetries > 0) {
+      if (typeof clearAntigravityStartupAuthRetryTimer === 'function') clearAntigravityStartupAuthRetryTimer();
+      log(`Antigravity startup auth recovered after ${startupAuthRetries} retry(ies)`);
+    }
+  }
   if (source === 'program-status' && typeof maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle === 'function') {
     maybeClearAntigravitySharedTurnBlockOnProgramStatusIdle();
   }
@@ -57048,6 +57352,15 @@ async function spawnCliBody(
     && (effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
   const piLauncher = cfg.cliId === 'pi' && wrapperCliConfigured && (!sandboxRequested || wrapperInsideSandbox)
     ? wrapperIdentityTokens(cfg.wrapperCli) : [];
+  antigravityStartupAuthLogBaseline = effectiveCliId === 'antigravity'
+    && agyTransport === 'terminal'
+    && !willReattachPersistent
+    && !cfg.adoptMode
+    && !cfg.sharedServer
+    && !cfg.existingAppServerEndpoint
+    && !isRemoteBackendType(effectiveBackendType)
+    ? captureAntigravityStartupAuthLogBaseline(antigravitySessionLogPath(effectiveAdapterSessionId))
+    : undefined;
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -63244,6 +63557,11 @@ async function spawnCliBody(
     if (typeof clearSubmittedClaudeTurnIf === 'function') clearSubmittedClaudeTurnIf(undefined);
     if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
     if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
+    // Extracted-function harnesses may not inject this helper; production always
+    // has the module declaration, and the helper itself guards the tracker.
+    if (typeof drainPendingCompactPassthroughTurnsOnTeardown === 'function') {
+      drainPendingCompactPassthroughTurnsOnTeardown('compact_passthrough_cli_restart');
+    }
     bridgeQueue?.clearRecentUnobservedTurn?.();
     // Hybrid RPC mode: the `codex --remote` viewer just died — tear down the
     // paired app-server so it can't outlive the pane. A fresh spawn re-engages
@@ -63861,6 +64179,8 @@ function killCli(opts: {
   }
   if (lastInitConfig?.cliId === 'qodercli') failPendingQoderControlRequests('error');
   resetAntigravityNativeQuotaLog();
+  if (typeof clearAntigravityStartupAuthRetryTimer === 'function') clearAntigravityStartupAuthRetryTimer();
+  antigravityStartupAuthLogBaseline = undefined;
   if (typeof resetAntigravityNativeEligibilityLog === 'function') resetAntigravityNativeEligibilityLog();
   activeTransientRateLimit = undefined;
   lastUsageLimitCaptureTurn = undefined;
@@ -64060,6 +64380,9 @@ function killCli(opts: {
   disarmBtwCapture();
   if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.clear();
   if (typeof clearLocalPassthroughClaudePreStart === 'function') clearLocalPassthroughClaudePreStart();
+  if (typeof drainPendingCompactPassthroughTurnsOnTeardown === 'function') {
+    drainPendingCompactPassthroughTurnsOnTeardown('compact_passthrough_cli_kill');
+  }
   appRunnerControlDecoder.reset();
 }
 
@@ -68428,6 +68751,7 @@ function emitTurnTerminal(
   if (traexQuotaPending?.turnId === turnId) traexQuotaPending = undefined;
   if (traexModelAccessSwitchNotice?.action.turnId === turnId) traexModelAccessSwitchNotice = undefined;
   if (typeof localPassthroughTurnTracker !== 'undefined') localPassthroughTurnTracker.drop(turnId, dispatchAttempt);
+  if (typeof compactPassthroughTurnTracker !== 'undefined') compactPassthroughTurnTracker.drop(turnId, dispatchAttempt);
   cancelSubmitFailureChainForTerminal(
     submitFailureChains,
     { turnId, dispatchAttempt },

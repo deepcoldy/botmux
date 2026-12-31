@@ -1,0 +1,115 @@
+import type {
+  PersonalSubstituteOwnerDmCardContext,
+  SubstituteTrigger,
+} from '../types.js';
+import { isUsableOpenId } from '../utils/open-id.js';
+import type { DaemonSession } from './types.js';
+import {
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteOwnerDmStreamingCardEnabled,
+} from './personal-substitute-config.js';
+import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+
+/** Untrusted callback marker. Authorization never trusts this bit on its own. */
+export const PERSONAL_SUBSTITUTE_OWNER_DM_ACTION_MARKER = 'personal_substitute_owner_dm';
+
+function cleanDisplayText(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f-\u009f]+/gu, ' ')
+    .replace(/\s+/gu, ' ').trim();
+  if (!cleaned) return undefined;
+  return Array.from(cleaned).slice(0, maxLength).join('');
+}
+
+/** Keep only bounded, display-only source facts. The prompt itself remains on
+ * the ordinary worker-input path; this is its first-line card summary. */
+export function freezePersonalSubstituteOwnerDmCardContext(
+  trigger: SubstituteTrigger,
+): PersonalSubstituteOwnerDmCardContext | undefined {
+  const evidence = trigger.personalEvidence;
+  if (trigger.personalSubstitute !== true || !evidence) return undefined;
+  const firstLine = (trigger.promptText ?? evidence.gateText).trim().split(/\r?\n/u, 1)[0];
+  return {
+    chatType: evidence.chatType,
+    ...(cleanDisplayText(evidence.bridge?.chatName, 80)
+      ? { chatName: cleanDisplayText(evidence.bridge?.chatName, 80) } : {}),
+    ...(cleanDisplayText(evidence.sender.name, 80)
+      ? { senderName: cleanDisplayText(evidence.sender.name, 80) } : {}),
+    ...(cleanDisplayText(firstLine, 120)
+      ? { questionSummary: cleanDisplayText(firstLine, 120) } : {}),
+  };
+}
+
+export interface PersonalSubstituteOwnerDmTarget {
+  openId: string;
+  context: PersonalSubstituteOwnerDmCardContext;
+}
+
+/** Frozen identity and display context for an already-admitted turn. This does
+ * NOT authorize a new card or a new recipient; it only proves what an existing
+ * owner-DM card was originally created from. */
+export function personalSubstituteOwnerDmFrozenCard(
+  ds: DaemonSession,
+  turnId = ds.currentTurnId,
+): PersonalSubstituteOwnerDmTarget | undefined {
+  if (!turnId) return undefined;
+  const entry = ds.session.replyTargets?.[turnId];
+  const policy = entry?.substituteOwnerPolicy;
+  if (policy?.personal !== true) return undefined;
+  const openId = policy.personalOwner?.openId;
+  if (!isUsableOpenId(openId)) return undefined;
+  const frozen = policy.ownerDmCard;
+  const chatType = frozen?.chatType ?? policy.personalBridge?.source?.chatType ?? ds.chatType;
+  const chatName = frozen?.chatName
+    ?? (chatType === 'group' ? cleanDisplayText(ds.session.chatDisplayName, 80) : undefined);
+  return {
+    openId,
+    context: {
+      chatType,
+      ...(chatName ? { chatName } : {}),
+      ...(frozen?.senderName ? { senderName: frozen.senderName } : {}),
+      ...(frozen?.questionSummary ? { questionSummary: frozen.questionSummary } : {}),
+    },
+  };
+}
+
+/** Resolve the only permitted live-card recipient for this exact turn.
+ *
+ * The per-turn owner must match the current personal policy's single, fully
+ * app-scoped human identity. Missing, partially identified, or multiple owners
+ * are all ambiguous and therefore produce no card. There is deliberately no
+ * fallback to the source chat or to the Bot's broader operator/audience list. */
+export function personalSubstituteOwnerDmTarget(
+  ds: DaemonSession,
+  turnId = ds.currentTurnId,
+): PersonalSubstituteOwnerDmTarget | undefined {
+  const frozen = personalSubstituteOwnerDmFrozenCard(ds, turnId);
+  if (!frozen) return undefined;
+  const mode = resolveEffectiveSubstituteMode(ds.larkAppId);
+  const config = mode?.personalSubstitute;
+  if (!config || config.targetBotAppId !== ds.larkAppId
+    || !personalSubstituteOwnerDmStreamingCardEnabled(config)) return undefined;
+  const owner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
+  return owner?.openId === frozen.openId ? frozen : undefined;
+}
+
+/** Owner-DM cards are private control surfaces, not merely private renders.
+ * Re-prove the verified callback operator, current card identity and exact
+ * session/nonce before ANY action (including non-sensitive display actions). */
+export function authorizePersonalSubstituteOwnerDmCardAction(
+  ds: DaemonSession | undefined,
+  input: {
+    operatorOpenId?: string;
+    cardMessageId?: string;
+    sessionId?: string;
+    cardNonce?: string;
+  },
+): boolean {
+  if (!ds || ds.session.status !== 'active' || !input.operatorOpenId
+    || !input.cardMessageId || !input.sessionId || !input.cardNonce) return false;
+  if (ds.streamCardId !== input.cardMessageId
+    || ds.streamCardNonce !== input.cardNonce
+    || ds.session.sessionId !== input.sessionId) return false;
+  const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
+  return personalSubstituteOwnerDmTarget(ds, turnId)?.openId === input.operatorOpenId;
+}

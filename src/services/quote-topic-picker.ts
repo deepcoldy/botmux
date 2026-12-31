@@ -231,34 +231,114 @@ export async function collectQuoteTopics(
 // string forever. An expired token degrades to two-round mode rather than
 // failing the click — the 话题 still gets read, the user just re-states what
 // they wanted.
+export interface QuoteFollowUpScope {
+  larkAppId?: string;
+  sessionId?: string;
+  invokerOpenId?: string;
+}
+
+export type QuoteFollowUpClaimResult =
+  | { status: 'missing' }
+  | { status: 'mismatch'; reason: 'invoker' | 'session' }
+  | { status: 'in_flight' }
+  | { status: 'consumed' }
+  | { status: 'claimed'; text: string; commit: () => void; release: () => void };
+
+interface PendingFollowUpEntry {
+  text: string;
+  expiresAt: number;
+  state: 'available' | 'in_flight' | 'consumed';
+  claimSeq: number;
+  scope?: QuoteFollowUpScope;
+}
+
 const FOLLOW_UP_TTL_MS = 30 * 60 * 1000;
-const pendingFollowUps = new Map<string, { text: string; expiresAt: number }>();
+const CONSUMED_MIN_RETENTION_MS = 60 * 1000;
+const pendingFollowUps = new Map<string, PendingFollowUpEntry>();
 let followUpSeq = 0;
 
 function sweepExpiredFollowUps(now: number): void {
   for (const [token, entry] of pendingFollowUps) {
-    if (entry.expiresAt <= now) pendingFollowUps.delete(token);
+    // Keep active in-flight reservations intact until their confirmation finishes
+    // so a slow read never lets a concurrent competitor slip through as "expired".
+    if (entry.state !== 'in_flight' && entry.expiresAt <= now) pendingFollowUps.delete(token);
   }
 }
 
+function checkFollowUpScope(
+  expected: QuoteFollowUpScope | undefined,
+  actual: QuoteFollowUpScope | undefined,
+): 'invoker' | 'session' | undefined {
+  if (!expected) return undefined;
+  if (expected.invokerOpenId && actual?.invokerOpenId !== expected.invokerOpenId) return 'invoker';
+  if (expected.larkAppId && actual?.larkAppId !== expected.larkAppId) return 'session';
+  if (expected.sessionId && actual?.sessionId !== expected.sessionId) return 'session';
+  return undefined;
+}
+
 /** Park a follow-up instruction and return the token to bake into the card. */
-export function stashQuoteFollowUp(text: string): string {
+export function stashQuoteFollowUp(text: string, scope?: QuoteFollowUpScope): string {
   const now = Date.now();
   sweepExpiredFollowUps(now);
   const token = `q${now.toString(36)}${(followUpSeq++).toString(36)}`;
-  pendingFollowUps.set(token, { text, expiresAt: now + FOLLOW_UP_TTL_MS });
+  pendingFollowUps.set(token, {
+    text,
+    expiresAt: now + FOLLOW_UP_TTL_MS,
+    state: 'available',
+    claimSeq: 0,
+    ...(scope ? { scope } : {}),
+  });
   return token;
 }
 
-/** Retrieve and consume a parked follow-up. Returns undefined when the token
- *  is unknown or expired — callers fall back to two-round mode. */
-export function takeQuoteFollowUp(token: string | undefined): string | undefined {
-  if (!token) return undefined;
+/** Atomically claim a parked follow-up instruction for one in-flight `/quote`
+ *  confirmation. Concurrent or post-commit confirmations receive `in_flight` /
+ *  `consumed` instead of reading or degrading to two-round mode; failed reads
+ *  or rejected admissions call `release()` to restore retryability. */
+export function claimQuoteFollowUp(
+  token: string | undefined,
+  scope?: QuoteFollowUpScope,
+): QuoteFollowUpClaimResult {
+  if (!token) return { status: 'missing' };
   const now = Date.now();
   sweepExpiredFollowUps(now);
   const entry = pendingFollowUps.get(token);
-  if (!entry) return undefined;
-  pendingFollowUps.delete(token);
-  return entry.text;
+  if (!entry) return { status: 'missing' };
+  const mismatch = checkFollowUpScope(entry.scope, scope);
+  if (mismatch) return { status: 'mismatch', reason: mismatch };
+  if (entry.state === 'in_flight') return { status: 'in_flight' };
+  if (entry.state === 'consumed') return { status: 'consumed' };
+
+  entry.state = 'in_flight';
+  entry.claimSeq += 1;
+  const mySeq = entry.claimSeq;
+  return {
+    status: 'claimed',
+    text: entry.text,
+    commit: () => {
+      const current = pendingFollowUps.get(token);
+      if (current !== entry || current.claimSeq !== mySeq || current.state !== 'in_flight') return;
+      current.state = 'consumed';
+      current.expiresAt = Math.max(current.expiresAt, Date.now() + CONSUMED_MIN_RETENTION_MS);
+    },
+    release: () => {
+      const current = pendingFollowUps.get(token);
+      if (current !== entry || current.claimSeq !== mySeq || current.state !== 'in_flight') return;
+      if (Date.now() >= current.expiresAt) {
+        pendingFollowUps.delete(token);
+      } else {
+        current.state = 'available';
+      }
+    },
+  };
+}
+
+/** Retrieve and consume a parked follow-up. Returns undefined when the token
+ *  is unknown, expired, in-flight, already consumed, or outside scope. */
+export function takeQuoteFollowUp(token: string | undefined, scope?: QuoteFollowUpScope): string | undefined {
+  const claimed = claimQuoteFollowUp(token, scope);
+  if (claimed.status !== 'claimed') return undefined;
+  claimed.commit();
+  return claimed.text;
 }
 

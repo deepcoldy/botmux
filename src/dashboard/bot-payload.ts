@@ -9,6 +9,7 @@ import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from 
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { normalizeDocCommentEditPolicy, parseDocCommentEditPolicy, type DocCommentEditPolicy } from '../core/doc-comment-edit-authority.js';
+import { normalizeDocCommentDefaultChatId } from '../core/doc-comment-routing.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
 import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
@@ -390,11 +391,14 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
     claudeAdvisorButton: j?.claudeAdvisorButton === true,
     streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
+    streamingCardSharedTopicAiTitle: j?.streamingCardSharedTopicAiTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
     // Default ON: only an explicit false from the daemon is off; an older daemon
     // omits the key and the toggle still renders its default-on state.
     silentTurnReceipt: j?.silentTurnReceipt !== false,
+    // Default-off opt-in; only an explicit true is exposed.
+    silentTurnRecheck: j?.silentTurnRecheck === true,
     // An older daemon omits these fields. Only explicit null means the default.
     receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
     doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
@@ -475,6 +479,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? j.regularGroupMentionMode
       : 'always',
     docSubscribeDefaultMode: j?.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+    docCommentDefaultChatId: normalizeDocCommentDefaultChatId(j?.docCommentDefaultChatId) ?? '',
     substituteMode: j?.substituteMode && typeof j.substituteMode === 'object' ? j.substituteMode : null,
     substituteIntentPlugin: typeof j?.substituteIntentPlugin === 'string' && j.substituteIntentPlugin.trim()
       ? j.substituteIntentPlugin
@@ -608,6 +613,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   piDmReset: boolean | undefined;
   docCommentEditPolicy: DocCommentEditPolicy | undefined;
   docCommentNotifyOwner: boolean | undefined;
+  docCommentDefaultChatId: string | undefined;
   sessionKeyProof: boolean | undefined;
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
@@ -621,11 +627,14 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
+  streamingCardSharedTopicAiTitle: boolean | undefined;
   cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   /** Default-on opt-out: an explicit false must survive offline aggregation. */
   silentTurnReceipt: boolean | undefined;
+  /** Default-off opt-in: an explicit true must survive offline aggregation. */
+  silentTurnRecheck: boolean | undefined;
   topicStartConfirm: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
@@ -672,6 +681,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       return p && p !== 'owner' ? p : undefined;
     })(),
     docCommentNotifyOwner: typeof rawEntry?.docCommentNotifyOwner === 'boolean' ? rawEntry.docCommentNotifyOwner : undefined,
+    docCommentDefaultChatId: normalizeDocCommentDefaultChatId(rawEntry?.docCommentDefaultChatId),
     sessionKeyProof: typeof rawEntry?.sessionKeyProof === 'boolean' ? rawEntry.sessionKeyProof : undefined,
     allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
     autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
@@ -696,6 +706,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
       ? rawEntry.streamingCardAutoTitle : undefined,
+    streamingCardSharedTopicAiTitle: typeof rawEntry?.streamingCardSharedTopicAiTitle === 'boolean'
+      ? rawEntry.streamingCardSharedTopicAiTitle : undefined,
     cotShowThinking: typeof rawEntry?.cotShowThinking === 'boolean'
       ? rawEntry.cotShowThinking : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
@@ -707,6 +719,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // 默认开的 opt-out：显式 false 必须原样带回，否则离线行会显示成默认开。
     silentTurnReceipt: typeof rawEntry?.silentTurnReceipt === 'boolean'
       ? rawEntry.silentTurnReceipt : undefined,
+    // 默认关的 opt-in：显式 true 必须原样带回，否则离线行会显示成默认关。
+    silentTurnRecheck: typeof rawEntry?.silentTurnRecheck === 'boolean'
+      ? rawEntry.silentTurnRecheck : undefined,
     // Offline rows must retain this opt-in just like the live card-prefs projection.
     topicStartConfirm: typeof rawEntry?.topicStartConfirm === 'boolean'
       ? rawEntry.topicStartConfirm : undefined,

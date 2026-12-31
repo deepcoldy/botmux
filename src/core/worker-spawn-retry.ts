@@ -65,6 +65,15 @@ export interface TransientWorkerSpawnRetryOptions {
     maxRetries: number;
     delayMs: number;
   }) => void;
+  /** Optional async preparation executed AFTER the backoff delay and
+   *  immediately BEFORE the next synchronous retry attempt. Awaited in-band;
+   *  any thrown error aborts the retry loop and propagates to the caller. */
+  afterBackoff?: (context: {
+    error: unknown;
+    code: TransientWorkerSpawnErrorCode;
+    retry: number;
+    maxRetries: number;
+  }) => Promise<void> | void;
   /** Exactly one terminal exit after a marked failure established retry ownership.
    * The error is the terminal cause; code is the latest marked spawn errno. */
   onTerminal?: (context: {
@@ -229,6 +238,17 @@ export async function withTransientWorkerSpawnRetry<T>(
       if (options.shouldRetry?.() === false) {
         terminalReason = 'invalidated';
         throw error;
+      }
+      if (options.afterBackoff) {
+        await options.afterBackoff({ error, code, retry, maxRetries: delays.length });
+        if (options.signal?.aborted) {
+          terminalReason = 'aborted';
+          throw error;
+        }
+        if (options.shouldRetry?.() === false) {
+          terminalReason = 'invalidated';
+          throw error;
+        }
       }
       attempt++;
     }

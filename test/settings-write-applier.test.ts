@@ -1741,7 +1741,10 @@ describe('applySettingsWrite — personalSubstitute', () => {
   it('silently ignores and strips retired personal-substitute fields during an unrelated edit', async () => {
     const original = {
       enabled: true, enableDm: false, targetBotAppId: 'cli_target', transport: 'platform' as const,
-      inboundTransport: 'plugin' as const, chatScope: 'all' as const, chats: ['oc_group'],
+      inboundTransport: 'plugin' as const,
+      dutyMode: 'retired', ownerPresencePauseMinutes: 'forever', explicitPrefixBypassesPresencePause: null,
+      pauseCommand: 42, resumeCommand: {}, keywords: 'legacy', progressReminderSec: 'soon',
+      chatScope: 'all', chats: ['oc_group'], excludedChats: 'retired', alwaysOnChats: 7,
       dmScope: { retired: true }, ownerCommandEnabled: 'false', ownerCommandChats: null,
       ownerCommandPrefixes: ['invalid'], topicGroups: 'retired', topicActiveSessionTrigger: null,
       targets: [{ unionId: 'on_owner', openId: 'ou_owner' }],
@@ -1751,6 +1754,9 @@ describe('applySettingsWrite — personalSubstitute', () => {
     const saved = composedLockedBlock(deps, 'personalSubstitute') as Record<string, unknown>;
     expect(saved).toMatchObject({ customPrompt: 'Updated', enableDm: false, targetBotAppId: 'cli_target' });
     for (const key of [
+      'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
+      'pauseCommand', 'resumeCommand', 'keywords', 'progressReminderSec',
+      'chatScope', 'chats', 'excludedChats', 'alwaysOnChats',
       'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
       'topicGroups', 'topicActiveSessionTrigger',
     ]) expect(saved).not.toHaveProperty(key);
@@ -1758,7 +1764,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
 
   it('clears DM reply mode when the dashboard selects the legacy default', async () => {
     const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
-      inboundTransport: 'plugin' as const, chatScope: 'all' as const, enableDm: true, chats: ['oc_self'],
+      inboundTransport: 'plugin' as const, enableDm: true,
       dmReplyMode: 'thread' as const,
       targets: [{ unionId: 'on_owner', openId: 'ou_owner' }] };
     const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
@@ -1766,10 +1772,10 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, dmReplyMode: undefined });
   });
 
-  it('validates, persists and clears independent inbound selection without losing outbound, DM or scope', async () => {
+  it('validates, persists and clears independent inbound selection without losing outbound or DM settings', async () => {
     const original = {
       enabled: true, transport: 'platform' as const, targetBotAppId: 'cli_target', enableDm: true,
-      chatScope: 'allowlist' as const, chats: ['oc_dm', 'oc_group'], targets: [{ unionId: 'on_owner' }],
+      targets: [{ unionId: 'on_owner' }],
     };
     const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
     const write = (inboundTransport: unknown) => applySettingsWrite({ personalSubstitute: { inboundTransport } }, deps);
@@ -1965,8 +1971,11 @@ describe('applySettingsWrite — personalSubstitute', () => {
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner' }],
       enableGroup: true,
-      alwaysOnChats: ['oc_example'],
       enableDm: true,
+      allowExternal: false,
+      trustedSenderOpenIds: ['ou_trusted'],
+      ignoredSenderOpenIds: ['ou_ignored'],
+      ignoreMentionsBetweenTargets: true,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
       groupTriggerPrefixes: ['/group-ai'],
@@ -1975,7 +1984,6 @@ describe('applySettingsWrite — personalSubstitute', () => {
       nativeP2pReactionReceipts: false,
       nativeP2pReactionEmoji: 'Get',
       groupRequirePrefix: true,
-      ownerPresencePauseMinutes: 30,
       customPrompt: 'Answer briefly',
       readOnlyTools: true,
     };
@@ -2096,9 +2104,6 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }) });
     expect(await applySettingsWrite(patch, racing)).toEqual({ ok: false, error: 'personalSubstitute_config_changed' });
     expect(racing.updateGlobalConfigBlock).not.toHaveReturned();
-    expect(await applySettingsWrite({ personalSubstitute: {
-      ownerSendSignature: 'old', triggerPrefixes: ['/ai'], dutyMode: { enabled: false },
-    } }, racing)).toEqual({ ok: false, error: 'personalSubstitute_config_changed' });
   });
 
   it('rejects prefix/command conflicts and invalid prompt controls without writing', async () => {
@@ -2151,7 +2156,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(block).not.toHaveProperty('triggerPrefixes');
   });
 
-  it('merges a partial duty edit with the persisted target and rules', async () => {
+  it('ignores a retired duty edit while preserving the persisted target and rules', async () => {
     const existing = {
       enabled: true,
       targetBotAppId: 'cli_target',
@@ -2164,10 +2169,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
       personalSubstitute: { dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true } },
     }, deps);
     expect(result.ok).toBe(true);
-    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({
-      ...existing,
-      dutyMode: { enabled: true, until: 123, allowMentionWithoutPrefix: true },
-    });
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(existing);
   });
 
   it('persists an explicitly cleared signature instead of deleting it and reviving the default', async () => {
@@ -2179,6 +2181,57 @@ describe('applySettingsWrite — personalSubstitute', () => {
     const result = await applySettingsWrite({ personalSubstitute: { ownerSendSignature: '' } }, deps);
     expect(result.ok).toBe(true);
     expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ enabled: false, ownerSendSignature: '' });
+  });
+
+  it('persists blank done emoji as explicit disable, trims valid codes, resets on null, and rejects invalid values', async () => {
+    const disableDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        personalSubstitute: { enabled: false, nativeP2pReactionEmoji: 'OnIt', nativeP2pDoneReactionEmoji: 'THUMBSUP' },
+      })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { nativeP2pDoneReactionEmoji: '' },
+    }, disableDeps)).ok).toBe(true);
+    expect(composedLockedBlock(disableDeps, 'personalSubstitute')).toEqual({
+      enabled: false,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: '',
+    });
+
+    const resetDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        personalSubstitute: { enabled: false, nativeP2pReactionEmoji: 'OnIt', nativeP2pDoneReactionEmoji: '' },
+      })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { nativeP2pReactionEmoji: null, nativeP2pDoneReactionEmoji: null },
+    }, resetDeps)).ok).toBe(true);
+    const resetBlock = composedLockedBlock(resetDeps, 'personalSubstitute');
+    expect(resetBlock).toEqual({ enabled: false });
+    expect(resetBlock).not.toHaveProperty('nativeP2pReactionEmoji');
+    expect(resetBlock).not.toHaveProperty('nativeP2pDoneReactionEmoji');
+
+    const trimDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: { enabled: false } })),
+    });
+    expect((await applySettingsWrite({
+      personalSubstitute: { nativeP2pDoneReactionEmoji: ' CheckMark ' },
+    }, trimDeps)).ok).toBe(true);
+    expect(composedLockedBlock(trimDeps, 'personalSubstitute')).toEqual({
+      enabled: false,
+      nativeP2pDoneReactionEmoji: 'CheckMark',
+    });
+
+    const invalidDeps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({ personalSubstitute: { enabled: false } })),
+    });
+    expect(await applySettingsWrite({
+      personalSubstitute: { nativeP2pDoneReactionEmoji: 'bad emoji' },
+    }, invalidDeps)).toEqual({
+      ok: false,
+      error: 'invalid_personalSubstitute_nativeP2pDoneReactionEmoji',
+    });
+    expect(invalidDeps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
   it('surfaces target validation errors and supports a disabled target clear', async () => {
@@ -2194,7 +2247,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
       validatePersonalSubstituteTarget: vi.fn(async () => ({ ok: true as const })),
     });
     expect((await applySettingsWrite({
-      personalSubstitute: { enabled: false, targetBotAppId: null, pauseCommand: '', customPrompt: '' },
+      personalSubstitute: { enabled: false, targetBotAppId: null, customPrompt: '' },
     }, clearDeps)).ok).toBe(true);
     expect(composedLockedBlock(clearDeps, 'personalSubstitute')).toEqual({ enabled: false });
   });
@@ -2376,6 +2429,10 @@ describe('applySettingsWrite — concurrent partial blocks across async validati
     deps.readGlobalConfig().personalSubstitute = {
       enabled: false,
       targetBotAppId: 'cli_target',
+      transport: 'platform',
+      inboundTransport: 'plugin',
+      enableDm: true,
+      allowExternal: false,
       triggerPrefixes: ['/ai'],
     };
     const started = deferredSignal();
@@ -2390,21 +2447,24 @@ describe('applySettingsWrite — concurrent partial blocks across async validati
       return { ok: true as const };
     });
 
-    const prefixes = applySettingsWrite({ personalSubstitute: { triggerPrefixes: ['/alpha'] } }, deps);
+    const prefixes = applySettingsWrite({ personalSubstitute: { triggerPrefixes: [] } }, deps);
     await started.promise;
-    const command = await applySettingsWrite({ personalSubstitute: { pauseCommand: '/alpha' } }, deps);
-    expect(command.ok).toBe(true);
+    const external = await applySettingsWrite({ personalSubstitute: { allowExternal: true } }, deps);
+    expect(external.ok).toBe(true);
     release.resolve();
     // The combined candidate is invalid even though each request was valid on
     // its own. This must be a normal settings error, never a rejected promise.
     const result = await prefixes;
 
-    expect(result).toEqual({ ok: false, error: 'personalSubstitute_pauseCommand_conflict' });
+    expect(result).toEqual({ ok: false, error: 'personalSubstitute_unprefixed_internal_required' });
     expect(deps.readGlobalConfig().personalSubstitute).toEqual({
       enabled: false,
       targetBotAppId: 'cli_target',
+      transport: 'platform',
+      inboundTransport: 'plugin',
+      enableDm: true,
+      allowExternal: true,
       triggerPrefixes: ['/ai'],
-      pauseCommand: '/alpha',
     });
   });
 

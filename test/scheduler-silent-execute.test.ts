@@ -653,6 +653,7 @@ describe('executeScheduledTask — silent thread fire', () => {
     const firstTurnId = forkedTurnId();
     expect(ds.session.turnReplyContexts?.[firstTurnId]).toEqual({
       target: { mode: 'thread', rootMessageId: ROOT },
+      deliverySink: 'lark',
     });
     expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[firstTurnId]).toEqual(
       ds.session.turnReplyContexts?.[firstTurnId],
@@ -664,6 +665,7 @@ describe('executeScheduledTask — silent thread fire', () => {
     expect(secondTurnId).not.toBe(firstTurnId);
     expect(ds.session.turnReplyContexts?.[secondTurnId]).toEqual({
       target: { mode: 'thread', rootMessageId: ROOT },
+      deliverySink: 'lark',
     });
     expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[secondTurnId]).toEqual(
       ds.session.turnReplyContexts?.[secondTurnId],

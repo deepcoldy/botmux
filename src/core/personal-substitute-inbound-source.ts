@@ -53,19 +53,12 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
 }
 
 type InboundPolicyConfig = Pick<PersonalSubstituteGlobalConfig,
-  'chatScope' | 'enableGroup' | 'enableDm' | 'chats' | 'excludedChats' | 'allowExternal'
+  'enableGroup' | 'enableDm' | 'allowExternal'
   | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'groupRequirePrefix' | 'dmRequirePrefix'>;
 
 export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectivePolicy {
-  const openIds = (ids: string[] = []) => ids.filter(id => /^oc_[\w-]{1,251}$/.test(id));
-  const groupScope = config.chatScope === 'allowlist' ? 'allowlist' : 'all_internal';
   const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false
     ? 'disabled' : 'all_internal_human';
-  // An open DM audience must not be narrowed by the shared group allowlist in
-  // the plugin. Host admission applies that same list to both scenes.
-  const allowChatIds = groupScope === 'allowlist' && dmScope === 'disabled'
-    ? openIds(config.chats)
-    : [];
   // Historical strict-saved configs may contain the approval commands
   // (/ok, /reject, /cancel) or other tokens the v1 wire parser rejects.
   // Drop them at the policy boundary so one legacy value cannot make the
@@ -77,10 +70,10 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
   const split = config.groupTriggerPrefixes !== undefined || config.dmTriggerPrefixes !== undefined;
   return {
     version: 1,
-    groupScope: config.enableGroup === false ? 'disabled' : groupScope,
+    groupScope: config.enableGroup === false ? 'disabled' : 'all_internal',
     dmScope,
-    excludeChatIds: openIds(config.excludedChats),
-    allowChatIds,
+    excludeChatIds: [],
+    allowChatIds: [],
     // Older readers intersect their local list with this union. Send both
     // overrides together so the other scene never inherits the union.
     triggerPrefixes: [...new Set([
@@ -133,7 +126,6 @@ export function personalSubstituteInboundRoute(
 
 /** Only the unified bridge can attest to membership of newly discovered groups. */
 export function usesAllInternalGroups(config: PersonalSubstituteGlobalConfig): boolean {
-  return (config.chatScope === 'all' || config.chatScope === 'blocklist')
-    && config.allowExternal !== true && config.transport === 'platform'
+  return config.allowExternal !== true && config.transport === 'platform'
     && personalSubstituteInboundRoute(config, 'group') === 'plugin';
 }

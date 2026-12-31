@@ -285,6 +285,30 @@ describe('primary coordination local lifecycle gate', () => {
   });
 });
 
+describe('botmux delete argument handling', () => {
+  it.each([
+    { args: ['delete', 'all', '--help'], exit: 0 },
+    { args: ['del', 'stopped', '-h'], exit: 0 },
+    { args: ['rm', 'all', '--dry-run'], exit: 2 },
+    { args: ['delete', 'all', '--bot', 'cli_other'], exit: 2 },
+    { args: ['delete', 'first', 'second'], exit: 2 },
+    { args: ['delete', '--dry-run'], exit: 2 },
+  ])('does not close any sessions for $args', async ({ args, exit }) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-delete-args-'));
+    tempDirs.push(dataDir);
+    const sessions = ['first-id', 'second-id'].map(id => makeSession(id, {
+      adoptedFrom: { source: 'tmux', tmuxTarget: id, cwd: dataDir },
+    }));
+    writeSessions(dataDir, sessions);
+    const before = readSessions(dataDir);
+
+    const result = await runCli(dataDir, args);
+    expect(readSessions(dataDir)).toEqual(before);
+    expect(result.status).toBe(exit);
+    expect(exit === 0 ? result.stdout : result.stderr).toContain('botmux delete');
+  }, 30_000);
+});
+
 describe('botmux delete — daemon-first close', () => {
   it('delegates a current-session close to the daemon with its rotating capability', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-delete-data-'));

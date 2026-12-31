@@ -9,9 +9,11 @@ export interface ReplyDeliveryAttachment {
   index: number;
   name: string;
   type: 'file' | 'media';
-  status: 'pending' | 'sent' | 'failed';
+  status: 'pending' | 'sent' | 'failed' | 'unknown';
   messageId?: string;
-  errorCode?: 'attachment_delivery_failed';
+  errorCode?: 'attachment_delivery_failed' | 'attachment_delivery_unknown';
+  /** Stable Feishu wire idempotency UUID used for this attachment dispatch. */
+  uuid?: string;
 }
 export interface ReplyDelivery {
   version: 1;
@@ -21,10 +23,24 @@ export interface ReplyDelivery {
   updatedAt: number;
   attachments: ReplyDeliveryAttachment[];
 }
-export type ReplyAttachmentOutcome = { messageId: string } | { failed: true };
+export type ReplyAttachmentOutcome =
+  | { messageId: string }
+  | { failed: true }
+  | { unknown: true; uuid?: string };
 const appPattern = /^cli_[A-Za-z0-9_-]+$/;
 const messagePattern = /^om_[A-Za-z0-9_-]+$/;
 const chatPattern = /^oc_[A-Za-z0-9_-]+$/;
+const wireUuidPattern = /^[A-Za-z0-9_-]{1,50}$/;
+
+/** Deterministic Feishu wire idempotency UUID for a specific attachment slot
+ *  within a delivery batch (36 chars, strictly within Feishu's 50-char limit). */
+export function attachmentDispatchUuid(deliveryId: string, index: number): string {
+  const digest = createHash('sha256')
+    .update(`botmux.reply-attachment.v1\0${deliveryId}\0${index}`, 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+  return `bra_${digest}`;
+}
 
 /** Bucket subdirectory holding delivery index records. It is an evidence
  *  index, not a per-message attachment download, so it must not share the
@@ -58,9 +74,12 @@ export class ReplyDeliveryStore {
       || value.attachments.some(item => !item || typeof item.deliveryId !== 'string' || !/^[a-f0-9-]{36}$/.test(item.deliveryId)
         || !Number.isInteger(item.index) || item.index < 0 || typeof item.name !== 'string'
         || item.name !== basename(item.name) || /[\\\u0000-\u001f]/.test(item.name)
-        || !['file', 'media'].includes(item.type) || !['pending', 'sent', 'failed'].includes(item.status)
+        || !['file', 'media'].includes(item.type) || !['pending', 'sent', 'failed', 'unknown'].includes(item.status)
         || (item.status === 'sent' ? !messagePattern.test(item.messageId ?? '') || item.messageId === messageId : item.messageId !== undefined)
-        || (item.errorCode !== undefined && item.errorCode !== 'attachment_delivery_failed'))) {
+        || (item.errorCode !== undefined
+          && item.errorCode !== 'attachment_delivery_failed'
+          && item.errorCode !== 'attachment_delivery_unknown')
+        || (item.uuid !== undefined && (typeof item.uuid !== 'string' || !wireUuidPattern.test(item.uuid))))) {
       throw new Error('Invalid reply delivery record');
     }
     const slots = new Set<string>();
@@ -72,7 +91,8 @@ export class ReplyDeliveryStore {
     return { version: 1, appId, messageId, chatId, updatedAt: value.updatedAt,
       attachments: value.attachments.map(item => ({ deliveryId: item.deliveryId, index: item.index, name: item.name,
         type: item.type, status: item.status, ...(item.messageId ? { messageId: item.messageId } : {}),
-        ...(item.errorCode ? { errorCode: item.errorCode } : {}) })) };
+        ...(item.errorCode ? { errorCode: item.errorCode } : {}),
+        ...(item.uuid ? { uuid: item.uuid } : {}) })) };
   }
 
   private mutate(appId: string, messageId: string, chatId: string, change: (record: ReplyDelivery) => void): ReplyDelivery {
@@ -111,7 +131,16 @@ export class ReplyDeliveryStore {
       if ('messageId' in outcome) {
         if (!messagePattern.test(outcome.messageId) || outcome.messageId === messageId) throw new Error('Invalid attachment receipt');
         item.status = 'sent'; item.messageId = outcome.messageId; delete item.errorCode;
-      } else { item.status = 'failed'; item.errorCode = 'attachment_delivery_failed'; }
+      } else if ('unknown' in outcome) {
+        if (outcome.uuid !== undefined && !wireUuidPattern.test(outcome.uuid)) throw new Error('Invalid attachment uuid');
+        item.status = 'unknown'; item.errorCode = 'attachment_delivery_unknown';
+        if (outcome.uuid) item.uuid = outcome.uuid;
+      } else {
+        // Once a wire POST may have committed, a late failure must never
+        // downgrade `'unknown'` into a definite `'failed'` that invites resends.
+        if (item.status === 'unknown') return;
+        item.status = 'failed'; item.errorCode = 'attachment_delivery_failed';
+      }
     });
   }
 }

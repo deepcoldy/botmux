@@ -217,6 +217,19 @@ describe('readOnlyToolSupportForCli', () => {
 describe('BotDefaultsSectionVisibility & remote CLI layout behavior', () => {
   const larkCaps = botProfileCapabilities('lark');
 
+  it('keeps the path editor available for both active and preconfigured allowlists', () => {
+    const visible = (row: Partial<BotDefaultsRow>) =>
+      resolveBotDefaultsSectionVisibility({ cliId: 'codex', sandboxMode: 'off', ...row }, larkCaps).showSandboxPaths;
+    expect(visible({ effectiveSandboxMode: 'oncall' })).toBe(true);
+    // Saving the bot mode clears the daemon snapshot until the next reload.
+    expect(visible({ effectiveSandboxMode: null, sandboxEnvForce: 'oncall' })).toBe(true);
+    expect(visible({ readIsolation: true })).toBe(true);
+    expect(visible({ sandboxMode: 'oncall', effectiveSandboxMode: 'scratch' })).toBe(true);
+    expect(visible({ sandboxEnvForce: 'scratch', readIsolation: true })).toBe(false);
+    expect(visible({ localSandboxApplies: false, sandboxEnvForce: 'oncall' })).toBe(false);
+    expect(visible({ cliId: 'riff', sandboxMode: 'oncall' })).toBe(false);
+  });
+
   it('hides backend selector for remote CLIs (riff/mojo) while keeping file sandbox for mojo', () => {
     const riffVis = resolveBotDefaultsSectionVisibility({ cliId: 'riff' }, larkCaps);
     expect(riffVis.showBackend).toBe(false);
@@ -513,6 +526,52 @@ describe('BotDescriptionControl deferred GET /description & synthetic event safe
       .toBe('Custom');
     expect(botDescriptionErrorText(echoTr, { ok: false, status: 503, body: {} }))
       .toBe('503');
+  });
+});
+
+describe('integer settings', () => {
+  it.each(['9007199254740992', '9007199254740993', '9'.repeat(400)])('rejects unsafe integer input %#', value => {
+    expect([positiveIntegerOrNull(value), nonNegativeInteger(value, 50)]).toEqual(['invalid', null]);
+  });
+
+  it('accepts the largest safe integer', () => {
+    expect(positiveIntegerOrNull('9007199254740991')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(nonNegativeInteger('9007199254740991', 50)).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it.each([
+    ['maxLiveWorkers', 'save-session-cap'],
+    ['idleSuspendMinutes', 'save-idle-ttl'],
+    ['summaryLimit', 'save-summary-trigger'],
+    ['summarySinceHours', 'save-summary-trigger'],
+  ])('does not reset %s when the browser reports badInput with an empty value', async (name, action) => {
+    const request = vi.fn(async (_url: string, _init: RequestInit) => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+    vi.stubGlobal('fetch', request);
+    const validity = { badInput: true };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotDefaultsCard, {
+        bot: { larkAppId: 'cli_test', cliId: 'codex', maxLiveWorkers: 7, idleSuspendMinutes: 15 },
+        bots: [], cliState: CLI_STATE, activeTab: 'sessions', patchBot: vi.fn(),
+        brandEnabled: false, onTabChange: vi.fn(), onLocate: vi.fn(),
+        filterQuery: '', onFilterQuery: vi.fn(), modifiedOnly: false, onModifiedOnly: vi.fn(), onClearFilter: vi.fn(),
+      }), {
+        createNodeMock: el => (el.props as { 'data-input'?: string })['data-input'] === name ? { validity } : null,
+      });
+    });
+    activeRenderers.push(renderer);
+    const field = renderer.root.findByProps({ 'data-input': name });
+    const button = renderer.root.findByProps({ 'data-action': action });
+    act(() => field.props.onChange({ currentTarget: { value: '' } }));
+    request.mockClear();
+    await act(async () => button.props.onClick());
+    expect(request).not.toHaveBeenCalled();
+    // Deleting the invalid text also produces ''. The next save is intentional.
+    validity.badInput = false;
+    await act(async () => button.props.onClick());
+    expect(request).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(request.mock.calls[0]![1].body));
+    expect(body).toEqual(action === 'save-summary-trigger' ? { limit: 50, sinceHours: 24 } : { [name]: null });
   });
 });
 

@@ -140,10 +140,12 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     claudeEffortApplyNow: body.claudeEffortApplyNow,
     claudeAdvisorButton: body.claudeAdvisorButton,
     streamingCardAutoTitle: body.streamingCardAutoTitle,
+    streamingCardSharedTopicAiTitle: body.streamingCardSharedTopicAiTitle,
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
     suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
     silentTurnReceipt: body.silentTurnReceipt,
+    silentTurnRecheck: body.silentTurnRecheck,
     reactionEventTrigger: body.reactionEventTrigger === undefined
       ? bot.reactionEventTrigger
       : body.reactionEventTrigger,
@@ -200,6 +202,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     regularGroupReplyMode: body.regularGroupReplyMode,
     regularGroupMentionMode: body.regularGroupMentionMode,
     docSubscribeDefaultMode: body.docSubscribeDefaultMode,
+    docCommentDefaultChatId: body.docCommentDefaultChatId ?? '',
   };
 
   if (submittedPatch) {

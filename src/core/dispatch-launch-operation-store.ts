@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { fsyncDirectorySyncPortable } from '../utils/fs-durability.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 import {
   DISPATCH_LAUNCH_ID_RE,
   parseDispatchLaunchOperation,
@@ -120,6 +121,7 @@ type StoredOperation = { path: string; operation: DispatchLaunchOperationV1 };
  *  subdirectory so an older daemon scanning the legacy/v2 directories cannot
  *  abort recovery on an unrecognized record. */
 function requiresExtendedStore(operation: DispatchLaunchOperationV1): boolean {
+  if (operation.state === 'starting' && operation.unstartedCleanupPending === true) return true;
   if (operation.kickoff.payload.workingDir !== undefined) return true;
   const launchIdentity = 'launchIdentity' in operation ? operation.launchIdentity : undefined;
   return operation.requestedOverride !== null
@@ -186,9 +188,19 @@ export function createDispatchLaunchOperationStore(input: {
       if (!existsSync(directory)) continue;
       for (const name of readdirSync(directory).sort()) {
         if (!name.endsWith('.json')) continue;
-        const operation = readOperation(join(directory, name));
-        if (!operation) continue;
-        assertOwner(operation);
+        const filePath = join(directory, name);
+        let operation: DispatchLaunchOperationV1 | undefined;
+        try {
+          operation = readOperation(filePath);
+          if (!operation) continue;
+          assertOwner(operation);
+        } catch (error) {
+          logger.warn(
+            `[dispatch-launch-operation] skipping corrupt/unreadable operation ${filePath}: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
         if (seen.has(operation.dispatchId)) {
           if (!conflictIds.has(operation.dispatchId)) {
             conflictIds.add(operation.dispatchId);
