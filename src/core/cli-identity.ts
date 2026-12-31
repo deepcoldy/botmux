@@ -912,6 +912,8 @@ const BYTEDCLI_ROOT_OPTIONS_WITH_VALUE = [
   '--bytecloud-user-jwt-file', '--profile', '--vregion', '--vdc', '--socks5-proxy', '--http-proxy',
   '--http-print', '--http-header', '--http-trace-file', '--http-body-limit', '--http-timeout-ms',
   '--http-retry-count', '--http-retry-base-delay-ms', '--http-retry-max-delay-ms',
+  // 0.223 global output option (`--format json`, equivalent to --json).
+  '--format',
 ] as const;
 /** Additional value-taking options the argv scan recognizes outside the root list. */
 const BYTEDCLI_ROOT_EXTRA_VALUE_OPTIONS = ['--tenant', '--session-id', '--session-method'] as const;

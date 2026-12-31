@@ -254,7 +254,12 @@ describe('local authorization (this machine mints from the sender\'s login)', ()
       ['bits', '--debug', 'develop', 'import-tcc-configs', '--dev-id', '123'],
       ['bits', '--site', 'i18n-tt', 'develop', 'import-tcc-configs', '--dev-id', '123'],
       ['bits', 'develop', '--json', 'import-tcc-configs', '--dev-id', '123'],
+      ['bits', 'develop', '--format', 'json', 'import-tcc-configs', '--dev-id', '123'],
+      ['bits', '--format', 'json', 'develop', 'import-tcc-configs', '--dev-id', '123'],
     ]) expect(bytedcli('--site', 'i18n-tt', ...args)).toMatchObject({ status: 0, jwt: cn });
+    // `--format json` as a root option before the command consumes its value.
+    expect(bytedcli('--format', 'json', '--site', 'i18n-tt', ...command))
+      .toMatchObject({ status: 0, jwt: cn });
     for (const args of [
       ['bits', 'develop', 'list'], ['bits', 'develop', '--', 'import-tcc-configs'],
       ['--jq', 'bits', 'develop', 'import-tcc-configs'], ['aa', ...command],
