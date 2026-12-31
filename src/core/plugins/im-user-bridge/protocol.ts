@@ -564,6 +564,14 @@ export interface ImUserBridgeInboundMention extends ImUserBridgeInboundIdentity 
   isSelf?: boolean;
 }
 
+export interface ImUserBridgeQuotedMessageContext {
+  messageId: string;
+  chatId: string;
+  text: string;
+  senderOpenId?: string;
+  senderName?: string;
+}
+
 export interface ImUserBridgeInboundMessage {
   /** True for a relay/forward, irrespective of its rendered body. */
   forwarded?: boolean;
@@ -587,6 +595,12 @@ export interface ImUserBridgeInboundMessage {
   isExternal: boolean;
   rootMessageId?: string;
   parentMessageId?: string;
+  /** Host-only visible quote ID preserved before native topic-root routing
+   * normalization. Generic plugin wire deliberately drops this field. */
+  nativeQuotedMessageId?: string;
+  /** Internal native user-token, same-chat quote summary. Generic plugin wire
+   * deliberately drops this field; only the host poller may attach it. */
+  quotedMessage?: ImUserBridgeQuotedMessageContext;
   threadId?: string;
   /** Internal native-poller proof that this message is the verified topic root.
    * Generic bridge wire and Bot WS events never supply this marker. */

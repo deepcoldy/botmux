@@ -5,6 +5,7 @@ import ts from 'typescript';
 import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
@@ -95,6 +96,7 @@ async function admit(
     personalSubstituteNativeP2pOwner,
     personalSubstituteNativeP2pOwnerTransport,
     isPersonalSubstituteOwnerSender,
+    isPersonalSubstituteNativeOwnerColleagueDm,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
     isSubstituteEnabledForChat: () => true,
@@ -701,6 +703,46 @@ describe('native group owner self-trigger revalidation', () => {
       }, { nativeP2p: true, self: { openId: 'ou_owner_a' } });
     }
     expect(triggers).toHaveLength(1);
+  });
+
+  it('keeps an owner-authored colleague DM read-only during daemon revalidation even when guests are unrestricted', async () => {
+    const trigger = personalTrigger(owner);
+    trigger.sessionLane = 'read-only';
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatId: 'oc_dm',
+        prefixedRequest: true,
+        p2pPeer: {
+          chatId: 'oc_dm', peerOpenId: 'ou_colleague', isOwnerSelfChat: false, isExternal: false,
+        },
+      },
+    };
+    const current = mode(true, {
+      ...settings,
+      enableDm: true,
+      readOnlyTools: false,
+      effectiveGuestToolPolicy: 'off',
+      dmRequirePrefix: false,
+    });
+    const result = await admit(trigger, current, { chatId: 'oc_dm', ...bridgeInbound });
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.readOnly).toMatchObject({ external: false });
+    expect(result.trigger.sessionLane).toBe('read-only');
+
+    const wrongLane = structuredClone(trigger);
+    wrongLane.sessionLane = 'unrestricted';
+    const drift = await admit(wrongLane, current, { chatId: 'oc_dm', ...bridgeInbound });
+    expect(drift.rejection).toBe('personal_policy_changed');
   });
 
   it('rejects a contradictory native P2P identity even when guests have full tools', async () => {
