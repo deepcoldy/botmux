@@ -11085,8 +11085,8 @@ ${ASK_HELP_BODY}
                                        普通群项目控制面与置顶进度卡（详见 \`botmux project --help\`）
   board guide|list|show|add|set|history|attach|pending [...]
                                        决策看板（仅管家 bot 的会话；详见 \`botmux board --help\`）
-  steward send-as-owner|sessions|session-messages [...]
-                                       管家 owner 代发与本机/跨机会话只读（详见 \`botmux steward --help\`）
+  steward send-as-owner|sessions|session-messages|snapshot|digest [...]
+                                       管家 owner 代发、会话只读与 0-Token 任务快照（详见 \`botmux steward --help\`）
 
 新建飞书群:
   create-group --bot <name> [--bot ...] [--name "群名"] [--chat-mode group|topic]

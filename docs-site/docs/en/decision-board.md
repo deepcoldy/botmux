@@ -1,6 +1,6 @@
 # Decision Board and Steward
 
-Make one bot your **steward**: you hand it development tasks and it pushes them forward in the relevant chats. Anything that needs your call goes onto the **decision board**. You write a decision per item (screenshots welcome), click **Submit** once, and the whole batch reaches the steward as **one message**. The steward executes it item by item and writes the results back to the board.
+Make one bot your **steward**: you hand it tasks and it pushes them forward in the relevant chats. Anything that needs your call goes onto the **decision board**. You write a decision per item (screenshots welcome), click **Submit** once, and the whole batch reaches the steward as **one message**. The steward executes it item by item and writes the results back to the board.
 
 ```text
 You hand a task to the steward ──▶ steward creates an item, pushes in the related chats
@@ -52,15 +52,46 @@ You can also use `/botconfig` in Feishu:
 - **Hands you the hard calls**: anything it cannot decide, or anything irreversible, becomes a "needs decision" item with two or three options, their consequences and its recommendation. Without a progress standard it only reports and nudges; it never merges, closes, releases, deploys or deletes on your behalf.
 - **Not a workflow node**: a bot with the steward on is never assigned [workflow](./workflow.md) nodes and cannot be the orchestrator bot.
 
-### Scheduled patrol
+### Generic task snapshot (read-only, 0-Token)
 
-Want the steward to check in regularly → tell it in its chat, for example, "patrol every day at 9:30". It creates a silent [scheduled task](./schedule.md) in the steward chat. Each patrol:
+Inside its own session, the steward can run `botmux steward snapshot` (`botmux steward digest` is a friendly alias) for a one-page factual snapshot of unfinished board items and their linked Bot sessions. It reads only the local board and the existing steward read-only interfaces—no model calls and no plugin required:
 
-1. **Wraps up**: checks unfinished board items against reality, closes what is done, updates what changed.
-2. **Discovers**: looks at the owner's open PRs and new activity in linked chats from the last 7 days, and writes what needs your call as decision items.
-3. **Reports only what is new**: it only flags new decision items; with nothing new it stays quiet.
+```bash
+botmux steward snapshot
+botmux steward snapshot --view active --stale-hours 48 --json
+botmux steward snapshot --all-machines --message-preview-chars 160
+botmux steward snapshot --include-pr --json
+```
 
-The rules are the "Scheduled patrol" section of `botmux board guide`; change them (for example the time window) in the custom prompt. Use `botmux schedule` to change the frequency, pause or delete it.
+| Option | Meaning |
+|---|---|
+| `--view all\|active\|waiting\|decide\|accept` | Default `all`: every unfinished item, excluding done/closed. Other values filter one exact state: `active` does not include waiting, and `decide` does not include accept |
+| `--stale-hours <N>` | Mark an item `stale` after N hours without progress on that item; default 72 |
+| `--all-machines` | Reuse the same-owner, cross-machine read-only aggregate from `steward sessions`; an older platform is explicitly marked as a local-only fallback, never presented as remote data |
+| `--include-pr` | Off by default. Only this explicit flag plus an item's own `pr=owner/repo#N` link enables a read-only query for that PR. Everything else never touches GitHub |
+| `--message-preview-chars <N>` | Keep at most one latest-message preview per matched session through the standard redacted, allowlisted history boundary; default 160. `0` skips message reads entirely |
+| `--json` | Stable structured JSON; without it, compact plain text |
+
+The overview counts decide / accept / active / waiting, pending decision batches, due checks and stale items. Each item includes stage, waiting target, step progress, idle time, main chat and live `turnState` for linked sessions. Item count, sessions per item, message reads, PR reads and total bytes are bounded; degradation, unmatched links, failed lookups and cap omissions are marked explicitly. idle, closed and stale are facts—the snapshot never turns them into a “task completed” judgement by itself.
+
+### Scheduled patrol: snapshot + your rules
+
+Patrol has two layers: `steward snapshot` supplies generic facts, while **you define which tasks to watch, when to advance or notify, when to stay silent, and how often to run**. It works for engineering reviews, documents/research, data analysis, operations feedback, multi-agent projects and personal task lists; no team's or individual's PR-review process is built in.
+
+Tell the steward your rules and cadence in its chat. It confirms or reuses those rules and saves one or more silent [scheduled tasks](./schedule.md). Every run starts with one `botmux steward snapshot --json`, then reports only increments under that rule. Use `botmux schedule list` to view rules and `schedule update / pause / resume / remove` to change, pause, resume or delete them. Independent topics and cadences can coexist.
+
+Three user-defined examples (not built-in product templates):
+
+```bash
+# Engineering: this rule explicitly needs PR state, so it opts into --include-pr
+botmux schedule add "30 9 * * 1-5" "[Engineering patrol] First run botmux steward snapshot --include-pr --json. Watch only linked engineering items; suggest closing only when the PR is merged and delivery is complete; notify only on new CI failure or new decision items; otherwise stay silent" --silent
+
+# Product / research: no GitHub, only documents, research chats and delivered sessions
+botmux schedule add "每日10:00" "[Research patrol] First run botmux steward snapshot --json. Watch document and research items; when a linked session delivers the requested result, update progress and move to needs review; do not nudge active work; notify only for new review items or blockers, otherwise stay silent" --silent
+
+# Personal task list: only items idle for over 24h and newly delivered results
+botmux schedule add "every 2h" "[Personal patrol] First run botmux steward snapshot --stale-hours 24 --json. Summarize stale items across chats and completed results awaiting follow-up; do not repeat an unchanged item; send nothing when there is no increment" --silent
+```
 
 `botmux board add` with an existing dedupe key (`--key`) updates that item, but it is refused when the item is done or closed, so a patrol cannot bring old items back. To really reopen one, use `botmux board set`.
 
@@ -203,6 +234,10 @@ Item links from the steward open in the **chat's right sidebar** on Feishu deskt
 The steward calls these itself inside its session; you normally do not type them. Knowing them helps when writing custom rules:
 
 ```bash
+botmux steward snapshot [--view all|active|waiting|decide|accept] [--stale-hours 72] [--json]  # generic task snapshot
+botmux steward snapshot --all-machines --message-preview-chars 160                         # cross-machine sessions + redacted previews
+botmux steward sessions [--all-machines] [--json]                                           # local / cross-machine Bot sessions
+botmux steward session-messages --session-id <session> --limit 1 --json                    # standard bounded message read
 botmux board guide                                    # steward rules (built-in + custom)
 botmux board pending                                  # submitted decisions not yet handled
 botmux board list [--view decide|active|all]          # list items, each with a Feishu link
