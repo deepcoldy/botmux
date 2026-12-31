@@ -12,6 +12,7 @@ import {
   readPlatformBinding,
   readPlatformBindingRevision,
   readPlatformBindings,
+  setPlatformSubdomainSeparator,
   setPlatformTeams,
   setPrimaryPlatformBinding,
   upsertPlatformBinding,
@@ -150,6 +151,38 @@ describe('botmux bind <platform-url>', () => {
     expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith(expected);
     const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
     expect(output).toContain(`OAuth 回调地址: https://m-${MACHINE_A}.platform.example.com/oauth/callback`);
+  });
+
+  it('persists subdomainSeparator "-" advertised by the approved bind response', async () => {
+    h.post
+      .mockResolvedValueOnce(created())
+      .mockResolvedValueOnce({ status: 200, json: { status: 'pending' } })
+      .mockResolvedValueOnce({
+        status: 200,
+        json: {
+          status: 'approved',
+          machineId: MACHINE_A,
+          machineToken: 'approved-token',
+          subdomainSeparator: '-',
+        },
+      });
+    await cmdBind([A, '--no-open'], deps());
+    expect(readPlatformBinding()?.subdomainSeparator).toBe('-');
+  });
+
+  it('clears a learned "-" when a later bind response omits subdomainSeparator (platform default ".")', async () => {
+    upsertPlatformBinding({
+      platformUrl: A,
+      machineId: MACHINE_A,
+      machineToken: 'approved-token',
+      subdomainSeparator: '-',
+    });
+    h.post
+      .mockResolvedValueOnce(created())
+      .mockResolvedValueOnce({ status: 200, json: { status: 'pending' } })
+      .mockResolvedValueOnce(approved('approved-token', MACHINE_A));
+    await cmdBind([A, '--no-open'], deps());
+    expect(readPlatformBinding()?.subdomainSeparator).toBeUndefined();
   });
 
   it('runs best-effort redirect repair only after binding and automatic config are committed', async () => {
@@ -1153,6 +1186,71 @@ describe('botmux bind <platform-url>', () => {
       mergeGlobalConfig,
     }));
     expect(mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('recognizes a flat-machine callback in the explicit-URL unbind fallback', async () => {
+    // The binding is already gone (e.g. the first unbind removed it but its
+    // config write failed); the fallback matcher must still recognize the flat
+    // m-<id>-<platform-host> form so the stale OAuth base is cleaned on retry.
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind([A], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}-platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({
+      oauthRedirectBase: undefined, oauthRedirectBaseSource: null,
+    });
+  });
+
+  it('does not treat an apex flat-looking callback as a platform machine URL', async () => {
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind(['https://example.com'], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}-example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('setPlatformSubdomainSeparator adds, idempotently keeps, and clears "-"', () => {
+    upsertPlatformBinding({ platformUrl: A, machineId: MACHINE_A, machineToken: 'tok' });
+    const identity = { machineId: MACHINE_A, machineToken: 'tok' };
+    expect(setPlatformSubdomainSeparator('-', A, identity)).toBe('-');
+    expect(readPlatformBinding()?.subdomainSeparator).toBe('-');
+    const revisionAfterAdd = readPlatformBindingRevision();
+    expect(setPlatformSubdomainSeparator('-', A, identity)).toBe('-');
+    expect(readPlatformBindingRevision()).toBe(revisionAfterAdd);
+    // Server default "." is omitted; an explicit non-"-" value clears too.
+    expect(setPlatformSubdomainSeparator(undefined, A, identity)).toBeUndefined();
+    expect(readPlatformBinding()?.subdomainSeparator).toBeUndefined();
+    expect(setPlatformSubdomainSeparator('-', A, identity)).toBe('-');
+    expect(setPlatformSubdomainSeparator('.', A, identity)).toBeUndefined();
+  });
+
+  it('setPlatformSubdomainSeparator rejects flat mode on an apex host', () => {
+    const apex = 'https://example.com';
+    upsertPlatformBinding({ platformUrl: apex, machineId: MACHINE_A, machineToken: 'tok' });
+    expect(setPlatformSubdomainSeparator('-', apex, { machineId: MACHINE_A, machineToken: 'tok' })).toBeUndefined();
+    expect(readPlatformBinding()?.platformUrl).toBe(apex);
+    expect(readPlatformBinding()?.subdomainSeparator).toBeUndefined();
+  });
+
+  it('setPlatformSubdomainSeparator refuses stale identity and leaves the value untouched', () => {
+    upsertPlatformBinding({
+      platformUrl: A,
+      machineId: MACHINE_A,
+      machineToken: 'tok',
+      subdomainSeparator: '-',
+    });
+    expect(setPlatformSubdomainSeparator(undefined, A, { machineId: MACHINE_A, machineToken: 'wrong' })).toBe('-');
+    expect(readPlatformBinding()?.subdomainSeparator).toBe('-');
   });
 
   it('does not downgrade the durable revision when repairing malformed binding JSON', async () => {

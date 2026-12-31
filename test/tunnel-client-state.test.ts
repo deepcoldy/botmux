@@ -6,6 +6,7 @@ import {
   applyClientDefaults,
   setPlatformTeams,
   removePlatformBinding,
+  setPlatformSubdomainSeparator,
 } from './helpers/tunnel-client-ip-family-mocks.js';
 
 vi.mock('ws', () => ({ WebSocket: FakeWebSocket, createWebSocketStream }));
@@ -14,6 +15,7 @@ vi.mock('node:net', () => ({ default: { connect: netConnect } }));
 vi.mock('../src/platform/binding.js', () => ({
   setPlatformTeams: (...args: unknown[]) => setPlatformTeams(...args),
   removePlatformBinding: (...args: unknown[]) => removePlatformBinding(...args),
+  setPlatformSubdomainSeparator: (...args: unknown[]) => setPlatformSubdomainSeparator(...args),
 }));
 
 import {
@@ -96,6 +98,7 @@ beforeEach(() => {
   applyClientDefaults.mockClear();
   setPlatformTeams.mockClear();
   removePlatformBinding.mockClear();
+  setPlatformSubdomainSeparator.mockClear();
 });
 
 afterEach(() => {
@@ -131,6 +134,28 @@ describe('platform tunnel health snapshots', () => {
     second.emit('close', 1006);
     second.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
     expect(bot.states).toHaveLength(count);
+  });
+
+  it('reconciles subdomainSeparator on every registered ACK; absence means default "."', () => {
+    setup();
+    const sock = controlSocket();
+    sock.readyState = FakeWebSocket.OPEN;
+    sock.emit('open');
+    sock.emit('message', JSON.stringify({
+      type: 'registered', machineId: 'm-1', subdomainSeparator: '-',
+    }));
+    expect(setPlatformSubdomainSeparator).toHaveBeenLastCalledWith(
+      '-',
+      'https://platform.test',
+      expect.objectContaining({ machineId: 'm-1', machineToken: 'machine-token-never-log' }),
+    );
+    // Server omits the field in "." mode; the client must clear a stale "-".
+    sock.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
+    expect(setPlatformSubdomainSeparator).toHaveBeenLastCalledWith(
+      undefined,
+      'https://platform.test',
+      expect.objectContaining({ machineId: 'm-1' }),
+    );
   });
 
   it('records controlOutageSince at disconnect and carries it on the recovery snapshot', async () => {

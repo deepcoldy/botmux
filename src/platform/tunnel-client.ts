@@ -579,16 +579,16 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           }, msg.hostedLarkIdentityKey, msg.hostedTurnProofKey);
         }
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
-        if (Object.hasOwn(msg, 'subdomainSeparator')) {
-          try {
-            setPlatformSubdomainSeparator(msg.subdomainSeparator, opts.binding.platformUrl, {
-              machineId: opts.binding.machineId,
-              machineToken: opts.binding.machineToken,
-              bindingGeneration: opts.binding.bindingGeneration ?? 0,
-            });
-          } catch {
-            opts.log('机器子域分隔符落盘失败，运行期保持现有配置');
-          }
+        // 平台仅在扁平模式下发 "-"；默认 "." 时省略字段。省略同样是权威值，
+        // 需清除历史 "-"，否则平台回切 "." 或降级后客户端仍拼扁平子域。
+        try {
+          setPlatformSubdomainSeparator(msg.subdomainSeparator, opts.binding.platformUrl, {
+            machineId: opts.binding.machineId,
+            machineToken: opts.binding.machineToken,
+            bindingGeneration: opts.binding.bindingGeneration ?? 0,
+          });
+        } catch {
+          opts.log('机器子域分隔符落盘失败，运行期保持现有配置');
         }
         if (msg.tunnelBaseUrl !== undefined) {
           const activeOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;

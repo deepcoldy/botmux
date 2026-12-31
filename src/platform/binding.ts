@@ -608,8 +608,10 @@ export function upsertPlatformBinding(
       ...(normalized.teams === undefined && existing?.teams !== undefined ? { teams: existing.teams } : {}),
       ...(normalized.companionOrigins === undefined && existing?.companionOrigins !== undefined
         ? { companionOrigins: existing.companionOrigins } : {}),
-      ...(normalized.subdomainSeparator === undefined && existing?.subdomainSeparator !== undefined
-        ? { subdomainSeparator: existing.subdomainSeparator } : {}),
+      // subdomainSeparator is server-advertised on every bind response: "-" when
+      // flat mode is enabled, absent when the platform uses the default ".".
+      // Absence must clear a previously learned "-" (platform flipped back or was
+      // downgraded); unlike teams/companions it is not populated by other channels.
     };
     const bindings = [...state.bindings];
     if (index >= 0) bindings[index] = next;

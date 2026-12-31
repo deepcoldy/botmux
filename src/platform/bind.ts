@@ -1050,11 +1050,29 @@ function machineRemoteUrlMatchesPlatform(configured: string, platformUrl: string
   try {
     const callback = new URL(configured);
     const platform = new URL(normalizePersistedPlatformUrl(platformUrl));
-    const machineLabel = callback.hostname.split('.')[0] ?? '';
-    return callback.protocol === platform.protocol
-      && callback.pathname === '/' && !callback.search && !callback.hash
-      && /^m-[a-z0-9-]+$/i.test(machineLabel)
-      && callback.host === `${machineLabel}.${platform.host}`;
+    if (callback.protocol !== platform.protocol
+      || callback.pathname !== '/' || callback.search || callback.hash) {
+      return false;
+    }
+    const host = callback.host;
+    const platformHost = platform.host;
+    const machineLabelLooksValid = (label: string): boolean => /^m-[a-z0-9-]+$/i.test(label);
+    // 嵌套形态：m-<id>.<platform-host>（分隔符 "."）。
+    const nestedSuffix = `.${platformHost}`;
+    if (host.endsWith(nestedSuffix)
+      && machineLabelLooksValid(host.slice(0, -nestedSuffix.length))) {
+      return true;
+    }
+    // 扁平形态：m-<id>-<platform-host>（平台下发 "-"）。仅在平台主机满足扁平
+    // 资格时接受，避免把 apex 等不可能生成扁平地址的主机上的误配回调判为本机地址。
+    if (normalizePlatformSubdomainSeparator('-', platform.href) === '-') {
+      const flatSuffix = `-${platformHost}`;
+      if (host.endsWith(flatSuffix)
+        && machineLabelLooksValid(host.slice(0, -flatSuffix.length))) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
