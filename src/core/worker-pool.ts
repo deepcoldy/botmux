@@ -13412,6 +13412,7 @@ function captureStreamingCardPatchFence(
   const chatId = ds.chatId;
   const ownerDmStreamCardId = session.ownerDmStreamCard?.messageId;
   const isCurrentOwnerDmStreamCard = cardId === ownerDmStreamCardId;
+  const isClosedCurrentOwnerDmStreamCard = status === 'closed' && isCurrentOwnerDmStreamCard;
   const anchor = sessionAnchorId(ds);
   const nonce = ds.streamCardNonce;
   const generation = ds.workerGeneration ?? session.workerGeneration;
@@ -13423,9 +13424,9 @@ function captureStreamingCardPatchFence(
     && ds.larkAppId === appId && ds.chatId === chatId && sessionAnchorId(ds) === anchor
     && ds.streamCardId === cardId && ds.streamCardNonce === nonce
     && larkTransportEnabled({ chatId, apiOnly: getBot(appId).config.apiOnly })
-    && !streamingStatusCardSuppressed(ds, turnId)
+    && (isClosedCurrentOwnerDmStreamCard || !streamingStatusCardSuppressed(ds, turnId))
     && (status === 'closed'
-      ? (!getBot(appId).config.privateCard || isCurrentOwnerDmStreamCard)
+      ? (!getBot(appId).config.privateCard || isClosedCurrentOwnerDmStreamCard)
       : activeSessionKey(ds) === runtimeKey && activeSessionsRegistry?.get(runtimeKey) === ds
         && !isSessionTransferring(ds) && remoteRetirementAdmissionPhase(ds) === null
         && (ds.workerGeneration ?? ds.session.workerGeneration) === generation
@@ -22307,12 +22308,13 @@ async function closeSessionBody(
       const botCfg = getBot(ds.larkAppId).config;
       const cardId = ds.streamCardId;
       // A card published only into the owner's DM is not a group/public card:
-      // privateCard must not block freezing that exact current DM card. Any
-      // other card keeps the privateCard skip unchanged.
+      // privateCard and later card-config changes must not block freezing that
+      // exact current DM card after close. Any other card keeps both skip gates.
       const isOwnerDmStreamCard = !!cardId
         && cardId === ds.session.ownerDmStreamCard?.messageId;
-      if ((!botCfg.privateCard || isOwnerDmStreamCard)
-          && !streamingStatusCardSuppressed(ds)
+      const isClosedOwnerDmStreamCard = ds.session.status === 'closed' && isOwnerDmStreamCard;
+      if ((!botCfg.privateCard || isClosedOwnerDmStreamCard)
+          && (isClosedOwnerDmStreamCard || !streamingStatusCardSuppressed(ds))
           && larkTransportEnabled({ chatId: ds.chatId, apiOnly: botCfg.apiOnly })) {
         const closeFence = captureStreamingCardPatchFence(ds, cardId);
         const locale = localeForBot(ds.larkAppId);
@@ -23264,20 +23266,24 @@ function effectiveCardRenderStatus(ds: DaemonSession, turnId?: string): StreamSt
   if (inFlightVisible && inFlightVisible.cardId === liveCardId) return inFlightVisible.status;
   const effectiveTurnId = turnId ?? ds.currentTurnId;
   const tracked = trackedVisibleCardStatus(ds);
+  // An authoritative owner-DM terminal delivery for the CURRENT turn wins over
+  // stale tracked/screen status during the detached settlement's PATCH/race
+  // window. Cover starting/working and the post-settlement idle fallback alike.
+  // The receipt must name this exact live card: a cardless outcome is label-only
+  // and must never change an ordinary group card. Genuine post-terminal live
+  // work (including a newer same-turn attempt) and background tasks outrank it.
+  const ownerDelivery = ds.personalOwnerDmDelivery;
+  if ((tracked === 'starting' || tracked === 'working' || tracked === 'idle')
+    && ownerDelivery
+    && ownerDelivery.turnId === effectiveTurnId
+    && ds.currentTurnId === effectiveTurnId
+    && ownerDelivery.cardId !== undefined
+    && ownerDelivery.cardId === liveCardId
+    && !sessionHasLiveWorkAfterTerminal(ds)
+    && (ds.backgroundTaskCount ?? 0) === 0) {
+    return 'idle';
+  }
   if (tracked === 'starting') {
-    // An authoritative owner-DM terminal delivery for the CURRENT turn wins
-    // over a stale tracked 'starting' status during the detached settlement's
-    // PATCH/race window: the card must never be rebuilt as 「启动中…」 after the
-    // owner-authored final reply was delivered. Require the explicit turn to be
-    // the live turn and, when the receipt names a card, that it is this live
-    // card so a stale turn / replaced card cannot relabel the successor.
-    const ownerDelivery = ds.personalOwnerDmDelivery;
-    if (ownerDelivery
-      && ownerDelivery.turnId === effectiveTurnId
-      && ds.currentTurnId === effectiveTurnId
-      && (!ownerDelivery.cardId || ownerDelivery.cardId === liveCardId)) {
-      return 'idle';
-    }
     if (workerHasProvenLiveWorking(ds)
       || (effectiveTurnId && hasStartingCardNativeAcceptance(ds, effectiveTurnId))) {
       return 'working';
