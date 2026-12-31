@@ -14,7 +14,7 @@ function fixture(files: Record<string, string>) {
   temporary.push(dir);
   mkdirSync(join(dir, 'scripts'));
   mkdirSync(join(dir, 'test/helpers'), { recursive: true });
-  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'bun-test-batch.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs', 'test-process-reaper.mjs']) {
+  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'bun-test-batch.mjs', 'bun-test-lanes.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs', 'test-process-reaper.mjs']) {
     copyFileSync(join(ROOT, 'scripts', file), join(dir, 'scripts', file));
   }
   copyFileSync(join(ROOT, 'test/helpers/bun-leg-selectors.ts'), join(dir, 'test/helpers/bun-leg-selectors.ts'));
@@ -455,6 +455,33 @@ test('serial', () => {
       return total + (existsSync(path) ? Number(readFileSync(path, 'utf8')) : 0);
     }, 0);
     expect(serialRuns).toBe(1);
+  });
+
+  it('runs every file once and keeps the serial-after boundary when extra lanes may open', async () => {
+    // No explicit concurrency: the default lanes plus those the idle CPUs allow.
+    const marker = (name: string) => `import { test } from 'bun:test';
+import { writeFileSync } from 'node:fs';
+test('${name}', async () => {
+  const events = process.env.FIXTURE_DIR! + '/events';
+  writeFileSync(events, '${name}:start\\n', { flag: 'a' });
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  writeFileSync(events, '${name}:end\\n', { flag: 'a' });
+});`;
+    const parallel = Array.from({ length: 12 }, (_, i) => `test/p${i}.integration.test.ts`);
+    const serial = ['test/y.integration.test.ts', 'test/z.integration.test.ts'];
+    const dir = fixture(Object.fromEntries([...parallel, ...serial].map(file => [file, marker(file)])));
+    const output = join(dir, 'lanes.json');
+    const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
+      FIXTURE_DIR: dir, BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: serial.join(','),
+    }).completed;
+    expect(result.code, result.output).toBe(0);
+    const events = readFileSync(join(dir, 'events'), 'utf8').trim().split('\n');
+    expect(events.filter(event => event.endsWith(':start')).sort()).toEqual([...parallel, ...serial].map(file => `${file}:start`).sort());
+    const lastParallelEnd = Math.max(...parallel.map(file => events.indexOf(`${file}:end`)));
+    for (const file of serial) expect(events.indexOf(`${file}:start`)).toBeGreaterThan(lastParallelEnd);
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.files).toHaveLength(14);
   });
 
   it('runs the deployment-continuation readiness suite after parallel files by default', async () => {

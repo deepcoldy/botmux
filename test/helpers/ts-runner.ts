@@ -88,6 +88,26 @@ export function tsEvalArgs(source: string): { command: string; args: string[] } 
     : { command: process.execPath, args: ['--input-type=module', '-e', source] };
 }
 
+/** Where compiled output is kept; scripts/run-bun-tests.mjs points them at one directory per run. */
+const COMPILE_CACHE_VARIABLES = ['BUN_RUNTIME_TRANSPILER_CACHE_PATH', 'NODE_COMPILE_CACHE'] as const;
+
+/**
+ * Hand the run's compile cache to a child whose test composed its environment by hand.
+ *
+ * Such an environment usually carries a fresh HOME and nothing else of the parent's.
+ * Bun then starts an empty transpiler cache inside that HOME, so every CLI a test
+ * launches transpiles all of src again — more CPU than the CLI itself takes. The
+ * caches are keyed by source content and hold no test state. A value the test set
+ * itself wins, and outside a run that provides a cache nothing is added.
+ */
+export function withRunCompileCache<T extends { env?: NodeJS.ProcessEnv }>(options: T): T {
+  const { env } = options;
+  if (!env) return options; // inherits the parent's environment, caches included
+  const missing = COMPILE_CACHE_VARIABLES.filter(name => process.env[name] && !(name in env));
+  if (missing.length === 0) return options;
+  return { ...options, env: { ...env, ...Object.fromEntries(missing.map(name => [name, process.env[name]])) } };
+}
+
 const targetAckAttached = new WeakSet<ChildProcess>();
 
 type TestSpawnOptions = SpawnOptions & { autoAcknowledgePersistentTarget?: boolean };
@@ -126,7 +146,7 @@ export function spawnTsScript(
 ): ChildProcess {
   const { autoAcknowledgePersistentTarget = true, ...spawnOptions } = options;
   const { command, prefixArgs } = tsRunnerPrefix();
-  const child = spawn(command, [...prefixArgs, script, ...args], spawnOptions);
+  const child = spawn(command, [...prefixArgs, script, ...args], withRunCompileCache(spawnOptions));
   attachTargetAckByDefault(child, autoAcknowledgePersistentTarget);
   return child;
 }
@@ -138,7 +158,7 @@ export function spawnSyncTsScript(
   options: SpawnSyncOptions = {},
 ): SpawnSyncReturns<string | Buffer> {
   const { command, prefixArgs } = tsRunnerPrefix();
-  return spawnSync(command, [...prefixArgs, script, ...args], options);
+  return spawnSync(command, [...prefixArgs, script, ...args], withRunCompileCache(options));
 }
 
 /** Spawn an inline ES-module snippet under the current runtime.
@@ -168,7 +188,7 @@ export function spawnSyncTsEval(
 export function spawnTsEvalWithRepoImports(source: string, options: SpawnOptions = {}): ChildProcess {
   const { command, prefixArgs } = tsRunnerPrefix();
   const { args } = tsEvalArgs(source);
-  return spawn(command, [...prefixArgs, ...args], options);
+  return spawn(command, [...prefixArgs, ...args], withRunCompileCache(options));
 }
 
 /** Synchronous variant of {@link spawnTsEvalWithRepoImports}. */
@@ -178,7 +198,7 @@ export function spawnSyncTsEvalWithRepoImports(
 ): SpawnSyncReturns<string | Buffer> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const { args } = tsEvalArgs(source);
-  return spawnSync(command, [...prefixArgs, ...args], options);
+  return spawnSync(command, [...prefixArgs, ...args], withRunCompileCache(options));
 }
 
 /**
@@ -284,7 +304,7 @@ export function spawnNodeTsScript(
     entry = [COMPILED_WORKER_BOOTSTRAP];
     spawnOptions.env = { ...(spawnOptions.env ?? process.env), BOTMUX_TEST_COMPILED_WORKER: compiledWorker };
   }
-  const child = spawn(command, [...entry, ...args], spawnOptions);
+  const child = spawn(command, [...entry, ...args], withRunCompileCache(spawnOptions));
   attachTargetAckByDefault(child, autoAcknowledgePersistentTarget);
   return child;
 }
@@ -312,7 +332,7 @@ export function spawnBunScript(
   const command = resolveBunExecutable();
   if (!command) throw new Error('bun not found on PATH; this fixture requires Bun.Terminal');
   const { autoAcknowledgePersistentTarget = true, ...spawnOptions } = options;
-  const child = spawn(command, [script, ...args], spawnOptions);
+  const child = spawn(command, [script, ...args], withRunCompileCache(spawnOptions));
   attachTargetAckByDefault(child, autoAcknowledgePersistentTarget);
   return child;
 }
@@ -329,5 +349,5 @@ export function spawnSyncBunTsEvalWithRepoImports(
   if (!command) {
     throw new Error('bun not found on PATH; cannot run the required Bun-specific regression');
   }
-  return spawnSync(command, ['-e', source], options);
+  return spawnSync(command, ['-e', source], withRunCompileCache(options));
 }

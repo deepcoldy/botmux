@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { resolve } from 'node:path';
 import {
   isBunRuntime,
@@ -9,6 +9,7 @@ import {
   spawnSyncTsScript,
   spawnSyncTsEval,
   spawnSyncTsEvalWithRepoImports,
+  withRunCompileCache,
 } from './helpers/ts-runner.js';
 
 /**
@@ -99,5 +100,39 @@ describe('spawning actually works on this runtime', () => {
     expect(r.error).toBeUndefined();
     expect(r.status).toBe(0);
     expect(JSON.parse(String(r.stdout).trim())).toEqual({ kind: 'function' });
+  });
+});
+
+describe('withRunCompileCache', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+  const provide = (bun: string, node: string) => {
+    vi.stubEnv('BUN_RUNTIME_TRANSPILER_CACHE_PATH', bun);
+    vi.stubEnv('NODE_COMPILE_CACHE', node);
+  };
+
+  it('adds only the caches a hand-made environment lacks', () => {
+    provide('/run/bun', '/run/node');
+    const env = { HOME: '/fresh', NODE_COMPILE_CACHE: '/chosen-by-the-test' };
+    expect(withRunCompileCache({ cwd: '/work', env })).toEqual({
+      cwd: '/work',
+      env: { HOME: '/fresh', NODE_COMPILE_CACHE: '/chosen-by-the-test', BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/run/bun' },
+    });
+    expect(env).toEqual({ HOME: '/fresh', NODE_COMPILE_CACHE: '/chosen-by-the-test' });
+  });
+
+  it('leaves an inherited environment and a run without caches alone', () => {
+    provide('/run/bun', '/run/node');
+    expect(withRunCompileCache({ cwd: '/work' })).toEqual({ cwd: '/work' });
+    provide('', '');
+    expect(withRunCompileCache({ env: { HOME: '/fresh' } })).toEqual({ env: { HOME: '/fresh' } });
+  });
+
+  it('reaches a real child that was given nothing but a HOME', () => {
+    provide('/run/bun', '');
+    const result = spawnSyncTsEvalWithRepoImports(
+      'console.log(process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH)',
+      { env: { HOME: process.env.HOME, PATH: process.env.PATH }, encoding: 'utf8' },
+    );
+    expect(String(result.stdout).trim()).toBe('/run/bun');
   });
 });
