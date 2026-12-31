@@ -141,9 +141,12 @@ const BARE_HOSTNAME_TLDS: ReadonlySet<string> = new Set([
 ]);
 const BARE_DOTTED_HOST_RE =
   /(?<![A-Za-z0-9_:/.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})(?![A-Za-z0-9_:-]|\.[A-Za-z0-9_-])/gi;
+const INFRASTRUCTURE_HOST_LABEL_RE =
+  /^(?:proxy|gateway|upstream|forwarder|relay|tunnel|egress|ingress|firewall|waf|loadbalancer|lb|router|edge|nat|dns|vpn)(?:[-_]|$)/i;
 const PROXY_NAMED_SINGLE_HOST_RE =
   /(?<![A-Za-z0-9_.-])((?:[a-z0-9]+[-_])+proxy(?:[-_][a-z0-9]+)*|proxy(?:[-_][a-z0-9]+|\d+))(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
 const NON_HOST_PROXY_KEYS: ReadonlySet<string> = new Set([
+  'proxy', 'gateway', 'upstream', 'host', 'server', 'endpoint',
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
   'proxy_host', 'proxy-host', 'proxy_server', 'proxy-server',
   'proxy_addr', 'proxy-addr', 'proxy_url', 'proxy-url',
@@ -154,9 +157,9 @@ const NON_HOST_PROXY_KEYS: ReadonlySet<string> = new Set([
 const HOST_KV_RE =
   /\b(proxy_host|proxy-host|proxy_server|proxy-server|proxy_addr|proxy-addr|http_proxy|https_proxy|all_proxy|no_proxy|hostname|proxy|host|upstream|gateway|endpoint)\s*=\s*("[^"]*"|'[^']*'|[^\s,;)\]}]+)/gi;
 const CONTEXTUAL_HOST_AFTER_RE =
-  /\b(proxy_host|proxy-host|proxy_server|proxy-server|proxy_addr|proxy-addr|proxy|connect(?:ing|ed)?(?:\s+to)?|via|through|tunnel(?:ing)?(?:\s+to)?|upstream|gateway|host|resolve|resolving|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(\s*:\s*|\s+)([a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
+  /\b(proxy_host|proxy-host|proxy_server|proxy-server|proxy_addr|proxy-addr|proxy|connect(?:ing|ed)?(?:\s+to)?|via|through|tunnel(?:ing)?(?:\s+to)?|upstream|gateway|host|resolve|resolving|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(\s*:\s*|\s+)((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]{2,24})(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
 const CONTEXTUAL_HOST_BEFORE_RE =
-  /(?<![A-Za-z0-9_.-])([a-z][a-z0-9_-]{1,62})(\s+(?:unreachable|refused|timed\s+out))\b/gi;
+  /(?<![A-Za-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24})(\s+(?:unreachable|refused|timed\s+out))\b/gi;
 const NON_HOST_PROSE_WORDS: ReadonlySet<string> = new Set([
   'feishu', 'lark', 'open', 'api', 'app', 'bot', 'server', 'service', 'platform',
   'network', 'internet', 'proxy', 'gateway', 'upstream', 'endpoint', 'host',
@@ -287,7 +290,9 @@ export function sanitizeLarkSetupText(
     .replace(BARE_DOTTED_HOST_RE, (full, host: string) => {
       const lower = host.toLowerCase();
       const tld = lower.slice(lower.lastIndexOf('.') + 1);
-      if (BARE_HOSTNAME_TLDS.has(tld) || lower.includes('-')) {
+      const labels = lower.split('.');
+      const infrastructureLabel = labels.some(label => INFRASTRUCTURE_HOST_LABEL_RE.test(label));
+      if (BARE_HOSTNAME_TLDS.has(tld) || lower.includes('-') || infrastructureLabel) {
         return '[REDACTED_HOST]';
       }
       return full;
@@ -580,7 +585,15 @@ export function classifyLarkApiFailureBody(
   );
 
   let info: LarkSetupFailureInfo;
-  if (
+  if (httpStatus === 408) {
+    info = {
+      kind: 'network',
+      brand,
+      networkSubtype: 'timeout',
+      httpStatus: 408,
+      detail: 'HTTP 408',
+    };
+  } else if (
     (apiCode !== undefined && INVALID_CREDENTIAL_API_CODES.has(apiCode))
     || isClientAssertionAuthFailure
   ) {
@@ -608,14 +621,6 @@ export function classifyLarkApiFailureBody(
       brand,
       apiCode,
       detail: cleanMsg ? `${cleanMsg} (code=${apiCode})` : `code=${apiCode}`,
-    };
-  } else if (httpStatus === 408) {
-    info = {
-      kind: 'network',
-      brand,
-      networkSubtype: 'timeout',
-      httpStatus: 408,
-      detail: 'HTTP 408',
     };
   } else if (apiCode !== undefined && apiCode !== 0) {
     info = {

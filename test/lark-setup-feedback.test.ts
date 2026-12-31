@@ -145,6 +145,12 @@ describe('sanitizeLarkSetupText & network classification', () => {
 
     const benign = 'Access denied due to platform policy. Error at 12:34:56 (code:10019) for a-very-long-app-name missing im:message.group_msg';
     expect(sanitizeLarkSetupText(benign)).toBe(benign);
+
+    const unknownTldProxy = sanitizeLarkSetupText('refused by proxy.corp.foobar');
+    expect(unknownTldProxy).not.toContain('proxy.corp.foobar');
+    expect(unknownTldProxy).toContain('[REDACTED_HOST]');
+    expect(sanitizeLarkSetupText('operation timed out')).toBe('operation timed out');
+    expect(sanitizeLarkSetupText('Contact admin via email')).toBe('Contact admin via email');
   });
 
   it('allowlists only known machine-readable hosted proxy error codes and rejects single-label hostnames', () => {
@@ -198,6 +204,18 @@ describe('sanitizeLarkSetupText & network classification', () => {
     expect(withCode408.message).not.toContain('gateway');
     expect(withCode408.message).not.toContain('corp-proxy');
     expect(withCode408.message).not.toContain('10.20.30.40');
+
+    for (const code of [10003, 11205, 21001]) {
+      const businessCodeOn408 = classifyLarkApiFailureBody(
+        { code, msg: 'upstream timeout' },
+        { brand: 'feishu', httpStatus: 408 },
+      );
+      expect(businessCodeOn408).toMatchObject({
+        kind: 'network',
+        networkSubtype: 'timeout',
+        httpStatus: 408,
+      });
+    }
   });
 
   it('classifies proxy, TLS, DNS, gateway, timeout, and connection failures without leaking proxy addresses', () => {
