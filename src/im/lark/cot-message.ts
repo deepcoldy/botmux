@@ -168,6 +168,10 @@ interface CotState {
   recovery?: CotRecoveryIdentity;
   resumeRequested?: boolean;
   createSuperseded?: boolean;
+  /** Owner nonce of this state's in-flight create intent; prevents an older
+   *  bubble's terminal checkpoint from deleting a successor's intent after
+   *  rotation reuses the same deterministic intent path. */
+  createOwner?: string;
   terminalCheckpointRetry?: ReturnType<typeof setTimeout>;
   /** A confirmed steer merged this turn's work into a newer turn: its display
    * ended without leaving any progress of its own to hand back. */
@@ -501,16 +505,33 @@ function createIntentPath(ds: DaemonSession, state: CotState): string {
 
 function reserveCreateIntent(ds: DaemonSession, state: CotState): void {
   if (!state.recovery) return;
+  state.createOwner = randomUUID();
   mkdirSync(cotOrphanDir(), { recursive: true });
   writeFileSync(createIntentPath(ds, state), JSON.stringify({
-    version: 2, createPending: true,
+    version: 2, createPending: true, owner: state.createOwner,
     ...state.recovery, turnKey: state.turnKey,
   }), { flag: 'wx', mode: 0o600 });
 }
 
 function clearCreateIntent(ds: DaemonSession, state: CotState): void {
   if (!state.recovery) return;
-  try { unlinkSync(createIntentPath(ds, state)); } catch { /* not pending */ }
+  const path = createIntentPath(ds, state);
+  // Rotation starts a successor bubble for the same turnKey and reuses this
+  // deterministic path. An older bubble's terminal checkpoint must not unlink
+  // the successor's still-pending create intent: verify the owner recorded in
+  // the file. Files without an owner (written by older versions) keep the
+  // historical unconditional cleanup.
+  let owner: unknown;
+  try {
+    owner = JSON.parse(readFileSync(path, 'utf8'))?.owner;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    // Unreadable file: leave it for the recovery scanner rather than deleting
+    // a possibly live successor's create evidence.
+    return;
+  }
+  if (typeof owner === 'string' && owner && state.createOwner !== owner) return;
+  try { unlinkSync(path); } catch { /* not pending */ }
 }
 
 /** Serialize the create ACK's checkpoint with a successor's display handoff.
