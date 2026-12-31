@@ -13,7 +13,13 @@ import {
   type SecureHostParentHandle,
 } from './secure-host-file.js';
 import { clearPlatformClientDefaults, clearPlatformClientDefaultsForRebind } from './client-defaults.js';
-import { platformMachineBaseUrlForBinding } from './machine-url.js';
+import {
+  normalizePlatformSubdomainSeparator,
+  platformMachineAuthorityForBinding,
+  platformMachineBaseUrlForBinding,
+  platformTerminalBaseUrlForBinding,
+  type PlatformSubdomainSeparator,
+} from './machine-url.js';
 import { isReciprocalSameMachineAlias, normalizeCompanionOrigins } from './origin-pair.js';
 
 export interface PlatformBinding {
@@ -36,6 +42,11 @@ export interface PlatformBinding {
    * 缺省/空数组表示单域。运行期故障转移不修改绑定身份，只选择内存中的活动入口。
    */
   companionOrigins?: string[];
+  /**
+   * 机器子域分隔符：缺省为 "."（m-<id>.<host>），平台启用扁平子域时下发 "-"
+   * （m-<id>-<host>），以便复用一级泛域名 TLS 证书。
+   */
+  subdomainSeparator?: PlatformSubdomainSeparator;
   /** @deprecated 遗留字段：仅为兼容旧 platform.json 而保留解析，运行期已不再读取。 */
   ipFamily?: 4 | 6;
 }
@@ -227,6 +238,8 @@ function normalizeBinding(raw: unknown, mode: 'read' | 'write' = 'write'): Platf
       // whole machine credential. Invalid metadata simply disables failover.
       binding.companionOrigins = normalizeCompanionOrigins(value.companionOrigins, binding.platformUrl);
     }
+    const subdomainSeparator = normalizePlatformSubdomainSeparator(value.subdomainSeparator, binding.platformUrl);
+    if (subdomainSeparator) binding.subdomainSeparator = subdomainSeparator;
     return binding;
   } catch {
     return null;
@@ -376,6 +389,7 @@ function serializedState(state: PlatformBindingState): string {
     ...(mirrored.name !== undefined ? { name: mirrored.name } : {}),
     ...(mirrored.teams !== undefined ? { teams: mirrored.teams } : {}),
     ...(mirrored.companionOrigins !== undefined ? { companionOrigins: mirrored.companionOrigins } : {}),
+    ...(mirrored.subdomainSeparator !== undefined ? { subdomainSeparator: mirrored.subdomainSeparator } : {}),
   }, null, 2)}\n`;
 }
 
@@ -594,6 +608,8 @@ export function upsertPlatformBinding(
       ...(normalized.teams === undefined && existing?.teams !== undefined ? { teams: existing.teams } : {}),
       ...(normalized.companionOrigins === undefined && existing?.companionOrigins !== undefined
         ? { companionOrigins: existing.companionOrigins } : {}),
+      ...(normalized.subdomainSeparator === undefined && existing?.subdomainSeparator !== undefined
+        ? { subdomainSeparator: existing.subdomainSeparator } : {}),
     };
     const bindings = [...state.bindings];
     if (index >= 0) bindings[index] = next;
@@ -861,13 +877,7 @@ export function platformMachineBaseUrl(): string | null {
 /** 主平台的 Web 终端子域。 */
 export function platformTerminalBaseUrl(): string | null {
   const binding = readPlatformBinding();
-  if (!binding) return null;
-  try {
-    const url = new URL(binding.platformUrl);
-    return `${url.protocol}//t-${binding.machineId}.${url.host}`;
-  } catch {
-    return null;
-  }
+  return binding ? platformTerminalBaseUrlForBinding(binding) : null;
 }
 
 export type PlatformBrowserSurface = 'management' | 'terminal-upgrade';
@@ -880,18 +890,16 @@ export function platformTrustedAuthorities(surface: PlatformBrowserSurface = 'ma
   const authorities: string[] = [];
   const seen = new Set<string>();
   for (const binding of readPlatformBindings()) {
-    try {
-      const host = new URL(binding.platformUrl).host;
-      if (!host) continue;
-      const values = surface === 'terminal-upgrade'
-        ? [`m-${binding.machineId}.${host}`, `t-${binding.machineId}.${host}`]
-        : [`m-${binding.machineId}.${host}`];
-      for (const value of values) {
-        if (seen.has(value)) continue;
-        seen.add(value);
-        authorities.push(value);
-      }
-    } catch { /* invalid entries are ignored by the reader as well */ }
+    const dashboardAuthority = platformMachineAuthorityForBinding(binding, 'dashboard');
+    if (!dashboardAuthority) continue;
+    const values = surface === 'terminal-upgrade'
+      ? [dashboardAuthority, platformMachineAuthorityForBinding(binding, 'terminal')].filter((v): v is string => !!v)
+      : [dashboardAuthority];
+    for (const value of values) {
+      if (seen.has(value)) continue;
+      seen.add(value);
+      authorities.push(value);
+    }
   }
   return authorities;
 }
@@ -980,6 +988,42 @@ export function setPlatformCompanionOrigins(
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     notifyAuthScopeChange(current, bindings[index]!);
     return nextCompanions;
+  });
+}
+
+/**
+ * Persist the server-advertised machine subdomain separator ("-" for flat
+ * sibling subdomains, or undefined for default ".") without altering identity.
+ */
+export function setPlatformSubdomainSeparator(
+  separator: unknown,
+  platformUrl: string,
+  expected: { machineId?: string; machineToken?: string; bindingGeneration?: number } = {},
+): PlatformSubdomainSeparator | undefined {
+  const normalized = normalizePersistedPlatformUrl(platformUrl);
+  return withLockedBindingState((state, parent) => {
+    const index = state.bindings.findIndex(binding => binding.platformUrl === normalized);
+    if (index < 0) return undefined;
+    const current = state.bindings[index]!;
+    if ((expected.machineId !== undefined && current.machineId !== expected.machineId)
+      || (expected.machineToken !== undefined && current.machineToken !== expected.machineToken)
+      || (expected.bindingGeneration !== undefined
+        && (current.bindingGeneration ?? 0) !== expected.bindingGeneration)) return current.subdomainSeparator;
+    const nextSeparator = normalizePlatformSubdomainSeparator(separator, current.platformUrl);
+    if (current.subdomainSeparator === nextSeparator) return nextSeparator;
+    const bindings = [...state.bindings];
+    const updated: PlatformBinding = { ...current };
+    if (nextSeparator) updated.subdomainSeparator = nextSeparator;
+    else delete updated.subdomainSeparator;
+    bindings[index] = updated;
+    const primary = primaryOf(state)?.platformUrl ?? null;
+    const nextRevision = state.revision + 1;
+    const nextMetadataRevision = state.metadataRevision + 1;
+    const data = serializeCommit({ revision: nextRevision, metadataRevision: nextMetadataRevision, primary, bindings });
+    writeRevision(nextRevision);
+    writeMetadataRevision(nextMetadataRevision);
+    parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+    return nextSeparator;
   });
 }
 

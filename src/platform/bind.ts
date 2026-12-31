@@ -30,7 +30,7 @@ import { callDashboard, type DashboardResult } from '../cli/dashboard-endpoint.j
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
 import { readGlobalConfig, mergeGlobalConfig, updateGlobalConfig, type GlobalConfig } from '../global-config.js';
 import { isManagedAgentHostCommandContext } from './host-command-context.js';
-import { platformMachineBaseUrlForBinding } from './machine-url.js';
+import { normalizePlatformSubdomainSeparator, platformMachineBaseUrlForBinding } from './machine-url.js';
 import type { repairOpenPlatformRedirects } from '../setup/open-platform-redirect-repair.js';
 
 export const BIND_CREDENTIAL_MAX_BYTES = 64 * 1024;
@@ -655,6 +655,7 @@ async function bindWithCredential(
     error?: string;
     viewerBaseUrl?: unknown;
     tunnelBaseUrl?: unknown;
+    subdomainSeparator?: unknown;
   };
   if (response.status < 200 || response.status >= 300 || !body.machineToken) {
     const reason = body.error || `HTTP ${response.status}`;
@@ -663,12 +664,14 @@ async function bindWithCredential(
   }
   assertBindResponseMachineIdentity(plan, body.machineId);
   const companionOrigins = companionOriginsFromBindResponse(plan, body);
+  const subdomainSeparator = normalizePlatformSubdomainSeparator(body.subdomainSeparator, platformUrl);
   await finishSuccessfulBinding({
     platformUrl,
     machineId: existing?.machineId || plan.aliasBinding?.machineId || body.machineId || machineId,
     machineToken: body.machineToken,
     name,
     ...(companionOrigins ? { companionOrigins } : {}),
+    ...(subdomainSeparator ? { subdomainSeparator } : {}),
   }, makePrimary, deps, snapshot, machineId, existing, plan.aliasBinding);
 }
 
@@ -822,6 +825,7 @@ async function bindWithUrlLogin(
           error?: string;
           viewerBaseUrl?: unknown;
           tunnelBaseUrl?: unknown;
+          subdomainSeparator?: unknown;
         };
         if (isMachineRetiredResponse(polled)) {
           rotateRetiredMachineId();
@@ -854,6 +858,7 @@ async function bindWithUrlLogin(
         if (approvedMachineId !== machineId && (echoedRetiredRequest || echoedReplacedCommitted)) {
           throw new BindFailure(`平台在新机器 ID 获批后仍返回已停用的旧机器 ID，未写入绑定；请执行 botmux bind ${platformUrl} --fresh 重试。`);
         }
+        const subdomainSeparator = normalizePlatformSubdomainSeparator(body.subdomainSeparator, platformUrl);
         await finishSuccessfulBinding({
           platformUrl,
           // Rotation must not be undone by the stale pre-request snapshot. A
@@ -863,6 +868,7 @@ async function bindWithUrlLogin(
           machineToken: body.machineToken,
           name,
           ...(companionOrigins ? { companionOrigins } : {}),
+          ...(subdomainSeparator ? { subdomainSeparator } : {}),
         }, makePrimary, deps, { ...snapshot, revision: bindingRevision }, machineId, existing, plan.aliasBinding);
         return;
       }

@@ -8,7 +8,7 @@ import type { Agent } from 'node:http';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { WebSocket, type RawData } from 'ws';
 import { describeLarkWsProxy, larkWsAgentFor, resolveLarkWsProxy } from '../im/lark/ws-proxy-agent.js';
-import { setPlatformTeams, setPlatformCompanionOrigins, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
+import { setPlatformTeams, setPlatformCompanionOrigins, setPlatformSubdomainSeparator, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { companionFromPlatformPair, isReciprocalSameMachineAlias, platformOriginPairFromTunnelClaims } from './origin-pair.js';
 import {
   createPlatformOriginFailover,
@@ -560,7 +560,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; hostedTurnProofKey?: string; dataEncoding?: string; clientDefaults?: unknown; viewerBaseUrl?: unknown; tunnelBaseUrl?: unknown };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; hostedTurnProofKey?: string; dataEncoding?: string; clientDefaults?: unknown; viewerBaseUrl?: unknown; tunnelBaseUrl?: unknown; subdomainSeparator?: unknown };
       try {
         msg = JSON.parse(data.toString());
       } catch {
@@ -579,6 +579,17 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           }, msg.hostedLarkIdentityKey, msg.hostedTurnProofKey);
         }
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
+        if (Object.hasOwn(msg, 'subdomainSeparator')) {
+          try {
+            setPlatformSubdomainSeparator(msg.subdomainSeparator, opts.binding.platformUrl, {
+              machineId: opts.binding.machineId,
+              machineToken: opts.binding.machineToken,
+              bindingGeneration: opts.binding.bindingGeneration ?? 0,
+            });
+          } catch {
+            opts.log('机器子域分隔符落盘失败，运行期保持现有配置');
+          }
+        }
         if (msg.tunnelBaseUrl !== undefined) {
           const activeOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
           const pair = platformOriginPairFromTunnelClaims(msg);
