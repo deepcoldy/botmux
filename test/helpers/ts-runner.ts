@@ -88,24 +88,24 @@ export function tsEvalArgs(source: string): { command: string; args: string[] } 
     : { command: process.execPath, args: ['--input-type=module', '-e', source] };
 }
 
-/** Where compiled output is kept; scripts/run-bun-tests.mjs points them at one directory per run. */
-const COMPILE_CACHE_VARIABLES = ['BUN_RUNTIME_TRANSPILER_CACHE_PATH', 'NODE_COMPILE_CACHE'] as const;
+/** Where Bun keeps transpiled sources; scripts/run-bun-tests.mjs points it at one directory per run. */
+const TRANSPILER_CACHE = 'BUN_RUNTIME_TRANSPILER_CACHE_PATH';
 
 /**
- * Hand the run's compile cache to a child whose test composed its environment by hand.
+ * Hand the run's transpiler cache to a child whose test composed its environment by hand.
  *
  * Such an environment usually carries a fresh HOME and nothing else of the parent's.
  * Bun then starts an empty transpiler cache inside that HOME, so every CLI a test
  * launches transpiles all of src again — more CPU than the CLI itself takes. The
- * caches are keyed by source content and hold no test state. A value the test set
+ * cache is keyed by source content and holds no test state. A value the test set
  * itself wins, and outside a run that provides a cache nothing is added.
  */
 export function withRunCompileCache<T extends { env?: NodeJS.ProcessEnv }>(options: T): T {
   const { env } = options;
-  if (!env) return options; // inherits the parent's environment, caches included
-  const missing = COMPILE_CACHE_VARIABLES.filter(name => process.env[name] && !(name in env));
-  if (missing.length === 0) return options;
-  return { ...options, env: { ...env, ...Object.fromEntries(missing.map(name => [name, process.env[name]])) } };
+  const cache = process.env[TRANSPILER_CACHE];
+  // Without an env of its own the child inherits the parent's, cache included.
+  if (!env || !cache || TRANSPILER_CACHE in env) return options;
+  return { ...options, env: { ...env, [TRANSPILER_CACHE]: cache } };
 }
 
 const targetAckAttached = new WeakSet<ChildProcess>();

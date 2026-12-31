@@ -105,30 +105,28 @@ describe('spawning actually works on this runtime', () => {
 
 describe('withRunCompileCache', () => {
   afterEach(() => { vi.unstubAllEnvs(); });
-  const provide = (bun: string, node: string) => {
-    vi.stubEnv('BUN_RUNTIME_TRANSPILER_CACHE_PATH', bun);
-    vi.stubEnv('NODE_COMPILE_CACHE', node);
-  };
+  const provide = (path: string) => vi.stubEnv('BUN_RUNTIME_TRANSPILER_CACHE_PATH', path);
 
-  it('adds only the caches a hand-made environment lacks', () => {
-    provide('/run/bun', '/run/node');
-    const env = { HOME: '/fresh', NODE_COMPILE_CACHE: '/chosen-by-the-test' };
+  it('adds the run cache to a hand-made environment that lacks one', () => {
+    provide('/run/bun');
+    const env = { HOME: '/fresh' };
     expect(withRunCompileCache({ cwd: '/work', env })).toEqual({
-      cwd: '/work',
-      env: { HOME: '/fresh', NODE_COMPILE_CACHE: '/chosen-by-the-test', BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/run/bun' },
+      cwd: '/work', env: { HOME: '/fresh', BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/run/bun' },
     });
-    expect(env).toEqual({ HOME: '/fresh', NODE_COMPILE_CACHE: '/chosen-by-the-test' });
+    expect(env).toEqual({ HOME: '/fresh' });
   });
 
-  it('leaves an inherited environment and a run without caches alone', () => {
-    provide('/run/bun', '/run/node');
+  it('leaves a value the test chose, an inherited environment and a run without a cache alone', () => {
+    provide('/run/bun');
+    const chosen = { env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/chosen-by-the-test' } };
+    expect(withRunCompileCache(chosen)).toEqual({ env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/chosen-by-the-test' } });
     expect(withRunCompileCache({ cwd: '/work' })).toEqual({ cwd: '/work' });
-    provide('', '');
+    provide('');
     expect(withRunCompileCache({ env: { HOME: '/fresh' } })).toEqual({ env: { HOME: '/fresh' } });
   });
 
   it('reaches a real child that was given nothing but a HOME', () => {
-    provide('/run/bun', '');
+    provide('/run/bun');
     const result = spawnSyncTsEvalWithRepoImports(
       'console.log(process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH)',
       { env: { HOME: process.env.HOME, PATH: process.env.PATH }, encoding: 'utf8' },

@@ -157,7 +157,10 @@ function mintFencedEnv() {
   // only runs after Bun has started.
   for (const name of ['BOTS_CONFIG', 'PM2_HOME', 'PLUGIN_PM2_HOME']) delete env[name];
   env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = join(compileCache, 'bun');
-  env.NODE_COMPILE_CACHE = join(compileCache, 'node');
+  // Bun also honours Node's compile cache, but writes it inside process.exit(): a child
+  // that has loaded much of src then lingers for seconds, and tests that bound a child's
+  // exit fail. It saves nothing measurable on top of the transpiler cache above.
+  delete env.NODE_COMPILE_CACHE;
   env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR = join(compileCache, 'worker');
   env.BOTMUX_TEST_SLICE_CACHE_DIR = join(compileCache, 'slices');
   if (compiledWorker) env.BOTMUX_TEST_COMPILED_WORKER = compiledWorker;

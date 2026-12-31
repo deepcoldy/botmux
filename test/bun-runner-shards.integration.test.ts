@@ -496,6 +496,27 @@ test('serial', () => {
     }
   }, 20_000);
 
+  it('shares the transpiler cache with test processes but never a compile cache written on exit', async () => {
+    const dir = fixture({
+      'test/caches.integration.test.ts': `import { test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const read = 'JSON.stringify([process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH ?? null, process.env.NODE_COMPILE_CACHE ?? null])';
+test('records what this process and its children inherit', () => {
+  const child = spawnSync(process.execPath, ['-e', 'console.log(' + read + ')'], { encoding: 'utf8' });
+  writeFileSync(process.env.FIXTURE_DIR! + '/caches', JSON.stringify([eval(read), child.stdout.trim()]));
+});`,
+    });
+    // Even one the caller's shell exports must not reach the children.
+    const result = await launch(dir, [], 'run-bun-tests.mjs', {
+      FIXTURE_DIR: dir, NODE_COMPILE_CACHE: join(dir, 'compile-cache'),
+    }).completed;
+    expect(result.code, result.output).toBe(0);
+    const [own, child] = (JSON.parse(readFileSync(join(dir, 'caches'), 'utf8')) as string[]).map(row => JSON.parse(row));
+    expect(own).toEqual([expect.stringContaining('botmux-bun-cache-'), null]);
+    expect(child).toEqual(own);
+  });
+
   it('runs every file once and keeps the serial-after boundary when extra lanes may open', async () => {
     // No explicit concurrency: the default lanes plus those the idle CPUs allow.
     const marker = (name: string) => `import { test } from 'bun:test';
