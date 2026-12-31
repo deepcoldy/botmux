@@ -63,9 +63,9 @@ function stayScript(markerPath: string, tag: string): string {
 }
 
 function heldTermScript(markerPath: string, tag: string, signalPath: string, releasePath: string): string {
+  // The supervisor may send SIGTERM as soon as it sees the marker. Publish it last.
   return `
 const fs = require('node:fs');
-fs.appendFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(tag)} + '\\n');
 process.on('SIGTERM', () => {
   fs.writeFileSync(${JSON.stringify(signalPath)}, 'term\\n');
   const deadline = Date.now() + 10_000;
@@ -75,7 +75,8 @@ process.on('SIGTERM', () => {
   }
   process.exit(0);
 });
-setInterval(() => {}, 1000);`;
+setInterval(() => {}, 1000);
+fs.appendFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(tag)} + '\\n');`;
 }
 
 function externalSpec(
@@ -726,22 +727,29 @@ describe('FleetSupervisor stop-window deferred starts', () => {
     const { sup, statePath } = createSupervisor(root);
     sup.start([spec]);
     expect(await waitFor(() => readLines(marker).length === 1)).toBe(true);
-    const firstStop = sup.stopOneBot(spec.name);
-    expect(await waitFor(() => existsSync(termSignal))).toBe(true);
-    expect(sup.startOneBot(spec)).toBe('deferred');
-    // The newer stop shares the same owned flight but supersedes the queued start.
-    const newerStop = sup.stopOneBot(spec.name);
-    writeFileSync(releaseFile, 'go');
-    await Promise.all([firstStop, newerStop]);
-    await delay(150);
-
-    expect(readLines(marker)).toEqual(['v1']);
-    expect(readFleetState(statePath)!.procs[0]).toMatchObject({ status: 'stopped', pid: 0 });
+    const original = readFleetState(statePath)!.procs[0];
     const internal = sup as unknown as {
       children: Map<string, ChildProcess>;
       deferredStarts: Map<string, unknown>;
       restartTimers: Map<string, unknown>;
     };
+    const firstStop = sup.stopOneBot(spec.name);
+    expect(await waitFor(() => existsSync(termSignal))).toBe(true);
+    // Capture the pending request now, but release the child before asserting.
+    const startResult = sup.startOneBot(spec);
+    const wasQueued = internal.deferredStarts.has(spec.name);
+    // The newer stop shares the same owned flight but supersedes the queued start.
+    const newerStop = sup.stopOneBot(spec.name);
+    writeFileSync(releaseFile, 'go');
+    await Promise.all([firstStop, newerStop]);
+
+    expect(startResult).toBe('deferred');
+    expect(wasQueued).toBe(true);
+    expect(await waitFor(() => !pidAlive(original.pid))).toBe(true);
+    expect(readLines(marker)).toEqual(['v1']);
+    expect(readFleetState(statePath)!.procs[0]).toMatchObject({
+      status: 'stopped', pid: 0, generation: original.generation,
+    });
     expect(internal.children.size).toBe(0);
     expect(internal.deferredStarts.size).toBe(0);
     expect(internal.restartTimers.size).toBe(0);
