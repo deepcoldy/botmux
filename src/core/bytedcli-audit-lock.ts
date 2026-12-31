@@ -7,14 +7,29 @@ function isOwnedPrivateDirectory(stat: Stats | undefined): stat is Stats {
     && (!process.getuid || stat.uid === process.getuid());
 }
 
-// Sticky + owner-rwx is a persistent pending marker, not a permission repair:
-// it is cleared only after the new entry's parent barrier completes. Since a
-// private sticky bit has no access-control purpose, an existing marked private
-// directory is treated as an interrupted creation and re-barriered as well.
-const PENDING_DIRECTORY_MODE = 0o1700;
+// Owner r-x without owner-write is an atomic persistent pending marker. Unlike
+// sticky + owner-rwx, 0500 survives mkdir(2) on Darwin, which masks mode with
+// ACCESSPERMS. The owner-write bit is restored only after the new entry's parent
+// barrier completes. An existing marked private directory is an interrupted
+// creation and is re-barriered as well.
+const PENDING_DIRECTORY_MODE = 0o500;
 function isPendingDirectory(stat: Stats): boolean {
-  return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & PENDING_DIRECTORY_MODE) === PENDING_DIRECTORY_MODE
-    && (stat.mode & 0o077) === 0 && (!process.getuid || stat.uid === process.getuid());
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) {
+    return false;
+  }
+  const mode = stat.mode & 0o7777;
+  // mkdir inherits S_ISGID (and potentially other special bits) from a setgid
+  // parent, so match on the permission bits rather than the exact mode. The new
+  // encoding is private owner r-x with no owner-write and no sticky bit.
+  const isNewPending = (mode & 0o077) === 0
+    && (mode & 0o700) === PENDING_DIRECTORY_MODE
+    && (mode & 0o1000) === 0;
+  // 01700 is the legacy marker from the #7079/master builds; it is already
+  // durable on Linux and must still be re-barriered and finalized after an
+  // upgrade. It may likewise carry an inherited setgid bit (03700).
+  const isLegacyPending = (mode & 0o077) === 0
+    && (mode & 0o1700) === 0o1700;
+  return isNewPending || isLegacyPending;
 }
 
 /** A write+execute parent may contain an entry created by an earlier call that
@@ -57,7 +72,7 @@ function assertOpenedDirectoryIdentity(fd: number, expected: Stats): Stats {
  * private permissions. Pending creations retain their cross-process marker
  * until the parent barrier completes; the finalized mode is fsynced as well. */
 export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) => void = fsyncSync,
-  openDirectory: typeof openSync = openSync): void {
+  openDirectory: typeof openSync = openSync, mkdirDirectory: typeof mkdirSync = mkdirSync): void {
   if (!isAbsolute(path) || resolve(path) !== path) throw new Error('unsafe_private_root');
   const ancestors: string[] = []; let cursor = path;
   while (cursor !== parse(cursor).root) { ancestors.unshift(cursor); cursor = dirname(cursor); }
@@ -70,10 +85,11 @@ export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) 
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       // Do not let an ancestor replaced after its own check redirect mkdir.
       revalidateDirectoryChain(stats);
-      // Never create an unmarked directory: without the pending bit, a crashed
+      // Never create an unmarked directory: without the pending mode, a crashed
       // retry could not distinguish it from a preexisting private ancestor.
+      // Only pending read/execute bits need to survive the caller's umask.
       if ((process.umask() & PENDING_DIRECTORY_MODE) !== 0) throw new Error('unsafe_private_root');
-      try { mkdirSync(dir, { mode: PENDING_DIRECTORY_MODE }); created.add(dir); } catch (mkdirError) {
+      try { mkdirDirectory(dir, { mode: PENDING_DIRECTORY_MODE }); created.add(dir); } catch (mkdirError) {
         if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError;
       }
     }

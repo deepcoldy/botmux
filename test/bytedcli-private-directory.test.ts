@@ -5,7 +5,7 @@ import {
   realpathSync, renameSync, rmSync, symlinkSync, type OpenMode, type PathLike,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { ensureBytedcliPrivateDirectory } from '../src/core/bytedcli-audit-lock.js';
 import { BytedcliRegistryStore, type BytedcliRegistryStoreIo } from '../src/core/bytedcli-registry-store.js';
 import { createBytedcliRegistrySeed } from '../src/core/bytedcli-registry-seed.js';
@@ -39,6 +39,16 @@ function openWithFault(fault: (path: string) => void): typeof openSync {
     fault(String(path));
     return openSync(path, flags, mode);
   }) as typeof openSync;
+}
+const mkdirWithDarwinAccessPerms = ((path: PathLike, options: { mode: number }) => {
+  // Darwin's mkdir(2) applies ACCESSPERMS and silently strips S_ISVTX.
+  mkdirSync(path, { ...options, mode: options.mode & 0o777 });
+}) as typeof mkdirSync;
+function hasPendingCreationMode(path: string): boolean {
+  const mode = lstatSync(path).mode;
+  // Pending is a private, readable/traversable directory whose owner-write bit
+  // is still absent. Finalization adds owner-write and produces exact 0700.
+  return (mode & 0o277) === 0 && (mode & 0o500) === 0o500;
 }
 
 describe('private directories below traverse-only ancestors', () => {
@@ -155,7 +165,7 @@ describe('private directories below traverse-only ancestors', () => {
       throw injectedError(code);
     });
     expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, firstOpen)).toThrow(code);
-    expect(lstatSync(created).mode & 0o1000).toBe(0o1000);
+    expect(hasPendingCreationMode(created)).toBe(true);
 
     let nestedChecked = false;
     const retryOpen = openWithFault(path => {
@@ -273,6 +283,154 @@ describe('private directories below traverse-only ancestors', () => {
       await audit.append({ ...record, phase: 'result', outcome: 'completed', success: true });
       expect(readdirSync(join(auditRoot, 'records')).filter(name => name.endsWith('.json'))).toHaveLength(2);
     });
+});
+
+describe('pending creation markers on filesystems that strip mkdir sticky bits', () => {
+  it('orders pending-child fsync, parent barrier and final 0700 fsync at every level', () => {
+    const base = root();
+    const created = [
+      join(base, '.botmux'),
+      join(base, '.botmux', 'host-authority'),
+      join(base, '.botmux', 'host-authority', 'bytedcli-broker'),
+      join(base, '.botmux', 'host-authority', 'bytedcli-broker', 'registry'),
+    ];
+    const leaf = created.at(-1)!, descriptors = new Map<number, string>();
+    const pendingChildSyncs = new Set<string>(), parentBarriers = new Set<string>(), finalChildSyncs = new Set<string>();
+    const openDirectory: typeof openSync = (path, flags, mode) => {
+      const fd = openSync(path, flags, mode);
+      descriptors.set(fd, String(path));
+      return fd;
+    };
+    const sync = (fd: number) => {
+      const target = descriptors.get(fd);
+      for (const child of created) {
+        if (!existsSync(child)) continue;
+        const pending = hasPendingCreationMode(child);
+        if (target === child && pending) pendingChildSyncs.add(child);
+        if (target === dirname(child) && pending && pendingChildSyncs.has(child)) parentBarriers.add(child);
+        if (target === child && (lstatSync(child).mode & 0o7777) === 0o700 && parentBarriers.has(child)) {
+          finalChildSyncs.add(child);
+        }
+      }
+      fsyncSync(fd);
+    };
+
+    expect(() => ensureBytedcliPrivateDirectory(leaf, sync, openDirectory, mkdirWithDarwinAccessPerms)).not.toThrow();
+
+    for (const events of [pendingChildSyncs, parentBarriers, finalChildSyncs]) {
+      expect([...events].sort()).toEqual([...created].sort());
+    }
+    for (const directory of created) expect(lstatSync(directory).mode & 0o7777).toBe(0o700);
+  });
+
+  it('retries marker and parent fsync failures in the required order', () => {
+    const base = root(), child = join(base, 'new-private'), leaf = join(child, 'leaf');
+    const descriptors = new Map<number, string>();
+    let stage: 'marker' | 'parent' | 'none' = 'marker', markerReadyForParent = false;
+    let markerAttempts = 0, parentBarrierAttempts = 0;
+    const openDirectory: typeof openSync = (path, flags, mode) => {
+      const fd = openSync(path, flags, mode);
+      descriptors.set(fd, String(path));
+      return fd;
+    };
+    const sync = (fd: number) => {
+      const target = descriptors.get(fd);
+      if (target === child && hasPendingCreationMode(child)) {
+        markerAttempts++;
+        if (stage === 'marker') throw new Error('injected marker fsync failure');
+        markerReadyForParent = true;
+      }
+      if (target === base && existsSync(child) && hasPendingCreationMode(child) && markerReadyForParent) {
+        parentBarrierAttempts++;
+        if (stage === 'parent') throw new Error('injected parent barrier failure');
+      }
+      fsyncSync(fd);
+    };
+    const run = () => {
+      markerReadyForParent = false;
+      return ensureBytedcliPrivateDirectory(leaf, sync, openDirectory, mkdirWithDarwinAccessPerms);
+    };
+
+    expect(run).toThrow('injected marker fsync failure');
+    expect(hasPendingCreationMode(child)).toBe(true);
+    expect(parentBarrierAttempts).toBe(0);
+    expect(existsSync(leaf)).toBe(false);
+
+    stage = 'parent';
+    expect(run).toThrow('injected parent barrier failure');
+    expect(hasPendingCreationMode(child)).toBe(true);
+    expect(existsSync(leaf)).toBe(false);
+
+    stage = 'none';
+    expect(run).not.toThrow();
+    expect(markerAttempts).toBeGreaterThanOrEqual(3);
+    expect(parentBarrierAttempts).toBeGreaterThanOrEqual(2);
+    for (const directory of [child, leaf]) expect(lstatSync(directory).mode & 0o7777).toBe(0o700);
+  });
+
+  it('recovers an interruption before mkdir returns after parent permissions are revoked', () => {
+    const base = root(), parent = join(base, 'writable-parent'), leaf = join(parent, 'private');
+    mkdirSync(parent, { mode: 0o733 });
+    chmodSync(parent, 0o733);
+    traverseOnlyDirectories.push(parent);
+    const interruptedMkdir = ((path: PathLike, options: { mode: number }) => {
+      mkdirWithDarwinAccessPerms(path, options);
+      chmodSync(parent, 0o111);
+      throw injectedError('EIO');
+    }) as typeof mkdirSync;
+
+    expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, openSync, interruptedMkdir)).toThrow('EIO');
+    expect(hasPendingCreationMode(leaf)).toBe(true);
+
+    const retryOpen = openWithFault(path => {
+      if (path === parent) throw injectedError('EACCES');
+    });
+    expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, retryOpen)).toThrow('EACCES');
+    expect(lstatSync(leaf).mode & 0o7777).not.toBe(0o700);
+
+    chmodSync(parent, 0o733);
+    expect(() => ensureBytedcliPrivateDirectory(leaf)).not.toThrow();
+    expect(lstatSync(leaf).mode & 0o7777).toBe(0o700);
+  });
+
+  it('re-barriers and finalizes a legacy 01700 pending directory in place', () => {
+    const base = root(), parent = join(base, 'parent'), leaf = join(parent, 'private');
+    mkdirSync(parent, { mode: 0o733 });
+    mkdirSync(leaf, { mode: 0o700 });
+    chmodSync(leaf, 0o1700); // Legacy on-disk pending encoding from #7079.
+    const before = lstatSync(leaf);
+    const deniedOpen = openWithFault(path => {
+      if (path === parent) throw injectedError('EACCES');
+    });
+    expect(() => ensureBytedcliPrivateDirectory(leaf, fsyncSync, deniedOpen)).toThrow('EACCES');
+    expect(lstatSync(leaf).mode & 0o7777).toBe(0o1700);
+
+    expect(() => ensureBytedcliPrivateDirectory(leaf)).not.toThrow();
+    const after = lstatSync(leaf);
+    expect(after.mode & 0o7777).toBe(0o700);
+    expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
+  });
+
+  it('creates and finalizes a new pending directory under a setgid parent (inherited 02500)', () => {
+    const base = root(), parent = join(base, 'setgid-parent'), leaf = join(parent, 'private');
+    mkdirSync(parent, { mode: 0o733 });
+    chmodSync(parent, 0o2733);
+    expect(() => ensureBytedcliPrivateDirectory(leaf)).not.toThrow();
+    expect(lstatSync(leaf).mode & 0o7777).toBe(0o700);
+  });
+
+  it('finalizes a legacy 03700 pending directory inherited under a setgid parent in place', () => {
+    const base = root(), parent = join(base, 'setgid-parent'), leaf = join(parent, 'private');
+    mkdirSync(parent, { mode: 0o733 });
+    chmodSync(parent, 0o2733);
+    mkdirSync(leaf, { mode: 0o700 });
+    chmodSync(leaf, 0o3700); // #7079 marker plus the setgid bit inherited from its parent.
+    const before = lstatSync(leaf);
+    expect(() => ensureBytedcliPrivateDirectory(leaf)).not.toThrow();
+    const after = lstatSync(leaf);
+    expect(after.mode & 0o7777).toBe(0o700);
+    expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
+  });
 });
 
 describe('private directory safety remains fail closed', () => {
