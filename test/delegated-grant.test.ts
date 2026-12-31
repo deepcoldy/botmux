@@ -237,7 +237,7 @@ describe('applyDelegatedGrants', () => {
   });
 
   describe.each(['sameOwnerBot', 'configuredExternalBot'] as const)('%s write-time checks', source => {
-    it.each(['disabled', 'sender blocked', 'target blocked', 'concurrent grant', 'joined team'])(
+    it.each(['disabled', 'sender blocked', 'target blocked', 'concurrent grant', 'concurrent global grant', 'joined team'])(
       'does not grant the second mention after the first write: %s', async change => {
         const external = source === 'configuredExternalBot';
         const sender = external ? { senderIds: ['ou_ext_bot', 'cli_ext'] } : SIB;
@@ -257,6 +257,8 @@ describe('applyDelegatedGrants', () => {
           else if (change === 'target blocked') bot.resolvedBlockedUsers = [id.open_id];
           else if (change === 'concurrent grant') {
             await add(RECV, msg.chat_id, id.open_id, 7, independentExpiry);
+          } else if (change === 'concurrent global grant') {
+            await grantStore.addGlobalGrant(RECV, id.open_id, 7, independentExpiry);
           } else {
             applyPlatformTeamSync(dir, { rev: 'r2', teams: [{
               teamId: 'receiving', teamName: 'Receiving', groupChatIds: [],
@@ -277,6 +279,9 @@ describe('applyDelegatedGrants', () => {
             expect(cfg.grantExpiryState?.[key]?.expiresAt).toBe(independentExpiry);
           } else {
             expect(cfg.chatGrants?.[msg.chat_id]).toEqual(['ou_req']);
+            if (change === 'concurrent global grant') {
+              expect(cfg.quotaState?.[grantStore.globalQuotaKey(id.open_id)]?.limit).toBe(7);
+            }
           }
         } finally {
           first.mockRestore();

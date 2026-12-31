@@ -20,7 +20,7 @@ import { evaluateTalk, isKnownPeerBot, isTrustedSameOwnerSiblingBot, isTrustedTe
 import { extractMentionIdentities, mentionAppId, messageMentionsBot } from './message-parser.js';
 import { buildGrantResultCard } from './card-builder.js';
 import { isHumanOpenId, replyMessage } from './client.js';
-import { addChatGrant, chatQuotaKey } from '../../services/grant-store.js';
+import { addChatGrant, chatQuotaKey, globalQuotaKey } from '../../services/grant-store.js';
 import { isPlatformTeamMember } from '../../services/platform-team-store.js';
 import type { GrantTx } from '../../services/grant-state.js';
 import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA } from '../../services/grant-policy.js';
@@ -181,8 +181,10 @@ export async function applyDelegatedGrants(
         if (resolveGrantDelegator(larkAppId, opts) !== delegator
           || [...senders].some(id => blocked.includes(id))
           || blocked.includes(tgt.openId)) throw new Error('delegation_revoked');
-        const existingExpiry = tx.expiryGet(chatQuotaKey(chatId, tgt.openId));
-        if (tx.chatHas(chatId, tgt.openId) && (existingExpiry === undefined || existingExpiry > Date.now())) {
+        const now = Date.now();
+        const unexpired = (key: string) => (tx.expiryGet(key) ?? Infinity) > now;
+        if ((tx.chatHas(chatId, tgt.openId) && unexpired(chatQuotaKey(chatId, tgt.openId)))
+          || (tx.globalHas(tgt.openId) && unexpired(globalQuotaKey(tgt.openId)))) {
           throw new Error('delegation_already_granted');
         }
       };
