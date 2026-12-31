@@ -11,7 +11,9 @@ import {
   filterMatches,
   emitHookEvent,
   emitHookEventLocal,
+  evaluateOutboundGate,
   evaluatePromptGate,
+  hasOutboundHook,
   forwardEmitToDaemon,
   loadHookConfigs,
   parseHookCommand,
@@ -1078,6 +1080,43 @@ describe('sync gate hooks', () => {
       (logger as any).warn = original;
     }
     expect(warnings.some(w => /timeoutMs:0/.test(w))).toBe(false);
+  });
+
+  describe('outbound.submit', () => {
+    const body = { outputKind: 'final' as const, content: 'one', larkAppId: 'cli_a', sessionId: 'sid', chatId: 'oc_a', turnId: 'om_a' };
+    const append = (word: string) => writeHook(`append-${word}.js`, `
+      let raw = ''; process.stdin.on('data', d => raw += d).on('end', () =>
+        console.log(JSON.stringify({ decision: 'allow', content: JSON.parse(raw).content + ' ${word}' })));
+    `);
+
+    it('hands each replacement to the next hook and stops at the first deny', async () => {
+      const hooks: HookConfig[] = [append('two'), append('three')].map(command => ({ event: 'outbound.submit', mode: 'sync', command }));
+      gateHooks(hooks);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: 'one two three' });
+
+      const marker = join(tmpDir, 'after-deny');
+      gateHooks([
+        { ...hooks[0], command: writeHook('deny-out.js', `console.log(JSON.stringify({ decision: 'deny' }));`) },
+        { ...hooks[0], command: writeHook('after.js', `require('fs').writeFileSync(${JSON.stringify(marker)}, '');`) },
+      ]);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: false });
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it('returns a replacement larger than the ordinary verdict limit intact', async () => {
+      gateHooks([{ event: 'outbound.submit', mode: 'sync',
+        command: writeHook('long.js', `console.log(JSON.stringify({ decision: 'allow', content: '长'.repeat(300_000) }));`) }]);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: '长'.repeat(300_000) });
+    });
+
+    it('still notifies async hooks when nothing gates the event', async () => {
+      const dir = observerDir();
+      const seen = join(dir, 'seen');
+      gateHooks([{ event: 'outbound.submit', command: writeHook('observe.js', `require('fs').writeFileSync(${JSON.stringify(seen)}, 'x');`, dir) }]);
+      expect(hasOutboundHook(body)).toBe(true);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: 'one' });
+      expect(await waitForFile(seen)).toBe(true);
+    });
   });
 
   it('captures stdout only for sync hooks', async () => {
