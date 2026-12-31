@@ -854,6 +854,42 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(renderer!.root.findByProps({ className: 'fh-reaction-count' }).children).toEqual(['2']);
   });
 
+  it('revokes local self-tracked ownership when a complete comparable list arrives (ou_)', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', name: 'Actor' },
+    };
+    const render = (count: number, ids: string[]) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-complete-list', messageId: 'om_complete', bridge,
+      reactions: [{
+        emojiType: 'DONE', count,
+        operators: ids.map(id => ({ id, type: 'user' })),
+      }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(1, ['ou_other'])); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+
+    await act(async () => { pill().props.onClick(); });
+    await flushMicrotasks();
+
+    // A truncated list (operators shorter than count) can confirm the add by
+    // count; the local marker then arms the remove round.
+    await act(async () => { renderer!.update(render(2, ['ou_other'])); });
+    expect(pill().props.disabled).toBe(false);
+    expect(pill().props['aria-pressed']).toBe(true);
+
+    // A later complete list without our ou_ id is the comparable authority:
+    // the marker must not keep the capsule in the remove state.
+    await act(async () => { renderer!.update(render(2, ['ou_other', 'ou_peer'])); });
+    expect(pill().props['aria-pressed']).toBe(false);
+    await act(async () => { pill().props.onClick(); });
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body)).action).toBe('add');
+  });
+
   it.each(['before', 'after'] as const)('reconciles my add when another user removes the same emoji (%s the POST resolves)', async when => {
     stubBrowserWindow();
     let accept!: (response: Response) => void;
