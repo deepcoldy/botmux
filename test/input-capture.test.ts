@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createInputCaptureStore } from '../src/core/plugins/input-capture/store.js';
 import {
   createInputCaptureRuntime,
+  INPUT_CAPTURE_CLOCK_SKEW_MS,
   InputCaptureTerminalRejection,
   isInputCaptureTerminalRejection,
   type InputCaptureOptions,
@@ -64,6 +65,25 @@ describe('capture sentAt 与登记时间的跨时钟偏差', () => {
       const f = fixture();
       expect(f.runtime.capture({ ...f.event, messageId: 'om_old', sentAt: T - 30_000 })).toBe(false);
       expect(f.runtime.inspect('s', f.binding.id)!.inputs).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('预检仅匹配同群、同 owner、活跃且未早于登记窗口的绑定', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T);
+      const f = fixture();
+      expect(f.runtime.hasActiveBindingForSender('oc_chat', 'ou_owner')).toBe(true);
+      expect(f.runtime.hasActiveBindingForSender('oc_chat', 'ou_owner', T - INPUT_CAPTURE_CLOCK_SKEW_MS)).toBe(true);
+      expect(f.runtime.hasActiveBindingForSender('oc_chat', 'ou_owner', T - INPUT_CAPTURE_CLOCK_SKEW_MS - 1)).toBe(false);
+      expect(f.runtime.hasActiveBindingForSender('oc_other', 'ou_owner', T)).toBe(false);
+      expect(f.runtime.hasActiveBindingForSender('oc_chat', 'ou_other', T)).toBe(false);
+      expect(f.runtime.hasActiveBindingForSender('oc_chat', '', T)).toBe(false);
+
+      f.runtime.revoke('s', f.binding.id, f.binding.revision);
+      expect(f.runtime.hasActiveBindingForSender('oc_chat', 'ou_owner', T)).toBe(false);
     } finally {
       vi.useRealTimers();
     }

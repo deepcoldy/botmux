@@ -119,6 +119,36 @@ async function capture(page: Page, name: string, selector?: string, outputDir: s
 }
 
 describe('Bot configuration viewport', () => {
+  it('sets and clears the default doc comment group for the selected bot', async () => {
+    const {page, errors} = await openPage(1280, 900, 'lark', true);
+    const changes: unknown[] = [];
+    try {
+      const memberBots = [{larkAppId: 'cli_project', inChat: true}];
+      await page.route('**/api/groups', route => route.fulfill({json: {chats: [
+        {chatId: 'oc_team', name: 'Team', memberBots},
+        {chatId: 'oc_other', name: 'Other', memberBots: []},
+        {chatId: 'oc_topic', name: 'Topics', chatMode: 'topic', memberBots},
+      ]}}));
+      await page.route('**/api/bots/cli_project/card-prefs', route => {
+        const patch = route.request().postDataJSON();
+        changes.push(patch);
+        return route.fulfill({json: {ok: true, ...patch}});
+      });
+      await page.locator('#bd-tab-sessions').click();
+      const picker = page.locator('.bd-session-mode-doc .connector-group-picker-trigger');
+      const menu = page.locator('.connector-group-picker-popover:visible');
+      await picker.click();
+      await menu.getByRole('option', {name: /Team/}).waitFor();
+      expect(await menu.getByRole('option', {name: /Other|Topics/}).count()).toBe(0);
+      await menu.getByRole('option', {name: /Team/}).click();
+      await picker.getByText('Team').waitFor();
+      await picker.click();
+      await menu.getByRole('option').first().click();
+      await expect.poll(() => changes).toEqual([{docCommentDefaultChatId: 'oc_team'}, {docCommentDefaultChatId: ''}]);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('places the opt-in Codex adopt history between the launch directory and profile', async () => {
     const {page, writes} = await openPage(1440, 920);
     try {

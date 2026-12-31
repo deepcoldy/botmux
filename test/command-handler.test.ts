@@ -770,9 +770,8 @@ vi.mock('../src/im/lark/doc-comment.js', () => {
   };
 });
 
-vi.mock('../src/services/doc-subs-store.js', () => ({
-  docWatchAnchor: (fileToken: string) => `doc:${fileToken}:watch`,
-  isPollingDocTriggerMode: (mode?: string) => mode === 'all' || mode === 'owner-mention',
+vi.mock('../src/services/doc-subs-store.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/doc-subs-store.js')>()),
   putDocSubscription: vi.fn(() => ({})),
   removeDocSubscription: vi.fn(),
   listDocSubscriptionsForSession: vi.fn(() => []),
@@ -5560,6 +5559,27 @@ describe('handleCommand', () => {
         LARK_APP_ID,
         'msg_001',
       );
+    });
+
+    it.each([false, true])('/watch-comment without a session only defaults new watches (existing=%s)', async existing => {
+      const bot = getBot(LARK_APP_ID);
+      vi.mocked(getBot).mockReturnValue({ ...bot, config: { ...bot.config, docCommentDefaultChatId: 'oc_default' } });
+      onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+      const manual = { sessionAnchor: 'om_manual', chatId: 'oc_prior', scope: 'thread' as const, sessionId: 's1' };
+      if (existing) vi.mocked(getDocSubscription).mockReturnValueOnce({
+        fileToken: 'doc_token_12345678901234567890', fileType: 'docx', ...manual,
+        managedBy: 'watch-comment', createdAt: 1, commentTriggerMode: 'mention-only',
+      });
+      const deps = makeDeps();
+      await handleCommand(
+        '/watch-comment', ROOT_ID,
+        makeLarkMessage('/watch-comment https://example.feishu.cn/docx/AbCdEf12345678901234', { senderId: 'ou_owner' }),
+        deps, LARK_APP_ID,
+      );
+      expect(putDocSubscription).toHaveBeenCalledWith(expect.any(String), LARK_APP_ID,
+        expect.objectContaining(existing ? manual : { routeKind: 'default-chat', sessionAnchor: 'oc_default', scope: 'chat', chatId: 'oc_default', sessionId: undefined }),
+        { inheritRuntime: true });
+      expect(forkWorker).not.toHaveBeenCalled();
     });
 
     it('/watch-comment without a session stores a doc-native lazy binding only', async () => {

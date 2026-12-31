@@ -735,6 +735,7 @@ export const messages: Record<string, string> = {
   'card.quote.toast_no_session': '当前话题没有活跃会话，无法把内容读进去。',
   'card.quote.toast_empty_topic': '这个话题里没有可读取的文本消息。',
   'card.quote.toast_busy': '会话正在处理上一条消息，请等它空闲后再读取。',
+  'card.quote.toast_already_submitted': '该指令已提交，请勿重复确认。',
   // 文案只承诺代码真正检查的东西：这里只判 chatId 是否解析得到（p2p 也有真实
   // chatId，因此进不了这条分支）。单聊不会报错，只是没有话题，最终落到
   // card.quote.empty。原文案写「只能在群聊里使用」，是代码没有实现的承诺。
@@ -743,6 +744,7 @@ export const messages: Record<string, string> = {
   'cmd.quote.injected_truncated': '📖 已把话题「{title}」读进本会话：共 {total} 条，因长度限制只放入最近 {count} 条（较早的 {dropped} 条未包含）。',
   // 取数本身被上限截断时用这条：真实总条数拿不到，绝不能报一个由取数上限推出的数字。
   'cmd.quote.injected_truncated_unknown': '📖 已把话题「{title}」读进本会话：该话题超过 {count} 条，只放入了最近 {count} 条，更早的未包含（更早的条数未知）。',
+  'cmd.quote.injected_partial': '📖 已把话题「{title}」已取到的最近 {count} 条消息读进本会话（拉取更早消息页时失败，更早历史存在缺口；可稍后重新执行 /quote 补读）。',
 
   // ─── /relay picker card (pull mode) ─────────────────────────────────────
   'card.relay.title': '📋 选择要接力到本群的会话',
@@ -1394,6 +1396,8 @@ export const messages: Record<string, string> = {
   'cmd.watch.started': '✅ 已开始监听文档 {title}… 的评论（{mode}）。\n评论会喂进本会话，AI 回复会发回原评论讨论串。',
   'cmd.watch.started_moved': '✅ 已开始监听文档 {title}… 的评论（{mode}）。\n⚠️ 该文档原先绑定另一条会话，现已改绑到本会话。',
   'cmd.watch.started_lazy': '✅ 已登记监听文档 {title}… 的评论（{mode}）。\n当前没有绑定会话；首条符合条件的评论到来时自动创建文档会话并启动 CLI。',
+  'cmd.watch.started_group': '✅ 已登记监听文档 {title}… 的评论（{mode}）。\n评论交给绑定群的已有群会话处理，回复发回原评论串。群会话未启动时会等待并重试。',
+  'cmd.watch.started_kept': '✅ 已更新文档 {title}… 的评论监听（{mode}），保留原有会话绑定。',
   'cmd.watch.prewarming': '正在启动并预热 AI 会话：AI 会先读取文档、建立会议上下文，然后进入评论待命状态。',
   'cmd.watch.project_optional_session': '当前会话未绑定项目。是否需要结合本地代码回答？需要时发送 `/cd <项目目录>`；不操作则默认仅根据文档内容回答。',
   'cmd.watch.project_optional_lazy': '当前监听未绑定项目。默认仅根据文档内容回答；需要结合本地代码时，请重新执行并添加 `--dir <项目目录>`。',
@@ -2141,6 +2145,9 @@ export const messages: Record<string, string> = {
   'ai.cursor.background_task_note': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，不要再 botmux send，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才发一条 progress。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
   'ai.cursor.background_task_note_transcript': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
   'ai.claude.background_task_note_transcript': '后台任务（`run_in_background` 的命令、后台 Agent、Monitor）结束或产生事件时，Claude Code 会注入一条后台任务通知再开一轮——它不是飞书用户的新消息，但这一轮的最终 assistant message 会照常转发到飞书。例行事件（仍在运行、监视器重启、无新结论的中间状态）让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。若必须等用户输入、授权或拍板才能继续，优先用原生 AskUserQuestion；不用提问工具时，在写清卡点和所需操作的最终回复末尾另起一行输出 `BOTMUX_NEEDS_INPUT`，该回复会作为普通消息送达且标记不会显示。不要把该标记用于例行等待；已经用 `--attention` 发出求助时不要再用它，按既有静默规则避免重复。',
+  // silentTurnRecheck：真人直接发来的一轮被判静默后，再问一次；{name} {turnId} 必填
+  'ai.silent_recheck': '[BOTMUX_SILENT_RECHECK] 你刚才以 BOTMUX_NOTHING_TO_SEND 结束了一轮，对方什么都没收到。那条消息（{turnId}）是 {name} 直接发给你的，不是旁听到的。请再看一遍它：要回，就现在用 botmux send --response-kind final --mention-back 回；确认真的不用回，最终回复只输出 BOTMUX_NOTHING_TO_SEND，不会再问。已经做完的操作不要重做，也不要向对方提起这次提醒。',
+  'ai.silent_recheck_transcript': '[BOTMUX_SILENT_RECHECK] 你刚才以 BOTMUX_NOTHING_TO_SEND 结束了一轮，对方什么都没收到。那条消息（{turnId}）是 {name} 直接发给你的，不是旁听到的。请再看一遍它：要回，就现在把答复写在最终回复里；确认真的不用回，最终回复只输出 BOTMUX_NOTHING_TO_SEND，不会再问。已经做完的操作不要重做，也不要向对方提起这次提醒。',
   'ai.bridge.attachments_label': '[附件]',
   'ai.bridge.mentions_label': '[@提及]',
 

@@ -149,7 +149,13 @@ import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicit
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
-import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
+import {
+  canSafelyReclaimWorkerForInstallChange,
+  lastProvenUnspawnedWorkerGeneration,
+  replacementStartReadiness,
+  suspendWorkerAsync,
+  cancelQueuedWorkerTurn,
+} from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
@@ -1362,7 +1368,12 @@ import {
   validateDispatchLaunchBindingTarget,
 } from './core/dispatch-launch-identity.js';
 import { directDispatchOpeningInput, readDirectDispatchContext, settleDirectDispatchFailure } from './core/dispatch-direct-registration.js';
-import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordinator } from './core/dispatch-launch-target.js';
+import {
+  createDispatchLaunchTargetCoordinator,
+  DispatchLaunchCapacityUnavailableError,
+  type DispatchLaunchSessionEvidence,
+  type DispatchLaunchTargetCoordinator,
+} from './core/dispatch-launch-target.js';
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
 import { handleDispatchLaunchIpcAction } from './core/dispatch-launch-ipc-action.js';
 import {
@@ -1385,7 +1396,7 @@ import {
 import { parseCollabKickoffRequest, validateCollabKickoffPrepare, type CollabKickoffMutation } from './core/collab-kickoff-ipc.js';
 import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readCollabKickoffOperation } from './core/collab-kickoff-store.js';
 import { collabPayloadHash } from './services/collab-group-config.js';
-import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplySenderIdentity, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
+import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isPersonalSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplySenderIdentity, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveSharedTopicRootId, resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { noteSharedTopicTurnInput } from './services/shared-topic-title.js';
@@ -1482,6 +1493,9 @@ import {
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
+  hasCapacityForLiveWorker,
+  hasImmediateLiveWorkerSlot,
+  reclaimIdleWorkersForLiveCapAfterTurnDrain,
   sweepIdleWorkersAfterTurnDrain,
   DEFAULT_MAX_LIVE_WORKERS,
   IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS,
@@ -1694,11 +1708,11 @@ import {
   resolveEffectiveSubstituteMode,
 } from './core/personal-substitute-runtime.js';
 import {
-  DEFAULT_NATIVE_P2P_REACTION_EMOJI,
   personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteNativeGroupActive,
+  resolvePersonalSubstituteReactionConfig,
 } from './core/personal-substitute-config.js';
 import { freezePersonalSubstituteOwnerDmCardContext } from './core/personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
@@ -1825,6 +1839,7 @@ import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent
 import { buildReactionRoutingContext, buildReactionSyntheticMessage, handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
+import { isDefaultChatWatch } from './core/doc-comment-routing.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, canBotEditDoc, canUserEditDoc, canUserEditDocAsActor, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
 import { classifyLarkError } from './im/lark/error-classify.js';
 import { closeSessionsInGoneChat, closeSessionsInGoneChatsOnStartup } from './core/dismiss-command.js';
@@ -3245,6 +3260,7 @@ interface DocBindingPersistenceDeps {
 
 function sameDocBindingRoute(a: DocSubscription, b: DocSubscription): boolean {
   return a.sessionAnchor === b.sessionAnchor
+    && a.routeKind === b.routeKind
     && a.sessionId === b.sessionId
     && a.scope === b.scope
     && a.chatId === b.chatId;
@@ -5917,7 +5933,17 @@ async function prepareSubstituteModeAdmission(
         stewardSignature: bot.steward?.ownerSendSignature,
         hasAttachments: evidence.hasAttachments,
       });
-      if (!decision.ok) return `personal_gate_${decision.reason}`;
+      if (!decision.ok) {
+        const senderExplicitlyBlocked = (!!evidence.sender.openId
+          && mode.personalSubstitute.ignoredSenderOpenIds?.includes(evidence.sender.openId) === true)
+          || mode.personalSubstitute.ignoreMentionsBetweenTargets === true;
+        if (nativeGroup && ownerMatchesTarget && !senderExplicitlyBlocked
+            && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
+            && decision.reason === 'sender_ignored' && !decision.explicitPrefix) {
+          return 'personal_policy_changed';
+        }
+        return `personal_gate_${decision.reason}`;
+      }
       if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
       // The native-group owner exemption above trusts the ingress-verified
       // prefix evidence; require the live gate to still see that prefix.
@@ -5971,6 +5997,9 @@ async function prepareSubstituteModeAdmission(
   }
   const nativeDirectSource = trigger.personalEvidence?.bridge?.nativeP2p === true
     || trigger.personalEvidence?.bridge?.nativeGroup === true;
+  const personalReaction = mode?.personalSubstitute
+    ? resolvePersonalSubstituteReactionConfig(mode.personalSubstitute)
+    : undefined;
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
@@ -5978,9 +6007,12 @@ async function prepareSubstituteModeAdmission(
       transport: nativeDirectSource
         ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
         : mode.personalSubstitute.transport ?? 'plugin' as const,
-      ...(nativeDirectSource
-          && mode.personalSubstitute.nativeP2pReactionReceipts !== false
-        ? { privateBotReactionEmoji: mode.personalSubstitute.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI }
+      ...(personalReaction ? { personalReaction } : {}),
+      ...(nativeDirectSource && personalReaction?.enabled
+        ? {
+            privateBotReactionEmoji: personalReaction.processingEmoji,
+            privateBotDoneReactionEmoji: personalReaction.doneEmoji ?? '',
+          }
         : {}),
       ...(personalBridgeInbound && (trigger.personalEvidence?.bridge?.prefixedRequest
           || trigger.personalEvidence?.bridge?.unprefixedRequest
@@ -6170,15 +6202,18 @@ export async function noteTurnReceived(
   // never reach this inbound-message acceptance point at all.
   let reactionId: string;
   try {
-    const nativeP2pPolicy = ds.session.replyTargets?.[_turnId ?? triggerMessageId]?.substituteOwnerPolicy;
-    const nativeP2pTurn = nativeP2pPolicy?.transport === 'private-bot'
-      || nativeP2pPolicy?.personalBridge?.source?.nativeP2p === true
-      || nativeP2pPolicy?.personalBridge?.source?.nativeGroup === true;
+    const reactionTurnId = _turnId ?? triggerMessageId;
+    // All personal-substitute turns (native P2P/group, plugin inbound, Bot WS)
+    // drive status reactions synchronously through PersonalSubstituteReactions
+    // once admitted, never blocking admission or using Bot tenant_access_token.
+    const isPersonalTurn = ds.session.substitutePersonalSession === true
+      || ds.session.substitutePersonalBridge === true
+      || isPersonalSubstituteTurn(ds, reactionTurnId);
     const pendingReaction = triggerMessageId.startsWith('secretary_')
       || triggerMessageId.startsWith('reaction_')
-      || (ds.session.substitutePersonalBridge === true && !nativeP2pTurn)
+      || isPersonalTurn
       ? undefined
-      : startTurnReceivedReaction(ds, triggerMessageId, nativeP2pTurn ? _turnId ?? triggerMessageId : triggerMessageId, receivedReactionEmoji);
+      : startTurnReceivedReaction(ds, triggerMessageId, triggerMessageId, receivedReactionEmoji);
     if (!pendingReaction) return;
     const received = await pendingReaction;
     if (received === undefined) return;
@@ -6706,6 +6741,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (!reauthorizeTalkerOnly && identityPublicationConflicted(ds)) return;
   const taskId = parseScheduledTurnId(turnId);
   if (!taskId) throw new Error('invalid scheduled turn');
+  if (!principalOnly) ds.silentRecheck?.cancel();
   const authority = scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId);
   if (!reauthorizeTalkerOnly && !principalOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) {
     // Delegated schedule actors are exact-turn authority, not a durable session principal.
@@ -6983,6 +7019,10 @@ async function prepareDelegatedScheduledTurnIdentity(
 
 async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, principalOnly = false): Promise<void> {
   const principalWorkerGeneration = ds.workerGeneration;
+  // Captured before any await: an abandoned silent-turn recheck must not publish late.
+  const recheck = ds.silentRecheck?.turnId === turnId ? ds.silentRecheck : undefined;
+  // Another turn is about to publish its own: a recheck still preparing gives way.
+  if (!recheck && !principalOnly) ds.silentRecheck?.cancel();
   let botConfig;
   try { botConfig = getBot(ds.larkAppId).config; } catch { return; }
   if (!botConfig.triggerUserAuth?.enabled) return;
@@ -7252,9 +7292,9 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
     && ds.session.ordinaryTurnRecovery?.status === 'dispatching'
     && ds.session.ordinaryTurnRecovery.currentTurnId === turnId
     : undefined;
-  const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation
+  const publicationValidation = validateBeforeWrite || fallbackValidation || listenerPreparationValidation || recheck
     ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true)
-      && (listenerPreparationValidation?.() ?? true) : undefined;
+      && (listenerPreparationValidation?.() ?? true) && !recheck?.abandoned() : undefined;
   const recordPreparedPrincipal = () => {
     noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
       if (ds.workerGeneration !== principalWorkerGeneration) return false;
@@ -7296,6 +7336,7 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
     storageModel,
     privateChat: ds.chatType === 'p2p',
     ...(publicationValidation ? { validateBeforeWrite: publicationValidation } : {}),
+    ...(recheck ? { abandoned: () => recheck.abandoned() } : {}),
     afterPublication: (_outcomes, revoked) => {
       if (validateBeforeWrite && !validateBeforeWrite()) {
         // Clear this invocation's baseline so a later live origin may retry, but
@@ -8858,7 +8899,7 @@ function tag(ds: DaemonSession): string {
 async function retryWorkerSpawn<T>(
   ds: DaemonSession,
   operation: (attempt: number) => T,
-  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'retryDelaysMs'> = {},
+  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'afterBackoff' | 'retryDelaysMs'> = {},
 ): Promise<T> {
   return withWorkerSpawnRetry(ds, operation, {
     ...options,
@@ -12270,6 +12311,97 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
     }
     return registration.owner;
   };
+  const reclaimDispatchLaunchCapacity = async (excludeSessionId?: string): Promise<boolean> => {
+    const result = await reclaimIdleWorkersForLiveCapAfterTurnDrain(cfg.larkAppId, activeSessions, {
+      get maxLiveWorkers() { return getBot(cfg.larkAppId).config.maxLiveWorkers; },
+      excludeSessionId,
+    });
+    if (result.suspended.length > 0) {
+      logger.info(
+        `[dispatch-launch] reclaimed ${result.suspended.length} idle session(s) for launch capacity `
+        + `[cap-limit=${getBot(cfg.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}; `
+        + `sessions=${result.suspended.map(entry => entry.sessionId).join(',')}]`,
+      );
+      for (const entry of result.suspended) {
+        autoCompactCoordinator.cancelArm(entry.sessionId, entry.workerGeneration);
+      }
+    }
+    return result.available;
+  };
+  const inspectDispatchLaunchSession = (operation: import('./core/dispatch-launch-contract.js').DispatchLaunchOperationV1): DispatchLaunchSessionEvidence => {
+    const rootMessageId = 'rootMessageId' in operation ? operation.rootMessageId : undefined;
+    const targetSessionId = 'targetSessionId' in operation ? operation.targetSessionId : undefined;
+    const ownershipMatches = (candidate: Session): boolean =>
+      candidate.larkAppId === cfg.larkAppId
+      && candidate.dispatchLaunchId === operation.dispatchId
+      && candidate.chatId === operation.chatId
+      && (!rootMessageId || candidate.rootMessageId === rootMessageId);
+    let persisted: Session | undefined;
+    if (targetSessionId) {
+      const byId = sessionStore.getSession(targetSessionId);
+      if (byId && byId.status === 'active') {
+        if (!ownershipMatches(byId)) {
+          return { kind: 'conflict', reason: `session ${targetSessionId} does not match operation ownership` };
+        }
+        persisted = byId;
+      }
+    }
+    const byDispatch = sessionStore.listSessionsStrict().filter(candidate =>
+      candidate.status === 'active' && candidate.dispatchLaunchId === operation.dispatchId);
+    if (byDispatch.length > 1) {
+      return { kind: 'conflict', reason: `multiple active sessions share dispatchLaunchId ${operation.dispatchId}` };
+    }
+    if (byDispatch.length === 1) {
+      const found = byDispatch[0];
+      if (!ownershipMatches(found)) {
+        return { kind: 'conflict', reason: `session ${found.sessionId} does not match operation ownership` };
+      }
+      if (persisted && persisted.sessionId !== found.sessionId) {
+        return { kind: 'conflict', reason: `dispatchLaunchId ${operation.dispatchId} resolves to a different session` };
+      }
+      persisted = found;
+    }
+    if (!persisted) return { kind: 'absent' };
+    const ds = findActiveBySessionId(persisted.sessionId);
+    const gen = ds?.workerGeneration ?? persisted.workerGeneration;
+    const hasGen = typeof gen === 'number' && Number.isSafeInteger(gen) && gen >= 1;
+    const liveWorker = !!(ds?.worker && !ds.worker.killed);
+    // Concrete post-spawn / child-process runtime evidence only.
+    // `workerGeneration` and `cliLaunchSnapshot` can be persisted BEFORE
+    // `spawnWorker` creates a child process, so neither proves launch by itself.
+    const hasChildProcessEvidence = liveWorker
+      || !!persisted.cliSessionId
+      || !!persisted.lastCliInputTurnId
+      || !!persisted.pid
+      || !!persisted.suspendedColdResume
+      || !!persisted.persistentBackendTarget
+      || !!(persisted.dispatchInputReceipts && Object.keys(persisted.dispatchInputReceipts).length > 0)
+      || !!persisted.sessionLifecycle
+      || !!ds?.lastSuspendReason
+      || !!ds?.workerReady
+      || !!ds?.cliReady
+      || !!ds?.hasHistory
+      || !!ds?.managedTurnOrigin
+      || !!ds?.activeInteractiveTurn;
+    if (hasChildProcessEvidence) {
+      return { kind: 'started', sessionId: persisted.sessionId, ...(hasGen ? { workerGeneration: gen } : {}) };
+    }
+    if (hasGen) {
+      // If `forkWorker` reserved this exact generation and then failed before
+      // creating a child (e.g. synchronous spawn ETXTBSY), it is provably unstarted.
+      // Otherwise (e.g. crash after generation reservation before PID/IPC write),
+      // launch status cannot be disproved — preserve the session as uncertain.
+      if (ds && lastProvenUnspawnedWorkerGeneration(ds) === gen) {
+        return { kind: 'unstarted', sessionId: persisted.sessionId };
+      }
+      return {
+        kind: 'uncertain',
+        sessionId: persisted.sessionId,
+        reason: `reserved workerGeneration=${gen} without child-process evidence or unspawned proof`,
+      };
+    }
+    return { kind: 'unstarted', sessionId: persisted.sessionId };
+  };
   return createDispatchLaunchTargetCoordinator({
     target: {
       larkAppId: cfg.larkAppId, cliId: cfg.cliId, model: cfg.model,
@@ -12347,10 +12479,16 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
       const mode = await getChatModeStrict(cfg.larkAppId, chatId);
       return mode === 'unknown' ? undefined : mode === 'p2p' ? 'p2p' : 'group';
     },
-    capacityAvailable: () => {
-      const cap = cfg.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS;
-      return cap <= 0 || [...activeSessions.values()].filter(ds => !!ds.worker && !ds.worker.killed).length < cap;
-    },
+    isCapacityUnlimited: () => (getBot(cfg.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS) <= 0,
+    capacityAvailable: (input) => hasCapacityForLiveWorker(activeSessions, {
+      maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+      reservedSlots: input?.reservedSlots,
+      reservedSessionIds: input?.reservedSessionIds,
+      larkAppId: cfg.larkAppId,
+      excludeSessionId: input?.excludeSessionId,
+    }),
+    ensureLaunchCapacity: (input) => reclaimDispatchLaunchCapacity(input?.excludeSessionId),
+    inspectLaunchSession: inspectDispatchLaunchSession,
     resolveSourceOpenId: async (chatId, sourceLarkAppId) => {
       const resolved = await resolveCurrentChatBotOpenIdsByLarkAppIds(cfg.larkAppId, chatId, [sourceLarkAppId]);
       const mapping = resolved.ok ? resolved.mappings[0] : undefined;
@@ -12455,6 +12593,19 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
           return { kickoffTurnId: turnId, workerGeneration: ds.workerGeneration };
         }
         const availableBots = await getAvailableBots(cfg.larkAppId, operation.chatId);
+        // Live maxLiveWorkers may have been lowered or another session may have
+        // started while awaiting quota / ensureRoot / getAvailableBots. Reclaim
+        // once under the mutation gate if needed before entering the zero-await
+        // pre-fork fence.
+        if (!hasImmediateLiveWorkerSlot(activeSessions, {
+          maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+          larkAppId: cfg.larkAppId,
+          excludeSessionId: sessionId,
+        })) {
+          if (!await reclaimDispatchLaunchCapacity(sessionId)) {
+            throw new DispatchLaunchCapacityUnavailableError();
+          }
+        }
         const prompt = [
           operation.kickoff.payload.role ? `角色：${operation.kickoff.payload.role}` : '',
           operation.kickoff.payload.brief,
@@ -12470,8 +12621,18 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
         const liveCfg = liveBot.config;
         // No await is allowed between this final fence and forkWorker: config
         // hot reload mutates the registry in place, so the synchronous section
-        // is what makes the checked identity the one actually frozen at fork.
+        // is what makes the checked identity and capacity the ones frozen at fork.
         assertDispatchLaunchWorkerIdentity(operation, liveCfg);
+        const assertImmediateCapacityBeforeFork = (): void => {
+          if (!hasImmediateLiveWorkerSlot(activeSessions, {
+            maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+            larkAppId: cfg.larkAppId,
+            excludeSessionId: sessionId,
+          })) {
+            throw new DispatchLaunchCapacityUnavailableError();
+          }
+        };
+        assertImmediateCapacityBeforeFork();
         const dispatchCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? liveCfg.cliId;
         const dispatchCliPathOverride = sessionCliPathOverride(ds.session, liveCfg);
         const promptInjection = sessionPromptInjection(ds);
@@ -12498,15 +12659,32 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
         });
         sessionStore.updateSession(ds.session);
         let workerAdmission: 'accepted' | 'deferred' | 'rejected' | undefined;
-        const spawn = () => forkWorker(ds, input, {
-          turnId,
-          trustedCaller: input.trustedCaller,
-          ...(direct || operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
-        }, {
-          deferDuringDeviceIsolation: false,
-          onAdmission: admission => { workerAdmission = admission; },
-        });
-        const forkAccepted = direct ? spawn() : await retryWorkerSpawn(ds, spawn);
+        const spawn = () => {
+          assertImmediateCapacityBeforeFork();
+          return forkWorker(ds, input, {
+            turnId,
+            trustedCaller: input.trustedCaller,
+            ...(direct || operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
+          }, {
+            deferDuringDeviceIsolation: false,
+            onAdmission: admission => { workerAdmission = admission; },
+          });
+        };
+        const forkAccepted = direct
+          ? spawn()
+          : await retryWorkerSpawn(ds, spawn, {
+            afterBackoff: async () => {
+              if (!hasImmediateLiveWorkerSlot(activeSessions, {
+                maxLiveWorkers: getBot(cfg.larkAppId).config.maxLiveWorkers,
+                larkAppId: cfg.larkAppId,
+                excludeSessionId: sessionId,
+              })) {
+                if (!await reclaimDispatchLaunchCapacity(sessionId)) {
+                  throw new DispatchLaunchCapacityUnavailableError();
+                }
+              }
+            },
+          });
         const workerGeneration = ds.workerGeneration;
         if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
           throw new Error('dispatch launch worker was not synchronously admitted');
@@ -12537,12 +12715,14 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
       const persisted = sessionId
         ? sessionStore.getSession(sessionId)
         : sessionStore.listSessions().find(session => session.status === 'active' && session.dispatchLaunchId === dispatchId);
-      if (!persisted) return;
+      if (!persisted) return true;
       const ds = findActiveBySessionId(persisted.sessionId);
       if (ds) {
-        await closeSessionForBackgroundCleanup(persisted.sessionId, 'dispatch launch cancel');
+        const result = await closeSessionForBackgroundCleanup(persisted.sessionId, 'dispatch launch cancel');
+        return result.ok;
       }
-      else sessionStore.closeSession(persisted.sessionId);
+      sessionStore.closeSession(persisted.sessionId);
+      return true;
     },
   });
 }
@@ -14792,6 +14972,13 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
     if (!trustedHost || task.larkAppId !== selfDaemonLarkAppId) {
       return jsonRes(res, 403, { ok: false, error: 'schedule_host_admin_required' });
     }
+    if (task.chatIds !== undefined && task.chatIds !== null) {
+      if (!Array.isArray(task.chatIds)
+        || task.chatIds.length !== 1
+        || task.chatIds[0] !== task.chatId) {
+        return jsonRes(res, 400, { ok: false, error: 'schedule_delegation_scope_invalid' });
+      }
+    }
     // `--run-as`: the host admin names the person the task runs as. It becomes
     // the task's creator identity only if that person may operate this bot
     // now; every fire re-checks the same admission.
@@ -14807,6 +14994,20 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
           error: person.reason === 'unresolved' ? 'schedule_run_as_unresolved' : 'schedule_run_as_not_allowed' });
       }
       runAsOwner = { kind: 'human', openId: person.openId, unionId: person.unionId };
+    }
+    // A host-terminal caller has no session chat type to copy. A missing type
+    // is treated as `group` at fire time, so a p2p target's worker would see
+    // BOTMUX_CHAT_TYPE=group. Persist only the p2p correction: writing the
+    // historical group default into canonical input would break fixed-id
+    // replays for tasks created before this lookup.
+    if (!hostTask.chatType && hostTask.chatId !== SCHEDULE_PRIVATE_CHAT_ID) {
+      try {
+        const facts = await getChatRoutingFacts(task.larkAppId as string, hostTask.chatId);
+        if (facts.mode === 'p2p') hostTask.chatType = 'p2p';
+      } catch (error) {
+        logger.warn(`[scheduler] host create chatType lookup failed for ${hostTask.chatId}: `
+          + `${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     try {
       const created = scheduler.addTask({
@@ -34734,10 +34935,20 @@ function markIngressAdmitted(ctx: RoutingContext, ds?: DaemonSession): void {
   else ctx.ingressAdmission = { admitted: true };
   // Silent refusals and slash commands also consume ingress. Only actual
   // worker or queue admissions supply the session owning this exact input.
-  if (ctx.personalBridgeInbound && ds?.session.substitutePersonalBridge === true
+  // All personal-substitute worker turns (native P2P/group, plugin inbound,
+  // Bot WS) register synchronously here so any subsequent exit/failure retracts
+  // even an in-flight add by exact reactionId and never falls back to Bot token.
+  if (ds && (ds.session.substitutePersonalSession === true || ds.session.substitutePersonalBridge === true)
     && ds.larkAppId === ctx.larkAppId && ds.chatId === ctx.chatId) {
-    personalSubstituteReactions.begin(ctx.larkAppId, ctx.chatId, ctx.messageId,
-      ds.session.replyTargets?.[ctx.messageId]?.substituteOwnerPolicy, ds.session.sessionId);
+    const turnId = ds.session.replyTargets?.[ctx.messageId]
+      ? ctx.messageId
+      : (ctx.anchor && ds.session.replyTargets?.[ctx.anchor] ? ctx.anchor : ctx.messageId);
+    const ownerPolicy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy
+      ?? ctx.substituteTrigger?.ownerPolicy;
+    if (ownerPolicy?.personal === true) {
+      personalSubstituteReactions.begin(ctx.larkAppId, ctx.chatId, ctx.messageId,
+        ownerPolicy, ds.session.sessionId, turnId);
+    }
   }
 }
 
@@ -37269,12 +37480,20 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
     const forkOptions = primaryAdmission?.options ?? {};
     const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
-    const forkAccepted = await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+    let forkAccepted = false;
+    try {
+      forkAccepted = await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+    } catch (err) {
+      personalSubstituteReactions.end(larkAppId, chatId, messageId);
+      throw err;
+    }
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
     settleOpeningAck(forkAccepted);
     if (forkAccepted) {
       markDurablePrimaryInputReachedWorker(ctx);
+    } else {
+      personalSubstituteReactions.end(larkAppId, chatId, messageId);
     }
     logger.info(`Session ${session.sessionId} ready (no projects to select), total active: ${getActiveCount()}`);
   }
@@ -41579,10 +41798,17 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = ctx.nativeGroupSubstituteInbound ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      let forkAccepted = false;
+      try {
+        forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      } catch (err) {
+        personalSubstituteReactions.end(larkAppId, autoCreateChatId, parsed.messageId);
+        throw err;
+      }
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
+      else personalSubstituteReactions.end(larkAppId, autoCreateChatId, parsed.messageId);
     }
 
     return;
@@ -44258,6 +44484,11 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         ? activeSessions.get(sessionKey(docThreadAnchor, larkAppId))
         : resolveBoundDocSession(sub, larkAppId);
       if (ds && !ownsCurrentRoute(ds, larkAppId)) ds = undefined;
+      // A document author cannot open a real group session. Keep the WS pending
+      // entry or poll cursor retryable instead of permanently rebinding to doc:.
+      if (isDefaultChatWatch(sub) && (ds?.scope !== 'chat' || ds.chatType !== 'group' || ds.chatId !== sub.chatId)) {
+        throw new DocCommentDeferredError(`waiting for group session ${sub.chatId.slice(0, 12)}`);
+      }
       if (!ds) {
         logger.info(`[doc-comment] no active session for anchor=${(docThreadAnchor ?? sub.sessionAnchor).slice(0, 12)}; auto-creating for file=${sub.fileToken.slice(0, 12)}`);
         ds = await autoCreateDocSession(sub, larkAppId, ctx);
@@ -47032,7 +47263,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         logger.warn(`[${tag(ds)}] queued /fork cancellation failed: ${String(error)}`));
     },
     async onSessionClosed(session, context) {
-      if (session.substitutePersonalBridge) {
+      if (session.substitutePersonalBridge || session.substitutePersonalSession) {
         personalSubstituteReactions.endSession(session.sessionId);
       }
       autoCompactCoordinator.cancel(session.sessionId);
@@ -48352,6 +48583,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           return { kind: 'consumed' as const };
         },
       } : {}),
+      hasPendingHumanInputCapture: data => {
+        const message = data?.message;
+        const senderOpenId = data?.sender?.sender_id?.open_id;
+        return data?.sender?.sender_type === 'user'
+          && typeof message?.chat_id === 'string'
+          && typeof senderOpenId === 'string'
+          && inputCapture.hasActiveBindingForSender(message.chat_id, senderOpenId, Number(message.create_time));
+      },
       captureHumanInput: data => captureInboundText(data, inputCapture,
         id => isKnownPeerBot(config.session.dataDir, cfg.larkAppId, id),
         // Same fold as decideRouting: p2p chat mode keeps DM replies in the chat session unless the root seeded a /t topic.

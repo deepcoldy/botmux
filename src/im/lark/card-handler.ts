@@ -4249,52 +4249,116 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const { listMessagesByThreadId, listThreadMessages } = await import('./client.js');
+    const { createMessageListPartialRecovery } = await import('./message-list-recovery.js');
     const { renderQuoteTranscript, QUOTE_TRANSCRIPT_MAX_MESSAGES } = await import('../../services/quote-transcript.js');
-    const { takeQuoteFollowUp } = await import('../../services/quote-topic-picker.js');
-    // Ask for one more than we render. That extra item is a HAS-MORE probe, not
-    // a count: if it comes back full we know the 话题 is longer than the cap but
-    // NOT by how much, so the renderer must not print a total (see fetchCapped).
-    const fetchLimit = QUOTE_TRANSCRIPT_MAX_MESSAGES + 1;
-    let raw: any[];
-    try {
-      // A thread container is addressed directly by its omt_ id; a 普通群
-      // reply chain has no thread and is walked by its root message instead.
-      raw = containerKind === 'thread'
-        ? await listMessagesByThreadId(larkAppId, containerId, fetchLimit)
-        : await listThreadMessages(larkAppId, chatId, containerId, fetchLimit);
-    } catch (err) {
-      logger.warn(`[${tag(ds)}] /quote read failed: ${err instanceof Error ? err.message : err}`);
-      return { toast: { type: 'error', content: t('card.quote.toast_failed', { error: err instanceof Error ? err.message : String(err) }, loc) } };
-    }
-    const followUp = takeQuoteFollowUp(value.follow_up as string | undefined);
-    const transcript = renderQuoteTranscript(raw, topicTitle, followUp, raw.length >= fetchLimit, larkAppId);
-    if (transcript.rendered === 0) {
-      return { toast: { type: 'warning', content: t('card.quote.toast_empty_topic', undefined, loc) } };
+    const { claimQuoteFollowUp } = await import('../../services/quote-topic-picker.js');
+
+    // Atomically reserve any parked follow-up token BEFORE issuing async Lark
+    // reads so concurrent clicks (including across different cards or direct
+    // handleCardAction invocations) never double-inject or degrade to two-round
+    // mode. Read failures, empty renders, or worker refusals release the claim
+    // in `finally` so the user can still retry.
+    const followUpToken = typeof value.follow_up === 'string' && value.follow_up.trim()
+      ? value.follow_up.trim()
+      : undefined;
+    let followUpClaim: Extract<ReturnType<typeof claimQuoteFollowUp>, { status: 'claimed' }> | undefined;
+    if (followUpToken) {
+      const claimResult = claimQuoteFollowUp(followUpToken, {
+        larkAppId,
+        sessionId: ds.session.sessionId,
+        invokerOpenId: operatorOpenId,
+      });
+      if (claimResult.status === 'mismatch') {
+        return {
+          toast: {
+            type: 'error',
+            content: t(
+              claimResult.reason === 'invoker' ? 'card.quote.toast_not_invoker' : 'card.quote.toast_no_session',
+              undefined,
+              loc,
+            ),
+          },
+        };
+      }
+      if (claimResult.status === 'in_flight') {
+        return { toast: { type: 'warning', content: t('card.quote.toast_busy', undefined, loc) } };
+      }
+      if (claimResult.status === 'consumed') {
+        return { toast: { type: 'warning', content: t('card.quote.toast_already_submitted', undefined, loc) } };
+      }
+      if (claimResult.status === 'claimed') {
+        followUpClaim = claimResult;
+      }
     }
 
-    const { buildFollowUpCliInput } = await import('../../core/session-manager.js');
-    const turnId = cardMessageId ?? `quote-${Date.now()}`;
-    const cliInput = buildFollowUpCliInput(transcript.text, ds.session.sessionId, {
-      isAdoptMode: false,
-      cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId,
-      cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride,
-      locale: loc,
-      larkAppId,
-      chatId: ds.chatId,
-      whiteboardId: ds.session.whiteboardId,
-      sessionBackendType: ds.session.backendType,
-      promptInjection: sessionPromptInjection(ds),
-      turnId,
-    });
-    let accepted = false;
+    let followUpCommitted = false;
+    let transcript: ReturnType<typeof renderQuoteTranscript>;
+    let turnId: string;
+    let cliInput: ReturnType<typeof import('../../core/session-manager.js').buildFollowUpCliInput>;
     try {
-      if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, cliInput, turnId);
-      else accepted = forkManualTurn(ds, cliInput, turnId, forkWorker);
-    } catch (err) {
-      logger.warn(`[${tag(ds)}] /quote injection threw: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (!accepted) {
-      return { toast: { type: 'error', content: t('card.quote.toast_busy', undefined, loc) } };
+      // Ask for one more than we render. That extra item is a HAS-MORE probe, not
+      // a count: if it comes back full we know the 话题 is longer than the cap but
+      // NOT by how much, so the renderer must not print a total (see fetchCapped).
+      const fetchLimit = QUOTE_TRANSCRIPT_MAX_MESSAGES + 1;
+      const partialRecovery = createMessageListPartialRecovery();
+      let raw: any[];
+      try {
+        // A thread container is addressed directly by its omt_ id; a 普通群
+        // reply chain has no thread and is walked by its root message instead.
+        raw = containerKind === 'thread'
+          ? await listMessagesByThreadId(larkAppId, containerId, fetchLimit, { partialRecovery, expectedChatId: ds.chatId })
+          : await listThreadMessages(larkAppId, ds.chatId, containerId, fetchLimit, { partialRecovery, rootResolveTimeoutMs: 3_000 });
+      } catch (err) {
+        logger.warn(`[${tag(ds)}] /quote read failed: ${err instanceof Error ? err.message : err}`);
+        return { toast: { type: 'error', content: t('card.quote.toast_failed', { error: err instanceof Error ? err.message : String(err) }, loc) } };
+      }
+      transcript = renderQuoteTranscript(raw, topicTitle, followUpClaim?.text, raw.length >= fetchLimit, larkAppId, partialRecovery.gap);
+      if (transcript.rendered === 0) {
+        if (partialRecovery.gap) {
+          return { toast: { type: 'error', content: t('card.quote.toast_failed', { error: partialRecovery.gap.reason }, loc) } };
+        }
+        return { toast: { type: 'warning', content: t('card.quote.toast_empty_topic', undefined, loc) } };
+      }
+
+      const busyAfterRead = !!ds.worker && !ds.worker.killed
+        && ds.lastScreenStatus !== 'idle' && ds.lastScreenStatus !== 'limited';
+      if (busyAfterRead || ((!ds.worker || ds.worker.killed) && hasProtectedSessionMutationOwnership(ds))) {
+        return { toast: { type: 'warning', content: t('card.quote.toast_busy', undefined, loc) } };
+      }
+
+      const { buildFollowUpCliInput } = await import('../../core/session-manager.js');
+      turnId = cardMessageId ?? `quote-${Date.now()}`;
+      cliInput = buildFollowUpCliInput(transcript.text, ds.session.sessionId, {
+        isAdoptMode: false,
+        cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId,
+        cliPathOverride: ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride,
+        locale: loc,
+        larkAppId,
+        chatId: ds.chatId,
+        whiteboardId: ds.session.whiteboardId,
+        sessionBackendType: ds.session.backendType,
+        promptInjection: sessionPromptInjection(ds),
+        turnId,
+      });
+      let accepted = false;
+      try {
+        if (ds.worker && !ds.worker.killed) accepted = sendWorkerInput(ds, cliInput, turnId);
+        else accepted = forkManualTurn(ds, cliInput, turnId, forkWorker);
+      } catch (err) {
+        logger.warn(`[${tag(ds)}] /quote injection threw: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!accepted) {
+        return { toast: { type: 'error', content: t('card.quote.toast_busy', undefined, loc) } };
+      }
+      // Commit the reserved follow-up ONLY after the worker actually accepted
+      // the turn so retries after read failure or refusal preserve it while
+      // late duplicate clicks cannot re-inject or degrade.
+      followUpClaim?.commit();
+      followUpCommitted = true;
+    } finally {
+      if (followUpClaim && !followUpCommitted) {
+        followUpClaim.release();
+      }
     }
     // The picker can deliver search/page/select and confirm on ONE messageId.
     // Preserve the exact confirmed interaction; all earlier captures stay
@@ -4331,19 +4395,24 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // an admitted unknown.
     await sessionReply(
       rootId,
-      transcript.dropped === 0
-        ? t('cmd.quote.injected', { title: topicTitle, count: transcript.rendered }, loc)
+      transcript.partial
+        ? t('cmd.quote.injected_partial', {
+            title: topicTitle,
+            count: transcript.rendered,
+          }, loc)
         : transcript.totalUnknown
           ? t('cmd.quote.injected_truncated_unknown', {
               title: topicTitle,
               count: transcript.rendered,
             }, loc)
-          : t('cmd.quote.injected_truncated', {
-              title: topicTitle,
-              total: transcript.rendered + transcript.dropped,
-              count: transcript.rendered,
-              dropped: transcript.dropped,
-            }, loc),
+          : transcript.dropped === 0
+            ? t('cmd.quote.injected', { title: topicTitle, count: transcript.rendered }, loc)
+            : t('cmd.quote.injected_truncated', {
+                title: topicTitle,
+                total: transcript.rendered + transcript.dropped,
+                count: transcript.rendered,
+                dropped: transcript.dropped,
+              }, loc),
     );
     if (cardMessageId) deleteMessage(larkAppId, cardMessageId);
     return;

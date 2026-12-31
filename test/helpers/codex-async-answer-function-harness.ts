@@ -39,6 +39,9 @@ function evaluate(text: string, scope: Record<string, any>): any {
       // noteTurnReceived records Codex admission time via this predicate.
       if (key === 'isCodexAppCliId') return isCodexAppCliId;
       if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
+      // noteTurnReceived gates reaction bookkeeping on this predicate; these
+      // Codex async-answer probes have no personal-substitute session.
+      if (key === 'isPersonalSubstituteTurn') return () => false;
       // PR #5370 routed the compact steering gate through a helper. These async
       // answer overlap probes do not exercise compact ownership; resolve it to
       // "no compact block" instead of calling an undefined global.
