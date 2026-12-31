@@ -24,7 +24,7 @@ function executable(path: string, source: string): void {
   chmodSync(path, 0o700);
 }
 
-function fixture(environment: 'github-hosted' | 'self-hosted', withRipgrep: boolean) {
+function fixture(environment: 'github-hosted' | 'self-hosted', rgKind: 'ok' | 'missing' | 'broken') {
   const root = mkdtempSync(join(tmpdir(), 'botmux-ci-rg-setup-'));
   roots.push(root);
   const bin = join(root, 'bin');
@@ -42,7 +42,8 @@ if (process.argv.includes('install') && process.argv.includes('ripgrep')) {
   fs.chmodSync(process.env.CI_RG_PATH, 0o700);
 }
 `);
-  if (withRipgrep) executable(rg, '#!/bin/sh\nexit 0\n');
+  if (rgKind === 'ok') executable(rg, '#!/bin/sh\nexit 0\n');
+  if (rgKind === 'broken') executable(rg, '#!/bin/sh\nexit 42\n');
   const result = spawnSync('/bin/bash', ['-c', setup.run!], {
     env: {
       ...process.env,
@@ -59,24 +60,31 @@ if (process.argv.includes('install') && process.argv.includes('ripgrep')) {
 
 describe.skipIf(process.platform !== 'linux')('bun-test ripgrep setup', () => {
   it.each(['github-hosted', 'self-hosted'] as const)('does not invoke the package manager when rg already exists on %s', environment => {
-    const { result, log } = fixture(environment, true);
+    const { result, log } = fixture(environment, 'ok');
     expect(result.status, result.stderr).toBe(0);
     expect(existsSync(log)).toBe(false);
   });
 
+  it('treats a present but non-runnable rg as unavailable on a persistent self-hosted runner', () => {
+    const { result, log } = fixture('self-hosted', 'broken');
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('preinstall ripgrep');
+    expect(existsSync(log)).toBe(false);
+  });
+
   it('fails closed on a persistent self-hosted runner without attempting installation', () => {
-    const { result, log } = fixture('self-hosted', false);
+    const { result, log } = fixture('self-hosted', 'missing');
     expect(result.status).toBe(1);
     expect(result.stdout).toContain('preinstall ripgrep');
     expect(existsSync(log)).toBe(false);
   });
 
   it('repairs a disposable hosted runner through the network retry wrapper and verifies rg', () => {
-    const { result, log } = fixture('github-hosted', false);
+    const { result, log } = fixture('github-hosted', 'missing');
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual([
-      'scripts/ci-net-retry.mjs sudo -n apt-get update',
-      'scripts/ci-net-retry.mjs sudo -n apt-get install -y ripgrep',
+      'scripts/ci-net-retry.mjs sudo -n apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update',
+      'scripts/ci-net-retry.mjs sudo -n apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y ripgrep',
     ]);
   });
 });

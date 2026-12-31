@@ -855,16 +855,22 @@ jobs:
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
         run: |
           set -euo pipefail
-          if command -v rg >/dev/null 2>&1; then
+          # `rg --version` also catches a present-but-unusable binary, unlike a
+          # PATH lookup alone.
+          if rg --version >/dev/null 2>&1; then
             exit 0
           fi
           if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
             echo "::error title=ripgrep unavailable::guest-guard tests require rg on PATH; preinstall ripgrep on persistent self-hosted runners (CI jobs never install packages on shared hosts)."
             exit 1
           fi
-          node scripts/ci-net-retry.mjs sudo -n apt-get update
-          node scripts/ci-net-retry.mjs sudo -n apt-get install -y ripgrep
-          command -v rg
+          # A partial index download makes plain `apt-get update` exit 0, which
+          # would bypass ci-net-retry and leave install on stale indexes. Make any
+          # index error fatal; disable apt's own retries/timeouts so the wrapper
+          # owns bounded retries (same flags as sandbox-network.yml).
+          node scripts/ci-net-retry.mjs sudo -n apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update
+          node scripts/ci-net-retry.mjs sudo -n apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y ripgrep
+          rg --version >/dev/null
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
