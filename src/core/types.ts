@@ -828,7 +828,14 @@ export interface DaemonSession {
     pendingReactionId?: Promise<string | undefined>;
     owns?: () => boolean;
     turnId?: string;
+    /** Frozen private-Bot owner reaction policy snapshot so settlement/cleanup
+     *  never falls back to Bot identity even if replyTargets evicts the turn. */
+    nativePolicy?: { openId: string; unionId?: string; emojiType: string; doneEmojiType: string | null };
   }>;
+  /** In-memory proof of confirmed owner-final delivery for native personal-substitute
+   *  turns (non-failed, non-cancelled, non-empty). Used to prevent screen-only
+   *  idle edges from adding a DONE reaction without a delivered reply. */
+  deliveredNativeOwnerTurns?: Set<string>;
   /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
    *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
    *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so

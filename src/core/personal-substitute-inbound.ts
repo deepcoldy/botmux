@@ -50,6 +50,7 @@ import {
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
 import {
+  ImUserBridgePollError,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_WAIT_SEC,
   truncateInboundTextForModel,
@@ -71,6 +72,14 @@ const MIN_RECONCILE_INTERVAL_MS = 10;
 const DEFAULT_RECONCILE_INTERVAL_MS = 1_000;
 const MIN_POLL_WAIT_SEC = 1;
 const DEFAULT_POLL_WAIT_SEC = 20;
+const DEFAULT_STATUS_CACHE_TTL_MS = 45_000;
+const MAX_STATUS_CACHE_TTL_MS = 60_000;
+const RATE_LIMIT_BACKOFF_BASE_MS = 5_000;
+const RATE_LIMIT_BACKOFF_MAX_MS = 60_000;
+const RATE_LIMIT_MAX_FAILURES = 5;
+const RATE_LIMIT_JITTER_FRACTION = 0.25;
+const RATE_LIMIT_HEALTHY_POLLS_TO_DECAY = 3;
+const RATE_LIMIT_HEALTHY_WINDOW_MS = 60_000;
 const LEADING_WS_RE = /\s+/uy;
 const MENTION_BOUNDARY_RE = /[\s/!！]/u;
 const SCOPE_OR_DISABLED_REASONS: ReadonlySet<PersonalSubstituteGateResult['reason']> = new Set([
@@ -1080,11 +1089,49 @@ export interface PersonalSubstituteInboundPollerOptions {
   gateway?: ImUserBridgeGateway;
   waitSec?: number;
   reconcileIntervalMs?: number;
+  /** TTL (ms) for caching a ready `/status` selection between polls (0..60_000, default 45_000). */
+  statusCacheTtlMs?: number;
   /** Max age (ms) to preserve an interrupted in-flight batch across a brief config epoch switch. */
   pendingBatchMaxAgeMs?: number;
   now?: () => number;
+  random?: () => number;
   sleep?(ms: number, signal: AbortSignal): Promise<boolean>;
   log?: Pick<typeof logger, 'info' | 'warn' | 'error'>;
+}
+
+/** Bounded jittered backoff for `inbound_rate_limited` / HTTP 429 responses.
+ * Starts at >= 5s with jitter, caps exponential base at 60s, and always honors
+ * a larger server-provided `retryAfterMs`. */
+export function computeInboundRateLimitBackoffMs(
+  rateLimitFailures: number,
+  retryAfterMs?: number,
+  random: () => number = Math.random,
+): number {
+  const step = Math.max(0, Math.min(4, Math.floor(rateLimitFailures) - 1));
+  const rawBase = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, RATE_LIMIT_BACKOFF_BASE_MS * 2 ** step);
+  const sample = random();
+  const unit = Number.isFinite(sample) ? Math.min(1, Math.max(0, sample)) : 0;
+  const jittered = Math.min(
+    RATE_LIMIT_BACKOFF_MAX_MS,
+    Math.round(rawBase * (1 + unit * RATE_LIMIT_JITTER_FRACTION)),
+  );
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+    return Math.max(jittered, Math.ceil(retryAfterMs));
+  }
+  return jittered;
+}
+
+function extractRateLimitFailure(error: unknown): { rateLimited: boolean; retryAfterMs?: number } {
+  if (error instanceof ImUserBridgePollError) {
+    return {
+      rateLimited: error.code === 'inbound_rate_limited' || error.status === 429,
+      retryAfterMs: error.retryAfterMs,
+    };
+  }
+  if (error instanceof Error && error.message === 'inbound_rate_limited') {
+    return { rateLimited: true };
+  }
+  return { rateLimited: false };
 }
 
 interface PendingInboundBatch extends InboundDeliveryContext {
@@ -1112,8 +1159,10 @@ export class PersonalSubstituteInboundPoller {
   private readonly log: Pick<typeof logger, 'info' | 'warn' | 'error'>;
   private readonly delay: (ms: number, signal: AbortSignal) => Promise<boolean>;
   private readonly now: () => number;
+  private readonly random: () => number;
   private readonly pendingBatchMaxAgeMs: number;
   private readonly reconcileIntervalMs: number;
+  private readonly statusCacheTtlMs: number;
   private readonly waitSec: number;
   private desiredRunning = false;
   private stopController?: AbortController;
@@ -1124,6 +1173,7 @@ export class PersonalSubstituteInboundPoller {
   private generation = 0;
   private confirmed?: { sourceId: string; ownerKey: string; cursor: string; pausedAt?: number };
   private selection?: { config: PersonalSubstituteGlobalConfig; enabled: readonly string[]; ownerKey: string };
+  private cachedSelection?: { generation: number; cachedAtMs: number; expiresAtMs: number; source: PluginInboundSource };
   private pendingBatch?: PendingInboundBatch;
 
   constructor(private readonly options: PersonalSubstituteInboundPollerOptions) {
@@ -1131,6 +1181,7 @@ export class PersonalSubstituteInboundPoller {
     this.log = options.log ?? logger;
     this.delay = options.sleep ?? abortableDelay;
     this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? Math.random;
     const rawMaxAge = options.pendingBatchMaxAgeMs;
     this.pendingBatchMaxAgeMs =
       typeof rawMaxAge === 'number' && Number.isFinite(rawMaxAge) && rawMaxAge >= 0
@@ -1141,6 +1192,11 @@ export class PersonalSubstituteInboundPoller {
       typeof rawReconcileMs === 'number' && Number.isFinite(rawReconcileMs) && rawReconcileMs >= MIN_RECONCILE_INTERVAL_MS
         ? Math.floor(rawReconcileMs)
         : DEFAULT_RECONCILE_INTERVAL_MS;
+    const rawStatusCacheTtlMs = options.statusCacheTtlMs;
+    this.statusCacheTtlMs =
+      typeof rawStatusCacheTtlMs === 'number' && Number.isFinite(rawStatusCacheTtlMs) && rawStatusCacheTtlMs >= 0
+        ? Math.min(MAX_STATUS_CACHE_TTL_MS, Math.floor(rawStatusCacheTtlMs))
+        : DEFAULT_STATUS_CACHE_TTL_MS;
     const rawWaitSec = options.waitSec;
     this.waitSec =
       typeof rawWaitSec === 'number' && Number.isFinite(rawWaitSec) && rawWaitSec >= MIN_POLL_WAIT_SEC
@@ -1158,6 +1214,7 @@ export class PersonalSubstituteInboundPoller {
     this.confirmed = undefined;
     this.configKey = undefined;
     this.selection = undefined;
+    this.cachedSelection = undefined;
     this.pendingBatch = undefined;
     const stopController = new AbortController();
     this.stopController = stopController;
@@ -1190,6 +1247,7 @@ export class PersonalSubstituteInboundPoller {
     }
     await running;
     if (!this.desiredRunning && !this.running) {
+      this.cachedSelection = undefined;
       this.pendingBatch = undefined;
     }
   }
@@ -1226,6 +1284,7 @@ export class PersonalSubstituteInboundPoller {
     if (key === this.configKey) return;
     this.selection = selection;
     this.configKey = key;
+    this.cachedSelection = undefined;
     this.generation += 1;
     this.iterationController?.abort();
   }
@@ -1239,11 +1298,17 @@ export class PersonalSubstituteInboundPoller {
 
   private async run(stopSignal: AbortSignal): Promise<void> {
     let failures = 0;
+    let rateLimitFailures = 0;
+    let healthyPollsSinceRateLimit = 0;
+    let lastRateLimitAtMs = Number.NaN;
     let failureGeneration = -1;
     while (!stopSignal.aborted) {
       this.reconcile();
       if (failureGeneration !== this.generation) {
         failures = 0;
+        rateLimitFailures = 0;
+        healthyPollsSinceRateLimit = 0;
+        lastRateLimitAtMs = Number.NaN;
         failureGeneration = this.generation;
       }
       const selection = this.selection;
@@ -1262,12 +1327,31 @@ export class PersonalSubstituteInboundPoller {
       stopSignal.addEventListener('abort', onStop, { once: true });
       let activeBatch: PendingInboundBatch | undefined;
       try {
-        const { source, count } = await PluginInboundSource.select(
-          this.gateway, selection.enabled, selection.config, iteration.signal,
-        );
+        const nowBeforeSelect = this.now();
+        const cached = this.cachedSelection;
+        const cacheHit = cached
+          && this.statusCacheTtlMs > 0
+          && cached.generation === generation
+          && Number.isFinite(nowBeforeSelect)
+          && nowBeforeSelect >= cached.cachedAtMs
+          && nowBeforeSelect < cached.expiresAtMs
+          ? cached.source
+          : undefined;
+        let source = cacheHit;
+        let count = cacheHit ? 1 : 0;
+        if (!source) {
+          this.cachedSelection = undefined;
+          const selected = await PluginInboundSource.select(
+            this.gateway, selection.enabled, selection.config, iteration.signal,
+          );
+          source = selected.source;
+          count = selected.count;
+        }
         if (stale()) continue;
         if (!source) {
+          this.cachedSelection = undefined;
           failures += 1;
+          healthyPollsSinceRateLimit = 0;
           if (failures === 1 || failures % 10 === 0) {
             this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound bridge unavailable count=${count}`);
           }
@@ -1281,6 +1365,18 @@ export class PersonalSubstituteInboundPoller {
         this.reconcile();
         if (stale() || !this.selection?.enabled.includes(pluginId)) continue;
 
+        if (!cacheHit && this.statusCacheTtlMs > 0) {
+          const cachedAtMs = this.now();
+          if (Number.isFinite(cachedAtMs)) {
+            this.cachedSelection = {
+              generation,
+              cachedAtMs,
+              expiresAtMs: cachedAtMs + this.statusCacheTtlMs,
+              source,
+            };
+          }
+        }
+
         if (this.pendingBatch) {
           if (this.isExpired(this.pendingBatch.capturedAtMs)
               || this.pendingBatch.pluginId !== pluginId
@@ -1292,12 +1388,14 @@ export class PersonalSubstituteInboundPoller {
         }
 
         if (!activeBatch) {
-          const result = await this.poll(source, iteration.signal);
+          const result = await this.poll(source, selection.enabled, iteration.signal);
           this.reconcile();
           if (stale()) continue;
           const nextCursor = nonEmptyId(result.cursor);
           if (!nextCursor) {
+            this.cachedSelection = undefined;
             failures += 1;
+            healthyPollsSinceRateLimit = 0;
             this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll returned empty cursor`);
             await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
             continue;
@@ -1339,16 +1437,50 @@ export class PersonalSubstituteInboundPoller {
         }
         this.pendingBatch = undefined;
         failures = 0;
+        // Do not immediately zero rate-limit escalation on a single empty 200
+        // (for instance while the plugin's internal search cooldown skipped the
+        // rate-limited call). Decay only after sustained healthy polls across a
+        // full non-rate-limited window measured after backoff completion.
+        if (rateLimitFailures > 0) {
+          const nowMs = this.now();
+          if (Number.isFinite(nowMs)) {
+            if (!Number.isFinite(lastRateLimitAtMs) || nowMs < lastRateLimitAtMs) {
+              lastRateLimitAtMs = nowMs;
+            }
+            healthyPollsSinceRateLimit += 1;
+            if (healthyPollsSinceRateLimit >= RATE_LIMIT_HEALTHY_POLLS_TO_DECAY
+                && nowMs - lastRateLimitAtMs >= RATE_LIMIT_HEALTHY_WINDOW_MS) {
+              rateLimitFailures = Math.max(0, rateLimitFailures - 1);
+              healthyPollsSinceRateLimit = 0;
+              lastRateLimitAtMs = rateLimitFailures > 0 ? nowMs : Number.NaN;
+            }
+          }
+        }
       } catch (error) {
+        this.cachedSelection = undefined;
         if (stale()) {
           if (!stopSignal.aborted && activeBatch) {
             this.pendingBatch = activeBatch;
           }
           continue;
         }
-        failures += 1;
+        const rateLimit = extractRateLimitFailure(error);
+        let waitMs: number;
+        if (rateLimit.rateLimited) {
+          rateLimitFailures = Math.min(RATE_LIMIT_MAX_FAILURES, rateLimitFailures + 1);
+          healthyPollsSinceRateLimit = 0;
+          waitMs = computeInboundRateLimitBackoffMs(rateLimitFailures, rateLimit.retryAfterMs, this.random);
+        } else {
+          failures += 1;
+          healthyPollsSinceRateLimit = 0;
+          waitMs = Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5));
+        }
         this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound delivery retry error=${error instanceof Error ? error.message : String(error)}`);
-        await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+        await this.delay(waitMs, iteration.signal);
+        if (rateLimit.rateLimited) {
+          const afterBackoffMs = this.now();
+          lastRateLimitAtMs = Number.isFinite(afterBackoffMs) ? afterBackoffMs : Number.NaN;
+        }
         // An epoch switch can land while the backoff wait is in flight. The
         // failed message stays at the head (shift runs only after a successful
         // deliver), so hand the batch to the new epoch; otherwise reconcile's
@@ -1366,13 +1498,32 @@ export class PersonalSubstituteInboundPoller {
     }
   }
 
-  private poll(source: PersonalSubstituteInboundSource, signal: AbortSignal): Promise<ImUserBridgeInboundPollResponse> {
-    return source.poll({
+  private async poll(
+    source: PersonalSubstituteInboundSource,
+    enabledPluginIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<ImUserBridgeInboundPollResponse> {
+    const request = {
       platform: 'lark',
       sessionId: `personal-substitute:${this.options.larkAppId}`,
       since: this.confirmed?.sourceId === source.id ? this.confirmed.cursor : 'now',
       waitSec: this.waitSec,
       limit: 100,
-    }, signal);
+    };
+    if (source instanceof PluginInboundSource) {
+      const outcome = await this.gateway.pollInbound(
+        'lark',
+        source.effectivePolicy ? { ...request, effectivePolicy: source.effectivePolicy } : request,
+        { enabledPluginIds, bridgePluginId: source.id, signal },
+      );
+      if (!outcome.ok) {
+        throw new ImUserBridgePollError(outcome.code, {
+          status: outcome.status,
+          retryAfterMs: outcome.retryAfterMs,
+        });
+      }
+      return outcome.result;
+    }
+    return source.poll(request, signal);
   }
 }

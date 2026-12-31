@@ -2076,7 +2076,14 @@ import { freezePrincipalLaneTurnBinding, readPrincipalLaneTurnBinding } from './
 import { settlePrincipalLaneOutboundProvenance } from './principal-lane-outbound-provenance.js';
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { DONE_REACTION_EMOJI_TYPE } from './pending-response.js';
-import { deletePrivateBotP2pReaction, privateBotP2pReactionPolicy } from './turn-reaction-receipt.js';
+import {
+  addPrivateBotP2pDoneReaction,
+  cleanupPendingNativeAckReactions,
+  deletePrivateBotP2pReaction,
+  isNativeDirectOwnerPolicy,
+  privateBotP2pReactionPolicy,
+} from './turn-reaction-receipt.js';
+import type { OwnerBotUserDeps } from './owner-bot-user-send.js';
 import { buildTerminalUrl, getTerminalProxyPort } from './terminal-url.js';
 import { hasNativeSessionWebLink, nativeSessionWebLink } from './native-session-web.js';
 import { isLocalAddressUrl } from '../im/lark/local-address-policy.js';
@@ -14100,9 +14107,10 @@ export function killWorker(
     );
     return;
   }
-  if (ds.session.substitutePersonalBridge) {
+  if (ds.session.substitutePersonalBridge || ds.session.substitutePersonalSession) {
     personalSubstituteReactions.endSession(ds.session.sessionId);
   }
+  cleanupPendingNativeAckReactions(ds);
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
@@ -14227,9 +14235,10 @@ export function killWorker(
  * (which must prove the local producer process dead before admitting replay).
  */
 export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void {
-  if (ds.session.substitutePersonalBridge) {
+  if (ds.session.substitutePersonalBridge || ds.session.substitutePersonalSession) {
     personalSubstituteReactions.endSession(ds.session.sessionId);
   }
+  cleanupPendingNativeAckReactions(ds);
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
@@ -49580,8 +49589,11 @@ function setupWorkerHandlers(
     // final repaint below must know the timer header was live.
     const hadOneShotTimerHeaderAtExit = currentWorker
       && ds.oneShotTimerLossPaintPending === true;
-    if (currentWorker && ds.session.substitutePersonalBridge) {
-      personalSubstituteReactions.endSession(ds.session.sessionId);
+    if (currentWorker) {
+      if (ds.session.substitutePersonalBridge || ds.session.substitutePersonalSession) {
+        personalSubstituteReactions.endSession(ds.session.sessionId);
+      }
+      cleanupPendingNativeAckReactions(ds);
     }
     if (currentWorker) ds.codexAppInterruptTarget = undefined;
     if (sessionController && contractWorker) { try { sessionController.workerLost(contractWorker); } catch (error) { logger.warn(`[${t}] Worker loss contract not persisted: ${String(error)}`); } }
@@ -51032,6 +51044,15 @@ function clearResolvedTurnAttention(ds: DaemonSession, turnId: string, dispatchA
   publishAttentionPatch(ds);
 }
 
+function markNativeOwnerTurnDelivered(ds: DaemonSession, turnId: string): void {
+  const delivered = (ds.deliveredNativeOwnerTurns ??= new Set());
+  delivered.add(turnId);
+  if (delivered.size > 128) {
+    const oldest = delivered.values().next().value;
+    if (oldest !== undefined) delivered.delete(oldest);
+  }
+}
+
 /** Settle only the acknowledged messages belonging to the proven terminal.
  * no_output/interrupted removes the received reaction without claiming success.
  * Legacy screen-only sessions still settle their busy batch on the idle edge.
@@ -51039,6 +51060,7 @@ function clearResolvedTurnAttention(ds: DaemonSession, turnId: string, dispatchA
 async function finishTurnReactions(
   ds: DaemonSession,
   terminal?: { turnId: string; delivered: boolean; owns: () => boolean },
+  privateBotDeps?: OwnerBotUserDeps,
 ): Promise<void> {
   if (usesOutcomeBasedTurnReactions(ds) && !terminal) return;
   if (terminal && !terminal.owns()) return;
@@ -51048,7 +51070,7 @@ async function finishTurnReactions(
     !terminal || (ack.turnId ?? ack.messageId) === terminal.turnId;
   const list = pending.filter(belongs);
   ds.pendingAckReactions = pending.filter(ack => !belongs(ack));
-  await swapAckReactionBatch(ds, list, terminal);
+  await swapAckReactionBatch(ds, list, terminal, privateBotDeps);
 }
 
 /** Perform the ✋ removal + done-emoji swap for an already-selected ack batch.
@@ -51058,28 +51080,54 @@ async function swapAckReactionBatch(
   ds: DaemonSession,
   list: NonNullable<DaemonSession['pendingAckReactions']>,
   terminal?: { turnId: string; delivered: boolean; owns: () => boolean },
+  privateBotDeps?: OwnerBotUserDeps,
 ): Promise<void> {
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
-    const nativeP2p = privateBotP2pReactionPolicy(ds, ack.turnId ?? ack.messageId);
+    const ackTurnId = ack.turnId ?? ack.messageId;
+    const nativeP2p = ack.nativePolicy ?? privateBotP2pReactionPolicy(ds, ackTurnId);
     if (!ack.pendingReactionId && terminal && !terminal.owns()) continue;
     const reactionId = ack.pendingReactionId ? await ack.pendingReactionId : ack.reactionId;
+    if (nativeP2p) {
+      const confirmedScreenDelivery = ds.deliveredNativeOwnerTurns?.delete(ackTurnId) === true;
+      const provenDelivered = terminal ? (terminal.delivered && terminal.owns()) : confirmedScreenDelivery;
+      const shouldAddDone = !silent && ack.owns?.() !== false && provenDelivered && nativeP2p.doneEmojiType !== null;
+      // Same emoji already placed on the message: keep it in place without a
+      // redundant delete + re-add. If the opening add missed/was skipped, add once below.
+      if (shouldAddDone && reactionId && nativeP2p.doneEmojiType === nativeP2p.emojiType) {
+        continue;
+      }
+      if (reactionId) {
+        try {
+          await deletePrivateBotP2pReaction(ds, ack.messageId, ackTurnId, reactionId, privateBotDeps, nativeP2p);
+        } catch (err: any) {
+          logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
+        }
+      }
+      // Strictly use the private Bot's owner user_access_token; never fall back
+      // to the Bot tenant_access_token addReaction path.
+      if (shouldAddDone && nativeP2p.doneEmojiType
+          && ack.owns?.() !== false && (!terminal || terminal.owns())) {
+        await addPrivateBotP2pDoneReaction(ds, ack.messageId, ackTurnId, nativeP2p.doneEmojiType, privateBotDeps, nativeP2p);
+      }
+      continue;
+    }
+    // Fail-closed: personal-substitute sessions/turns must NEVER fall back to
+    // Bot tenant_access_token reactions, even if replyTargets evicted the turn.
+    if (ds.session.substitutePersonalBridge === true
+        || ds.session.substitutePersonalSession === true
+        || isPersonalSubstituteTurn(ds, ackTurnId)) {
+      continue;
+    }
     if (ack.pendingReactionId && reactionId === undefined) continue;
     if (reactionId) {
       try {
-        if (nativeP2p) {
-          await deletePrivateBotP2pReaction(ds, ack.messageId, ack.turnId ?? ack.messageId, reactionId);
-        } else {
-          await removeReaction(ds.larkAppId, ack.messageId, reactionId);
-        }
+        await removeReaction(ds.larkAppId, ack.messageId, reactionId);
       } catch (err: any) {
         logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
       }
     }
-    // Native P2P removes only the processing marker. It never falls back to a
-    // Bot identity DONE reaction; receipt failures remain presentation-only.
-    if (nativeP2p) continue;
     if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
@@ -51791,10 +51839,12 @@ function deliverFinalOutput(
   deliverySequence?: number,
   knownFinalReceipt?: { messageId: string },
 ): void {
-  if (attempt === 0 && ds.session.substitutePersonalBridge) {
+  const personalReactionTurnId = msg.replyTurnId ?? msg.turnId;
+  if (attempt === 0 && (ds.session.substitutePersonalBridge || ds.session.substitutePersonalSession)) {
+    const finishDelivery = personalSubstituteReactions.beginWorkerDelivery(ds, personalReactionTurnId);
     const complete = onComplete;
     onComplete = (...args) => {
-      personalSubstituteReactions.endWorkerTurn(ds, msg.replyTurnId ?? msg.turnId);
+      finishDelivery();
       complete?.(...args);
     };
   }
@@ -53278,9 +53328,16 @@ function deliverFinalOutput(
               : undefined)
           : await sendOwner()
         : undefined;
-      if (ds.session.substitutePersonalBridge && substituteOwnerDelivery?.messageId
+      if (substituteOwnerDelivery?.messageId
           && !msg.turnFailed && !msg.codexAppCancelled && !msg.emptyCompletedNotice) {
-        personalSubstituteReactions.delivered(ds.larkAppId, ds.chatId, ownerPolicy);
+        const turnId = msg.replyTurnId ?? msg.turnId;
+        if (ownerPolicy?.personal === true) {
+          const deliveredMessageId = ownerPolicy.personalBridge?.source?.messageId ?? turnId;
+          personalSubstituteReactions.delivered(ds.larkAppId, ds.chatId, ownerPolicy, deliveredMessageId);
+        }
+        if (isNativeDirectOwnerPolicy(ownerPolicy)) {
+          markNativeOwnerTurnDelivered(ds, turnId);
+        }
       }
       const durableDelivery = !substituteOwnerDelivery && durableBridgeFinalOutputHandler
         && !managedReceiver

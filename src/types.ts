@@ -308,8 +308,13 @@ export interface SubstituteOwnerTurnPolicy {
   transport?: import('./core/personal-substitute-config.js').PersonalSubstituteOwnerTransport;
   /** Authenticated owner identity frozen for a platform/private-Bot credential. */
   personalOwner?: { openId?: string; unionId?: string };
-  /** Native P2P only: absent disables the receipt; present is the frozen emoji. */
+  /** Native P2P/group: absent disables the receipt; present is the frozen processing emoji. */
   privateBotReactionEmoji?: string;
+  /** Native P2P/group: frozen done reaction emoji; explicit empty string disables the done reaction. */
+  privateBotDoneReactionEmoji?: string;
+  /** Frozen personal-substitute status reaction config captured at admission
+   * across native and plugin-inbound scenes. */
+  personalReaction?: import('./core/personal-substitute-config.js').ResolvedPersonalSubstituteReactionConfig;
   /** Source label and bounded question summary for the owner-only live card. */
   ownerDmCard?: PersonalSubstituteOwnerDmCardContext;
   /** Provider/open chat aliases persisted for owner-echo evidence. */

@@ -1,16 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PersonalSubstituteReactions } from '../src/core/personal-substitute-reactions.js';
 import type { InstalledPluginRecord, PluginRegistryFile } from '../src/core/plugins/types.js';
 import {
   createImUserBridgeGateway,
   type ImUserBridgeGatewayOptions,
 } from '../src/core/plugins/im-user-bridge/gateway.js';
 import {
+  ImUserBridgePollError,
   parseImUserBridgeAttachments,
+  parseImUserBridgeErrorBody,
+  parseImUserBridgeRetryAfterMs,
   parseImUserBridgeStatusResponse,
   PLUGIN_IM_USER_BRIDGE_MAX_ATTACHMENTS,
   PLUGIN_IM_USER_BRIDGE_MAX_FILE_BYTES,
   PLUGIN_IM_USER_BRIDGE_MAX_IMAGE_BYTES,
+  PLUGIN_IM_USER_BRIDGE_MAX_RETRY_AFTER_MS,
   type ImUserBridgeAttachment,
   type ImUserBridgeSendRequest,
 } from '../src/core/plugins/im-user-bridge/protocol.js';
@@ -319,7 +322,7 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
     expect(timedOut).toMatchObject({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout' });
   });
 
-  it.each([true, false])('cancels a pending status probe without opening or removing a reaction (delivered=%s)', async delivered => {
+  it('cancels a pending status probe via AbortSignal without dispatching /react', async () => {
     const bodies: unknown[] = [];
     let resolveFirst!: (response: Response) => void;
     const first = new Promise<Response>(resolve => { resolveFirst = resolve; });
@@ -332,16 +335,74 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
       }
       return ++probes === 1 ? first : ready();
     });
-    const source = { internal: true, chatType: 'group', messageId: 'om_test', reactionPluginId: 'bridge-a' } as const;
-    const policy = { personal: true, transport: 'platform', personalBridge: { providerChatId: 'oc_test', source } } as const;
-    const reactions = new PersonalSubstituteReactions(gateway.react, () => ['bridge-a']);
-    reactions.begin('cli_test', 'oc_test', source.messageId, policy);
+    const controller = new AbortController();
+    const onDispatch = vi.fn();
+    const pending = gateway.react('lark', {
+      platform: 'lark', chatId: 'oc_test', messageId: 'om_test',
+      emojiType: 'OnIt', action: 'add', turnKey: 'turn-abort',
+    }, {
+      enabledPluginIds: ['bridge-a'], bridgePluginId: 'bridge-a',
+      signal: controller.signal, onDispatch,
+    });
     await vi.waitFor(() => expect(probes).toBe(1));
-    if (delivered) reactions.delivered('cli_test', 'oc_test', policy);
-    else reactions.end('cli_test', 'oc_test', source.messageId);
+    controller.abort();
     resolveFirst(ready());
-    await new Promise(resolve => setImmediate(resolve));
-    expect(bodies).toEqual(delivered ? [expect.objectContaining({ emojiType: 'DONE', action: 'add' })] : []);
+    const outcome = await pending;
+    expect(outcome).toMatchObject({ ok: false, status: 504, code: 'plugin_im_user_bridge_timeout' });
+    expect(onDispatch).not.toHaveBeenCalled();
+    expect(bodies).toEqual([]);
+  });
+
+  it('parses bounded retryAfterMs from JSON error bodies and HTTP Retry-After headers on pollInbound', async () => {
+    const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+    expect(parseImUserBridgeRetryAfterMs({ ok: false, retryAfterMs: 12_345 }, '99', nowMs)).toBe(12_345);
+    expect(parseImUserBridgeRetryAfterMs({ ok: false, retryAfterMs: 999_999 }, undefined, nowMs))
+      .toBe(PLUGIN_IM_USER_BRIDGE_MAX_RETRY_AFTER_MS);
+    expect(parseImUserBridgeRetryAfterMs({ ok: false, retryAfterMs: -5 }, '15', nowMs)).toBe(15_000);
+    expect(parseImUserBridgeRetryAfterMs(undefined, '2.5', nowMs)).toBe(2_500);
+    expect(parseImUserBridgeRetryAfterMs(undefined, 'Wed, 30 Dec 2026 12:00:30 GMT', nowMs)).toBe(30_000);
+    expect(parseImUserBridgeRetryAfterMs(undefined, 'Wed, 30 Dec 2026 11:59:00 GMT', nowMs)).toBe(0);
+    expect(parseImUserBridgeRetryAfterMs(undefined, 'invalid-date', nowMs)).toBeUndefined();
+    expect(parseImUserBridgeErrorBody(
+      { ok: false, code: 'inbound_rate_limited', message: 'slow down', retryAfterMs: 18_000 },
+      'fallback', 'fallback',
+    )).toEqual({ ok: false, code: 'inbound_rate_limited', message: 'slow down', retryAfterMs: 18_000 });
+    const err = new ImUserBridgePollError('inbound_rate_limited', { status: 429, retryAfterMs: 18_000 });
+    expect(err.message).toBe('inbound_rate_limited');
+    expect(err.code).toBe('inbound_rate_limited');
+    expect(err.status).toBe(429);
+    expect(err.retryAfterMs).toBe(18_000);
+
+    const record: InstalledPluginRecord = {
+      ...bridgeRecord('bridge-inbound'),
+      contributions: {
+        ...bridgeRecord('bridge-inbound').contributions,
+        imUserBridge: {
+          schemaVersion: 1,
+          platforms: ['lark'],
+          capabilities: ['status', 'inbound'],
+          endpoints: { status: '/status', inboundPoll: '/inbound/poll' },
+        },
+      },
+    };
+    const gateway = createImUserBridgeGateway({
+      readRegistry: () => ({ schemaVersion: 1, plugins: { 'bridge-inbound': record } }),
+      resolveTarget: () => ({
+        ok: true,
+        target: { host: '127.0.0.1', port: 18972, token: 'test-only-bridge-token' },
+      }),
+      now: () => nowMs,
+      request: async () => new Response(
+        JSON.stringify({ ok: false, code: 'inbound_rate_limited', message: 'rate limited' }),
+        { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '22' } },
+      ),
+    });
+    const outcome = await gateway.pollInbound('lark', {
+      platform: 'lark', sessionId: 'personal-substitute:cli_test', since: 'now', waitSec: 5,
+    }, { enabledPluginIds: ['bridge-inbound'], bridgePluginId: 'bridge-inbound' });
+    expect(outcome).toMatchObject({
+      ok: false, status: 429, code: 'inbound_rate_limited', retryAfterMs: 22_000,
+    });
   });
 
   it.each(['disabled', 'unready', 'unauthenticated', 'no-react', 'offline'])('never issues a write to an unavailable selected plugin (%s)', async reason => {

@@ -332,6 +332,7 @@ export function replyTargetPinnedTurnIds(
     'session' | 'backgroundTaskPinnedTurnIds' | 'acceptedInputTurns' | 'settledInputTurns'
   > & {
     managedTurnOrigin?: { turnId?: string };
+    pendingAckReactions?: DaemonSession['pendingAckReactions'];
   },
 ): Set<string> {
   const pinned = cronPinnedTurnIds(ds.session.cronTaskReplyAnchors);
@@ -348,6 +349,7 @@ export function replyTargetPinnedTurnIds(
   for (const key of ds.settledInputTurns?.keys() ?? []) {
     pinned.add(key.split('\0', 1)[0]!);
   }
+  for (const ack of ds.pendingAckReactions ?? []) pinned.add(ack.turnId ?? ack.messageId);
   for (const [turnId, entry] of Object.entries(ds.session.replyTargets ?? {})) {
     // An unsettled owner-DM close receipt is a live write, not history. ACK
     // cleanup removes it from this pin set on the next ordinary prune.

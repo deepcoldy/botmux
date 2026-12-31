@@ -127,6 +127,7 @@ describe('personal substitute settings projection', () => {
       nativeP2pEnabled: false,
       nativeP2pReactionReceipts: true,
       nativeP2pReactionEmoji: 'Get',
+      nativeP2pDoneReactionEmoji: 'DONE',
       trustedSenderOpenIds: [],
       ignoredSenderOpenIds: [],
       ignoreMentionsBetweenTargets: false,
@@ -231,6 +232,7 @@ describe('personal substitute settings projection', () => {
       nativeP2pEnabled: false,
       nativeP2pReactionReceipts: true,
       nativeP2pReactionEmoji: 'Get',
+      nativeP2pDoneReactionEmoji: 'DONE',
       trustedSenderOpenIds: ['ou_trusted'],
       ignoredSenderOpenIds: ['ou_ignored'],
       ignoreMentionsBetweenTargets: true,
@@ -2107,6 +2109,7 @@ describe('SettingsPage personal substitute integration', () => {
       nativeP2pEnabled: false,
       nativeP2pReactionReceipts: true,
       nativeP2pReactionEmoji: 'Get',
+      nativeP2pDoneReactionEmoji: 'DONE',
       trustedSenderOpenIds: [],
       ignoredSenderOpenIds: [],
       ignoreMentionsBetweenTargets: false,
@@ -2227,4 +2230,248 @@ it('round-trips owner-only command groups without retired chat-scope fields', ()
   expect(stored?.ownerBangChats).toEqual(['all-internal']);
   expect(config).not.toHaveProperty('chatScope');
   expect(config).not.toHaveProperty('alwaysOnChats');
+});
+
+describe('personal substitute status reaction receipts UI', () => {
+  it('defaults omitted done reaction emoji to DONE while preserving explicit empty string', () => {
+    const defaulted = parsePersonalSubstituteSettings({});
+    expect(defaulted.nativeP2pReactionEmoji).toBe('Get');
+    expect(defaulted.nativeP2pDoneReactionEmoji).toBe('DONE');
+    expect(personalSubstituteConfigForSave(defaulted)).toMatchObject({
+      nativeP2pReactionEmoji: 'Get',
+      nativeP2pDoneReactionEmoji: 'DONE',
+    });
+
+    const disabledDone = parsePersonalSubstituteSettings({ nativeP2pDoneReactionEmoji: '' });
+    expect(disabledDone.nativeP2pDoneReactionEmoji).toBe('');
+    expect(personalSubstituteConfigForSave(disabledDone).nativeP2pDoneReactionEmoji).toBe('');
+
+    const clearedProcessing = personalSubstituteConfigForSave({
+      ...defaulted,
+      nativeP2pReactionEmoji: '   ',
+    });
+    expect(clearedProcessing.nativeP2pReactionEmoji).toBe('Get');
+  });
+
+  it.each([
+    {
+      label: 'single native group without DM',
+      overrides: { enabled: true, transport: 'platform', enableGroup: true, enableDm: false, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }] },
+    },
+    {
+      label: 'plugin inbound without native P2P',
+      overrides: { enabled: true, transport: 'plugin', nativeP2pEnabled: false, enableGroup: true, enableDm: true, targets: [{ openId: 'ou_owner' }] },
+    },
+    {
+      label: 'platform with plugin inbound and group only',
+      overrides: { enabled: true, transport: 'platform', inboundTransport: 'plugin', enableGroup: true, enableDm: false, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }] },
+    },
+  ])('shows status reaction controls when personal substitute is enabled ($label)', async ({ overrides }) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) return platformResponse();
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({ ok: true, state: 'ready', ready: true, requiredScopes: [], grantedScopes: [], missingScopes: [] });
+      }
+      return bridgeResponse([]);
+    }));
+    const { renderer } = await mountEditor(value(overrides));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-native-p2p-panel' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-reaction-panel' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'data-action': 'personal-substitute-native-p2p-reactions' }).props.checked).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-emoji' }).props.value).toBe('Get');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-done-emoji' }).props.value).toBe('DONE');
+    const docs = renderer.root.findByProps({ 'data-testid': 'personal-substitute-reaction-docs' });
+    expect(docs.props.href).toBe('https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce?lang=zh-CN');
+  });
+
+  it('hides status reaction controls when personal substitute is disabled', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({ enabled: false }));
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-reaction-panel' })).toHaveLength(0);
+  });
+
+  it('round-trips done emoji disable ("") and restore default (DONE), and resets cleared processing emoji via null without conflict', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const initial = value({
+      revision: 'rev-1',
+      enabled: true,
+      transport: 'plugin',
+      nativeP2pEnabled: false,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: 'THUMBSUP',
+      targets: [{ openId: 'ou_owner' }],
+    });
+    const { renderer, onSave, onMigrationComplete } = await mountEditor(initial);
+
+    const doneField = () => renderer.root.findByProps({ 'data-reaction-field': 'nativeP2pDoneReactionEmoji' });
+    const doneInput = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-done-emoji' });
+    const processingInput = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-emoji' });
+    const saveBtn = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+
+    // Disable done reaction via explicit button -> transmits empty string "".
+    act(() => doneField().findByProps({ 'data-action': 'disable-nativeP2pDoneReactionEmoji' }).props.onClick());
+    expect(doneInput().props.value).toBe('');
+    expect(doneField().findByProps({ 'data-reaction-meaning': '' }).props['data-reaction-meaning-state']).toBe('disabled');
+    expect(saveBtn().props.disabled).toBe(false);
+    await act(async () => saveBtn().props.onClick());
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: '',
+    }));
+
+    // Apply backend echo with explicit "" -> settles cleanly and keeps done disabled.
+    const afterDisable = value({
+      revision: 'rev-2',
+      enabled: true,
+      transport: 'plugin',
+      nativeP2pEnabled: false,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: '',
+      targets: [{ openId: 'ou_owner' }],
+    });
+    await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+      value: afterDisable,
+      disabled: false,
+      saving: false,
+      onSave,
+      onMigrationComplete,
+    })));
+    expect(doneInput().props.value).toBe('');
+    expect(saveBtn().props['data-save-state']).toBe('saved');
+
+    // Restore done default (DONE) and clear processing emoji (sends null -> server echoes Get).
+    act(() => doneField().findByProps({ 'data-action': 'restore-default-nativeP2pDoneReactionEmoji' }).props.onClick());
+    expect(doneInput().props.value).toBe('DONE');
+    act(() => processingInput().props.onChange({ currentTarget: { value: '' } }));
+    expect(saveBtn().props.disabled).toBe(false);
+    await act(async () => saveBtn().props.onClick());
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({
+      nativeP2pReactionEmoji: null,
+      nativeP2pDoneReactionEmoji: 'DONE',
+    }));
+
+    // Backend deletes nativeP2pReactionEmoji and returns default 'Get'; editor must accept without draft conflict.
+    const afterReset = value({
+      revision: 'rev-3',
+      enabled: true,
+      transport: 'plugin',
+      nativeP2pEnabled: false,
+      nativeP2pReactionEmoji: 'Get',
+      nativeP2pDoneReactionEmoji: 'DONE',
+      targets: [{ openId: 'ou_owner' }],
+    });
+    await act(async () => renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+      value: afterReset,
+      disabled: false,
+      saving: false,
+      onSave,
+      onMigrationComplete,
+    })));
+    expect(processingInput().props.value).toBe('Get');
+    expect(doneInput().props.value).toBe('DONE');
+    expect(saveBtn().props['data-save-state']).toBe('saved');
+    expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+  });
+
+  it('validates processing and done emojis in plugin mode and offers one-click case correction', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      transport: 'plugin',
+      nativeP2pEnabled: false,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+
+    const processingField = () => renderer.root.findByProps({ 'data-reaction-field': 'nativeP2pReactionEmoji' });
+    const doneField = () => renderer.root.findByProps({ 'data-reaction-field': 'nativeP2pDoneReactionEmoji' });
+    const processingInput = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-emoji' });
+    const doneInput = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-done-emoji' });
+    const saveBtn = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    const validation = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'];
+
+    // Case mismatch triggers suggestion + one-click fix without blocking custom codes.
+    act(() => processingInput().props.onChange({ currentTarget: { value: 'onit' } }));
+    expect(processingField().findByProps({ 'data-reaction-case-warning': 'OnIt' })).toBeTruthy();
+    act(() => processingField().findByProps({ 'data-action': 'fix-case-nativeP2pReactionEmoji' }).props.onClick());
+    expect(processingInput().props.value).toBe('OnIt');
+
+    // Invalid done emoji blocks save even outside native P2P mode.
+    act(() => doneInput().props.onChange({ currentTarget: { value: 'bad emoji!' } }));
+    expect(validation()).toBe('nativeEmoji');
+    expect(saveBtn().props.disabled).toBe(true);
+    expect(doneInput().props['aria-invalid']).toBe(true);
+
+    // Selecting a quick-pick chip fixes the invalid done emoji and re-enables save.
+    act(() => doneField().findByProps({ 'data-reaction-chip': 'CheckMark' }).props.onClick());
+    expect(doneInput().props.value).toBe('CheckMark');
+    expect(validation()).toBe('valid');
+    expect(saveBtn().props.disabled).toBe(false);
+  });
+
+  it('unblocks saving and drops hidden invalid emoji drafts when turning off reaction receipts or personal substitute', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      transport: 'plugin',
+      nativeP2pEnabled: false,
+      nativeP2pReactionReceipts: true,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: 'THUMBSUP',
+      targets: [{ openId: 'ou_owner' }],
+    }));
+
+    const processingInput = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-emoji' });
+    const doneInput = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-done-emoji' });
+    const reactionsToggle = () => renderer.root.findByProps({ 'data-action': 'personal-substitute-native-p2p-reactions' });
+    const enabledToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' });
+    const saveBtn = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    const validation = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'];
+
+    // Enter invalid values in both visible emoji inputs -> save is blocked.
+    act(() => processingInput().props.onChange({ currentTarget: { value: 'bad emoji!' } }));
+    act(() => doneInput().props.onChange({ currentTarget: { value: 'bad-done!' } }));
+    expect(validation()).toBe('nativeEmoji');
+    expect(saveBtn().props.disabled).toBe(true);
+
+    // Turning off the status reaction toggle hides inputs, clears validation deadlock,
+    // and submits the last valid persisted emoji values (accepted by strict normalizer).
+    act(() => reactionsToggle().props.onChange({ currentTarget: { checked: false } }));
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-native-p2p-emoji' })).toHaveLength(0);
+    expect(validation()).toBe('valid');
+    expect(saveBtn().props.disabled).toBe(false);
+    await act(async () => saveBtn().props.onClick());
+    const offPayload = onSave.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(offPayload).toMatchObject({
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: 'THUMBSUP',
+    });
+    expect(() => normalizePersonalSubstituteConfig(offPayload, { strict: true })).not.toThrow();
+
+    // Re-enabling the toggle restores the valid saved emoji values instead of resurrecting stale invalid drafts.
+    act(() => reactionsToggle().props.onChange({ currentTarget: { checked: true } }));
+    expect(processingInput().props.value).toBe('OnIt');
+    expect(doneInput().props.value).toBe('THUMBSUP');
+    expect(validation()).toBe('valid');
+
+    // Enter an invalid emoji again, then turn off personal substitute entirely -> save remains unblocked and valid.
+    act(() => doneInput().props.onChange({ currentTarget: { value: '👍' } }));
+    expect(validation()).toBe('nativeEmoji');
+    expect(saveBtn().props.disabled).toBe(true);
+    act(() => enabledToggle().props.onChange({ currentTarget: { checked: false } }));
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-reaction-panel' })).toHaveLength(0);
+    expect(validation()).toBe('valid');
+    expect(saveBtn().props.disabled).toBe(false);
+    await act(async () => saveBtn().props.onClick());
+    const disabledPayload = onSave.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(disabledPayload).toMatchObject({
+      enabled: false,
+      nativeP2pReactionEmoji: 'OnIt',
+      nativeP2pDoneReactionEmoji: 'THUMBSUP',
+    });
+    expect(() => normalizePersonalSubstituteConfig(disabledPayload, { strict: true })).not.toThrow();
+  });
 });

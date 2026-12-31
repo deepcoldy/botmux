@@ -179,8 +179,9 @@ import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
 import { REACTION_EMOJI_KEYS, readReactionEmoji } from '../../core/reaction-emoji.js';
+import { feishuReactionDocsUrl } from '../../core/feishu-reaction-emojis.js';
 import { ReplyCostSettings } from './reply-cost-settings.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { MermaidSettingsGroup } from './mermaid-settings.js';
 import { mermaidPatch, type MermaidSettings } from '../../services/reply-mermaid-settings.js';
 import { DropdownField, ModelPickerField, type DropdownFieldOption } from './field-controls.js';
@@ -11023,6 +11024,7 @@ export function CardBehaviorSection(props: {
   visibilitySave?: CardVisibilitySaveState;
 }) {
   const tr = useT();
+  const locale = useDashboardLocale();
   // 字段 / 按钮白名单由能力表给（企业微信卡片传入，飞书卡片不收窄）。
   const supports = (field: CardBehaviorField) => cardFieldSupported({ cardFields: props.supportedFields }, field);
   const { bot, putCardPref } = props;
@@ -11387,15 +11389,15 @@ export function CardBehaviorSection(props: {
             />
             {props.saveReactionEmojis && providerOf(bot) === 'lark' && !bot.apiOnly && supports('receivedReactionEmoji') && supports('doneReactionEmoji') && (reactionEmojisAvailable ? <>
               <div className="bd-reaction-fields" aria-busy={reactionBusy} key={reactionDraftRevision}>
-                <ReactionEmojiField field="receivedReactionEmoji" title={<FieldTitle>{tr('botDefaults.receivedReactionEmoji')}</FieldTitle>}
+                <ReactionEmojiField field="receivedReactionEmoji" role="processing" title={<FieldTitle>{tr('botDefaults.receivedReactionEmoji')}</FieldTitle>}
                   value={reactionEmojis.receivedReactionEmoji} disabled={busy !== null || reactionBusy || silentReactions}
                   onSave={value => saveReactionEmojis({ receivedReactionEmoji: value })} />
-                <ReactionEmojiField field="doneReactionEmoji" title={<FieldTitle>{tr('botDefaults.doneReactionEmoji')}</FieldTitle>}
+                <ReactionEmojiField field="doneReactionEmoji" role="done" title={<FieldTitle>{tr('botDefaults.doneReactionEmoji')}</FieldTitle>}
                   value={reactionEmojis.doneReactionEmoji} disabled={busy !== null || reactionBusy || silentReactions}
                   onSave={value => saveReactionEmojis({ doneReactionEmoji: value })} />
               </div>
               <p className="bd-section-note bd-reaction-docs">{tr('reactionEmoji.codeHelp')}{' '}
-                <a href="https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce?lang=zh-CN"
+                <a href={feishuReactionDocsUrl(locale)}
                   target="_blank" rel="noopener noreferrer" data-reaction-emoji-docs>{tr('reactionEmoji.docs')}</a>
               </p>
               {reactionEmojis.receivedReactionEmoji === reactionEmojis.doneReactionEmoji && reactionEmojis.receivedReactionEmoji !== null

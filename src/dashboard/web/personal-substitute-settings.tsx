@@ -2,14 +2,18 @@ import type React from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { FieldTitle, ToggleRow } from './dashboard-components.js';
 import { ModalDialog } from './modal-dialog.js';
+import { ReactionEmojiField } from './reaction-emoji-field.js';
 import { resolveSubstituteTarget, type SubstituteTargetResolution } from './substitute-target-api.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import type { SubstituteTarget } from '../../bot-registry.js';
+import { feishuReactionDocsUrl } from '../../core/feishu-reaction-emojis.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
   DEFAULT_NATIVE_P2P_REACTION_EMOJI,
   DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
+  PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE,
   isPersonalSubstituteInboundTransport,
   isPersonalSubstituteDmReplyMode,
   isPersonalSubstituteReplyFormat,
@@ -237,8 +241,10 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     dmRequirePrefix: source.dmRequirePrefix !== false,
     nativeP2pEnabled: source.nativeP2pEnabled === true,
     nativeP2pReactionReceipts: source.nativeP2pReactionReceipts !== false,
-    nativeP2pReactionEmoji: typeof source.nativeP2pReactionEmoji === 'string' && source.nativeP2pReactionEmoji
-      ? source.nativeP2pReactionEmoji : DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+    nativeP2pReactionEmoji: typeof source.nativeP2pReactionEmoji === 'string' && source.nativeP2pReactionEmoji.trim()
+      ? source.nativeP2pReactionEmoji.trim() : DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+    nativeP2pDoneReactionEmoji: typeof source.nativeP2pDoneReactionEmoji === 'string'
+      ? source.nativeP2pDoneReactionEmoji.trim() : DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
     trustedSenderOpenIds: stringList(source.trustedSenderOpenIds),
     ignoredSenderOpenIds: stringList(source.ignoredSenderOpenIds),
     ignoreMentionsBetweenTargets: source.ignoreMentionsBetweenTargets === true,
@@ -315,7 +321,8 @@ export function personalSubstituteConfigForSave(
     dmRequirePrefix: value.dmRequirePrefix,
     nativeP2pEnabled: value.nativeP2pEnabled,
     nativeP2pReactionReceipts: value.nativeP2pReactionReceipts,
-    nativeP2pReactionEmoji: value.nativeP2pReactionEmoji.trim(),
+    nativeP2pReactionEmoji: value.nativeP2pReactionEmoji.trim() || DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+    nativeP2pDoneReactionEmoji: value.nativeP2pDoneReactionEmoji.trim(),
     trustedSenderOpenIds: normalizedList(value.trustedSenderOpenIds),
     ignoredSenderOpenIds: normalizedList(value.ignoredSenderOpenIds),
     ignoreMentionsBetweenTargets: value.ignoreMentionsBetweenTargets,
@@ -451,15 +458,17 @@ export function PersonalSubstituteSettingsEditor(props: {
   value: PersonalSubstituteSettingsValue;
   disabled: boolean;
   saving: boolean;
-  onSave(config: Omit<PersonalSubstituteSaveConfig, 'inboundTransport'> & {
+  onSave(config: Omit<PersonalSubstituteSaveConfig, 'inboundTransport' | 'nativeP2pReactionEmoji'> & {
     dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
-  inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'] | null;
+    inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'] | null;
+    nativeP2pReactionEmoji?: string | null;
     revision?: string;
   }): Promise<void> | void;
   /** Applies the authoritative settings document returned by migration. */
   onMigrationComplete?(settings: unknown): void;
 }) {
   const tr = useT();
+  const locale = useDashboardLocale();
   const [base, setBase] = useState(props.value);
   const [draft, setDraft] = useState<PersonalSubstituteSettingsValue>(props.value);
   const targetSequence = useRef(0);
@@ -765,13 +774,51 @@ export function PersonalSubstituteSettingsEditor(props: {
     };
   }, [authorizationReturnPending]);
 
+  const safeBaseProcessingEmoji = PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(base.nativeP2pReactionEmoji.trim())
+    ? base.nativeP2pReactionEmoji.trim()
+    : DEFAULT_NATIVE_P2P_REACTION_EMOJI;
+  const safeBaseDoneEmoji = base.nativeP2pDoneReactionEmoji.trim() === ''
+    || PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(base.nativeP2pDoneReactionEmoji.trim())
+    ? base.nativeP2pDoneReactionEmoji.trim()
+    : DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI;
   const patch = (value: Partial<PersonalSubstituteSettingsValue>) => {
     setMigrationPolicyEdited(true);
-    setDraft(current => ({ ...current, ...value }));
+    setDraft(current => {
+      const next = { ...current, ...value };
+      // When reaction emoji inputs become hidden, revert any uncommitted
+      // invalid draft back to the last valid saved value so hidden fields
+      // neither deadlock saving nor resurface stale errors on re-enable.
+      if (!(next.enabled && next.nativeP2pReactionReceipts)) {
+        const proc = next.nativeP2pReactionEmoji.trim();
+        if (proc !== '' && !PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(proc)) {
+          next.nativeP2pReactionEmoji = safeBaseProcessingEmoji;
+        }
+        const done = next.nativeP2pDoneReactionEmoji.trim();
+        if (done !== '' && !PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(done)) {
+          next.nativeP2pDoneReactionEmoji = safeBaseDoneEmoji;
+        }
+      }
+      return next;
+    });
   };
   const controlsDisabled = props.disabled || props.saving || migration?.kind === 'pending';
+  const reactionEmojiFieldsVisible = draft.enabled && draft.nativeP2pReactionReceipts;
+  const processingEmojiTrimmed = draft.nativeP2pReactionEmoji.trim();
+  const processingEmojiInvalid = processingEmojiTrimmed !== ''
+    && !PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(processingEmojiTrimmed);
+  const doneEmojiTrimmed = draft.nativeP2pDoneReactionEmoji.trim();
+  const doneEmojiInvalid = doneEmojiTrimmed !== ''
+    && !PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(doneEmojiTrimmed);
+  const nativeP2pEmojiInvalid = reactionEmojiFieldsVisible
+    && (processingEmojiInvalid || doneEmojiInvalid);
   const candidate = personalSubstituteConfigForSave({
     ...draft,
+    nativeP2pReactionEmoji: !reactionEmojiFieldsVisible && processingEmojiInvalid
+      ? safeBaseProcessingEmoji
+      : draft.nativeP2pReactionEmoji,
+    nativeP2pDoneReactionEmoji: !reactionEmojiFieldsVisible && doneEmojiInvalid
+      ? safeBaseDoneEmoji
+      : draft.nativeP2pDoneReactionEmoji,
     targets: targetRows.flatMap(row => {
       const target = targetForRow(row);
       return target ? [target] : [];
@@ -886,8 +933,6 @@ export function PersonalSubstituteSettingsEditor(props: {
     missingScopes: groupStatus?.missingScopes ?? [],
   } : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
   const nativeGroupVisible = nativeGroupActive && nativeOAuthContextReady;
-  const nativeP2pEmojiInvalid = draft.nativeP2pReactionReceipts
-    && !/^[A-Za-z0-9_]{1,128}$/u.test(draft.nativeP2pReactionEmoji.trim());
   const hours = draft.activeHours ?? { enabled: false, start: '21:00', end: '10:00' };
   const ranges = [{ start: hours.start, end: hours.end }, ...(hours.additional ?? [])];
   const setRanges = ([first, ...additional]: typeof ranges) => {
@@ -915,7 +960,7 @@ export function PersonalSubstituteSettingsEditor(props: {
                 ? 'readOnly'
                 : candidate.enabled && candidate.transport !== 'platform' && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
                   ? 'nativeOwner'
-                  : personalSubstituteNativeP2pActive(candidate) && nativeP2pOwnerOpenId && nativeP2pEmojiInvalid
+                  : nativeP2pEmojiInvalid
                     ? 'nativeEmoji'
                     : commandError
                   ? 'commands'
@@ -1827,28 +1872,6 @@ export function PersonalSubstituteSettingsEditor(props: {
           {nativeP2pActive ? (
             <div className="personal-substitute-native-p2p-panel" data-testid="personal-substitute-native-p2p-panel">
               <p className="settings-help">{tr('settings.personalSubstituteNativeP2pNoCards')}</p>
-              <ToggleRow
-                title={tr('settings.personalSubstituteNativeP2pReactions')}
-                help={tr('settings.personalSubstituteNativeP2pReactionsHelp')}
-                checked={draft.nativeP2pReactionReceipts}
-                disabled={controlsDisabled}
-                dataAction="personal-substitute-native-p2p-reactions"
-                onChange={nativeP2pReactionReceipts => patch({ nativeP2pReactionReceipts })}
-              />
-              {draft.nativeP2pReactionReceipts ? (
-                <label className="personal-substitute-field">
-                  <FieldTitle help={tr('settings.personalSubstituteNativeP2pEmojiHelp')}>{tr('settings.personalSubstituteNativeP2pEmoji')}</FieldTitle>
-                  <input
-                    type="text"
-                    maxLength={128}
-                    data-testid="personal-substitute-native-p2p-emoji"
-                    aria-label={tr('settings.personalSubstituteNativeP2pEmoji')}
-                    value={draft.nativeP2pReactionEmoji}
-                    disabled={controlsDisabled}
-                    onChange={event => patch({ nativeP2pReactionEmoji: event.currentTarget.value })}
-                  />
-                </label>
-              ) : null}
               <div
                 className={`personal-substitute-native-p2p-status is-${currentNativeP2p.kind}`}
                 data-testid="personal-substitute-native-p2p-status"
@@ -1972,6 +1995,65 @@ export function PersonalSubstituteSettingsEditor(props: {
               </>}
             </div>
           </div>
+        {draft.enabled ? (
+          <div className="personal-substitute-reaction-panel" data-testid="personal-substitute-reaction-panel">
+            <ToggleRow
+              title={tr('settings.personalSubstituteNativeP2pReactions')}
+              help={tr('settings.personalSubstituteNativeP2pReactionsHelp')}
+              checked={draft.nativeP2pReactionReceipts}
+              disabled={controlsDisabled}
+              dataAction="personal-substitute-native-p2p-reactions"
+              onChange={nativeP2pReactionReceipts => patch({ nativeP2pReactionReceipts })}
+            />
+            {draft.nativeP2pReactionReceipts ? (
+              <>
+                <div className="personal-substitute-reaction-fields">
+                  <ReactionEmojiField
+                    field="nativeP2pReactionEmoji"
+                    role="processing"
+                    title={<FieldTitle help={tr('settings.personalSubstituteNativeP2pEmojiHelp')}>{tr('settings.personalSubstituteNativeP2pEmoji')}</FieldTitle>}
+                    value={draft.nativeP2pReactionEmoji}
+                    defaultCode={DEFAULT_NATIVE_P2P_REACTION_EMOJI}
+                    disabled={controlsDisabled}
+                    inputId="ps-native-p2p-emoji"
+                    inputTestId="personal-substitute-native-p2p-emoji"
+                    inputAriaLabel={tr('settings.personalSubstituteNativeP2pEmoji')}
+                    helpText={tr('settings.personalSubstituteNativeP2pEmojiHelp')}
+                    invalidText={tr('settings.personalSubstituteNativeP2pEmojiInvalid')}
+                    validate={raw => PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(raw)}
+                    onChange={nativeP2pReactionEmoji => patch({ nativeP2pReactionEmoji })}
+                  />
+                  <ReactionEmojiField
+                    field="nativeP2pDoneReactionEmoji"
+                    role="done"
+                    title={<FieldTitle help={tr('settings.personalSubstituteNativeP2pDoneEmojiHelp')}>{tr('settings.personalSubstituteNativeP2pDoneEmoji')}</FieldTitle>}
+                    value={draft.nativeP2pDoneReactionEmoji}
+                    defaultCode={DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI}
+                    allowDisableEmpty
+                    disabled={controlsDisabled}
+                    inputId="ps-native-p2p-done-emoji"
+                    inputTestId="personal-substitute-native-p2p-done-emoji"
+                    inputAriaLabel={tr('settings.personalSubstituteNativeP2pDoneEmoji')}
+                    helpText={tr('settings.personalSubstituteNativeP2pDoneEmojiHelp')}
+                    invalidText={tr('settings.personalSubstituteNativeP2pDoneEmojiInvalid')}
+                    validate={raw => PERSONAL_SUBSTITUTE_REACTION_EMOJI_RE.test(raw)}
+                    onChange={nativeP2pDoneReactionEmoji => patch({ nativeP2pDoneReactionEmoji })}
+                  />
+                </div>
+                <p className="settings-help personal-substitute-reaction-docs">
+                  {tr('reactionEmoji.codeHelp')}{' '}
+                  <a
+                    href={feishuReactionDocsUrl(locale)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="personal-substitute-reaction-docs"
+                    data-reaction-emoji-docs
+                  >{tr('reactionEmoji.docs')}</a>
+                </p>
+              </>
+            ) : null}
+          </div>
+        ) : null}
         </fieldset>
 
       <fieldset className="personal-substitute-group personal-substitute-advanced-launcher" data-group="advanced">
@@ -2252,7 +2334,13 @@ export function PersonalSubstituteSettingsEditor(props: {
         {validation === 'targetResolution' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteEmailResolutionRequired')}</p> : null}
         {validation === 'targets' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetsRequired')}</p> : null}
         {validation === 'nativeOwner' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pOwnerRequired')}</p> : null}
-        {validation === 'nativeEmoji' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pEmojiInvalid')}</p> : null}
+        {validation === 'nativeEmoji' ? (
+          <p className="hint-warn-inline">
+            {tr(doneEmojiInvalid && !processingEmojiInvalid
+              ? 'settings.personalSubstituteNativeP2pDoneEmojiInvalid'
+              : 'settings.personalSubstituteNativeP2pEmojiInvalid')}
+          </p>
+        ) : null}
         {validation === 'commands' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteCommandsInvalid', { detail: commandError ?? '' })}</p> : null}
         {validation === 'platformChecking' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformChecking')}</p> : null}
         {validation === 'platformUnavailable' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformSaveUnavailable')}</p> : null}
@@ -2297,6 +2385,7 @@ export function PersonalSubstituteSettingsEditor(props: {
               void props.onSave({
                 ...candidate, revision: base.revision,
                 ...(base.inboundTransport && !candidate.inboundTransport ? { inboundTransport: null } : {}),
+                ...(draft.nativeP2pReactionEmoji.trim() === '' ? { nativeP2pReactionEmoji: null } : {}),
                 ...(expansion ? { confirmAccessExpansion: true } : {}),
               });
             }
