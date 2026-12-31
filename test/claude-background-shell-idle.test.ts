@@ -69,6 +69,7 @@ describe('Claude Code idle edge with background work running', () => {
     currentTurnAgents?: number;
     blocked?: boolean;
     screen?: string;
+    latestTurnState?: 'open' | 'closed' | 'unknown';
   } = {}) {
     const adapter = createClaudeCodeAdapter('/bin/claude');
     const detector = new IdleDetector(adapter);
@@ -92,6 +93,8 @@ describe('Claude Code idle edge with background work running', () => {
       sessionId: 'sid',
       idleDetector: detector,
       claudeTranscriptTurnEnd: turnEnd,
+      bridgeJsonlPath: '/tmp/claude-session.jsonl',
+      claudeTranscriptLatestTurnState: () => options.latestTurnState ?? 'closed',
       backgroundTaskTracker: {
         pending: () => options.backgroundTasks ?? 1,
         pendingTurnAgents: () => options.currentTurnAgents ?? 0,
@@ -121,12 +124,25 @@ describe('Claude Code idle edge with background work running', () => {
     expect(scope.scheduleStaleProgramStatusCheck).not.toHaveBeenCalled();
   });
 
-  it('keeps holding for a current-turn background agent on an idle-looking screen', () => {
+  it('releases the hold for a current-turn background agent on an idle-looking screen', () => {
     const { detector, idleEdges, scope } = staleCheck({ currentTurnAgents: 1 });
 
     scope.checkStaleProgramStatus();
 
-    // The agent's completion notification still owns the turn's working hold.
+    // A background agent is background work like a shell: the turn closed, the
+    // model is idle, and the session must stay compactable while it runs.
+    expect(idleEdges).toEqual(['external']);
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(scope.scheduleStaleProgramStatusCheck).not.toHaveBeenCalled();
+  });
+
+  it('keeps the hold when the transcript tail shows a new open turn', () => {
+    const { detector, idleEdges, scope } = staleCheck({ latestTurnState: 'open' });
+
+    scope.checkStaleProgramStatus();
+
+    // The cached turn-end tracker lags a freshly written prompt on disk: the
+    // new open turn owns the screen, so the background-work release waits.
     expect(idleEdges).toEqual([]);
     expect(detector.programStatusHeldWorking()).toBe(true);
     expect(scope.scheduleStaleProgramStatusCheck).toHaveBeenCalled();

@@ -17724,11 +17724,10 @@ const bridgeQueue = new BridgeTurnQueue(
 );
 /** Background work (Agent / Bash / Monitor; Grok bash / monitor) launched by
  *  the CLI and not yet stopped, plus whether the main turn is open.
- *  - `pendingTurnAgents()`, at the PTY idle edge (markPromptReady): a main turn
- *    that only went quiet because it is awaiting a background sub-agent must
- *    keep the session card `working`, not flip it to idle (which Lark surfaces
- *    as 「已完成」) and then back to 「进行中」when the `<task-notification>`
- *    re-wakes it;
+ *  - `pendingTurnAgents()`: background agents dispatched since the latest
+ *    genuine prompt. It no longer holds a Claude Code session out of idle or
+ *    blocks compaction; the structured-bridge missing-final guard still reads
+ *    it for non-Claude CLIs;
  *  - `backgroundWait()`: the count the card shows while the main turn has
  *    ended but background work is still running (see backgroundWaitTasks). */
 const backgroundTaskTracker = new BackgroundTaskTracker();
@@ -24703,7 +24702,6 @@ function captureClaudeOpenTurnObservation(
     readyPatternVisible,
     busyPatternVisible,
     programStatusHeldBusy: idleDetector?.programStatusHeldBusy() === true,
-    pendingBackgroundAgents: backgroundTaskTracker.pendingTurnAgents() > 0,
     idleSettleInFlight: idleTranscriptSettleInFlight,
     cliAlive: be ? cliProcessAliveFromBackend(be) : undefined,
     nowMs: Date.now(),
@@ -32812,6 +32810,9 @@ function structuredMissingFinalTarget(): StructuredMissingFinalTarget | undefine
   // existing Antigravity quiet flush both bail here, so a timeout cannot prove
   // that the final is absent from the unbound file either.
   if (structuredBridgeIs('antigravity') && antigravityPendingRebind) return undefined;
+  // Other CLIs keep the pre-existing gate: a background agent launched by the
+  // turn keeps its missing-final watchdog off (Claude Code's own session no
+  // longer holds idle or compaction for background agents).
   if (backgroundTaskTracker.pendingTurnAgents() > 0) return undefined;
   if (structuredBridgeIs('antigravity') && hasAntigravityPendingTasks(antigravityBridgeState())) return undefined;
   if (idleDetector?.programStatusHeldBusy()) return undefined;
@@ -44507,15 +44508,13 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
       && hasAntigravityPendingTasks(antigravityBridgeState());
   }
   // A ready reported as working below (the argv-baked first prompt still runs,
-  // or the turn only waits on its background agents/tasks) is not the turn's
-  // end: that work still reports under this turn's authority.
+  // or Antigravity background tasks/subagents are still pending) is not the
+  // turn's end: that work still reports under this turn's authority.
   const antigravityPendingSerializesHead = antigravityPendingTasks
     && pendingMessages.length > 0
     && (pendingMessages[0]?.queueAfterActiveTurn === true
       || antigravityPtyBoardTurnBlocksTypeAhead(currentTypeAheadContext(), pendingMessages[0]?.turnId));
-  const readyContinuesTurn = (spawnArgvInitialPromptBusy
-      || ((backgroundTaskTracker.pendingTurnAgents() > 0 || antigravityPendingTasks) && !spawnArgvNeedsWorkingSeed))
-    && !!renderer
+  const readyQueueIsClear = (): boolean => !!renderer
     && !queuedTypeAheadTurns.some(q =>
       !(q.inputConsumed === true
         && !!currentBotmuxTurnId
@@ -44529,6 +44528,20 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
     && pendingRawInputs.length === 0
     && pendingSessionRename === null
     && !isFlushing;
+  const readyContinuesTurn = (spawnArgvInitialPromptBusy
+      || (antigravityPendingTasks && !spawnArgvNeedsWorkingSeed))
+    && readyQueueIsClear();
+  // A Claude background agent keeps reporting under the turn after its idle
+  // edge. Retain the active turn authority for it even when the turn is not
+  // eligible for the background-authority hold (durable dispatch, scheduled /
+  // other non-IM source). Only the authority release is skipped; the idle
+  // status below is still published, so compaction is not held back. A queued
+  // successor still takes the authority over as before.
+  const claudePendingAgentKeepsAuthority = (): boolean =>
+    backgroundTaskTracker.pendingTurnAgents() > 0
+    && isClaudeFamilyCli()
+    && !spawnArgvNeedsWorkingSeed
+    && readyQueueIsClear();
   const promptReadyNow = Date.now();
   if (typeof applyBackgroundAuthorityTransition === 'function' && typeof backgroundAuthorityHold !== 'undefined') {
     applyBackgroundAuthorityTransition(backgroundAuthorityHold.onPromptReady(promptReadyNow));
@@ -44579,7 +44592,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
     && source === 'program-status'
     && !durableTurnInFlight
     && queuedTypeAheadTurns.length > 0;
-  if ((beforeMarkerSync.releaseActiveTurnAuthority || onlyloopsIdleScreenConfirmed || onlyloopsQueueDrainConfirmed) && !readyContinuesTurn && !holdKeepsAuthority) {
+  if ((beforeMarkerSync.releaseActiveTurnAuthority || onlyloopsIdleScreenConfirmed || onlyloopsQueueDrainConfirmed) && !readyContinuesTurn && !holdKeepsAuthority && !claudePendingAgentKeepsAuthority()) {
     const activeBeforeRelease = typeof activeTurnAuthority !== 'undefined'
       && typeof activeTurnAuthority?.snapshot === 'function'
       ? activeTurnAuthority.snapshot()
@@ -44779,10 +44792,9 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   // (where the initial prompt is queued before the CLI becomes idle).
   //
   // ALSO skip when the Grok-class busy arm is pending (spawnArgvInitialPromptBusy)
-  // or a background sub-agent is still in flight (backgroundTaskTracker.pendingTurnAgents()):
+  // or Antigravity background tasks/subagents are still in flight (antigravityPendingTasks):
   // for these the FIRST/this ready is not a turn boundary — the argv-baked first
-  // prompt is still running, or the turn is only quiet awaiting a background
-  // <task-notification>. isPromptReady was just set true above, so this generic
+  // prompt is still running. isPromptReady was just set true above, so this generic
   // snapshot would project 'idle' and reach the daemon BEFORE the busy arm below
   // re-publishes 'working'. Combined with the first-turn working already sent by
   // startScreenUpdates, the daemon would then see working→idle and fire
@@ -44795,7 +44807,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
     );
   }
   refreshBackgroundWait();
-  if (renderer && !advancedQueuedTurn && !spawnArgvInitialPromptBusy && backgroundTaskTracker.pendingTurnAgents() === 0 && !antigravityPendingTasks && pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0 && pendingSessionRename === null && !isFlushing) {
+  if (renderer && !advancedQueuedTurn && !spawnArgvInitialPromptBusy && !antigravityPendingTasks && pendingMessages.length === 0 && pendingAdoptMessages.length === 0 && pendingRawInputs.length === 0 && pendingSessionRename === null && !isFlushing) {
     const { content } = renderer.snapshot();
     const statusPayload = classifyUsageLimitWithNativeEvidence(content, projectedRuntimeScreenStatus());
     const nativeWakeEpisodeId = currentBotmuxTurnId ? undefined : activeNativeWakeEpisodeId;
@@ -44849,23 +44861,21 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
       // is fine: gate allows working→limited.
       publishScreenStatus('idle');
       log('Argv-baked first prompt completed — seeded working→idle for card-off reactions');
-    } else if (backgroundTaskTracker.pendingTurnAgents() > 0 || antigravityPendingTasks) {
-      // The main turn is only quiet because it dispatched background
+    } else if (antigravityPendingTasks) {
+      // The main turn is only quiet because Antigravity dispatched background
       // sub-agents/tasks and is awaiting their completion notification. Report
       // working (not idle) so the session card is not frozen to 「已完成」
       // mid-flight and then re-posted as 「进行中」when the notification
       // re-wakes the turn. Stay non-ready + re-arm the detector (mirrors the
       // spawn-argv branch above) so the genuine end-of-turn idle after the
       // background work settles is still a real, re-fireable edge.
-      if (antigravityPendingTasks && typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
+      if (typeof antigravityFooterSubagents === 'number' && antigravityFooterSubagents > 0) {
         antigravityHeldForFooterSubagents = true;
       }
       revokePromptReadiness();
       idleDetector?.reset();
       publishScreenStatus('working');
-      log(backgroundTaskTracker.pendingTurnAgents() > 0
-        ? `Idle prompt while ${backgroundTaskTracker.pendingTurnAgents()} background agent(s) pending — reporting working until their completion notification arrives`
-        : 'Idle prompt while Antigravity background task(s)/subagent(s) pending — reporting working until completion notification arrives');
+      log('Idle prompt while Antigravity background task(s)/subagent(s) pending — reporting working until completion notification arrives');
     } else {
       antigravityHeldForFooterSubagents = false;
       if (!advancedQueuedTurn) {
@@ -52491,7 +52501,7 @@ function checkStaleProgramStatus(): void {
     transcriptEndedForMs,
     backgroundTasksRunning: backgroundTaskTracker.pending(now)
       + (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isBackgroundHeld() ? 1 : 0),
-    currentTurnBackgroundAgentsRunning: backgroundTaskTracker.pendingTurnAgents?.() ?? 0,
+    claudeCode: isClaudeFamilyCli(),
   };
   const verdict = staleProgramStatusVerdict(evidence);
   if (verdict === 'stop') {
@@ -52503,6 +52513,14 @@ function checkStaleProgramStatus(): void {
   if (verdict === 'wait' || !viewportShowsIdlePrompt(be)) {
     if (isTraexNative) retryTraexStale({ bounded: !traexOwnedPostCloseAnchor });
     else scheduleStaleProgramStatusCheck();
+    return;
+  }
+  // The cached turn-end tracker can lag a freshly written user prompt on
+  // disk. Re-read the transcript tail before releasing a Claude Code
+  // background-work hold: an open turn means a new turn owns the screen now.
+  if (evidence.claudeCode && evidence.backgroundTasksRunning > 0
+    && bridgeJsonlPath && claudeTranscriptLatestTurnState(bridgeJsonlPath) === 'open') {
+    scheduleStaleProgramStatusCheck();
     return;
   }
   if (!detector.releaseStaleProgramStatus()) {
