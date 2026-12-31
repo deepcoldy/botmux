@@ -4,7 +4,7 @@
 // where there is one, keeps the verdict: a later attempt must not ask again and
 // get a different answer. Retries within one delivery reuse the caller's copy.
 import { localeForBot, t } from '../i18n/index.js';
-import { evaluateOutboundGate, hasOutboundHook, type OutboundGateBody } from '../services/hook-runner.js';
+import { evaluateOutboundGate, hasOutboundHook, hasOutboundSyncHook, notifyOutboundObservers, type OutboundGateBody } from '../services/hook-runner.js';
 import type { OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { withoutReplySecrets } from './guest-guard/secret-redaction.js';
 import type { DaemonSession } from './types.js';
@@ -36,6 +36,12 @@ export function checkOutboundText(
   };
   let saved = journal?.readTransport?.(OUTBOUND_CHECK_TRANSPORT);
   if (!saved && !hasOutboundHook(body)) return undefined;
+  if (!saved && !hasOutboundSyncHook(body)) {
+    // Observers must not mint an allow verdict that suppresses a sync gate added
+    // before a retry. Neither the journal nor the caller's in-memory cache sees it.
+    notifyOutboundObservers(body);
+    return undefined;
+  }
   return (async () => {
     if (!saved) {
       const decision = await evaluateOutboundGate(body);

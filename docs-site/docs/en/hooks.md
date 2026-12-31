@@ -311,7 +311,7 @@ Notes:
 
 - A withheld turn ends normally: it doesn't hang and isn't sent again. When a failed send is retried, the first verdict is reused and the hook isn't asked again. After a daemon restart, only final answers with a saved delivery record keep their verdict; replies without one (such as mid-turn follow-ups) are checked again.
 - Several hooks run in order, each receiving the text the previous one produced; hooks after the first `deny` don't run.
-- The check delays the reply. Aim for 1–3 s. All hooks together get at most 15 s per check; a hook with no verdict by then follows its own `onError`.
+- The check delays the reply. Aim for 1–3 s. All hooks together get at most 15 s per check; a timeout follows that hook's `onError`, and even a complete JSON verdict written before the timeout is not accepted from the timed-out invocation.
 - When a reply sent under a person's own identity is withheld, the notice is not posted in that person's name; the Bot reports it as a failed delivery.
 - The text is never logged, and neither is anything a script for this event writes to stderr (`async` notifications included).
 - It can only be configured on the machine running botmux, never from a chat. If `hooks.json` fails to parse, no hook in it runs, this gate included, so check the log after editing.

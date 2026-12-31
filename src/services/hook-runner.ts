@@ -948,8 +948,9 @@ export async function evaluatePromptGate(
 
 /** For all hooks together: graceful shutdown waits 20s for a reply being sent. */
 const OUTBOUND_GATE_BUDGET_MS = 15_000;
-/** A replacement body can be as long as the longest final (8 MB before JSON escaping). */
-const OUTBOUND_GATE_STDOUT_LIMIT = 32_000_000;
+/** JSON can expand one input character to a six-character \\uXXXX escape. Cover
+ * an 8 MiB replacement at that worst case, plus the verdict envelope. */
+const OUTBOUND_GATE_STDOUT_LIMIT = 6 * 8 * 1024 * 1024 + 64_000;
 
 export type OutboundGateBody = {
   /** What is being sent: a turn's final answer, or a follow-up reply posted mid-turn. */
@@ -981,6 +982,18 @@ export function hasOutboundHook(body: OutboundGateBody): boolean {
   return outboundGateHooks(body).length > 0;
 }
 
+export function hasOutboundSyncHook(body: OutboundGateBody): boolean {
+  return outboundGateHooks(body).some(hook => hook.mode === 'sync');
+}
+
+/** Async-only subscriptions are notifications, never an allow verdict. */
+export function notifyOutboundObservers(body: OutboundGateBody): void {
+  const observers = outboundGateHooks(body).filter(hook => hook.mode !== 'sync');
+  if (observers.length === 0) return;
+  const payload: HookPayload = { ...body, event: 'outbound.submit', emittedAt: new Date().toISOString() };
+  runHooksFireAndForget('outbound.submit', payload, observers);
+}
+
 /**
  * Ask every matching sync `outbound.submit` hook about text the daemon is about
  * to post. A replacement is handed to the next hook; the first deny wins.
@@ -1006,7 +1019,9 @@ export async function evaluateOutboundGate(body: OutboundGateBody): Promise<Outb
       : await runHookCommand({ ...hook, timeoutMs }, prepareHookPayload(hook, { ...payload, content }),
         { captureStdout: true, stdoutLimit: OUTBOUND_GATE_STDOUT_LIMIT })
         .catch((err: any): HookRunResult => ({ ok: false, error: err?.message ?? String(err) }));
-    const verdict = parseHookVerdict(result.stdout);
+    // A timeout follows onError even if stdout already contains a complete
+    // verdict: the invocation did not finish within the operator's budget.
+    const verdict = result.timedOut ? null : parseHookVerdict(result.stdout);
     if (verdict?.decision === 'deny') {
       logger.info(`[hooks] gate outbound.submit DENIED by ${source} (${where})${verdict.reason ? `: ${verdict.reason}` : ''}`);
       return { allowed: false };

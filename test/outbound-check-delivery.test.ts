@@ -106,6 +106,8 @@ import {
 } from '../src/core/worker-pool.js';
 import { t } from '../src/i18n/index.js';
 import { OutputDeliveryJournal, outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { FinalOutputHandoffStore, type StoredFinalOutput } from '../src/services/final-output-handoff-store.js';
+import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
 import type { HookConfig } from '../src/services/hook-runner.js';
 import { __testOnly_closeSkillFeedbackStores } from '../src/services/skill-feedback-store.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
@@ -163,6 +165,20 @@ function pool(sessionReply = vi.fn(async () => 'om_sent')) {
 }
 const deliver = (ds: DaemonSession, msg: FinalOutput) => new Promise<{ owned: boolean; messageId?: string }>(resolve => {
   deliverFinalOutput(ds, msg, 't', 0, (owned, messageId) => resolve({ owned, messageId }));
+});
+const deliverV1 = (
+  ds: DaemonSession,
+  msg: FinalOutput,
+  store: FinalOutputHandoffStore,
+  record: StoredFinalOutput,
+  owned: () => boolean,
+  beforeEffect: () => void,
+) => new Promise<{ owned: boolean; messageId?: string }>(resolve => {
+  deliverFinalOutput(ds, msg, 't', 0, (owned, messageId) => resolve({ owned, messageId }), owned,
+    record.target, undefined, undefined, { omitImages: false }, {
+      record, store, suppressed: false,
+      control: { owns: () => owned() && store.owns(record.intentId, record.claim!), beforeEffect },
+    });
 });
 const sentBodies = (reply: ReturnType<typeof vi.fn>): string[] => reply.mock.calls.map(call => String(call[1]));
 
@@ -326,6 +342,224 @@ describe('outbound.submit gate on automatically forwarded text', () => {
     } finally { second.close(); }
     expect(sentBodies(reply)[0]).toContain(NOTICE);
     expect(hookCalls()).toHaveLength(1);
+  }, 20_000);
+
+  it('does not let a transport frozen before hook configuration override a later denial', async () => {
+    const msg = finalMsg();
+    const sink = { kind: 'im' as const, chatId: 'oc_chat', chatType: 'group' as const,
+      context: { target: { mode: 'thread' as const, rootMessageId: 'om_root' } } } as any;
+    const outputId = outputSnapshot('cli_test', msg as any).id;
+    const first = new OutputDeliveryJournal(dataDir, 'cli_test');
+    let alive = true;
+    pool(vi.fn(async () => { alive = false; throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }); }) as any);
+    await deliverDirect(makeDs(), msg, 't', first, sink, () => alive);
+    expect(first.readTransport(outputId, 'outbound-check')).toBeUndefined();
+    first.close();
+
+    gate(`reply({ decision: 'deny' });`);
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 60_000);
+    const second = new OutputDeliveryJournal(dataDir, 'cli_test');
+    const reply = pool();
+    const ds = makeDs();
+    try {
+      expect((await deliverDirect(ds, msg, 't', second, sink, () => true)).owned).toBe(true);
+      expect(second.readTransport(outputId, 'outbound-check')?.content).toBe(NOTICE);
+    } finally { second.close(); }
+    expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
+    expect(sentBodies(reply).join('\n')).not.toContain(SECRET);
+    expect(turnFinalText(ds, msg.turnId, dataDir)).toBe(NOTICE);
+  }, 20_000);
+
+  it('does not persist an async-only observation as an allow verdict', async () => {
+    gate(`reply({ decision: 'deny' });`, { mode: 'async' });
+    const msg = finalMsg();
+    const sink = { kind: 'im' as const, chatId: 'oc_chat', chatType: 'group' as const,
+      context: { target: { mode: 'thread' as const, rootMessageId: 'om_root' } } } as any;
+    const outputId = outputSnapshot('cli_test', msg as any).id;
+    const first = new OutputDeliveryJournal(dataDir, 'cli_test');
+    let alive = true;
+    pool(vi.fn(async () => { alive = false; throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }); }) as any);
+    await deliverDirect(makeDs(), msg, 't', first, sink, () => alive);
+    await vi.waitFor(() => expect(hookCalls()).toHaveLength(1), { timeout: 5_000 });
+    const savedAfterObserver = first.readTransport(outputId, 'outbound-check');
+    first.close();
+
+    gate(`reply({ decision: 'deny' });`, { mode: 'sync' });
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 60_000);
+    const second = new OutputDeliveryJournal(dataDir, 'cli_test');
+    const reply = pool();
+    try {
+      expect((await deliverDirect(makeDs(), msg, 't', second, sink, () => true)).owned).toBe(true);
+    } finally { second.close(); }
+    expect(savedAfterObserver).toBeUndefined();
+    expect(hookCalls()).toHaveLength(2);
+    expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
+    expect(sentBodies(reply).join('\n')).not.toContain(SECRET);
+  }, 20_000);
+
+  it('does not cache an async-only observation for an in-memory retry', async () => {
+    gate(`reply({ decision: 'deny' });`, { mode: 'async' });
+    const reply = pool(vi.fn()
+      .mockImplementationOnce(async () => {
+        gate(`reply({ decision: 'deny' });`, { mode: 'sync' });
+        throw new Error('network');
+      })
+      .mockResolvedValue('om_retry') as any);
+    expect((await deliver(makeDs(), finalMsg())).owned).toBe(true);
+    expect(hookCalls()).toHaveLength(2);
+    expect(sentBodies(reply).at(-1)).toContain(NOTICE);
+    expect(sentBodies(reply).at(-1)).not.toContain(SECRET);
+  }, 20_000);
+
+  it('rebuilds an unchecked adaptive bubble when a retry adds a denial', async () => {
+    botConfig.current = { adaptiveReplies: true };
+    const reply = pool(vi.fn()
+      .mockImplementationOnce(async () => {
+        gate(`reply({ decision: 'deny' });`);
+        throw new Error('network');
+      })
+      .mockResolvedValue('om_retry') as any);
+    expect((await deliver(makeDs(), finalMsg())).owned).toBe(true);
+    expect(sentBodies(reply)[0]).toContain(SECRET);
+    expect(sentBodies(reply)[1]).toContain(NOTICE);
+    expect(sentBodies(reply)[1]).not.toContain(SECRET);
+    expect(hookCalls()).toHaveLength(1);
+  }, 20_000);
+
+  it('does not reuse a reply file frozen before a later long replacement', async () => {
+    botConfig.current = { cliId: 'minimax' };
+    const msg = finalMsg({ content: `${SECRET}\n${'x'.repeat(31_000)}` });
+    const sink = { kind: 'im' as const, chatId: 'oc_chat', chatType: 'group' as const,
+      context: { target: { mode: 'thread' as const, rootMessageId: 'om_root' } } } as any;
+    uploadFileMock.mockImplementationOnce(async () => 'file_original');
+    const first = new OutputDeliveryJournal(dataDir, 'cli_test');
+    let alive = true;
+    pool(vi.fn(async () => { alive = false; throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }); }) as any);
+    await deliverDirect(makeDs({}, { cliId: 'minimax' }), msg, 't', first, sink, () => alive);
+    first.close();
+
+    gate(`reply({ decision: 'allow', content: 'CLEAN_REPLACEMENT\\n' + 'y'.repeat(31_000) });`);
+    uploadFileMock.mockImplementationOnce(async () => 'file_clean');
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 60_000);
+    const second = new OutputDeliveryJournal(dataDir, 'cli_test');
+    const reply = pool();
+    try {
+      expect((await deliverDirect(makeDs({}, { cliId: 'minimax' }), msg, 't', second, sink, () => true)).owned).toBe(true);
+    } finally { second.close(); }
+    expect(uploadFileMock).toHaveBeenCalledTimes(2);
+    expect(String(uploadFileMock.mock.calls[1][1].bytes)).toContain('CLEAN_REPLACEMENT');
+    expect(String(uploadFileMock.mock.calls[1][1].bytes)).not.toContain(SECRET);
+    expect(sentBodies(reply)).toEqual([expect.stringContaining('file_clean')]);
+    expect(sentBodies(reply).join('\n')).not.toContain('file_original');
+  }, 20_000);
+
+  it('keeps a denied V1 handoff verdict when the process stops before rendering', async () => {
+    gate(`reply(n === 0 ? { decision: 'deny' } : { decision: 'allow' });`);
+    const msg = finalMsg();
+    const snapshot = finalOutputSnapshot('cli_test', {
+      sessionId: msg.sessionId, turnId: msg.turnId, lastUuid: msg.lastUuid, content: msg.content,
+    });
+    const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
+    const first = new FinalOutputHandoffStore(dataDir, 'cli_test');
+    const accepted = first.accept(snapshot, target, 'ou_actor');
+    const claimed = first.claim(accepted.intentId)!;
+    let owned = true;
+    const render = vi.spyOn(first, 'freezeTransport').mockImplementation(() => {
+      owned = false;
+      throw new Error('process stopped before rendering');
+    });
+    pool();
+    const firstDone = deliverV1(makeDs(), msg, first, claimed, () => owned, () => {});
+    await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(first.read(snapshot.intentId)?.state).toBe('prepared');
+    expect(first.read(snapshot.intentId)?.transport).toBeUndefined();
+    first.close();
+
+    const second = new FinalOutputHandoffStore(dataDir, 'cli_test');
+    const prior = second.read(snapshot.intentId)!;
+    const recovered = second.claim(prior.intentId, (prior.leaseUntil ?? 0) + 1, 60_000)!;
+    const reply = pool();
+    try {
+      const outcome = await deliverV1(makeDs(), msg, second, recovered, () => true,
+        () => second.attempting(recovered.intentId, recovered.claim!));
+      expect(outcome).toEqual({ owned: true, messageId: 'om_sent' });
+      expect(hookCalls()).toHaveLength(1);
+      expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
+      expect(sentBodies(reply).join('\n')).not.toContain(SECRET);
+    } finally {
+      second.close();
+      expect(await firstDone).toEqual({ owned: false, messageId: undefined });
+    }
+  }, 20_000);
+
+  it('replaces a pre-effect unchecked V1 transport when a later retry adds a denial', async () => {
+    const msg = finalMsg();
+    const snapshot = finalOutputSnapshot('cli_test', {
+      sessionId: msg.sessionId, turnId: msg.turnId, lastUuid: msg.lastUuid, content: msg.content,
+    });
+    const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
+    const first = new FinalOutputHandoffStore(dataDir, 'cli_test');
+    const accepted = first.accept(snapshot, target, 'ou_actor');
+    const claimed = first.claim(accepted.intentId)!;
+    let owned = true;
+    const firstReply = pool();
+    const firstDone = deliverV1(makeDs(), msg, first, claimed, () => owned, () => {
+      owned = false;
+      throw new Error('process stopped before provider effect');
+    });
+    await vi.waitFor(() => expect(first.read(snapshot.intentId)?.transport).toBeDefined(), { timeout: 5_000 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(firstReply).not.toHaveBeenCalled();
+    first.close();
+
+    gate(`reply({ decision: 'deny' });`);
+    const second = new FinalOutputHandoffStore(dataDir, 'cli_test');
+    const prior = second.read(snapshot.intentId)!;
+    const recovered = second.claim(prior.intentId, (prior.leaseUntil ?? 0) + 1, 60_000)!;
+    const reply = pool();
+    try {
+      const outcome = await deliverV1(makeDs(), msg, second, recovered, () => true,
+        () => second.attempting(recovered.intentId, recovered.claim!));
+      expect(outcome).toEqual({ owned: true, messageId: 'om_sent' });
+      expect(hookCalls()).toHaveLength(1);
+      expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
+      expect(sentBodies(reply).join('\n')).not.toContain(SECRET);
+    } finally {
+      second.close();
+      expect(await firstDone).toEqual({ owned: false, messageId: undefined });
+    }
+  }, 20_000);
+
+  it('does not reuse an unchecked V1 plain-text fallback after a saved denial', async () => {
+    const msg = finalMsg();
+    const snapshot = finalOutputSnapshot('cli_test', {
+      sessionId: msg.sessionId, turnId: msg.turnId, lastUuid: msg.lastUuid, content: msg.content,
+    });
+    const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
+    const first = new FinalOutputHandoffStore(dataDir, 'cli_test');
+    const accepted = first.accept(snapshot, target, 'ou_actor');
+    const claimed = first.claim(accepted.intentId)!;
+    first.freezeTransport(snapshot.intentId, claimed.claim!, {
+      content: SECRET, msgType: 'text', providerUuid: 'uuid-unchecked-text',
+    });
+    first.close();
+
+    gate(`reply({ decision: 'deny' });`);
+    const second = new FinalOutputHandoffStore(dataDir, 'cli_test');
+    const prior = second.read(snapshot.intentId)!;
+    const recovered = second.claim(prior.intentId, (prior.leaseUntil ?? 0) + 1, 60_000)!;
+    const reply = pool();
+    try {
+      expect(await deliverV1(makeDs(), msg, second, recovered, () => true,
+        () => second.attempting(recovered.intentId, recovered.claim!))).toEqual({ owned: true, messageId: 'om_sent' });
+      expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
+      expect(sentBodies(reply).join('\n')).not.toContain(SECRET);
+      expect(second.read(snapshot.intentId)?.transport?.outboundChecked).toBe(true);
+    } finally { second.close(); }
   }, 20_000);
 
   it.each(['card', 'document comment'])('does not post a %s when the session closes while the hook is running', async kind => {
@@ -499,6 +733,133 @@ describe('outbound.submit gate on automatically forwarded text', () => {
       expect(hookCalls()[0]).toMatchObject({ outputKind: 'follow_up', turnId: 'om_follow' });
     } finally { worker.removeAllListeners(); }
   });
+
+  it('drops an older progress whose check finishes after a newer progress', async () => {
+    gate(`setTimeout(() => reply({ decision: 'allow' }), body.content === 'OLD_PROGRESS' ? 300 : 0);`);
+    botConfig.current = { followUpReply: true };
+    const reply = pool();
+    const ds = makeDs(adopted);
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    try {
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_order', answer: 'OLD_PROGRESS', replyUuid: 'old', source: 'text', progress: true });
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_order', answer: 'NEW_PROGRESS', replyUuid: 'new', source: 'text', progress: true });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(sentBodies(reply)).toEqual([expect.stringContaining('NEW_PROGRESS')]);
+      expect(sentBodies(reply).join('\n')).not.toContain('OLD_PROGRESS');
+    } finally { worker.removeAllListeners(); }
+  });
+
+  it('honours followUpReply being disabled while a progress check is running', async () => {
+    gate(`setTimeout(() => reply({ decision: 'allow' }), 300);`);
+    botConfig.current = { followUpReply: true };
+    const reply = pool();
+    const ds = makeDs(adopted);
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    try {
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_policy', answer: 'POLICY_TEXT', replyUuid: 'p1', source: 'text', progress: true });
+      await vi.waitFor(() => expect(hookCalls()).toHaveLength(1), { timeout: 5_000 });
+      botConfig.current = { followUpReply: false };
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(reply).not.toHaveBeenCalled();
+    } finally { worker.removeAllListeners(); }
+  });
+
+  it('rebuilds an unchecked Antigravity background final when a retry adds a denial', async () => {
+    botConfig.current = { cliId: 'antigravity', followUpReply: true, replyDelivery: 'send' };
+    const reply = pool(vi.fn()
+      .mockImplementationOnce(async () => {
+        gate(`reply({ decision: 'deny' });`);
+        throw new Error('network');
+      })
+      .mockResolvedValue('om_retry') as any);
+    const msg = finalMsg({ antigravityBackgroundReplyUuid: 'bg-cache' });
+    expect((await deliver(makeDs({}, { cliId: 'antigravity' }), msg)).owned).toBe(true);
+    expect(sentBodies(reply)[0]).toContain(SECRET);
+    expect(sentBodies(reply)[1]).toContain(NOTICE);
+    expect(sentBodies(reply)[1]).not.toContain(SECRET);
+    expect(hookCalls()).toHaveLength(1);
+  }, 20_000);
+
+  it('supersedes an older background preview whose check finishes after a newer one', async () => {
+    gate(`setTimeout(() => reply({ decision: 'allow' }), body.content === 'OLD_BACKGROUND' ? 400 : 0);`);
+    botConfig.current = { cliId: 'antigravity', followUpReply: true, replyDelivery: 'send' };
+    const reply = pool();
+    const ds = makeDs({}, { cliId: 'antigravity' });
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    try {
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_bg_order', answer: 'OLD_BACKGROUND', replyUuid: 'old', source: 'text', progress: true, backgroundProgress: true });
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_bg_order', answer: 'NEW_BACKGROUND', replyUuid: 'new', source: 'text', progress: true, backgroundProgress: true });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      await new Promise(resolve => setTimeout(resolve, 600));
+      expect(sentBodies(reply)).toEqual([expect.stringContaining('NEW_BACKGROUND')]);
+      expect(sentBodies(reply).join('\n')).not.toContain('OLD_BACKGROUND');
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_skipped', replyUuid: 'old' }));
+    } finally { worker.removeAllListeners(); }
+  }, 20_000);
+
+  it('supersedes a gated background preview when a newer one arrives after hooks are removed', async () => {
+    gate(`setTimeout(() => reply({ decision: 'allow' }), 400);`);
+    botConfig.current = { cliId: 'antigravity', followUpReply: true, replyDelivery: 'send' };
+    const reply = pool();
+    const ds = makeDs({}, { cliId: 'antigravity' });
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    try {
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_bg_unhook', answer: 'OLD_BACKGROUND', replyUuid: 'old', source: 'text', progress: true, backgroundProgress: true });
+      await vi.waitFor(() => expect(hookCalls()).toHaveLength(1), { timeout: 5_000 });
+      writeFileSync(join(dataDir, 'hooks.json'), '[]');
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_bg_unhook', answer: 'NEW_BACKGROUND', replyUuid: 'new', source: 'text', progress: true, backgroundProgress: true });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      await new Promise(resolve => setTimeout(resolve, 600));
+      expect(sentBodies(reply)).toEqual([expect.stringContaining('NEW_BACKGROUND')]);
+      expect(sentBodies(reply).join('\n')).not.toContain('OLD_BACKGROUND');
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_skipped', replyUuid: 'old' }));
+    } finally { worker.removeAllListeners(); }
+  }, 20_000);
+
+  it('does not retry an old background preview after a newer one posted during provider backoff', async () => {
+    gate(`reply({ decision: 'allow' });`);
+    botConfig.current = { cliId: 'antigravity', followUpReply: true, replyDelivery: 'send' };
+    const reply = pool(vi.fn()
+      .mockImplementationOnce(async () => { throw new Error('network'); })
+      .mockImplementation(async () => 'om_sent') as any);
+    const ds = makeDs({}, { cliId: 'antigravity' });
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    try {
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_bg_backoff', answer: 'OLD_BACKGROUND', replyUuid: 'old', source: 'text', progress: true, backgroundProgress: true });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_bg_backoff', answer: 'NEW_BACKGROUND', replyUuid: 'new', source: 'text', progress: true, backgroundProgress: true });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      await new Promise(resolve => setTimeout(resolve, 5_500));
+      const bodies = sentBodies(reply);
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toContain('OLD_BACKGROUND');
+      expect(bodies[1]).toContain('NEW_BACKGROUND');
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_skipped', replyUuid: 'old' }));
+    } finally { worker.removeAllListeners(); }
+  }, 20_000);
+
+  it('honours followUpReply being disabled while a background preview check is running', async () => {
+    gate(`setTimeout(() => reply({ decision: 'allow' }), 300);`);
+    botConfig.current = { cliId: 'antigravity', followUpReply: true, replyDelivery: 'send' };
+    const reply = pool();
+    const ds = makeDs({}, { cliId: 'antigravity' });
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    try {
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_bg_policy', answer: 'BG_POLICY_PROBE', replyUuid: 'bg-policy', source: 'text', progress: true, backgroundProgress: true });
+      await vi.waitFor(() => expect(hookCalls()).toHaveLength(1), { timeout: 5_000 });
+      botConfig.current = { cliId: 'antigravity', followUpReply: false, replyDelivery: 'send' };
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(reply).not.toHaveBeenCalled();
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_skipped', replyUuid: 'bg-policy' }));
+    } finally { worker.removeAllListeners(); }
+  }, 20_000);
 
   it.each(['preview', 'final'] as const)('covers an Antigravity background answer sent as a %s', async stage => {
     gate(`reply({ decision: 'allow', content: 'clean answer' });`);

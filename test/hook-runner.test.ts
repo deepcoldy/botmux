@@ -1109,6 +1109,32 @@ describe('sync gate hooks', () => {
       expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: '长'.repeat(300_000) });
     });
 
+    it('accepts a maximally JSON-escaped 8 MiB replacement intact', async () => {
+      const content = '\0'.repeat(8 * 1024 * 1024);
+      gateHooks([{ event: 'outbound.submit', mode: 'sync', timeoutMs: 14_000, onError: 'deny',
+        command: writeHook('largest.js', `
+          let raw = ''; process.stdin.on('data', d => raw += d).on('end', () => {
+            const body = JSON.parse(raw);
+            process.stdout.write(JSON.stringify({ decision: 'allow', content: body.content }));
+          });
+        `) }]);
+      const decision = await evaluateOutboundGate({ ...body, content });
+      expect(decision.allowed).toBe(true);
+      if (decision.allowed) expect(decision.content === content).toBe(true);
+    }, 20_000);
+
+    it.each([
+      ['allow', 'deny', { allowed: false }],
+      ['deny', 'allow', { allowed: true, content: 'one' }],
+    ] as const)('applies onError when a %s verdict is left in a timed-out hook', async (decision, onError, expected) => {
+      gateHooks([{ event: 'outbound.submit', mode: 'sync', timeoutMs: 100, onError,
+        command: writeHook(`timeout-${decision}.js`, `
+          console.log(JSON.stringify({ decision: ${JSON.stringify(decision)}, content: 'partial replacement' }));
+          setTimeout(() => {}, 60_000);
+        `) }]);
+      expect(await evaluateOutboundGate(body)).toEqual(expected);
+    });
+
     it('spends one time budget across all hooks', async () => {
       const hang = (name: string) => ({ event: 'outbound.submit' as const, mode: 'sync' as const, timeoutMs: 12_000,
         command: writeHook(name, `setTimeout(() => {}, 60_000);`) });
