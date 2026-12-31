@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 import { TRAEX_EMPTY_COMPOSER_HINTS, TRAEX_SPINNER_LABELS } from '../src/adapters/cli/traex-footer.js';
 import { findTraexRolloutSetByPid } from '../src/services/traex-transcript.js';
+import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
 import {
   refreshTraexTerminalSession, traexTerminalSessionIsBound, traexTerminalIdentityNeedsRefresh,
   traexEmptyComposer, traexStatusSessionId, bindTraexSessionFromCorrelatedInput,
@@ -15,6 +16,12 @@ const idle = (body = 'latest answer', input = 'Implement {feature}') => ({
   viewport: `${body}\n❯ ${input}\n▀▀▀▀▀\n  GPT-6 · ~/work · Context 79% left\n  ? for shortcuts`,
   cursor: { x: 2, y: 1 },
 });
+const pendingIdle = (body = 'latest answer', input = 'Implement {feature}') => {
+  const state = idle(body, input);
+  const viewport = state.viewport.replace('Context 79% left', 'Context pending');
+  const styled = viewport.replace(input, `\x1b[2m${input}\x1b[0m`);
+  return { ...state, viewport, cells: parseCapturedScreenRows(styled) };
+};
 const panel = (id = sid) => ({
   viewport: `────────────────\n >_ TRAE CLI (v0.216.0)\n\n Execution host: Local background server\n Directory: ~/work\n Session: ${id}\n Limits: data not available yet`,
   cursor: { x: 45, y: 6 },
@@ -97,7 +104,13 @@ describe('TRAE shared-daemon terminal identity', () => {
     await resolve(refreshTraexTerminalSession(t.pty));
     expect(await refreshTraexTerminalSession(t.pty)).toEqual({ kind: 'terminal', sessionId: sid });
     expect(t.sendText).toHaveBeenCalledTimes(1);
-    t.changeState(idle('new local turn finished')); t.changeSession(other);
+    const restored = idle('new local turn finished');
+    t.changeState(restored);
+    t.changeSession(other);
+    t.sendText.mockImplementation((text: string) => { t.changeState(idle('new local turn finished', text)); });
+    t.sendSpecialKeys.mockImplementation((key: string) => {
+      t.changeState(key === 'Enter' ? panel(other) : restored);
+    });
     expect(traexTerminalIdentityNeedsRefresh(t.pty)).toBe(true);
     expect(await resolve(refreshTraexTerminalSession(t.pty))).toMatchObject({ kind: 'terminal', sessionId: other });
     expect(traexTerminalSessionIsBound(t.pty, sid)).toBe(false);
@@ -213,15 +226,168 @@ describe('TRAE shared-daemon terminal identity', () => {
     ['left', 'Context 79% left'],
     ['used', 'Context 79% used'],
     ['unused', 'Context 100% unused'],
+    ['pending', 'Context pending'],
+    ['pending before a later cwd cell', 'Context pending · /tmp/elsewhere'],
     ['em-dash', 'Context —'],
     ['en-dash', 'Context –'],
     ['hyphen', 'Context -'],
   ])('recognizes the %s context cell in the cursor-verified empty composer', (_label, cell) => {
+    const viewport = `latest answer\n❯ Implement {feature}\n▀▀▀▀▀\n  GPT-6 · ~/work · ${cell}\n  ? for shortcuts`;
     const state = {
-      viewport: `latest answer\n❯ Implement {feature}\n▀▀▀▀▀\n  GPT-6 · ~/work · ${cell}\n  ? for shortcuts`,
+      viewport,
       cursor: { x: 2, y: 1 },
+      ...(cell.startsWith('Context pending') ? {
+        cells: parseCapturedScreenRows(viewport.replace('Implement {feature}', '\x1b[2mImplement {feature}\x1b[0m')),
+      } : {}),
     };
     expect(traexEmptyComposer(state)).toBe(true);
+  });
+
+  it('fails closed for a non-empty pending hint without style evidence', () => {
+    const { cells: _cells, ...state } = pendingIdle();
+    expect(traexEmptyComposer(state)).toBe(false);
+  });
+
+  it('lazily captures pending cells and binds only after the identical composer returns', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const withoutCells = (body = 'latest answer', input = 'Implement {feature}') => {
+      const { cells: _cells, ...state } = pendingIdle(body, input);
+      return state;
+    };
+    const { cells } = pendingIdle();
+    const t = terminal();
+    t.changeState(withoutCells());
+    const captureViewportCells = vi.fn(() => cells);
+    Object.assign(t.pty, { captureViewportCells });
+    t.sendText.mockImplementation((text: string) => { t.changeState(withoutCells('latest answer', text)); });
+    t.sendSpecialKeys.mockImplementation((key: string) => {
+      t.changeState(key === 'Enter' ? panel() : withoutCells());
+    });
+    expect(await resolve(refreshTraexTerminalSession(t.pty))).toEqual({ kind: 'terminal', sessionId: sid, inputReleased: true });
+    expect(captureViewportCells).toHaveBeenCalled();
+    expect(traexTerminalInputBlocked(t.pty)).toBe(false);
+
+    const ordinary = terminal();
+    const ordinaryCells = vi.fn(() => null);
+    Object.assign(ordinary.pty, { captureViewportCells: ordinaryCells });
+    expect(await resolve(refreshTraexTerminalSession(ordinary.pty))).toEqual({ kind: 'terminal', sessionId: sid, inputReleased: true });
+    expect(ordinaryCells).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the complete input state before the first query write', async () => {
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const initial = pendingIdle();
+    const accepted = {
+      ...initial,
+      cursor: { x: 2 + 'Implement {feature}'.length, y: 1 },
+      cells: parseCapturedScreenRows(initial.viewport),
+    };
+    const t = terminal();
+    let reads = 0;
+    t.pty.captureInputState = vi.fn(() => reads++ === 0 ? initial : accepted);
+    expect(await refreshTraexTerminalSession(t.pty)).toEqual({ kind: 'unavailable' });
+    expect(t.sendText).not.toHaveBeenCalled();
+    expect(t.sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not release an unconfirmed write on the unchanged pre-write frame', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const initial = pendingIdle();
+    const t = terminal();
+    t.changeState(initial);
+    t.sendText.mockImplementation(() => false as never);
+    expect(await refreshTraexTerminalSession(t.pty)).toEqual({ kind: 'unavailable' });
+    expect(traexTerminalInputBlocked(t.pty)).toBe(true);
+    setTimeout(() => { t.changeState(pendingIdle('latest answer', '/status')); }, 100);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(traexTerminalInputBlocked(t.pty)).toBe(true);
+    t.changeState(initial);
+    expect(traexTerminalInputBlocked(t.pty)).toBe(false);
+  });
+
+  it('never binds the old panel identity to a different initialized composer', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const initial = pendingIdle();
+    const t = terminal();
+    t.changeState(initial);
+    t.sendText.mockImplementation((text: string) => { t.changeState(pendingIdle('latest answer', text)); });
+    t.sendSpecialKeys.mockImplementation((key: string) => {
+      if (key === 'Enter') {
+        t.changeState(panel());
+        return;
+      }
+      t.changeState({ viewport: 'redrawing', cursor: { x: 0, y: 0 } });
+      setTimeout(() => { t.changeState(pendingIdle('session B')); }, 200);
+    });
+    expect(await resolve(refreshTraexTerminalSession(t.pty))).toEqual({ kind: 'unavailable' });
+    expect(traexTerminalSessionIsBound(t.pty, sid)).toBe(false);
+    expect(traexTerminalInputBlocked(t.pty)).toBe(true);
+    expect(traexTerminalIdentityNeedsRefresh(t.pty)).toBe(true);
+  });
+
+  it.each([
+    ['Resuming session', pendingIdle('Resuming session…')],
+    ['sign-in', pendingIdle('Sign in to TraeCode CLI')],
+    ['loading model', (() => {
+      const state = pendingIdle();
+      return { ...state, viewport: state.viewport.replace('GPT-6', 'loading') };
+    })()],
+    ['live activity', pendingIdle('◆ Working… (2s • esc to interrupt)')],
+  ])('does not start a native status query on a %s pending surface', async (_name, state) => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const t = terminal();
+    t.changeState(state);
+    expect(await resolve(refreshTraexTerminalSession(t.pty))).toEqual({ kind: 'unavailable' });
+    expect(t.sendText).not.toHaveBeenCalled();
+    expect(t.sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'Resuming session…',
+    'Sign in to TraeCode CLI',
+    '◆ Working… (2s • esc to interrupt)',
+  ])('does not press Enter when %s appears after the query was written', async body => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const t = terminal();
+    t.changeState(pendingIdle());
+    t.sendText.mockImplementation((text: string) => { t.changeState(pendingIdle(body, text)); });
+    expect(await resolve(refreshTraexTerminalSession(t.pty))).toEqual({ kind: 'unavailable' });
+    expect(t.sendText).toHaveBeenCalledExactlyOnceWith('/status');
+    expect(t.sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('rejects trailing prose in the pending cell again before pressing Enter', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const t = terminal();
+    t.changeState(pendingIdle());
+    t.sendText.mockImplementation((text: string) => {
+      const state = pendingIdle('latest answer', text);
+      t.changeState({ ...state, viewport: state.viewport.replace('Context pending', 'Context pending extra') });
+    });
+    expect(await resolve(refreshTraexTerminalSession(t.pty))).toEqual({ kind: 'unavailable' });
+    expect(t.sendText).toHaveBeenCalledExactlyOnceWith('/status');
+    expect(t.sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not release the uncertain-query lock when the panel closes onto a Resuming surface', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const t = terminal();
+    t.changeState(pendingIdle());
+    t.sendText.mockImplementation((text: string) => { t.changeState(pendingIdle('latest answer', text)); });
+    t.sendSpecialKeys.mockImplementation((key: string) => {
+      t.changeState(key === 'Enter' ? panel() : pendingIdle('Resuming session…'));
+    });
+    expect(await resolve(refreshTraexTerminalSession(t.pty))).toEqual({ kind: 'unavailable' });
+    expect(t.sendSpecialKeys.mock.calls).toEqual([['Enter'], ['Escape']]);
+    expect(traexTerminalSessionIsBound(t.pty, sid)).toBe(false);
+    expect(traexTerminalInputBlocked(t.pty)).toBe(true);
   });
 
   it('keeps a real draft blocked when the footer uses unused', async () => {
@@ -276,6 +442,8 @@ describe('TRAE shared-daemon terminal identity', () => {
     // to the marker (a doubled dash is a malformed cell, not the marker).
     for (const cell of [
       'Context 100% unusedx', 'Context 79% leftish', 'Context 0% usedx',
+      'Context pendingx', 'Context Pending', 'Context pending extra', 'Context pending，', 'Context pending额外',
+      '额外Context pending', 'xContext pending', 'ordinary Context pending',
       'Context —foo', 'Context -bar', 'Context –x',
       'Context --', 'Context ——', 'Context ——foo', 'Context —–', 'Context –-', 'Context -—',
     ]) {
@@ -299,6 +467,9 @@ describe('TRAE shared-daemon terminal identity', () => {
     // the pre-usage empty-session shape and must still drive /status + Enter.
     const ok = terminal();
     ok.changeState(stateFor('Context —'));
+    ok.sendSpecialKeys.mockImplementation((key: string) => {
+      ok.changeState(key === 'Enter' ? panel() : stateFor('Context —'));
+    });
     const okRequest = refreshTraexTerminalSession(ok.pty);
     expect(await resolve(okRequest)).toEqual({ kind: 'terminal', sessionId: sid, inputReleased: true });
     expect(ok.sendText).toHaveBeenCalledExactlyOnceWith('/status');

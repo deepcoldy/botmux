@@ -5,6 +5,7 @@ import type { DebugModelCapabilities } from './model-catalog-json.js';
 import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/codex-transcript.js';
 import type { BackendType } from '../backend/types.js';
 import type { ProgramStatusEvent } from '../../utils/idle-detector.js';
+import type { ScreenRow } from '../../utils/terminal-cells.js';
 
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
@@ -63,6 +64,9 @@ export interface PtyHandle {
     viewport: string;
     cursor: { x: number; y: number };
   } | null;
+  /** Optional style-bearing cells. Terminal identity probes fetch these only
+   * for the ambiguous pending-placeholder state, not on every capture. */
+  captureViewportCells?(): readonly ScreenRow[] | null;
   /**
    * An explicitly selected remote Codex App Server thread. When set, Codex
    * history-submit verification accepts only this session id instead of
@@ -1637,7 +1641,13 @@ export interface CliAdapter {
    *  classified. Undefined keeps the historical bounded fail-open for
    *  CLIs/backends without this capability. */
   sessionRenameSurface?(
-    evidence: { viewport: string; cursor?: { x: number; y: number } },
+    evidence: {
+      viewport: string;
+      cursor?: { x: number; y: number };
+      /** Optional style-bearing cells, captured lazily by the worker only after
+       * the plain surface looks settled and the adapter can use the evidence. */
+      cells?: readonly ScreenRow[] | null;
+    },
     command: string,
   ): SessionRenameSurface;
 

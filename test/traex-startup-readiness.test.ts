@@ -417,6 +417,7 @@ const NARROW_INITIALIZED_COMPOSER = [
 describe('TraeX initialized composer', () => {
   it.each([
     ['fresh context', INITIALIZED_COMPOSER, true],
+    ['resumed session pending meter', INITIALIZED_COMPOSER.map(row => row.replace('Context —', 'Context pending')), true],
     ['Auto Mode footer', INITIALIZED_COMPOSER.map(row => row.replace('☢ Full Access', '▧ Auto Mode')), true],
     ['Workspace Edit footer', INITIALIZED_COMPOSER.map(row => row.replace('☢ Full Access', '▧ Workspace Edit')), true],
     ['model still loading', INITIALIZED_COMPOSER.map(row => row.replace('GPT-6-Astra xhigh', 'loading')), false],
