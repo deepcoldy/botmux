@@ -7425,7 +7425,8 @@ function startIngressGapTracker(input: {
     logger.info(
       `[ingress-gap:${larkAppId}] backfill start since=${new Date(window.since).toISOString()} `
       + `until=${new Date(window.until).toISOString()} outageFrom=${new Date(window.outageFrom).toISOString()}`
-      + (window.capped ? ' capped=24h' : '') + (window.startup ? ' startup' : ''),
+      + (window.narrowed ? ' capped=narrowed-15m' : window.capped ? ' capped=24h' : '')
+      + (window.startup ? ' startup' : ''),
     );
     void (async () => {
       try {

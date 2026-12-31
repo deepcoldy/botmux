@@ -3137,11 +3137,15 @@ describe('补收窗口阈值边界', () => {
     expect(planIngressGapWindow(now - INGRESS_GAP_THRESHOLD_MS - 1, now)).toBeDefined();
   });
 
-  it('仅对超时和扫描上限错误判定为窗口溢出错误', () => {
+  it('仅对历史扫描的超时和扫描上限错误判定为窗口溢出错误', () => {
     expect(isIngressGapWindowOverflowError(new Error('primary ingress recovery timed out after 120000ms'))).toBe(true);
+    expect(isIngressGapWindowOverflowError(new Error('1 of 1 chat(s) failed: oc_demo: primary ingress recover chat oc_demo timed out after 15000ms'))).toBe(true);
     expect(isIngressGapWindowOverflowError(new Error('history scan limit reached in 1 chat(s): oc_demo; oldest messages remain unscanned'))).toBe(true);
     expect(isIngressGapWindowOverflowError(new Error('network ECONNRESET'))).toBe(false);
     expect(isIngressGapWindowOverflowError(new Error('known p2p chats unavailable'))).toBe(false);
+    // 列群、消息详情等其他阶段的超时与窗口宽度无关，不能触发缩窄。
+    expect(isIngressGapWindowOverflowError(new Error('ingress gap list chats timed out after 120000ms'))).toBe(false);
+    expect(isIngressGapWindowOverflowError(new Error('primary ingress hydrate message om_demo timed out after 15000ms'))).toBe(false);
   });
 
   it('连续超时或扫描上限后自动将超宽窗口缩窄到最近 15 分钟，已不大于 15 分钟时不重复缩窄', () => {
@@ -3152,6 +3156,7 @@ describe('补收窗口阈值边界', () => {
     expect(narrowed!.since).toBe(now - INGRESS_GAP_NARROW_WINDOW_MS);
     expect(narrowed!.outageFrom).toBe(now - INGRESS_GAP_NARROW_WINDOW_MS);
     expect(narrowed!.capped).toBe(true);
+    expect(narrowed!.narrowed).toBe(true);
     expect(narrowIngressGapWindowOnFailure(narrowed!, now)).toBeUndefined();
   });
 
@@ -3210,5 +3215,90 @@ describe('补收窗口阈值边界', () => {
     await drain();
     // 普通网络错误不应把 2 小时断线起点缩窄到最近 15 分钟
     expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+  });
+
+  it('列群阶段连续超时与窗口宽度无关，不触发缩窄', async () => {
+    const bot = newBot();
+    const chatId = 'oc_list_timeout';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    lifecycle(bot).onReconnecting(disconnectAt);
+    // 列群（/im/v1/chats 翻页）看门狗超时，错误标签不含扫描阶段名。
+    const originalChats = net.chats;
+    net.chats = { get: () => { throw new Error('ingress gap list chats timed out after 120000ms'); } } as any;
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    await drain();
+    for (let i = 0; i < 3; i += 1) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await drain();
+    }
+    net.chats = originalChats;
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+  });
+
+  it('两次扫描超时后遇到普通网络错误会重置连续计数，再连续 3 次超时才缩窄', async () => {
+    const bot = newBot();
+    const chatId = 'oc_mixed_reset';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    lifecycle(bot).onReconnecting(disconnectAt);
+    const overflow = new Error('primary ingress recovery timed out after 120000ms');
+    const transient = new Error('network ECONNRESET');
+    net.historyFailure.set(chatId, overflow);
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    await drain(); // 第 1 次超时：计数 1
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 第 2 次超时：计数 2
+    net.historyFailure.set(chatId, transient);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 普通网络错误：计数重置
+    net.historyFailure.set(chatId, overflow);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 1
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 2，尚未缩窄
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 3，触发缩窄
+    expect(checkpoint(bot).outageFrom).toBeGreaterThanOrEqual(Date.now() - INGRESS_GAP_NARROW_WINDOW_MS - 10_000);
+  });
+
+  it('补收重试期间连接再次断开会重置连续失败计数，新一段断线重新计 3 次', async () => {
+    const bot = newBot();
+    const chatId = 'oc_flap_reset';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    lifecycle(bot).onReconnecting(disconnectAt);
+    net.historyFailure.set(chatId, new Error('primary ingress recovery timed out after 120000ms'));
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    await drain(); // 计数 1
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 2
+
+    // 重试期间连接再次断开又恢复：这是新的一段，旧计数不应延续。
+    const flapAt = reconnectAt + 2 * 60_000;
+    vi.setSystemTime(flapAt);
+    lifecycle(bot).onReconnecting(flapAt);
+    lifecycle(bot).onReconnected();
+    await drain(); // 新一段计数 1
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 2
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 3，才缩窄
+    expect(checkpoint(bot).outageFrom).toBeGreaterThanOrEqual(Date.now() - INGRESS_GAP_NARROW_WINDOW_MS - 10_000);
   });
 });

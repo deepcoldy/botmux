@@ -48,6 +48,8 @@ export interface IngressGapWindow {
   legacyEvidenceIncomplete?: boolean;
   /** 断点早于 24 小时上限，`since` 之前的消息没有扫。 */
   capped: boolean;
+  /** 连续扫描失败后把窗口缩窄到最近一段，`since` 之前的消息主动放弃。 */
+  narrowed?: true;
   /** 进程启动后的第一遍补收：停机再短也扫。 */
   startup?: true;
 }
@@ -217,7 +219,12 @@ export const INGRESS_GAP_NARROW_WINDOW_MS = 15 * 60_000;
 
 export function isIngressGapWindowOverflowError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '');
-  return /timed out after \d+ms/i.test(message) || /history scan limit reached/i.test(message);
+  if (/history scan limit reached/i.test(message)) return true;
+  // 只认历史扫描本身的超时：整遍看门狗（primary ingress recovery）或单群分页
+  // （primary ingress recover chat <id>）。列群、消息详情等其他阶段的超时与窗口
+  // 宽度无关，不能据此缩窄并永久放弃更早的缺口。
+  return /primary ingress recovery timed out after \d+ms/i.test(message)
+    || /primary ingress recover chat \S+ timed out after \d+ms/i.test(message);
 }
 
 /**
@@ -237,6 +244,7 @@ export function narrowIngressGapWindowOnFailure(
     until: Math.max(window.until, now),
     outageFrom: Math.max(window.outageFrom, floor),
     capped: true,
+    narrowed: true,
   };
 }
 
