@@ -8,6 +8,8 @@ export const state = {
   /** 第 N 次 list 调用返回的 data 不带 items（但仍给 page_token） */
   itemsMissingAtListCall: 0,
   listCalls: [] as Array<Record<string, unknown>>,
+  reactionPages: [] as any[],
+  reactionCalls: [] as Array<Record<string, unknown>>,
 };
 
 export const ROOT = 'om_root';
@@ -19,6 +21,12 @@ export class MockClient {
         code: 0,
         data: { items: [{ message_id: ROOT, thread_id: state.threadIdResolvable ? 'omt_x' : undefined }] },
       };
+    }
+    if (/\/open-apis\/im\/v1\/messages\/[^/]+\/reactions$/.test(url)) {
+      state.reactionCalls.push({ ...params });
+      const page = state.reactionPages[state.reactionCalls.length - 1];
+      if (!page) throw new Error('unexpected reaction page in mock');
+      return page;
     }
     if (url === '/open-apis/im/v1/messages') {
       state.listCalls.push({ ...params });
