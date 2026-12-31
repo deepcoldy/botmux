@@ -2361,32 +2361,19 @@ export async function openThreadForMessage(
   await scrollThreadToBottom(agent);
 }
 
-/**
- * Assert a topic opened by the native message-toolbar fallback is rendered in
- * the wide main content area. `openNativeTopicForMessage` only proves that a
- * 「话题」 panel exists; it can be a narrow sidebar, while the Codex
- * scroll/response waits below operate on the wide area and silently target the
- * background conversation otherwise. Reuse the same geometry clause as
- * `openThreadForMessage`'s postcondition, without requiring bot content that
- * may still be rendering immediately after send.
- */
-export async function confirmTopicInMainArea(
-  agent: PlaywrightAgent,
-  tag: string,
-  timeoutMs = 35_000,
-): Promise<void> {
-  await agent.aiWaitFor(
-    `页面右侧主内容区（宽版，占据页面大部分空间，不是中间那一条窄的话题列表或侧栏）已经打开正文以"${tag}"开头的测试话题，` +
-      '宽版区域内可见这条我刚发出的消息；如果只有窄侧栏或话题面板，不算已打开',
-    { timeoutMs, checkIntervalMs: 2_000 },
-  );
+/** The area used by Codex helpers; native fallback may open only a side panel. */
+function codexTopicArea(allowNativePanel: boolean): string {
+  return allowNativePanel
+    ? '当前正在显示的测试话题（可能在宽版主内容区，也可能在右侧窄话题面板；若窄面板已打开，必须操作该面板，不要操作背景会话）'
+    : '主内容区正在显示的测试话题';
 }
 
 export async function clickDirectStartIfPresent(
   agent: PlaywrightAgent,
   page?: Page,
-  opts?: { expectMs?: number },
+  opts?: { expectMs?: number; allowNativePanel?: boolean },
 ): Promise<void> {
+  const topicArea = codexTopicArea(opts?.allowNativePanel ?? false);
   if (page) await revealNewMessages(page);
   if (page && opts?.expectMs) {
     // The bot always posts a repo card first (Codex): wait for it rather than
@@ -2424,12 +2411,12 @@ export async function clickDirectStartIfPresent(
   // The "项目仓库管理" card may take a moment to load. Try twice with scrolling.
   for (let attempt = 0; attempt < 2; attempt++) {
     const hasSkipButton = await agent.aiBoolean(
-      '主内容区正在显示的测试话题中可以看到"直接开启会话"或"▶️ 直接开启会话"按钮',
+      `${topicArea}中可以看到"直接开启会话"或"▶️ 直接开启会话"按钮`,
     );
     if (hasSkipButton) {
       try {
         await agent.aiAct(
-          '点击主内容区正在显示的测试话题中的"直接开启会话"按钮（可能带有▶️图标）',
+          `点击${topicArea}中的"直接开启会话"按钮（可能带有▶️图标）`,
         );
       } catch {
         // This button is optional and can disappear if the session has already
@@ -2438,7 +2425,7 @@ export async function clickDirectStartIfPresent(
       break;
     }
     if (attempt === 0) {
-      await scrollThreadToBottom(agent);
+      await scrollThreadToBottom(agent, { allowNativePanel: opts?.allowNativePanel });
     }
   }
 }
@@ -2647,11 +2634,12 @@ export async function assertActualBotTextReply(
 
 export async function waitForCodexSideResponse(
   agent: PlaywrightAgent,
-  opts?: { marker?: string; timeoutMs?: number },
+  opts?: { marker?: string; timeoutMs?: number; allowNativePanel?: boolean },
 ): Promise<void> {
+  const topicArea = codexTopicArea(opts?.allowNativePanel ?? false);
   if (opts?.marker) {
     await agent.aiWaitFor(
-      `主内容区正在显示的测试话题里出现一条来自 Codex 或机器人的独立文本气泡（不是流式卡片、不是仓库选择卡、绝对不是用户自己发出的提问消息），` +
+      `${topicArea}里出现一条来自 Codex 或机器人的独立文本气泡（不是流式卡片、不是仓库选择卡、绝对不是用户自己发出的提问消息），` +
         `气泡正文中必须同时包含"【MOCK-REPLY】"和"${opts.marker}"（"【MOCK-REPLY】"是模型回复专用的固定前缀，用户提问中绝无此标记），` +
         '不要把流式卡片标题或用户提问误认为回复',
       { timeoutMs: opts?.timeoutMs ?? 180_000, checkIntervalMs: 5_000 },
@@ -2659,7 +2647,7 @@ export async function waitForCodexSideResponse(
     return;
   }
   await agent.aiWaitFor(
-    '主内容区正在显示的测试话题中，当前测试话题已经收到 Codex 侧响应：' +
+    `${topicArea}中，当前测试话题已经收到 Codex 侧响应：` +
       '要么来自 Codex 的独立文本气泡回复，' +
       '要么来自 Codex 的回复或流式卡片正文明确包含 usage limit、rate limit、Approaching rate limits、Switch to gpt-5.4-mini 或 lower credit usage 这类额度/限流/模型切换提示；' +
       '同时当前测试话题中没有出现"没能确认提交"或"可能卡在输入框里"的 botmux 提交失败警告',
@@ -3261,10 +3249,12 @@ export async function expectNoReplyLine(page: Page, line: string, waitMs = 45_00
  */
 export async function scrollThreadToBottom(
   agent: PlaywrightAgent,
+  opts?: { allowNativePanel?: boolean },
 ): Promise<void> {
-  await agent.aiAct(
-    '滚动主内容区（页面右侧大块、宽版非窄侧栏）当前正在显示的测试话题到底部，显示最新回复和回复输入框',
-  );
+  const topicArea = opts?.allowNativePanel
+    ? '当前正在显示的测试话题（宽版主内容区或右侧窄话题面板；如果窄面板已打开，滚动窄面板本身，绝不滚动背景会话）'
+    : '主内容区（页面右侧大块、宽版非窄侧栏）当前正在显示的测试话题';
+  await agent.aiAct(`滚动${topicArea}到底部，显示最新回复和回复输入框`);
 }
 
 /**

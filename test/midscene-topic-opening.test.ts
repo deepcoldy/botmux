@@ -1,7 +1,7 @@
 // Must be the first import: this file mocks node:fs, so it runs inside the
 // data-dir fence (same requirement as midscene-factory-teardown-budget.test.ts).
 import './helpers/require-fenced-data-dir.js';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./e2e-browser/helpers.js', async (original) => ({
   ...(await original<typeof import('./e2e-browser/helpers.js')>()),
@@ -10,63 +10,95 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
 }));
 
 import { openTopicWithNativeFallback } from './e2e-browser/topic-opening.js';
+import { runScenarioStage, runWithScenarioLifecycle, scenarioSignal } from './e2e-browser/scenario-lifecycle.js';
 import * as helperMocks from './e2e-browser/helpers.js';
 
 const msg = 'e2e-codex-marker-1798717459397 请在最终回复中原样包含 CODEX_E2E_MARKER_x';
+const recoverableListError = () => new Error(
+  'openThreadForMessage: couldn\'t find topic entry containing "e2e-codex-marker-1798717459397" within 120000ms',
+);
 
-function agentWithWait() {
-  const aiWaitFor = vi.fn(async () => undefined);
-  return { agent: { aiWaitFor } as any, aiWaitFor };
-}
+beforeEach(() => {
+  vi.mocked(helperMocks.openThreadForMessage).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.openNativeTopicForMessage).mockReset().mockResolvedValue(undefined);
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
 
-describe('openTopicWithNativeFallback wide-area postcondition', () => {
-  beforeEach(() => {
-    vi.mocked(helperMocks.openThreadForMessage).mockReset().mockResolvedValue(undefined);
-    vi.mocked(helperMocks.openNativeTopicForMessage).mockReset().mockResolvedValue(undefined);
+describe('openTopicWithNativeFallback routes and failure boundary', () => {
+  it('returns the list route without native work after a successful list open', async () => {
+    await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).resolves.toBe('list');
+    expect(helperMocks.openNativeTopicForMessage).not.toHaveBeenCalled();
   });
 
-  it('confirms the wide main area after the native fallback opens', async () => {
-    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(new Error('topic entry missing'));
-    const { agent, aiWaitFor } = agentWithWait();
+  it('returns the native route after an explicit topic-open list failure', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(recoverableListError());
 
-    await openTopicWithNativeFallback(agent, {} as any, msg);
-
+    await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).resolves.toBe('native');
     expect(helperMocks.openNativeTopicForMessage).toHaveBeenCalledOnce();
-    expect(aiWaitFor).toHaveBeenCalledOnce();
-    const prompt = String(aiWaitFor.mock.calls[0][0]);
-    expect(prompt).toContain('宽版');
-    expect(prompt).toContain('e2e-codex-marker-1798717459397');
   });
 
-  it('surfaces the wide-area confirmation failure instead of proceeding on a narrow panel', async () => {
-    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(new Error('list missing'));
-    const aiWaitFor = vi.fn(async () => {
-      throw new Error('narrow sidebar only');
-    });
+  it('lets an injected native opener own its panel semantics', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(recoverableListError());
+    const openNative = vi.fn(async () => {});
 
     await expect(
-      openTopicWithNativeFallback({ aiWaitFor } as any, {} as any, msg),
-    ).rejects.toBeInstanceOf(AggregateError);
-  });
-
-  it('does not invoke native or the confirmation after a successful list open', async () => {
-    const { agent, aiWaitFor } = agentWithWait();
-
-    await openTopicWithNativeFallback(agent, {} as any, msg);
-
-    expect(helperMocks.openNativeTopicForMessage).not.toHaveBeenCalled();
-    expect(aiWaitFor).not.toHaveBeenCalled();
-  });
-
-  it('lets an injected openNative own the postcondition', async () => {
-    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(new Error('list missing'));
-    const openNative = vi.fn(async () => {});
-    const { agent, aiWaitFor } = agentWithWait();
-
-    await openTopicWithNativeFallback(agent, {} as any, msg, { openNative });
-
+      openTopicWithNativeFallback({} as any, {} as any, msg, { openNative }),
+    ).resolves.toBe('native');
     expect(openNative).toHaveBeenCalledOnce();
     expect(helperMocks.openNativeTopicForMessage).not.toHaveBeenCalled();
-    expect(aiWaitFor).not.toHaveBeenCalled();
+  });
+
+  it('keeps both failures when the native open also fails', async () => {
+    const listError = recoverableListError();
+    const nativeError = new Error('root toolbar missing');
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(listError);
+    vi.mocked(helperMocks.openNativeTopicForMessage).mockRejectedValue(nativeError);
+
+    const result = await openTopicWithNativeFallback({} as any, {} as any, msg)
+      .then(() => null, (error: unknown) => error);
+    expect(result).toBeInstanceOf(AggregateError);
+    expect((result as AggregateError).errors).toEqual([listError, nativeError]);
+  });
+
+  it('rethrows an unexpected list failure without starting native work', async () => {
+    const error = new Error('Midscene model service unavailable');
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(error);
+
+    await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).rejects.toBe(error);
+    expect(helperMocks.openNativeTopicForMessage).not.toHaveBeenCalled();
+  });
+
+  it('rethrows navigation and closed-target failures without starting native work', async () => {
+    const cases = [
+      new helperMocks.MessengerNavigationError('Messenger login redirect', { contextDiscarded: true }),
+      new Error('Target page, context or browser has been closed'),
+    ];
+    for (const error of cases) {
+      vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(error);
+      await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).rejects.toBe(error);
+    }
+    expect(helperMocks.openNativeTopicForMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not start native work after the scenario stage aborts', async () => {
+    vi.useFakeTimers();
+    const openFromList = () => new Promise<void>((_resolve, reject) => {
+      const signal = scenarioSignal()!;
+      signal.addEventListener('abort', () => reject(recoverableListError()), { once: true });
+    });
+    const openNative = vi.fn(async () => {});
+
+    const outcome = runWithScenarioLifecycle(undefined, () =>
+      runScenarioStage('topic-open-test', 1_000, () =>
+        openTopicWithNativeFallback({} as any, {} as any, msg, { openFromList, openNative }),
+      ),
+    ).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    const result = await outcome;
+
+    expect(result.ok).toBe(false);
+    expect(openNative).not.toHaveBeenCalled();
   });
 });

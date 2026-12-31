@@ -36,14 +36,15 @@ export function registerMidsceneSuites(): void {
       const msg = `${testMessage('codex-marker', { plain: true })} 请在最终回复中原样包含 ${marker}`;
 
       await sendMessage(agent, msg, page);
-      await openTopicWithNativeFallback(agent, page, msg);
-      await clickDirectStartIfPresent(agent, page, { expectMs: 90_000 });
+      const topicRoute = await openTopicWithNativeFallback(agent, page, msg);
+      const allowNativePanel = topicRoute === 'native';
+      await clickDirectStartIfPresent(agent, page, { expectMs: 90_000, allowNativePanel });
 
-      await scrollThreadToBottom(agent);
-      await waitForCodexSideResponse(agent, { marker, timeoutMs: 180_000 });
+      await scrollThreadToBottom(agent, { allowNativePanel });
+      await waitForCodexSideResponse(agent, { marker, timeoutMs: 180_000, allowNativePanel });
       // List open can spend its full 120s before the native fallback, whose
-      // own retry/confirm budget plus direct-start (90s) and reply (180s) waits
-      // can exceed the old 420s ceiling. Match the factory Codex case budget.
+      // own retry budget plus direct-start (90s) and reply (180s) waits can
+      // exceed the old 420s ceiling. Match the factory Codex case budget.
     }, 600_000);
   });
 }

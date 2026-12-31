@@ -98,10 +98,11 @@ export function createBotTest(botName: BotName, opts?: BotTestOptions): void {
         const marker = `CODEX_E2E_MARKER_${Date.now()}`;
         const msg = `${testMessage('codex-marker', { plain: true })} 请在最终回复中原样包含 ${marker}`;
         await sendMessage(agent, msg, page);
-        await openTopicWithNativeFallback(agent, page, msg);
-        await clickDirectStartIfPresent(agent, page, { expectMs: 90_000 });
-        await scrollThreadToBottom(agent);
-        await waitForCodexSideResponse(agent, { marker, timeoutMs: 180_000 });
+        const topicRoute = await openTopicWithNativeFallback(agent, page, msg);
+        const allowNativePanel = topicRoute === 'native';
+        await clickDirectStartIfPresent(agent, page, { expectMs: 90_000, allowNativePanel });
+        await scrollThreadToBottom(agent, { allowNativePanel });
+        await waitForCodexSideResponse(agent, { marker, timeoutMs: 180_000, allowNativePanel });
         return;
       }
 

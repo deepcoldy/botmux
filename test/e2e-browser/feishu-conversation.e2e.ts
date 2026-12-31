@@ -23,6 +23,7 @@ import {
   sendMessage,
   typeThreadReply,
   openChat,
+  openNativeTopicForMessage,
   waitForReplyLine,
   reopenTopic,
   recordTextEvidence,
@@ -61,7 +62,10 @@ export async function openTopicForConversation(
   msg: string,
   ops: { openFromList?: () => Promise<void>; openNative?: () => Promise<void> } = {},
 ): Promise<void> {
-  return openTopicWithNativeFallback(agent, page, msg, ops);
+  // Conversation already supports a narrow native panel. Keep that production
+  // default explicit; the route returned by the shared opener is Codex-only.
+  const openNative = ops.openNative ?? (() => openNativeTopicForMessage(agent, page, msg));
+  await openTopicWithNativeFallback(agent, page, msg, { ...ops, openNative });
 }
 
 /**
