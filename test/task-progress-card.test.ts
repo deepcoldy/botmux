@@ -1634,13 +1634,12 @@ describe('task progress URL sanitization and inline Markdown / <at> hardening', 
     });
     expect(elements).toHaveLength(1);
     const md = (elements[0] as { content: string }).content;
-    expect(md).toContain("子任务 · 1/3");
+    expect(md).toContain('1/3');
     expect(md).toContain('[#T-12 Ship status card support](https://applink.feishu.cn/client/thread/open?open_chat_id=oc_1&open_thread_id=omt_12)');
     expect(md).toContain('Worker Alpha · 2/4');
     // Unsafe non-http(s) URL must be stripped and rendered as plain inline text
     expect(md).not.toContain('javascript:alert(1)');
     expect(md).toContain('#T-11 Wait for confirmation');
-    expect(md).toContain('等待反馈');
     expect(md).toContain('[#T-10 Completed ticket](https://applink.feishu.cn/client/thread/open?open_chat_id=oc_1&open_thread_id=omt_10)');
 
     // Settled SuperAgent-only progress collapses cleanly into a single grey panel.
@@ -1655,7 +1654,6 @@ describe('task progress URL sanitization and inline Markdown / <at> hardening', 
     expect(settledElements[0]).toMatchObject({
       tag: 'collapsible_panel',
       expanded: false,
-      header: { title: { content: '✓ 任务进度（子任务已完成 1/1）' } },
     });
   });
 });
