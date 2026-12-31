@@ -807,6 +807,53 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(count()).toEqual(['1']);
   });
 
+  it.each(['1002384756', 'ou_actor'])('does not count a peer add during my POST as confirmation (%s)', async id => {
+    stubBrowserWindow();
+    const post = Promise.withResolvers<Response>();
+    const send = vi.fn((_url: string, _options: RequestInit) => post.promise);
+    vi.stubGlobal('fetch', send);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id, name: 'Actor' },
+    };
+    const render = (count: number) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-peer', messageId: 'om_peer', bridge,
+      reactions: [{ emojiType: 'DONE', count, operators: ['ou_first', 'ou_peer'].slice(0, count).map(id => ({ id, type: 'user' })) }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(1)); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+    await act(async () => { pill().props.onClick(); });
+    await act(async () => { renderer!.update(render(2)); }); // Peer reacted, POST still pending.
+    await act(async () => { post.resolve(Response.json({ ok: true })); });
+    expect(pill().props.disabled).toBe(true);
+    expect(pill().props['aria-pressed']).toBe(true);
+    await act(async () => { pill().props.onClick(); });
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // A fresh array can still be the same stale peer-only snapshot. With
+    // comparable ids, a complete list rules out confirmation by count.
+    await act(async () => { renderer!.update(render(2)); });
+    expect(pill().props['aria-pressed']).toBe(true);
+    if (id === 'ou_actor') {
+      expect(pill().props.disabled).toBe(true);
+      await act(async () => { pill().props.onClick(); });
+      expect(send).toHaveBeenCalledTimes(1);
+    } else {
+      // Numeric ids cannot be matched. The count may already include our
+      // change, so never require one more increment to enable removal.
+      expect(pill().props.disabled).toBe(false);
+    }
+
+    // The post-success refresh includes our count but may truncate operators.
+    await act(async () => { renderer!.update(render(3)); });
+    expect(pill().props.disabled).toBe(false);
+    expect(pill().props['aria-pressed']).toBe(true);
+    await act(async () => { pill().props.onClick(); });
+    expect(send.mock.calls.map(([, opts]) => JSON.parse(String(opts.body)).action)).toEqual(['add', 'remove']);
+    expect(renderer!.root.findByProps({ className: 'fh-reaction-count' }).children).toEqual(['2']);
+  });
+
   it.each(['before', 'after'] as const)('reconciles my add when another user removes the same emoji (%s the POST resolves)', async when => {
     stubBrowserWindow();
     let accept!: (response: Response) => void;
