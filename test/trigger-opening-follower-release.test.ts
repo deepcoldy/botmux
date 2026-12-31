@@ -114,6 +114,7 @@ import { __testOnly_resetSessionTurnQueues } from '../src/core/session-turn-queu
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import {
+  forkWorker,
   handleQueuedActivationSubmittedAck,
   initWorkerPool,
   setActiveSessionsRegistry,
@@ -352,6 +353,25 @@ describe('messages that arrive before a new session has forked its opening', () 
     ...openings,
     ['human message', () => handleNewTopic(humanMessage('om_opening', 'OPENING'), chatCtx('om_opening'))],
   ];
+
+  it.each(allOpenings)('%s: an empty wake cannot occupy the frozen opening’s only replay slot', async (_name, startOpening) => {
+    const opening = startOpening();
+    await reserved.promise;
+    const ds = activeSessions.get(sessionKey(CHAT, APP))!;
+    const letStart = freezeDevice();
+    const wake = vi.fn();
+    forkWorker(ds, '', true, { onAdmission: wake });
+    mayFork.resolve();
+    await opening;
+    await say('om_frozen', 'FROZEN');
+    letStart();
+    await vi.waitFor(() => expect(mocks.spawnWorker).toHaveBeenCalledTimes(1));
+    expect(wake).toHaveBeenCalledWith('rejected');
+    expect(JSON.stringify(received.find(message => message.type === 'init'))).toContain('OPENING');
+    await settleDeferredFollowers(ds, 1);
+    await say('om_live', 'LIVE');
+    expect(deliveredTurns()).toEqual(['om_frozen', 'om_live']);
+  });
 
   describe.each(holds)('an opening that is %s', (_hold, holdStart) => {
     it.each(allOpenings)('%s: the first follower arrives after fork returns, before the worker starts', async (_name, startOpening) => {
