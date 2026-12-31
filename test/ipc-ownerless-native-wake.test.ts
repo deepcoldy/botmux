@@ -198,6 +198,21 @@ it('refuses when a turn goes live during the peer lookup', async () => {
   expect(send).not.toHaveBeenCalled();
 });
 
+it('accepts a late live-turn capability on a frozen long-deadline retry after 403', async () => {
+  publishLiveTurn();
+  const requestId = newWakeRequestId();
+  // The hook chooses this budget from an empty relay before the first attempt;
+  // the absolute deadline is frozen while credentials are re-read per retry.
+  const deadlineAt = Date.now() + PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS;
+  expect(await claim(true, { requestId, deadlineAt })).toMatchObject({
+    status: 403, body: { error: 'origin_unproven' },
+  });
+  const retry = await claim(true, { requestId, deadlineAt, origin: LIVE });
+  expect(retry.status).toBe(200);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0]![0].nativeWake).toMatchObject({ requestId, turnId: LIVE.turnId });
+});
+
 it('refuses when a turn goes live during the worker round trip', async () => {
   memberOfSession(true);
   send.mockImplementation((message: any) => {

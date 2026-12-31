@@ -5285,7 +5285,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const needsPeerProof = nativeWakeRequested && !isTrustedHostIpcRequest(req)
     && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId;
   const validWakeId = typeof body.nativeWakeRequestId === 'string' && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId);
-  const claimBudgetMs = needsPeerProof && validWakeId ? NATIVE_WAKE_PEER_CLAIM_MS : NATIVE_WAKE_CLAIM_RETRY_MS;
+  // The hook freezes its absolute deadline from the credential snapshot taken
+  // before the retry loop (an empty/turnless relay), while each retry re-reads
+  // the capability. A live turn can therefore appear between the first 403 and
+  // the authenticated retry. Budget the WIRE deadline by trust class, not by the
+  // turn state at arrival: an untrusted sandbox/relay wake may carry the long
+  // peer-scan allowance even when a turn is live now. The live attempt's actual
+  // worker/ACK budget is still capped at NATIVE_WAKE_CLAIM_RETRY_MS at send.
+  // Trusted-host HMAC requests keep the short bound.
+  const claimBudgetMs = nativeWakeRequested && !isTrustedHostIpcRequest(req) && validWakeId
+    ? NATIVE_WAKE_PEER_CLAIM_MS : NATIVE_WAKE_CLAIM_RETRY_MS;
   const hasNativeWakeDeadlineAt = Object.prototype.hasOwnProperty.call(body, 'nativeWakeDeadlineAt');
   const clientDeadlineAt = typeof body.nativeWakeDeadlineAt === 'number'
     && Number.isSafeInteger(body.nativeWakeDeadlineAt)
