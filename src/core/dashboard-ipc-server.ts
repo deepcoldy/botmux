@@ -4928,7 +4928,10 @@ interface NativeWakeAttempt extends NativeWakeAttemptIdentity {
 const nativeWakeAttempts = new Map<string, NativeWakeAttempt>();
 /** First ownerless admission epoch for a requestId, including a proof that was
  * interrupted by pending publication/revoke before any attempt was created. */
-const nativeWakeOwnerlessAdmissionEpochs = new Map<string, { epoch: number; startedAt: number }>();
+const nativeWakeOwnerlessAdmissionEpochs = new Map<string, {
+  epoch: number; startedAt: number;
+  session: DaemonSession; worker: DaemonSession['worker']; generation: DaemonSession['workerGeneration'];
+}>();
 /** Per worker: the wake still waiting for its acknowledgement, in send order. */
 const nativeWakeWorkerTails = new WeakMap<NonNullable<DaemonSession['worker']>, Promise<void>>();
 
@@ -5009,6 +5012,13 @@ function startNativeWakeAttempt(
     // after admission. Settle stale locally without touching the worker.
     if (ownerlessNativeWakeSendBlocked(attempt)) {
       const outcome: NativeWakeSubmitOutcome = { state: 'settled', disposition: 'stale' };
+      attempt.outcome = outcome;
+      return Promise.resolve(outcome);
+    }
+    if (attempt.ownerlessAdmission && hasManagedTurnOriginPending(attempt.session)) {
+      // No send took place. A retry may re-enter the queue only after fresh
+      // proof of the original worker, generation, epoch and payload.
+      const outcome: NativeWakeSubmitOutcome = { state: 'unconfirmed' };
       attempt.outcome = outcome;
       return Promise.resolve(outcome);
     }
@@ -5304,11 +5314,20 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   }
   pruneNativeWakeAttempts(Date.now());
   let ownerlessAdmissionEpoch = requestTurnEpoch;
-  if (ownerlessCandidate && validWakeId) {
+  if (nativeWakeRequested && validWakeId) {
     const key = `${params.sessionId}:${body.nativeWakeRequestId}`;
     const first = nativeWakeOwnerlessAdmissionEpochs.get(key);
-    if (first) ownerlessAdmissionEpoch = first.epoch;
-    else nativeWakeOwnerlessAdmissionEpochs.set(key, { epoch: requestTurnEpoch, startedAt: Date.now() });
+    if (first) {
+      if (first.session !== ds || first.worker !== requestWorker || first.generation !== requestGeneration) {
+        return blockedNativeWake('native_wake_worker_unavailable');
+      }
+      if (!ownerlessCandidate) return blockedNativeWake('native_wake_owner_changed');
+      ownerlessAdmissionEpoch = first.epoch;
+    } else if (ownerlessCandidate && ds) {
+      nativeWakeOwnerlessAdmissionEpochs.set(key, {
+        epoch: requestTurnEpoch, startedAt: Date.now(), session: ds, worker: requestWorker, generation: requestGeneration,
+      });
+    }
   }
   const ownerlessProof = ownerlessCandidate && ds
     ? await ownerlessNativeWakeProven(req, ds, params.sessionId, clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, ownerlessAdmissionEpoch)
@@ -5379,7 +5398,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (!attempt && ownerlessAdmission && hasManagedTurnOriginPending(ds)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
-    if (!attempt) {
+    // Only a queue-head refusal *before* send stores an unconfirmed outcome.
+    // A timed-out HTTP waiter alone must never cause a duplicate worker send.
+    if (!attempt || (ownerlessAdmission && attempt.outcome?.state === 'unconfirmed')) {
       attempt = startNativeWakeAttempt({
         session: ds,
         worker: w,
@@ -5391,7 +5412,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         ...payloadIdentity,
         // A legacy hook has no retry after its first 503. All of its work
         // expires after that response window instead of running after exit 2.
-        deadlineAt: Math.min(clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS),
+        deadlineAt: attempt?.deadlineAt
+          ?? Math.min(clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS),
       }, {
         type: 'prompt_submitted', at, fingerprint, ...(prefix ? { prefix } : {}),
         nativeWake: {

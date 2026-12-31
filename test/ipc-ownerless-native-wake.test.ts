@@ -473,6 +473,54 @@ it('does not send a wake when the peer scan outlives the full hook deadline', as
   expect(send).not.toHaveBeenCalled();
 });
 
+it.each(['session', 'worker', 'generation'])('pins the first pending admission across a %s replacement', async changed => {
+  memberOfSession(true);
+  const opts = { requestId: newWakeRequestId(), deadlineAt: Date.now() + PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS };
+  const publication = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'pending');
+  expect(await claim(true, opts)).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+  settleManagedTurnOriginPending(ds, publication);
+  if (changed === 'session') ds = { ...ds };
+  else if (changed === 'worker') ds.worker = Object.assign(new EventEmitter(), { connected: true, send });
+  else ds.localProcessAttestation.workerGeneration = ++ds.workerGeneration;
+  expect(await claim(true, opts)).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unavailable' } });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('never upgrades an unconfirmed ownerless retry into a new live-turn grant', async () => {
+  memberOfSession(true);
+  vi.useFakeTimers();
+  const opts = { requestId: newWakeRequestId(), deadlineAt: Date.now() + PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS };
+  const publication = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'pending');
+  expect(await claim(true, opts)).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+  publishLiveTurn();
+  settleManagedTurnOriginPending(ds, publication);
+  await vi.advanceTimersByTimeAsync(PEER_SCAN_BUDGET_MS + 1);
+  expect(await claim(true, { ...opts, origin: LIVE })).toMatchObject({ status: 503, body: { error: 'native_wake_owner_changed' } });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('retries an unsent queued wake when pending publication clears without changing authority', async () => {
+  memberOfSession(true);
+  const deadlineAt = Date.now() + PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const first = { requestId: newWakeRequestId(), deadlineAt };
+  const second = { requestId: newWakeRequestId(), deadlineAt };
+  send.mockImplementationOnce(() => undefined);
+  const a = claim(true, first);
+  await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+  const b = claim(true, second);
+  await vi.waitFor(() => expect(attestation.attestSessionProcessLoopbackPeer).toHaveBeenCalledTimes(2));
+  const publication = beginManagedTurnOriginPending(ds, { type: 'managed_turn_origin', turnId: LIVE.turnId }, 'pending');
+  worker.emit('message', { type: 'prompt_submitted_processed', requestId: first.requestId, disposition: 'ordinary' });
+  for (const response of await Promise.all([a, b])) {
+    expect(response).toMatchObject({ status: 503, body: { error: 'native_wake_worker_unconfirmed' } });
+  }
+  expect(send).toHaveBeenCalledOnce();
+  settleManagedTurnOriginPending(ds, publication);
+  expect((await claim(true, second)).status).toBe(200);
+  expect((await claim(true, second)).status).toBe(200);
+  expect(send.mock.calls.map(([msg]) => msg.nativeWake.requestId)).toEqual([first.requestId, second.requestId]);
+});
+
 it('returns a retryable peer refusal instead of creating an expired attempt after a slow proof', async () => {
   memberOfSession(true);
   const now = vi.spyOn(Date, 'now').mockReturnValue(0);
