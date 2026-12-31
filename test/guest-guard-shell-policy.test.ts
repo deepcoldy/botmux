@@ -25,6 +25,22 @@ beforeAll(() => {
   writeFileSync(join(dataDir, 'attachments/app/msg/report.txt'), 'r\n');
   symlinkSync(join(home, '.ssh'), join(repo, 'link-to-keys'));
   writeFileSync(join(home, 'other/plain'), 'x\n');
+  mkdirSync(join(home, 'auth-store'), { recursive: true });
+  writeFileSync(join(home, 'auth-store/auth.json'), '{"password":"PORT=external-secret"}\n');
+  symlinkSync(join(home, 'auth-store'), join(home, 'other/linked-auth'));
+  mkdirSync(join(home, 'follow-fixture/.hidden'), { recursive: true });
+  writeFileSync(join(home, 'follow-fixture/.hidden/auth.json'), '{"password":"PORT=hidden-secret"}\n');
+  symlinkSync(join(home, 'follow-fixture/.hidden'), join(home, 'follow-fixture/visible-link'));
+  mkdirSync(join(home, 'config-fixture'), { recursive: true });
+  writeFileSync(join(home, 'config-fixture/.env'), 'SERVICE_PASSPHRASE=opensesame\n');
+  writeFileSync(join(home, 'config-fixture/plain.txt'), 'ordinary\n');
+  mkdirSync(join(home, 'file-link-internal/.hidden'), { recursive: true });
+  writeFileSync(join(home, 'file-link-internal/.hidden/auth.json'), '{"password":"PORT=internal-secret"}\n');
+  writeFileSync(join(home, 'file-link-internal/plain.txt'), 'ordinary\n');
+  symlinkSync(join(home, 'file-link-internal/.hidden/auth.json'), join(home, 'file-link-internal/link'));
+  mkdirSync(join(home, 'file-link-external'), { recursive: true });
+  writeFileSync(join(home, 'file-link-external/plain.txt'), 'ordinary\n');
+  symlinkSync(join(home, 'auth-store/auth.json'), join(home, 'file-link-external/link'));
   writeFileSync(join(home, '.zshrc'), 'x\n');
   // A link whose target's parent is private while the link's own parent is not.
   mkdirSync(join(repo, 'links'), { recursive: true });
@@ -228,5 +244,65 @@ describe('guest shell policy', () => {
     { command: 'rg -uu SERVICE_PASSPHRASE', expected: 'high' },
   ])('keeps search semantics without ripgrep: $command', ({ command, expected }) => {
     expect(verdict(command, { env: { PATH: join(root, 'no-ripgrep') } })).toBe(expected);
+  });
+
+  it('checks a visible link into a hidden directory when following links', () => {
+    for (const PATH of [process.env.PATH!, join(root, 'no-ripgrep')]) {
+      expect(verdict('rg -L PORT', { cwd: join(ctx.home, 'follow-fixture'), env: { PATH } }), `PATH=${PATH}`).toBe('high');
+    }
+  });
+
+  it.each([
+    { command: 'rg SERVICE_PASSPHRASE', config: '--hidden\n' },
+    { command: 'rg -L SERVICE_PASSPHRASE', config: '--hidden\n' },
+    { command: 'rg nothing', config: '--hidden\n-v\n' },
+    { command: 'rg -L nothing', config: '--hidden\n-v\n' },
+  ])('keeps inherited ripgrep config conservative: $command', ({ command, config }) => {
+    const variant = `${command.includes('-L') ? 'follow' : 'plain'}-${config.includes('-v') ? 'invert' : 'hidden'}`;
+    const configPath = join(root, `ripgrep-${variant}.conf`);
+    writeFileSync(configPath, config);
+    vi.stubEnv('RIPGREP_CONFIG_PATH', configPath);
+    for (const PATH of [process.env.PATH!, join(root, 'no-ripgrep')]) {
+      expect(verdict(command, { cwd: join(ctx.home, 'config-fixture'), env: { PATH } }), `PATH=${PATH}`).toBe('high');
+    }
+  });
+
+  it('does not approximate link following injected by ripgrep config', () => {
+    const configPath = join(root, 'ripgrep-follow.conf');
+    writeFileSync(configPath, '-L\n');
+    vi.stubEnv('RIPGREP_CONFIG_PATH', configPath);
+    for (const PATH of [process.env.PATH!, join(root, 'no-ripgrep')]) {
+      expect(verdict('rg PORT', { cwd: join(ctx.home, 'other'), env: { PATH } }), `PATH=${PATH}`).toBe('high');
+    }
+  });
+
+  it('honors explicit no-config with an inherited ripgrep config', () => {
+    const configPath = join(root, 'ripgrep-disabled.conf');
+    writeFileSync(configPath, '--hidden\n-v\n');
+    vi.stubEnv('RIPGREP_CONFIG_PATH', configPath);
+    for (const PATH of [process.env.PATH!, join(root, 'no-ripgrep')]) {
+      expect(verdict('rg --no-config nothing', { cwd: join(ctx.home, 'config-fixture'), env: { PATH } }), `PATH=${PATH}`).toBe('allow');
+    }
+  });
+
+  it.each([
+    { command: "rg --no-config --hidden 'SERVICE_.*PHRASE'" },
+    { command: "rg --no-config --hidden -L 'SERVICE_.*PHRASE'" },
+  ])('keeps no-config in the sensitive-file trial: $command', ({ command }) => {
+    const configPath = join(root, 'ripgrep-fixed-string.conf');
+    writeFileSync(configPath, '-F\n');
+    vi.stubEnv('RIPGREP_CONFIG_PATH', configPath);
+    for (const PATH of [process.env.PATH!, join(root, 'no-ripgrep')]) {
+      expect(verdict(command, { cwd: join(ctx.home, 'config-fixture'), env: { PATH } }), `PATH=${PATH}`).toBe('high');
+    }
+  });
+
+  it.each(['file-link-internal', 'file-link-external'])('checks a file link followed by ripgrep config: %s', directory => {
+    const configPath = join(root, 'ripgrep-file-link.conf');
+    writeFileSync(configPath, '-L\n');
+    vi.stubEnv('RIPGREP_CONFIG_PATH', configPath);
+    for (const PATH of [process.env.PATH!, join(root, 'no-ripgrep')]) {
+      expect(verdict('rg PORT', { cwd: join(ctx.home, directory), env: { PATH } }), `PATH=${PATH}`).toBe('high');
+    }
   });
 });
