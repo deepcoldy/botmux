@@ -123,7 +123,7 @@ export function sanitizeLarkSetupText(
       '$1=[REDACTED]',
     )
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, '[REDACTED]')
-    .replace(/\bhbt_[A-Za-z0-9._-]{6,}\b/g, '[REDACTED]')
+    .replace(/\bhbt[-_][A-Za-z0-9._-]{6,}\b/g, '[REDACTED]')
     .replace(/\b[tu]-[A-Za-z0-9]{12,}\b/g, '[REDACTED]')
     .replace(/\b(?:https?|socks(?:4a?|5h?)?):\/\/[^\s,;'")\]}>]+/gi, '[REDACTED_URL]')
     .replace(/\b[^\s:@/]+:[^\s@/]+@[A-Za-z0-9.-]+(?::\d+)?\b/g, '[REDACTED_HOST]')
@@ -231,7 +231,14 @@ export function classifyLarkNetworkError(
       detail: posixCode ?? 'dns_error',
     };
   }
-  if (httpStatus === 408 || (typeof httpStatus === 'number' && httpStatus >= 500 && httpStatus <= 599)) {
+  if (httpStatus === 408) {
+    return {
+      subtype: 'timeout',
+      httpStatus,
+      detail: `HTTP ${httpStatus}`,
+    };
+  }
+  if (typeof httpStatus === 'number' && httpStatus >= 500 && httpStatus <= 599) {
     return {
       subtype: 'gateway',
       httpStatus,
@@ -281,7 +288,8 @@ export function formatLarkSetupFailureFeedback(
         switch (info.networkSubtype) {
           case 'timeout': {
             const timeoutPart = info.budgetMs ? ` (>${info.budgetMs}ms)` : '';
-            return `Timed out connecting to ${service}${timeoutPart} — not a credential error. Check your network, firewall, or proxy settings and retry.`;
+            const statusPart = info.httpStatus === 408 ? ` (HTTP ${info.httpStatus})` : '';
+            return `Timed out connecting to ${service}${timeoutPart}${statusPart} — not a credential error. Check your network, firewall, or proxy settings and retry.`;
           }
           case 'proxy': {
             const statusPart = info.httpStatus === 407 ? ' (HTTP 407 proxy authentication required)' : '';
@@ -334,7 +342,8 @@ export function formatLarkSetupFailureFeedback(
       switch (info.networkSubtype) {
         case 'timeout': {
           const timeoutPart = info.budgetMs ? `（>${info.budgetMs}ms）` : '';
-          return `连接${service}开放平台请求超时${timeoutPart}，并非凭据错误。请检查本机网络、防火墙或代理配置后重试。`;
+          const statusPart = info.httpStatus === 408 ? `（HTTP ${info.httpStatus}）` : '';
+          return `连接${service}开放平台请求超时${timeoutPart}${statusPart}，并非凭据错误。请检查本机网络、防火墙或代理配置后重试。`;
         }
         case 'proxy': {
           const statusPart = info.httpStatus === 407 ? '（HTTP 407 需要代理认证）' : '（代理连接失败）';
@@ -436,7 +445,11 @@ export function classifyLarkApiFailureBody(
       detail: cleanMsg ? `${cleanMsg} (code=${apiCode})` : `code=${apiCode}`,
     };
   } else if (isGatewayOrProxyHttpStatus(httpStatus)) {
-    const networkSubtype: LarkNetworkFailureSubtype = httpStatus === 407 ? 'proxy' : 'gateway';
+    const networkSubtype: LarkNetworkFailureSubtype = httpStatus === 407
+      ? 'proxy'
+      : httpStatus === 408
+        ? 'timeout'
+        : 'gateway';
     info = {
       kind: 'network',
       brand,
@@ -457,6 +470,10 @@ export function classifyLarkApiFailureBody(
     ...info,
     message: formatLarkSetupFailureFeedback(info, locale),
   };
+}
+
+export function isDeterministicBotCapabilityFailure(kind: string | undefined): boolean {
+  return kind === 'bot_feature_disabled' || kind === 'platform_policy';
 }
 
 export function manualOnboardingErrorCodeForKind(kind: string | undefined): ManualLarkSetupErrorCode {

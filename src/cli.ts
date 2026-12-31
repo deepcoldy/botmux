@@ -234,6 +234,7 @@ import {
 import { buildLocalBotRecord, findInvalidFleetCredentials, isLocalBotId, reallocateLocalBotId } from './setup/local-bot.js';
 import {
   formatLarkSetupFailureFeedback,
+  isDeterministicBotCapabilityFailure,
   sanitizeLarkSetupText,
 } from './setup/lark-setup-feedback.js';
 import { offersWecomSetupSource, offersDingtalkSetupSource, type SetupSourceEntry } from './setup/platform-entry.js';
@@ -1379,7 +1380,7 @@ async function finishRegisteredAppSetup(
 async function pickExistingAppCredentials(
   rl: ReturnType<typeof createInterface>,
 ): Promise<
-  | { ok: true; appId: string; appSecret: string; brand: Brand }
+  | { ok: true; appId: string; appSecret: string; brand: Brand; manual?: boolean }
   | { ok: false; reason: 'back' | 'failed' }
 > {
   const {
@@ -1504,7 +1505,7 @@ async function pickExistingAppCredentials(
       console.log(`⚠️  自动读取 AppSecret 失败: ${err?.message ?? String(err)}`);
       const manual = (await ask(rl, `请手动粘贴 ${app.clientId} 的 AppSecret（留空返回上一步）: `)).trim();
       if (!manual) return { ok: false, reason: 'back' };
-      return { ok: true, appId: app.clientId, appSecret: manual, brand: 'feishu' };
+      return { ok: true, appId: app.clientId, appSecret: manual, brand: 'feishu', manual: true };
     }
   }
 }
@@ -1919,9 +1920,13 @@ async function promptBotConfig(
       });
       if (!botProbe.ok) {
         const message = formatSetupCheckFailureMessage(botProbe, creds.brand, [creds.appSecret, v.tenantAccessToken]);
-        console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
-        console.log(t('setup.credentials.retry_hint'));
-        return null;
+        if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+          console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
+          console.log(t('setup.credentials.retry_hint'));
+          return null;
+        }
+        console.log(`\n⚠️ 无法确认机器人能力，仍继续写入配置：${message}`);
+        console.log('   若应用尚未启用机器人能力，请在开发者后台开启并发布版本。');
       }
     }
   }
@@ -3060,6 +3065,7 @@ export async function cmdSetupScripted(
 
     // 凭证校验与 TUI 同口径：换不到 tenant_access_token 一律不写盘。
     const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
+    let botCapabilityWarning: string | undefined;
     const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
       openApiBaseUrl: bot.openApiBaseUrl,
       clientAssertion: bot.clientAssertion,
@@ -3101,15 +3107,19 @@ export async function cmdSetupScripted(
           [bot.larkAppSecret, v.tenantAccessToken],
           'zh',
         );
-        failSetupScripted(
-          cmd.json,
-          `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason}`,
-          {
-            errorCode: botProbe.error,
-            ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}),
-          },
-        );
-        return;
+        if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+          failSetupScripted(
+            cmd.json,
+            `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason}`,
+            {
+              errorCode: botProbe.error,
+              ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}),
+            },
+          );
+          return;
+        }
+        botCapabilityWarning = reason;
+        console.warn(`⚠️ 无法确认机器人能力，仍继续写入配置：${reason}`);
       }
     }
 
@@ -3275,6 +3285,7 @@ export async function cmdSetupScripted(
         envMigrated: migratedEnv || undefined,
         openPlatform: setupOpenPlatformOutcomeJson(openPlatform),
         ...extraScopesJson,
+        ...(botCapabilityWarning ? { warnings: [botCapabilityWarning] } : {}),
         live,
         next,
       }, null, 2));
@@ -3367,6 +3378,7 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, `AppID ${edited.larkAppId} 已被另一个机器人使用，配置未修改。`);
       return;
     }
+    let botCapabilityWarning: string | undefined;
     const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
     if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret || assertionChanged) && edited.apiOnly !== true) {
       const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
@@ -3402,12 +3414,16 @@ export async function cmdSetupScripted(
             [edited.larkAppSecret, v.tenantAccessToken],
             'zh',
           );
-          failSetupScripted(
-            cmd.json,
-            `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason} 配置未修改。`,
-            { errorCode: botProbe.error, ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}) },
-          );
-          return;
+          if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+            failSetupScripted(
+              cmd.json,
+              `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason} 配置未修改。`,
+              { errorCode: botProbe.error, ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}) },
+            );
+            return;
+          }
+          botCapabilityWarning = reason;
+          console.warn(`⚠️ 无法确认机器人能力，仍继续保存配置：${reason}`);
         }
       }
     }
@@ -3426,6 +3442,7 @@ export async function cmdSetupScripted(
         bot: botJsonView(edited, index),
         changed,
         modelCleared: modelCleared || undefined,
+        ...(botCapabilityWarning ? { warnings: [botCapabilityWarning] } : {}),
         backup: BOTS_JSON_FILE + '.bak',
         next: 'botmux restart',
       }, null, 2));
@@ -3705,15 +3722,18 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
                 openApiBaseUrl: edited.openApiBaseUrl,
               });
               if (!botProbe.ok) {
-                rl.close();
                 const message = formatSetupCheckFailureMessage(
                   botProbe,
                   botBrand(edited),
                   [edited.larkAppSecret, v.tenantAccessToken],
                 );
-                console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
-                console.log(t('setup.edit.retry_hint'));
-                return;
+                if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+                  rl.close();
+                  console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
+                  console.log(t('setup.edit.retry_hint'));
+                  return;
+                }
+                console.log(`\n⚠️ 无法确认机器人能力，仍继续保存配置：${message}`);
               }
             }
           }

@@ -114,6 +114,15 @@ type OnboardingJob = {
   httpStatus?: number;
   posixCode?: string;
   nonJsonResponse?: boolean;
+  botCapabilityWarning?: {
+    error: string;
+    detail?: string;
+    apiCode?: number;
+    networkSubtype?: LarkNetworkFailureSubtype;
+    httpStatus?: number;
+    posixCode?: string;
+    nonJsonResponse?: boolean;
+  };
 };
 
 type CliOption = {
@@ -890,9 +899,20 @@ function OnboardingJobView(props: {
         </div>
       ) : null}
       {job.status === 'completed' ? (
-        job.activationPending ? (
-          <p className="hint-warn">{t('botOnboarding.activationPendingHint')}</p>
-        ) : job.liveStarted === false ? (
+        <>
+          {job.botCapabilityWarning ? (
+            <p className="hint-warn">
+              {t('botOnboarding.manualProbeWarning')}
+              {manualFailureDescription({
+                ...job,
+                ...job.botCapabilityWarning,
+                error: job.botCapabilityWarning.error,
+              })}
+            </p>
+          ) : null}
+          {job.activationPending ? (
+            <p className="hint-warn">{t('botOnboarding.activationPendingHint')}</p>
+          ) : job.liveStarted === false ? (
           <>
             <p className="hint-warn">
               {job.registrationMode === 'local' ? t('botOnboarding.restartHintLocal') : t('botOnboarding.restartHint')}
@@ -903,7 +923,8 @@ function OnboardingJobView(props: {
           <p className="hint-ok">{job.registrationMode === 'local'
             ? (job.liveStarted ? t('botOnboarding.liveOkLocal') : t('botOnboarding.restartHintLocal'))
             : (job.liveStarted ? t('botOnboarding.liveOk') : t('botOnboarding.restartHint'))}</p>
-        )
+        )}
+        </>
       ) : null}
       {job.status === 'failed' ? (
         <>

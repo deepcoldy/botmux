@@ -634,6 +634,7 @@ export const zh = {
   'botOnboarding.manualFailedDescNetworkGeneric': '无法连接到{service}开放平台，并非凭据错误。请检查本机网络、防火墙或代理配置后重试。',
   'botOnboarding.manualFailedDescNonJson': '{service}开放平台返回了非预期响应（非 JSON）。请检查代理、企业网关拦截或自定义 OpenAPI 地址后重试。',
   'botOnboarding.manualFailedDescGeneric': '表单内容已保留。请检查{service}应用状态与网络连接后返回重试。',
+  'botOnboarding.manualProbeWarning': '机器人能力探查未完成，配置已写入。请检查应用状态或网络后在开发者后台确认机器人能力：',
   'botOnboarding.manualOpenConsole': '前往{service}开发者后台开启机器人能力 →',
   'botOnboarding.switchToManual': '改为手动填入 App ID / Secret',
   'botOnboarding.backToForm': '返回修改',

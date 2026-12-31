@@ -30,7 +30,6 @@ import {
   formatLarkSetupFailureFeedback,
   isGatewayOrProxyHttpStatus,
   isNetworkLikeError,
-  sanitizeLarkSetupText,
   type LarkCredentialFailureKind,
   type LarkNetworkFailureSubtype,
 } from './lark-setup-feedback.js';
@@ -360,13 +359,16 @@ function networkFailureResult(
   opts: { isAbort?: boolean; httpStatus?: number; budgetMs?: number },
 ): CredentialValidationFailure {
   const net = classifyLarkNetworkError(err, opts);
+  const budgetMs = net.subtype === 'timeout' && opts.budgetMs && net.httpStatus !== 408
+    ? opts.budgetMs
+    : undefined;
   return {
     ok: false,
     error: 'network',
     networkSubtype: net.subtype,
     ...(net.httpStatus !== undefined ? { httpStatus: net.httpStatus } : {}),
     ...(net.posixCode ? { posixCode: net.posixCode } : {}),
-    ...(net.subtype === 'timeout' && opts.budgetMs ? { budgetMs: opts.budgetMs } : {}),
+    ...(budgetMs ? { budgetMs } : {}),
     ...(net.detail ? { detail: net.detail } : {}),
     message: formatLarkSetupFailureFeedback({
       kind: 'network',
@@ -374,7 +376,7 @@ function networkFailureResult(
       networkSubtype: net.subtype,
       httpStatus: net.httpStatus,
       posixCode: net.posixCode,
-      budgetMs: net.subtype === 'timeout' ? opts.budgetMs : undefined,
+      budgetMs,
     }, 'zh'),
   };
 }
@@ -440,23 +442,20 @@ export async function validateCredentials(
     if (hosted) {
       const classified = classifyLarkRequestError(err);
       if (classified.proxyError) {
-        const safeProxyError = sanitizeLarkSetupText(classified.proxyError, [appSecret]);
+        // The hosted proxy error field can carry a raw proxy host/IP. Preserve
+        // only short machine codes; never echo arbitrary proxy diagnostic text.
+        const rawProxyError = classified.proxyError.trim();
+        const safeProxyError = /^[A-Za-z0-9_-]{1,64}$/.test(rawProxyError)
+          ? rawProxyError
+          : 'proxy_error';
         return {
           ok: false,
           error: 'network',
           networkSubtype: 'proxy',
           ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
-          ...(safeProxyError ? { detail: safeProxyError } : {}),
-          message: `hosted proxy error: ${safeProxyError || 'proxy_error'}`,
+          detail: safeProxyError,
+          message: `hosted proxy error: ${safeProxyError}`,
         };
-      }
-      const hostedBody = err?.response?.data;
-      if (hostedBody && typeof hostedBody === 'object' && typeof hostedBody.code === 'number' && hostedBody.code !== 0) {
-        return toValidationFailure(classifyLarkApiFailureBody(hostedBody, {
-          brand,
-          httpStatus: classified.status,
-          secrets: [appSecret],
-        }));
       }
       if (classified.status === 401 || classified.status === 403) {
         return {
@@ -470,6 +469,14 @@ export async function validateCredentials(
             httpStatus: classified.status,
           }, 'zh'),
         };
+      }
+      const hostedBody = err?.response?.data;
+      if (hostedBody && typeof hostedBody === 'object' && typeof hostedBody.code === 'number' && hostedBody.code !== 0) {
+        return toValidationFailure(classifyLarkApiFailureBody(hostedBody, {
+          brand,
+          httpStatus: classified.status,
+          secrets: [appSecret],
+        }));
       }
       return networkFailureResult(err, brand, { isAbort, httpStatus: classified.status, budgetMs });
     }

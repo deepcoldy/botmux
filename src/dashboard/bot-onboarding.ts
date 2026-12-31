@@ -36,6 +36,7 @@ import {
 import {
   classifyLarkNetworkError,
   formatLarkSetupFailureFeedback,
+  isDeterministicBotCapabilityFailure,
   isNetworkLikeError,
   manualOnboardingErrorCodeForKind,
   sanitizeLarkSetupText,
@@ -316,6 +317,18 @@ export interface BotOnboardingSnapshot {
   message?: string;
   /** Sanitized technical detail (e.g. Feishu API reason + code or HTTP status), never secrets/tokens/proxy URLs. */
   errorDetail?: string;
+  apiCode?: number;
+  networkSubtype?: LarkNetworkFailureSubtype;
+  httpStatus?: number;
+  posixCode?: string;
+  nonJsonResponse?: boolean;
+  /** Non-deterministic bot-info probe warning while setup still completes. */
+  botCapabilityWarning?: BotCapabilityProbeWarning;
+}
+
+export interface BotCapabilityProbeWarning {
+  error: string;
+  detail?: string;
   apiCode?: number;
   networkSubtype?: LarkNetworkFailureSubtype;
   httpStatus?: number;
@@ -2303,28 +2316,57 @@ export class BotOnboardingManager {
     const tokenForProbe = 'tenantAccessToken' in cred && typeof cred.tenantAccessToken === 'string'
       ? cred.tenantAccessToken
       : undefined;
+    let botCapabilityWarning: BotCapabilityProbeWarning | undefined;
     if (this.probeBotCapability || tokenForProbe) {
       const probeFn = this.probeBotCapability ?? probeManualBotCapability;
-      let botProbe: ManualBotCapabilityProbeResult;
+      const probeSecrets = tokenForProbe ? [tokenForProbe] : [];
+      let botProbe: ManualBotCapabilityProbeResult | undefined;
       try {
         botProbe = await probeFn(appId, appSecret, brand, { tenantAccessToken: tokenForProbe ?? '' });
       } catch (err) {
         if (this.isCancelled(id)) return;
-        this.patchManualThrownFailure(id, 'bot_info', appId, brand, appSecret, err, tokenForProbe ? [tokenForProbe] : []);
-        return;
+        if (isNetworkLikeError(err)) {
+          const net = classifyLarkNetworkError(err);
+          botCapabilityWarning = {
+            error: manualOnboardingErrorCodeForKind('network'),
+            ...(net.httpStatus !== undefined ? { httpStatus: net.httpStatus } : {}),
+            ...(net.posixCode ? { posixCode: net.posixCode } : {}),
+            ...(net.detail ? { detail: sanitizeLarkSetupText(net.detail, [appSecret, ...probeSecrets]) } : {}),
+          };
+        } else {
+          botCapabilityWarning = { error: manualOnboardingErrorCodeForKind('unknown') };
+        }
+        logger.warn(`[bot-onboarding] manual bot-info probe inconclusive (${appId}, brand=${brand})`);
       }
-      if (this.isCancelled(id)) return;
-      if (!botProbe.ok) {
-        this.patchManualValidationFailure(
-          id,
-          'bot_info',
-          appId,
-          brand,
-          appSecret,
-          botProbe,
-          tokenForProbe ? [tokenForProbe] : [],
+      if (botProbe && !botProbe.ok) {
+        if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+          this.patchManualValidationFailure(
+            id,
+            'bot_info',
+            appId,
+            brand,
+            appSecret,
+            botProbe,
+            probeSecrets,
+          );
+          return;
+        }
+        const sanitizedDetail = typeof botProbe.detail === 'string' && botProbe.detail.trim()
+          ? sanitizeLarkSetupText(botProbe.detail, [appSecret, ...probeSecrets])
+          : undefined;
+        botCapabilityWarning = {
+          error: manualOnboardingErrorCodeForKind(botProbe.error),
+          ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),
+          ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}),
+          ...(botProbe.networkSubtype ? { networkSubtype: botProbe.networkSubtype } : {}),
+          ...(botProbe.httpStatus !== undefined ? { httpStatus: botProbe.httpStatus } : {}),
+          ...(botProbe.posixCode ? { posixCode: botProbe.posixCode } : {}),
+          ...(botProbe.nonJsonResponse ? { nonJsonResponse: true } : {}),
+        };
+        logger.warn(
+          `[bot-onboarding] manual bot-info probe inconclusive (${appId}, brand=${brand}, error=${botCapabilityWarning.error}`
+          + `${botProbe.apiCode !== undefined ? `, code=${botProbe.apiCode}` : ''})`,
         );
-        return;
       }
     }
 
@@ -2367,6 +2409,7 @@ export class BotOnboardingManager {
       workingDir,
       addedBotIndex,
       remainingSteps: this.remainingStepsWithScopeFile(appId, brand),
+      ...(botCapabilityWarning ? { botCapabilityWarning } : {}),
     });
   }
 

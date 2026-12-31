@@ -87,7 +87,7 @@ describe('sanitizeLarkSetupText & network classification', () => {
     const raw =
       `tenant access token: invalid for a-very-long-app-name `
       + `(${SYNTHETIC_SECRET}, Bearer ${SYNTHETIC_TOKEN}, ${SYNTHETIC_TOKEN}, `
-      + `${SYNTHETIC_JWT}, hbt_liveCanary9988, ${SYNTHETIC_PROXY_URL}, `
+      + `${SYNTHETIC_JWT}, hbt_liveCanary9988, hbt-dash-CANARY9988, ${SYNTHETIC_PROXY_URL}, `
       + `${SYNTHETIC_SOCKS_URL}, proxy.internal.invalid:3128, 10.9.8.7:8080, <b>denied</b>)`;
     const cleaned = sanitizeLarkSetupText(raw, [SYNTHETIC_SECRET]);
     expect(cleaned).toContain('a-very-long-app-name');
@@ -96,6 +96,7 @@ describe('sanitizeLarkSetupText & network classification', () => {
     expect(cleaned).not.toContain(SYNTHETIC_TOKEN);
     expect(cleaned).not.toContain(SYNTHETIC_JWT);
     expect(cleaned).not.toContain('hbt_liveCanary9988');
+    expect(cleaned).not.toContain('hbt-dash-CANARY9988');
     expect(cleaned).not.toContain('proxy-pass-99');
     expect(cleaned).not.toContain('proxy.corp.invalid');
     expect(cleaned).not.toContain('proxy.internal.invalid');
@@ -134,6 +135,13 @@ describe('sanitizeLarkSetupText & network classification', () => {
       subtype: 'gateway',
       httpStatus: 502,
     });
+    expect(classifyLarkNetworkError(new Error('non-json'), { httpStatus: 408 })).toMatchObject({
+      subtype: 'timeout',
+      httpStatus: 408,
+    });
+    const body408 = classifyLarkApiFailureBody({ message: 'timeout' }, { httpStatus: 408 });
+    expect(body408).toMatchObject({ kind: 'network', networkSubtype: 'timeout', httpStatus: 408 });
+    expect(body408.message).toContain('HTTP 408');
     expect(classifyLarkNetworkError(new Error('aborted'), { isAbort: true, budgetMs: 10_000 })).toMatchObject({
       subtype: 'timeout',
     });
@@ -255,12 +263,17 @@ describe('validateCredentials & probeManualBotCapability diagnostics', () => {
   });
 
   it('classifies hosted /bot/v3/info 11205 and HTTP 400 230006 responses as bot_feature_disabled', async () => {
-    let mode: 'code11205' | 'http400_230006' = 'code11205';
+    let mode: 'code11205' | 'http400_230006' | 'http401' = 'code11205';
     const server = createServer((req, res) => {
       if (req.url?.includes('/open-apis/bot/v3/info/')) {
         if (mode === 'code11205') {
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ code: 11205, msg: 'app do not have bot' }));
+          return;
+        }
+        if (mode === 'http401') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 21001, msg: 'Access denied due to platform policy.' }));
           return;
         }
         res.writeHead(400, { 'content-type': 'application/json' });
@@ -294,6 +307,11 @@ describe('validateCredentials & probeManualBotCapability diagnostics', () => {
       mode = 'http400_230006';
       const r2 = await validateCredentials('cli_hosted1', SYNTHETIC_SECRET, 'lark', hostedOpts);
       expect(r2).toMatchObject({ ok: false, error: 'bot_feature_disabled', apiCode: 230006 });
+
+      mode = 'http401';
+      const r3 = await validateCredentials('cli_hosted1', SYNTHETIC_SECRET, 'feishu', hostedOpts);
+      expect(r3).toMatchObject({ ok: false, error: 'invalid_credentials', httpStatus: 401 });
+      if (!r3.ok) expect(r3.message).not.toContain('21001');
     } finally {
       server.closeAllConnections();
       await new Promise<void>(done => server.close(() => done()));
@@ -411,6 +429,47 @@ describe('BotOnboardingManager.runManual end-to-end failure classification and r
     expect(detectUnusableOwners).not.toHaveBeenCalled();
     expect(startBotLive).not.toHaveBeenCalled();
     expect(existsSync(botsJsonPath)).toBe(false);
+  });
+
+  it('keeps manual setup moving with a sanitized warning when bot-info probe is transiently unavailable', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: SYNTHETIC_TOKEN, expire: 7200 }), { status: 200 });
+      }
+      if (url.includes('/open-apis/bot/v3/info/')) {
+        return new Response('<html><body>502 Bad Gateway</body></html>', { status: 502 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }));
+
+    const startBotLive = vi.fn(async () => ({ ok: true, message: 'botmux-0 已上线' }));
+    const mgr = new BotOnboardingManager({
+      botsJsonPath,
+      detectUnusableOwners: async () => [],
+      startBotLive,
+    });
+    const job = mgr.start({
+      registrationMode: 'manual',
+      brand: 'feishu',
+      appId: 'cli_softprobe1',
+      appSecret: SYNTHETIC_SECRET,
+      allowedUsers: ['owner@example.com'],
+      cliId: 'claude-code',
+      workingDir: tmpDir,
+    });
+    await job.done;
+
+    const snap = mgr.get(job.id)!;
+    expect(snap.status).toBe('completed');
+    expect(snap.botCapabilityWarning).toMatchObject({
+      error: MANUAL_LARK_SETUP_ERRORS.network,
+      networkSubtype: 'gateway',
+      httpStatus: 502,
+    });
+    expect(JSON.stringify(snap)).not.toContain('Bad Gateway');
+    expect(existsSync(botsJsonPath)).toBe(true);
+    expect(startBotLive).toHaveBeenCalledWith('cli_softprobe1');
   });
 
   it('distinguishes platform_policy, network_error, api_refused, and manual_connect_failed without leaking sensitive data', async () => {
@@ -684,7 +743,7 @@ describe('Dashboard BotOnboardingDialog manual failure UI (zh & en)', () => {
 
 describe('CLI scripted manual setup end-to-end against loopback fake Feishu OpenAPI', () => {
   it('classifies 11205 bot-disabled, 21001 platform policy, and 502 gateway errors without writing bots.json or leaking secret', async () => {
-    let scenario: 'ok' | 'bot_disabled' | 'policy' | 'gateway502' = 'bot_disabled';
+    let scenario: 'ok' | 'bot_disabled' | 'policy' | 'gateway502' | 'probe_gateway' = 'bot_disabled';
     const server = createServer((req, res) => {
       if (req.method === 'POST' && req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
         if (scenario === 'policy') {
@@ -705,6 +764,11 @@ describe('CLI scripted manual setup end-to-end against loopback fake Feishu Open
         if (scenario === 'bot_disabled') {
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ code: 11205, msg: 'app do not have bot' }));
+          return;
+        }
+        if (scenario === 'probe_gateway') {
+          res.writeHead(502, { 'content-type': 'text/html' });
+          res.end('<html><body>502 Bad Gateway</body></html>');
           return;
         }
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -776,6 +840,17 @@ describe('CLI scripted manual setup end-to-end against loopback fake Feishu Open
       expect(outGateway).toMatchObject({ ok: false, errorCode: 'network' });
       expect(rGateway.stdout).not.toContain('502 Bad Gateway');
       expect(existsSync(rGateway.botsPath)).toBe(false);
+
+      scenario = 'probe_gateway';
+      const rProbeGateway = await runCliAdd('cli_probegw1');
+      expect(rProbeGateway.status, rProbeGateway.stderr || rProbeGateway.stdout).toBe(0);
+      const outProbeGateway = JSON.parse(rProbeGateway.stdout);
+      expect(outProbeGateway.ok).toBe(true);
+      expect(outProbeGateway.warnings?.[0]).toContain('HTTP 502');
+      expect(rProbeGateway.stdout).not.toContain('Bad Gateway');
+      const savedProbeGateway = JSON.parse(readFileSync(rProbeGateway.botsPath, 'utf8'));
+      expect(savedProbeGateway).toHaveLength(1);
+      expect(savedProbeGateway[0].larkAppId).toBe('cli_probegw1');
 
       scenario = 'ok';
       const rOk = await runCliAdd('cli_cliok1');

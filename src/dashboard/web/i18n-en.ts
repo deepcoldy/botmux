@@ -634,6 +634,7 @@ export const en: Record<keyof typeof zh, string> = {
   'botOnboarding.manualFailedDescNetworkGeneric': 'Could not reach {service} — not a credential error. Check your network, firewall, or proxy settings and retry.',
   'botOnboarding.manualFailedDescNonJson': 'Received an unexpected non-JSON response from {service}. Check your proxy, network gateway, or custom OpenAPI URL and retry.',
   'botOnboarding.manualFailedDescGeneric': 'Your form values are preserved. Check the {service} app status and network connection, then return and retry.',
+  'botOnboarding.manualProbeWarning': 'Bot capability could not be confirmed; the configuration was saved. Check the app status or network, then confirm Bot capability in the Developer Console:',
   'botOnboarding.manualOpenConsole': 'Open {service} Developer Console to enable Bot →',
   'botOnboarding.switchToManual': 'Enter App ID / Secret manually',
   'botOnboarding.backToForm': 'Back to form',
